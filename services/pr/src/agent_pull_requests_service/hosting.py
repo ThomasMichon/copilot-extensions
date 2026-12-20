@@ -329,11 +329,13 @@ async def _serve(config: ServiceConfig, scope: LaunchScope, stop: asyncio.Event)
     finally:
         scope.stopping.set()
         stop.set()
+        master_settled = True
 
         async def settle() -> None:
+            nonlocal master_settled
             try:
                 if master_server is not None:
-                    await asyncio.to_thread(master_server.close)
+                    master_settled = bool(await asyncio.to_thread(master_server.close))
                 if master_thread is not None:
                     await asyncio.to_thread(master_thread.join, 5.0)
             finally:
@@ -346,3 +348,5 @@ async def _serve(config: ServiceConfig, scope: LaunchScope, stop: asyncio.Event)
 
         # Task completion can be a bounded-drain failure, not writer settlement.
         await _join_settlement(asyncio.create_task(settle()))
+        if not master_settled:
+            raise RuntimeError("http_master failed to settle cleanly before shutdown timeout")

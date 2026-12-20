@@ -54,13 +54,13 @@ def validate_repo_slug(
     """Validate an exact ``owner/repo`` (or spaced ADO ``Project/repo``) slug."""
     if not isinstance(repo, str) or not repo or len(repo) > 256 or repo.count("/") != 1:
         return False
+    left, right = repo.split("/")
+    if not left or not right or left in (".", "..") or right in (".", ".."):
+        return False
     if provider == "azure-devops" or (provider is None and allow_ado_spaces):
-        left, right = repo.split("/")
         for part in (left, right):
             if (
-                not part
-                or part != part.strip()
-                or part in (".", "..")
+                part != part.strip()
                 or any(
                     ord(ch) < 32 or ord(ch) == 127 or ch in _FORBIDDEN_ADO_REPO_CHARS
                     for ch in part

@@ -576,7 +576,11 @@ def population(
                         ordered_ids.append(raw_id)
             for pr_id in ordered_ids:
                 row = raw_prs.get(str(pr_id))
-                if not isinstance(row, dict):
+                if (
+                    not isinstance(row, dict)
+                    or type(row.get("pullRequestId")) is not int
+                    or row["pullRequestId"] != pr_id
+                ):
                     truncated = True
                     continue
                 raw_status = row.get("status")
@@ -591,6 +595,8 @@ def population(
                 if scope_verdict != "match":
                     truncated = True
                     continue
+                if len(known) >= max_pulls:
+                    raise _Limit("pull_limit")
                 facts = _facts(row, repo, include_assigned_groups=native_groups)
                 if needs_tags:
                     inline = _inline_labels(row)
@@ -604,8 +610,6 @@ def population(
                 }
                 known[pr_id] = member
                 result["pulls"].append(member)
-                if len(known) >= max_pulls:
-                    raise _Limit("pull_limit")
             if retry_after is not None:
                 raise _RateLimited(retry_after)
             if truncated:

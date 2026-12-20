@@ -330,4 +330,72 @@ def test_created_age_rest_pushdown_and_ado_pulls_views_dataprovider(
     assert res_bad["outcome"] == "partial"
     assert res_bad["error"] == "query_truncated"
 
+    # Mismatched pullRequestId vs dictionary key must fail closed and never publish mismatched facts.
+    def fake_hq_id_mismatch(
+        _url: str, _body: dict[str, Any], _creds: Any, _deadline: float,
+    ) -> tuple[object, int | None]:
+        return {
+            "dataProviders": {
+                "ms.vss-code-web.prs-list-data-provider": {
+                    "partialResults": None,
+                    "queryResults": {"customQuery2": {"ids": [301]}},
+                    "pullRequests": {
+                        "301": {**_ado_pr(999, author=U1, reviewers=[]), "status": 1, "labels": [{"name": "ready"}]},
+                    },
+                }
+            }
+        }, None
+
+    monkeypatch.setattr(obs_pop, "_post_hierarchy_query", fake_hq_id_mismatch)
+    res_mismatch = obs_pop.population(
+        "azure-devops", "Project/repository",
+        api_base="https://contoso.visualstudio.com",
+        expression=residual,
+        credential_source=_DummyCredSource(),  # type: ignore[arg-type]
+        max_pages=48, max_pulls=200, result_version=3,
+        pulls_views=("customQuery2",),
+    )
+    assert res_mismatch["outcome"] == "partial"
+    assert res_mismatch["error"] == "query_truncated"
+    assert res_mismatch["pulls"] == []
+
+    # Exhausted response containing exactly max_pulls in-scope PRs reports complete, not pull_limit.
+    def fake_hq_exact_cap(
+        _url: str, _body: dict[str, Any], _creds: Any, _deadline: float,
+    ) -> tuple[object, int | None]:
+        return {
+            "dataProviders": {
+                "ms.vss-code-web.prs-list-data-provider": {
+                    "partialResults": None,
+                    "queryResults": {"customQuery2": {"ids": [301, 302]}},
+                    "pullRequests": {
+                        "301": {**_ado_pr(301, author=U1, reviewers=[]), "status": 1, "labels": [{"name": "ready"}]},
+                        "302": {**_ado_pr(302, author=U2, reviewers=[]), "status": 1, "labels": [{"name": "ready"}]},
+                    },
+                }
+            }
+        }, None
+
+    monkeypatch.setattr(obs_pop, "_post_hierarchy_query", fake_hq_exact_cap)
+    res_exact = obs_pop.population(
+        "azure-devops", "Project/repository",
+        api_base="https://contoso.visualstudio.com",
+        expression=residual,
+        credential_source=_DummyCredSource(),  # type: ignore[arg-type]
+        max_pages=48, max_pulls=2, result_version=3,
+        pulls_views=("customQuery2",),
+    )
+    assert res_exact["outcome"] == "complete"
+    assert [p["number"] for p in res_exact["pulls"]] == [301, 302]
+    res_over = obs_pop.population(
+        "azure-devops", "Project/repository",
+        api_base="https://contoso.visualstudio.com",
+        expression=residual,
+        credential_source=_DummyCredSource(),  # type: ignore[arg-type]
+        max_pages=48, max_pulls=1, result_version=3,
+        pulls_views=("customQuery2",),
+    )
+    assert res_over["outcome"] == "partial"
+    assert res_over["error"] == "pull_limit"
+
 

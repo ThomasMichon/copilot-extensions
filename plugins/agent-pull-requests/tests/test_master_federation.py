@@ -1326,6 +1326,145 @@ def test_federated_azure_devops_spaced_repo_urls_binding_and_post_write_refresh_
                 "scope": "pr", "repo": "My Project/My.Repo",
                 "protocol": "github", "number": 42,
             })
+        # Dot-segment traversal slugs are rejected for all providers.
+        from agent_pull_requests.repository_contract import validate_repo_slug
+        for bad_slug in ("../b", "./b", "a/..", "a/."):
+            assert validate_repo_slug(bad_slug, provider="github") is False
+            assert validate_repo_slug(bad_slug, provider="azure-devops") is False
+            assert validate_repo_slug(bad_slug, allow_ado_spaces=True) is False
     finally:
         server.close()
+
+
+def test_filtered_native_pulls_views_forwarding_refusal_and_max_pages_v3_negotiation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    from agent_pull_requests import filtered_native
+    from agent_pull_requests.population_inventory_observer import (
+        default_repo_filter,
+        effective_filter_revision,
+    )
+    from agent_pull_requests.repository_contract import RepositoryIdentity
+    from agent_pull_requests.repository_native import RepositoryNativeUnsupported
+    from agent_pull_requests.watch_observer import NativeObservationBinding
+
+    identity = RepositoryIdentity(
+        namespace="ns-1",
+        provider="azure-devops",
+        endpoint="https://contoso.visualstudio.com",
+        account="observer",
+        repo="My Project/My.Repo",
+    )
+    expr = default_repo_filter(identity.repo)
+    assert effective_filter_revision(expr, ("viewA",)) != effective_filter_revision(expr, ("viewB",))
+    assert effective_filter_revision(expr, ("viewA",)) != expr.revision
+
+    src_cfg = tmp_path / "ado.yaml"
+    src_cfg.write_text("repos: {}\n", encoding="utf-8")
+    binding = NativeObservationBinding(
+        identity.key,
+        identity.repo,
+        sys.executable,
+        (sys.executable,),
+        (sys.executable,),
+        identity,
+        str(src_cfg),
+        population_filter=expr,
+        pulls_views=("customQuery2", "AssignedToMe"),
+    )
+    assert binding.filter_revision == effective_filter_revision(expr, ("customQuery2", "AssignedToMe"))
+
+    providers_v3 = {
+        "azure-devops": {
+            "protocol": "agent-pull-requests.filters/v1",
+            "fields": ["repo", "from", "assigned", "age", "tags", "publication"],
+            "groups": ["assigned"],
+            "age_fields": ["created"],
+            "assigned_groups_semantics": "native-container-ids/v1",
+            "acquisition": {
+                "protocol": "agent-pull-requests.filter-acquisition/v2",
+                "user_ids": "uuid-lowercase",
+                "group_ids": "uuid-lowercase",
+                "query_fields": {"from": "creatorId", "assigned": "reviewerId"},
+                "query_group_fields": {"assigned": "reviewerId"},
+                "max_query_branches": 20,
+            },
+        }
+    }
+    base_contract: dict[str, Any] = {
+        "protocol": "agent-worktrees.pr-population/v1",
+        "filter_protocol": "agent-pull-requests.filters/v1",
+        "result_versions": [1, 2, 3],
+        "providers": {"azure-devops": providers_v3["azure-devops"]},
+        "providers_v3": providers_v3,
+        "credential": "observe/per-request",
+        "effects": "read-only",
+        "max_pages": 20,
+        "max_pulls": 1000,
+        "max_requests": 64,
+        "max_seconds": 60,
+        "max_capture_bytes": 1048584,
+        "max_json_bytes": 1048576,
+        "query_rotation": "offset/v1",
+    }
+    invoked: list[list[str]] = []
+    contract_state: dict[str, Any] = dict(base_contract)
+
+    def fake_invoke(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        invoked.append(list(argv))
+        if "--contract" in argv:
+            return subprocess.CompletedProcess(argv, 0, json.dumps(contract_state), "")
+        req_pages = int(argv[argv.index("--max-pages") + 1])
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            json.dumps({
+                "schema": "agent-worktrees.pr-population",
+                "version": 3,
+                "provider": "azure-devops",
+                "api_base": "https://contoso.visualstudio.com",
+                "repo": "My Project/My.Repo",
+                "filter_revision": expr.revision,
+                "outcome": "complete",
+                "pages": 1,
+                "max_pages": req_pages,
+                "max_pulls": 200,
+                "error": "",
+                "retry_after_seconds": None,
+                "pulls": [],
+            }),
+            "",
+        )
+
+    monkeypatch.setattr(filtered_native, "_invoke", fake_invoke)
+
+    # 1. Legacy provider omitting pulls_views must refuse before invoking population with --pulls-view.
+    with pytest.raises(RepositoryNativeUnsupported):
+        filtered_native.population(
+            binding, expr, root=tmp_path, checkpoint=lambda: None, native_groups=True,
+        )
+    assert len(invoked) == 1 and "--contract" in invoked[0]
+
+    # 2. Provider advertising pulls_views WITHOUT max_pages_v3 falls back to legacy 20-page budget
+    #    and forwards --pulls-view arguments.
+    invoked.clear()
+    contract_state["pulls_views"] = "ado-prs-list-data-provider/v1"
+    res_legacy_pages = filtered_native.population(
+        binding, expr, root=tmp_path, checkpoint=lambda: None, native_groups=True,
+    )
+    assert res_legacy_pages["max_pages"] == 20
+    pop_argv = invoked[-1]
+    assert pop_argv[pop_argv.index("--max-pages") + 1] == "20"
+    view_pairs = [pop_argv[i + 1] for i, a in enumerate(pop_argv) if a == "--pulls-view"]
+    assert view_pairs == ["customQuery2", "AssignedToMe"]
+
+    # 3. Provider advertising max_pages_v3=48 negotiates the 48-page budget.
+    invoked.clear()
+    contract_state["max_pages_v3"] = 48
+    res_48 = filtered_native.population(
+        binding, expr, root=tmp_path, checkpoint=lambda: None, native_groups=True,
+    )
+    assert res_48["max_pages"] == 48
+    assert invoked[-1][invoked[-1].index("--max-pages") + 1] == "48"
 

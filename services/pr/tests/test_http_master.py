@@ -731,3 +731,102 @@ def test_integrated_http_master_lifecycle_in_local_host_config(tmp_path: Path) -
     asyncio.run(_exercise())
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="local repository socket requires Linux SO_PEERCRED")
+def test_integrated_http_master_propagates_unsettled_close_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import socket as sock_mod
+    from agent_pull_requests_service import hosting
+    from agent_pull_requests_service.http_master import HttpMasterServer
+    from agent_pull_requests_service.local_config import LocalHostConfig
+
+    root = tmp_path / "state-unsettle"
+    root.mkdir(mode=0o700)
+    cap_file = tmp_path / "master-cap.txt"
+    cap_file.write_text("integrated-master-secret\n", encoding="ascii")
+    os.chmod(cap_file, 0o600)
+    filter_file = tmp_path / "filter.json"
+    filter_file.write_text(
+        json.dumps({
+            "protocol": "agent-pull-requests.filters/v1",
+            "where": {
+                "all": [
+                    {"repo": ["My Project/My.Repo"]},
+                    {"assigned": {"users": ["00000000-0000-4000-8000-000000000001"]}},
+                ]
+            },
+        }),
+        encoding="utf-8",
+    )
+    os.chmod(filter_file, 0o600)
+    src_cfg = tmp_path / "ado.yaml"
+    src_cfg.write_text("repos: {}\n", encoding="utf-8")
+
+    with sock_mod.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    cfg = LocalHostConfig.parse(
+        {
+            "schema": "agent-pull-requests.service",
+            "version": 2,
+            "profile": "repository-local/v1",
+            "root": str(root),
+            "namespace": "fleet-test",
+            "interval": 60,
+            "reviewer_actions": True,
+            "repository_cache": {
+                "protocol": "agent-pull-requests.repository-cache/v1",
+                "socket": str(root / "local.sock"),
+                "peers": [{"uid": int(getattr(os, "getuid", lambda: 0)()), "principal": "local-master"}],
+                "repositories": [
+                    {
+                        "target": "ado-sample",
+                        "identity": {
+                            "namespace": "fleet-test",
+                            "provider": "azure-devops",
+                            "endpoint": "https://contoso.visualstudio.com",
+                            "account": "observer",
+                            "repo": "My Project/My.Repo",
+                        },
+                        "prefix": [
+                            sys.executable, "-c",
+                            "from agent_worktrees.current_roster_entry import console_entry; console_entry()",
+                        ],
+                        "credential_command": [sys.executable],
+                        "source_config": str(src_cfg),
+                        "population_filter": str(filter_file),
+                    }
+                ],
+                "bindings": [
+                    {"principal": "local-master", "target": "ado-sample", "consumer": "pr-master"}
+                ],
+            },
+            "http_master": {
+                "host": "127.0.0.1",
+                "port": port,
+                "capability_file": str(cap_file),
+            },
+        }
+    )
+    cfg.store().provision()
+    orig_close = HttpMasterServer.close
+
+    def _close_unsettled(self: HttpMasterServer, *, relay_timeout: float | None = None) -> bool:
+        orig_close(self, relay_timeout=relay_timeout)
+        return False
+
+    monkeypatch.setattr(HttpMasterServer, "close", _close_unsettled)
+
+    async def _exercise() -> None:
+        stop = asyncio.Event()
+        task = asyncio.create_task(hosting.run(cfg, stop=stop))
+        await asyncio.sleep(0.3)
+        stop.set()
+        with pytest.raises(RuntimeError, match="http_master failed to settle cleanly"):
+            await asyncio.wait_for(task, timeout=10.0)
+
+    asyncio.run(_exercise())
+
+
