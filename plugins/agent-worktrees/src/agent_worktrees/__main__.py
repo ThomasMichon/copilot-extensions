@@ -5327,6 +5327,8 @@ def build_parser() -> argparse.ArgumentParser:
     status_monitor_reap_stale.add_parsers(sub)
     pane_lifecycle.register_cli(sub)
     handoff_cli.add_parsers(sub)
+    from . import launch_seed_clear
+    launch_seed_clear.add_parsers(sub)
 
     copilot_cli.add_copilot_parser(sub)
 
@@ -5521,6 +5523,7 @@ _LAZY_DISPATCH_TABLE: dict[str, tuple[str, str]] = {
     'effort-focus': ('session_metadata_cli', 'cmd_effort_focus'),
     'embody': ('handoff_cli', 'cmd_embody'),
     'bridge-seed-settle': ('handoff_cli', 'cmd_bridge_seed_settle'),
+    'launch-seed-clear': ('launch_seed_clear', 'clear_launch_seed'),
     'finalize': ('finalize_cli', 'cmd_finalize'),
     'follow-ups': ('follow_ups_cli', 'cmd_follow_ups'),
     'closeout-plan': ('closeout_plan_cli', 'cmd_closeout_plan'),
@@ -6017,7 +6020,7 @@ def _load_full_command_surface() -> None:
     from . import update_launch_cli
 
     from .session_observations_cli import cmd_session_attention, cmd_session_observations
-    from . import agenda_cli, checkout_hydration_cli, handoff_head_observation, owner_observation_cli, worktree_data_cli
+    from . import agenda_cli, checkout_hydration_cli, handoff_head_observation, launch_seed_clear, owner_observation_cli, worktree_data_cli
     COMMAND_MAP = {
         **dict.fromkeys(("dehydrate", "rehydrate", "hydration"), checkout_hydration_cli.cmd_hydration),
         "worktree-data-read": worktree_data_cli.cmd_worktree_data,
@@ -6070,6 +6073,7 @@ def _load_full_command_surface() -> None:
         "handoff-cutover-trigger": cmd_handoff_cutover_trigger,
         "embody": cmd_embody,
         "bridge-seed-settle": handoff_cli.cmd_bridge_seed_settle,
+        "launch-seed-clear": launch_seed_clear.clear_launch_seed,
         "copilot": cmd_copilot,
         "list": cmd_list,
         "claims": cmd_claims,

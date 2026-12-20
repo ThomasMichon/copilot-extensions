@@ -11,7 +11,7 @@ import uuid
 from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Literal, cast
+from typing import Any, Iterator, Literal
 
 from . import launch_admission, locks, status_monitor_runtime, tracking, tracking_write
 from . import terminal_pair_progress
@@ -301,6 +301,57 @@ def _apply_remove(args: dict[str, Any]) -> dict[str, Any]:
     return {"removed": True, "record_removed": bool(args.get("remove_record"))}
 
 
+def _apply_clear(args: dict[str, Any]) -> dict[str, Any]:
+    path = Path(args["yaml_path"])
+    target = state_path(path)
+    if args.get("worktree_id") != path.stem:
+        return {"error": "seed_guard", "message": "Launch-seed clear identity mismatch"}
+    expected_seed_id = args.get("expected_seed_id")
+    has_expected_handoff = "expected_handoff_id" in args
+    expected_handoff_id = args.get("expected_handoff_id")
+    require_handoff = bool(args.get("require_handoff", True))
+    with tracking._RecordLock(path, require_sidecar=True):
+        if not path.exists():
+            return {"error": "seed_guard", "message": f"Worktree not found: {path.stem}"}
+        _record(args)
+        current = _peek_snapshot(path)
+        if current is None:
+            if expected_seed_id is not None or (has_expected_handoff and expected_handoff_id is not None):
+                return {
+                    "error": "seed_guard",
+                    "message": "Staged launch seed disappeared before removal; refresh and retry",
+                }
+            return {"cleared": False, "reason": "no-pending-seed"}
+        if require_handoff and not current.handoff_id:
+            return {
+                "error": "seed_guard",
+                "message": (
+                    "Staged launch prompt has no unconfirmed handoff_id; "
+                    "pass --include-unclaimed to clear an unclaimed seed."
+                ),
+            }
+        if expected_seed_id is not None and current.seed_id != expected_seed_id:
+            return {
+                "error": "seed_guard",
+                "message": "Staged launch seed changed before removal; refresh and retry",
+            }
+        if has_expected_handoff and current.handoff_id != expected_handoff_id:
+            return {
+                "error": "seed_guard",
+                "message": (
+                    f"Staged launch prompt handoff_id ({current.handoff_id!r}) does not match "
+                    f"--handoff-id ({expected_handoff_id!r})."
+                ),
+            }
+        target.unlink(missing_ok=True)
+    return {
+        "cleared": True,
+        "seed_id": current.seed_id,
+        "kind": current.kind,
+        "handoff_id": current.handoff_id,
+    }
+
+
 def _valid_birth_token(value: object) -> bool:
     if not isinstance(value, str):
         return False
@@ -318,21 +369,35 @@ def _dispatch(verb: str, args: dict[str, Any], *, min_version: int = 4) -> dict[
         min_version = max(min_version, 8)
     enabled = status_monitor_runtime._status_monitor_enabled()
 
+    def _is_live_incompatible(data: dict[str, Any] | None) -> bool:
+        if not isinstance(data, dict):
+            return False
+        pid = data.get("pid")
+        if type(pid) is int and pid > 0:
+            if not locks.pid_alive(pid):
+                return False
+            recorded = data.get("start_time")
+            if _valid_birth_token(recorded):
+                current = locks.process_start_time(pid)
+                if _valid_birth_token(current) and current != recorded:
+                    return False
+        return True
+
     def read_authority() -> dict[str, Any] | None:
         data = locks.read_lock(status_monitor_runtime._monitor_lock_path())
         if (verb == "launch_seed_remove"
                 and tracking_write.endpoint_from_rendezvous(data, verb=verb, min_version=1)
                 and not tracking_write.endpoint_from_rendezvous(data, verb=verb, min_version=5)):
-            pid = cast(dict[str, Any], data).get("pid")
-            if type(pid) is int and pid > 0:
-                if not locks.pid_alive(pid):
-                    return None
-                recorded = cast(dict[str, Any], data).get("start_time")
-                if _valid_birth_token(recorded):
-                    current = locks.process_start_time(pid)
-                    if _valid_birth_token(current) and current != recorded:
-                        return None
+            if not _is_live_incompatible(data):
+                return None
             raise ValueError("launch_seed_remove requires verb version 5; existing monitor is incompatible")
+        if (verb == "launch_seed_clear"
+                and isinstance(data, dict)
+                and bool(data.get("tracking_write_endpoint"))
+                and not tracking_write.endpoint_from_rendezvous(data, verb=verb, min_version=1)):
+            if not _is_live_incompatible(data):
+                return None
+            raise ValueError("launch_seed_clear requires verb version 1; existing monitor is incompatible")
         return data
 
     result = tracking_write.dispatch(
@@ -343,7 +408,7 @@ def _dispatch(verb: str, args: dict[str, Any], *, min_version: int = 4) -> dict[
         min_version=min_version,
     )
     if result.get("error") in {
-        "execution_space", "launch_admission",
+        "execution_space", "launch_admission", "seed_guard",
         "repository-agent-exposure-invalid", "repository-agent-exposure-denied",
     }:
         raise ValueError(result["message"])
@@ -394,11 +459,33 @@ def finish(yaml_path: Path, receipt: dict[str, Any]) -> dict[str, Any]:
     })
 
 
+_UNSET: Any = object()
+
+
 def remove(yaml_path: Path, *, remove_record: bool = False) -> dict[str, Any]:
     return _dispatch("launch_seed_remove", {
         "yaml_path": str(yaml_path), "worktree_id": yaml_path.stem,
         "remove_record": remove_record,
     }, min_version=5)
+
+
+def clear(
+    yaml_path: Path,
+    *,
+    expected_seed_id: str | None = None,
+    expected_handoff_id: Any = _UNSET,
+    require_handoff: bool = True,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "yaml_path": str(yaml_path),
+        "worktree_id": yaml_path.stem,
+        "require_handoff": require_handoff,
+    }
+    if expected_seed_id is not None:
+        payload["expected_seed_id"] = expected_seed_id
+    if expected_handoff_id is not _UNSET:
+        payload["expected_handoff_id"] = expected_handoff_id
+    return _dispatch("launch_seed_clear", payload, min_version=1)
 
 
 def pending(yaml_path: Path, record: tracking.WorktreeRecord | None = None) -> LaunchSeed | None:
@@ -411,8 +498,11 @@ def pending(yaml_path: Path, record: tracking.WorktreeRecord | None = None) -> L
 
 
 def claim_creation(yaml_path: Path) -> dict[str, Any]:
+    snapshot = peek(yaml_path, read_only=True)
+    if snapshot is not None and snapshot.handoff_id:
+        return {"seed": None}
     current = pending(yaml_path)
-    if current is None or current.kind != "new":
+    if current is None or current.kind != "new" or current.handoff_id:
         return {"seed": None}
     return take(yaml_path, seed_id=current.seed_id, kind="new")
 
@@ -422,7 +512,9 @@ def creation_text(yaml_path: Path, record: tracking.WorktreeRecord) -> str | Non
     legacy = getattr(record, "pending_seed", None)
     if current is None or (legacy and record.pending_seed_revision > current.revision):
         return legacy
-    return current.text if current.kind == "new" else None
+    if current.kind != "new" or current.handoff_id:
+        return None
+    return current.text
 
 
 def settle_creation(
@@ -480,3 +572,4 @@ tracking_write.register_verb("launch_seed_take", _authority_checked(_apply_take)
 tracking_write.register_verb("launch_seed_restore", _authority_checked(_apply_restore), version=4)
 tracking_write.register_verb("launch_seed_finish", _authority_checked(_apply_finish), version=4)
 tracking_write.register_verb("launch_seed_remove", _authority_checked(_apply_remove), version=5)
+tracking_write.register_verb("launch_seed_clear", _authority_checked(_apply_clear), version=1)
