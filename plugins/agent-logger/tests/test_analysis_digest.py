@@ -807,21 +807,21 @@ def test_secret_redaction_in_analysis_args_error_and_sidecar(tmp_path: Path) -> 
             "data": {
                 "toolCallId": "c4",
                 "success": False,
-                "result": "",
+                "result": {"content": '{"password": "synthetic-res-json-777"} ' + "z" * 180 + "gho_" + "C" * 36},
                 "error": {"message": '{"password": "synthetic-json-err-987"}'},
             },
         },
     ]
     session_dir = _write_session(tmp_path / "sess", events)
     out = tmp_path / "out"
-    digest.build_session_digest(session_dir, out, profile="analysis")
+    digest.build_session_digest(session_dir, out, max_tool_output=200, profile="analysis")
     sidecar_text = (out / "00-analytics.json").read_text(encoding="utf-8")
     turns_text = (out / "01-turns.md").read_text(encoding="utf-8")
     for leak in (
         fake_tok, fake_pw, boundary_tok, "ghp_BBBB",
         "synthetic-password-987", "synthetic-tok-321",
         "synthetic-password-99", "synthetic-key-42",
-        "synthetic-json-err-987",
+        "synthetic-json-err-987", "synthetic-res-json-777", "gho_CCCC",
     ):
         assert leak not in sidecar_text
         assert leak not in turns_text

@@ -746,11 +746,12 @@ class TurnStream:
                     if tc["id"] == call_id:
                         matched_tc = tc
                         break
+                redactor = _redact_analysis_text if analysis else redact
                 if matched_tc is not None:
                     if analysis:
                         inflight_tools.pop(call_id, None)
                     matched_tc["success"] = success
-                    matched_tc["result"] = truncate(redact(str(result_content)), max_tool_output)
+                    matched_tc["result"] = truncate(redactor(str(result_content)), max_tool_output)
                 elif analysis and (late_meta := inflight_tools.pop(call_id, None)) is not None:
                     matched_tc = {
                         "id": call_id,
@@ -758,7 +759,7 @@ class TurnStream:
                         "args": late_meta["args"],
                         "origin_turn": late_meta["origin_turn"],
                         "success": success,
-                        "result": truncate(redact(str(result_content)), max_tool_output),
+                        "result": truncate(redactor(str(result_content)), max_tool_output),
                         "duration_ms": None,
                     }
                     current_turn["late_tool_completions"].append(matched_tc)
