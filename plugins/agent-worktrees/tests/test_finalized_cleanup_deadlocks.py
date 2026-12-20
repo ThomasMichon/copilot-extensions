@@ -1407,4 +1407,105 @@ def test_fast_cleanup_scan_falls_back_on_complex_yaml_and_returns_isolated_copie
     assert fresh.prs and fresh.prs[0].state == "open"
 
 
+def test_fast_cleanup_scan_handles_ctrl_chars_cr_only_and_custom_checkout_dehydration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Control chars, CR-only YAML, and dehydrated custom-named checkouts
+    (primary or companion) must fall back and never be silently omitted."""
+    harness_tdir = tmp_path / "repos" / "harness-repo" / "worktrees"
+    knowledge_tdir = tmp_path / "repos" / "knowledge-repo" / "worktrees"
+    harness_root = tmp_path / "checkouts" / "harness"
+    knowledge_root = tmp_path / "checkouts" / "knowledge"
+    for directory in (harness_tdir, knowledge_tdir, harness_root, knowledge_root):
+        directory.mkdir(parents=True)
+
+    # 1. Illegal control character in pair_role (repaired by standard loader).
+    (harness_root / "wt-ctrl").mkdir()
+    (harness_tdir / "wt-ctrl.yaml").write_bytes((
+        "worktree_id: wt-ctrl\n"
+        "branch: worktree/wt-ctrl\n"
+        f"worktree_path: {harness_root / 'wt-ctrl'}\n"
+        "repo: harness-repo\n"
+        "started_at: '2026-10-01T10:00:00'\n"
+        "last_resumed_at: '2026-10-01T10:00:00'\n"
+        "resume_count: 0\n"
+        "status: finalized\n"
+        "pair_id: p-ctrl\n"
+        "pair_role: har\x07ness\n"
+        "pair_kind: worktree\n"
+        "pair_ref: host/knowledge-repo/wt-ctrl-k\n"
+    ).encode("utf-8"))
+
+    # 2. CR-only line endings.
+    (harness_root / "wt-cr").mkdir()
+    (harness_tdir / "wt-cr.yaml").write_bytes((
+        "worktree_id: wt-cr\r"
+        "branch: worktree/wt-cr\r"
+        f"worktree_path: {harness_root / 'wt-cr'}\r"
+        "repo: harness-repo\r"
+        "started_at: '2026-10-01T10:00:00'\r"
+        "last_resumed_at: '2026-10-01T10:00:00'\r"
+        "resume_count: 0\r"
+        "status: finalized\r"
+        "pair_id: p-cr\r"
+        "pair_role: harness\r"
+        "pair_kind: worktree\r"
+        "pair_ref: host/knowledge-repo/wt-cr-k\r"
+    ).encode("utf-8"))
+
+    # 3. Custom-named dehydrated primary checkout (.dehydrated/<worktree_id>.json).
+    (harness_root / ".dehydrated").mkdir()
+    (harness_root / ".dehydrated" / "wt-custom-pri.json").write_text(
+        '{"stage": "dehydrated"}\n', encoding="utf-8",
+    )
+    tracking.save_record(tracking.WorktreeRecord(
+        worktree_id="wt-custom-pri", branch="worktree/wt-custom-pri",
+        worktree_path=str(harness_root / "custom-pri-dir"), repo="harness-repo",
+        machine="host", platform="windows", started_at="2026-10-01T10:00:00",
+        last_resumed_at="2026-10-01T10:00:00", resume_count=0, title=None, status="finalized",
+        completed_at="2026-10-01T11:00:00",
+        pair_id="p-cpri", pair_role="harness", pair_kind="worktree",
+        pair_ref="host/knowledge-repo/wt-custom-pri-k",
+    ), harness_tdir / "wt-custom-pri.yaml")
+    tracking.save_record(tracking.WorktreeRecord(
+        worktree_id="wt-custom-pri-k", branch="worktree/wt-custom-pri-k",
+        worktree_path=str(knowledge_root / "wt-custom-pri-k"), repo="knowledge-repo",
+        machine="host", platform="windows", started_at="2026-10-01T10:00:00",
+        last_resumed_at="2026-10-01T10:00:00", resume_count=0, title=None, status="finalized",
+        completed_at="2026-10-01T11:00:00",
+        pair_id="p-cpri", pair_role="knowledge", pair_kind="worktree",
+        pair_ref="host/harness-repo/wt-custom-pri",
+    ), knowledge_tdir / "wt-custom-pri-k.yaml")
+
+    # 4. Custom-named dehydrated companion checkout (.dehydrated/<sibling_id>.json).
+    (knowledge_root / ".dehydrated").mkdir()
+    (knowledge_root / ".dehydrated" / "wt-custom-sib-k.json").write_text(
+        '{"stage": "dehydrated"}\n', encoding="utf-8",
+    )
+    tracking.save_record(tracking.WorktreeRecord(
+        worktree_id="wt-custom-sib", branch="worktree/wt-custom-sib",
+        worktree_path=str(harness_root / "wt-custom-sib"), repo="harness-repo",
+        machine="host", platform="windows", started_at="2026-10-01T10:00:00",
+        last_resumed_at="2026-10-01T10:00:00", resume_count=0, title=None, status="finalized",
+        completed_at="2026-10-01T11:00:00",
+        pair_id="p-csib", pair_role="harness", pair_kind="worktree",
+        pair_ref="host/knowledge-repo/wt-custom-sib-k",
+    ), harness_tdir / "wt-custom-sib.yaml")
+    tracking.save_record(tracking.WorktreeRecord(
+        worktree_id="wt-custom-sib-k", branch="worktree/wt-custom-sib-k",
+        worktree_path=str(knowledge_root / "custom-sib-dir"), repo="knowledge-repo",
+        machine="host", platform="windows", started_at="2026-10-01T10:00:00",
+        last_resumed_at="2026-10-01T10:00:00", resume_count=0, title=None, status="finalized",
+        completed_at="2026-10-01T11:00:00",
+        pair_id="p-csib", pair_role="knowledge", pair_kind="worktree",
+        pair_ref="host/harness-repo/wt-custom-sib",
+    ), knowledge_tdir / "wt-custom-sib-k.yaml")
+
+    monkeypatch.setattr("agent_worktrees.config.project_dir", lambda name: tmp_path / "repos" / name)
+    expected = ["wt-cr", "wt-ctrl", "wt-custom-pri", "wt-custom-sib"]
+    assert [r.worktree_id for r in paired_cleanup_bulk.list_unpaired_cleanup_records(harness_tdir)] == expected
+    assert [r.worktree_id for r in paired_cleanup_bulk.list_paired_cleanup_candidates(harness_tdir)] == expected
+
+
+
 

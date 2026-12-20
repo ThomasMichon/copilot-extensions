@@ -12,7 +12,7 @@ import yaml
 
 from . import config as cfg
 from . import output, paired_cleanup, paired_cleanup_state, tracking
-from .checkout_hydration_catalog import CATALOG_DIRNAME, is_dehydrated
+from .checkout_hydration_catalog import CATALOG_DIRNAME, is_dehydrated, is_dehydrated_checkout
 
 _DEFAULT_LIST_RECORDS = tracking.list_records
 _DEFAULT_ABSENT = paired_cleanup_state.absent
@@ -65,6 +65,9 @@ def _fast_header(path: Path, stat_result: os.stat_result | None = None) -> dict[
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         return None
+    if tracking._ILLEGAL_CTRL_RE.search(text) is not None:
+        return None
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
     stripped = text.lstrip()
     if (
         not stripped
@@ -155,11 +158,11 @@ class _CleanupScanCache:
             str, tuple[Path, dict[str, tuple[Path, os.stat_result | None]], frozenset[str]] | None
         ] = {}
 
-    def checkout_absent_not_dehydrated(self, worktree_path: str) -> bool:
-        if not worktree_path:
+    def checkout_absent_not_dehydrated(self, worktree_path: str, worktree_id: str) -> bool:
+        if not worktree_path or not worktree_id:
             return False
         path = Path(worktree_path)
-        if not path.is_absolute() or not path.name:
+        if not path.is_absolute() or not path.name or _norm(path.name) != _norm(worktree_id):
             return False
         parent = path.parent
         key = _norm(str(parent))
@@ -170,7 +173,11 @@ class _CleanupScanCache:
             return False
         present, dehydrated = entry
         name = _norm(path.name)
-        return name not in present and _norm(f"{path.name}.json") not in dehydrated
+        if name in present or _norm(f"{worktree_id}.json") in dehydrated:
+            return False
+        if dehydrated and is_dehydrated_checkout(worktree_path):
+            return False
+        return True
 
     @staticmethod
     def _scan_worktree_parent(parent: Path) -> tuple[frozenset[str], frozenset[str]] | None:
@@ -243,7 +250,8 @@ class _CleanupScanCache:
             or hdr.get("hydration")
         ):
             return False
-        if not self.checkout_absent_not_dehydrated(hdr.get("worktree_path", "")):
+        wt_id = hdr.get("worktree_id") or yaml_stem
+        if not self.checkout_absent_not_dehydrated(hdr.get("worktree_path", ""), wt_id):
             return False
         ref = tracking.parse_claim_ref(hdr["pair_ref"])
         if ref is None or not ref.is_qualified or not ref.project or not ref.worktree_id:
@@ -252,7 +260,6 @@ class _CleanupScanCache:
         if comp is None:
             return False
         _comp_dir, comp_yamls, comp_receipts = comp
-        wt_id = hdr.get("worktree_id") or yaml_stem
         if hdr["pair_role"] == "harness":
             if _norm(f"{wt_id}.paired-cleanup.json") in self._receipt_names:
                 return False
@@ -268,10 +275,11 @@ class _CleanupScanCache:
         sib_hdr = _fast_header(sib_path, sib_stat)
         if sib_hdr is None:
             return False
+        sib_id = sib_hdr.get("worktree_id") or ref.worktree_id
         return (
             sib_hdr.get("status") in {"finalized", "archived"}
             and not sib_hdr.get("hydration")
-            and self.checkout_absent_not_dehydrated(sib_hdr.get("worktree_path", ""))
+            and self.checkout_absent_not_dehydrated(sib_hdr.get("worktree_path", ""), sib_id)
         )
 
 
