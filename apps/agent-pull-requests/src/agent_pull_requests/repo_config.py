@@ -755,7 +755,8 @@ def resolve_repo_config(
     )
 
     effective_repo = (repo or "").strip() or (checkout_slug or "")
-    if not effective_repo or not _REPO_SLUG_RE.fullmatch(effective_repo):
+    from .repository_contract import validate_repo_slug
+    if not effective_repo or not validate_repo_slug(effective_repo, allow_ado_spaces=True):
         raise ValueError(
             f"cannot resolve repository slug ({effective_repo!r}); pass --repo owner/name"
         )
@@ -858,6 +859,10 @@ def resolve_repo_config(
     resolved_protocol = explicit_proto or configured_protocol
     resolved_api = _validate_api_base(explicit_api) if explicit_api else configured_api
     binding_concrete = bool(concrete_protocol is not None or explicit_api or configured_api)
+    if binding_concrete and not validate_repo_slug(effective_repo, provider=resolved_protocol):
+        raise ValueError(
+            f"invalid repository slug ({effective_repo!r}) for provider {resolved_protocol!r}"
+        )
     # Never carry configured forge credentials across an explicit protocol or endpoint override.
     override_mismatches_binding = (
         (explicit_proto is not None and explicit_proto != configured_protocol)

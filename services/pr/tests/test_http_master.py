@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import os
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -515,4 +518,315 @@ def test_http_master_exposes_subscriptions_and_structured_protocol_errors() -> N
     finally:
         server.close()
         thread.join(timeout=5)
+
+
+def test_local_host_config_parses_and_validates_http_master(tmp_path: Path) -> None:
+    from agent_pull_requests_service.local_config import HttpMasterHostConfig, LocalHostConfig
+
+    cap_file = tmp_path / "master-cap.txt"
+    cap_file.write_text("secret-cap-token-value\n", encoding="ascii")
+    if os.name == "posix":
+        os.chmod(cap_file, 0o600)
+
+    parsed = HttpMasterHostConfig.parse(
+        {
+            "host": "0.0.0.0",
+            "port": 8789,
+            "capability_file": str(cap_file),
+            "subscriptions_state_root": str(tmp_path / "subs"),
+        },
+        available_targets=("ado-sample-a", "ado-sample-b"),
+        bound_targets=frozenset({"ado-sample-a", "ado-sample-b"}),
+    )
+    assert parsed.targets == ("ado-sample-a", "ado-sample-b")
+    assert parsed.port == 8789
+    built = parsed.build(namespace="fleet-pr")
+    assert built.namespace == "fleet-pr"
+    assert built.capability == "secret-cap-token-value"
+    assert built.require_capability is True
+
+    # Non-loopback without capability fails closed.
+    with pytest.raises(ValueError, match="unauthenticated http_master is permitted only on 127.0.0.1"):
+        HttpMasterHostConfig.parse(
+            {"host": "0.0.0.0", "port": 8789, "allow_loopback_unauthenticated": True},
+            available_targets=("ado-sample-a",),
+            bound_targets=frozenset({"ado-sample-a"}),
+        )
+
+    # Unknown or unbound target fails closed.
+    with pytest.raises(ValueError, match="configured repository_cache targets"):
+        HttpMasterHostConfig.parse(
+            {"host": "127.0.0.1", "targets": ["missing-target"], "allow_loopback_unauthenticated": True},
+            available_targets=("ado-sample-a",),
+            bound_targets=frozenset({"ado-sample-a"}),
+        )
+    with pytest.raises(ValueError, match="bound repository_cache targets"):
+        HttpMasterHostConfig.parse(
+            {"host": "127.0.0.1", "targets": ["ado-sample-a"], "allow_loopback_unauthenticated": True},
+            available_targets=("ado-sample-a",),
+            bound_targets=frozenset(),
+        )
+
+    # Filtered profile rejects http_master.
+    if sys.platform == "linux":
+        root = tmp_path / "filtered-root"
+        root.mkdir(mode=0o700)
+        with pytest.raises(ValueError, match="http_master requires repository-local/v1"):
+            LocalHostConfig.parse(
+                {
+                    "schema": "agent-pull-requests.service",
+                    "version": 4,
+                    "profile": "repository-filtered/v2",
+                    "root": str(root),
+                    "namespace": "ns-1",
+                    "repository_cache": {
+                        "protocol": "agent-pull-requests.filtered-population/v1",
+                        "socket": str(root / "local.sock"),
+                        "peers": [{"uid": os.getuid(), "principal": "local-master"}],
+                        "repositories": [
+                            {
+                                "target": "ado-sample-a",
+                                "identity": {
+                                    "namespace": "ns-1",
+                                    "provider": "azure-devops",
+                                    "endpoint": "https://contoso.visualstudio.com",
+                                    "account": "observer",
+                                    "repo": "My Project/My.Repo",
+                                },
+                                "prefix": [sys.executable],
+                                "credential_command": [sys.executable],
+                                "source_config": str(tmp_path / "src.yaml"),
+                            }
+                        ],
+                        "bindings": [
+                            {"principal": "local-master", "target": "ado-sample-a", "consumer": "pr-master"}
+                        ],
+                        "definitions": {"protocol": "agent-pull-requests.filters/v1", "sets": {}},
+                        "sponsors": [],
+                    },
+                    "http_master": {
+                        "host": "127.0.0.1",
+                        "port": 8789,
+                        "allow_loopback_unauthenticated": True,
+                    },
+                }
+            )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="local repository socket requires Linux SO_PEERCRED")
+def test_integrated_http_master_lifecycle_in_local_host_config(tmp_path: Path) -> None:
+    import asyncio
+    import socket as sock_mod
+    from agent_pull_requests_service import hosting
+    from agent_pull_requests_service.local_config import LocalHostConfig
+
+    root = tmp_path / "state"
+    root.mkdir(mode=0o700)
+    cap_file = tmp_path / "master-cap.txt"
+    cap_file.write_text("integrated-master-secret\n", encoding="ascii")
+    os.chmod(cap_file, 0o600)
+    filter_file = tmp_path / "filter.json"
+    filter_file.write_text(
+        json.dumps({
+            "protocol": "agent-pull-requests.filters/v1",
+            "where": {
+                "all": [
+                    {"repo": ["My Project/My.Repo"]},
+                    {"assigned": {"users": ["00000000-0000-4000-8000-000000000001"]}},
+                ]
+            },
+        }),
+        encoding="utf-8",
+    )
+    os.chmod(filter_file, 0o600)
+    src_cfg = tmp_path / "ado.yaml"
+    src_cfg.write_text("repos: {}\n", encoding="utf-8")
+
+    with sock_mod.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    cfg = LocalHostConfig.parse(
+        {
+            "schema": "agent-pull-requests.service",
+            "version": 2,
+            "profile": "repository-local/v1",
+            "root": str(root),
+            "namespace": "fleet-test",
+            "interval": 60,
+            "reviewer_actions": True,
+            "repository_cache": {
+                "protocol": "agent-pull-requests.repository-cache/v1",
+                "socket": str(root / "local.sock"),
+                "peers": [{"uid": int(getattr(os, "getuid", lambda: 0)()), "principal": "local-master"}],
+                "repositories": [
+                    {
+                        "target": "ado-sample",
+                        "identity": {
+                            "namespace": "fleet-test",
+                            "provider": "azure-devops",
+                            "endpoint": "https://contoso.visualstudio.com",
+                            "account": "observer",
+                            "repo": "My Project/My.Repo",
+                        },
+                        "prefix": [
+                            sys.executable, "-c",
+                            "from agent_worktrees.current_roster_entry import console_entry; console_entry()",
+                        ],
+                        "credential_command": [sys.executable],
+                        "source_config": str(src_cfg),
+                        "population_filter": str(filter_file),
+                    }
+                ],
+                "bindings": [
+                    {"principal": "local-master", "target": "ado-sample", "consumer": "pr-master"}
+                ],
+            },
+            "http_master": {
+                "host": "127.0.0.1",
+                "port": port,
+                "capability_file": str(cap_file),
+            },
+        }
+    )
+    cfg.store().provision()
+
+    async def _exercise() -> None:
+        stop = asyncio.Event()
+        task = asyncio.create_task(hosting.run(cfg, stop=stop))
+
+        def _probe() -> dict[str, Any]:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/v1/repositories/ado-sample/capabilities",
+                headers={"Authorization": "Bearer integrated-master-secret"},
+            )
+            with urllib.request.urlopen(req, timeout=2) as resp:
+                raw_doc = json.loads(resp.read().decode("utf-8"))
+            assert isinstance(raw_doc, dict)
+            with pytest.raises(urllib.error.HTTPError) as unauth:
+                urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/v1/repositories", timeout=2,
+                )
+            assert unauth.value.code == 403
+            return raw_doc
+
+        try:
+            deadline = time.monotonic() + 10.0
+            last_err: Exception | None = None
+            while time.monotonic() < deadline:
+                try:
+                    doc = await asyncio.to_thread(_probe)
+                    assert doc["identity"]["repo"] == "My Project/My.Repo"
+                    assert doc["identity"]["provider"] == "azure-devops"
+                    last_err = None
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    await asyncio.sleep(0.1)
+            assert last_err is None, f"integrated http_master failed: {last_err}"
+        finally:
+            stop.set()
+            await asyncio.wait_for(task, timeout=10.0)
+
+    asyncio.run(_exercise())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="local repository socket requires Linux SO_PEERCRED")
+def test_integrated_http_master_propagates_unsettled_close_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import socket as sock_mod
+    from agent_pull_requests_service import hosting
+    from agent_pull_requests_service.http_master import HttpMasterServer
+    from agent_pull_requests_service.local_config import LocalHostConfig
+
+    root = tmp_path / "state-unsettle"
+    root.mkdir(mode=0o700)
+    cap_file = tmp_path / "master-cap.txt"
+    cap_file.write_text("integrated-master-secret\n", encoding="ascii")
+    os.chmod(cap_file, 0o600)
+    filter_file = tmp_path / "filter.json"
+    filter_file.write_text(
+        json.dumps({
+            "protocol": "agent-pull-requests.filters/v1",
+            "where": {
+                "all": [
+                    {"repo": ["My Project/My.Repo"]},
+                    {"assigned": {"users": ["00000000-0000-4000-8000-000000000001"]}},
+                ]
+            },
+        }),
+        encoding="utf-8",
+    )
+    os.chmod(filter_file, 0o600)
+    src_cfg = tmp_path / "ado.yaml"
+    src_cfg.write_text("repos: {}\n", encoding="utf-8")
+
+    with sock_mod.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+
+    cfg = LocalHostConfig.parse(
+        {
+            "schema": "agent-pull-requests.service",
+            "version": 2,
+            "profile": "repository-local/v1",
+            "root": str(root),
+            "namespace": "fleet-test",
+            "interval": 60,
+            "reviewer_actions": True,
+            "repository_cache": {
+                "protocol": "agent-pull-requests.repository-cache/v1",
+                "socket": str(root / "local.sock"),
+                "peers": [{"uid": int(getattr(os, "getuid", lambda: 0)()), "principal": "local-master"}],
+                "repositories": [
+                    {
+                        "target": "ado-sample",
+                        "identity": {
+                            "namespace": "fleet-test",
+                            "provider": "azure-devops",
+                            "endpoint": "https://contoso.visualstudio.com",
+                            "account": "observer",
+                            "repo": "My Project/My.Repo",
+                        },
+                        "prefix": [
+                            sys.executable, "-c",
+                            "from agent_worktrees.current_roster_entry import console_entry; console_entry()",
+                        ],
+                        "credential_command": [sys.executable],
+                        "source_config": str(src_cfg),
+                        "population_filter": str(filter_file),
+                    }
+                ],
+                "bindings": [
+                    {"principal": "local-master", "target": "ado-sample", "consumer": "pr-master"}
+                ],
+            },
+            "http_master": {
+                "host": "127.0.0.1",
+                "port": port,
+                "capability_file": str(cap_file),
+            },
+        }
+    )
+    cfg.store().provision()
+    orig_close = HttpMasterServer.close
+
+    def _close_unsettled(self: HttpMasterServer, *, relay_timeout: float | None = None) -> bool:
+        orig_close(self, relay_timeout=relay_timeout)
+        return False
+
+    monkeypatch.setattr(HttpMasterServer, "close", _close_unsettled)
+
+    async def _exercise() -> None:
+        stop = asyncio.Event()
+        task = asyncio.create_task(hosting.run(cfg, stop=stop))
+        await asyncio.sleep(0.3)
+        stop.set()
+        with pytest.raises(RuntimeError, match="http_master failed to settle cleanly"):
+            await asyncio.wait_for(task, timeout=10.0)
+
+    asyncio.run(_exercise())
+
 

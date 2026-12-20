@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -219,4 +220,229 @@ assert doc["extraKnownMarketplaces"]["copilot-extensions"] == {promoted_entry!r}
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     assert result.returncode == 0, result.stderr[-1500:]
+
+
+def test_packaged_assets_manifest_import_closure_across_all_groups() -> None:
+    """Every manifest file exists and all module-level relative imports are packaged."""
+    groups = json.loads((ROOT / "worktree-manager/packaged-assets.json").read_bytes())["groups"]
+    by_payload: dict[str, tuple[str, str]] = {}
+    missing_sources: list[str] = []
+    for group in groups:
+        cdir = str(group["canonicalDir"])
+        pdir = str(group["payloadDir"])
+        for rel in group["files"]:
+            src = f"{cdir}/{rel}"
+            dst = f"{pdir}/{rel}"
+            by_payload[dst] = (src, pdir)
+            if not (ROOT / src).is_file():
+                missing_sources.append(src)
+    assert missing_sources == [], (
+        f"Missing canonical sources in packaged-assets.json: {missing_sources}"
+    )
+
+    missing_top_level: list[str] = []
+    missing_strict_subtrees: list[str] = []
+    strict_prefixes = (
+        "scripts/runtime-source-tools/policy/configuration_layers/",
+        "scripts/runtime-source-tools/policy/configuration_context/",
+        "scripts/runtime-source-tools/knowledge_composition/",
+        "scripts/runtime-input-provider/libs/agent-procutil/src/agent_procutil/",
+        "scripts/runtime-source-tools/libs/agent-procutil/src/agent_procutil/",
+    )
+
+    def _collect_relative_imports(
+        node: ast.AST, *, in_type_checking: bool = False,
+    ) -> list[tuple[int, int, str | None, list[str]]]:
+        found: list[tuple[int, int, str | None, list[str]]] = []
+        if isinstance(node, ast.If):
+            is_tc = "TYPE_CHECKING" in ast.unparse(node.test)
+            for stmt in node.body:
+                found.extend(
+                    _collect_relative_imports(stmt, in_type_checking=in_type_checking or is_tc)
+                )
+            for stmt in node.orelse:
+                found.extend(_collect_relative_imports(stmt, in_type_checking=in_type_checking))
+            return found
+        if not in_type_checking and isinstance(node, ast.ImportFrom) and node.level > 0:
+            found.append((node.lineno, node.level, node.module, [a.name for a in node.names]))
+        for child in ast.iter_child_nodes(node):
+            found.extend(_collect_relative_imports(child, in_type_checking=in_type_checking))
+        return found
+
+    for dst, (src, _pdir) in sorted(by_payload.items()):
+        if not dst.endswith(".py"):
+            continue
+        src_path = ROOT / src
+        tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
+        for stmt in tree.body:
+            if isinstance(stmt, ast.ImportFrom) and stmt.level > 0:
+                base_src = src_path.parent
+                base_dst = Path(dst).parent
+                for _ in range(stmt.level - 1):
+                    base_src = base_src.parent
+                    base_dst = base_dst.parent
+                targets = (
+                    [stmt.module.split(".")[0]]
+                    if stmt.module
+                    else [alias.name for alias in stmt.names]
+                )
+                for target in targets:
+                    sf = base_src / f"{target}.py"
+                    sp = base_src / target / "__init__.py"
+                    df = (base_dst / f"{target}.py").as_posix()
+                    dp = (base_dst / target / "__init__.py").as_posix()
+                    if sf.is_file() and df not in by_payload:
+                        missing_top_level.append(f"{dst}:{stmt.lineno} -> {df}")
+                    elif sp.is_file() and dp not in by_payload:
+                        missing_top_level.append(f"{dst}:{stmt.lineno} -> {dp}")
+        if dst.startswith(strict_prefixes):
+            for lineno, level, mod, names in _collect_relative_imports(tree):
+                base_src = src_path.parent
+                base_dst = Path(dst).parent
+                for _ in range(level - 1):
+                    base_src = base_src.parent
+                    base_dst = base_dst.parent
+                targets = [mod.split(".")[0]] if mod else names
+                for target in targets:
+                    sf = base_src / f"{target}.py"
+                    sp = base_src / target / "__init__.py"
+                    df = (base_dst / f"{target}.py").as_posix()
+                    dp = (base_dst / target / "__init__.py").as_posix()
+                    if sf.is_file() and df not in by_payload:
+                        missing_strict_subtrees.append(f"{dst}:{lineno} -> {df}")
+                    elif sp.is_file() and dp not in by_payload:
+                        missing_strict_subtrees.append(f"{dst}:{lineno} -> {dp}")
+
+    assert missing_top_level == [], f"Missing module-level relative imports: {missing_top_level}"
+    assert missing_strict_subtrees == [], (
+        f"Missing relative imports in strict packaged subtrees: {missing_strict_subtrees}"
+    )
+
+
+def test_built_worktree_manager_wheel_smoke_tests_onboarding_policy_index_and_vault(
+    tmp_path: Path,
+) -> None:
+    """Materialize packaged-assets, build a real worktree-manager wheel, and smoke-test policy."""
+    import yaml
+
+    staged_repo = tmp_path / "repo"
+    staged_wm = staged_repo / "worktree-manager"
+    staged_wm.mkdir(parents=True)
+    for name in ("pyproject.toml", "setup.py", "packaged-assets.json"):
+        shutil.copyfile(ROOT / "worktree-manager" / name, staged_wm / name)
+    ignore = shutil.ignore_patterns("__pycache__", "*.pyc", "tests", ".pytest_cache")
+    shutil.copytree(ROOT / "worktree-manager" / "src", staged_wm / "src", ignore=ignore)
+    shutil.copytree(
+        ROOT / "libs" / "versioned-runtime",
+        staged_repo / "libs" / "versioned-runtime",
+        ignore=ignore,
+    )
+    shutil.copytree(
+        ROOT / "fleet-manager" / "src" / "fleet_manager",
+        staged_repo / "fleet-manager" / "src" / "fleet_manager",
+        ignore=ignore,
+    )
+    import importlib
+
+    toml_mod = importlib.import_module("tomllib" if sys.version_info >= (3, 11) else "tomli")
+    wm_meta = toml_mod.loads((ROOT / "worktree-manager/pyproject.toml").read_text(encoding="utf-8"))
+    for spec in wm_meta.get("tool", {}).get("uv", {}).get("sources", {}).values():
+        rel_path = spec.get("path") if isinstance(spec, dict) else None
+        if not isinstance(rel_path, str):
+            continue
+        src_lib = (ROOT / "worktree-manager" / rel_path).resolve()
+        dst_lib = (staged_wm / rel_path).resolve()
+        if src_lib.is_dir() and not dst_lib.exists():
+            shutil.copytree(src_lib, dst_lib, ignore=ignore)
+    groups = json.loads((ROOT / "worktree-manager/packaged-assets.json").read_bytes())["groups"]
+    for group in groups:
+        cdir = ROOT / str(group["canonicalDir"])
+        pdir = staged_wm / str(group["payloadDir"])
+        for rel in group["files"]:
+            dst = pdir / str(rel)
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(cdir / str(rel), dst)
+
+    dist_dir = tmp_path / "dist"
+    dist_dir.mkdir()
+    build_code = (
+        "import os; "
+        "from setuptools import build_meta; "
+        f"os.chdir({str(staged_wm)!r}); "
+        f"name = build_meta.build_wheel({str(dist_dir)!r}); "
+        "print(name)"
+    )
+    build = subprocess.run(
+        [sys.executable, "-B", "-c", build_code],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert build.returncode == 0, build.stderr[-2000:]
+    wheels = list(dist_dir.glob("copilot_extensions_worktree_manager-*.whl"))
+    assert len(wheels) == 1, f"Expected 1 built wheel, found {wheels}"
+
+    wheel_site = tmp_path / "wheel_site"
+    with zipfile.ZipFile(wheels[0]) as archive:
+        names = set(archive.namelist())
+        policy_prefix = "worktree_manager/_runtime_assets/scripts/runtime-source-tools/policy/"
+        for expected in (
+            "configuration_layers/__init__.py",
+            "configuration_layers/service_federation.py",
+            "configuration_context/__init__.py",
+            "configuration_context/footprint.py",
+            "configuration_context/readiness.py",
+            "configuration_context/runtime.py",
+        ):
+            assert policy_prefix + expected in names, f"Missing {expected} in built wheel"
+        archive.extractall(wheel_site)
+
+    assert yaml.__file__ is not None
+    yaml_parent = str(Path(yaml.__file__).resolve().parents[1])
+    root = tmp_path / "suite"
+    anchor = tmp_path / "control"
+    companion = tmp_path / "knowledge"
+    anchor.mkdir()
+    companion.mkdir()
+    (anchor / ".agent-worktrees").mkdir()
+    (anchor / ".agent-worktrees" / "config.yaml").write_text(
+        "requires_external_state_root: true\n", encoding="utf-8",
+    )
+    (companion / ".agent-index").mkdir()
+    (companion / ".agent-index" / "config.yaml").write_text(
+        "indexer:\n  machine: fixture-host\n", encoding="utf-8",
+    )
+    (companion / ".agent-vault.json").write_text('{"enabled": true}', encoding="utf-8")
+
+    env = {
+        **os.environ,
+        "AGENT_INDEX_MACHINE": "fixture-host",
+        "AGENT_INDEX_CONFIG": str(tmp_path / "machine-index.yaml"),
+        "AGENT_VAULT_CONFIG": str(tmp_path / "machine-vault.json"),
+    }
+    for app, expected_out in (("agent-index", "host"), ("agent-vault", "configured")):
+        probe = (
+            "import runpy, sys; "
+            f"sys.path.insert(0, {yaml_parent!r}); "
+            f"sys.path.insert(0, {str(wheel_site)!r}); "
+            "runpy.run_module('worktree_manager.onboarding_policy', run_name='__main__')"
+        )
+        run = subprocess.run(
+            [
+                sys.executable, "-I", "-B", "-c", probe,
+                app, str(root), "control", str(anchor), str(companion), "fixture-host",
+            ],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        assert run.returncode == 0, f"{app} failed from built wheel:\n{run.stderr[-2000:]}"
+        assert run.stdout.strip() == expected_out
 

@@ -28,7 +28,7 @@ from .master_emitter_steer import (
     steer_retained_tasks as steer_retained_tasks,
 )
 from .master_federation import MAX_RESPONSE_BYTES, MasterUnavailableError
-from .repository_contract import RepositoryIdentity
+from .repository_contract import RepositoryIdentity, validate_repo_slug
 
 REVIEWER_ACTIONS_PROTOCOL = "agent-pull-requests.reviewer-actions/v1"
 MAX_PAGES = 50
@@ -36,7 +36,33 @@ _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _CANONICAL_LANE_RE = re.compile(
     r"^[A-Za-z0-9.-]+\.[A-Za-z0-9-]+(?::\d+)?(?:/[A-Za-z0-9_.-]+){2,}$"
 )
+_LANE_HOST_RE = re.compile(r"^[A-Za-z0-9.-]+\.[A-Za-z0-9-]+(?::\d+)?$")
+_ADO_LANE_FORBIDDEN_CHARS = frozenset("#?\\")
+_SUPPORTED_EMITTER_PROVIDERS = frozenset({"github", "gitea", "azure-devops"})
 _SHA_RE = re.compile(r"^[a-f0-9]{40,64}$")
+
+
+def _validate_dispatch_lane(lane: str, *, provider: str | None) -> bool:
+    if not lane or len(lane) > 512 or lane.endswith(".git"):
+        return False
+    parts = lane.split("/")
+    if any(part in (".", "..") for part in parts):
+        return False
+    if provider == "azure-devops":
+        if len(parts) < 3 or not _LANE_HOST_RE.fullmatch(parts[0]):
+            return False
+        for seg in parts[1:]:
+            if (
+                not seg
+                or seg != seg.strip()
+                or any(
+                    ord(ch) < 32 or ord(ch) == 127 or ch in _ADO_LANE_FORBIDDEN_CHARS
+                    for ch in seg
+                )
+            ):
+                return False
+        return True
+    return _CANONICAL_LANE_RE.fullmatch(lane) is not None
 
 
 class NextActionsSource(Protocol):
@@ -104,22 +130,22 @@ class ReviewerEmitterConfig:
             for val in (self.target, self.reviewer, self.task_label, self.dispatch_repo)
         ):
             raise MasterUnavailableError("invalid_emitter_scope")
-        if (
-            not _CANONICAL_LANE_RE.fullmatch(self.dispatch_repo)
-            or self.dispatch_repo.endswith(".git")
-            or any(part in (".", "..") for part in self.dispatch_repo.split("/"))
-        ):
+        if self.expected_provider is not None and self.expected_provider not in _SUPPORTED_EMITTER_PROVIDERS:
+            raise MasterUnavailableError("invalid_emitter_scope")
+        if not _validate_dispatch_lane(self.dispatch_repo, provider=self.expected_provider):
             raise MasterUnavailableError("invalid_dispatch_repo_lane")
         if type(self.max_age_seconds) is not int or not 1 <= self.max_age_seconds <= 86400:
             raise MasterUnavailableError("invalid_emitter_scope")
-        if self.expected_provider is not None and self.expected_provider not in {
-            "github", "gitea",
-        }:
-            raise MasterUnavailableError("invalid_emitter_scope")
-        if self.expected_repo is not None and not _REPO_RE.fullmatch(self.expected_repo):
+        if self.expected_repo is not None and not validate_repo_slug(
+            self.expected_repo, provider=self.expected_provider,
+        ):
             raise MasterUnavailableError("invalid_emitter_scope")
         if self.expected_endpoint is not None:
             _validate_https_base(self.expected_endpoint)
+        if self.expected_provider == "azure-devops" and (
+            self.expected_endpoint is None or self.expected_repo is None
+        ):
+            raise MasterUnavailableError("invalid_emitter_scope")
         if self.expected_account is not None and not _non_empty_text(self.expected_account):
             raise MasterUnavailableError("invalid_emitter_scope")
         if self.expected_namespace is not None and not _non_empty_text(self.expected_namespace):
@@ -138,7 +164,13 @@ def _validate_identity(
         parsed = RepositoryIdentity.parse(raw)
     except (ValueError, TypeError, AttributeError):
         raise MasterUnavailableError("feed_unavailable_or_scope_changed") from None
-    if parsed.provider not in {"github", "gitea"}:
+    if parsed.provider not in _SUPPORTED_EMITTER_PROVIDERS:
+        raise MasterUnavailableError("feed_unavailable_or_scope_changed")
+    if parsed.provider == "azure-devops" and (
+        config.expected_provider != "azure-devops"
+        or config.expected_endpoint is None
+        or config.expected_repo is None
+    ):
         raise MasterUnavailableError("feed_unavailable_or_scope_changed")
     if (
         (config.expected_namespace is not None and parsed.namespace != config.expected_namespace)
@@ -216,6 +248,9 @@ def build_task_spec(
             if base_prefix.endswith("/api/v3"):
                 base_prefix = base_prefix[: -len("/api/v3")]
             target_repo = f"{parsed_ep.netloc}{base_prefix}/{repo}"
+    elif identity["provider"] == "azure-devops":
+        project, repository = repo.split("/", 1)
+        target_repo = f"{parsed_ep.netloc}{base_prefix}/{project}/_git/{repository}"
     else:
         target_repo = f"{parsed_ep.netloc}{base_prefix}/{repo}"
     descriptor = {
