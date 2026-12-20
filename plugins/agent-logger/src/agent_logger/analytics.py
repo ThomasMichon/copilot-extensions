@@ -32,7 +32,6 @@ from agent_logger.analytics_pricing import (
 from agent_logger.analytics_pricing import (
     UsageBucket,
     args_fingerprint,
-    classify_guidance_path,
     day_for_dt,
     error_signature,
     extract_nano_aiu,
@@ -50,6 +49,9 @@ from agent_logger.analytics_pricing import (
     safe_float,
     safe_int,
     split_duration_by_day,
+)
+from agent_logger.analytics_pricing import (
+    classify_guidance_path as classify_guidance_path,
 )
 from agent_logger.analytics_pricing import (
     load_rate_card as load_rate_card,

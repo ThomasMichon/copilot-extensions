@@ -8,21 +8,29 @@ fleet-wide JSON datasets.
 ## Design principles
 
 - **Streaming, bounded memory:** Transcripts (`events.jsonl` and rotated
-  `events.<n>.jsonl` predecessors) are streamed one line at a time through
-  `agent_logger.sessions.open_events_stream`.
+  `events.<n>.jsonl` predecessors) are streamed one line at a time with capped
+  dedup/sample buffers; any hit cap is reported truthfully in `limits`.
 - **No double-billing of cached tokens:** When `copilotUsage.tokenDetails` is
   present, non-cached `input` tokens are separated from `cache_read` and
   `cache_write` tokens rather than pricing inclusive `inputTokens` twice.
-- **Injectable rate cards, honest unknowns:** Model pricing is never hardcoded.
-  Supply a JSON or YAML `--rate-card` file to compute monetary cost and
-  `$/API-min` / `$/active-min`. Unpriced models stay `null` (`cost_source:
-  "unpriced"`), never `0`.
-- **Re-price without re-scanning:** Compiled datasets preserve exact token
-  counts per model and day, so `agent-logger analytics report --rate-card` can
-  re-price existing datasets immediately when rates change.
-- **Content-free & sanitized:** No raw prompts, assistant responses, or secrets
-  are stored. Guidance paths are normalized to portable relative keys and error
+  `session.usage_record` and `assistant.usage` are accumulated separately and
+  the preferred source is selected after scanning.
+- **Injectable USD rate cards, honest unknowns:** Model pricing is never
+  hardcoded. Supply a JSON or YAML USD `--rate-card` file to compute monetary
+  cost and `$/API-min` / `$/active-min`. Unpriced models stay `null`
+  (`cost_source: "unpriced"`), never `0`. Non-USD cards are rejected until
+  multi-currency output is supported.
+- **Re-price without re-scanning:** Compiled datasets preserve compiled pricing
+  in `rollups/sessions-index.json` and exact token counts per model and day, so
+  `agent-logger analytics report` retains compiled costs or re-prices on the fly
+  when `--rate-card` is passed.
+- **Content-free & sanitized:** No raw prompts, assistant responses, free-text
+  summaries, or secrets are exported by default. Guidance paths are normalized
+  to portable relative keys (or bare basenames when unanchored) and error
   signatures are redacted.
+- **Incremental & multi-machine safe:** Unchanged cache-hit compilations write
+  zero files; single-machine updates merge into shared `sessions-index.json`
+  and `fleet.json` without erasing other machines.
 
 ## CLI commands
 
