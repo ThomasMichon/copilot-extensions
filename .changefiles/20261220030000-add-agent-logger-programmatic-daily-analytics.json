@@ -1,0 +1,9 @@
+{
+  "comment": "Add programmatic per-session and daily multi-machine token, rate-card cost, guidance footprint/ingestion, tool reliability, subagent, and before-vs-after impact analytics to agent-logger (CLI + opt-in session-sync hook)",
+  "changes": [
+    {
+      "plugin": "agent-logger",
+      "type": "minor"
+    }
+  ]
+}
