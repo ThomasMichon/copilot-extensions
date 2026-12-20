@@ -422,7 +422,9 @@ def creation_text(yaml_path: Path, record: tracking.WorktreeRecord) -> str | Non
     legacy = getattr(record, "pending_seed", None)
     if current is None or (legacy and record.pending_seed_revision > current.revision):
         return legacy
-    return current.text if current.kind == "new" else None
+    if current.kind != "new" or current.handoff_id:
+        return None
+    return current.text
 
 
 def settle_creation(

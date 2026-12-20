@@ -1,0 +1,9 @@
+{
+  "comment": "Skip staged seeds with an unconfirmed handoff_id in launch_seed_state.creation_text so unseeded embody --fresh launches do not deadlock on stale launch-seed.json state, and add the explicit agent-worktrees launch-seed-clear recovery command backed by launch_seed_state.remove",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

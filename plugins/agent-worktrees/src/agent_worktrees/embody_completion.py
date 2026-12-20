@@ -62,7 +62,10 @@ def prepare_startup_seed(
         raise ValueError("Startup prompt cannot contain a NUL character")
     current = launch_seed_state.pending(record_path)
     if current is not None and current.handoff_id:
-        raise ValueError("A launch-prompt handoff is in progress or unconfirmed; do not resend")
+        raise ValueError(
+            "A launch-prompt handoff is in progress or unconfirmed; do not resend. "
+            f"If the prior launch is confirmed dead, run 'agent-worktrees launch-seed-clear --worktree-id {record_path.stem}'."
+        )
     if current is not None and current.kind != "new":
         raise ValueError("Typed Resume prompt belongs to its existing launch owner")
     if explicit:
