@@ -622,6 +622,13 @@ def _repo_override_block(
         entry = repos_map.get(candidate)
         if isinstance(entry, dict):
             return entry
+    for candidate in (repo, project_name):
+        if not candidate:
+            continue
+        cand_cf = candidate.casefold()
+        for key, entry in repos_map.items():
+            if isinstance(key, str) and key.casefold() == cand_cf and isinstance(entry, dict):
+                return entry
     return {}
 
 
@@ -689,6 +696,10 @@ def resolve_repo_config(
     explicit_api = _validate_api_base(api_base) if api_base else ""
 
     raw_repo = (repo or "").strip()
+    if raw_repo:
+        raw_repo, explicit_api = _normalize_ado_three_part_repo(
+            raw_repo, explicit_proto, explicit_api,
+        )
     project_proto: Protocol | None = None
     project_norm_api = ""
     proj_slug = ""
@@ -697,6 +708,7 @@ def resolve_repo_config(
     if project:
         proj_slug, raw_proj_proto, proj_api = _resolve_project_binding(
             project,
+            repo=raw_repo,
             home=resolved_home,
             worktrees_home=wt_home,
             mode=wt_mode,

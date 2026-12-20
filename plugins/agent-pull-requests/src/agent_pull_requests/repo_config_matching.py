@@ -33,9 +33,18 @@ def api_bases_match(protocol: str | None, left: str, right: str) -> bool:
 
         try:
             # github_endpoints treats empty as https://api.github.com and preserves case-sensitive paths.
-            return github_endpoints(left)[0] == github_endpoints(right)[0]
+            left_rest = github_endpoints(left)[0]
+            right_rest = github_endpoints(right)[0]
         except ValueError:
             return False
+        if left_rest == right_rest:
+            return True
+        # A GHE remote under a web path prefix (e.g. https://host/tenant/org/repo.git)
+        # yields https://host/tenant, corresponding to REST endpoint https://host/tenant/api/v3.
+        return (
+            (not right_rest.endswith("/api/v3") and left_rest == f"{right_rest}/api/v3")
+            or (not left_rest.endswith("/api/v3") and right_rest == f"{left_rest}/api/v3")
+        )
     if protocol is not None and left and right:
         return endpoint_matches(protocol, left, right)
     return False
@@ -190,14 +199,38 @@ def layer_pr_sections(
         g_proto = rc.normalize_protocol(merged_pr.get("provider")) or "github"
         g_api_raw = str(merged_pr.get("api_base") or "").strip()
         g_api = _effective_endpoint(g_proto, g_api_raw, rc._validate_api_base)
-        eff_inferred_api = (
-            _effective_endpoint(inferred_proto or g_proto, inferred_api, rc._validate_api_base)
-            if (inferred_proto is not None or inferred_api)
-            else ""
-        )
-        remote_proto_mismatch = inferred_proto is not None and inferred_proto != g_proto
-        remote_api_mismatch = bool(eff_inferred_api) and (
-            not g_api or not api_bases_match(inferred_proto or g_proto, g_api, eff_inferred_api)
+        # Compare global credentials against the effective repo-scoped binding (after explicit
+        # registry/inrepo/related/project api_base overrides) rather than only the raw Git remote.
+        repo_scoped_pr: dict[str, Any] = {}
+        for candidate_layer in (
+            matched.registry_pr,
+            inrepo_cfg.get("pr"),
+            matched.related_pr,
+            project_cfg.get("pr"),
+            machine_repo.get("pr"),
+        ):
+            if isinstance(candidate_layer, dict):
+                repo_scoped_pr = rc._merge_pr_section(
+                    repo_scoped_pr,
+                    candidate_layer,
+                    base_default_proto=inferred_proto,
+                    base_default_api=inferred_api,
+                    overlay_default_proto=inferred_proto,
+                    overlay_default_api=inferred_api,
+                )
+        target_proto = rc.normalize_protocol(repo_scoped_pr.get("provider")) or inferred_proto
+        target_api_raw = str(repo_scoped_pr.get("api_base") or "").strip() or inferred_api
+        try:
+            eff_target_api = (
+                _effective_endpoint(target_proto or g_proto, target_api_raw, rc._validate_api_base)
+                if (target_proto is not None or target_api_raw)
+                else ""
+            )
+        except ValueError:
+            eff_target_api = ""
+        remote_proto_mismatch = target_proto is not None and target_proto != g_proto
+        remote_api_mismatch = bool(eff_target_api) and (
+            not g_api or not api_bases_match(target_proto or g_proto, g_api, eff_target_api)
         )
         if remote_proto_mismatch or remote_api_mismatch:
             merged_pr.pop("token_command", None)
@@ -539,7 +572,16 @@ def _resolve_entry_identity(
                 base_default_api=remote_api,
             )
 
-    explicit_repo = str(layered_pr.get("repository") or "").strip()
+    repos_map = proj_cfg.get("repos")
+    repo_key_matched = bool(
+        repo
+        and isinstance(repos_map, dict)
+        and any(
+            isinstance(key, str) and key.casefold() == repo.casefold() and isinstance(val, dict)
+            for key, val in repos_map.items()
+        )
+    )
+    explicit_repo = str(layered_pr.get("repository") or "").strip() or (repo if repo_key_matched else "")
     entry_proto = rc.normalize_protocol(layered_pr.get("provider")) or remote_proto
     entry_api_raw = str(layered_pr.get("api_base") or "").strip() or remote_api
     try:
@@ -565,6 +607,7 @@ def _resolve_entry_identity(
 def resolve_project_binding(
     project: str,
     *,
+    repo: str = "",
     home: Path,
     worktrees_home: Path,
     mode: str,
@@ -586,7 +629,7 @@ def resolve_project_binding(
     ident = _resolve_entry_identity(
         canonical_name,
         matched_meta,
-        repo="",
+        repo=repo,
         home=home,
         worktrees_home=worktrees_home,
         mode=mode,
@@ -595,7 +638,7 @@ def resolve_project_binding(
         rel_map=related_pr_map,
     )
     prelim_slug = ident.explicit_repo or (ident.remote_slug or "")
-    if prelim_slug:
+    if prelim_slug and prelim_slug.casefold() != repo.casefold():
         ident = _resolve_entry_identity(
             canonical_name,
             matched_meta,

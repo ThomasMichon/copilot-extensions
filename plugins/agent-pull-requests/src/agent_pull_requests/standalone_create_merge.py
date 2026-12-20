@@ -132,7 +132,7 @@ def validate_checkout_push_binding(cwd: Path, repo: str, config: ResolvedRepoCon
         if config.protocol == "github":
             origin_rest, _ = github_endpoints(origin_api)
             cfg_rest, _ = github_endpoints(config.api_base)
-            if origin_rest.casefold() != cfg_rest.casefold():
+            if not _api_bases_match("github", origin_api, config.api_base):
                 raise ValueError(
                     f"refusing local push: effective push destination endpoint {origin_rest!r} "
                     f"does not match target endpoint {cfg_rest!r}"

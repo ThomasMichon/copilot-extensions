@@ -316,6 +316,15 @@ def execute_merge_dry_run(
                     detail = ", ".join(f"{p['name']} ({p['status']})" for p in unmet_policies)
                     eligible = False
                     ineligible_reason = f"blocking branch policy unsatisfied: {detail}"
+    label_checked = False
+    if eligible and config.protocol == "gitea" and eff_label:
+        label_reader = getattr(driver, "_all_repo_labels", None)
+        if callable(label_reader):
+            repo_labels = label_reader(repo, config=config, token=resolved_tok)
+            label_checked = True
+            if not isinstance(repo_labels, dict) or eff_label.casefold() not in repo_labels:
+                eligible = False
+                ineligible_reason = f"Gitea consent label not found on {repo}: {eff_label!r}"
     merge_mode = (
         "consent"
         if (eff_label or explicit_consent)
@@ -337,6 +346,8 @@ def execute_merge_dry_run(
         "head_sha": head_sha,
         "eligible": eligible,
     }
+    if label_checked:
+        prerequisites["consent_label_exists"] = eligible
     if policies_checked:
         prerequisites["blocking_policies_ok"] = len(unmet_policies) == 0
         if unmet_policies:

@@ -1061,6 +1061,57 @@ def test_dry_run_no_open_skips_provider_auth_gitea_no_label_and_github_unknown_m
     assert gt_out["ok"] is False and gt_out["dry_run"] is True
     assert "automerge_label" in gt_out["error"]
 
+    # 2b. Gitea merge --auto --dry-run verifies configured consent label exists via read-only lookup.
+    (home / ".gitea-missing-label").mkdir()
+    (home / ".gitea-missing-label" / "config.yaml").write_text(
+        yaml.safe_dump({
+            "pr": {
+                "provider": "gitea",
+                "repository": "org/app",
+                "api_base": "https://gitea.example.test",
+                "automerge_label": "automerge",
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    class _GiteaLabelDryRunDriver:
+        protocol = "gitea"
+        labels: dict[str, int] = {"bug": 1}
+
+        def get_status(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+            return {
+                "repo": repo, "number": number, "state": "OPEN", "isDraft": False,
+                "mergeable": "MERGEABLE", "reviewDecision": "APPROVED", "headRefOid": "e" * 40,
+            }
+
+        def get_checks(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+            return {"state": "success", "head_sha": "e" * 40, "checks": []}
+
+        def _all_repo_labels(self, repo: str, *, config: Any, token: Any = None) -> dict[str, int]:
+            return dict(self.labels)
+
+    gt_driver = _GiteaLabelDryRunDriver()
+    monkeypatch.setitem(protocol_drivers._DRIVERS, "gitea", gt_driver)
+    rc_gt_miss = cli.main([
+        "-p", "gitea-missing-label", "merge", "--repo", "org/app", "--number", "5",
+        "--consent", "--dry-run", "--json",
+    ])
+    assert rc_gt_miss == 2
+    gt_miss_out = json.loads(capsys.readouterr().out)
+    assert gt_miss_out["ok"] is False and "consent label not found" in gt_miss_out["error"]
+    assert gt_miss_out["prerequisites"]["consent_label_exists"] is False
+
+    gt_driver.labels = {"automerge": 7}
+    rc_gt_ok = cli.main([
+        "-p", "gitea-missing-label", "merge", "--repo", "org/app", "--number", "5",
+        "--consent", "--dry-run", "--json",
+    ])
+    assert rc_gt_ok == 0
+    gt_ok_out = json.loads(capsys.readouterr().out)
+    assert gt_ok_out["ok"] is True
+    assert gt_ok_out["steps"][0]["prerequisites"]["consent_label_exists"] is True
+
     # 3. GitHub mergeable="UNKNOWN" fails closed for immediate merge --now --dry-run.
     class _UnknownMergeableDriver:
         protocol = "github"
@@ -1986,5 +2037,89 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
     )
     assert cfg_same_shift.api_base == "https://dev.azure.com/org-old"
     assert cfg_same_shift.token_env == "OLD_ORG_PAT"
+
+    # 25. Repository-keyed-only project binding resolves cleanly when --repo is supplied.
+    (home / ".repo-only-proj").mkdir(exist_ok=True)
+    (home / ".repo-only-proj" / "config.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "OnlyProj/only-app": {
+                    "pr": {
+                        "provider": "azure-devops",
+                        "api_base": "https://dev.azure.com/contoso",
+                        "token_env": "ONLY_APP_PAT",
+                    },
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    cfg_repo_only = resolve_repo_config(
+        "OnlyProj/only-app", project="repo-only-proj", cwd=empty_cwd, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_repo_only.protocol == "azure-devops"
+    assert cfg_repo_only.api_base == "https://dev.azure.com/contoso"
+    assert cfg_repo_only.token_env == "ONLY_APP_PAT"
+    assert cfg_repo_only.source == "project"
+    with pytest.raises(ValueError, match="cannot resolve repository for project"):
+        resolve_repo_config(None, project="repo-only-proj", cwd=empty_cwd, home=home, worktrees_home=wt_home)
+
+    # 26. GHE web-prefix remote (/tenant) matches configured REST endpoint (/tenant/api/v3) case-sensitively.
+    assert api_bases_match("github", "https://forge.example.test/tenant", "https://forge.example.test/tenant/api/v3") is True
+    assert api_bases_match("github", "https://forge.example.test/Tenant", "https://forge.example.test/tenant/api/v3") is False
+    (wt_home / "config.yaml").write_text(
+        yaml.safe_dump({
+            "pr": {
+                "provider": "github",
+                "api_base": "https://forge.example.test/tenant/api/v3",
+                "token_env": "GHE_PREFIX_PAT",
+            },
+        }),
+        encoding="utf-8",
+    )
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "ghe-prefix": {"remote": "https://forge.example.test/tenant/org/ghe-prefix.git"},
+            },
+        }),
+        encoding="utf-8",
+    )
+    cfg_ghe_prefix = resolve_repo_config(
+        "org/ghe-prefix", project="ghe-prefix", cwd=empty_cwd, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_ghe_prefix.api_base == "https://forge.example.test/tenant/api/v3"
+    assert cfg_ghe_prefix.token_env == "GHE_PREFIX_PAT"
+
+    # 27. Global ADO credentials matching a registered pr.api_base override survive a distinct Git remote org.
+    (wt_home / "config.yaml").write_text(
+        yaml.safe_dump({
+            "pr": {
+                "provider": "azure-devops",
+                "api_base": "https://dev.azure.com/api-org",
+                "token_env": "GLOBAL_API_ORG_PAT",
+            },
+        }),
+        encoding="utf-8",
+    )
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "ado-api-override": {
+                    "remote": "https://dev.azure.com/git-org/ApiProj/_git/api-app",
+                    "pr": {
+                        "provider": "azure-devops",
+                        "api_base": "https://dev.azure.com/api-org",
+                    },
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    cfg_global_override = resolve_repo_config(
+        "ApiProj/api-app", project="ado-api-override", cwd=empty_cwd, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_global_override.api_base == "https://dev.azure.com/api-org"
+    assert cfg_global_override.token_env == "GLOBAL_API_ORG_PAT"
 
 
