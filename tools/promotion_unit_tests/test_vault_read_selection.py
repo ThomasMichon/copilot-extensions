@@ -21,6 +21,7 @@ caller = importlib.import_module(f"{PACKAGE}.read_client")
 transport = importlib.import_module(f"{PACKAGE}.command_transport")
 selection = importlib.import_module(f"{PACKAGE}.cache_warm_selection")
 invocation = importlib.import_module(f"{PACKAGE}.invocation")
+OWNER_CHECK = {"state": "verified", "context": "windows-interactive", "primary_at_start": "readable"}
 
 
 def production_functions(name: str, functions: set[str], namespace: dict[str, Any]) -> None:
@@ -62,12 +63,14 @@ def peer(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     )
     cli = ModuleType(f"{PACKAGE}.cli")
     cache = ModuleType(f"{PACKAGE}.cache")
+    serving_context = ModuleType(f"{PACKAGE}.serving_context")
+    production_functions("serving_context", {"verified_windows_owner"}, serving_context.__dict__)
     persistent = SimpleNamespace(
         enabled=False, get=lambda *_a, **_kw: None,
         put=lambda *args, **_kw: state.writes.append(args) or True,
     )
     cache.__dict__["get_cache"] = lambda: persistent
-    for module in (config, cli, cache):
+    for module in (config, cli, cache, serving_context):
         monkeypatch.setitem(sys.modules, module.__name__, module)
         monkeypatch.setattr(package, module.__name__.rsplit(".", 1)[-1], module, raising=False)
 
@@ -82,6 +85,7 @@ def peer(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         if request["action"] == "ping":
             return {
                 "ok": True, "accepting_work": state.ready,
+                "serving_context": OWNER_CHECK,
                 "cache_warm_selection_versions": state.versions,
                 "cache_warm_read_selection_versions": state.read_versions,
                 **({"cache_warm_read_selection_actions": state.actions}
@@ -123,7 +127,7 @@ def peer(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         boundary, request, timeout, **options,
     )
     cli.__dict__.update(
-        IS_WSL=False, config=config, time=SimpleNamespace(
+        IS_WSL=False, IS_WINDOWS=True, config=config, time=SimpleNamespace(
             sleep=lambda _delay: setattr(state, "ready", True),
         ),
         start_service=lambda *_a: pytest.fail("unexpected activation"),

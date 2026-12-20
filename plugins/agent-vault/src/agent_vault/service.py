@@ -1079,10 +1079,10 @@ async def handle_client(
 
 
 async def run_server(service: VaultService, tcp_port: int | None = None) -> None:
-    from .serving_context import verify
-
-    service._serving_context = verify()
     with admit_daemon_instance("agent-vault", source=__file__, purpose="production") as custody:
+        from .serving_context import verify
+
+        service._serving_context = verify()
         service._instance_registry_root = custody.receipt.registry_root
         servers: list[asyncio.Server] = []
         pipe_servers: list[PipeServer] = []
@@ -1270,10 +1270,10 @@ def _run_resident(
     password_ttl: int | None = None,
 ) -> None:
     """Admit the actual resident before initialization and retain it through shutdown."""
-    from .serving_context import verify
-
-    verify()
     with admit_daemon_instance("agent-vault", source=__file__, purpose="production"):
+        from .serving_context import verify
+
+        verify()
         service = _prepare_service(
             args, handoff_payload=handoff_payload, handoff_consumed=handoff_consumed,
             password_ttl=password_ttl,
