@@ -205,11 +205,10 @@ def test_native_tls_refuses_unprojected_certificate_directory(tmp_path: Path) ->
 def test_native_tls_accepts_uv_0_14_certificate_settings_and_refuses_other_stores() -> None:
     from installer_native_feed import NativeFeedError, _certificate_settings, _tls
 
-    raw = CERTIFICATE.read_text(encoding="ascii")
-    end_marker = "-----END CERTIFICATE-----"
-    pem = raw[raw.index("-----BEGIN CERTIFICATE-----"):raw.index(end_marker) + len(end_marker)]
-    cert_der_hex = ssl.PEM_cert_to_DER_cert(pem).hex()
-    custom_some = f"Some(Certificates([CertificateDer(0x{cert_der_hex}),]))"
+    selected = ssl.create_default_context(cafile=str(CERTIFICATE)).get_ca_certs(binary_form=True)
+    custom_some = "Some(Certificates([" + "".join(
+        "CertificateDer(0x" + value.hex() + ")," for value in selected
+    ) + "]))"
     assert _certificate_settings({
         "certificates": "CertificateSettings { custom: None, stores: System }",
     }) == (True, "None")
@@ -224,7 +223,8 @@ def test_native_tls_accepts_uv_0_14_certificate_settings_and_refuses_other_store
         },
         environment={}, deadline=time.monotonic() + 10,
     )
-    assert context.get_ca_certs()
+    assert set(selected).issubset(context.get_ca_certs(binary_form=True))
+    assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
 
     for store in ("Bundled", "SystemAndBundled"):
         with pytest.raises(AcquisitionUnavailable, match="certificate provider"):
