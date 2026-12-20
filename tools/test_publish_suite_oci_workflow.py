@@ -41,10 +41,18 @@ def test_publish_suite_oci_workflow_enforces_main_environment_and_immutability()
     assert "pull_request" not in events
     assert "pull_request_target" not in events
     assert "workflow_dispatch" in events
+    assert "skip_if_unchanged" in events["workflow_dispatch"]["inputs"]
     assert events["workflow_run"] == {
         "workflows": ["Validate and promote dev to main"],
         "types": ["completed"],
     }
+
+    vp_doc = yaml.safe_load(
+        (REPO_ROOT / ".github" / "workflows" / "validate-and-promote.yml").read_text(encoding="utf-8")
+    )
+    oci_dispatch_job = vp_doc["jobs"]["dispatch-suite-oci-release"]
+    assert oci_dispatch_job["continue-on-error"] is True
+    assert oci_dispatch_job["permissions"] == {"contents": "read", "actions": "write"}
     assert events["push"]["branches"] == ["main"]
     push_paths = set(events["push"]["paths"])
     assert "worktree-manager/pyproject.toml" in push_paths

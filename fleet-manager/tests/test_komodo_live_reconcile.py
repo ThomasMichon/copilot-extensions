@@ -572,3 +572,13 @@ def test_reconcile_304_repairs_drift_enforces_auto_update_and_retries_failed_dep
         komodo_client=failing_client,
     )
     assert res_after_unlock["status"] == "unchanged_etag"
+
+
+def test_default_releases_url_and_byte_limit_fit_busy_release_feeds() -> None:
+    from fleet_manager.komodo_live_reconcile import (
+        _MAX_RELEASES_LIST_BYTES,
+        DEFAULT_RELEASES_URL,
+    )
+
+    assert DEFAULT_RELEASES_URL.endswith("/releases?per_page=20")
+    assert _MAX_RELEASES_LIST_BYTES == 16 * 1024 * 1024

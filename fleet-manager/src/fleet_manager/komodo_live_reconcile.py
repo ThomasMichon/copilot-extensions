@@ -36,7 +36,7 @@ from .suite_release import (
 RECONCILE_STATE_SCHEMA = "fleet-manager.komodo-live-reconcile-state"
 RECONCILE_STATE_VERSION = 1
 DEFAULT_RELEASES_URL = (
-    "https://api.github.com/repos/ThomasMichon/copilot-extensions/releases?per_page=100"
+    "https://api.github.com/repos/ThomasMichon/copilot-extensions/releases?per_page=20"
 )
 DEFAULT_KOMODO_URL = "http://127.0.0.1:9120"
 DEFAULT_ADMIN_USERNAME_SECRET = "fleet-komodo-admin-username"
@@ -48,7 +48,7 @@ DEFAULT_SERVICE_MAP: tuple[tuple[str, str], ...] = (
     ("services/pr", "fleet-pull-requests"),
 )
 
-_MAX_RELEASES_LIST_BYTES = 4 * 1024 * 1024
+_MAX_RELEASES_LIST_BYTES = 16 * 1024 * 1024
 _SYSTEMD_INTERVAL_RE = re.compile(r"^[1-9][0-9]{0,5}(?:s|m|h|d)\Z")
 _SECRET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,62}\Z")
 _REL_SERVICE_REF_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\Z")
