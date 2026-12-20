@@ -291,6 +291,7 @@ class GitHubProtocolDriver:
                 else ""
             ),
             "mergeable": str(pr.get("mergeable") or ""),
+            "mergeStateStatus": str(pr.get("mergeStateStatus") or ""),
             "reviewDecision": str(pr.get("reviewDecision") or ""),
             "headRefName": str(pr.get("headRefName") or ""),
             "baseRefName": str(pr.get("baseRefName") or ""),

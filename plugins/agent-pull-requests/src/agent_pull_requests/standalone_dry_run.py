@@ -260,6 +260,7 @@ def execute_merge_dry_run(
     unmet_policies: list[dict[str, str]] = []
     policies_checked = False
     review_decision = str(pr_status.get("reviewDecision") or "")
+    merge_state_status = str(pr_status.get("mergeStateStatus") or "").strip().upper()
     if eligible and immediate_merge:
         if checks_head and head_sha and checks_head.casefold() != head_sha.casefold():
             eligible = False
@@ -273,6 +274,16 @@ def execute_merge_dry_run(
         elif config.protocol == "github" and review_decision.strip().upper() == "REVIEW_REQUIRED":
             eligible = False
             ineligible_reason = "GitHub branch protection requires review approval (REVIEW_REQUIRED)"
+        elif (
+            config.protocol == "github"
+            and merge_state_status
+            and merge_state_status not in {"CLEAN", "HAS_HOOKS", "UNSTABLE"}
+        ):
+            eligible = False
+            ineligible_reason = (
+                f"GitHub merge state is {merge_state_status} "
+                "(required checks, branch freshness, or branch protection not satisfied)"
+            )
         elif mergeable.strip().upper() != "MERGEABLE":
             eligible = False
             ineligible_reason = (

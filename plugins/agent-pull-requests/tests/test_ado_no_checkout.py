@@ -1142,6 +1142,25 @@ def test_dry_run_no_open_skips_provider_auth_gitea_no_label_and_github_unknown_m
     revreq_out = json.loads(capsys.readouterr().out)
     assert revreq_out["ok"] is False and "REVIEW_REQUIRED" in revreq_out["error"]
 
+    class _BlockedMergeStateDriver(_ExpectedChecksDriver):
+        def get_status(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+            return {
+                "repo": repo, "number": number, "state": "OPEN", "isDraft": False,
+                "mergeable": "MERGEABLE", "mergeStateStatus": "BLOCKED",
+                "reviewDecision": "APPROVED", "headRefOid": "c" * 40,
+            }
+
+        def get_checks(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+            return {"state": "success", "head_sha": "c" * 40, "checks": []}
+
+    monkeypatch.setitem(protocol_drivers._DRIVERS, "github", _BlockedMergeStateDriver())
+    rc_blocked = cli.main([
+        "merge", "--repo", "octo/demo", "--number", "7", "--now", "--dry-run", "--json",
+    ])
+    assert rc_blocked == 2
+    blocked_out = json.loads(capsys.readouterr().out)
+    assert blocked_out["ok"] is False and "GitHub merge state is BLOCKED" in blocked_out["error"]
+
     class _MissingAdoShaDriver:
         protocol = "azure-devops"
 
