@@ -62,6 +62,7 @@ def _create_stale_ref_lock(anchor: Path, remote: str, branch: str, *, age_second
 
 def _push_upstream_commits(remote_dir: Path, scratch: Path, branch: str, commits: list[tuple[str, str, str]]) -> str:
     """Advance *branch* on *remote_dir* via a separate clone so anchor stays stale."""
+    scratch.mkdir(parents=True, exist_ok=True)
     clone = scratch / "upstream-pusher"
     if not clone.exists():
         _git("clone", "-q", str(remote_dir), str(clone), cwd=scratch)
@@ -78,6 +79,7 @@ def _push_upstream_commits(remote_dir: Path, scratch: Path, branch: str, commits
 
 def _squash_merge_remote_only(remote_dir: Path, scratch: Path, feature: str, target_branch: str) -> str:
     """Squash-merge *feature* into *target_branch* via a separate clone so anchor stays stale."""
+    scratch.mkdir(parents=True, exist_ok=True)
     clone = scratch / "remote-merger"
     _git("clone", "-q", str(remote_dir), str(clone), cwd=scratch)
     _git("config", "user.name", "Merger", cwd=clone)
@@ -158,19 +160,85 @@ class TestGitFetchRefLockHelpers:
         assert info.exists is True
         assert Path(info.path).resolve() == real_lock.resolve()
 
-    def test_fetch_branch_head_sha_rejects_unmatched_fetch_head(
+    def test_inspect_ref_lock_ignores_stderr_lock_path_outside_common_dir(self, tmp_path: Path) -> None:
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        _git("init", "-q", "-b", "dev", cwd=repo)
+        outside = tmp_path / "unrelated.lock"
+        outside.write_text("", encoding="utf-8")
+
+        # Without any in-repo lock, an external stderr lock path must never be reported.
+        exc = git_ops.GitError(
+            ["git", "fetch", "origin"], 1,
+            f"error: cannot lock ref 'refs/remotes/origin/dev': Unable to create '{outside}': File exists.",
+        )
+        info_absent = git_fetch.inspect_ref_lock(exc, cwd=repo, remote="origin", branch="dev")
+        assert info_absent.exists is False
+        assert str(outside) not in info_absent.path
+
+        # When the real in-repo lock also exists, return it instead of the unrelated external file.
+        real_lock = _create_stale_ref_lock(repo, "origin", "dev", age_seconds=120)
+        info_present = git_fetch.inspect_ref_lock(exc, cwd=repo, remote="origin", branch="dev")
+        assert info_present.exists is True
+        assert Path(info_present.path).resolve() == real_lock.resolve()
+
+    def test_fetch_branch_head_sha_isolates_interleaved_fetch_from_other_remote(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        origin = tmp_path / "origin.git"
+        other = tmp_path / "other.git"
+        _git("init", "-q", "--bare", "-b", "dev", str(origin), cwd=tmp_path)
+        _git("init", "-q", "--bare", "-b", "dev", str(other), cwd=tmp_path)
+
+        anchor = tmp_path / "anchor"
+        _git("clone", "-q", str(origin), str(anchor), cwd=tmp_path)
+        _git("config", "user.name", "Test", cwd=anchor)
+        _git("config", "user.email", "test@example.com", cwd=anchor)
+        (anchor / "a.txt").write_text("v1\n", encoding="utf-8")
+        _git("add", "a.txt", cwd=anchor)
+        _git("commit", "-q", "-m", "init", cwd=anchor)
+        _git("push", "-q", "origin", "dev", cwd=anchor)
+        _git("remote", "add", "other", str(other), cwd=anchor)
+        _git("push", "-q", "other", "dev", cwd=anchor)
+
+        origin_tip = _push_upstream_commits(
+            origin, tmp_path / "push-origin", "dev",
+            [("origin.txt", "from origin\n", "origin update")],
+        )
+        other_tip = _push_upstream_commits(
+            other, tmp_path / "push-other", "dev",
+            [("other.txt", "from other\n", "other update")],
+        )
+        assert origin_tip != other_tip
+        _create_stale_ref_lock(anchor, "origin", "dev", age_seconds=600)
+
+        real_fetch_refspecs = git_fetch._fetch_refspecs
+
+        def interleaved_fetch(remote: str, *, cwd: str | Path, refspec: tuple[str, ...], **kwargs: object) -> None:
+            real_fetch_refspecs(remote, cwd=cwd, refspec=refspec, **kwargs)  # type: ignore[arg-type]
+            # Simulate a concurrent fetch from a DIFFERENT remote with the same branch name
+            # overwriting FETCH_HEAD immediately before our caller reads its fetched commit.
+            _git("fetch", "-q", "--no-tags", "--refmap=", "other", "refs/heads/dev", cwd=Path(cwd))
+            assert _git("rev-parse", "FETCH_HEAD", cwd=Path(cwd)) == other_tip
+
+        monkeypatch.setattr(git_fetch, "_fetch_refspecs", interleaved_fetch)
+
+        resolved = git_fetch.fetch_branch_head_sha("origin", "dev", cwd=anchor)
+        assert resolved == origin_tip
+        assert resolved != other_tip
+        # Temporary invocation ref must be cleaned up.
+        leftover = _git("for-each-ref", "refs/agent-worktrees/fetch-head/", cwd=anchor)
+        assert leftover == ""
+
+    def test_fetch_branch_head_sha_fails_closed_when_temp_ref_unresolvable(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         repo = tmp_path / "repo"
         repo.mkdir()
         _git("init", "-q", "-b", "dev", cwd=repo)
-        (repo / ".git" / "FETCH_HEAD").write_text(
-            f"{'a' * 40}\t\tbranch 'other' of https://example.com/repo\n",
-            encoding="utf-8",
-        )
         monkeypatch.setattr(git_fetch, "_fetch_refspecs", lambda *a, **k: None)
 
-        with pytest.raises(git_ops.GitError, match="did not contain a unique entry"):
+        with pytest.raises(git_ops.GitError, match="could not be verified locally"):
             git_fetch.fetch_branch_head_sha("origin", "dev", cwd=repo)
 
 
@@ -409,3 +477,116 @@ class TestFinalizeStaleRefLock(PRWorkflowSetup):
         captured = capsys.readouterr()
         assert ok is False
         assert "failed to fetch" in (captured.out + captured.err)
+
+    def test_finalize_succeeds_on_default_branch_when_deleted_non_default_pr_base_fails_fetch(
+        self, published_pr_repo: _PRRepoFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        config, wid, _wt_path, remote_dir = published_pr_repo
+        anchor = Path(config.default_repo.anchor)
+        feature = "feature/add-feature-aaaa"
+        # PR's work is on origin/master, while the provider still reports a now-deleted non-default base.
+        _squash_merge_remote_only(remote_dir, tmp_path, feature, "master")
+
+        rec = tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml")
+        assert rec.pr is not None
+        rec.pr.state = "merged"
+        tracking.save_record(rec)
+
+        _create_stale_ref_lock(anchor, "origin", "master", age_seconds=300)
+        monkeypatch.setattr(
+            finalize_landing, "pr_base",
+            lambda _r, repo: finalize_landing.remote_ref(repo, "deleted-base"),
+        )
+        monkeypatch.setattr(finalize, "_has_live_session", lambda _rec: True)
+
+        assert finalize.validate_and_finalize(wid, config) is True
+        assert tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml").status == "finalized"
+
+    def test_finalize_does_not_trust_stale_non_default_pr_base_when_fetch_fails(
+        self, published_pr_repo: _PRRepoFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        config, wid, wt_path, remote_dir = published_pr_repo
+        anchor = Path(config.default_repo.anchor)
+        feature = "feature/add-feature-aaaa"
+        # Create a stale local tracking ref for a deleted non-default base that contains the feature,
+        # while origin/master does NOT contain it and the remote base branch is gone.
+        feature_sha = _git("rev-parse", feature, cwd=wt_path)
+        _git("update-ref", "refs/remotes/origin/deleted-base", feature_sha, cwd=anchor)
+        _push_upstream_commits(
+            remote_dir, tmp_path / "advance-master", "master",
+            [("unrelated.txt", "unrelated\n", "unrelated master commit")],
+        )
+
+        rec = tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml")
+        assert rec.pr is not None
+        rec.pr.state = "merged"
+        # Add an extra commit on the worktree beyond merged head that only matches stale deleted-base.
+        (wt_path / "only-stale.txt").write_text("unmerged\n", encoding="utf-8")
+        _git("add", "only-stale.txt", cwd=wt_path)
+        _git("commit", "-q", "-m", "only on stale ref", cwd=wt_path)
+        stale_extra_sha = _git("rev-parse", "HEAD", cwd=wt_path)
+        _git("update-ref", "refs/remotes/origin/deleted-base", stale_extra_sha, cwd=anchor)
+        tracking.save_record(rec)
+
+        _create_stale_ref_lock(anchor, "origin", "master", age_seconds=300)
+        monkeypatch.setattr(
+            finalize_landing, "pr_base",
+            lambda _r, repo: finalize_landing.remote_ref(repo, "deleted-base"),
+        )
+        monkeypatch.setattr(finalize, "_has_live_session", lambda _rec: True)
+
+        assert finalize.validate_and_finalize(wid, config) is False
+        assert tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml").status != "finalized"
+
+    def test_finalize_preserves_cross_base_reset_evidence_during_lock_fallback(
+        self, published_pr_repo: _PRRepoFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        config, wid, wt_path, remote_dir = published_pr_repo
+        anchor = Path(config.default_repo.anchor)
+        feature = "feature/add-feature-aaaa"
+        # Set up a second branch 'dev' on origin, create worktree branch from origin/dev,
+        # merge PR into dev, reset worktree onto a published origin/master tip, then rewrite
+        # origin/master so that old published tip is only proven via refs/remotes/origin/master's reflog.
+        _git("push", "-q", "origin", "master:refs/heads/dev", cwd=anchor)
+        _git("fetch", "-q", "origin", cwd=anchor)
+        old_master_tip = _push_upstream_commits(
+            remote_dir, tmp_path / "master-v1", "master",
+            [("old_master.txt", "published then rewritten\n", "old published master tip")],
+        )
+        _git("fetch", "-q", "origin", cwd=anchor)
+        assert _git("rev-parse", "refs/remotes/origin/master", cwd=anchor) == old_master_tip
+
+        _squash_merge_remote_only(remote_dir, tmp_path / "merge-dev", feature, "dev")
+        # Rewrite origin/master history so old_master_tip is no longer an ancestor of new origin/master.
+        rewriter = tmp_path / "rewriter"
+        _git("clone", "-q", str(remote_dir), str(rewriter), cwd=tmp_path)
+        _git("config", "user.name", "Rewriter", cwd=rewriter)
+        _git("config", "user.email", "rewriter@example.com", cwd=rewriter)
+        _git("checkout", "-q", "master", cwd=rewriter)
+        _git("reset", "--hard", "HEAD~1", cwd=rewriter)
+        (rewriter / "rewritten.txt").write_text("rewritten master\n", encoding="utf-8")
+        _git("add", "rewritten.txt", cwd=rewriter)
+        _git("commit", "-q", "-m", "rewritten master history", cwd=rewriter)
+        _git("push", "-q", "--force", "origin", "master", cwd=rewriter)
+
+        # Recreate the worktree branch from origin/dev, then reset it to the previously published origin/master tip.
+        wt_branch = f"worktree/{wid}"
+        _git("checkout", "-q", "--detach", cwd=wt_path)
+        _git("branch", "-D", wt_branch, cwd=wt_path)
+        _git("checkout", "-q", "-b", wt_branch, "origin/dev", cwd=wt_path)
+        _git("reset", "--hard", old_master_tip, cwd=wt_path)
+
+        rec = tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml")
+        assert rec.pr is not None
+        rec.pr.state = "merged"
+        tracking.save_record(rec)
+
+        _create_stale_ref_lock(anchor, "origin", "master", age_seconds=300)
+        monkeypatch.setattr(
+            finalize_landing, "pr_base",
+            lambda _r, repo: finalize_landing.remote_ref(repo, "dev"),
+        )
+        monkeypatch.setattr(finalize, "_has_live_session", lambda _rec: True)
+
+        assert finalize.validate_and_finalize(wid, config) is True
+        assert tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml").status == "finalized"

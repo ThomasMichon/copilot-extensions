@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+import secrets
 import subprocess
 import time
 from contextlib import nullcontext
@@ -119,11 +121,14 @@ def inspect_ref_lock(
     )
     path_match = _UNABLE_TO_CREATE_LOCK_RE.search(stderr)
     candidates: list[Path] = []
-    if path_match:
-        raw_path = Path(path_match.group(1))
-        candidates.append(raw_path if raw_path.is_absolute() else (Path(cwd) / raw_path))
     common_dir = _resolve_git_path("--git-common-dir", cwd=cwd)
     if common_dir is not None:
+        if path_match:
+            raw_path = Path(path_match.group(1))
+            resolved_candidate = raw_path if raw_path.is_absolute() else (Path(cwd) / raw_path)
+            under = _safe_under(common_dir, str(resolved_candidate))
+            if under is not None:
+                candidates.append(under)
         if ref:
             under = _safe_under(common_dir, f"{ref}.lock")
             if under is not None:
@@ -181,6 +186,35 @@ def format_ref_lock_diagnostic(
     return " ".join(parts)
 
 
+_TEMP_FETCH_REF_PREFIX = "refs/agent-worktrees/fetch-head/"
+
+
+def _cleanup_temp_fetch_ref(
+    temp_ref: str, *, cwd: str | Path, isolated_repository: bool = False,
+) -> None:
+    from . import git_ops
+
+    deleted = git_ops.git(
+        "update-ref", "-d", "--no-deref", temp_ref,
+        cwd=cwd, check=False, isolated_repository=isolated_repository,
+    )
+    if deleted.returncode == 0:
+        return
+    # When packed-refs.lock blocks update-ref -d, remove only our own loose temp ref file.
+    common_dir = _resolve_git_path(
+        "--git-common-dir", cwd=cwd, isolated_repository=isolated_repository,
+    )
+    if common_dir is None:
+        return
+    loose = _safe_under(common_dir, temp_ref)
+    if loose is None:
+        return
+    try:
+        loose.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def fetch_branch_head_sha(
     remote: str,
     branch: str,
@@ -190,73 +224,46 @@ def fetch_branch_head_sha(
     isolated_repository: bool = False,
     no_hooks: bool = False,
 ) -> str:
-    """Fetch *branch* from *remote* into ``FETCH_HEAD`` without touching ``refs/remotes/*``.
+    """Fetch *branch* from *remote* into an invocation-owned temporary ref outside ``refs/remotes/*``.
 
-    Uses ``--no-tags --refmap=`` so a stale ``refs/remotes/<remote>/<branch>.lock``
-    cannot block reading the remote branch's current tip. Verifies that
-    ``FETCH_HEAD`` unambiguously names ``branch '<branch>'`` and resolves to a
-    valid commit object in the local store.
+    Uses ``--no-tags --refmap=`` with an explicit per-invocation destination ref
+    so neither a stale ``refs/remotes/<remote>/<branch>.lock`` nor a concurrent
+    fetch overwriting ``FETCH_HEAD`` (even from another remote with the same
+    branch name) can corrupt the resolved commit SHA. Cleans up the temporary
+    ref before returning.
     """
     from . import git_ops
 
     clean_branch = branch.removeprefix("refs/heads/").strip()
     if not clean_branch:
-        raise GitError(["git", "fetch", remote], 1, "cannot fetch FETCH_HEAD for an empty branch name")
-    refspec = f"refs/heads/{clean_branch}"
-    _fetch_refspecs(
-        remote,
-        cwd=cwd,
-        refspec=(refspec,),
-        timeout=timeout,
-        isolated_repository=isolated_repository,
-        no_hooks=no_hooks,
-        ignore_refmaps=True,
-        no_tags=True,
-    )
-    git_dir = _resolve_git_path("--git-dir", cwd=cwd, isolated_repository=isolated_repository)
-    if git_dir is None:
-        raise GitError(["git", "rev-parse", "--git-dir"], 1, "could not resolve git-dir to verify FETCH_HEAD")
-    fetch_head_path = git_dir / "FETCH_HEAD"
+        raise GitError(["git", "fetch", remote], 1, "cannot fetch branch head for an empty branch name")
+    temp_ref = f"{_TEMP_FETCH_REF_PREFIX}{os.getpid()}-{secrets.token_hex(8)}"
+    refspec = f"+refs/heads/{clean_branch}:{temp_ref}"
     try:
-        content = fetch_head_path.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        raise GitError(
-            ["git", "fetch", remote, "--no-tags", "--refmap=", refspec], 1,
-            f"could not read FETCH_HEAD at '{fetch_head_path}': {exc}",
-        ) from exc
-
-    expected_prefix = f"branch '{clean_branch}' of "
-    matches: set[str] = set()
-    for line in content.splitlines():
-        parts = line.split("\t", 2)
-        if len(parts) != 3:
-            continue
-        sha = parts[0].strip()
-        desc = parts[2]
-        if desc.startswith(expected_prefix) and _HEX_SHA_RE.fullmatch(sha):
-            matches.add(sha)
-
-    if len(matches) != 1:
-        detail = (
-            f"FETCH_HEAD did not contain a unique entry for branch '{clean_branch}'"
-            if not matches
-            else f"FETCH_HEAD contained multiple conflicting entries for branch '{clean_branch}'"
+        _fetch_refspecs(
+            remote,
+            cwd=cwd,
+            refspec=(refspec,),
+            timeout=timeout,
+            isolated_repository=isolated_repository,
+            no_hooks=no_hooks,
+            ignore_refmaps=True,
+            no_tags=True,
         )
-        raise GitError(["git", "fetch", remote, "--no-tags", "--refmap=", refspec], 1, detail)
-
-    sha = next(iter(matches))
-    verified = git_ops.git(
-        "rev-parse", "--verify", "--end-of-options", f"{sha}^{{commit}}",
-        cwd=cwd, check=False, isolated_repository=isolated_repository,
-    )
-    resolved = (verified.stdout or "").strip() if verified.returncode == 0 else ""
-    if resolved != sha:
-        raise GitError(
-            ["git", "rev-parse", "--verify", f"{sha}^{{commit}}"],
-            verified.returncode or 1,
-            f"FETCH_HEAD commit '{sha}' for '{clean_branch}' could not be verified locally",
+        verified = git_ops.git(
+            "rev-parse", "--verify", "--end-of-options", f"{temp_ref}^{{commit}}",
+            cwd=cwd, check=False, isolated_repository=isolated_repository,
         )
-    return sha
+        resolved = (verified.stdout or "").strip() if verified.returncode == 0 else ""
+        if not resolved or _HEX_SHA_RE.fullmatch(resolved) is None:
+            raise GitError(
+                ["git", "rev-parse", "--verify", f"{temp_ref}^{{commit}}"],
+                verified.returncode or 1,
+                f"fetched commit for '{remote}/{clean_branch}' could not be verified locally",
+            )
+        return resolved
+    finally:
+        _cleanup_temp_fetch_ref(temp_ref, cwd=cwd, isolated_repository=isolated_repository)
 
 
 def fetch_upstream_or_fetch_head(

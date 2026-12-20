@@ -17,7 +17,13 @@ from __future__ import annotations
 from typing import Any, cast
 
 from . import git_fetch, git_ops, output, tracking_session_registry
-from .finalize_ref import Landing, creation_point, landing, report_history_snapshot
+from .finalize_ref import (
+    Landing,
+    creation_point,
+    landing,
+    report_history_snapshot,
+    symbolic_base_aliases,
+)
 
 
 def resolve_finalize_fetch(
@@ -66,17 +72,16 @@ def resolve_finalize_fetch(
                     repo.remote, other_branch, cwd=fallback_cwd,
                 )
             except git_ops.GitError as exc:
-                info = fetched.ref_lock or git_fetch.RefLockInfo(ref=other_ref)
-                output.err(
-                    git_fetch.format_ref_lock_diagnostic(
-                        info,
-                        remote=repo.remote,
-                        branch=other_branch,
-                        operation="finalize",
-                        fallback_error=str(exc),
-                    )
+                # Never abort default-branch containment when a non-default PR base
+                # (e.g. a deleted release/feature base branch) cannot be fetched,
+                # and never fall back to the stale local tracking ref: map it to ""
+                # so landing checks only consult verified bases.
+                overrides[other_ref] = ""
+                output.warn(
+                    f"finalize: could not fetch non-default PR base '{repo.remote}/{other_branch}' "
+                    f"during ref-lock fallback ({exc}); verifying against verified "
+                    f"'{repo.remote}/{repo.default_branch}' only."
                 )
-                return None, {}, False
     return fetched.upstream_ref, overrides, True
 
 
@@ -137,7 +142,7 @@ def pr_content_landed(
     branch doesn't already hold the work, and each tracked PR is read from it at
     most once per call."""
     from . import finalize_open_pr_gate as fopg
-    with fopg.one_read_per_pr():
+    with fopg.one_read_per_pr(), symbolic_base_aliases(upstream_overrides or {}):
         return _pr_content_landed(
             record, repo, content_ref, cwd=cwd, upstream_overrides=upstream_overrides,
         )
