@@ -755,7 +755,7 @@ def execute_gate(
         return json.dumps(api_handler(argv[2]))
 
     environ = {
-        "RESULTS": json.dumps(results), "METADATA_ONLY": "false",
+        "RESULTS": json.dumps(results), "METADATA_EDIT": "false",
         "GITHUB_RUN_ID": "100", "GITHUB_RUN_ATTEMPT": attempt,
         **(env or {}),
     }
@@ -896,7 +896,7 @@ def test_actual_aggregate_rejects_unsuccessful_upstream_jobs(
 
 def _metadata_env() -> dict[str, str]:
     return {
-        "METADATA_ONLY": "true", "REPO": "owner/project", "PR_NUMBER": "42",
+        "METADATA_EDIT": "true", "REPO": "owner/project", "PR_NUMBER": "42",
         "HEAD_SHA": "a" * 40, "BASE_SHA": "c" * 40, "BASE_REF": "dev", "GITHUB_RUN_ID": "200",
     }
 
@@ -922,7 +922,10 @@ def _job_set(checks: str, units: str, gate: str) -> dict[str, Any]:
     ]}
 
 
-def test_metadata_gate_waits_past_480s_caches_metadata_runs_and_paginates(tmp_path: Path) -> None:
+@pytest.mark.parametrize("attempt", ["1", "2"], ids=["initial-edit", "failed-job-retry"])
+def test_metadata_gate_waits_past_480s_caches_metadata_runs_and_paginates(
+    tmp_path: Path, attempt: str,
+) -> None:
     poll, job_reads = [0], {"198": 0, "199": 0}
 
     def api(path: str) -> Any:
@@ -953,9 +956,24 @@ def test_metadata_gate_waits_past_480s_caches_metadata_runs_and_paginates(tmp_pa
     with pytest.raises(SystemExit) as exited:
         execute_gate(
             tmp_path, {"checks": {"result": "skipped"}, "unit-tests": {"result": "skipped"}},
-            env=_metadata_env(), api_handler=api,
+            attempt=attempt, env=_metadata_env(), api_handler=api,
         )
     assert exited.value.code == 0 and poll[0] == 35 and job_reads == {"198": 1, "199": 0}
+
+
+def test_full_metadata_ci_retry_checks_executable_results_without_reuse(tmp_path: Path) -> None:
+    execute_gate(tmp_path, {
+        "checks": {"result": "success"},
+        "unit-tests": {"result": "success", "outputs": {"run": "false", "result": "skipped"}},
+    }, attempt="2", env=_metadata_env())
+
+
+def test_metadata_retry_cannot_reuse_evidence_if_only_one_job_was_skipped(tmp_path: Path) -> None:
+    with pytest.raises(RuntimeError, match="source guard or unit-impact execution failed"):
+        execute_gate(tmp_path, {
+            "checks": {"result": "failure"},
+            "unit-tests": {"result": "skipped"},
+        }, attempt="2", env=_metadata_env())
 
 
 @pytest.mark.parametrize("scenario", [

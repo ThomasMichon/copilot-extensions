@@ -554,13 +554,26 @@ def refresh_registrations(root: Path, srcroot: Path, repository: str | None) -> 
                 continue
             try:
                 acquire_checkout(srcroot, anchor, repository_remote(remote)[1])
-            except DirtyCheckoutError:
+            except (DirtyCheckoutError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
                 if name == default:
                     raise
-                print(
-                    f"WARNING: skipping refresh of dirty secondary anchor {name}: {anchor}",
-                    file=sys.stderr,
-                )
+                if isinstance(exc, DirtyCheckoutError):
+                    print(
+                        f"WARNING: skipping refresh of dirty secondary anchor {name}: {anchor}",
+                        file=sys.stderr,
+                    )
+                elif isinstance(exc, subprocess.TimeoutExpired):
+                    print(
+                        f"WARNING: skipping refresh of secondary anchor {name} "
+                        f"(timed out after {exc.timeout:g}s): {anchor}",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        f"WARNING: skipping refresh of secondary anchor {name} "
+                        f"(git exited {exc.returncode}): {anchor}",
+                        file=sys.stderr,
+                    )
     return anchors[default]
 
 
