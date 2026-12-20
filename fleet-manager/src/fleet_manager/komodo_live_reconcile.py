@@ -625,10 +625,10 @@ def _fetch_verified_release(
         except (UnicodeError, json.JSONDecodeError):
             raise PlanError(f"release listing page {page} response is not valid JSON") from None
         selection = select_latest_suite_release(
-            releases_obj, tag_prefix=tag_prefix, etag=page1_etag
+            releases_obj, tag_prefix=tag_prefix, etag=None
         )
     if selection is None:
-        return "no_release", None, None, None, page1_etag, None
+        return "no_release", None, None, None, None, None
 
     rel_status, rel_bytes, _ = http_get(selection.release_asset_url, None)
     if rel_status != 200 or len(rel_bytes) > MAX_BYTES:
@@ -871,8 +871,29 @@ def reconcile_komodo_live(
         }
 
 
-from .komodo_reconcile_timer import (  # noqa: F401
+from .komodo_reconcile_timer import (
     ReconcileTimerSpec,
     render_reconcile_timer_units,
     write_reconcile_timer_units,
 )
+
+__all__ = [
+    "DEFAULT_ADMIN_PASSWORD_SECRET",
+    "DEFAULT_ADMIN_USERNAME_SECRET",
+    "DEFAULT_KOMODO_URL",
+    "DEFAULT_RELEASES_URL",
+    "DEFAULT_SERVICE_MAP",
+    "RECONCILE_STATE_SCHEMA",
+    "RECONCILE_STATE_VERSION",
+    "LiveKomodoClient",
+    "ReconcileTimerSpec",
+    "ReleaseSelection",
+    "default_http_get",
+    "parse_service_map",
+    "read_podman_secret",
+    "read_secret_file",
+    "reconcile_komodo_live",
+    "render_reconcile_timer_units",
+    "select_latest_suite_release",
+    "write_reconcile_timer_units",
+]

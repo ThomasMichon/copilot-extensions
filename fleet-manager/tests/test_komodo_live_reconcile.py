@@ -650,7 +650,8 @@ def test_default_releases_url_and_byte_limit_fit_busy_release_feeds(tmp_path: Pa
     assert res1["tag_name"] == "suite-oci-v2026.12.20-ffff2222"
     assert any("page=2" in url for url, _ in seen_calls)
 
-    # Subsequent poll sends page-1 ETag and returns 304 without fetching page 2.
+    # Because the release came from page 2, page-1's ETag is NOT persisted so later
+    # polls still recheck page 2+ if assets or releases change there while page 1 is static.
     seen_calls.clear()
     res2 = reconcile_komodo_live(
         pubkeys_path=pubkeys_path,
@@ -661,5 +662,6 @@ def test_default_releases_url_and_byte_limit_fit_busy_release_feeds(tmp_path: Pa
         http_get=paged_get,
         komodo_client=client,
     )
-    assert res2["status"] == "unchanged_etag"
-    assert seen_calls == [(DEFAULT_RELEASES_URL, '"page1-etag"')]
+    assert res2["status"] == "up_to_date"
+    assert seen_calls[0] == (DEFAULT_RELEASES_URL, None)
+    assert any("page=2" in url for url, _ in seen_calls)
