@@ -546,7 +546,8 @@ def _adopt_declared_primary(daemon: Any, args: Any, root: Path) -> None:
         ):
             return
         binding = cast(Callable[..., Any], MasterProfile)(
-            plan.profile, plan.profile_generation, daemon._self_update_argv, source_primary=True,
+            plan.profile, plan.profile_generation, daemon._self_update_argv,
+            source_primary=True, profile_values=plan.profile_values,
         )
     except (OSError, ValueError, RuntimeError, RegistrarError):
         # An unknown primary is not evidence that an unmarked custom role owns it.
@@ -562,10 +563,16 @@ def spawn_candidate(
     root: Path,
     version: str,
     profile_binding: Mapping[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> Any:
     from .procutil import spawn_dispatch_daemon
 
-    child_env = dict(os.environ, **profile_binding) if profile_binding is not None else None
+    if env is not None or profile_binding is not None:
+        child_env = dict(os.environ if env is None else env)
+        if profile_binding is not None:
+            child_env.update(profile_binding)
+    else:
+        child_env = None
     return spawn_dispatch_daemon(
         [str(python), "-m", "agent_dispatch", *argv, "--source-candidate", version],
         log_name="logs/supervisor-candidate.log",
@@ -843,13 +850,27 @@ def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -
 
             daemon._self_update_last_spawn = daemon.clock()
             try:
-                binding_env = (
-                    daemon._master_profile.environment()
-                    if getattr(daemon, "_master_profile", None) is not None else None
+                from .config import load_config
+                from .install_paths import successor_supervisor_environment
+                from .source_start import config_identity
+
+                master_profile = getattr(daemon, "_master_profile", None)
+                binding_env = master_profile.environment() if master_profile is not None else None
+                profile_values = (
+                    getattr(master_profile, "next_profile_values", None)
+                    if master_profile is not None else None
+                )
+                profile_name = master_profile.path.name if master_profile is not None else "supervisor.env"
+                child_env = successor_supervisor_environment(
+                    root,
+                    load_config_fn=load_config,
+                    config_identity_fn=config_identity,
+                    profile_values=profile_values,
+                    profile_name=profile_name,
                 )
                 child = spawn_candidate(
                     target, list(daemon._self_update_argv), root=root, version=version,
-                    profile_binding=binding_env,
+                    profile_binding=binding_env, env=child_env,
                 )
             except Exception as error:
                 if (

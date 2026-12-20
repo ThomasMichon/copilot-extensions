@@ -4,6 +4,7 @@ import argparse
 import os
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, NoReturn
 
 import pytest
@@ -657,6 +658,164 @@ def test_supervisor_plan_resolves_nondefault_env_from_supervisor_env(
     plan = source_start.supervisor_plan(tmp_path)
     assert isinstance(plan, source_start.SupervisorStartupPlan)
     assert plan.env == "staging"
+
+
+def test_source_start_derives_coordinator_identity_from_captured_snapshot(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_dispatch import config, coordinator_cli, install_paths, source_start
+
+    _sources(monkeypatch, declarations=[object()])
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    monkeypatch.delenv("AGENT_DISPATCH_HOST", raising=False)
+    monkeypatch.delenv("AGENT_DISPATCH_POOL_PUBLICATION", raising=False)
+
+    svc = tmp_path / "service.env"
+    svc.write_text(
+        "AGENT_DISPATCH_HOST=127.0.0.1\nAGENT_DISPATCH_POOL_PUBLICATION=0\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "supervisor.env").write_text("AGENT_DISPATCH_SUPERVISE_MODE=serve\n", encoding="utf-8")
+
+    real_capture = install_paths.capture_service_environment
+    snapshot_ids: dict[str, str] = {}
+
+    def capture_then_mutate(root: Path) -> dict[str, str]:
+        first = real_capture(root)
+        with install_paths.temporary_environment(first):
+            snapshot_ids["first"] = source_start.config_identity(config.load_config(), base_dir=root)
+        svc.write_text(
+            "AGENT_DISPATCH_HOST=127.0.0.2\nAGENT_DISPATCH_POOL_PUBLICATION=1\n",
+            encoding="utf-8",
+        )
+        return first
+
+    monkeypatch.setattr(install_paths, "capture_service_environment", capture_then_mutate)
+    monkeypatch.setattr(coordinator_cli, "_cmd_cutover", lambda *_a, **_kw: 0)
+
+    def fake_ensure(_root: Path, **_kwargs: Any) -> dict[str, object]:
+        snapshot_ids["supervisor"] = os.environ.get(install_paths.COORDINATOR_CONFIG_IDENTITY_ENV, "")
+        return {"status": "ready"}
+
+    monkeypatch.setattr(source_start, "ensure_supervisor", fake_ensure)
+
+    assert source_start.command(argparse.Namespace(json=True)) == 0
+    assert snapshot_ids["supervisor"] == snapshot_ids["first"]
+
+
+def test_successor_handoff_refreshes_changed_coordinator_config_identity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_dispatch import config, install_paths, source_start, supervisor_source
+    from tests.test_supervisor_source import VERSION, _incumbent
+
+    _sources(monkeypatch, declarations=[object()])
+    for var in (
+        "AGENT_DISPATCH_HOST", "AGENT_DISPATCH_DB", "AGENT_DISPATCH_TOKEN",
+        "AGENT_DISPATCH_POOL_PUBLICATION", "AGENT_DISPATCH_SHARED_URL",
+        install_paths.COORDINATOR_CONFIG_IDENTITY_ENV,
+        install_paths.SUPERVISOR_PROFILE_KEYS_ENV,
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    monkeypatch.setenv(install_paths.COORDINATOR_CONFIG_IDENTITY_ENV, "stale-old-identity")
+    monkeypatch.setenv("AGENT_DISPATCH_DB", str(tmp_path / "old.db"))
+
+    (tmp_path / "service.env").write_text(
+        "AGENT_DISPATCH_HOST=127.0.0.2\n"
+        f"AGENT_DISPATCH_DB={tmp_path / 'new.db'}\n"
+        "AGENT_DISPATCH_TOKEN=new-token\n"
+        "AGENT_DISPATCH_POOL_PUBLICATION=1\n"
+        "AGENT_DISPATCH_SHARED_URL=https://hub.example/agent-dispatch\n",
+        encoding="utf-8",
+    )
+    expected_env = install_paths.capture_service_environment(tmp_path)
+    with install_paths.temporary_environment(expected_env):
+        expected_id = source_start.config_identity(config.load_config(), base_dir=tmp_path)
+
+    daemon, *_ = _incumbent(tmp_path, monkeypatch)
+    captured_spawn: dict[str, Any] = {}
+
+    def fake_spawn(_py: Any, _argv: Any, **kwargs: Any) -> Any:
+        captured_spawn.update(kwargs)
+        return SimpleNamespace(pid=999, poll=lambda: None, instance_receipt=object())
+
+    monkeypatch.setattr(supervisor_source, "spawn_candidate", fake_spawn)
+    monkeypatch.setattr(supervisor_source, "read_prepared", lambda *_a, **_k: None)
+
+    assert supervisor_source.advance_handoff(daemon, tmp_path, VERSION, tmp_path / "py") is False
+    child_env = captured_spawn["env"]
+    assert child_env[install_paths.COORDINATOR_CONFIG_IDENTITY_ENV] == expected_id
+    assert child_env["AGENT_DISPATCH_DB"] == str(tmp_path / "new.db")
+    assert child_env["AGENT_DISPATCH_TOKEN"] == "new-token"
+    assert "AGENT_DISPATCH_POOL_PUBLICATION" not in child_env
+    assert "AGENT_DISPATCH_SHARED_URL" not in child_env
+
+
+def test_live_profile_handoff_applies_non_cli_supervisor_env_edit(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_dispatch import install_paths, source_start, supervisor_profile, supervisor_source
+    from tests.test_supervisor_source import VERSION, _incumbent
+
+    _sources(monkeypatch, declarations=[object()])
+    monkeypatch.delenv("AGENT_DISPATCH_CORE_V2", raising=False)
+    monkeypatch.delenv("AGENT_DISPATCH_EXTRA_FLAG", raising=False)
+
+    profile = tmp_path / "supervisor.env"
+    profile.write_text(
+        "AGENT_DISPATCH_SUPERVISE_MODE=serve\n"
+        "AGENT_DISPATCH_CORE_V2=0\n"
+        "AGENT_DISPATCH_EXTRA_FLAG=remove-me\n",
+        encoding="utf-8",
+    )
+    initial_plan = source_start.supervisor_plan(tmp_path)
+    assert isinstance(initial_plan, source_start.SupervisorStartupPlan)
+
+    incumbent_env = install_paths.capture_supervisor_environment(
+        tmp_path, profile_values=initial_plan.profile_values,
+    )
+    monkeypatch.setattr(os, "environ", dict(incumbent_env))
+
+    daemon, *_ = _incumbent(tmp_path, monkeypatch)
+    daemon.machine = initial_plan.machine
+    daemon.env = initial_plan.env
+    daemon._self_update_stale_target = lambda _r, _v: None
+    binding = supervisor_profile.MasterProfile(
+        profile, initial_plan.profile_generation, list(initial_plan.argv),
+        source_primary=True, profile_values=initial_plan.profile_values,
+    )
+    binding.configure(daemon)
+
+    # Edit only non-CLI env vars in supervisor.env (toggle CORE_V2 and drop EXTRA_FLAG).
+    profile.write_text(
+        "AGENT_DISPATCH_SUPERVISE_MODE=serve\n"
+        "AGENT_DISPATCH_CORE_V2=1\n",
+        encoding="utf-8",
+    )
+    slot_py = tmp_path / "versions" / VERSION / ".venv" / "bin" / "python"
+    slot_py.parent.mkdir(parents=True, exist_ok=True)
+    slot_py.write_text("", encoding="utf-8")
+    monkeypatch.setattr("agent_dispatch.self_update.read_current_version", lambda _r: VERSION)
+    monkeypatch.setattr("agent_dispatch.self_update.slot_python", lambda _r, _v: str(slot_py))
+
+    selected = daemon._self_update_stale_target(tmp_path, VERSION)
+    assert selected == str(slot_py)
+
+    captured_spawn: dict[str, Any] = {}
+
+    def fake_spawn(_py: Any, _argv: Any, **kwargs: Any) -> Any:
+        captured_spawn.update(kwargs)
+        return SimpleNamespace(pid=1001, poll=lambda: None, instance_receipt=object())
+
+    monkeypatch.setattr(supervisor_source, "spawn_candidate", fake_spawn)
+    monkeypatch.setattr(supervisor_source, "read_prepared", lambda *_a, **_k: None)
+
+    assert supervisor_source.advance_handoff(daemon, tmp_path, VERSION, selected) is False
+    child_env = captured_spawn["env"]
+    assert child_env["AGENT_DISPATCH_CORE_V2"] == "1"
+    assert "AGENT_DISPATCH_EXTRA_FLAG" not in child_env
+    assert captured_spawn["profile_binding"][supervisor_profile.GENERATION_ENV] == binding.next_generation
 
 
 def test_coordinator_config_identity_preserves_inherited_host_and_ignores_profile_pool_flag(

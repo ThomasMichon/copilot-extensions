@@ -739,7 +739,10 @@ def ensure_supervisor(
 
     master_profile = cast(Callable[..., MasterProfileBinding], MasterProfile)
     binding = (
-        master_profile(plan.profile, plan.profile_generation, argv, source_primary=True)
+        master_profile(
+            plan.profile, plan.profile_generation, argv,
+            source_primary=True, profile_values=plan.profile_values,
+        )
         if plan.profile is not None else None
     )
     effective_settings_for = cast(Callable[[argparse.Namespace], dict[str, Any]], effective_settings)
@@ -950,7 +953,9 @@ def command(args: argparse.Namespace) -> int:
     supervise = policy["start_supervisor"] and not deferred
     previous = dict(os.environ)
     captured = capture_service_environment(root)
-    coord_id = coordinator_config_identity(root, load_config_fn=load_config, config_identity_fn=config_identity, base=previous)
+    coord_id = coordinator_config_identity(
+        root, load_config_fn=load_config, config_identity_fn=config_identity, captured=captured,
+    )
     base_supervisor_env = capture_supervisor_environment(root, base=previous, service_env=captured, coordinator_identity=coord_id)
     plan: SupervisorStartupPlan | ClassicStartupPlan | None = None
     supervisor_env = base_supervisor_env

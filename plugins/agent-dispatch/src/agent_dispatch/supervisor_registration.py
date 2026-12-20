@@ -164,7 +164,11 @@ def _self_update_settings() -> tuple[bool, float, float]:
 
 
 def _spawn_self_update_successor(
-    python_path: Any, respawn_argv: list[str], *, profile_binding: Mapping[str, str] | None = None,
+    python_path: Any,
+    respawn_argv: list[str],
+    *,
+    profile_binding: Mapping[str, str] | None = None,
+    base_env: Mapping[str, str] | None = None,
 ) -> None:
     """Fire-and-forget spawn of a successor daemon from *python_path*.
 
@@ -198,8 +202,9 @@ def _spawn_self_update_successor(
     from .procutil import spawn_dispatch_daemon
 
     cmd = [python_path, "-m", "agent_dispatch", *respawn_argv]
+    source_env = os.environ if base_env is None else base_env
     env = {
-        k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "PYTHONHOME")
+        k: v for k, v in source_env.items() if k not in ("PYTHONPATH", "PYTHONHOME")
     }
     if profile_binding is not None:
         env.update(profile_binding)

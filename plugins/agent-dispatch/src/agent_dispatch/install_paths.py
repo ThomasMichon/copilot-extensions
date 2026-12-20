@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 import hashlib
 import os
@@ -260,19 +260,24 @@ def capture_service_environment(root: Path) -> dict[str, str]:
 
 _COORDINATOR_SHARED_KEYS = ("AGENT_DISPATCH_TOKEN", "AGENT_DISPATCH_DB")
 COORDINATOR_CONFIG_IDENTITY_ENV = "_AGENT_DISPATCH_COORDINATOR_CONFIG_IDENTITY"
+SUPERVISOR_PROFILE_KEYS_ENV = "_AGENT_DISPATCH_SUPERVISOR_PROFILE_KEYS"
 
 
-def _set_env_key(env: dict[str, str], key: str, value: str) -> None:
+def _del_env_key(env: dict[str, str], key: str) -> None:
     if os.name == "nt":
         upper = key.upper()
         for existing in [name for name in env if name.upper() == upper]:
             del env[existing]
-        env[upper] = value
     else:
-        env[key] = value
+        env.pop(key, None)
 
 
-def _get_env_key(env: dict[str, str], key: str) -> str | None:
+def _set_env_key(env: dict[str, str], key: str, value: str) -> None:
+    _del_env_key(env, key)
+    env[key.upper() if os.name == "nt" else key] = value
+
+
+def _get_env_key(env: Mapping[str, str], key: str) -> str | None:
     if os.name == "nt":
         upper = key.upper()
         for existing, value in env.items():
@@ -280,6 +285,19 @@ def _get_env_key(env: dict[str, str], key: str) -> str | None:
                 return value
         return None
     return env.get(key)
+
+
+def clean_supervisor_base(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Strip carried coordinator-identity and previously applied profile keys."""
+    cleaned = dict(os.environ if env is None else env)
+    prior_keys = _get_env_key(cleaned, SUPERVISOR_PROFILE_KEYS_ENV) or ""
+    for raw_key in prior_keys.split(","):
+        key = raw_key.strip()
+        if key:
+            _del_env_key(cleaned, key)
+    _del_env_key(cleaned, SUPERVISOR_PROFILE_KEYS_ENV)
+    _del_env_key(cleaned, COORDINATOR_CONFIG_IDENTITY_ENV)
+    return cleaned
 
 
 @contextmanager
@@ -302,13 +320,15 @@ def capture_supervisor_environment(
     *,
     profile_values: dict[str, str] | None = None,
     profile_name: str = "supervisor.env",
-    base: dict[str, str] | None = None,
+    base: Mapping[str, str] | None = None,
     service_env: dict[str, str] | None = None,
     coordinator_identity: str | None = None,
 ) -> dict[str, str]:
     """Build supervisor env from clean base + shared client pins + captured profile values."""
     original = dict(os.environ if base is None else base)
     effective = dict(original)
+    _del_env_key(effective, COORDINATOR_CONFIG_IDENTITY_ENV)
+    _del_env_key(effective, SUPERVISOR_PROFILE_KEYS_ENV)
     if service_env is not None:
         for shared_key in _COORDINATOR_SHARED_KEYS:
             value = _get_env_key(service_env, shared_key)
@@ -318,6 +338,8 @@ def capture_supervisor_environment(
     if profile_values is not None:
         for k, value in profile_values.items():
             _set_env_key(effective, k, _expand_service_env_value(value, effective))
+        if profile_values:
+            _set_env_key(effective, SUPERVISOR_PROFILE_KEYS_ENV, ",".join(sorted(profile_values)))
     if coordinator_identity:
         _set_env_key(effective, COORDINATOR_CONFIG_IDENTITY_ENV, coordinator_identity)
     return _validate_captured_root_pins(original, effective, root, source_name=profile_name)
@@ -328,18 +350,53 @@ def coordinator_config_identity(
     *,
     load_config_fn: Callable[[], Any],
     config_identity_fn: Callable[..., str],
-    base: dict[str, str] | None = None,
+    base: Mapping[str, str] | None = None,
+    captured: dict[str, str] | None = None,
 ) -> str:
     """Return the pre-profile coordinator config identity without supervisor leakage."""
+    if captured is not None:
+        with temporary_environment(captured):
+            return str(config_identity_fn(load_config_fn(), base_dir=root))
     if base is None:
-        carried = _get_env_key(dict(os.environ), COORDINATOR_CONFIG_IDENTITY_ENV)
+        carried = _get_env_key(os.environ, COORDINATOR_CONFIG_IDENTITY_ENV)
         if carried:
             return carried
-    source = dict(os.environ if base is None else base)
-    captured = coordinator_service_environment(source, root, strict=True)
-    captured = _validate_captured_root_pins(source, captured, root, source_name="service.env")
-    with temporary_environment(captured):
+    source = clean_supervisor_base(os.environ) if base is None else dict(base)
+    service_env = coordinator_service_environment(source, root, strict=True)
+    service_env = _validate_captured_root_pins(source, service_env, root, source_name="service.env")
+    with temporary_environment(service_env):
         return str(config_identity_fn(load_config_fn(), base_dir=root))
+
+
+def successor_supervisor_environment(
+    root: Path,
+    *,
+    load_config_fn: Callable[[], Any],
+    config_identity_fn: Callable[..., str],
+    profile_values: dict[str, str] | None = None,
+    profile_name: str = "supervisor.env",
+    base: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Refresh coordinator pins, config identity, and profile values for a successor."""
+    clean_base = clean_supervisor_base(base)
+    service_env = coordinator_service_environment(clean_base, root, strict=True)
+    service_env = _validate_captured_root_pins(
+        clean_base, service_env, root, source_name="service.env",
+    )
+    coord_id = coordinator_config_identity(
+        root,
+        load_config_fn=load_config_fn,
+        config_identity_fn=config_identity_fn,
+        captured=service_env,
+    )
+    return capture_supervisor_environment(
+        root,
+        profile_values=profile_values,
+        profile_name=profile_name,
+        base=clean_base,
+        service_env=service_env,
+        coordinator_identity=coord_id,
+    )
 
 
 def resolve_plan_supervisor_environment(

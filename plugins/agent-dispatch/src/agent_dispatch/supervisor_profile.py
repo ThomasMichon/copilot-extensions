@@ -13,7 +13,9 @@ OWNER_ENV = "AGENT_DISPATCH_SUPERVISOR_PROFILE_OWNER"
 
 
 class MasterProfile:
-    def __init__(self, path, generation, arguments=None, *, source_primary=False):
+    def __init__(
+        self, path, generation, arguments=None, *, source_primary=False, profile_values=None,
+    ):
         self.path = Path(path)
         self.generation = generation or hashlib.sha256(self.path.read_bytes()).hexdigest()
         if not self.path.is_absolute() or hashlib.sha256(self.path.read_bytes()).hexdigest() != self.generation:
@@ -22,6 +24,9 @@ class MasterProfile:
         self.arguments = list(sys.argv[1:] if arguments is None else arguments)
         self.identity = settings_identity(self.arguments)
         self.source_primary = source_primary
+        self.profile_values = dict(profile_values) if profile_values is not None else None
+        self.next_profile_values = dict(self.profile_values) if self.profile_values is not None else None
+        self._next_root: Path | None = None
 
     def environment(self):
         return {
@@ -49,6 +54,11 @@ class MasterProfile:
             content = self.path.read_bytes()
             generation = hashlib.sha256(content).hexdigest()
             arguments = list(self.arguments)
+            next_profile_values = (
+                dict(self.profile_values)
+                if self.profile_values is not None
+                else dict(_parse_env_file(self.path, strict=True, content=content))
+            )
             if generation != self.generation:
                 if self.source_primary:
                     from .source_start import SupervisorStartupPlan, supervisor_plan
@@ -60,8 +70,11 @@ class MasterProfile:
                     ):
                         raise ValueError("Source primary profile no longer configures its resident master")
                     arguments, args = list(plan.argv), plan.args
+                    next_profile_values = dict(plan.profile_values) if plan.profile_values is not None else None
                 else:
-                    arguments = profile_arguments(_parse_env_file(self.path, strict=True, content=content))
+                    parsed_values = _parse_env_file(self.path, strict=True, content=content)
+                    arguments = profile_arguments(parsed_values)
+                    next_profile_values = dict(parsed_values)
                     try:
                         args = build_profile_parser().parse_args(arguments)
                     except SystemExit as error:
@@ -80,10 +93,26 @@ class MasterProfile:
                 selected = selected or slot_python(root, read_current_version(root))
             daemon._self_update_argv = arguments
             self.next_generation = generation
+            self.next_profile_values = next_profile_values
+            self._next_root = Path(root)
             return selected
 
         def spawn(python, arguments):
-            _spawn_self_update_successor(python, arguments, profile_binding=self.environment())
+            from .config import load_config
+            from .install_paths import successor_supervisor_environment
+            from .source_start import config_identity
+
+            root = self._next_root or self.path.parent
+            child_env = successor_supervisor_environment(
+                root,
+                load_config_fn=load_config,
+                config_identity_fn=config_identity,
+                profile_values=self.next_profile_values,
+                profile_name=self.path.name,
+            )
+            _spawn_self_update_successor(
+                python, arguments, profile_binding=self.environment(), base_env=child_env,
+            )
 
         daemon._self_update_stale_target = target
         daemon._self_update_spawn = spawn
