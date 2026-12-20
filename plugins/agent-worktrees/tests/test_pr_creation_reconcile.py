@@ -689,11 +689,28 @@ def test_allows_already_tracked_terminal_sibling_pr_and_refuses_untracked_or_mis
     }]
     assert run_reconcile(publishing_reservation, confirm=False, dry_run=True)["success"] is False
 
-    # Restoring exact merged sibling allows confirmed retirement while preserving sibling #4071.
+    # Closed sibling with omitted merged_at key must be refused as incomplete provider data.
+    record.prs[0].state = "closed"
+    tracking.save_record(record)
+    gh_rows[:] = [{
+        "number": 4071, "state": "closed",
+        "base": {"repo": {"full_name": "example/repo"}}, "head": {"ref": record.pr.branch},
+    }]
+    assert run_reconcile(publishing_reservation, confirm=False, dry_run=True)["success"] is False
+
+    # Cross-host sibling URL (different provider host) must never exempt a PR on this host.
+    record.prs[0].state = "merged"
+    record.prs[0].url = "https://ghe.internal.example/example/repo/pull/4071"
+    tracking.save_record(record)
     gh_rows[:] = [{
         "number": 4071, "state": "closed", "merged_at": "2026-11-04T07:17:00Z",
         "base": {"repo": {"full_name": "example/repo"}}, "head": {"ref": record.pr.branch},
     }]
+    assert run_reconcile(publishing_reservation, confirm=False, dry_run=True)["success"] is False
+
+    # Restoring exact same-host merged sibling allows confirmed retirement while preserving #4071.
+    record.prs[0].url = "https://github.com/example/repo/pull/4071"
+    tracking.save_record(record)
     confirmed = run_reconcile(publishing_reservation, confirm=True, dry_run=False)
     assert confirmed["success"] is True and confirmed["creation_reconciled"] is True
     fresh = tracking.load_record(path)

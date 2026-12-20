@@ -83,7 +83,9 @@ def confirm_only_known_terminal(
             return False
         if str(row.get("state", "")).strip().lower() != "closed":
             return False
-        merged_at = row.get("merged_at")
+        if "merged_at" not in row:
+            return False
+        merged_at = row["merged_at"]
         expected_state = known_terminal[number]
         if expected_state == "merged":
             if not (isinstance(merged_at, str) and merged_at.strip()):

@@ -189,10 +189,23 @@ def _verify_clean_and_landed(
     )
 
 
+def _sibling_matches_endpoint(other: tracking.PRRecord, provider: Any, endpoint: str) -> bool:
+    """Confirm a sibling PR's recorded URL/creation metadata names the exact reservation host."""
+    url = (other.url or "").strip()
+    if not url or "://" not in url:
+        return False
+    if provider.authority_endpoint(url) != endpoint:
+        return False
+    recorded_api = (other.creation.get("api_base", "") if isinstance(other.creation, dict) else "").strip()
+    if recorded_api and recorded_api != endpoint:
+        return False
+    return True
+
+
 def _known_terminal_siblings(
-    record: tracking.WorktreeRecord, pr: tracking.PRRecord,
+    record: tracking.WorktreeRecord, pr: tracking.PRRecord, *, provider: Any, endpoint: str,
 ) -> dict[int, str]:
-    """Return ``{pr_number: terminal_state}`` for sibling PRs on this same worktree/head."""
+    """Return ``{pr_number: terminal_state}`` for sibling PRs on this same worktree/head/host."""
     known: dict[int, str] = {}
     for other in record.prs:
         if other.pr_id == pr.pr_id:
@@ -204,6 +217,7 @@ def _known_terminal_siblings(
             and type(other.number) is int
             and other.number > 0
             and other.state in ("merged", "closed")
+            and _sibling_matches_endpoint(other, provider, endpoint)
         ):
             if other.number in known and known[other.number] != other.state:
                 raise ValueError(
@@ -228,7 +242,7 @@ def _verify_remote_and_provider(
         raise ValueError("Creation provider endpoint changed; reconciliation is not qualified.")
     if pr.creation["identity"].lower() != f"{endpoint}/{pr.repo}".lower():
         raise ValueError("Creation destination is not the provider's own repository; reconciliation is unsupported.")
-    known_terminal = _known_terminal_siblings(record, pr)
+    known_terminal = _known_terminal_siblings(record, pr, provider=provider, endpoint=endpoint)
     confirm_absence = getattr(provider, "confirm_no_pull_by_head_v1", None)
     if not callable(confirm_absence):
         raise ValueError("Provider cannot authoritatively confirm PR-head absence for this reconciliation contract.")
