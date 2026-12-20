@@ -245,9 +245,16 @@ def execute_merge_dry_run(
     checks_state = str(
         checks_payload.get("state") or checks_payload.get("checks_state") or ""
     ).lower()
+    checks_head = str(checks_payload.get("head_sha") or "").strip()
     mergeable = str(pr_status.get("mergeable") or "")
     if eligible and immediate_merge:
-        if mergeable.strip().upper() != "MERGEABLE":
+        if checks_head and head_sha and checks_head.casefold() != head_sha.casefold():
+            eligible = False
+            ineligible_reason = (
+                f"pull request head moved between status and checks reads "
+                f"({head_sha[:12]} -> {checks_head[:12]})"
+            )
+        elif mergeable.strip().upper() != "MERGEABLE":
             eligible = False
             ineligible_reason = (
                 f"pull request mergeability is not confirmed (observed: {mergeable or 'unknown'})"

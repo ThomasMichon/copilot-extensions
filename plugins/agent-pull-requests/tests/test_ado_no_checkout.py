@@ -487,6 +487,30 @@ def test_control_plane_related_yaml_checkout_free_ado_binding_and_strict_endpoin
     assert cfg_cleared_api.token_env == ""
     assert cfg_cleared_api.token_command == ""
 
+    # Empty provider override resetting from gitea to default github must also clear inherited credentials.
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "gt-to-gh": {
+                    "remote": "https://github.com/org/gt-to-gh.git",
+                    "pr": {"provider": "gitea", "token_env": "GITEA_SECRET"},
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    (home / ".gt-to-gh").mkdir(exist_ok=True)
+    (home / ".gt-to-gh" / "config.yaml").write_text(
+        yaml.safe_dump({"pr": {"provider": ""}}),
+        encoding="utf-8",
+    )
+    cfg_cleared_proto = resolve_repo_config(
+        "org/gt-to-gh", project="gt-to-gh", cwd=harness, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_cleared_proto.protocol == "github"
+    assert cfg_cleared_proto.token_env == ""
+    assert cfg_cleared_proto.token_command == ""
+
     monkeypatch.setenv("AZURE_DEVOPS_EXT_PAT", "test-pat")
     assert resolve_driver_token(cfg).value == "test-pat"
 
@@ -983,4 +1007,25 @@ def test_dry_run_no_open_skips_provider_auth_gitea_no_label_and_github_unknown_m
     assert rc_unk == 2
     unk_out = json.loads(capsys.readouterr().out)
     assert unk_out["ok"] is False and "mergeability is not confirmed" in unk_out["error"]
+
+    # 4. Head SHA mismatch between get_status and get_checks fails closed on immediate merge --dry-run.
+    class _MovedHeadDriver:
+        protocol = "github"
+
+        def get_status(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+            return {
+                "repo": repo, "number": number, "state": "OPEN", "isDraft": False,
+                "mergeable": "MERGEABLE", "reviewDecision": "APPROVED", "headRefOid": "c" * 40,
+            }
+
+        def get_checks(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+            return {"state": "success", "head_sha": "d" * 40, "checks": []}
+
+    monkeypatch.setitem(protocol_drivers._DRIVERS, "github", _MovedHeadDriver())
+    rc_moved = cli.main([
+        "merge", "--repo", "octo/demo", "--number", "7", "--now", "--dry-run", "--json",
+    ])
+    assert rc_moved == 2
+    moved_out = json.loads(capsys.readouterr().out)
+    assert moved_out["ok"] is False and "head moved between status and checks" in moved_out["error"]
 
