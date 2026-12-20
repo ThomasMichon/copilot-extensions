@@ -250,10 +250,19 @@ def cached_local_worktrees(
             warm_local(expected | inventory_only)
     cached = cache.get_all()
     metadata = cache._refresh.metadata(sampled_at=sampled_at)
+    inventory_sources = getattr(resolver, "inventory_sources", None) or {}
+    # Local-loopback aliases for a project already covered by an expected local
+    # authority stay visible for diagnostics, but never contribute duplicate rows
+    # or poison complete_strict when a fleet crawl populates their cache.
+    redundant_loopbacks = visible - expected - set(inventory_sources)
     groups = {
         name: [entry.to_dict() for entry in entries if entry.machine.casefold() == host.casefold()]
         for name, entries in cached.items()
-        if name in expected or any(entry.machine.casefold() == host.casefold() for entry in entries)
+        if name not in redundant_loopbacks
+        and (
+            name in expected
+            or any(entry.machine.casefold() == host.casefold() for entry in entries)
+        )
     }
     legacy_names = expected | set(groups) | inventory_only
     observations = {

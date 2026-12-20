@@ -572,3 +572,96 @@ def test_reconcile_304_repairs_drift_enforces_auto_update_and_retries_failed_dep
         komodo_client=failing_client,
     )
     assert res_after_unlock["status"] == "unchanged_etag"
+
+
+def test_default_releases_url_and_byte_limit_fit_busy_release_feeds(tmp_path: Path) -> None:
+    from fleet_manager.komodo_live_reconcile import (
+        _MAX_RELEASES_LIST_BYTES,
+        _MAX_RELEASES_PAGES,
+        DEFAULT_RELEASES_URL,
+    )
+
+    assert DEFAULT_RELEASES_URL.endswith("/releases?per_page=20")
+    assert _MAX_RELEASES_LIST_BYTES == 16 * 1024 * 1024
+    assert _MAX_RELEASES_PAGES == 5
+
+    # Mixed feed regression: 20 newer non-suite releases on page 1 push the signed
+    # suite-oci-* release onto page 2; bounded pagination finds it and retains page-1 ETag.
+    priv, _, pub_b64 = generate_ed25519_keypair()
+    rel_doc, lock_doc = _signed_release_pair(
+        release_id="suite-oci-v2026.12.20-ffff2222",
+        published_at=1_766_200_000,
+        digest_hex_char="f",
+        priv_bytes=priv,
+        pub_b64=pub_b64,
+    )
+    pubkeys_path = tmp_path / "pubkeys.json"
+    pubkeys_path.write_text(
+        json.dumps({"keys": {"suite-release-test-2026": pub_b64}}), encoding="utf-8"
+    )
+    state_path = tmp_path / "state.json"
+    seen_calls: list[tuple[str, str | None]] = []
+
+    def paged_get(url: str, etag: str | None) -> tuple[int, bytes, str | None]:
+        seen_calls.append((url, etag))
+        if url == DEFAULT_RELEASES_URL:
+            if etag == '"page1-etag"':
+                return 304, b"", etag
+            noise = [
+                {"tag_name": f"python-artifacts-{i:04d}", "draft": False, "assets": []}
+                for i in range(20)
+            ]
+            return 200, json.dumps(noise).encode("utf-8"), '"page1-etag"'
+        if "page=2" in url:
+            assert etag is None
+            page2 = [
+                {
+                    "tag_name": "suite-oci-v2026.12.20-ffff2222",
+                    "draft": False,
+                    "assets": [
+                        {
+                            "name": "suite-release.json",
+                            "browser_download_url": "https://example.invalid/rel.json",
+                        },
+                        {
+                            "name": "suite-release.lock.json",
+                            "browser_download_url": "https://example.invalid/lock.json",
+                        },
+                    ],
+                }
+            ]
+            return 200, json.dumps(page2).encode("utf-8"), '"page2-etag"'
+        if url.endswith("rel.json"):
+            return 200, canonical(rel_doc), None
+        return 200, canonical(lock_doc), None
+
+    api = _FakeKomodoAPI({"fleet-dispatch": "ghcr.io/example/old@sha256:" + "1" * 64})
+    client = LiveKomodoClient("http://127.0.0.1:9121", http_post=api, sleep=lambda _: None)
+    res1 = reconcile_komodo_live(
+        pubkeys_path=pubkeys_path,
+        state_path=state_path,
+        komodo_url="http://127.0.0.1:9121",
+        admin_username="admin",
+        admin_password="secret",
+        http_get=paged_get,
+        komodo_client=client,
+    )
+    assert res1["status"] == "converged"
+    assert res1["tag_name"] == "suite-oci-v2026.12.20-ffff2222"
+    assert any("page=2" in url for url, _ in seen_calls)
+
+    # Because the release came from page 2, page-1's ETag is NOT persisted so later
+    # polls still recheck page 2+ if assets or releases change there while page 1 is static.
+    seen_calls.clear()
+    res2 = reconcile_komodo_live(
+        pubkeys_path=pubkeys_path,
+        state_path=state_path,
+        komodo_url="http://127.0.0.1:9121",
+        admin_username="admin",
+        admin_password="secret",
+        http_get=paged_get,
+        komodo_client=client,
+    )
+    assert res2["status"] == "up_to_date"
+    assert seen_calls[0] == (DEFAULT_RELEASES_URL, None)
+    assert any("page=2" in url for url, _ in seen_calls)
