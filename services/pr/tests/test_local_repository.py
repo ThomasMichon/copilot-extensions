@@ -198,6 +198,27 @@ def test_local_config_stale_pending_cooldown_validation_and_forwarding(
     assert not log.exists()
 
 
+def test_local_config_burst_limit_and_pacing_validation(tmp_path: Path) -> None:
+    path, value, _state, log = configuration(tmp_path)
+    for bad_burst in (True, 0, 33, "8", 1.5):
+        path.write_text(json.dumps(value | {"native_read_burst_limit": bad_burst}))
+        with pytest.raises(ValueError, match="native_read_burst_limit"):
+            load_service_config(path)
+    for bad_pacing in (True, -0.1, 10.5, "0.5"):
+        path.write_text(json.dumps(value | {"native_read_pacing_seconds": bad_pacing}))
+        with pytest.raises(ValueError, match="native_read_pacing_seconds"):
+            load_service_config(path)
+    path.write_text(json.dumps(value | {
+        "native_read_burst_limit": 10,
+        "native_read_pacing_seconds": 0.35,
+    }))
+    config = load_service_config(path)
+    assert isinstance(config, LocalHostConfig)
+    assert config.native_read_burst_limit == 10
+    assert config.native_read_pacing_seconds == 0.35
+    assert not log.exists()
+
+
 def test_recovery_requires_executing_core_support_before_owner_or_state_access(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
