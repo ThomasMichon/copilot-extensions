@@ -99,31 +99,19 @@ class NativeObservationBinding:
                 or self.repository_identity.endpoint not in ("https://github.com", "https://api.github.com")
             ):
                 raise ValueError("compact inventory requires the explicit GitHub.com binding")
-        if self.pulls_views:
-            from .population_inventory_observer import validate_pulls_views
-            if (
-                self.repository_identity is None
-                or self.repository_identity.provider != "azure-devops"
-                or self.snapshot_batch is not None
-                or self.inventory_query is not None
-                or self.population_filter is None
-            ):
-                raise ValueError("pulls_views requires an explicit Azure DevOps population binding")
-            validate_pulls_views(self.pulls_views)
-        if self.population_filter is not None:
+        if self.pulls_views or self.population_filter is not None:
             from pr_filters import Expression
-            from .population_inventory_observer import validate_population_filter
+            from .population_inventory_observer import validate_population_filter, validate_pulls_views
             if (
-                self.repository_identity is None
-                or self.repository_identity.provider != "azure-devops"
-                or self.snapshot_batch is not None
-                or self.inventory_query is not None
+                self.repository_identity is None or self.repository_identity.provider != "azure-devops"
+                or self.snapshot_batch is not None or self.inventory_query is not None
                 or not isinstance(self.population_filter, Expression)
             ):
                 raise ValueError("population_filter requires an explicit Azure DevOps Expression binding")
+            if self.pulls_views:
+                validate_pulls_views(self.pulls_views)
             validate_population_filter(
-                self.population_filter,
-                self.repository_identity.repo,
+                self.population_filter, self.repository_identity.repo,
                 allow_unbounded_cover=bool(self.pulls_views),
             )
         for argv in (self.prefix, self.credential_command):
@@ -141,9 +129,7 @@ class NativeObservationBinding:
             return None
         from pr_filters import Expression
         from .population_inventory_observer import effective_filter_revision
-        return effective_filter_revision(
-            cast(Expression, self.population_filter), self.pulls_views,
-        )
+        return effective_filter_revision(cast(Expression, self.population_filter), self.pulls_views)
 
 
 class ReplayObserver:
