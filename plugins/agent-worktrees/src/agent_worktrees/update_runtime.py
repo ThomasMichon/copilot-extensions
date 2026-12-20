@@ -26,7 +26,7 @@ from .update_gate import (  # noqa: F401 - re-exported for callers and tests
     MachineDetectionError,
     _machine_gate_blocks,
 )
-from .update_acquisition import catalog_skip_options, promoted_contexts
+from .update_acquisition import CatalogSnapshots, RefreshedCatalog, catalog_skip_options, promoted_contexts
 from .update_installer_process import (
     _installer_timeout,  # noqa: F401 - planning seam
     _run_human_installer,
@@ -118,10 +118,10 @@ def _uninstall_one_plugin_payload(*args: Any, **kwargs: Any) -> str:
 
 
 def _update_one_plugin_payload(name: str, marketplace: str, *, cwd: Path | None = None,
-                               catalog_versions: Mapping[str, str] | None = None) -> str:
+                               refreshed_catalog: RefreshedCatalog | None = None) -> str:
     from . import update_cli
 
-    options: dict[str, Any] = {} if catalog_versions is None else {"catalog_versions": catalog_versions}
+    options: dict[str, Any] = {} if refreshed_catalog is None else {"refreshed_catalog": refreshed_catalog}
     return update_cli._update_one_plugin_payload(name, marketplace, cwd=cwd, **options)
 
 
@@ -185,7 +185,7 @@ def _update_registered_plugins(
     targets: dict[str, _RegisteredPluginTarget] | None = None,
     *,
     allow_project_fallback: bool = True,
-    pre_refreshed_contexts: Mapping[Path | None, bool] | None = None, allow_version_skip: bool = True,
+    pre_refreshed_contexts: CatalogSnapshots | None = None, allow_payload_skip: bool = True,
 ) -> bool:
     """Acquire required payloads first; stop before advisory work on failure."""
     targets = dict(
@@ -204,8 +204,7 @@ def _update_registered_plugins(
     ) as effective_contexts:
         return _update_registered_plugins_with_contexts(
             targets, effective_contexts, allow_project_fallback=allow_project_fallback,
-            pre_refreshed_contexts=pre_refreshed_contexts or {},
-            allow_version_skip=allow_version_skip and not retired,
+            pre_refreshed_contexts=pre_refreshed_contexts, allow_payload_skip=allow_payload_skip and not retired,
         )
 
 
@@ -214,7 +213,7 @@ def _update_registered_plugins_with_contexts(
     effective_contexts: Mapping[Path | None, Path | None],
     *,
     allow_project_fallback: bool,
-    pre_refreshed_contexts: Mapping[Path | None, bool] | None = None, allow_version_skip: bool = True,
+    pre_refreshed_contexts: CatalogSnapshots | None = None, allow_payload_skip: bool = True,
 ) -> bool:
     from . import reconcile
 
@@ -222,6 +221,7 @@ def _update_registered_plugins_with_contexts(
         return effective_contexts.get(target.context, target.context)
 
     refreshed_contexts: set[Path | None] = set()
+    snapshots = pre_refreshed_contexts or CatalogSnapshots()
     browse_contexts: list[Path | None] = []
     refresh_marketplace = _core_helper("_refresh_marketplace", _refresh_marketplace)
     required_contexts = {
@@ -232,12 +232,14 @@ def _update_registered_plugins_with_contexts(
         if context in refreshed_contexts:
             continue
         refreshed_contexts.add(context)
-        if pre_refreshed_contexts and target.context not in effective_contexts and context in pre_refreshed_contexts:
-            browse_contexts.extend([context] if pre_refreshed_contexts[context] else [])
+        if target.context not in effective_contexts and context in snapshots.refreshed:
+            browse_contexts.extend([context] if snapshots.refreshed[context] else [])
             continue
         _auth.prepare_marketplace(context, required=context in required_contexts)
         update_events.enter("payload_refresh")
-        if refresh_marketplace(reconcile.MARKETPLACE, cwd=context):
+        # Snapshot this context's catalog right after its own refresh, before another context refreshes.
+        refreshed = refresh_marketplace(reconcile.MARKETPLACE, cwd=context)
+        if snapshots.record(context, refreshed, prove=allow_payload_skip and target.context not in effective_contexts):
             browse_contexts.append(context)
 
     if not browse_contexts and allow_project_fallback:
@@ -254,12 +256,8 @@ def _update_registered_plugins_with_contexts(
 
     browse_contexts = list(dict.fromkeys(browse_contexts))
 
-    browse_marketplace_plugins = _core_helper(
-        "_browse_marketplace_plugins", _browse_marketplace_plugins
-    )
-    uninstall_one_plugin_payload = _core_helper(
-        "_uninstall_one_plugin_payload", _uninstall_one_plugin_payload
-    )
+    browse_marketplace_plugins = _core_helper("_browse_marketplace_plugins", _browse_marketplace_plugins)
+    uninstall_one_plugin_payload = _core_helper("_uninstall_one_plugin_payload", _uninstall_one_plugin_payload)
     update_one_plugin_payload = _core_helper(
         "_update_one_plugin_payload", _update_one_plugin_payload
     )
@@ -284,7 +282,7 @@ def _update_registered_plugins_with_contexts(
 
     results: list[tuple[str, str, _RegisteredPluginTarget]] = []
     payloads_ok = True
-    skip_options = catalog_skip_options(update_one_plugin_payload, browse_contexts, allow=allow_version_skip)
+    skip_options = catalog_skip_options(update_one_plugin_payload, snapshots, allow=allow_payload_skip)
     for name in sorted(targets, key=lambda name: (not targets[name].required, name)):
         target = targets[name]
         context = _effective_context(target)

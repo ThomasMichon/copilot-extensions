@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import dataclasses
 import inspect
 import os
 import re
+import stat
 import subprocess
+import sys
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import AbstractContextManager
 from pathlib import Path
@@ -194,15 +197,119 @@ def _contention_marker(detail: str) -> str | None:
     return None
 
 
-def read_refreshed_catalog_versions(
-    marketplace: str, *, cwd: Path | None,
-) -> dict[str, str] | None:
-    """Return the refreshed catalog's plugin versions, or None when unproven.
+_SOURCE_DIGEST = re.compile(r"[0-9a-f]{64}")
+_COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_CHUNK = 64 * 1024
 
-    Fails closed unless exactly one cached catalog is the registered one and
-    every repository settings declaration of ``marketplace`` is a remote
-    source naming that same catalog origin (a local or promoted override is
-    never a version authority).
+
+@dataclasses.dataclass(frozen=True)
+class _CatalogPlugin:
+    version: str
+    source_dir: Path
+
+
+@dataclasses.dataclass(frozen=True)
+class RefreshedCatalog:
+    """A registered network catalog read right after its refresh, with each plugin's proven source."""
+
+    marketplace: str
+    home: Path
+    catalog_root: Path
+    origin: str
+    head: str
+    plugins: Mapping[str, _CatalogPlugin]
+
+
+def _json(root: Path, path: Path, *, jsonc: bool) -> dict[str, Any]:
+    """Read one unlinked JSON object under ``root``, rejecting malformed input and duplicate keys."""
+    from plugin_activation.state import read_json_object
+    from plugin_resolve.inventory import _require_unlinked_path
+
+    _require_unlinked_path(root, path)
+    return read_json_object(path, jsonc_header=jsonc)[1]
+
+
+def _matches_remote_origin(source: object, origin: str) -> bool:
+    """Whether ``source`` is a bare github/git source naming exactly ``origin``.
+
+    A path/ref/sha/subdirectory selector, or a local or promoted source, never matches.
+    """
+    from plugin_resolve.remote_identity import normalize_remote
+
+    if not isinstance(source, dict):
+        return False
+    kind = source.get("source")
+    key = "repo" if kind == "github" else "url"
+    location = source.get(key)
+    if kind not in ("github", "git") or set(source) != {"source", key} or not isinstance(location, str):
+        return False
+    expected = normalize_remote(f"https://github.com/{location}.git" if kind == "github" else location)
+    if expected is None:
+        return False
+    return expected.casefold() == origin.casefold() if kind == "github" else expected == origin
+
+
+def _catalog_head(catalog: Path) -> str:
+    """The cached catalog's checked-out commit, read without a subprocess; raises when unproven."""
+    from plugin_resolve.inventory import _require_unlinked_path
+
+    git = catalog / ".git"
+    _require_unlinked_path(catalog, git / "HEAD")
+    head = (git / "HEAD").read_text(encoding="utf-8").strip()
+    if head.startswith("ref: "):
+        ref = head[5:].strip()
+        if not ref.startswith("refs/") or ".." in ref.split("/"):
+            raise ValueError("unsupported catalog HEAD")
+        loose = git.joinpath(*ref.split("/"))
+        try:
+            _require_unlinked_path(git, loose)
+            head = loose.read_text(encoding="utf-8").strip()
+        except FileNotFoundError:
+            _require_unlinked_path(git, git / "packed-refs")
+            lines = (git / "packed-refs").read_text(encoding="utf-8").splitlines()
+            head = next(
+                (parts[0] for line in lines if not line.startswith("#") and len(parts := line.split(" ")) == 2 and parts[1] == ref),
+                "",
+            )
+    if not _COMMIT.fullmatch(head):
+        raise ValueError("unproven catalog commit")
+    return head
+
+
+def _catalog_plugin(catalog: Path, plugin_root: str, name: str, entry: object) -> _CatalogPlugin | None:
+    """The plugin's local catalog source, proven by its own manifest; None keeps normal acquisition."""
+    from plugin_resolve.conventions import PLUGIN_MANIFEST_RELS, first_existing
+    from plugin_resolve.inventory import _require_unlinked_path
+
+    try:
+        version = entry.get("version") if isinstance(entry, dict) else None
+        raw_source = entry.get("source") if isinstance(entry, dict) else None
+        if not (isinstance(version, str) and version and isinstance(raw_source, str) and raw_source.strip()):
+            return None  # remote object sources are never compared locally
+        relative = Path(plugin_root, raw_source.strip())
+        if relative.anchor or ".." in relative.parts:
+            return None
+        source_dir = catalog / relative
+        _require_unlinked_path(catalog, source_dir)
+        manifest_path = first_existing(source_dir, PLUGIN_MANIFEST_RELS) if source_dir.is_dir() else None
+        if manifest_path is None:
+            return None
+        manifest = _json(source_dir, manifest_path, jsonc=False)
+        if manifest.get("name") != name or manifest.get("version") != version:
+            return None
+        return _CatalogPlugin(version=version, source_dir=source_dir.resolve(strict=True))
+    except Exception:
+        return None
+
+
+def read_refreshed_catalog(marketplace: str, *, cwd: Path | None) -> RefreshedCatalog | None:
+    """Read the just-refreshed catalog's proof, or None when unproven.
+
+    Fails closed unless the marketplace is explicitly registered, exactly one cached
+    catalog is the registered one, it was cloned from a network remote at a readable
+    commit, and every repository and user declaration names that origin with no
+    selector (a local or promoted override is never an authority). Every settings,
+    catalog and manifest read is unlinked and rejects duplicate JSON keys.
     """
     try:
         from plugin_resolve import SETTINGS_RELS
@@ -210,7 +317,6 @@ def read_refreshed_catalog_versions(
             _cached_origin_url, _require_unlinked_path, _select_registered_catalogs, inventory_paths,
         )
         from plugin_resolve.marketplace import marketplace_manifest_path
-        from plugin_resolve.registration import _settings_document, strict_json
         from plugin_resolve.remote_identity import normalize_remote
 
         effective_cwd = cwd or Path.cwd()
@@ -218,79 +324,96 @@ def read_refreshed_catalog_versions(
         home, cache = inventory_paths(effective_cwd, environment)
         declared: list[object] = []
 
-        def declare(path: Path, *, jsonc: bool) -> bool:
-            # Strict parsing on purpose: the fail-safe read_repo_settings (which swallows
-            # corrupt JSON and drops explicit null) and the parent-environment
-            # update_auth_sources.settings() cannot prove the child's catalog authority.
-            # An explicitly present entry (even null) is a declaration to validate.
-            if not path.exists():
+        def declare(root: Path, path: Path, *, jsonc: bool) -> bool:
+            # Strict on purpose: the fail-safe settings readers cannot prove the child's
+            # catalog authority. An explicitly present entry (even null) is a declaration.
+            if not os.path.lexists(path):
                 return True
-            document = _settings_document(path, jsonc_header=True) if jsonc else strict_json(path)
-            entries = document.get("extraKnownMarketplaces", {})
+            entries = _json(root, path, jsonc=jsonc).get("extraKnownMarketplaces", {})
             if not isinstance(entries, dict):
                 return False
             if marketplace in entries:
                 declared.append(entries[marketplace])
             return True
 
-        repository = [effective_cwd.joinpath(*rel) for rel in SETTINGS_RELS]
-        if not all(declare(path, jsonc=False) for path in repository):
+        if not all(declare(effective_cwd, effective_cwd.joinpath(*rel), jsonc=False) for rel in SETTINGS_RELS):
             return None
         user_start = len(declared)
-        if not all(declare(home / name, jsonc=True) for name in ("settings.json", "settings.local.json")):
+        if not all(declare(home, home / name, jsonc=True) for name in ("settings.json", "settings.local.json")):
             return None
+        if not declared:
+            return None  # a cached clone nobody registered is never an authority
         registration = declared[-1] if len(declared) > user_start else None
         root = cache / "marketplaces"
-        # A linked catalog, manifest or origin config is never a version authority.
         _require_unlinked_path(cache, root)
         matches = []
         for candidate in sorted(root.iterdir()):
             manifest = marketplace_manifest_path(candidate)
-            if manifest is None:
-                continue
-            _require_unlinked_path(root, manifest)
-            if strict_json(manifest).get("name") == marketplace:
+            if manifest is not None and _json(root, manifest, jsonc=False).get("name") == marketplace:
                 matches.append((candidate, manifest))
         matches = _select_registered_catalogs(marketplace, registration, matches)
         if len(matches) != 1:
             return None
         catalog, manifest = matches[0]
         _require_unlinked_path(catalog, catalog / ".git" / "config")
-        # Only a cache cloned from a network remote is a version authority.
         origin = normalize_remote(_cached_origin_url(catalog) or "")
-        if origin is None or not origin.startswith("network:"):
+        if origin is None or not origin.startswith("network:") or not all(
+            _matches_remote_origin(entry.get("source") if isinstance(entry, dict) else None, origin)
+            for entry in declared
+        ):
             return None
-        # Every repository and user declaration must name exactly that origin with
-        # no path/ref/sha/subdirectory selector; anything else never licenses a skip.
-        for entry in declared:
-            source = entry.get("source") if isinstance(entry, dict) else None
-            if not isinstance(source, dict):
-                return None
-            kind = source.get("source")
-            key = "repo" if kind == "github" else "url"
-            location = source.get(key)
-            if kind not in ("github", "git") or set(source) != {"source", key} or not isinstance(location, str):
-                return None
-            expected = normalize_remote(
-                f"https://github.com/{location}.git" if kind == "github" else location,
-            )
-            if expected is None or (
-                expected.casefold() != origin.casefold() if kind == "github" else expected != origin
-            ):
-                return None
-        versions: dict[str, str] = {}
-        seen: set[str] = set()
-        for plugin in strict_json(manifest).get("plugins", []):
-            name = plugin.get("name") if isinstance(plugin, dict) else None
-            if not isinstance(name, str) or not name or name in seen:
-                return None
-            seen.add(name)
-            version = plugin.get("version")
-            if isinstance(version, str) and version:
-                versions[name] = version
-        return versions
+        head = _catalog_head(catalog)
+        document = _json(catalog, manifest, jsonc=False)
+        entries, metadata = document.get("plugins", []), document.get("metadata", {})
+        plugin_root = metadata.get("pluginRoot", "") if isinstance(metadata, dict) else None
+        if not isinstance(entries, list) or not isinstance(plugin_root, str) or (
+            Path(plugin_root).anchor or ".." in Path(plugin_root).parts
+        ):
+            return None
+        raw_names = [entry.get("name") if isinstance(entry, dict) else None for entry in entries]
+        names = [name for name in raw_names if isinstance(name, str) and name]
+        if len(names) != len(entries) or len(set(names)) != len(names):
+            return None
+        plugins: dict[str, _CatalogPlugin] = {}
+        for name, entry in zip(names, entries):
+            if (plugin := _catalog_plugin(catalog, plugin_root, name, entry)) is not None:
+                plugins[name] = plugin
+        return RefreshedCatalog(
+            marketplace=marketplace, home=home, catalog_root=catalog.resolve(strict=True),
+            origin=origin, head=head, plugins=plugins,
+        )
     except Exception:
         return None
+
+
+class CatalogSnapshots:
+    """Each context's refresh outcome, with its catalog proof read right after that refresh.
+
+    A later refresh that fails or leaves no proof, or a different proof of the same cached
+    catalog, retires earlier proofs, so no context compares against another checkout's refresh.
+    """
+
+    def __init__(self) -> None:
+        self.refreshed: dict[Path | None, bool] = {}
+        self._catalogs: dict[Path | None, RefreshedCatalog | None] = {}
+
+    def record(self, context: Path | None, refreshed: bool, *, prove: bool = True) -> bool:
+        """Record one refresh outcome; ``prove`` reads the catalog proof immediately."""
+        from . import reconcile
+
+        self.refreshed[context] = bool(refreshed)
+        catalog = read_refreshed_catalog(reconcile.MARKETPLACE, cwd=context) if refreshed and prove else None
+        # A failed or unproven (pinned or promoted) refresh may also have rewritten the shared cache.
+        for other, previous in list(self._catalogs.items()):
+            if previous is not None and (
+                catalog is None or (previous.catalog_root == catalog.catalog_root and previous != catalog)
+            ):
+                self._catalogs[other] = None
+        self._catalogs[context] = catalog
+        return bool(refreshed)
+
+    def catalog(self, context: Path | None) -> RefreshedCatalog | None:
+        return self._catalogs.get(context)
 
 
 def _accepts_keyword(function: Callable[..., Any], name: str) -> bool:
@@ -302,26 +425,19 @@ def _accepts_keyword(function: Callable[..., Any], name: str) -> bool:
 
 
 def catalog_skip_options(
-    update_one: Callable[..., str], refreshed: list[Path | None], *, allow: bool,
+    update_one: Callable[..., str], snapshots: CatalogSnapshots, *, allow: bool,
 ) -> Callable[[Path | None, bool], dict[str, Any]]:
-    """Per-target payload options licensing a catalog version skip; fail closed.
+    """Per-target payload options licensing a catalog skip; fail closed.
 
-    --force passes ``allow=False`` (payload repair never trusts a version match),
-    and only a successfully refreshed context without a promoted override (even an
+    --force passes ``allow=False`` (payload repair never trusts a catalog match), and
+    only a context's own refresh snapshot without a promoted override (even an
     in-place one) may license a skip.
     """
-    from . import reconcile
-
-    accepts = allow and _accepts_keyword(update_one, "catalog_versions")
-    catalogs: dict[Path | None, dict[str, str] | None] = {}
+    accepts = allow and _accepts_keyword(update_one, "refreshed_catalog")
 
     def options(context: Path | None, promoted: bool) -> dict[str, Any]:
-        if not accepts or context not in refreshed or promoted:
-            return {}
-        if context not in catalogs:
-            catalogs[context] = read_refreshed_catalog_versions(reconcile.MARKETPLACE, cwd=context)
-        catalog = catalogs[context]
-        return {} if catalog is None else {"catalog_versions": catalog}
+        catalog = snapshots.catalog(context) if accepts and not promoted else None
+        return {} if catalog is None else {"refreshed_catalog": catalog}
 
     return options
 
@@ -339,10 +455,10 @@ def promoted_contexts(
 
 
 def peer_refresh_options(update_registered: Callable[..., bool], *, fallback: bool, force: bool) -> dict[str, Any]:
-    """Options for the peer payload step; --force never trusts a catalog version match."""
+    """Options for the peer payload step; --force never trusts a catalog match."""
     options: dict[str, Any] = {} if fallback else {"allow_project_fallback": False}
-    if force and _accepts_keyword(update_registered, "allow_version_skip"):
-        options["allow_version_skip"] = False
+    if force and _accepts_keyword(update_registered, "allow_payload_skip"):
+        options["allow_payload_skip"] = False
     return options
 
 
@@ -352,84 +468,165 @@ def refresh_and_acquire_engine(
 ) -> str:
     """Acquire the engine payload, refreshing its marketplace once up front.
 
-    The refresh runs under the promoted-footprint isolation acquisition uses, so a
-    promoted local footprint is refreshed in place, and the peer step reuses it.
-    A promoted override (even in place) stays inside its lease: it is neither
-    shared with the peer step nor licenses a skip; nor does --force.
+    The refresh runs under the promoted-footprint lease acquisition uses, and its
+    outcome and catalog snapshot are shared with the peer step. A promoted context
+    (even in place) is left to the peer step and never licenses a skip; nor does
+    --force or a just-retired overlay.
     """
     from . import activation_preservation, promoted_footprint_overlay, reconcile, update_cli, update_runtime
 
     catalog = None
     retired: set[Path | None] = set()
     if upfront and _accepts_keyword(update_registered, "pre_refreshed_contexts"):
+        snapshots = CatalogSnapshots()
         try:
             with promoted_contexts(
                 [context], retired=retired,
                 fallback_resolver=update_cli._core_helper("_project_update_context", update_runtime._project_update_context),
             ) as effective_contexts:
-                effective = effective_contexts.get(context, context)
-                _auth.prepare_marketplace(effective, required=True)
-                update_events.enter("payload_refresh")
-                refresh = update_cli._core_helper("_refresh_marketplace", update_cli._refresh_marketplace)
-                refreshed = refresh(reconcile.MARKETPLACE, cwd=effective)
+                # A promoted context, remapped or in place, is refreshed by the peer step under its own lease.
+                if context not in effective_contexts:
+                    _auth.prepare_marketplace(context, required=True)
+                    update_events.enter("payload_refresh")
+                    refresh = update_cli._core_helper("_refresh_marketplace", update_cli._refresh_marketplace)
+                    snapshots.record(context, refresh(reconcile.MARKETPLACE, cwd=context), prove=not force and not retired)
         except (
             activation_preservation.PluginStateError, promoted_footprint_overlay.PromotedFootprintOverlayError, OSError,
         ) as error:
             status = f"plugin state error: {update_events.bounded(str(error), 200)}"
             output.warn(f"agent-worktrees: {status}")
             return status
-        # Only a successful refresh is shared; a failed one is retried by the peer step.
-        if refreshed and context not in effective_contexts:
-            peer_options["pre_refreshed_contexts"] = {context: True}
-            if not force and not retired and _accepts_keyword(acquire, "catalog_versions"):
-                catalog = read_refreshed_catalog_versions(reconcile.MARKETPLACE, cwd=context)
+        if context not in effective_contexts:
+            # Even a failed refresh is shared: the peer step neither retries it nor skips against it.
+            peer_options["pre_refreshed_contexts"] = snapshots
+            if _accepts_keyword(acquire, "refreshed_catalog"):
+                catalog = snapshots.catalog(context)
     copilot = update_cli._resolve_copilot() or "copilot"
-    options: dict[str, Any] = {} if catalog is None else {"catalog_versions": catalog}
+    options: dict[str, Any] = {} if catalog is None else {"refreshed_catalog": catalog}
     if _accepts_keyword(acquire, "retired"):
         options["retired"] = retired
     status = acquire("agent-worktrees", "copilot-extensions", copilot, cwd=context, engine=True, **options)
     # Retiring a promoted overlay (up front or while acquiring) forces native acquisition for peers.
-    if retired and _accepts_keyword(update_registered, "allow_version_skip"):
-        peer_options["allow_version_skip"] = False
+    if retired and _accepts_keyword(update_registered, "allow_payload_skip"):
+        peer_options["allow_payload_skip"] = False
     return status
 
 
 def acquire_payload(
-    name: str, marketplace: str, copilot: str, *, cwd: Path | None, catalog_versions: Mapping[str, str] | None,
+    name: str, marketplace: str, copilot: str, *, cwd: Path | None, refreshed_catalog: RefreshedCatalog | None,
 ) -> str:
     """Acquire one payload, passing catalog versions only when a skip is licensed."""
-    if catalog_versions is None:
+    if refreshed_catalog is None:
         return acquire(name, marketplace, copilot, cwd=cwd)
-    return acquire(name, marketplace, copilot, cwd=cwd, catalog_versions=catalog_versions)
+    return acquire(name, marketplace, copilot, cwd=cwd, refreshed_catalog=refreshed_catalog)
 
 
-def _current_in_catalog(
-    name: str, marketplace: str, cwd: Path | None, catalog_versions: Mapping[str, str],
-) -> bool:
-    """Whether the installed payload and Copilot ledger already match the catalog."""
-    from plugin_activation.state import inventory_identity, inventory_records, read_json_object
+def _ledger_names(raw: object, home: Path, installed: Path) -> bool:
+    """Whether the ledger's absolute ``cache_path`` is, unlinked, this home's installed directory."""
+    from plugin_resolve.marketplace import _is_reparse
+
+    if not isinstance(raw, str) or not raw or not Path(raw).is_absolute():
+        return False
+    cache_path = Path(raw)
+    if ".." in cache_path.parts:
+        return False
+    tail = (cache_path, cache_path.parent, cache_path.parent.parent, cache_path.parent.parent.parent)
+    if any(stat.S_ISLNK(info.st_mode) or _is_reparse(info) for info in (member.lstat() for member in tail)):
+        return False
+    return tail[3].resolve(strict=True) == home.resolve(strict=True) and cache_path.resolve(strict=True) == installed
+
+
+def _files_match(source: Path, installed: Path, source_info: os.stat_result, installed_info: os.stat_result) -> bool:
+    if source_info.st_size != installed_info.st_size:
+        return False
+    if sys.platform != "win32" and (source_info.st_mode & 0o111) != (installed_info.st_mode & 0o111):
+        return False
+    with source.open("rb") as left, installed.open("rb") as right:
+        if not all(stat.S_ISREG(os.fstat(handle.fileno()).st_mode) for handle in (left, right)):
+            return False
+        while True:
+            chunk = left.read(_CHUNK)
+            if chunk != right.read(_CHUNK):
+                return False
+            if not chunk:
+                return True
+
+
+def _payload_trees_match(source: Path, installed: Path) -> bool:
+    """Whether two unlinked trees hold exactly the same names, types and bytes."""
+    from plugin_resolve.marketplace import _is_reparse
+
+    pending = [(source, installed)]
+    while pending:
+        left_dir, right_dir = pending.pop()
+        with os.scandir(left_dir) as entries:
+            left = {entry.name: entry for entry in entries}
+        with os.scandir(right_dir) as entries:
+            right = {entry.name: entry for entry in entries}
+        if left.keys() != right.keys() or ".git" in left:
+            return False  # a missing hook/command file or a stray file both differ
+        for name, left_entry in left.items():
+            left_info = left_entry.stat(follow_symlinks=False)
+            right_info = right[name].stat(follow_symlinks=False)
+            if any(stat.S_ISLNK(info.st_mode) or _is_reparse(info) for info in (left_info, right_info)):
+                return False
+            if stat.S_ISDIR(left_info.st_mode) and stat.S_ISDIR(right_info.st_mode):
+                pending.append((Path(left_entry.path), Path(right[name].path)))
+            elif not (
+                stat.S_ISREG(left_info.st_mode) and stat.S_ISREG(right_info.st_mode)
+                and _files_match(Path(left_entry.path), Path(right[name].path), left_info, right_info)
+            ):
+                return False
+    return True
+
+
+def _current_in_catalog(name: str, marketplace: str, cwd: Path | None, catalog: RefreshedCatalog) -> bool:
+    """Whether the payload owner proves the complete installed payload is the catalog source.
+
+    Copilot's single ledger record must carry the catalog's version and origin, a
+    source digest and this home's installed directory; the cached catalog must
+    still be at its refreshed commit; and the installed tree must equal the
+    declared source tree byte for byte. Anything else keeps normal acquisition.
+    """
+    from plugin_activation.state import inventory_identity, inventory_records
+    from plugin_resolve.conventions import PLUGIN_MANIFEST_RELS, first_existing
     from plugin_resolve.inventory import _require_unlinked_path, inventory_paths
-    from plugin_resolve.registration import strict_json
 
     try:
-        expected = catalog_versions.get(name)
-        if not isinstance(expected, str) or not expected:
-            return False
+        expected = catalog.plugins.get(name)
         # One home, resolved like the catalog read (a relative COPILOT_HOME is cwd-relative).
         environment = {**os.environ, **dict(_auth.child_environment(cwd).get("env", {}))}
         home, _ = inventory_paths(cwd or Path.cwd(), environment)
-        manifest_path = home / "installed-plugins" / marketplace / name / "plugin.json"
-        _require_unlinked_path(home, manifest_path)
-        manifest = strict_json(manifest_path)
-        if manifest.get("name") != name or manifest.get("version") != expected:
+        if catalog.marketplace != marketplace or expected is None or home != catalog.home:
             return False
         config_path = home / "config.json"
-        _, config = read_json_object(config_path, jsonc_header=True)
+        config = _json(home, config_path, jsonc=True)
         identity = f"{name}@{marketplace}"
-        return any(
-            inventory_identity(record) == identity and record.get("version") == expected
-            for record in inventory_records(config, config_path)
-        )
+        records = [record for record in inventory_records(config, config_path) if inventory_identity(record) == identity]
+        if len(records) != 1:
+            return False
+        record = records[0]
+        digest = record.get("source_sha")
+        if (
+            record.get("version") != expected.version
+            or not _matches_remote_origin(record.get("installed_source"), catalog.origin)
+            or not isinstance(digest, str) or not _SOURCE_DIGEST.fullmatch(digest)
+        ):
+            return False
+        installed = home / "installed-plugins" / marketplace / name
+        _require_unlinked_path(home, installed)
+        if not installed.is_dir() or not _ledger_names(record.get("cache_path"), home, installed.resolve(strict=True)):
+            return False
+        manifest_path = first_existing(installed, PLUGIN_MANIFEST_RELS)
+        if manifest_path is None:
+            return False
+        manifest = _json(installed, manifest_path, jsonc=False)
+        if manifest.get("name") != name or manifest.get("version") != expected.version:
+            return False
+        if _catalog_head(catalog.catalog_root) != catalog.head:
+            return False  # another refresh moved the shared cache since this snapshot
+        _require_unlinked_path(catalog.catalog_root, expected.source_dir)
+        return _payload_trees_match(expected.source_dir, installed)
     except Exception:
         return False
 
@@ -437,7 +634,7 @@ def _current_in_catalog(
 def acquire(
     name: str, marketplace: str, copilot: str, *,
     cwd: Path | None = None, engine: bool = False,
-    catalog_versions: Mapping[str, str] | None = None,
+    refreshed_catalog: RefreshedCatalog | None = None,
     retired: set[Path | None] | None = None,
 ) -> str:
     """Recover original activation before selecting or running either acquisition verb.
@@ -460,13 +657,13 @@ def acquire(
                         cwd=effective_cwd, engine=engine,
                         started=started, custody=custody,
                         # A promoted context, even stamped in place or just retired, never licenses a skip.
-                        catalog_versions=(
-                            catalog_versions if cwd not in effective_contexts and not retired_contexts else None
+                        refreshed_catalog=(
+                            refreshed_catalog if cwd not in effective_contexts and not retired_contexts else None
                         ),
                     )
             return _acquire(
                 name, marketplace, copilot, cwd=cwd, engine=engine,
-                started=started, custody=custody, catalog_versions=catalog_versions,
+                started=started, custody=custody, refreshed_catalog=refreshed_catalog,
             )
     except (
         activation_preservation.PluginStateError, promoted_footprint_overlay.PromotedFootprintOverlayError, OSError,
@@ -588,7 +785,7 @@ def _acquire(
     name: str, marketplace: str, copilot: str, *,
     cwd: Path | None, engine: bool, started: float,
     custody: ActivationCustody | None = None,
-    catalog_versions: Mapping[str, str] | None = None,
+    refreshed_catalog: RefreshedCatalog | None = None,
 ) -> str:
     """Attempt at most twice within one target budget, re-inspecting each time.
 
@@ -613,7 +810,7 @@ def _acquire(
         update_events.enter("payload_refresh")
     if blocked:
         return "auth_required"
-    if catalog_versions is not None and _current_in_catalog(name, marketplace, cwd, catalog_versions):
+    if refreshed_catalog is not None and _current_in_catalog(name, marketplace, cwd, refreshed_catalog):
         return "OK (current)"
     ref = f"{name}@{marketplace}"
     missing_ledger_pattern = re.compile(

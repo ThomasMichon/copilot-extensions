@@ -597,10 +597,10 @@ def _uninstall_one_plugin_payload(name: str, marketplace: str, *, cwd: Path | No
 
 
 def _update_one_plugin_payload(name: str, marketplace: str, *, cwd: Path | None = None,
-                               catalog_versions: dict[str, str] | None = None) -> str:
+                               refreshed_catalog: update_acquisition.RefreshedCatalog | None = None) -> str:
     """Update (or install) a single copilot-extensions plugin payload."""
     copilot = _resolve_copilot() or "copilot"
-    return update_acquisition.acquire_payload(name, marketplace, copilot, cwd=cwd, catalog_versions=catalog_versions)
+    return update_acquisition.acquire_payload(name, marketplace, copilot, cwd=cwd, refreshed_catalog=refreshed_catalog)
 
 
 from . import update_runtime

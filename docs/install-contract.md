@@ -1871,16 +1871,22 @@ bypasses the venv sync, binstub/SAC handling, `_build_info.py` stamping,
 manifest, and service restart (see "What NOT to Do" and "Deploying: one command
 — `<repo> update`" in `CONTRIBUTING.md`).
 
-> **Payload refresh may skip an unchanged plugin; `--force` overrides it.** After
-> a successful marketplace refresh, `update` skips a plugin's `copilot plugin
-> update` only when its installed `plugin.json` name and version and its Copilot
-> `config.json` inventory version all match the refreshed catalog. The skip fails
-> closed: it needs exactly one registered cached catalog cloned from a network
-> remote that every repository and user declaration names, with no linked
-> catalog, manifest or origin config, and it never applies to a promoted local
-> footprint or one just retired. This is separate from runtime reconcile below.
-> `--force` (including `--phase payloads --force`) bypasses this payload skip as
-> well as the runtime skip.
+> **Payload refresh may skip a proven-complete plugin; `--force` overrides it.**
+> Right after a context's successful marketplace refresh, `update` snapshots that
+> catalog and skips a plugin's `copilot plugin update` only when the payload owner
+> proves the complete installed payload is the catalog's source: Copilot's single
+> `config.json` ledger record carries the catalog `version`, an `installed_source`
+> naming the catalog origin, a `source_sha` and a `cache_path` that is this home's
+> installed directory, and the installed tree equals the catalog's declared plugin
+> source tree name for name and byte for byte, with no links. The skip fails closed:
+> the marketplace must be explicitly registered by repository or user settings,
+> exactly one registered cached catalog cloned from that network remote must still
+> be at the refreshed commit, every JSON layer rejects duplicate keys, and a
+> promoted or just-retired local footprint never skips. Anything unproven keeps
+> normal Copilot acquisition. This is separate from runtime reconcile below.
+> `--force` bypasses this payload skip as well as the runtime skip, including
+> `--phase payloads --force` and a targeted `--phase payloads --plugin NAME --force`
+> repair.
 
 > **Runtime reconcile is version-keyed; `--force` overrides it.** `update` runs a
 > plugin's runtime installer when its deployed runtime version differs from

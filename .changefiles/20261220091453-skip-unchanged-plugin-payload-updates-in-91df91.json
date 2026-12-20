@@ -1,5 +1,5 @@
 {
-  "comment": "Skip unchanged plugin payload updates in payload_refresh using proven refreshed catalog versions",
+  "comment": "Skip a plugin payload update in payload_refresh only when Copilot's ledger and a byte-for-byte tree comparison prove the installed payload matches the refreshed catalog source",
   "changes": [
     {
       "plugin": "agent-worktrees",
