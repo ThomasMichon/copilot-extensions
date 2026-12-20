@@ -3,39 +3,59 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
 import hashlib
 import json
 import os
-from pathlib import Path
 import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any
+
+from agent_procutil import no_window_kwargs
 
 from agent_logger.config import home_dir
 from agent_logger.scheduling import windows_scheduled_task
 
 _TASK_BASE_NAME = "Agent Logger Session Sync"
 _WINDOWS_TASK_POLICY_LIMIT = 16384
+_MIGRATION_LEDGER_LIMIT = 1024 * 1024
+_LAUNCHER_SCAN_LIMIT = 256 * 1024
+_MIGRATION_LEDGER_SCHEMA = "copilot-extensions.footprint-migration-registrations"
 _VERSION_TOKEN_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._+-]{0,255}$")
 _ACCESS_DENIED_MARKERS = ("access is denied", "0x80070005", "unauthorizedaccessexception")
+_PRESERVED_ENV_KEYS = ("AGENT_LOGGER_REPO_CONFIG", "AGENT_WORKTREES_REPOS_YAML")
+_LEGACY_REPO_ENV_LINE_RE = re.compile(
+    r"^\$env:(AGENT_LOGGER_REPO_CONFIG|AGENT_WORKTREES_REPOS_YAML)\s*=\s*'((?:[^']|'')*)'$"
+)
+_LAUNCHER_PRESERVED_ENV_RE = re.compile(
+    r"^_PRESERVED_ENV(?:\s*:\s*dict\[str,\s*str\])?\s*=\s*(\{.*\})$"
+)
 
-_LAUNCHER_TEMPLATE = '''"""Version-agnostic headless Windows Scheduled Task runner for agent-logger."""
-from __future__ import annotations
+_LAUNCHER_TEMPLATE = (
+    '"""Version-agnostic headless Windows Scheduled Task runner for agent-logger."""\n'
+    '''from __future__ import annotations
 
 from datetime import datetime, timezone
 import os
 from pathlib import Path
 import re
 import subprocess
-import sys
+import time
 
 _MAX_LOG_BYTES = 5 * 1024 * 1024
+_WORK_TIMEOUT_SECONDS: float = 25 * 60
+_CLEANUP_RESERVE_SECONDS: float = 15.0
 _VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._+-]{0,255}$")
+_PRESERVED_ENV: dict[str, str] = __PRESERVED_ENV_JSON__
+
+
+def _now_utc() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _rotate_log(log_path: Path) -> None:
@@ -64,50 +84,86 @@ def _resolve_python(home: Path) -> Path:
     raise RuntimeError(f"agent-logger runtime interpreter not found in {slot}")
 
 
+def _terminate_child(proc: subprocess.Popen[bytes]) -> None:
+    deadline = time.monotonic() + _CLEANUP_RESERVE_SECONDS
+    try:
+        proc.terminate()
+    except OSError:
+        pass
+    grace = min(5.0, max(0.1, _CLEANUP_RESERVE_SECONDS / 2.0))
+    try:
+        proc.wait(timeout=grace)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        remaining = max(0.1, deadline - time.monotonic())
+        try:
+            proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            pass
+
+
 def main() -> int:
     home = Path(__file__).resolve().parent.parent
     logs_dir = home / "logs"
     logs_dir.mkdir(parents=True, exist_ok=True)
     log_path = logs_dir / "session-sync.log"
     _rotate_log(log_path)
-    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    try:
-        python_exe = _resolve_python(home)
-        env = {
-            k: v for k, v in os.environ.items()
-            if k.upper() not in {"PYTHONPATH", "PYTHONHOME"}
-        }
-        env["PYTHONUTF8"] = "1"
-        env["AGENT_LOGGER_HOME"] = str(home)
-        result = subprocess.run(
-            [str(python_exe), "-I", "-B", "-X", "utf8", "-m",
-             "agent_logger.sync.engine", "run", "--prune"],
-            cwd=str(home),
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        with log_path.open("a", encoding="utf-8") as stream:
-            stream.write(f"[{stamp}] exit={result.returncode}\\n")
-            if result.stdout:
-                stream.write(result.stdout)
-                if not result.stdout.endswith("\\n"):
-                    stream.write("\\n")
-        return result.returncode
-    except Exception as exc:
-        with log_path.open("a", encoding="utf-8") as stream:
-            stream.write(f"[{stamp}] error={exc}\\n")
-        return 1
+    with log_path.open("a", encoding="utf-8") as stream:
+        stream.write(f"[{_now_utc()}] start\\n")
+        stream.flush()
+        try:
+            python_exe = _resolve_python(home)
+            env = {
+                k: v for k, v in os.environ.items()
+                if k.upper() not in {"PYTHONPATH", "PYTHONHOME"}
+            }
+            env["PYTHONUTF8"] = "1"
+            env["PYTHONUNBUFFERED"] = "1"
+            env["AGENT_LOGGER_HOME"] = str(home)
+            for key, value in _PRESERVED_ENV.items():
+                if value:
+                    env[key] = value
+            proc = subprocess.Popen(
+                [str(python_exe), "-I", "-B", "-X", "utf8", "-m",
+                 "agent_logger.sync.engine", "run", "--prune"],
+                cwd=str(home),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=stream,
+                stderr=subprocess.STDOUT,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            try:
+                returncode = proc.wait(timeout=_WORK_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                stream.write(
+                    f"[{_now_utc()}] timeout after {_WORK_TIMEOUT_SECONDS:g}s; "
+                    f"terminating child pid={proc.pid}\\n"
+                )
+                stream.flush()
+                _terminate_child(proc)
+                stream.write(f"[{_now_utc()}] exit=124 (timed out)\\n")
+                stream.flush()
+                return 124
+            stream.write(f"[{_now_utc()}] exit={returncode}\\n")
+            stream.flush()
+            return returncode
+        except Exception as exc:
+            stream.write(f"[{_now_utc()}] error={exc}\\n")
+            stream.flush()
+            return 1
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
 '''
+)
 
 
 def _norm_win_path(path: Path) -> str:
@@ -151,11 +207,75 @@ def _atomic_write_text(path: Path, content: str) -> None:
         tmp_path.unlink(missing_ok=True)
 
 
-def write_sync_task_launcher(home: Path) -> Path:
+def _is_ordinary_bounded_file(path: Path, limit: int) -> bool:
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return (
+        not stat.S_ISLNK(info.st_mode)
+        and stat.S_ISREG(info.st_mode)
+        and not (getattr(info, "st_file_attributes", 0) & 0x400)
+        and info.st_size <= limit
+    )
+
+
+def extract_preserved_env_from_ps1(path: Path) -> dict[str, str]:
+    """Extract ``AGENT_LOGGER_REPO_CONFIG`` / ``AGENT_WORKTREES_REPOS_YAML`` from a legacy ps1."""
+    if not _is_ordinary_bounded_file(path, _LAUNCHER_SCAN_LIMIT):
+        return {}
+    try:
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return {}
+    found: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        match = _LEGACY_REPO_ENV_LINE_RE.fullmatch(raw_line.strip())
+        if match and match.group(1) not in found:
+            value = match.group(2).replace("''", "'")
+            if value:
+                found[match.group(1)] = value
+    return {k: found[k] for k in _PRESERVED_ENV_KEYS if k in found}
+
+
+def extract_preserved_env_from_launcher(path: Path) -> dict[str, str]:
+    """Extract previously preserved selector env entries from ``session-sync-task.py``."""
+    if not _is_ordinary_bounded_file(path, _LAUNCHER_SCAN_LIMIT):
+        return {}
+    try:
+        text = path.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return {}
+    for raw_line in text.splitlines():
+        match = _LAUNCHER_PRESERVED_ENV_RE.fullmatch(raw_line.strip())
+        if match:
+            try:
+                parsed = json.loads(match.group(1))
+            except ValueError:
+                return {}
+            if not isinstance(parsed, dict):
+                return {}
+            return {
+                k: v for k in _PRESERVED_ENV_KEYS
+                if isinstance((v := parsed.get(k)), str) and v
+            }
+    return {}
+
+
+def write_sync_task_launcher(
+    home: Path, *, preserved_env: dict[str, str] | None = None,
+) -> Path:
     """Atomically write ``<home>/bin/session-sync-task.py`` and ensure ``logs/`` exists."""
     launcher = home / "bin" / "session-sync-task.py"
     (home / "logs").mkdir(parents=True, exist_ok=True)
-    _atomic_write_text(launcher, _LAUNCHER_TEMPLATE)
+    sanitized = {
+        k: v for k in _PRESERVED_ENV_KEYS
+        if preserved_env and isinstance((v := preserved_env.get(k)), str) and v
+    }
+    content = _LAUNCHER_TEMPLATE.replace(
+        "__PRESERVED_ENV_JSON__", json.dumps(sanitized, sort_keys=True),
+    )
+    _atomic_write_text(launcher, content)
     return launcher
 
 
@@ -188,28 +308,20 @@ def desired_task_action(home: Path, *, pythonw: Path | None = None) -> tuple[str
     return str(exe), f'-I -B -X utf8 "{launcher}"'
 
 
-def _matches_root_action(execute: str, arguments: str, root: Path) -> bool:
+def _matches_legacy_ps1_action(execute: str, arguments: str, root: Path) -> bool:
     exe_name = Path(execute).name.lower() if execute else ""
     args_norm = arguments.strip()
     launcher_py = root / "bin" / "session-sync-task.py"
     launcher_ps1 = root / "bin" / "session-sync-task.ps1"
-    # New-footprint Python launcher: pythonw.exe (or python.exe) -I -B -X utf8 "<root>\bin\session-sync-task.py"
     if exe_name in {"pythonw.exe", "python.exe"}:
         if re.fullmatch(
-            r'-I(?:\s+-B)?(?:\s+-X\s+utf8)?\s+"' + re.escape(str(launcher_py)) + r'"',
-            args_norm,
-            re.IGNORECASE,
-        ):
-            return True
-        # Legacy pythonw launcher wrapping session-sync-task.ps1
-        if re.fullmatch(
-            r'-I\s+"' + re.escape(str(launcher_py)) + r'"\s+"[^"]+[\\/](?:pwsh|powershell)\.exe"\s+"'
+            r'-I\s+"' + re.escape(str(launcher_py))
+            + r'"\s+"[^"]+[\\/](?:pwsh|powershell)\.exe"\s+"'
             + re.escape(str(launcher_ps1)) + r'"',
             args_norm,
             re.IGNORECASE,
         ):
             return True
-    # Legacy bootstrap-capture.exe native wrapper
     native = root / "bin" / "bootstrap-capture.exe"
     log = root / "logs" / "session-sync.log"
     if _norm_win_path(Path(execute)) == _norm_win_path(native):
@@ -223,6 +335,88 @@ def _matches_root_action(execute: str, arguments: str, root: Path) -> bool:
         ):
             return True
     return False
+
+
+def _matches_root_action(execute: str, arguments: str, root: Path) -> bool:
+    exe_name = Path(execute).name.lower() if execute else ""
+    args_norm = arguments.strip()
+    launcher_py = root / "bin" / "session-sync-task.py"
+    # New-footprint Python launcher:
+    # pythonw.exe (or python.exe) -I -B -X utf8 "<root>\bin\session-sync-task.py"
+    if exe_name in {"pythonw.exe", "python.exe"}:
+        if re.fullmatch(
+            r'-I(?:\s+-B)?(?:\s+-X\s+utf8)?\s+"' + re.escape(str(launcher_py)) + r'"',
+            args_norm,
+            re.IGNORECASE,
+        ):
+            return True
+    return _matches_legacy_ps1_action(execute, arguments, root)
+
+
+def _legacy_ps1_for_action(
+    execute: str, arguments: str, *, home: Path, legacy_home: Path | None,
+) -> Path | None:
+    candidates = [legacy_home, home] if legacy_home is not None else [home]
+    for root in candidates:
+        if _matches_legacy_ps1_action(execute, arguments, root):
+            return root / "bin" / "session-sync-task.ps1"
+    return None
+
+
+def _task_command(actions: list[dict[str, Any]]) -> str:
+    lines: list[str] = []
+    for action in actions:
+        line = f"{action.get('execute') or ''} {action.get('arguments') or ''}".strip()
+        directory = action.get("directory") or ""
+        if directory:
+            line += f" [in {directory}]"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def is_migration_held_task(
+    existing: dict[str, Any], *, legacy_home: Path | None,
+) -> bool:
+    """Return True only when ``existing`` is a legacy task held by footprint migration."""
+    if legacy_home is None:
+        return False
+    actions = existing.get("actions") or []
+    if len(actions) != 1:
+        return False
+    if not _matches_root_action(
+        str(actions[0].get("execute", "")),
+        str(actions[0].get("arguments", "")),
+        legacy_home,
+    ):
+        return False
+    ledger = _user_profile() / ".copilot-extensions" / "footprint-migration" / "registrations.json"
+    if not _is_ordinary_bounded_file(ledger, _MIGRATION_LEDGER_LIMIT):
+        return False
+    try:
+        doc = json.loads(ledger.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(doc, dict) or doc.get("schema") != _MIGRATION_LEDGER_SCHEMA:
+        return False
+    held = doc.get("held")
+    if not isinstance(held, dict):
+        return False
+    task_path = str(existing.get("task_path") or "\\")
+    task_name = str(existing.get("task_name") or "")
+    full_name = f"{task_path}{task_name}"
+    entry = held.get(f"scheduled-task:{full_name}")
+    if not isinstance(entry, dict):
+        return False
+    apps = entry.get("apps")
+    return (
+        entry.get("kind") == "scheduled-task"
+        and entry.get("name") == full_name
+        and entry.get("side") == "legacy"
+        and entry.get("restoreOn") == "legacy"
+        and isinstance(apps, list)
+        and "agent-logger" in apps
+        and entry.get("command") == _task_command(actions)
+    )
 
 
 def is_owned_task_action(
@@ -242,7 +436,11 @@ def is_owned_task_action(
 def desired_logon_type() -> str:
     """Honor optional ``~/.copilot-extensions/windows-task-policy.json`` (default Interactive)."""
     raw = os.environ.get("COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY", "").strip()
-    policy_path = Path(raw) if raw else (_user_profile() / ".copilot-extensions" / "windows-task-policy.json")
+    policy_path = (
+        Path(raw)
+        if raw
+        else (_user_profile() / ".copilot-extensions" / "windows-task-policy.json")
+    )
     if not policy_path.exists() and not policy_path.is_symlink():
         return "Interactive"
     info = policy_path.lstat()
@@ -253,14 +451,16 @@ def desired_logon_type() -> str:
         or info.st_size > _WINDOWS_TASK_POLICY_LIMIT
     ):
         raise ValueError("Windows task policy must be a bounded ordinary file")
-    doc = json.loads(policy_path.read_text(encoding="utf-8"))
+    doc = json.loads(policy_path.read_text(encoding="utf-8-sig"))
     if (
         not isinstance(doc, dict)
         or doc.get("schema") != "copilot-extensions.windows-task-policy"
         or doc.get("version") != 1
         or doc.get("logon_type") not in {"interactive", "s4u"}
     ):
-        raise ValueError("Windows task policy must declare schema v1 and logon_type interactive or s4u")
+        raise ValueError(
+            "Windows task policy must declare schema v1 and logon_type interactive or s4u"
+        )
     return "S4U" if doc["logon_type"] == "s4u" else "Interactive"
 
 
@@ -291,21 +491,25 @@ def _run_ps(script: str, *, runner: _Runner = subprocess.run) -> subprocess.Comp
         text=True,
         timeout=30,
         stdin=subprocess.DEVNULL,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        **no_window_kwargs(),
     )
 
 
 def _query_task(task_name: str, *, runner: _Runner = subprocess.run) -> dict[str, Any] | None:
+    quoted_name = _ps_quote(task_name)
     script = (
         "$ErrorActionPreference = 'Stop'\n"
-        f"$tasks = @(Get-ScheduledTask -ErrorAction Stop | Where-Object {{ $_.TaskName -eq {_ps_quote(task_name)} }})\n"
+        "$tasks = @(Get-ScheduledTask -ErrorAction Stop "
+        f"| Where-Object {{ $_.TaskName -eq {quoted_name} }})\n"
         "if ($tasks.Count -eq 0) { Write-Output 'null'; exit 0 }\n"
         "if ($tasks.Count -gt 1 -or $tasks[0].TaskPath -ne '\\') {\n"
         "  [Console]::Error.WriteLine('Ambiguous Logger scheduled task; left unchanged')\n"
         "  exit 4\n"
         "}\n"
         "$t = $tasks[0]\n"
-        "$acts = @($t.Actions | ForEach-Object { @{ execute = [string]$_.Execute; arguments = [string]$_.Arguments } })\n"
+        "$acts = @($t.Actions | ForEach-Object { @{ "
+        "execute = [string]$_.Execute; arguments = [string]$_.Arguments; "
+        "directory = [string]$_.WorkingDirectory } })\n"
         "[pscustomobject]@{\n"
         "  task_name = [string]$t.TaskName\n"
         "  task_path = [string]$t.TaskPath\n"
@@ -330,28 +534,39 @@ def _register_task(
     task_name: str, execute: str, arguments: str, logon_type: str,
     *, runner: _Runner = subprocess.run,
 ) -> subprocess.CompletedProcess[str]:
+    q_exec = _ps_quote(execute)
+    q_args = _ps_quote(arguments)
+    q_logon = _ps_quote(logon_type)
+    q_name = _ps_quote(task_name)
     script = (
         "$ErrorActionPreference = 'Stop'\n"
-        f"$action = New-ScheduledTaskAction -Execute {_ps_quote(execute)} -Argument {_ps_quote(arguments)}\n"
+        f"$action = New-ScheduledTaskAction -Execute {q_exec} -Argument {q_args}\n"
         "$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).Date.AddMinutes(5) "
         "-RepetitionInterval (New-TimeSpan -Hours 4)\n"
         "$trigger.Repetition.StopAtDurationEnd = $false\n"
         "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries "
         "-DontStopIfGoingOnBatteries -StartWhenAvailable "
         "-ExecutionTimeLimit (New-TimeSpan -Minutes 30) -MultipleInstances IgnoreNew\n"
-        "$userId = if ($env:USERDOMAIN) { \"$env:USERDOMAIN\\$env:USERNAME\" } else { $env:USERNAME }\n"
-        f"$principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType {_ps_quote(logon_type)} -RunLevel Limited\n"
-        f"Register-ScheduledTask -TaskName {_ps_quote(task_name)} -TaskPath '\\' "
+        '$userId = if ($env:USERDOMAIN) { "$env:USERDOMAIN\\$env:USERNAME" } '
+        "else { $env:USERNAME }\n"
+        "$principal = New-ScheduledTaskPrincipal -UserId $userId "
+        f"-LogonType {q_logon} -RunLevel Limited\n"
+        f"Register-ScheduledTask -TaskName {q_name} -TaskPath '\\' "
         "-Action $action -Trigger $trigger -Settings $settings -Principal $principal "
-        "-Description 'Sync Copilot CLI sessions to central store (agent-logger)' -Force | Out-Null\n"
+        "-Description 'Sync Copilot CLI sessions to central store (agent-logger)' "
+        "-Force | Out-Null\n"
     )
     return _run_ps(script, runner=runner)
 
 
-def _unregister_task(task_name: str, *, runner: _Runner = subprocess.run) -> subprocess.CompletedProcess[str]:
+def _unregister_task(
+    task_name: str, *, runner: _Runner = subprocess.run,
+) -> subprocess.CompletedProcess[str]:
+    q_name = _ps_quote(task_name)
     script = (
         "$ErrorActionPreference = 'Stop'\n"
-        f"Unregister-ScheduledTask -TaskName {_ps_quote(task_name)} -TaskPath '\\' -Confirm:$false -ErrorAction Stop\n"
+        f"Unregister-ScheduledTask -TaskName {q_name} -TaskPath '\\' "
+        "-Confirm:$false -ErrorAction Stop\n"
     )
     return _run_ps(script, runner=runner)
 
@@ -382,18 +597,22 @@ def reconcile_windows_scheduled_task(
             home=home,
             legacy_home=legacy_home,
         ):
-            raise RuntimeError("Logger scheduled task action is foreign or unsupported; left unchanged")
+            raise RuntimeError(
+                "Logger scheduled task action is foreign or unsupported; left unchanged"
+            )
         if existing.get("state") == "Disabled" or not existing.get("enabled", True):
             raise RuntimeError(
-                "Logger scheduled task is disabled; retain its independent hold before task-only retirement"
+                "Logger scheduled task is disabled; retain its independent hold before "
+                "task-only retirement"
             )
         res = _unregister_task(task_name, runner=runner)
         if res.returncode != 0:
             detail = (res.stderr or res.stdout or "").strip()
             if _is_access_denied(detail):
                 print(
-                    f"WARNING: could not unregister scheduled task '{task_name}' (Access is denied); "
-                    f"run from an elevated prompt: schtasks /Delete /TN \"{task_name}\" /F",
+                    f"WARNING: could not unregister scheduled task '{task_name}' "
+                    f"(Access is denied); run from an elevated prompt: "
+                    f'schtasks /Delete /TN "{task_name}" /F',
                     file=sys.stderr,
                 )
                 return "access-denied"
@@ -401,10 +620,10 @@ def reconcile_windows_scheduled_task(
         return "removed"
 
     # policy == "enabled"
-    write_sync_task_launcher(home)
-    execute, arguments = desired_task_action(home, pythonw=pythonw)
-    logon_type = desired_logon_type()
-
+    existing_exec = ""
+    existing_args = ""
+    existing_logon = ""
+    is_enabled = False
     if existing is not None:
         actions = existing.get("actions") or []
         if len(actions) != 1 or not is_owned_task_action(
@@ -422,13 +641,32 @@ def reconcile_windows_scheduled_task(
         existing_args = str(actions[0].get("arguments", "")).strip()
         existing_logon = str(existing.get("logon_type", ""))
         is_enabled = bool(existing.get("enabled", False)) and existing.get("state") != "Disabled"
-        if (
-            is_enabled
-            and _norm_win_path(Path(existing_exec)) == _norm_win_path(Path(execute))
-            and existing_args == arguments.strip()
-            and existing_logon.lower() == logon_type.lower()
-        ):
-            return "unchanged"
+        if not is_enabled and not is_migration_held_task(existing, legacy_home=legacy_home):
+            print(
+                f"WARNING: scheduled task '{task_name}' is disabled; preserving independent hold",
+                file=sys.stderr,
+            )
+            return "disabled-preserved"
+
+    logon_type = desired_logon_type()
+    preserved_env = extract_preserved_env_from_launcher(home / "bin" / "session-sync-task.py")
+    if existing is not None:
+        legacy_ps1 = _legacy_ps1_for_action(
+            existing_exec, existing_args, home=home, legacy_home=legacy_home,
+        )
+        if legacy_ps1 is not None:
+            preserved_env.update(extract_preserved_env_from_ps1(legacy_ps1))
+    write_sync_task_launcher(home, preserved_env=preserved_env)
+    execute, arguments = desired_task_action(home, pythonw=pythonw)
+
+    if (
+        existing is not None
+        and is_enabled
+        and _norm_win_path(Path(existing_exec)) == _norm_win_path(Path(execute))
+        and existing_args == arguments.strip()
+        and existing_logon.lower() == logon_type.lower()
+    ):
+        return "unchanged"
 
     res = _register_task(task_name, execute, arguments, logon_type, runner=runner)
     if res.returncode != 0:
