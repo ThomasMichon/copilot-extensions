@@ -998,6 +998,109 @@ def test_keyed_remote_retry_preserves_reply_to_decision_across_freshness_transit
             idempotency_key="key-overlapping-404-and-200",
         )
         assert eff_d3 == "live:host-a:project-a:wt-auto" and reason_d3 is None
+
+        # Transition 9 (readiness refusal before binding): when Bridge is still
+        # initializing (ready=False -> HTTP 503), no reply-to binding is allocated;
+        # after sender expires and Bridge becomes ready, same-key retry evaluates fresh
+        # and omits the stale reply_to instead of replaying an un-sent binding.
+        _register(source, "sender-auto", "host-a", project="project-a", worktree="wt-auto")
+        source_app.state.ready = False
+        args_unready = argparse.Namespace(
+            target="live:host-b:project-a:wt-late-recipient",
+            prompt="sent during init",
+            reply_to="live:host-a:project-a:wt-auto",
+            idempotency_key="key-unready-503",
+            no_wait=True,
+            json=True,
+        )
+        with pytest.raises(BridgeClientError) as unready_err:
+            cli._cmd_send(args_unready)
+        assert unready_err.value.status == 503
+        assert source.execute_read(
+            "SELECT 1 FROM remote_reply_to_decisions WHERE idempotency_key=?",
+            ("key-unready-503",),
+        ) == []
+        source.execute_write(
+            "UPDATE live_sessions SET updated_at=? WHERE session_id=?",
+            (time.time() - 600, "sender-auto"),
+        )
+        source_app.state.ready = True
+        cli._cmd_send(args_unready)
+        after_ready = json.loads(capsys.readouterr().out)
+        assert after_ready["reply_to"] is None
+        assert after_ready["reply_to_omitted_reason"] == "local_reply_to_unregistered"
+
+        # Transition 10 (replacement interleaving atomicity): while attempt A evaluates
+        # outside the write lock, a conflicting attempt B binds and is refused/deleted,
+        # and a matching attempt C binds; when A enters the atomic write transaction, A
+        # returns C's token AND atomically increments in_flight to 2 so C's 404 cannot
+        # delete the binding while A is still in flight.
+        import agent_bridge.live_peer_address as lpa
+
+        _register(source, "sender-auto", "host-a", project="project-a", worktree="wt-auto")
+        orig_eval = lpa._evaluate_local_reply_to
+        c_token_holder: list[str] = []
+        interleaved = {"done": False}
+
+        def interleaved_eval(state: Any, reply_to_arg: str | None, *, now: float) -> tuple[str | None, str | None]:
+            res = orig_eval(state, reply_to_arg, now=now)
+            if not interleaved["done"]:
+                interleaved["done"] = True
+                # Conflicting B binds and is refused (404 -> deleted), then matching C binds.
+                _, _, tok_b_conflict = bind_local_reply_to(
+                    state, "live:host-a:project-a:wt-other", now=now,
+                    host="host-b", target="live:host-b:project-a:wt-replace",
+                    idempotency_key="key-replace-interleave",
+                )
+                settle_reply_to_decision(
+                    state, host="host-b", target="live:host-b:project-a:wt-replace",
+                    idempotency_key="key-replace-interleave", origin_token=tok_b_conflict,
+                    admitted_or_uncertain=False,
+                )
+                _, _, tok_c_match = bind_local_reply_to(
+                    state, "live:host-a:project-a:wt-auto", now=now,
+                    host="host-b", target="live:host-b:project-a:wt-replace",
+                    idempotency_key="key-replace-interleave",
+                )
+                assert tok_c_match is not None
+                c_token_holder.append(tok_c_match)
+            return res
+
+        monkeypatch.setattr(lpa, "_evaluate_local_reply_to", interleaved_eval)
+        eff_a_rep, reason_a_rep, tok_a_rep = bind_local_reply_to(
+            source_app.state, "live:host-a:project-a:wt-auto", now=time.time(),
+            host="host-b", target="live:host-b:project-a:wt-replace",
+            idempotency_key="key-replace-interleave",
+        )
+        assert eff_a_rep == "live:host-a:project-a:wt-auto" and reason_a_rep is None
+        assert len(c_token_holder) == 1 and tok_a_rep == c_token_holder[0]
+        row_rep = source.execute_read(
+            "SELECT in_flight, sticky FROM remote_reply_to_decisions WHERE idempotency_key=?",
+            ("key-replace-interleave",),
+        )[0]
+        assert row_rep["in_flight"] == 2 and row_rep["sticky"] == 0
+        # C gets 404 -> binding must survive with in_flight=1 while A is in flight.
+        settle_reply_to_decision(
+            source_app.state, host="host-b", target="live:host-b:project-a:wt-replace",
+            idempotency_key="key-replace-interleave", origin_token=c_token_holder[0],
+            admitted_or_uncertain=False,
+        )
+        row_after_c = source.execute_read(
+            "SELECT in_flight, sticky FROM remote_reply_to_decisions WHERE idempotency_key=?",
+            ("key-replace-interleave",),
+        )
+        assert len(row_after_c) == 1 and row_after_c[0]["in_flight"] == 1
+        # A succeeds -> binding becomes sticky=1, in_flight=0.
+        settle_reply_to_decision(
+            source_app.state, host="host-b", target="live:host-b:project-a:wt-replace",
+            idempotency_key="key-replace-interleave", origin_token=tok_a_rep,
+            admitted_or_uncertain=True,
+        )
+        row_after_a = source.execute_read(
+            "SELECT in_flight, sticky FROM remote_reply_to_decisions WHERE idempotency_key=?",
+            ("key-replace-interleave",),
+        )[0]
+        assert row_after_a["in_flight"] == 0 and row_after_a["sticky"] == 1
     finally:
         source.close()
         hosting.close()

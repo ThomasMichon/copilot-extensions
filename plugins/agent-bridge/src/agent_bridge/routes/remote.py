@@ -355,6 +355,7 @@ async def remote_send_live_message(
     body: RemoteLiveMessageRequest,
     request: Request,
 ) -> dict[str, Any]:
+    service = _service(request)
     try:
         verified_reply_to, omitted_reason, reply_to_origin_token = await asyncio.to_thread(
             bind_local_reply_to,
@@ -376,7 +377,7 @@ async def remote_send_live_message(
             omitted_reason,
         )
     try:
-        result = await _service(request).send_live_message(
+        result = await service.send_live_message(
             host,
             target,
             sender=body.sender,

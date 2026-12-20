@@ -65,6 +65,18 @@ def verify_local_reply_to(
     return effective, omitted_reason
 
 
+_CREATE_REPLY_TO_DECISIONS_SQL = (
+    "CREATE TABLE IF NOT EXISTS remote_reply_to_decisions ("
+    "host TEXT NOT NULL, target TEXT NOT NULL, idempotency_key TEXT NOT NULL, "
+    "original_reply_to TEXT, effective_reply_to TEXT, omitted_reason TEXT, "
+    "reply_to_auto INTEGER NOT NULL DEFAULT 0, "
+    "origin_token TEXT NOT NULL DEFAULT '', "
+    "in_flight INTEGER NOT NULL DEFAULT 0, sticky INTEGER NOT NULL DEFAULT 0, "
+    "updated_at REAL NOT NULL, "
+    "PRIMARY KEY (host, target, idempotency_key))"
+)
+
+
 def bind_local_reply_to(
     state: Any,
     reply_to: str | None,
@@ -83,10 +95,10 @@ def bind_local_reply_to(
     guaranteed ``session_not_found`` trap. When ``idempotency_key`` is supplied,
     the omission decision is persisted per ``(host, target, idempotency_key)``
     so keyed retries keep the exact original wire payload even if local
-    registration freshness changes between attempts. Returns ``origin_token``
-    only to the caller that freshly created the binding so retries never clear
-    an already-accepted or uncertain binding on a later 404.
+    registration freshness changes between attempts. Lookup, input matching,
+    and ``in_flight`` accounting run inside a single SQLite write transaction.
     """
+    from .owner_membership_signal import commit as commit_membership
     from .remote_errors import RemoteBridgeError
 
     def _match_persisted(row: Mapping[str, Any]) -> tuple[str | None, str | None]:
@@ -106,99 +118,74 @@ def bind_local_reply_to(
         and host is not None
         and target is not None
         and db is not None
-        and hasattr(db, "execute_read")
-        and hasattr(db, "execute_write")
+        and not getattr(db, "_read_only", False)
+        and hasattr(db, "_write_lock")
+        and hasattr(db, "_get_conn")
     )
     if keyed and db is not None:
-        db.execute_write(
-            "CREATE TABLE IF NOT EXISTS remote_reply_to_decisions ("
-            "host TEXT NOT NULL, target TEXT NOT NULL, idempotency_key TEXT NOT NULL, "
-            "original_reply_to TEXT, effective_reply_to TEXT, omitted_reason TEXT, "
-            "reply_to_auto INTEGER NOT NULL DEFAULT 0, "
-            "origin_token TEXT NOT NULL DEFAULT '', "
-            "in_flight INTEGER NOT NULL DEFAULT 0, sticky INTEGER NOT NULL DEFAULT 0, "
-            "updated_at REAL NOT NULL, "
-            "PRIMARY KEY (host, target, idempotency_key))"
-        )
-        prior = db.execute_read(
-            "SELECT original_reply_to, effective_reply_to, omitted_reason, "
-            "reply_to_auto, origin_token, in_flight, sticky "
-            "FROM remote_reply_to_decisions WHERE host=? AND target=? AND idempotency_key=?",
-            (host, target, idempotency_key),
-        )
-        if prior and (prior[0]["in_flight"] > 0 or prior[0]["sticky"]):
-            eff, reason = _match_persisted(prior[0])
-            marked = db.execute_write(
-                "UPDATE remote_reply_to_decisions SET in_flight = in_flight + 1 "
-                "WHERE host=? AND target=? AND idempotency_key=? AND origin_token=? "
-                "AND (in_flight > 0 OR sticky = 1)",
-                (host, target, idempotency_key, prior[0]["origin_token"]),
-            )
-            if marked.rowcount == 1:
-                return eff, reason, str(prior[0]["origin_token"])
+        conn = db._get_conn()
+        with db._write_lock:
+            try:
+                conn.execute(_CREATE_REPLY_TO_DECISIONS_SQL)
+                prior = conn.execute(
+                    "SELECT original_reply_to, effective_reply_to, omitted_reason, "
+                    "reply_to_auto, origin_token, in_flight, sticky "
+                    "FROM remote_reply_to_decisions "
+                    "WHERE host=? AND target=? AND idempotency_key=?",
+                    (host, target, idempotency_key),
+                ).fetchone()
+                if prior is not None and (prior["in_flight"] > 0 or prior["sticky"]):
+                    eff, reason = _match_persisted(prior)
+                    conn.execute(
+                        "UPDATE remote_reply_to_decisions SET in_flight = in_flight + 1 "
+                        "WHERE host=? AND target=? AND idempotency_key=?",
+                        (host, target, idempotency_key),
+                    )
+                    commit_membership(conn, membership=False)
+                    return eff, reason, str(prior["origin_token"])
+                commit_membership(conn, membership=False)
+            except BaseException:
+                conn.rollback()
+                raise
 
     effective, omitted_reason = _evaluate_local_reply_to(state, reply_to, now=now)
 
     if keyed and db is not None:
         origin_token = uuid.uuid4().hex
-        for _ in range(2):
-            db.execute_write(
-                "INSERT INTO remote_reply_to_decisions "
-                "(host, target, idempotency_key, original_reply_to, effective_reply_to, "
-                "omitted_reason, reply_to_auto, origin_token, in_flight, sticky, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?) "
-                "ON CONFLICT(host, target, idempotency_key) DO UPDATE SET "
-                "original_reply_to = CASE "
-                "WHEN remote_reply_to_decisions.in_flight = 0 AND remote_reply_to_decisions.sticky = 0 "
-                "THEN excluded.original_reply_to "
-                "ELSE remote_reply_to_decisions.original_reply_to END, "
-                "effective_reply_to = CASE "
-                "WHEN remote_reply_to_decisions.in_flight = 0 AND remote_reply_to_decisions.sticky = 0 "
-                "THEN excluded.effective_reply_to "
-                "ELSE remote_reply_to_decisions.effective_reply_to END, "
-                "omitted_reason = CASE "
-                "WHEN remote_reply_to_decisions.in_flight = 0 AND remote_reply_to_decisions.sticky = 0 "
-                "THEN excluded.omitted_reason "
-                "ELSE remote_reply_to_decisions.omitted_reason END, "
-                "reply_to_auto = CASE "
-                "WHEN remote_reply_to_decisions.in_flight = 0 AND remote_reply_to_decisions.sticky = 0 "
-                "THEN excluded.reply_to_auto "
-                "ELSE remote_reply_to_decisions.reply_to_auto END, "
-                "origin_token = CASE "
-                "WHEN remote_reply_to_decisions.in_flight = 0 AND remote_reply_to_decisions.sticky = 0 "
-                "THEN excluded.origin_token "
-                "ELSE remote_reply_to_decisions.origin_token END, "
-                "in_flight = CASE "
-                "WHEN remote_reply_to_decisions.in_flight = 0 AND remote_reply_to_decisions.sticky = 0 "
-                "THEN 1 "
-                "WHEN (remote_reply_to_decisions.original_reply_to IS excluded.original_reply_to "
-                "AND remote_reply_to_decisions.reply_to_auto = excluded.reply_to_auto) "
-                "OR (remote_reply_to_decisions.reply_to_auto = 1 "
-                "AND excluded.reply_to_auto = 1) "
-                "THEN remote_reply_to_decisions.in_flight + 1 "
-                "ELSE remote_reply_to_decisions.in_flight END, "
-                "sticky = CASE "
-                "WHEN remote_reply_to_decisions.in_flight = 0 AND remote_reply_to_decisions.sticky = 0 "
-                "THEN 0 "
-                "ELSE remote_reply_to_decisions.sticky END, "
-                "updated_at = CASE "
-                "WHEN remote_reply_to_decisions.in_flight = 0 AND remote_reply_to_decisions.sticky = 0 "
-                "THEN excluded.updated_at "
-                "ELSE remote_reply_to_decisions.updated_at END",
-                (
-                    host, target, idempotency_key, reply_to, effective, omitted_reason,
-                    1 if reply_to_auto else 0, origin_token, now,
-                ),
-            )
-            winner = db.execute_read(
-                "SELECT original_reply_to, effective_reply_to, omitted_reason, "
-                "reply_to_auto, origin_token, in_flight, sticky "
-                "FROM remote_reply_to_decisions WHERE host=? AND target=? AND idempotency_key=?",
-                (host, target, idempotency_key),
-            )
-            if winner and (winner[0]["in_flight"] > 0 or winner[0]["sticky"]):
-                eff, reason = _match_persisted(winner[0])
-                return eff, reason, str(winner[0]["origin_token"])
+        conn = db._get_conn()
+        with db._write_lock:
+            try:
+                winner = conn.execute(
+                    "SELECT original_reply_to, effective_reply_to, omitted_reason, "
+                    "reply_to_auto, origin_token, in_flight, sticky "
+                    "FROM remote_reply_to_decisions "
+                    "WHERE host=? AND target=? AND idempotency_key=?",
+                    (host, target, idempotency_key),
+                ).fetchone()
+                if winner is not None and (winner["in_flight"] > 0 or winner["sticky"]):
+                    eff, reason = _match_persisted(winner)
+                    conn.execute(
+                        "UPDATE remote_reply_to_decisions SET in_flight = in_flight + 1 "
+                        "WHERE host=? AND target=? AND idempotency_key=?",
+                        (host, target, idempotency_key),
+                    )
+                    commit_membership(conn, membership=False)
+                    return eff, reason, str(winner["origin_token"])
+                conn.execute(
+                    "INSERT OR REPLACE INTO remote_reply_to_decisions "
+                    "(host, target, idempotency_key, original_reply_to, effective_reply_to, "
+                    "omitted_reason, reply_to_auto, origin_token, in_flight, sticky, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?)",
+                    (
+                        host, target, idempotency_key, reply_to, effective, omitted_reason,
+                        1 if reply_to_auto else 0, origin_token, now,
+                    ),
+                )
+                commit_membership(conn, membership=False)
+                return effective, omitted_reason, origin_token
+            except BaseException:
+                conn.rollback()
+                raise
     return effective, omitted_reason, None
 
 
@@ -218,36 +205,51 @@ def settle_reply_to_decision(
     non-admission (400/404/422) decrements ``in_flight`` and deletes the
     binding once every participating attempt has been confirmed refused.
     """
+    from .owner_membership_signal import commit as commit_membership
+
     if not idempotency_key or not origin_token:
         return
     db = getattr(state, "db", None)
-    if db is None or not hasattr(db, "execute_write"):
-        return
-    if not db.execute_read(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='remote_reply_to_decisions'",
+    if (
+        db is None
+        or getattr(db, "_read_only", False)
+        or not hasattr(db, "_write_lock")
+        or not hasattr(db, "_get_conn")
     ):
         return
-    if admitted_or_uncertain:
-        db.execute_write(
-            "UPDATE remote_reply_to_decisions "
-            "SET sticky = 1, "
-            "in_flight = CASE WHEN in_flight > 0 THEN in_flight - 1 ELSE 0 END "
-            "WHERE host=? AND target=? AND idempotency_key=? AND origin_token=?",
-            (host, target, idempotency_key, origin_token),
-        )
-        return
-    db.execute_write(
-        "UPDATE remote_reply_to_decisions "
-        "SET in_flight = CASE WHEN in_flight > 0 THEN in_flight - 1 ELSE 0 END "
-        "WHERE host=? AND target=? AND idempotency_key=? AND origin_token=?",
-        (host, target, idempotency_key, origin_token),
-    )
-    db.execute_write(
-        "DELETE FROM remote_reply_to_decisions "
-        "WHERE host=? AND target=? AND idempotency_key=? AND origin_token=? "
-        "AND in_flight = 0 AND sticky = 0",
-        (host, target, idempotency_key, origin_token),
-    )
+    conn = db._get_conn()
+    with db._write_lock:
+        try:
+            if not conn.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type='table' AND name='remote_reply_to_decisions'",
+            ).fetchone():
+                return
+            if admitted_or_uncertain:
+                conn.execute(
+                    "UPDATE remote_reply_to_decisions "
+                    "SET sticky = 1, "
+                    "in_flight = CASE WHEN in_flight > 0 THEN in_flight - 1 ELSE 0 END "
+                    "WHERE host=? AND target=? AND idempotency_key=? AND origin_token=?",
+                    (host, target, idempotency_key, origin_token),
+                )
+            else:
+                conn.execute(
+                    "UPDATE remote_reply_to_decisions "
+                    "SET in_flight = CASE WHEN in_flight > 0 THEN in_flight - 1 ELSE 0 END "
+                    "WHERE host=? AND target=? AND idempotency_key=? AND origin_token=?",
+                    (host, target, idempotency_key, origin_token),
+                )
+                conn.execute(
+                    "DELETE FROM remote_reply_to_decisions "
+                    "WHERE host=? AND target=? AND idempotency_key=? AND origin_token=? "
+                    "AND in_flight = 0 AND sticky = 0",
+                    (host, target, idempotency_key, origin_token),
+                )
+            commit_membership(conn, membership=False)
+        except BaseException:
+            conn.rollback()
+            raise
 
 
 def _evaluate_local_reply_to(
