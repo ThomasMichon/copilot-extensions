@@ -511,4 +511,63 @@ def test_final_pane_probe_starts_within_deadline_and_handles_clock_advance(
     assert len(probe_starts) == 1
     started_at, probe_timeout = probe_starts[0]
     assert started_at < 1.0
-    assert probe_timeout <= 0.35 + 1e-6
+    assert probe_timeout <= 1.0 + 1e-6
+
+
+def test_slow_observe_crossing_final_window_still_preserves_reserved_pane_sample(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Blocking _observe() crossing the deadline reuses the reserved in-budget pane sample."""
+    now = _setup_clock(monkeypatch)
+    log = tmp_path / "activity.jsonl"
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: tmp_path)
+    monkeypatch.setattr(activity, "log_path", lambda: log)
+    monkeypatch.setattr(sessions_pane_retire, "_mux_bin", lambda _m=None: "psmux")
+
+    probe_starts: list[float] = []
+
+    def slow_observe(_result: dict[str, Any], _bindings: dict[Any, Any]) -> dict[str, Any]:
+        # Each registration read takes 1.2s, jumping right over a narrow 350ms tail window.
+        now[0] += 1.2
+        return {
+            "state": "starting",
+            "session_id": None,
+            "session_verified": False,
+            "session_reason": "unregistered",
+            "native_process": None,
+        }
+
+    def sample_pane(sess: str, pane: str, **_kw: Any) -> dict[str, Any]:
+        probe_starts.append(now[0])
+        return {
+            "status": "live",
+            "session_name": sess,
+            "pane_id": pane,
+            "window_pane": "0.0",
+            "pane_pid": 4242,
+            "process_alive": True,
+            "launch_active": True,
+        }
+
+    monkeypatch.setattr(embody_receipt, "_observe", slow_observe)
+    monkeypatch.setattr(embody_receipt, "observe_starting_pane", sample_pane)
+
+    def operation(_target: dict[str, Any]) -> int:
+        output._json_output({
+            "ok": True,
+            "created": True,
+            "resumed": False,
+            "worktree_id": "example",
+            "session": "wt-example",
+            "new_pane": "%1",
+        })
+        return 0
+
+    rc = embody_receipt.run(argparse.Namespace(wait_session_timeout=5.0), operation)
+    result = json.loads(capfd.readouterr().out)
+    assert rc == 0
+    assert result["ok"] is True
+    assert result["session_wait"] == "startup-in-progress"
+    assert result["startup_in_progress"] is True
+    assert len(probe_starts) == 1
+    assert probe_starts[0] < 5.0

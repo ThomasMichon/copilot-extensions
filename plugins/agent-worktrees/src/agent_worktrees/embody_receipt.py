@@ -35,7 +35,7 @@ _LAUNCH_LOG_TAIL_BYTES = 64 * 1024
 
 _BINDING_RETRY_SECONDS = 2.0
 _PROGRESS_INTERVAL_SECONDS = 15.0
-_FINAL_PANE_PROBE_WINDOW_SECONDS = 0.35
+_FINAL_PANE_PROBE_WINDOW_SECONDS = 2.5
 _WINDOW_PANE_RE = re.compile(r"^[0-9]+\.[0-9]+$")
 _CONSOLE_HELPER_NAMES = frozenset({"conhost.exe", "openconsole.exe"})
 _DIRECT_COPILOT_NAMES = frozenset({"copilot", "copilot.exe"})
@@ -472,7 +472,36 @@ def run(args: argparse.Namespace, operation: Callable[[dict[str, Any]], int]) ->
             and isinstance(pane_id, str)
             and bool(pane_id)
         )
+        probe_window = min(
+            _FINAL_PANE_PROBE_WINDOW_SECONDS,
+            max(0.35, timeout * 0.25),
+        )
+
+        def _maybe_sample_pane(now_value: float) -> float:
+            nonlocal pane_obs
+            rem = deadline - now_value
+            if (
+                waiting
+                and pane_obs is None
+                and eligible_startup_target
+                and 0 < rem <= probe_window
+                and (
+                    receipt["state"] == "starting"
+                    or receipt["session_reason"] == "mux-binding-unconfirmed"
+                )
+            ):
+                assert isinstance(session_name, str) and isinstance(pane_id, str)
+                pane_obs = observe_starting_pane(
+                    session_name, pane_id, timeout=min(2.0, max(0.1, rem)),
+                )
+                return time.monotonic()
+            return now_value
+
         while True:
+            # Reserve time for the exact-pane sample before starting another
+            # potentially blocking registration read inside the final window.
+            if waiting:
+                _maybe_sample_pane(time.monotonic())
             if not waiting or time.monotonic() < deadline:
                 observation = _observe(result, bindings)
                 if (
@@ -499,24 +528,8 @@ def run(args: argparse.Namespace, operation: Callable[[dict[str, Any]], int]) ->
                     receipt["startup_in_progress"] = False
                     rc = _apply_launch_exit(result, receipt, code)
                     break
-            now_mono = time.monotonic()
+            now_mono = _maybe_sample_pane(time.monotonic())
             remaining = deadline - now_mono
-            if (
-                waiting
-                and pane_obs is None
-                and eligible_startup_target
-                and 0 < remaining <= _FINAL_PANE_PROBE_WINDOW_SECONDS
-                and (
-                    receipt["state"] == "starting"
-                    or receipt["session_reason"] == "mux-binding-unconfirmed"
-                )
-            ):
-                assert isinstance(session_name, str) and isinstance(pane_id, str)
-                pane_obs = observe_starting_pane(
-                    session_name, pane_id, timeout=min(2.0, max(0.1, remaining)),
-                )
-                now_mono = time.monotonic()
-                remaining = deadline - now_mono
             if remaining <= 0:
                 if (
                     waiting and action in {"resume", "create"}
