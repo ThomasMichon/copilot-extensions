@@ -23,7 +23,7 @@ from . import pr_publish, providers, tracking
 from .git_repository_environment import repository_identity_scope
 
 CONTRACT = "agent-worktrees.pr-creation-reconciliation.v1"
-_GIT_BUDGET_SECONDS = 30.0
+_RECONCILE_BUDGET_SECONDS = 60.0
 _RECOVERY_KEYS = frozenset({
     "recovery_contract",
     "recovery_outcome",
@@ -124,7 +124,7 @@ def _clean_head(cwd: str) -> str:
 @repository_identity_scope()
 def _verify_clean_and_landed(record: tracking.WorktreeRecord, config: cfg.Config) -> tuple[str, str]:
     cwd = record.worktree_path
-    with git_acquisition_budget.acquisition_budget(time.monotonic() + _GIT_BUDGET_SECONDS):
+    with git_acquisition_budget.acquisition_budget(time.monotonic() + _RECONCILE_BUDGET_SECONDS):
         head_sha = _clean_head(cwd)
         repo = config.default_repo
         candidates = [finalize_landing.remote_ref(repo, repo.default_branch)]
@@ -294,7 +294,7 @@ def reconcile_creation(
     try:
         with (
             repository_identity_scope(),
-            git_acquisition_budget.acquisition_budget(time.monotonic() + _GIT_BUDGET_SECONDS),
+            git_acquisition_budget.acquisition_budget(time.monotonic() + _RECONCILE_BUDGET_SECONDS),
             pr_authority.guard(),
             pr_publish.metadata_lock(worktree_id, project=config.repo_name),
         ):

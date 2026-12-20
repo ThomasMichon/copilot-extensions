@@ -474,3 +474,34 @@ def test_landing_git_checks_use_bounded_owned_execution_and_handle_timeout(
     timed_out = run_reconcile(publishing_reservation)
     assert timed_out["success"] is False
     assert "timed out" in timed_out["error"]
+
+
+def test_provider_reads_share_acquisition_deadline_and_refuse_on_slow_provider(
+    publishing_reservation: _Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees.providers.github import GitHubProvider
+
+    observed_timeouts: list[float] = []
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        timeout = float(kwargs["timeout"])
+        observed_timeouts.append(timeout)
+        return subprocess.CompletedProcess(cmd, 0, "[]", "")
+
+    monkeypatch.setattr(providers, "get_provider", lambda *a: GitHubProvider())
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    preview = run_reconcile(publishing_reservation, confirm=False, dry_run=True)
+    assert preview["success"] is True and preview["would_reconcile"] is True
+    assert len(observed_timeouts) == 2
+    assert all(0 < t <= reconcile._RECONCILE_BUDGET_SECONDS for t in observed_timeouts)
+
+    # A slow provider that exceeds the remaining budget refuses cleanly instead of waiting 120s.
+    monkeypatch.setattr(reconcile, "_RECONCILE_BUDGET_SECONDS", 0.05)
+
+    def slow_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", slow_run)
+    slow_res = run_reconcile(publishing_reservation)
+    assert slow_res["success"] is False
+    assert "timed out" in slow_res["error"] or "failed" in slow_res["error"]
