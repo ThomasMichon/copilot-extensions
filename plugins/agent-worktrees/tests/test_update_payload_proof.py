@@ -34,8 +34,11 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
 
 
 def _git(root: Path, *arguments: str) -> None:
+    """Run fixture Git isolated from the caller's Git environment, system and global config."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
     subprocess.run(
-        ["git", "-C", str(root), *arguments], check=True, capture_output=True,
+        ["git", "-C", str(root), *arguments], check=True, capture_output=True, env=env, timeout=30,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
 
@@ -70,6 +73,88 @@ def test_tracked_file_deleted_from_checkout_and_payload_refuses_skip(git_world: 
     for root in (git_world.source, git_world.installed):
         (root / "hooks" / "session-start.json").unlink()
     assert _read(git_world) is None and not _current(git_world, catalog)
+
+
+def test_git_is_never_resolved_from_the_checkout_directory(git_world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    marker = git_world.catalog.parent / "decoy-ran"
+    for name in ("git.cmd", "git.bat", "git.exe", "git"):
+        decoy = git_world.catalog / name
+        _rewrite(decoy, f"#!/bin/sh\ntouch '{marker}'\nexit 1\n")
+        decoy.chmod(0o755)
+    monkeypatch.chdir(git_world.catalog)
+    monkeypatch.setenv("PATH", os.curdir + os.pathsep + os.environ.get("PATH", ""))
+    assert _read(git_world) is not None and not marker.exists()
+
+
+@pytest.mark.parametrize("flag", ["--assume-unchanged", "--skip-worktree"])
+def test_index_hidden_deletion_refuses_skip(git_world: World, flag: str) -> None:
+    _install(git_world)
+    catalog = _read(git_world)
+    assert catalog is not None and _current(git_world, catalog)
+    _git(git_world.catalog, "update-index", flag, "plugins/agent-mcp/hooks/session-start.json")
+    for root in (git_world.source, git_world.installed):
+        (root / "hooks" / "session-start.json").unlink()
+    assert _read(git_world) is None and not _current(git_world, catalog)
+
+
+@pytest.mark.parametrize("header", ["[include]", '[includeIf "gitdir:./"]'])
+def test_included_git_config_fails_closed(world: World, header: str) -> None:
+    config = world.catalog / ".git" / "config"
+    _rewrite(config, config.read_text(encoding="utf-8") + f"{header}\n\tpath = extra.gitconfig\n")
+    assert _read(world) is None
+
+
+def test_checkout_proof_requires_the_single_effective_origin(git_world: World) -> None:
+    catalog = _read(git_world)
+    assert catalog is not None
+
+    def proof(origin: str) -> bool:
+        return update_payload_proof._checkout_matches_commit(
+            catalog.catalog_root, catalog.head, [catalog.manifest_rel], deadline=time.monotonic() + 30,
+            environment=dict(os.environ), clock=time.monotonic, origin=origin,
+        )
+
+    assert proof(catalog.raw_origin) and not proof("https://example.invalid/other.git")
+
+
+@pytest.mark.parametrize("auth_env", [False, True], ids=["inherited-env", "auth-snapshot-env"])
+def test_remapped_promoted_context_binds_one_absolute_copilot_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, auth_env: bool,
+) -> None:
+    from agent_worktrees import promoted_footprint_overlay
+
+    repo, overlay = tmp_path / "repo", tmp_path / "overlay"
+    repo.mkdir()
+    overlay.mkdir()
+    homes: list[object] = []
+    envs: list[dict[str, str]] = []
+
+    @contextmanager
+    def remap(contexts: object, *, fallback_resolver: object) -> Iterator[dict[Path | None, Path | None]]:
+        yield {repo: overlay}
+
+    def custody(home: Path | None = None) -> contextlib.nullcontext[None]:
+        homes.append(home)
+        return contextlib.nullcontext(None)
+
+    def run_acquisition(*args: Any, **kwargs: Any) -> SimpleNamespace:
+        envs.append(dict(kwargs["env"]))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setenv("COPILOT_HOME", "rel-home")
+    monkeypatch.setenv("STRIPPED_BY_AUTH", "1")
+    if auth_env:  # an explicit (here empty) auth snapshot is the child's whole environment
+        monkeypatch.setattr(_auth, "child_environment", lambda cwd: {"env": {}})
+    monkeypatch.setattr(promoted_footprint_overlay, "promoted_acquisition_contexts", remap)
+    monkeypatch.setattr(activation_preservation, "activation_custody", custody)
+    monkeypatch.setattr(reconcile, "core_installed_payload_dir", lambda name: overlay)
+    monkeypatch.setattr(_auth, "run_acquisition", run_acquisition)
+    status = update_acquisition.acquire("agent-worktrees", MARKETPLACE, "copilot", cwd=repo, engine=True)
+    # Custody and the child share the caller's home, not one relative to the remapped overlay.
+    bound = (repo / "rel-home").resolve()
+    assert status == "OK" and homes == [bound] and len(envs) == 1 and envs[0]["COPILOT_HOME"] == str(bound)
+    if auth_env:
+        assert envs[0] == {"COPILOT_HOME": str(bound)}  # the parent environment is never re-injected
 
 
 @pytest.mark.parametrize("config", [

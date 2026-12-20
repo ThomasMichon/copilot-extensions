@@ -78,6 +78,8 @@ def _bounded_origin_url(catalog: Path, *, max_bytes: int) -> str | None:
             continue
         if line.startswith("["):
             parts = line.strip("[]").strip().replace("\t", " ").split(None, 1)
+            if parts and parts[0].casefold() in ("include", "includeif"):
+                raise ValueError("included git config")
             in_origin = len(parts) == 2 and parts[0].casefold() == "remote" and parts[1] == '"origin"'
             sections += in_origin
             if sections > 1:
@@ -215,21 +217,36 @@ def _payload_trees_match(
     return True
 
 
+def _git_executable(environment: Mapping[str, str]) -> str | None:
+    """Git from absolute ``PATH`` entries only; a current-directory decoy is never run."""
+    names = ("git.exe",) if os.name == "nt" else ("git",)
+    for entry in environment.get("PATH", "").split(os.pathsep):
+        entry = entry[1:-1] if os.name == "nt" and len(entry) > 1 and entry[0] == entry[-1] == '"' else entry
+        if entry and Path(entry).is_absolute():
+            for name in names:
+                candidate = Path(entry) / name
+                if candidate.is_file() and (os.name == "nt" or os.access(candidate, os.X_OK)):
+                    return str(candidate)
+    return None
+
+
 def _checkout_matches_commit(
     catalog: Path, head: str, rel_paths: Sequence[str], *, deadline: float,
-    environment: Mapping[str, str], clock: Callable[[], float],
+    environment: Mapping[str, str], clock: Callable[[], float], origin: str | None = None,
 ) -> bool:
     """Whether Git proves the cached checkout of ``rel_paths`` is clean at ``head``.
 
     ``git status`` honors ``core.autocrlf``, so a Windows text checkout is not a false
-    mismatch; a missing, modified, untracked or ignored file is.
+    mismatch; a missing, modified, untracked, ignored or index-hidden file is, and so is
+    any effective origin other than ``origin``.
     """
     from agent_procutil import no_window_kwargs
-    from plugin_resolve.execution import execution_environment, execution_executable
 
-    env = execution_environment({key: value for key, value in environment.items() if not key.startswith("GIT_")}, catalog)
-    env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1")
-    executable = execution_executable("git", env, catalog)
+    env = {key: value for key, value in environment.items() if not key.startswith("GIT_")}
+    env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1", NoDefaultCurrentDirectoryInExePath="1")
+    executable = _git_executable(env)
+    if executable is None:
+        return False
 
     def git(*arguments: str) -> str | None:
         remaining = deadline - clock()
@@ -244,8 +261,20 @@ def _checkout_matches_commit(
         return result.stdout.rstrip("\r\n") if result.returncode == 0 else None
 
     top = git("rev-parse", "--show-toplevel")
-    return (
-        top is not None and Path(top).resolve(strict=True) == catalog.resolve(strict=True)
-        and git("rev-parse", "--verify", "HEAD^{commit}") == head
-        and git("status", "--porcelain", "-z", "--untracked-files=all", "--ignored=matching", "--", *rel_paths) == ""
+    if top is None or Path(top).resolve(strict=True) != catalog.resolve(strict=True):
+        return False
+    if git("rev-parse", "--verify", "HEAD^{commit}") != head:
+        return False
+    if origin is not None:  # one effective origin across every config scope, includes too
+        effective = git("config", "--get-all", "--null", "remote.origin.url")
+        if effective is None or not effective.endswith("\0") or effective[:-1].split("\0") != [origin]:
+            return False
+    status = git(
+        "status", "--porcelain", "-z", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none",
+        "--", *rel_paths,
     )
+    if status != "":
+        return False
+    # status trusts assume-unchanged/skip-worktree, so index-hidden edits would pass as clean.
+    listing = git("ls-files", "-v", "-z", "--", *rel_paths)
+    return listing is not None and not any(entry and (entry[0].islower() or entry[0] == "S") for entry in listing.split("\0"))

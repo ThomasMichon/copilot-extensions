@@ -369,7 +369,7 @@ def read_refreshed_catalog(marketplace: str, *, cwd: Path | None, deadline: floa
         # Git must prove the checkout is clean at that commit (a deleted tracked file leaves HEAD alone).
         if not _checkout_matches_commit(
             catalog, head, [manifest_rel, *(plugin.rel_path for plugin in plugins.values())],
-            deadline=limit, environment=environment, clock=monotonic,
+            deadline=limit, environment=environment, clock=monotonic, origin=raw_origin,
         ):
             return None
         return RefreshedCatalog(
@@ -565,7 +565,7 @@ def _current_in_catalog(name: str, marketplace: str, cwd: Path | None, catalog: 
             and _catalog_head(catalog.catalog_root) == catalog.head
             and _checkout_matches_commit(  # a mid-walk deletion or edit in the checkout
                 catalog.catalog_root, catalog.head, [catalog.manifest_rel, expected.rel_path],
-                deadline=deadline, environment=environment, clock=monotonic,
+                deadline=deadline, environment=environment, clock=monotonic, origin=catalog.raw_origin,
             )
         )
     except Exception:
@@ -592,10 +592,15 @@ def acquire(
     try:
         # Recover activation in the effective Copilot home without preparing marketplace auth
         # before promoted_contexts or coupling custody to the optional cache-root proof.
+        # One absolute home serves both custody and the child, even from a remapped promoted context.
         raw_home = os.environ.get("COPILOT_HOME")
+        bound_home = ((cwd or Path.cwd()) / Path(raw_home)).resolve() if raw_home else None
         guard = (
-            activation_preservation.activation_custody(home=((cwd or Path.cwd()) / Path(raw_home)).resolve())
-            if raw_home else activation_preservation.activation_custody()
+            activation_preservation.activation_custody(home=bound_home)
+            if bound_home is not None else activation_preservation.activation_custody()
+        )
+        home_option: dict[str, Any] = (
+            {"copilot_home": bound_home} if bound_home is not None and _accepts_keyword(_acquire, "copilot_home") else {}
         )
         with guard as custody:
             if engine and marketplace == "copilot-extensions":
@@ -614,10 +619,11 @@ def acquire(
                         refreshed_catalog=(
                             refreshed_catalog if cwd not in effective_contexts and not retired_contexts else None
                         ),
+                        **home_option,
                     )
             return _acquire(
                 name, marketplace, copilot, cwd=cwd, engine=engine,
-                started=started, custody=custody, refreshed_catalog=refreshed_catalog,
+                started=started, custody=custody, refreshed_catalog=refreshed_catalog, **home_option,
             )
     except (
         activation_preservation.PluginStateError, promoted_footprint_overlay.PromotedFootprintOverlayError, OSError,
@@ -740,6 +746,7 @@ def _acquire(
     cwd: Path | None, engine: bool, started: float,
     custody: ActivationCustody | None = None,
     refreshed_catalog: RefreshedCatalog | None = None,
+    copilot_home: Path | None = None,
 ) -> str:
     """Attempt at most twice within one target budget, re-inspecting each time.
 
@@ -788,6 +795,9 @@ def _acquire(
         argv = [copilot, "plugin", verb, ref]
         timeout = min(_ATTEMPT_TIMEOUT_S, remaining)
         environment = cast(_Environment, _auth.child_environment(cwd))
+        if copilot_home is not None:  # the home custody recovered, not one relative to a remapped cwd
+            base = environment["env"] if "env" in environment else os.environ
+            environment = {"env": {**base, "COPILOT_HOME": str(copilot_home)}}
         native_options: _NativeDeadline = (
             {"native_write_deadline": started + _TOTAL_BUDGET_S - installer_run._REAP_GRACE_S}
             if _WINDOWS and installed else {}
