@@ -8,6 +8,7 @@ import math
 import os
 from pathlib import Path
 import time
+from typing import Any
 
 from . import config, service_cache_epochs
 from .cache import PersistentCache, cache_enabled, cache_enabled_state
@@ -39,7 +40,7 @@ def binding_for(kpdb: str, group: str, entry: str, field: str) -> str:
     return database_binding(kpdb) + hashlib.sha256(subject).hexdigest()
 
 
-def _records(store: dict) -> dict:
+def _records(store: dict[str, Any]) -> dict[str, Any]:
     records = store.setdefault(COLLECTION, {})
     if not isinstance(records, dict):
         raise CacheProtectionError("Unsupported protected service cache schema")
@@ -51,25 +52,25 @@ def _available(persistent: PersistentCache) -> None:
         raise CacheProtectionError("Configured cache protection is unavailable")
 
 
-def _counter(store: dict) -> int:
+def _counter(store: dict[str, Any]) -> int:
     value = store.get("service_generation", 0)
     if type(value) is not int or value < 0:
         raise CacheProtectionError("Invalid service-cache generation metadata")
     return value
 
 
-def _entry(record: dict) -> str | None:
+def _entry(record: dict[str, Any]) -> str | None:
     value = record.get("entry")
     return config.normalize_entry(value, "") if isinstance(value, str) else None
 
 
-def _field(record: dict) -> str | None:
+def _field(record: dict[str, Any]) -> str | None:
     value = record.get("field")
     return canonical_field(value) if isinstance(value, str) else None
 
 
-def _legacy_records(store: dict, entry: str, field: str) -> list[tuple[str, str, dict]]:
-    result = []
+def _legacy_records(store: dict[str, Any], entry: str, field: str) -> list[tuple[str, str, dict[str, Any]]]:
+    result: list[tuple[str, str, dict[str, Any]]] = []
     for path, fields in store["entries"].items():
         if config.normalize_entry(path, "") != entry:
             continue
@@ -96,7 +97,7 @@ class ServiceCacheStore:
         field = canonical_field(field)
         return binding_for(self.kpdb, self.group, entry, field), entry, field
 
-    def _discard(self, records: dict, entry: str, field: str | None = None) -> bool:
+    def _discard(self, records: dict[str, Any], entry: str, field: str | None = None) -> bool:
         changed = False
         for key, record in list(records.items()):
             if (
@@ -121,7 +122,7 @@ class ServiceCacheStore:
     def record(
         self, entry: str, field: str = "password", *, max_age_seconds: int | None = None,
         canonical: bool = False,
-    ) -> dict | None:
+    ) -> dict[str, Any] | None:
         if not cache_enabled():
             return None
         _available(self.persistent)
@@ -148,12 +149,13 @@ class ServiceCacheStore:
                 or record.get("entry") != entry or record.get("field") != field
                 or not isinstance(record.get("value"), str)
                 or type(generation) is not int or generation < 0
-                or type(stamp) not in (int, float) or not math.isfinite(stamp)
+                or not isinstance(stamp, (int, float)) or isinstance(stamp, bool)
+                or not math.isfinite(stamp)
                 or not 0 <= stamp <= time.time()
                 or record.get("epochs") != service_cache_epochs.snapshot(
                     epoch_state, self.database, entry, field,
                 )
-                or max_age_seconds is not None and time.time() - stamp > max_age_seconds
+                or (max_age_seconds is not None and time.time() - stamp > max_age_seconds)
             ):
                 return None
             return dict(record)
