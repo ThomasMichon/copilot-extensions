@@ -228,22 +228,64 @@ def coordinator_service_environment(
     return apply_service_env_overlay(env, root, strict=strict)
 
 
-def capture_service_environment(root: Path) -> dict[str, str]:
+def _validate_captured_root_pins(
+    original: dict[str, str], effective: dict[str, str], root: Path, *, source_name: str,
+) -> dict[str, str]:
     from . import config
 
-    original = dict(os.environ)
-    effective = coordinator_service_environment(original, root, strict=True)
     if effective.get(INSTALL_DIR_ENV) != original.get(INSTALL_DIR_ENV) and (
         not effective.get(INSTALL_DIR_ENV) or Path(effective[INSTALL_DIR_ENV]).expanduser() != root
     ):
-        raise ValueError("service.env cannot redirect the selected installation")
+        raise ValueError(f"{source_name} cannot redirect the selected installation")
     key = "COPILOT_EXTENSIONS_CONTEXT"
     if effective.get(key, "").strip() != original.get(key, "").strip():
-        raise ValueError("service.env cannot change installation context")
+        raise ValueError(f"{source_name} cannot change installation context")
     routing = config.routing_dir()
     key = config.ROUTING_DIR_ENV
     if effective.get(key) != original.get(key) and Path(effective.get(key) or root).expanduser() != routing:
-        raise ValueError("service.env cannot redirect the selected routing directory")
+        raise ValueError(f"{source_name} cannot redirect the selected routing directory")
     effective[INSTALL_DIR_ENV] = str(root)
     effective[key] = str(routing)
     return effective
+
+
+def capture_service_environment(root: Path) -> dict[str, str]:
+    original = dict(os.environ)
+    effective = coordinator_service_environment(original, root, strict=True)
+    return _validate_captured_root_pins(original, effective, root, source_name="service.env")
+
+
+def capture_supervisor_environment(
+    root: Path, profile: Path | None = None, *, base: dict[str, str] | None = None,
+) -> dict[str, str]:
+    """Build supervisor environment from ``supervisor.env`` (or a classic profile), never ``service.env``."""
+    original = dict(os.environ if base is None else base)
+    effective = dict(original)
+    key = "AGENT_DISPATCH_REGISTRAR_DIR"
+    if os.name == "nt":
+        effective = {name: value for name, value in effective.items() if name.upper() != key}
+    effective[key] = str(root.expanduser().absolute() / "registrar")
+    env_file = root / "supervisor.env" if profile is None else profile
+    try:
+        env_file.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        from .registrar_discovery import _parse_env_file
+
+        for k, value in _parse_env_file(env_file, strict=True).items():
+            effective[k.upper() if os.name == "nt" else k] = _expand_service_env_value(value, effective)
+    return _validate_captured_root_pins(original, effective, root, source_name=env_file.name)
+
+
+def coordinator_config_identity(root: Path, *, load_config_fn, config_identity_fn) -> str:
+    """Compute coordinator config identity using ``service.env`` without leaking it into the caller."""
+    previous = dict(os.environ)
+    captured = capture_service_environment(root)
+    try:
+        os.environ.clear()
+        os.environ.update(captured)
+        return str(config_identity_fn(load_config_fn(), base_dir=root))
+    finally:
+        os.environ.clear()
+        os.environ.update(previous)

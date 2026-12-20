@@ -917,7 +917,7 @@ exit $LASTEXITCODE
 
 
 def command(args: argparse.Namespace) -> int:
-    from .install_paths import capture_service_environment
+    from .install_paths import capture_service_environment, capture_supervisor_environment
     from .installation_policy import windows_policy
 
     # A footprint switch defers supervisors until it commits: they start autonomous
@@ -929,10 +929,12 @@ def command(args: argparse.Namespace) -> int:
     if policy["windows_scheduled_task"] in {"enabled", "absent"}:
         policy = windows_policy(root, reconcile=True, observe_supervisor=False, include_primary=True)
     supervise = policy["start_supervisor"] and not deferred
-    captured = capture_service_environment(root)
     previous = dict(os.environ)
+    captured = capture_service_environment(root)
+    supervisor_env = capture_supervisor_environment(root, base=previous) if supervise else previous
     try:
-        os.environ.update(captured)
+        os.environ.clear()
+        os.environ.update(supervisor_env)
         plan = None
         if supervise:
             shared_activation = None
@@ -955,6 +957,8 @@ def command(args: argparse.Namespace) -> int:
         if policy["start_coordinator"]:
             from .coordinator_cli import _cmd_cutover
 
+            os.environ.clear()
+            os.environ.update(captured)
             result = _cmd_cutover(
                 argparse.Namespace(json=True, health_timeout=60.0, drain_timeout=60.0, force=False, recover=False),
                 source_replacement=True, source_environment=captured,
@@ -962,6 +966,8 @@ def command(args: argparse.Namespace) -> int:
         if result != 0:
             return result
         if supervise:
+            os.environ.clear()
+            os.environ.update(supervisor_env)
             ensure_supervisor(root, plan=plan, pending_on_timeout=True)
         return 0
     finally:

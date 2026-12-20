@@ -494,13 +494,18 @@ def configure_admission(daemon: Any, args: Any, guard: Any, clients: Any) -> Can
         daemon.declared_source = lambda: read_legacy_declarations(enabled=args.legacy_env)
 
     def probe() -> None:
+        from .install_paths import coordinator_config_identity
+
         with _client(args, ensure=False, allow_ssh_failover=False) as peer:
             health = peer.health()
         slot = health.get("slot", {})
         pid = slot.get("pid")
+        expected_identity = coordinator_config_identity(
+            install_dir(), load_config_fn=load_config, config_identity_fn=config_identity,
+        )
         if (
             health.get("status") != "ok"
-            or health.get("runtime_config_identity") != config_identity(load_config(), base_dir=install_dir())
+            or health.get("runtime_config_identity") != expected_identity
             or type(pid) is not int or pid <= 0
             or not slot.get("process_start_time")
             or process_start_time(pid) != slot["process_start_time"]

@@ -533,3 +533,101 @@ def test_native_classic_extra_flags_cannot_bypass_the_environment_label_gate(
     plan = source_start.supervisor_plan(tmp_path)
     assert isinstance(plan, source_start.ClassicStartupPlan)
     assert plan.profiles == ()
+
+
+def test_source_start_isolates_supervisor_from_coordinator_service_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_dispatch import coordinator_cli, source_start
+
+    _sources(monkeypatch, declarations=[object()])
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    for var in (
+        "AGENT_DISPATCH_SHARED_URL",
+        "AGENT_DISPATCH_FEDERATION_ROLE",
+        "AGENT_DISPATCH_POOL_PUBLICATION",
+        "AGENT_DISPATCH_CORE_V2",
+        "AGENT_DISPATCH_WEBHOOK_GITHUB_SECRET_COMMAND",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    (tmp_path / "service.env").write_text(
+        "AGENT_DISPATCH_HOST=127.0.0.1\n"
+        "AGENT_DISPATCH_FEDERATION_ROLE=standby\n"
+        "AGENT_DISPATCH_SHARED_URL=https://hub.example/agent-dispatch\n"
+        "AGENT_DISPATCH_POOL_PUBLICATION=1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "supervisor.env").write_text(
+        "AGENT_DISPATCH_SUPERVISE_MODE=serve\n"
+        "AGENT_DISPATCH_CORE_V2=1\n"
+        "AGENT_DISPATCH_WEBHOOK_GITHUB_SECRET_COMMAND=echo hook-secret\n",
+        encoding="utf-8",
+    )
+
+    observed: dict[str, dict[str, str | None]] = {}
+
+    def cutover(_args: Any, **kwargs: Any) -> int:
+        src_env = kwargs["source_environment"]
+        observed["coordinator"] = {
+            "shared_url": os.environ.get("AGENT_DISPATCH_SHARED_URL"),
+            "pool_pub": os.environ.get("AGENT_DISPATCH_POOL_PUBLICATION"),
+            "src_shared_url": src_env.get("AGENT_DISPATCH_SHARED_URL"),
+        }
+        return 0
+
+    def ensure(_root: Path, **kwargs: Any) -> dict[str, object]:
+        observed["supervisor"] = {
+            "shared_url": os.environ.get("AGENT_DISPATCH_SHARED_URL"),
+            "fed_role": os.environ.get("AGENT_DISPATCH_FEDERATION_ROLE"),
+            "pool_pub": os.environ.get("AGENT_DISPATCH_POOL_PUBLICATION"),
+            "core_v2": os.environ.get("AGENT_DISPATCH_CORE_V2"),
+            "webhook_cmd": os.environ.get("AGENT_DISPATCH_WEBHOOK_GITHUB_SECRET_COMMAND"),
+        }
+        return {"status": "ready"}
+
+    monkeypatch.setattr(coordinator_cli, "_cmd_cutover", cutover)
+    monkeypatch.setattr(source_start, "ensure_supervisor", ensure)
+
+    assert source_start.command(argparse.Namespace(json=True)) == 0
+    assert observed["coordinator"] == {
+        "shared_url": "https://hub.example/agent-dispatch",
+        "pool_pub": "1",
+        "src_shared_url": "https://hub.example/agent-dispatch",
+    }
+    assert observed["supervisor"] == {
+        "shared_url": None,
+        "fed_role": None,
+        "pool_pub": None,
+        "core_v2": "1",
+        "webhook_cmd": "echo hook-secret",
+    }
+
+
+def test_coordinator_config_identity_reads_service_env_without_leaking(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_dispatch import config, install_paths, source_start
+
+    monkeypatch.delenv("AGENT_DISPATCH_POOL_PUBLICATION", raising=False)
+    monkeypatch.delenv("AGENT_DISPATCH_SHARED_URL", raising=False)
+    (tmp_path / "service.env").write_text(
+        "AGENT_DISPATCH_POOL_PUBLICATION=1\n"
+        "AGENT_DISPATCH_SHARED_URL=https://hub.example/agent-dispatch\n",
+        encoding="utf-8",
+    )
+    identity = install_paths.coordinator_config_identity(
+        tmp_path, load_config_fn=config.load_config, config_identity_fn=source_start.config_identity,
+    )
+    expected = source_start.config_identity(
+        config.Config(
+            host=config.DEFAULT_HOST,
+            port=config.DEFAULT_PORT,
+            db_path=str(tmp_path / "tasks.db"),
+            pool_publication_enabled=True,
+        ),
+        base_dir=tmp_path,
+    )
+    assert identity == expected
+    assert "AGENT_DISPATCH_POOL_PUBLICATION" not in os.environ
+    assert "AGENT_DISPATCH_SHARED_URL" not in os.environ
