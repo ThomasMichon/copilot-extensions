@@ -106,10 +106,12 @@ def test_package_install_refuses_broken_uv_without_unrestricted_fallback(
     (fake_bin / "uv.exe").write_bytes(b"not a Windows executable")
     marker = tmp_path / "pip-fallback-ran"
     venv = tmp_path / "venv"
+    base_python = str(getattr(sys, "_base_executable", sys.executable))
+    create_no_window = int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
     subprocess.run(
-        [sys._base_executable, "-I", "-m", "venv", "--without-pip", str(venv)],
+        [base_python, "-I", "-m", "venv", "--without-pip", str(venv)],
         capture_output=True, text=True, check=True, timeout=30,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        creationflags=create_no_window,
     )
     python = venv / "Scripts/python.exe"
     payload = _release_payload(tmp_path)
@@ -151,6 +153,7 @@ def test_package_install_refuses_broken_uv_without_unrestricted_fallback(
         "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
     }
 
+    assert PWSH is not None
     proc = subprocess.run(
         [PWSH, "-NoProfile", "-File", str(script)],
         cwd=payload,
@@ -198,6 +201,7 @@ def test_uv_receives_the_complete_local_dependency_graph_in_one_call(tmp_path: P
         "  throw 'plugin must resolve its closure after the dependency batch'",
         "}",
     ]), encoding="utf-8")
+    assert PWSH is not None
     result = subprocess.run(
         [PWSH, "-NoProfile", "-File", str(script)],
         cwd=tmp_path, capture_output=True, text=True, timeout=10, check=False,
@@ -278,6 +282,7 @@ def test_shell_canonical_install_includes_vendored_dependencies(tmp_path: Path, 
     )
     env = {**os.environ, "TEST_FALLBACK_MARKER": str(marker)}
 
+    assert BASH is not None
     proc = subprocess.run(
         [BASH, str(script)],
         capture_output=True,
@@ -399,6 +404,7 @@ def test_shell_canonical_install_resolves_sources_when_local_copy_absent(tmp_pat
     )
     env = {**os.environ, "TEST_FALLBACK_MARKER": str(marker), "HOME": str(tmp_path / "home")}
 
+    assert BASH is not None
     proc = subprocess.run(
         [BASH, str(script)],
         capture_output=True,
