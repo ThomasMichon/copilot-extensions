@@ -128,8 +128,11 @@ def _open_verified_cache_dir(cache_dir: Path) -> int | None:
             if info.st_uid != os.geteuid():
                 raise PlanError("vault token cache_dir owner does not match current user")
             if stat.S_IMODE(info.st_mode) & 0o077:
+                fchmod = getattr(os, "fchmod", None)
                 try:
-                    os.fchmod(dir_fd, 0o700)
+                    if fchmod is None:
+                        raise OSError("fchmod unavailable")
+                    fchmod(dir_fd, 0o700)
                     info = os.fstat(dir_fd)
                 except OSError:
                     raise PlanError("vault token cache_dir permissions must be owner-private (0700)") from None

@@ -98,8 +98,8 @@ def test_replay_observer_exponential_backoff_defers_after_consecutive_failures(
 
     attempts: list[int] = []
 
-    def fail_snapshot(*args: object, **kwargs: object) -> None:
-        attempts.append(int(args[1]))  # type: ignore[arg-type]
+    def fail_snapshot(_repo: str, number: int, *_args: object, **_kwargs: object) -> None:
+        attempts.append(number)
         raise ValueError("transient 429")
 
     monkeypatch.setattr("agent_pull_requests.watch_observer.fetch_snapshot", fail_snapshot)
@@ -159,8 +159,9 @@ def test_pacing_worker_rechecks_backoff_before_launch(
 
     launched: list[int] = []
 
-    def fail_first_and_trip_cooldown(*args: object, **kwargs: object) -> None:
-        pr_num = int(args[1])  # type: ignore[arg-type]
+    def fail_first_and_trip_cooldown(
+        _repo: str, pr_num: int, *_args: object, **_kwargs: object,
+    ) -> None:
         launched.append(pr_num)
         # Simulate another peer / provider Retry-After tripping cooldown while worker B waits in pacing.
         obs._record_ado_cooldown(ident, 30)
@@ -221,10 +222,11 @@ def test_burst_limit_caps_waiting_and_periodic_reads_in_one_cycle(
         },
     )
 
-    def fake_snapshot(*args: object, **kwargs: object) -> object:
+    def fake_snapshot(
+        _repo: str, pr_num: int, *_args: object, **_kwargs: object,
+    ) -> object:
         from agent_pull_requests.watch_contract import PRSnapshot
 
-        pr_num = int(args[1])  # type: ignore[arg-type]
         fetched.append(pr_num)
         return PRSnapshot(
             pr_state="open",
