@@ -1,0 +1,52 @@
+# Central cached read: source slice
+
+The central cached-read components are opt-in and not connected to the
+installed daemon, CLI, or Gateway. Existing local reads and the
+[federated account-source relay](federated-relay.md) are unchanged. No
+consumer can opt a machine in through a repository or a request.
+
+- A local owner can explicitly compose `CentralReadClient` with one trusted
+  `Enrollment` and a provider for one protected `MachineIdentity` slot.
+  `LOCAL` means the binding is not enrolled; it is the only result that
+  permits ordinary local routing. A configured binding stays reserved if
+  remote reads are disabled. The owner must enforce caller and destination
+  admission before calling the client.
+- `CentralReadBroker` admits one fixed `POST /vault/v1/cache/read`. Its owner
+  supplies identity verification and a binding mapped to one canonical
+  protected cache field. The request names only an opaque binding and a
+  correlation ID. The broker intersects the authenticated machine grant
+  with that binding and never unlocks the database, reads on a miss, or
+  falls back to legacy credentials.
+- Both interfaces require an audit sink for issuance. Events contain
+  outcome codes and bounded correlation metadata, not request credentials,
+  reply values, selectors, origins, or raw exceptions. An owner supplies
+  the audit sink's protected retention and service metadata.
+
+The transport seam assumes that the owner enforces the exact HTTPS origin,
+private ingress, TLS verification, request and response size bounds, no
+redirects or proxy overrides, and a finite time budget. Raw HTTP framing
+and serialization are not part of this slice. Only a documented
+temporary-unavailable reply from the trusted endpoint or an allowlisted
+connection-availability failure before any response is eligible for
+backup. Untyped HTTP errors, partial replies, TLS failures, bad versions,
+wrong scope, replays, and older revisions in the observing owner do not
+permit backup.
+
+`ProtectedBackup` uses a separate collection inside the existing owner-protected
+cache. It never imports legacy records or uses the Windows machine-scope
+fallback copy. A successful audited online read
+can create a backup only if both the server grant and local enrollment
+permit it. The deadline is bounded by the service record and identity
+expiry, the server lease, and the local maximum since the online read.
+Neither fallback nor reconnect attempts renew it. Definitive denial or an
+authoritative miss replaces the replica with a fence; a failed fence
+blocks offline issuance for that owner without blocking authorized
+online reads. An in-memory witness for the latest delivery and a
+sleep-inclusive clock are required, so offline reads fail closed after
+owner restart, clock rollback, or loss of the protected cache.
+
+The integration tests exercise the owner-to-broker contract using a
+synthetic machine and cache field, injected transport and clocks, and
+isolated caches. Native transport, owner configuration and IPC wiring,
+identity enrollment, and production ingress are prerequisite follow-up
+work, not activation steps for this slice.
