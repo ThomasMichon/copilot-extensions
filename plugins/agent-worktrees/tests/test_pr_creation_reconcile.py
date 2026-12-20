@@ -656,13 +656,15 @@ def test_allows_already_tracked_terminal_sibling_pr_and_refuses_untracked_or_mis
         },
     ]
 
+    list_state = ["MERGED"]
+
     def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         if "list" in cmd:
             return subprocess.CompletedProcess(
                 cmd, 0,
                 json.dumps([{
                     "number": 4071, "url": "https://github.com/example/repo/pull/4071",
-                    "state": "MERGED", "headRefOid": "a" * 40, "baseRefName": "master",
+                    "state": list_state[0], "headRefOid": "a" * 40, "baseRefName": "master",
                 }]),
                 "",
             )
@@ -689,19 +691,30 @@ def test_allows_already_tracked_terminal_sibling_pr_and_refuses_untracked_or_mis
     }]
     assert run_reconcile(publishing_reservation, confirm=False, dry_run=True)["success"] is False
 
-    # Closed sibling with omitted merged_at key must be refused as incomplete provider data.
+    # Closed sibling with omitted merged_at key must reach confirm_only_known_terminal and refuse.
     record.prs[0].state = "closed"
     tracking.save_record(record)
+    list_state[0] = "CLOSED"
     gh_rows[:] = [{
         "number": 4071, "state": "closed",
         "base": {"repo": {"full_name": "example/repo"}}, "head": {"ref": record.pr.branch},
     }]
-    assert run_reconcile(publishing_reservation, confirm=False, dry_run=True)["success"] is False
+    missing_key_res = run_reconcile(publishing_reservation, confirm=False, dry_run=True)
+    assert missing_key_res["success"] is False
+    assert "absence is not confirmed" in missing_key_res["error"]
+
+    # Explicit merged_at=None for the closed sibling succeeds.
+    gh_rows[:] = [{
+        "number": 4071, "state": "closed", "merged_at": None,
+        "base": {"repo": {"full_name": "example/repo"}}, "head": {"ref": record.pr.branch},
+    }]
+    assert run_reconcile(publishing_reservation, confirm=False, dry_run=True)["success"] is True
 
     # Cross-host sibling URL (different provider host) must never exempt a PR on this host.
     record.prs[0].state = "merged"
     record.prs[0].url = "https://ghe.internal.example/example/repo/pull/4071"
     tracking.save_record(record)
+    list_state[0] = "MERGED"
     gh_rows[:] = [{
         "number": 4071, "state": "closed", "merged_at": "2026-11-04T07:17:00Z",
         "base": {"repo": {"full_name": "example/repo"}}, "head": {"ref": record.pr.branch},
@@ -716,3 +729,46 @@ def test_allows_already_tracked_terminal_sibling_pr_and_refuses_untracked_or_mis
     fresh = tracking.load_record(path)
     assert fresh.prs[0].number == 4071 and fresh.prs[0].state == "merged"
     assert reconcile.retired(fresh.prs[1])
+
+
+def test_confirm_only_known_terminal_page_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_worktrees.providers import github_head_absence
+    from agent_worktrees.providers.github import GitHubProvider
+
+    seen_argvs: list[list[str]] = []
+    payload: list[dict[str, Any]] = []
+
+    def fake_run_cli(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_argvs.append(args)
+        return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
+
+    monkeypatch.setattr(github_head_absence, "run_cli", fake_run_cli)
+    provider = GitHubProvider()
+    branch = "pr/reused-head"
+
+    def make_rows(count: int) -> tuple[list[dict[str, Any]], dict[int, str]]:
+        rows = [
+            {
+                "number": idx,
+                "state": "closed",
+                "merged_at": "2026-11-04T07:17:00Z",
+                "base": {"repo": {"full_name": "example/repo"}},
+                "head": {"ref": branch},
+            }
+            for idx in range(1, count + 1)
+        ]
+        return rows, {idx: "merged" for idx in range(1, count + 1)}
+
+    rows_99, known_99 = make_rows(99)
+    payload[:] = rows_99
+    assert github_head_absence.confirm_only_known_terminal(
+        provider, "example/repo", branch, known_terminal=known_99,
+    ) is True
+    assert "per_page=100" in seen_argvs[-1]
+
+    rows_100, known_100 = make_rows(100)
+    payload[:] = rows_100
+    assert github_head_absence.confirm_only_known_terminal(
+        provider, "example/repo", branch, known_terminal=known_100,
+    ) is False
+    assert "per_page=100" in seen_argvs[-1]
