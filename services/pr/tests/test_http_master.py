@@ -658,7 +658,7 @@ def test_integrated_http_master_lifecycle_in_local_host_config(tmp_path: Path) -
             "repository_cache": {
                 "protocol": "agent-pull-requests.repository-cache/v1",
                 "socket": str(root / "local.sock"),
-                "peers": [{"uid": os.getuid(), "principal": "local-master"}],
+                "peers": [{"uid": int(getattr(os, "getuid", lambda: 0)()), "principal": "local-master"}],
                 "repositories": [
                     {
                         "target": "ado-sample",
