@@ -1459,4 +1459,31 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
     assert cfg_evil.project == ""
     assert cfg_evil.source == "inferred"
 
+    # 10. Global implicit-GitHub credentials must never leak into an ADO repository or override.
+    (wt_home / "config.yaml").write_text(
+        yaml.safe_dump({"pr": {"token_env": "GLOBAL_GH_SECRET"}}),
+        encoding="utf-8",
+    )
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "ado-clean": {
+                    "remote": "https://dev.azure.com/contoso/CleanProj/_git/clean-app",
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    (home / ".ado-clean").mkdir(exist_ok=True)
+    (home / ".ado-clean" / "config.yaml").write_text(
+        yaml.safe_dump({"pr": {"provider": "azure-devops", "api_base": "https://dev.azure.com/contoso"}}),
+        encoding="utf-8",
+    )
+    cfg_ado_clean = resolve_repo_config(
+        "CleanProj/clean-app", project="ado-clean", cwd=empty_cwd, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_ado_clean.protocol == "azure-devops"
+    assert cfg_ado_clean.token_env == ""
+    assert cfg_ado_clean.token_command == ""
+
 
