@@ -8,6 +8,7 @@ import json
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -15,6 +16,7 @@ from agent_worktrees import output, update_events, update_runtime, update_runtim
 
 PLUGINS = Path(__file__).resolve().parents[2]
 _MARKER: contextvars.ContextVar[str] = contextvars.ContextVar("parallel_leaf_marker", default="unset")
+Journal = tuple[list[tuple[str, str]], dict[str, Any]]
 
 
 def _step(tmp_path: Path, name: str, **manifest: object) -> update_runtime_plan.RuntimeUpdateStep:
@@ -25,31 +27,37 @@ def _step(tmp_path: Path, name: str, **manifest: object) -> update_runtime_plan.
 
 
 @pytest.fixture
-def journal(monkeypatch: pytest.MonkeyPatch) -> tuple[list[tuple[str, str]], dict[str, object]]:
+def journal(monkeypatch: pytest.MonkeyPatch) -> Journal:
     events: list[tuple[str, str]] = []
+    records: dict[str, Any] = {}
+
+    def emitter(kind: str) -> Any:
+        def emit(text: str) -> None:
+            events.append((kind, text))
+        return emit
+
+    def record(phase: str, component: str, status: str, **options: Any) -> None:
+        records[component.split("@")[0]] = options.get("duration_ms")
+
     for kind in ("header", "info", "ok", "warn"):
-        monkeypatch.setattr(output, kind, lambda text, kind=kind: events.append((kind, text)))
-    records: dict[str, object] = {}
-    monkeypatch.setattr(
-        update_events, "record",
-        lambda phase, component, status, **options: records.__setitem__(
-            component.split("@")[0], options.get("duration_ms"),
-        ),
-    )
+        monkeypatch.setattr(output, kind, emitter(kind))
+    monkeypatch.setattr(update_events, "record", record)
     monkeypatch.delenv("AGENT_WORKTREES_UPDATE_PARALLEL_LEAVES", raising=False)
     return events, records
 
 
-def test_leaves_run_concurrently_and_the_serial_tail_waits(tmp_path, monkeypatch, journal) -> None:
+def test_leaves_run_concurrently_and_the_serial_tail_waits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal: Journal,
+) -> None:
     events, records = journal
-    leaves = [_step(tmp_path, name) for name in ("agent-containers", "agent-machines", "agent-mcp")]
-    first, last = _step(tmp_path, "agent-pull-requests"), _step(tmp_path, "agent-logger")
+    leaves = [_step(tmp_path, name) for name in ("agent-containers", "agent-machines")]
+    tail = [_step(tmp_path, name) for name in ("agent-pull-requests", "agent-mcp", "agent-logger")]
     barrier = threading.Barrier(len(leaves), timeout=10)
     lock = threading.Lock()
     finished: list[str] = []
-    calls: list[tuple[str, dict]] = []
+    calls: list[tuple[str, dict[str, Any]]] = []
 
-    def execute(step, **options):
+    def execute(step: update_runtime_plan.RuntimeUpdateStep, **options: Any) -> str:
         with lock:
             calls.append((step.name, options))
         if step.name not in update_runtime._PARALLEL_LEAF_ALLOWLIST:
@@ -57,7 +65,7 @@ def test_leaves_run_concurrently_and_the_serial_tail_waits(tmp_path, monkeypatch
             return "OK"
         assert _MARKER.get() == "main"  # each task runs in its own copied context
         barrier.wait()  # only passes when every leaf runs at the same time
-        time.sleep(0.4 if step.name == "agent-mcp" else 0)
+        time.sleep(0.4 if step.name == "agent-machines" else 0)
         options["capture_log"].append(f"{step.name} installer line")
         with lock:
             finished.append(step.name)
@@ -67,29 +75,32 @@ def test_leaves_run_concurrently_and_the_serial_tail_waits(tmp_path, monkeypatch
     _MARKER.set("main")
 
     assert update_runtime._reconcile_registered_runtimes(
-        tmp_path, "linux", plan=(first, *leaves, last),
+        tmp_path, "linux", plan=(tail[0], leaves[0], tail[1], leaves[1], tail[2]),
     )
 
-    assert [name for name, options in calls if not options] == ["agent-pull-requests", "agent-logger"]
-    assert all(options["suppress_header"] for name, options in calls if options)
-    headers = [text for kind, text in events if kind == "header"]
-    assert headers == [f"Updating Runtime: {step.name}" for step in leaves]
+    assert [name for name, options in calls if not options] == [step.name for step in tail]
+    assert all(options["suppress_header"] for _, options in calls if options)
+    assert [text for kind, text in events if kind == "header"] == [
+        f"Updating Runtime: {step.name}" for step in leaves
+    ]
     for step in leaves:
         header = events.index(("header", f"Updating Runtime: {step.name}"))
         assert events[header + 1] == ("info", f"{step.name} installer line")
-    assert records["agent-mcp"] >= 300
+    assert records["agent-machines"] >= 300
     assert records["agent-containers"] < 400  # not charged for its slow sibling
 
 
-def test_override_of_one_worker_keeps_every_step_serial(tmp_path, monkeypatch, journal) -> None:
+def test_override_of_one_worker_keeps_every_step_serial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, journal: Journal,
+) -> None:
     monkeypatch.setenv("AGENT_WORKTREES_UPDATE_PARALLEL_LEAVES", "1")
-    seen: list[tuple[bool, dict]] = []
-    monkeypatch.setattr(
-        update_runtime, "_execute_runtime_step",
-        lambda step, **options: seen.append(
-            (threading.current_thread() is threading.main_thread(), options),
-        ) or "OK",
-    )
+    seen: list[tuple[bool, dict[str, Any]]] = []
+
+    def execute(step: update_runtime_plan.RuntimeUpdateStep, **options: Any) -> str:
+        seen.append((threading.current_thread() is threading.main_thread(), options))
+        return "OK"
+
+    monkeypatch.setattr(update_runtime, "_execute_runtime_step", execute)
     plan = tuple(_step(tmp_path, name) for name in ("agent-containers", "agent-machines"))
 
     assert update_runtime._reconcile_registered_runtimes(tmp_path, "linux", plan=plan)
@@ -99,8 +110,8 @@ def test_override_of_one_worker_keeps_every_step_serial(tmp_path, monkeypatch, j
 @pytest.mark.parametrize(
     "variant", ["zero-downtime", "service", "scheduled-task", "resolved", "not-allowlisted", "no-manifest"],
 )
-def test_leaf_classification_fails_closed(tmp_path, variant: str) -> None:
-    name = "agent-logger" if variant == "not-allowlisted" else "agent-mcp"
+def test_leaf_classification_fails_closed(tmp_path: Path, variant: str) -> None:
+    name = "agent-mcp" if variant == "not-allowlisted" else "agent-machines"
     step = _step(tmp_path, name, **({"zeroDowntimeUpdate": True} if variant == "zero-downtime" else {}))
     scripts = step.artifact / "scripts"
     if variant == "service":
@@ -113,7 +124,7 @@ def test_leaf_classification_fails_closed(tmp_path, variant: str) -> None:
         step = dataclasses.replace(step, status="SKIPPED (current)")
 
     assert update_runtime._is_parallel_leaf_step(step) is False
-    assert update_runtime._is_parallel_leaf_step(_step(tmp_path / "plain", "agent-mcp")) is True
+    assert update_runtime._is_parallel_leaf_step(_step(tmp_path / "plain", "agent-machines")) is True
 
 
 @pytest.mark.guard
@@ -127,6 +138,12 @@ def test_allowlisted_leaves_own_no_service_task_or_cutover(name: str) -> None:
     for script in (plugin / "scripts").glob("*"):
         if script.stem in {"install", "init"}:
             text = script.read_text(encoding="utf-8", errors="replace")
-            for marker in ("restart --if-running", "Register-ScheduledTask", "Set-ScheduledTask"):
-                assert marker not in text, f"{script} owns a service or task: {marker}"
-    assert not {"agent-pull-requests", "agent-logger"} & update_runtime._PARALLEL_LEAF_ALLOWLIST
+            for marker in (
+                "restart --if-running", "Register-ScheduledTask", "Set-ScheduledTask", "publish_incoming",
+            ):
+                assert marker not in text, f"{script} owns a service, task or route: {marker}"
+
+
+@pytest.mark.guard
+def test_service_owning_runtimes_stay_in_the_serial_tail() -> None:
+    assert not {"agent-pull-requests", "agent-logger", "agent-mcp"} & update_runtime._PARALLEL_LEAF_ALLOWLIST

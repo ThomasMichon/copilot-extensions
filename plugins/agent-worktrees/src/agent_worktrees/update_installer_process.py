@@ -8,6 +8,7 @@ import re
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 from agent_procutil import no_window_flags
 
@@ -59,15 +60,15 @@ def installer_deadline_status(error: Exception) -> str:
     return f"invalid installer deadline: {error}"
 
 
-def _run_human_installer(argv, *, label: str, receipt_owned: bool = False,
-                         capture_log: list[str] | None = None, **kwargs):
+def _run_human_installer(argv: Any, *, label: str, receipt_owned: bool = False,
+                         capture_log: list[str] | None = None, **kwargs: Any) -> Any:
     """Adapt only known-human installer streams, never a parsed JSON command."""
     run = installer_run.run_installer if receipt_owned else subprocess.run
     if capture_log is not None and receipt_owned and output.current_operation() is None:
         # Concurrent plain-console installers buffer their lines for ordered replay.
         kwargs["log"] = capture_log.append
 
-    def complete(human, result):
+    def complete(human: Any, result: Any) -> None:
         if human is not None:
             status = result.status if receipt_owned else f"exit {result.returncode}"
             succeeded = status == "OK" if receipt_owned else result.returncode == 0

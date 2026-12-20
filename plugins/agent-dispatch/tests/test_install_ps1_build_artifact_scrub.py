@@ -86,7 +86,7 @@ def _extract_install_pkg_block() -> str:
 def _run_harness(
     plugin_dir: Path, stub_body: str, extra_script: str, *,
     have_uv: bool = True, block: str | None = None, repository: Path | None = None,
-) -> subprocess.CompletedProcess:
+) -> subprocess.CompletedProcess[str]:
     libraries = {
         package: plugin_dir / "libs" / lib
         for package, lib in LIBRARIES.items()
@@ -173,7 +173,7 @@ exit $code
         encoding="utf-8",
     )
     return subprocess.run(
-        [_PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness)],
+        [str(_PWSH), "-NoProfile", "-NonInteractive", "-File", str(harness)],
         cwd=plugin_dir,
         capture_output=True,
         text=True,

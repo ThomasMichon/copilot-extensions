@@ -174,7 +174,10 @@ import shutil
 import subprocess
 import sys
 import sysconfig
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib  # type: ignore[no-redef,import-not-found,unused-ignore]
 import venv
 import zipfile
 from datetime import datetime, timedelta, timezone
@@ -204,7 +207,7 @@ if args[:1] == ['build']:
         [str(python), '-I', '-B', '-c',
          'import setuptools.build_meta as backend; print(backend.build_wheel(' + repr(str(output)) + '))'],
         cwd=project, capture_output=True, text=True, check=True, timeout=60,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0,
     )
     with (fixture / 'installs.jsonl').open('a') as log:
         log.write(json.dumps(args) + '\\n')
@@ -259,7 +262,7 @@ assert python.resolve().is_relative_to(root.resolve())
 result = subprocess.run(
     [str(python), '-I', '-c', 'import sysconfig; print(sysconfig.get_paths()["purelib"])'],
     capture_output=True, text=True, check=True, timeout=20,
-    creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
+    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0,
 )
 site = Path(result.stdout.strip())
 assert site.resolve().is_relative_to(root.resolve())
@@ -716,7 +719,7 @@ def test_native_uninstall_removes_only_owned_commands(
                 "logger-policy", sys.executable, str(payload / "scripts"), str(root), str(local_bin)]
     result = subprocess.run(
         argv, cwd=root.parent, env=env, capture_output=True, text=True, timeout=60,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     for name in foreign:
@@ -1792,7 +1795,10 @@ _VENDORED_LIB_DIRS = sorted(_vendored_path_dependencies().values())
 def test_installers_resolve_every_vendored_lib_in_one_transaction() -> None:
     """uv resolves the helper closure through [tool.uv.sources] in one call;
     each vendored lib's [tool.uv] cache-keys rebuild it on source change."""
-    import tomllib
+    try:
+        import tomllib
+    except ModuleNotFoundError:  # Python 3.10
+        import tomli as tomllib  # type: ignore[no-redef,import-not-found,unused-ignore]
 
     sh = _INSTALL_SH.read_text(encoding="utf-8")
     ps1 = _INSTALL_PS1.read_text(encoding="utf-8")

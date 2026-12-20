@@ -114,7 +114,7 @@ def _make_libs(root: Path) -> None:
 
 
 @pytest.mark.parametrize("have_uv", [True, False])
-def test_preinstall_loop_resolves_plugin_local_copy(have_uv: bool, tmp_path: Path):
+def test_preinstall_loop_resolves_plugin_local_copy(have_uv: bool, tmp_path: Path) -> None:
     pwsh = shutil.which("pwsh") or shutil.which("powershell")
     if not pwsh:
         pytest.skip("PowerShell is unavailable")
@@ -142,7 +142,7 @@ def test_preinstall_loop_resolves_plugin_local_copy(have_uv: bool, tmp_path: Pat
 @pytest.mark.parametrize("have_uv", [True, False])
 def test_preinstall_loop_falls_back_to_repo_root_canonical_when_absent(
     have_uv: bool, tmp_path: Path
-):
+) -> None:
     pwsh = shutil.which("pwsh") or shutil.which("powershell")
     if not pwsh:
         pytest.skip("PowerShell is unavailable")

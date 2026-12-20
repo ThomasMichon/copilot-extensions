@@ -49,14 +49,14 @@ _INSTALL_PS1 = (_PLUGIN_ROOT / "scripts" / "install.ps1").read_text(encoding="ut
 
 
 @pytest.mark.guard
-def test_sh_pip_install_is_one_cache_keyed_transaction():
+def test_sh_pip_install_is_one_cache_keyed_transaction() -> None:
     assert "_STALE_CACHE_REFRESH_PACKAGES" not in _INSTALL_SH
     assert "--refresh-package" not in _INSTALL_SH
     assert 'invoke_uv_pip_install_resilient "$UV_CMD" --python "$VENV_PYTHON" "$1"' in _INSTALL_SH
 
 
 @pytest.mark.guard
-def test_sh_health_gate_imports_embody():
+def test_sh_health_gate_imports_embody() -> None:
     assert "import agent_dispatch, agent_dispatch.embody" in _INSTALL_SH
     # Both the pre-activation slot gate and the final post-swap verification
     # must exercise the lazily-imported chain, not just the top-level package.
@@ -64,7 +64,7 @@ def test_sh_health_gate_imports_embody():
 
 
 @pytest.mark.guard
-def test_sh_health_gate_imports_main():
+def test_sh_health_gate_imports_main() -> None:
     # #3419: the health gate must also exercise `agent_dispatch.__main__`
     # (the CLI entry point), not just the base package + embody. Both the
     # pre-activation slot gate and the post-swap verification.
@@ -76,20 +76,20 @@ def test_sh_health_gate_imports_main():
 
 
 @pytest.mark.guard
-def test_ps1_pip_install_is_one_cache_keyed_transaction():
+def test_ps1_pip_install_is_one_cache_keyed_transaction() -> None:
     assert "StaleCacheRefreshPackages" not in _INSTALL_PS1
     assert "--refresh-package" not in _INSTALL_PS1
     assert "-Arguments @('--python', $VenvPython, $Spec)" in _INSTALL_PS1
 
 
 @pytest.mark.guard
-def test_ps1_health_gate_imports_embody():
+def test_ps1_health_gate_imports_embody() -> None:
     assert "import agent_dispatch, agent_dispatch.embody" in _INSTALL_PS1
     assert _INSTALL_PS1.count("import agent_dispatch, agent_dispatch.embody") >= 2
 
 
 @pytest.mark.guard
-def test_ps1_health_gate_imports_main():
+def test_ps1_health_gate_imports_main() -> None:
     assert "import agent_dispatch, agent_dispatch.embody, agent_dispatch.__main__" in _INSTALL_PS1
     assert (
         _INSTALL_PS1.count("import agent_dispatch, agent_dispatch.embody, agent_dispatch.__main__")

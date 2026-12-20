@@ -18,7 +18,11 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-import tomllib
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib  # type: ignore[no-redef,import-not-found,unused-ignore]
 
 _PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 _INSTALL_SH = (_PLUGIN_ROOT / "scripts" / "install.sh").read_text(encoding="utf-8")
@@ -30,7 +34,7 @@ _SOURCES = tomllib.loads((_PLUGIN_ROOT / "pyproject.toml").read_text(encoding="u
 
 
 @pytest.mark.guard
-def test_local_path_sources_declare_cache_keys():
+def test_local_path_sources_declare_cache_keys() -> None:
     for pkg, source in _SOURCES.items():
         pyproject = (_PLUGIN_ROOT / source["path"] / "pyproject.toml").resolve()
         keys = tomllib.loads(pyproject.read_text(encoding="utf-8"))["tool"]["uv"]["cache-keys"]
@@ -39,7 +43,7 @@ def test_local_path_sources_declare_cache_keys():
 
 
 @pytest.mark.guard
-def test_sh_installs_plugin_closure_in_one_transaction():
+def test_sh_installs_plugin_closure_in_one_transaction() -> None:
     assert "--refresh-package" not in _INSTALL_SH
     assert "--reinstall-package" not in _INSTALL_SH
     assert _INSTALL_SH.count('_uv_pip_install_resilient "" --python "$VENV_DIR/bin/python" "$PLUGIN_DIR" --quiet') == 2
@@ -47,7 +51,7 @@ def test_sh_installs_plugin_closure_in_one_transaction():
 
 
 @pytest.mark.guard
-def test_ps1_installs_plugin_closure_in_one_transaction():
+def test_ps1_installs_plugin_closure_in_one_transaction() -> None:
     assert "--refresh-package" not in _INSTALL_PS1
     assert "--reinstall-package" not in _INSTALL_PS1
     assert _INSTALL_PS1.count("""Invoke-UvPipInstallResilient @('--python', $VenvPython, "$PluginDir", '--quiet')""") == 2

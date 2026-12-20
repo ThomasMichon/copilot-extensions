@@ -25,7 +25,7 @@ except ImportError:  # pragma: no cover - a runtime built before the library exi
     _ut = None
 
 _run = None
-_human_phase = None
+_human_phase: Any = None
 _human_phase_failed = False
 _required_failures: set[str] = set()
 

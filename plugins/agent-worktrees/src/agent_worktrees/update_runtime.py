@@ -364,7 +364,7 @@ def _update_registered_plugins_with_contexts(
     for name, status, target in (*results, *purge_results):
         update_events.record("payload_refresh", f"{name}@{reconcile.MARKETPLACE}", status,
                              required=target.required,
-                             **({"changed": False} if status == "OK (current)" else {}))
+                             changed=False if status == "OK (current)" else None)
     purges_ok = all(
         status.startswith("OK") or not target.required for _, status, target in purge_results
     )
@@ -524,7 +524,7 @@ def _module_names(plugin_dir: Path) -> set[str]:
 
 # Leaf runtimes own no service, scheduled task or zero-downtime cutover, so a
 # few may install side by side; everything else runs in the strict serial tail.
-_PARALLEL_LEAF_ALLOWLIST = frozenset({"agent-containers", "agent-machines", "agent-mcp"})
+_PARALLEL_LEAF_ALLOWLIST = frozenset({"agent-containers", "agent-machines"})
 _DEFAULT_MAX_PARALLEL_LEAF_WORKERS = 3
 
 
@@ -860,8 +860,7 @@ def _execute_runtime_installer_step(
         _run_human_installer, label=step.name, receipt_owned=True,
         cwd=step.artifact, env=step.environment, deadline_s=step.deadline_s,
         target_version=step.target_version,
-        receipt=receipt,
-        **({"capture_log": capture_log} if capture_log is not None else {}),
+        receipt=receipt, capture_log=capture_log,
         **cast(_DiagnosticOptions, {"diagnostics": True} if step.name == "agent-worktrees" else {}),
     )
     status = execute(step.argv)

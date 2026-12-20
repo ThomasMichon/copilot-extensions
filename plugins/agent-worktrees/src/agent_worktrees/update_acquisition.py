@@ -204,7 +204,6 @@ def read_refreshed_catalog_versions(
     """
     try:
         from plugin_resolve import SETTINGS_RELS
-        from plugin_resolve.conventions import REMOTE_MARKETPLACE_SOURCE_KINDS
         from plugin_resolve.inventory import (
             _cached_origin_url, _select_registered_catalogs, inventory_paths,
         )
@@ -214,20 +213,27 @@ def read_refreshed_catalog_versions(
 
         environment = {**os.environ, **dict(_auth.child_environment(cwd).get("env", {}))}
         home, cache = inventory_paths(cwd or Path.cwd(), environment)
-        declared = []
-        for rel in SETTINGS_RELS if cwd is not None else ():
-            path = cwd.joinpath(*rel)
-            if path.exists():
-                entries = strict_json(path).get("extraKnownMarketplaces", {})
-                if not isinstance(entries, dict):
-                    return None
-                if marketplace in entries:
-                    declared.append(entries[marketplace])
-        user = home / "settings.json"
-        registration = (
-            _settings_document(user, jsonc_header=True)
-            .get("extraKnownMarketplaces", {}).get(marketplace) if user.exists() else None
-        )
+        declared: list[object] = []
+
+        def declare(path: Path, *, jsonc: bool) -> bool:
+            # An explicitly present entry (even null) is a declaration to validate.
+            if not path.exists():
+                return True
+            document = _settings_document(path, jsonc_header=True) if jsonc else strict_json(path)
+            entries = document.get("extraKnownMarketplaces", {})
+            if not isinstance(entries, dict):
+                return False
+            if marketplace in entries:
+                declared.append(entries[marketplace])
+            return True
+
+        repository = [cwd.joinpath(*rel) for rel in SETTINGS_RELS] if cwd is not None else []
+        if not all(declare(path, jsonc=False) for path in repository):
+            return None
+        user_start = len(declared)
+        if not all(declare(home / name, jsonc=True) for name in ("settings.json", "settings.local.json")):
+            return None
+        registration = declared[-1] if len(declared) > user_start else None
         root = cache / "marketplaces"
         matches = []
         for candidate in sorted(root.iterdir()) if root.is_dir() else ():
@@ -238,16 +244,20 @@ def read_refreshed_catalog_versions(
         if len(matches) != 1:
             return None
         catalog, manifest = matches[0]
+        # Only a cache cloned from a network remote is a version authority.
         origin = normalize_remote(_cached_origin_url(catalog) or "")
-        # Repository declarations and the user registration must all name the
-        # selected catalog's origin; a local or different source never licenses a skip.
-        for entry in (*declared, *([registration] if registration is not None else [])):
+        if origin is None or not origin.startswith("network:"):
+            return None
+        # Every repository and user declaration must name exactly that origin with
+        # no path/ref/sha/subdirectory selector; anything else never licenses a skip.
+        for entry in declared:
             source = entry.get("source") if isinstance(entry, dict) else None
-            kind = source.get("source") if isinstance(source, dict) else None
-            if kind not in REMOTE_MARKETPLACE_SOURCE_KINDS or origin is None:
+            if not isinstance(source, dict):
                 return None
-            location = source.get("repo" if kind == "github" else "url")
-            if not isinstance(location, str):
+            kind = source.get("source")
+            key = "repo" if kind == "github" else "url"
+            location = source.get(key)
+            if kind not in ("github", "git") or set(source) != {"source", key} or not isinstance(location, str):
                 return None
             expected = normalize_remote(
                 f"https://github.com/{location}.git" if kind == "github" else location,

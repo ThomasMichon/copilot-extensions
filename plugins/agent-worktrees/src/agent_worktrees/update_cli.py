@@ -361,7 +361,7 @@ def _update_in_plugin_steps(args: argparse.Namespace) -> int:
             )
             payloads_ok = payload_status.startswith("OK")
             _events.record("payload_refresh", plugin_ref, payload_status,
-                           **({"changed": False} if payload_status == "OK (current)" else {}))
+                           changed=False if payload_status == "OK (current)" else None)
         if (
             payloads_ok
             and (phase is None or peers)
@@ -626,9 +626,11 @@ def _update_one_plugin_payload(
     catalog_versions: dict[str, str] | None = None,
 ) -> str:
     """Update (or install) a single copilot-extensions plugin payload."""
+    copilot = _resolve_copilot() or "copilot"
+    if catalog_versions is None:
+        return update_acquisition.acquire(name, marketplace, copilot, cwd=cwd)
     return update_acquisition.acquire(
-        name, marketplace, _resolve_copilot() or "copilot", cwd=cwd,
-        **({"catalog_versions": catalog_versions} if catalog_versions is not None else {}),
+        name, marketplace, copilot, cwd=cwd, catalog_versions=catalog_versions,
     )
 
 

@@ -23,7 +23,7 @@ pytestmark = [
 def feed_program(seed: Seed, shell: str, reuse: bool) -> str:
     if shell == "bash":
         entry = _function(seed, shell, "do_install").split("    # The build read", 1)[0] + "}\n"
-        build = _function(seed, shell, "_install_slot_build").split("    # credential-relay", 1)[0] + "}\n"
+        build = _function(seed, shell, "_install_slot_build").split("    # Prune any stale vendored provider", 1)[0] + "}\n"
         program = (
             "set -euo pipefail\n"
             f". {_quote(seed.scripts / 'installer-bootstrap.sh', shell)}\n"
@@ -41,6 +41,7 @@ def feed_program(seed: Seed, shell: str, reuse: bool) -> str:
             "_versioned_slot_clean() { :; }\n_create_application_venv() { :; }\n"
             "_venv_healthy() { return 0; }\n_scrub_payload_build_artifacts() { :; }\n"
             '_resolve_ssh_manager() { printf "%s" "$PLUGIN_DIR"; }\n'
+            "_assert_vendored_libs() { :; }\n"
             + "\n".join(_function(seed, shell, name) for name in (
                 "_bootstrap_python", "_ensure_uv_index", "_uv_pip_install_resilient",
             )) + "\n" + entry + build
@@ -55,7 +56,7 @@ def feed_program(seed: Seed, shell: str, reuse: bool) -> str:
             program += 'mkdir -p "$VENV_DIR/bin"\nln -s "$BRIDGE_BOOTSTRAP_PYTHON" "$VENV_DIR/bin/python"\n'
         return program + 'do_install\nprintf "%s\\n" "${UV_DEFAULT_INDEX-__absent__}"\n'
     entry = _function(seed, shell, "Invoke-Install").split("    # The build read", 1)[0] + "}\n"
-    build = _function(seed, shell, "Invoke-InstallSlotBuild").split("    # credential-relay", 1)[0] + "}\n"
+    build = _function(seed, shell, "Invoke-InstallSlotBuild").split("    # Install sibling plugins", 1)[0] + "}\n"
     return (
         "$ErrorActionPreference='Stop'\nSet-StrictMode -Version 2\n"
         f". {_quote(seed.scripts / 'versioned_runtime_native.ps1', shell)}\n"
@@ -75,7 +76,7 @@ def feed_program(seed: Seed, shell: str, reuse: bool) -> str:
         f"function Get-SlotAdmission {{ '{'reuse' if reuse else 'construct'}' }}\n"
         "function Invoke-VersionedSlotClean {}\nfunction New-SignedVenv { $true }\n"
         "function Remove-ConsoleTrampolines {}\nfunction Remove-PluginBuildArtifacts {}\n"
-        "function Resolve-SshManager { $PluginDir }\n"
+        "function Resolve-SshManager { $PluginDir }\nfunction Assert-BridgeVendoredLibs {}\n"
         "function Write-Step {}\nfunction Write-Ok {}\nfunction Write-Skip {}\n"
         "function Write-Fail { param($Message) throw $Message }\n"
         + "\n".join(_function(seed, shell, name) for name in (

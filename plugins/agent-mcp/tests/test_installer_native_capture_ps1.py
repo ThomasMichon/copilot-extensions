@@ -130,7 +130,7 @@ def _run(
             text=True,
             encoding="utf-8",
             timeout=20,
-            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == "nt" else 0,
         )
     except subprocess.TimeoutExpired:
         if diagnostics is not None:
@@ -140,9 +140,10 @@ def _run(
 
 @pytest.mark.skipif(os.name != "nt", reason="literal generated Windows CMD launch")
 @pytest.mark.parametrize("complete", [True, False], ids=["complete", "unqualified"])
-def test_generated_cmd_uses_marker_owner_and_preserves_stdin(tmp_path, complete):
-    from agent_procutil.owned_process import OwnedExecutionBudget, run_caller_owned
-    from plugin_test_environment import isolated_environment
+def test_generated_cmd_uses_marker_owner_and_preserves_stdin(tmp_path: Path, complete: bool) -> None:
+    from agent_procutil.owned_budget import OwnedExecutionBudget
+    from agent_procutil.owned_process import run_caller_owned
+    from plugin_test_environment import isolated_environment  # type: ignore[import-not-found]
 
     host = shutil.which("pwsh")
     assert host
@@ -157,24 +158,26 @@ def test_generated_cmd_uses_marker_owner_and_preserves_stdin(tmp_path, complete)
     subprocess.run(
         [sys.executable, "-m", "venv", "--without-pip", str(python_home)],
         env=environment, check=True, timeout=30,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
     )
     (root / "current-version").write_text("1.0.0", encoding="utf-8")
     (slot / ".install-complete.json").write_text(json.dumps({
         "version": "1.0.0" if complete else "different",
         "completed_at": "fixture", "pid": 1,
     }), encoding="utf-8")
-    function = re.search(
+    found = re.search(
         r"(?ms)^function Deploy-SelfProvisioningBinstub \{.*?^\}",
         INSTALLER.read_text(encoding="utf-8"),
-    ).group().replace("$PSScriptRoot", _quote(INSTALLER.parent))
+    )
+    assert found is not None
+    function = found.group().replace("$PSScriptRoot", _quote(INSTALLER.parent))
     generated = subprocess.run(
         [host, "-NoProfile", "-NonInteractive", "-Command",
          f"$InstallDir={_quote(root)}; $LocalBin={_quote(local_bin)}; "
          "$utf8NoBom=[Text.UTF8Encoding]::new($false); function Write-Ok($message) {}\n"
          + function + "\nDeploy-SelfProvisioningBinstub"],
         env=environment, capture_output=True, text=True, timeout=20,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
     )
     assert generated.returncode == 0, generated.stdout + generated.stderr
     assert (local_bin / "agent-mcp.cmd").is_file()
@@ -337,7 +340,7 @@ exit 0
             **os.environ, "COPILOT_EXTENSIONS_HUMAN_UTF8": "1",
             "MCP_NATIVE_RECEIPT": str(receipt), "MCP_NATIVE_CALLED": str(called),
         },
-        capture_output=True, timeout=20, creationflags=subprocess.CREATE_NO_WINDOW,
+        capture_output=True, timeout=20, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert json.loads(receipt.read_text(encoding="utf-8")) == [
@@ -409,7 +412,7 @@ exit 23
     result = subprocess.run(
         [host, "-NoProfile", "-NonInteractive", "-File", str(script)],
         env=environment,
-        capture_output=True, timeout=20, creationflags=subprocess.CREATE_NO_WINDOW,
+        capture_output=True, timeout=20, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
     )
     assert result.returncode == 23, result.stdout + result.stderr
     error = result.stderr.decode("utf-8")
@@ -539,7 +542,7 @@ def test_cleanup_timeout_retains_real_python_stacks_and_original_exception(
         [sys.executable, "-I", str(wrapper)],
         capture_output=True,
         timeout=20,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == "nt" else 0,
     )
     assert result.returncode == 0, result.stderr
     original = subprocess.TimeoutExpired(

@@ -107,9 +107,9 @@ def test_package_install_refuses_broken_uv_without_unrestricted_fallback(
     marker = tmp_path / "pip-fallback-ran"
     venv = tmp_path / "venv"
     subprocess.run(
-        [sys._base_executable, "-I", "-m", "venv", "--without-pip", str(venv)],
+        [getattr(sys, '_base_executable', sys.executable), "-I", "-m", "venv", "--without-pip", str(venv)],
         capture_output=True, text=True, check=True, timeout=30,
-        creationflags=subprocess.CREATE_NO_WINDOW,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
     )
     python = venv / "Scripts/python.exe"
     payload = _release_payload(tmp_path)
@@ -146,7 +146,7 @@ def test_package_install_refuses_broken_uv_without_unrestricted_fallback(
     }
 
     proc = subprocess.run(
-        [PWSH, "-NoProfile", "-File", str(script)],
+        [str(PWSH), "-NoProfile", "-File", str(script)],
         cwd=payload,
         capture_output=True,
         text=True,
@@ -189,7 +189,7 @@ def test_uv_receives_the_complete_local_dependency_graph_in_one_call(tmp_path: P
         "}",
     ]), encoding="utf-8")
     result = subprocess.run(
-        [PWSH, "-NoProfile", "-File", str(script)],
+        [str(PWSH), "-NoProfile", "-File", str(script)],
         cwd=tmp_path, capture_output=True, text=True, timeout=10, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -267,7 +267,7 @@ def test_shell_canonical_install_includes_vendored_dependencies(tmp_path: Path, 
     env = {**os.environ, "TEST_FALLBACK_MARKER": str(marker)}
 
     proc = subprocess.run(
-        [BASH, str(script)],
+        [str(BASH), str(script)],
         capture_output=True,
         text=True,
         env=env,
@@ -385,7 +385,7 @@ def test_shell_canonical_install_resolves_sources_when_local_copy_absent(tmp_pat
     env = {**os.environ, "TEST_FALLBACK_MARKER": str(marker), "HOME": str(tmp_path / "home")}
 
     proc = subprocess.run(
-        [BASH, str(script)],
+        [str(BASH), str(script)],
         capture_output=True,
         text=True,
         env=env,

@@ -13,10 +13,14 @@ import re
 import shutil
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
 import pytest
+
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib  # type: ignore[no-redef,import-not-found,unused-ignore]
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -76,6 +80,7 @@ def _write_lib(root: Path, name: str, value: str, *, cache_keys: bool) -> None:
 @pytest.mark.skipif(shutil.which("uv") is None, reason="uv is required")
 def test_edit_without_version_bump_rebuilds_only_cache_keyed_lib(tmp_path: Path) -> None:
     uv = shutil.which("uv")
+    assert uv is not None
     env = {key: value for key, value in os.environ.items() if key != "VIRTUAL_ENV"}
     env.update({"UV_CACHE_DIR": str(tmp_path / "cache"), "NO_COLOR": "1"})
     _write_lib(tmp_path, "cklib", "v1", cache_keys=True)
