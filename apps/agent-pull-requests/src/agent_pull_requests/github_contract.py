@@ -29,7 +29,7 @@ RICH_STATUS_QUERY = (
     "query($owner: String!, $name: String!, $number: Int!) { "
     "repository(owner: $owner, name: $name) { "
     "pullRequest(number: $number) { "
-    "id number title body url state isDraft isCrossRepository mergeable reviewDecision "
+    "id number title body url state isDraft isCrossRepository mergeable mergeStateStatus reviewDecision "
     "headRefName baseRefName headRefOid updatedAt "
     "headRepository { nameWithOwner } "
     "author { login } "

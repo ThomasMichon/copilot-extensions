@@ -130,6 +130,11 @@ class GiteaProtocolDriver:
     def _token(self, config: ResolvedRepoConfig, token: ResolvedToken | None) -> ResolvedToken:
         return token if token is not None else resolve_driver_token(config)
 
+    def resolve_token(
+        self, config: ResolvedRepoConfig, *, token: ResolvedToken | None = None,
+    ) -> ResolvedToken:
+        return self._token(config, token)
+
     def _request_with_headers(
         self,
         method: str,
@@ -299,15 +304,16 @@ class GiteaProtocolDriver:
         return state, checks
 
     def _all_repo_labels(
-        self, repo: str, *, config: ResolvedRepoConfig, token: ResolvedToken,
+        self, repo: str, *, config: ResolvedRepoConfig, token: ResolvedToken | None = None,
     ) -> dict[str, int]:
+        tok = token or self.resolve_token(config)
         by_name: dict[str, int] = {}
         for page in range(1, 21):
             status, batch = self._request(
                 "GET",
                 f"{self._repo_path(repo)}/labels?limit=50&page={page}",
                 config=config,
-                token=token,
+                token=tok,
                 retries=3,
             )
             if status != 200 or not isinstance(batch, list):

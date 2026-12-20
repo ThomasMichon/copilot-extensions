@@ -11,6 +11,7 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from .dynamic_subscriptions import _normalize_api_base
 from .protocol_azure_devops import AzureDevOpsProtocolDriver
@@ -31,9 +32,9 @@ from .repo_config import (
     _iter_registered_repos,
     _resolve_worktrees_root,
     normalize_protocol,
-    parse_remote_slug_and_protocol,
     resolve_repo_config,
 )
+from .repo_config_matching import api_bases_match as _api_bases_match
 from .watch_contract import PRSnapshot
 
 _DRIVERS: dict[Protocol, PRProtocolDriver] = {
@@ -63,12 +64,15 @@ def _lock_for_key(key: tuple[object, ...]) -> threading.Lock:
 
 
 def clear_binding_caches() -> None:
-    """Clear shared standalone binding config and credential caches."""
+    """Clear shared standalone binding config, credential, and related-inventory caches."""
+    from .repo_config_related import clear_related_inventory_cache
+
     with _CACHE_LOCK:
         _CONFIG_CACHE.clear()
         _TOKEN_CACHE.clear()
         _TOKEN_FAILURE_BACKOFF.clear()
         _KEY_LOCKS.clear()
+    clear_related_inventory_cache()
 
 
 def get_protocol_driver(protocol: str) -> PRProtocolDriver:
@@ -142,31 +146,103 @@ def _resolve_matching_registered_binding(
     worktrees_home: Path | None,
     worktrees_root: Path,
 ) -> ResolvedRepoConfig | None:
-    """Resolve a registered project matching ``(repo, protocol, norm_api)`` unambiguously."""
+    """Resolve a registered or approved-related project matching ``(repo, protocol, norm_api)`` unambiguously."""
+    from .repo_config import (
+        _current_platform,
+        _find_git_root,
+        _known_gitea_hosts,
+        _load_project_config,
+        _read_git_origin_url,
+        parse_remote_slug_and_protocol,
+    )
+    from .repo_config_matching import _resolve_entry_identity, load_control_plane_related_pr
+
+    eff_home = _home_dir(home)
+    wt_root, wt_mode = _resolve_worktrees_root(eff_home, worktrees_home)
+    gitea_hosts = _known_gitea_hosts(_load_project_config(wt_root))
+    platform = _current_platform()
+
+    checkout = _find_git_root(cwd) if cwd is not None else None
+    checkout_remote = _read_git_origin_url(checkout) if checkout is not None else ""
+    checkout_slug, checkout_proto, checkout_api = parse_remote_slug_and_protocol(
+        checkout_remote, gitea_hosts=gitea_hosts,
+    )
+    related_pr_map = load_control_plane_related_pr(
+        checkout,
+        checkout_slug=checkout_slug,
+        checkout_proto=checkout_proto,
+        checkout_api=checkout_api,
+        home=eff_home,
+        worktrees_home=wt_root,
+        mode=wt_mode,
+        gitea_hosts=gitea_hosts,
+        platform=platform,
+    )
+
+    entries: list[tuple[str, dict[str, Any], bool]] = [
+        (name, meta, False) for name, meta in _iter_registered_repos(worktrees_root)
+    ]
+    seen_entry_names = {name.casefold() for name, _, _ in entries}
+    for rel_name in related_pr_map:
+        if rel_name.casefold() not in seen_entry_names:
+            seen_entry_names.add(rel_name.casefold())
+            entries.append((rel_name, {}, True))
+
     candidates: list[ResolvedRepoConfig] = []
-    for proj_name, meta in _iter_registered_repos(worktrees_root):
-        remote = meta.get("remote")
-        if not isinstance(remote, str) or not remote.strip():
+    seen_projects: set[str] = set()
+    repo_cf = repo.casefold()
+    for proj_name, meta, is_related_only in entries:
+        proj_key = proj_name.casefold()
+        if proj_key in seen_projects:
             continue
-        slug, _, _ = parse_remote_slug_and_protocol(remote)
-        if not slug or slug.casefold() != repo.casefold():
+        ident = _resolve_entry_identity(
+            proj_name,
+            meta,
+            repo=repo,
+            home=eff_home,
+            worktrees_home=wt_root,
+            mode=wt_mode,
+            gitea_hosts=gitea_hosts,
+            platform=platform,
+            rel_map=related_pr_map,
+        )
+        slug_matches = (
+            (ident.explicit_repo and ident.explicit_repo.casefold() == repo_cf)
+            or (ident.remote_slug and ident.remote_slug.casefold() == repo_cf)
+        )
+        if not slug_matches:
             continue
         try:
-            # Resolve independently of any ambient checkout (cwd) so a daemon started
-            # inside forge A's worktree cannot filter out forge B's registered project.
+            # Resolve registered projects independently of any ambient checkout (cwd) so a daemon
+            # started inside forge A's worktree cannot filter out forge B's registered project;
+            # related-only entries honor the active control-plane cwd when present.
             resolved = resolve_repo_config(
                 repo=repo,
                 project=proj_name,
-                cwd=worktrees_root,
+                cwd=cwd if is_related_only else worktrees_root,
                 home=home,
                 worktrees_home=worktrees_home,
             )
         except ValueError:
             continue
-        if resolved.protocol == protocol and _normalize_api_base(resolved.api_base) == norm_api:
-            candidates.append(replace(resolved, protocol=protocol, api_base=norm_api))
+        if (
+            resolved.project.casefold() == proj_key
+            and resolved.protocol == protocol
+            and _api_bases_match(protocol, _normalize_api_base(resolved.api_base), norm_api)
+        ):
+            resolved_key = (resolved.project or proj_name).casefold()
+            if resolved_key not in seen_projects:
+                seen_projects.add(resolved_key)
+                seen_projects.add(proj_key)
+                candidates.append(replace(resolved, protocol=protocol, api_base=norm_api))
     if len(candidates) == 1:
         return candidates[0]
+    if len(candidates) > 1:
+        names = ", ".join(sorted(item.project for item in candidates if item.project))
+        raise ProtocolError(
+            f"ambiguous repository {repo!r} matches multiple registered projects ({names}); "
+            "disambiguate with --project"
+        )
     return None
 
 
@@ -239,11 +315,13 @@ def _config_for_binding(
                     worktrees_home=worktrees_home,
                 )
                 orig_api = _normalize_api_base(resolved.api_base)
-                if resolved.protocol != protocol or orig_api != norm_api:
+                if resolved.protocol != protocol or not _api_bases_match(protocol, orig_api, norm_api):
                     result = bare
                 else:
                     result = replace(resolved, protocol=protocol, api_base=norm_api)
-            except ValueError:
+            except ValueError as exc:
+                if "ambiguous repository" in str(exc):
+                    raise ProtocolError(str(exc)) from exc
                 result = bare
 
         with _CACHE_LOCK:

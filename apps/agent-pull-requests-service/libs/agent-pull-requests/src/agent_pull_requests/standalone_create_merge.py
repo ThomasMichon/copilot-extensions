@@ -11,13 +11,11 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from .cli_convergence import (
-    build_mutation_dry_run,
     convergence_enabled,
     record_created_pr_artifact,
     sanitize_outbound_mentions,
@@ -34,12 +32,22 @@ from .repo_config import (
     _read_git_origin_url,
     parse_remote_slug_and_protocol,
 )
+from .repo_config_matching import api_bases_match as _api_bases_match
 from .standalone_cli import (
     emit_error,
     resolve_cwd,
     resolve_pr_target,
     resolve_project,
     resolve_target,
+)
+from .standalone_dry_run import (
+    emit_create_or_merge_error,
+    execute_create_dry_run,
+    execute_merge_dry_run,
+    find_reusable_open_pr,
+)
+from .standalone_dry_run import (
+    validate_required_body_sections as _validate_required_body_sections,
 )
 from .standalone_subscriptions import (
     WatchRequest,
@@ -84,25 +92,6 @@ def read_text_input(
     return sanitize_outbound_mentions(text)
 
 
-def _validate_required_body_sections(body: str, required_sections: tuple[str, ...]) -> None:
-    """Validate that every configured required PR body section has non-empty content."""
-    if not required_sections:
-        return
-    missing: list[str] = []
-    for section in required_sections:
-        pattern = re.compile(
-            rf"(?im)^\s*#{{1,6}}\s+{re.escape(section)}\s*$\n(.*?)(?=^\s*#{{1,6}}\s+|\Z)",
-            re.DOTALL,
-        )
-        match = pattern.search(body)
-        if match is None or not match.group(1).strip():
-            missing.append(section)
-    if missing:
-        raise ValueError(
-            f"PR body is missing required non-empty section(s): {', '.join(missing)}"
-        )
-
-
 def _effective_push_urls(git_root: Path, remote: str = "origin") -> list[str]:
     """Return all effective push URLs for ``remote``, honoring ``pushurl`` and ``pushInsteadOf``."""
     raw = _git_output(git_root, "remote", "get-url", "--push", "--all", remote)
@@ -143,7 +132,7 @@ def validate_checkout_push_binding(cwd: Path, repo: str, config: ResolvedRepoCon
         if config.protocol == "github":
             origin_rest, _ = github_endpoints(origin_api)
             cfg_rest, _ = github_endpoints(config.api_base)
-            if origin_rest.casefold() != cfg_rest.casefold():
+            if not _api_bases_match("github", origin_api, config.api_base):
                 raise ValueError(
                     f"refusing local push: effective push destination endpoint {origin_rest!r} "
                     f"does not match target endpoint {cfg_rest!r}"
@@ -151,7 +140,9 @@ def validate_checkout_push_binding(cwd: Path, repo: str, config: ResolvedRepoCon
         else:
             norm_origin_api = _normalize_api_base(origin_api) if origin_api else ""
             norm_cfg_api = _normalize_api_base(config.api_base) if config.api_base else ""
-            if norm_origin_api and norm_cfg_api and norm_origin_api != norm_cfg_api:
+            if norm_origin_api and norm_cfg_api and not _api_bases_match(
+                config.protocol, norm_origin_api, norm_cfg_api,
+            ):
                 raise ValueError(
                     f"refusing local push: effective push destination endpoint {norm_origin_api!r} "
                     f"does not match target endpoint {norm_cfg_api!r}"
@@ -542,6 +533,8 @@ def run_create(
             head = str(explicit_head).strip()
             if not head:
                 raise ValueError("--head must be a non-empty branch name")
+            if ":" not in head and head.removeprefix("refs/heads/") == base.removeprefix("refs/heads/"):
+                raise ValueError(f"refusing to open a pull request from base branch {base!r} to itself")
             raw_title = str(getattr(args, "title", None) or "").strip()
             if not raw_title:
                 raise ValueError("creating a pull request with --head requires --title")
@@ -602,14 +595,20 @@ def run_create(
         ledger = IdempotencyLedger() if raw_key else None
         if is_dry:
             if ledger is not None:
-                ledger.lookup(scope, raw_key, fp)
-            args.repo = repo
-            args.head = head
-            args.base = base
-            args.title = eff_title
-            plan = build_mutation_dry_run(args)
-            print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
-            return 0
+                replayed = ledger.lookup(scope, raw_key, fp)
+                if replayed is not None:
+                    print(json.dumps({"ok": True, "dry_run": True, "replayed": True, "result": replayed}, indent=2, sort_keys=True))
+                    return 0
+            if explicit_head is None:
+                git_push_branch(
+                    head, cwd=cwd, dry_run=True, expected_head=source_head_sha or None,
+                    expected_remote_head="" if getattr(args, "new", False) else None,
+                    protected_branches=config.protected_branches, default_branch=config.default_branch,
+                )
+            return execute_create_dry_run(
+                args, driver=driver, repo=repo, head=head, base=base, eff_title=eff_title,
+                eff_body=eff_body, explicit_head=explicit_head, config=config,
+            )
 
         # Resolve idempotency BEFORE pushing local commits so replays never re-push
         # and conflicting key reuse fails before publishing any commit.
@@ -638,33 +637,11 @@ def run_create(
                 return 0
 
         # Reconcile an existing open PR on the target head branch unless --new is set.
-        existing_pr: dict[str, Any] | None = None
-        if not getattr(args, "new", False) and not getattr(args, "no_open", False):
-            try:
-                open_pulls = driver.list_pulls(repo, state="open", limit=100, config=config)
-            except Exception:
-                open_pulls = []
-            for item in open_pulls:
-                item_head = str(item.get("headRefName") or item.get("head_branch") or "")
-                item_base = str(item.get("baseRefName") or item.get("base_branch") or "")
-                item_num = int(item.get("number") or 0)
-                if item_num <= 0 or item_head != head or (base and item_base and item_base != base):
-                    continue
-                # Verify same-repository head so a contributor's fork PR sharing the same
-                # branch name is never adopted as this repository's PR.
-                try:
-                    cand_status: dict[str, Any] | None = driver.get_status(repo, item_num, config=config)
-                except (ProtocolError, RuntimeError, ValueError, OSError):
-                    cand_status = None
-                if cand_status is None:
-                    continue
-                cand_head_repo = str(cand_status.get("headRepository") or "").strip()
-                if cand_status.get("isCrossRepository") is True or (
-                    cand_head_repo and cand_head_repo.casefold() != repo.casefold()
-                ):
-                    continue
-                existing_pr = item
-                break
+        existing_pr: dict[str, Any] | None = (
+            find_reusable_open_pr(driver, repo, head=head, base=base, config=config)
+            if not getattr(args, "new", False) and not getattr(args, "no_open", False)
+            else None
+        )
 
         if existing_pr is None and not getattr(args, "no_open", False):
             try:
@@ -778,7 +755,9 @@ def run_create(
         if ledger is not None:
             ledger.complete(scope, raw_key, token, {**result, "created": True})
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
-        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None))
+        emit_create_or_merge_error(
+            str(exc), json_mode=json_mode, is_dry=is_dry, repo=getattr(args, "repo", None), exc=exc,
+        )
         return 2 if isinstance(exc, ValueError) else 1
 
     if json_mode:
@@ -896,12 +875,15 @@ def run_merge(
         ledger = IdempotencyLedger() if raw_key else None
         if is_dry:
             if ledger is not None:
-                ledger.lookup(scope, raw_key, fp)
-            args.repo = repo
-            args.number = number
-            plan = build_mutation_dry_run(args)
-            print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
-            return 0
+                replayed = ledger.lookup(scope, raw_key, fp)
+                if replayed is not None:
+                    print(json.dumps({"ok": True, "dry_run": True, "replayed": True, "result": replayed}, indent=2, sort_keys=True))
+                    return 0
+            return execute_merge_dry_run(
+                args, driver=driver, repo=repo, number=number, config=config,
+                eff_auto=eff_auto, eff_label=eff_label, explicit_consent=explicit_consent,
+                check_eligibility=_check_merge_eligibility,
+            )
 
         # Resolve keyed replay / reconciliation BEFORE live eligibility checks so
         # retrying a completed or remotely-merged key returns its stored success.
@@ -982,7 +964,10 @@ def run_merge(
         if ledger is not None:
             ledger.complete(scope, raw_key, token, result)
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
-        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
+        emit_create_or_merge_error(
+            str(exc), json_mode=json_mode, is_dry=is_dry,
+            repo=getattr(args, "repo", None), number=getattr(args, "number", None), exc=exc,
+        )
         return 2 if isinstance(exc, ValueError) else 1
 
     if json_mode:
