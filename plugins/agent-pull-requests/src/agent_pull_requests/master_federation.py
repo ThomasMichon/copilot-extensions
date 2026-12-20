@@ -11,7 +11,6 @@ silently bypassing it.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -26,7 +25,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urlsplit
 
 from agent_procutil import no_window_kwargs
 
@@ -42,8 +40,14 @@ from .master_cold_recovery import (
     DEFAULT_COLD_RETRY_DELAYS, fetch_with_cold_recovery, has_fresh_single_pr_facts,
 )
 from .master_harness import (
-    HARNESS_ENV, HarnessDeclaration, format_credential_diagnostic, harness_subprocess_cwd,
-    harness_subprocess_env, merge_harness_config, parse_harnesses, select_harness,
+    HARNESS_ENV, HarnessDeclaration,
+    build_review_observation as _review_observation,
+    derive_review_decision as _derive_review_decision,
+    format_credential_diagnostic, harness_subprocess_cwd,
+    harness_subprocess_env, merge_harness_config, parse_harnesses,
+    provider_identity_matches as _provider_matches,
+    render_master_pr_url as _pr_url,
+    select_harness,
     validate_abs_path as _validate_abs_path,
     validate_credential_command as _validate_credential_command,
     validate_master_config_bounds as _validate_master_config_bounds,
@@ -196,56 +200,6 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str,
     ) -> None:
         raise MasterUnavailableError("master_redirect_refused", f"HTTP {code}")
-
-
-_AUTHORITATIVE_DECISIONS = frozenset({"APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED"})
-
-
-def _derive_review_decision(facts: dict[str, Any]) -> str:
-    """Preserve only an authoritative upstream aggregate decision; never synthesize one."""
-    decision = facts.get("review_decision")
-    if isinstance(decision, str) and decision in _AUTHORITATIVE_DECISIONS:
-        return decision
-    return ""
-
-
-def _pr_url(identity: dict[str, Any], repo: str, number: int) -> str:
-    provider = str(identity.get("provider") or "")
-    endpoint = str(identity.get("endpoint") or "").rstrip("/")
-    if provider == "github":
-        return f"https://github.com/{repo}/pull/{number}"
-    if provider == "gitea" and endpoint:
-        return f"{endpoint}/{repo}/pulls/{number}"
-    if provider == "azure-devops" and endpoint and "/" in repo:
-        project, repository = repo.split("/", 1)
-        return (
-            f"{endpoint}/{quote(project, safe='')}/_git/"
-            f"{quote(repository, safe='')}/pullrequest/{number}"
-        )
-    return f"{endpoint}/{repo}/pull/{number}" if endpoint else f"{repo}#{number}"
-
-
-def _review_observation(facts: dict[str, Any]) -> dict[str, Any] | None:
-    """Carry authoritative review-change fingerprints without fabricating reviewDecision."""
-    if facts.get("reviews_complete") is not True:
-        return None
-    reviews = facts.get("reviews")
-    if not isinstance(reviews, list):
-        return None
-    canonical = json.dumps(reviews, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-    return {"fingerprints": {"approvals": digest}}
-
-
-def _provider_matches(identity: dict[str, Any], expected_provider: str | None) -> bool:
-    if expected_provider is None:
-        return True
-    if str(identity.get("provider") or "").casefold() != expected_provider.casefold():
-        return False
-    if expected_provider.casefold() == "github":
-        host = (urlsplit(str(identity.get("endpoint") or "")).hostname or "").casefold()
-        return host in ("github.com", "api.github.com")
-    return True
 
 
 def _build_snapshot_and_status(

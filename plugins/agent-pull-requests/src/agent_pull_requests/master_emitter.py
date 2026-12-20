@@ -248,6 +248,9 @@ def build_task_spec(
             if base_prefix.endswith("/api/v3"):
                 base_prefix = base_prefix[: -len("/api/v3")]
             target_repo = f"{parsed_ep.netloc}{base_prefix}/{repo}"
+    elif identity["provider"] == "azure-devops":
+        project, repository = repo.split("/", 1)
+        target_repo = f"{parsed_ep.netloc}{base_prefix}/{project}/_git/{repository}"
     else:
         target_repo = f"{parsed_ep.netloc}{base_prefix}/{repo}"
     descriptor = {

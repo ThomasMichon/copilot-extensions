@@ -603,10 +603,26 @@ def test_master_emitter_supports_azure_devops_and_spaced_project_names() -> None
     tasks, unavail = collect_reviewer_tasks(_StubSource([page]), cfg, clock=lambda: 150)
     assert unavail == 0 and len(tasks) == 1
     assert tasks[0]["repo"] == "contoso.visualstudio.com/My Project/_git/My.Repo"
-    assert tasks[0]["target_repo"] == "contoso.visualstudio.com/My Project/My.Repo"
+    assert tasks[0]["target_repo"] == "contoso.visualstudio.com/My Project/_git/My.Repo"
     payload = json.loads(tasks[0]["payload_inline"])
     assert payload["identity"]["provider"] == "azure-devops"
     assert payload["identity"]["repo"] == "My Project/My.Repo"
+
+    # dev.azure.com/<org> preserves the org prefix and inserts /_git/.
+    dev_id = {**ado_id, "endpoint": "https://dev.azure.com/contoso"}
+    dev_cfg = ReviewerEmitterConfig(
+        target="ado-sample",
+        reviewer=reviewer_uuid,
+        task_label="review-ado-sample",
+        dispatch_repo="dev.azure.com/contoso/My Project/_git/My.Repo",
+        expected_provider="azure-devops",
+        expected_endpoint="https://dev.azure.com/contoso",
+        expected_repo="My Project/My.Repo",
+        max_age_seconds=300,
+    )
+    dev_task = build_task_spec(dev_id, dev_cfg, act)
+    assert dev_task is not None
+    assert dev_task["target_repo"] == "dev.azure.com/contoso/My Project/_git/My.Repo"
 
     # CLI parser accepts --provider azure-devops.
     parser = argparse.ArgumentParser()

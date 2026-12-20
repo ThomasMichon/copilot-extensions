@@ -857,12 +857,12 @@ def resolve_repo_config(
         or (checkout_norm_api if checkout_matches_target else "")
     )
     resolved_protocol = explicit_proto or configured_protocol
-    if not validate_repo_slug(effective_repo, provider=resolved_protocol):
+    resolved_api = _validate_api_base(explicit_api) if explicit_api else configured_api
+    binding_concrete = bool(concrete_protocol is not None or explicit_api or configured_api)
+    if binding_concrete and not validate_repo_slug(effective_repo, provider=resolved_protocol):
         raise ValueError(
             f"invalid repository slug ({effective_repo!r}) for provider {resolved_protocol!r}"
         )
-    resolved_api = _validate_api_base(explicit_api) if explicit_api else configured_api
-    binding_concrete = bool(concrete_protocol is not None or explicit_api or configured_api)
     # Never carry configured forge credentials across an explicit protocol or endpoint override.
     override_mismatches_binding = (
         (explicit_proto is not None and explicit_proto != configured_protocol)
