@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import asyncio
 import time
+import uuid
 from dataclasses import dataclass
 from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
@@ -51,7 +52,30 @@ def verify_local_reply_to(
     idempotency_key: str | None = None,
     reply_to_auto: bool = False,
 ) -> tuple[str | None, str | None]:
-    """Verify a qualified ``reply_to`` targeting this local host has a fresh inbox.
+    """Verify a qualified ``reply_to`` targeting this local host has a fresh inbox."""
+    effective, omitted_reason, _origin_token = bind_local_reply_to(
+        state,
+        reply_to,
+        now=now,
+        host=host,
+        target=target,
+        idempotency_key=idempotency_key,
+        reply_to_auto=reply_to_auto,
+    )
+    return effective, omitted_reason
+
+
+def bind_local_reply_to(
+    state: Any,
+    reply_to: str | None,
+    *,
+    now: float,
+    host: str | None = None,
+    target: str | None = None,
+    idempotency_key: str | None = None,
+    reply_to_auto: bool = False,
+) -> tuple[str | None, str | None, str | None]:
+    """Verify and bind a qualified ``reply_to`` targeting this local host.
 
     Foreign-machine qualified addresses and resolver-less fixtures pass through
     unchanged; a local-machine ``live:<host>:<project>:<worktree>`` address with
@@ -59,7 +83,9 @@ def verify_local_reply_to(
     guaranteed ``session_not_found`` trap. When ``idempotency_key`` is supplied,
     the omission decision is persisted per ``(host, target, idempotency_key)``
     so keyed retries keep the exact original wire payload even if local
-    registration freshness changes between attempts.
+    registration freshness changes between attempts. Returns ``origin_token``
+    only to the caller that freshly created the binding so retries never clear
+    an already-accepted or uncertain binding on a later 404.
     """
     from .remote_errors import RemoteBridgeError
 
@@ -88,37 +114,60 @@ def verify_local_reply_to(
             "CREATE TABLE IF NOT EXISTS remote_reply_to_decisions ("
             "host TEXT NOT NULL, target TEXT NOT NULL, idempotency_key TEXT NOT NULL, "
             "original_reply_to TEXT, effective_reply_to TEXT, omitted_reason TEXT, "
-            "reply_to_auto INTEGER NOT NULL DEFAULT 0, updated_at REAL NOT NULL, "
+            "reply_to_auto INTEGER NOT NULL DEFAULT 0, "
+            "origin_token TEXT NOT NULL DEFAULT '', reused INTEGER NOT NULL DEFAULT 0, "
+            "updated_at REAL NOT NULL, "
             "PRIMARY KEY (host, target, idempotency_key))"
         )
         prior = db.execute_read(
-            "SELECT original_reply_to, effective_reply_to, omitted_reason, reply_to_auto "
+            "SELECT original_reply_to, effective_reply_to, omitted_reason, "
+            "reply_to_auto, origin_token "
             "FROM remote_reply_to_decisions WHERE host=? AND target=? AND idempotency_key=?",
             (host, target, idempotency_key),
         )
         if prior:
-            return _match_persisted(prior[0])
+            eff, reason = _match_persisted(prior[0])
+            marked = db.execute_write(
+                "UPDATE remote_reply_to_decisions SET reused = 1 "
+                "WHERE host=? AND target=? AND idempotency_key=? AND origin_token=?",
+                (host, target, idempotency_key, prior[0]["origin_token"]),
+            )
+            if marked.rowcount == 1:
+                return eff, reason, None
 
     effective, omitted_reason = _evaluate_local_reply_to(state, reply_to, now=now)
 
     if keyed and db is not None:
-        db.execute_write(
-            "INSERT OR IGNORE INTO remote_reply_to_decisions "
-            "(host, target, idempotency_key, original_reply_to, effective_reply_to, "
-            "omitted_reason, reply_to_auto, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                host, target, idempotency_key, reply_to, effective, omitted_reason,
-                1 if reply_to_auto else 0, now,
-            ),
-        )
-        winner = db.execute_read(
-            "SELECT original_reply_to, effective_reply_to, omitted_reason, reply_to_auto "
-            "FROM remote_reply_to_decisions WHERE host=? AND target=? AND idempotency_key=?",
-            (host, target, idempotency_key),
-        )
-        if winner:
-            return _match_persisted(winner[0])
-    return effective, omitted_reason
+        origin_token = uuid.uuid4().hex
+        for _ in range(2):
+            db.execute_write(
+                "INSERT INTO remote_reply_to_decisions "
+                "(host, target, idempotency_key, original_reply_to, effective_reply_to, "
+                "omitted_reason, reply_to_auto, origin_token, reused, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?) "
+                "ON CONFLICT(host, target, idempotency_key) DO UPDATE SET "
+                "reused = CASE "
+                "WHEN (remote_reply_to_decisions.original_reply_to IS excluded.original_reply_to "
+                "AND remote_reply_to_decisions.reply_to_auto = excluded.reply_to_auto) "
+                "OR (remote_reply_to_decisions.reply_to_auto = 1 "
+                "AND excluded.reply_to_auto = 1) THEN 1 "
+                "ELSE remote_reply_to_decisions.reused END",
+                (
+                    host, target, idempotency_key, reply_to, effective, omitted_reason,
+                    1 if reply_to_auto else 0, origin_token, now,
+                ),
+            )
+            winner = db.execute_read(
+                "SELECT original_reply_to, effective_reply_to, omitted_reason, "
+                "reply_to_auto, origin_token "
+                "FROM remote_reply_to_decisions WHERE host=? AND target=? AND idempotency_key=?",
+                (host, target, idempotency_key),
+            )
+            if winner:
+                eff, reason = _match_persisted(winner[0])
+                clear_token = origin_token if winner[0]["origin_token"] == origin_token else None
+                return eff, reason, clear_token
+    return effective, omitted_reason, None
 
 
 def clear_unadmitted_reply_to_decision(
@@ -127,9 +176,10 @@ def clear_unadmitted_reply_to_decision(
     host: str,
     target: str,
     idempotency_key: str | None,
+    origin_token: str | None,
 ) -> None:
-    """Drop a persisted keyed reply-to binding after a proven non-admission (400/404/422)."""
-    if not idempotency_key:
+    """Drop a freshly created reply-to binding after a proven non-admission (400/404/422)."""
+    if not idempotency_key or not origin_token:
         return
     db = getattr(state, "db", None)
     if db is None or not hasattr(db, "execute_write"):
@@ -139,8 +189,9 @@ def clear_unadmitted_reply_to_decision(
     ):
         return
     db.execute_write(
-        "DELETE FROM remote_reply_to_decisions WHERE host=? AND target=? AND idempotency_key=?",
-        (host, target, idempotency_key),
+        "DELETE FROM remote_reply_to_decisions "
+        "WHERE host=? AND target=? AND idempotency_key=? AND origin_token=? AND reused=0",
+        (host, target, idempotency_key, origin_token),
     )
 
 

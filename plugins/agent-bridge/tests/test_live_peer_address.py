@@ -875,6 +875,42 @@ def test_keyed_remote_retry_preserves_reply_to_decision_across_freshness_transit
         assert retried_after_404["reply_to_omitted_reason"] == "local_reply_to_unregistered"
         late_msgs = hosting.list_pending_live_messages("late-recipient")
         assert len(late_msgs) == 1 and late_msgs[0]["reply_to"] is None
+
+        # Transition 7 (successful send -> transient recipient 404 -> recipient recovery):
+        # a 404 on a retry MUST NOT clear the already-accepted reply-to binding; if the
+        # sender then becomes stale and retries again after recipient recovery, the retry
+        # still forwards the original reply_to and gets duplicate=True (no HTTP 409).
+        _register(source, "sender-auto", "host-a", project="project-a", worktree="wt-auto")
+        args_transient_404 = argparse.Namespace(
+            target="live:host-b:project-a:wt-late-recipient",
+            prompt="accepted then recipient transiently 404",
+            reply_to="live:host-a:project-a:wt-auto",
+            idempotency_key="key-accepted-then-404-then-recover",
+            no_wait=True,
+            json=True,
+        )
+        cli._cmd_send(args_transient_404)
+        accepted_first = json.loads(capsys.readouterr().out)
+        # Recipient temporarily expires -> retry sees 404 session_not_found.
+        hosting.execute_write(
+            "UPDATE live_sessions SET status='expired', updated_at=? WHERE session_id=?",
+            (time.time() - 600, "late-recipient"),
+        )
+        with pytest.raises(SystemExit) as transient_404:
+            cli._cmd_send(args_transient_404)
+        assert transient_404.value.code == 69
+        capsys.readouterr()
+        # Sender becomes stale AND recipient recovers -> retry must still return the
+        # original receipt as a duplicate rather than failing with 409 idempotency_conflict.
+        source.execute_write(
+            "UPDATE live_sessions SET updated_at=? WHERE session_id=?",
+            (time.time() - 600, "sender-auto"),
+        )
+        _register(hosting, "late-recipient", "host-b", worktree="wt-late-recipient")
+        cli._cmd_send(args_transient_404)
+        recovered_retry = json.loads(capsys.readouterr().out)
+        assert recovered_retry["message_id"] == accepted_first["message_id"]
+        assert recovered_retry["duplicate"] is True
     finally:
         source.close()
         hosting.close()
