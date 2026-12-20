@@ -390,7 +390,8 @@ def test_control_plane_related_yaml_checkout_free_ado_binding_and_strict_endpoin
     assert cfg_untrusted.source == "inferred"
     assert cfg_untrusted.token_command == ""
 
-    # Cross-layer credential isolation: changing api_base in a higher layer strips lower-layer token_env.
+    # Cross-layer credential isolation: changing api_base in a higher layer strips lower-layer token_env,
+    # even when the lower layer relied on the remote-derived endpoint without repeating pr.api_base.
     (wt_home / "repos.yaml").write_text(
         yaml.safe_dump({
             "repos": {
@@ -405,8 +406,6 @@ def test_control_plane_related_yaml_checkout_free_ado_binding_and_strict_endpoin
                 "remote-ado-app": {
                     "remote": "https://dev.azure.com/org-old/ExampleProj/_git/example-app",
                     "pr": {
-                        "provider": "azure-devops",
-                        "api_base": "https://dev.azure.com/org-old",
                         "token_env": "OLD_ORG_SECRET",
                     },
                 },
@@ -485,6 +484,7 @@ def test_no_checkout_ado_status_create_wait_merge_and_dry_run_parity(
         "vote": 10,
         "checkState": "succeeded",
         "rejectAuth": False,
+        "existingOpen": False,
         "autoComplete": False,
     }
     mutations: list[tuple[str, str]] = []
@@ -518,6 +518,15 @@ def test_no_checkout_ado_status_create_wait_merge_and_dry_run_parity(
         if method == "GET" and "/pullRequests/42/statuses?" in path:
             return _json_resp(200, {"value": [{"state": pr_state["checkState"], "context": {"name": "ci"}}]})
         if method == "GET" and "/pullRequests?" in path:
+            if pr_state["existingOpen"]:
+                return _json_resp(200, {"value": [{
+                    "pullRequestId": 42,
+                    "title": "Existing PR",
+                    "status": "active",
+                    "sourceRefName": "refs/heads/feature/demo",
+                    "targetRefName": "refs/heads/main",
+                    "lastMergeSourceCommit": {"commitId": head_sha},
+                }]})
             return _json_resp(200, {"value": []})
         if method == "POST" and "/pullRequests?" in path:
             body = json.loads(raw.decode("utf-8"))
@@ -657,6 +666,19 @@ def test_no_checkout_ado_status_create_wait_merge_and_dry_run_parity(
         assert c_prereq["required_body_sections_ok"] is True
         assert mutations == []
 
+        # 3a. create --dry-run succeeds without --body when reusing an existing same-repo open PR.
+        pr_state["existingOpen"] = True
+        rc_reuse_dry = cli.main([
+            "-p", "ado-bound", "create", "--repo", "ExampleProj/example-app",
+            "--head", "feature/demo", "--title", "Add change", "--dry-run", "--json",
+        ])
+        assert rc_reuse_dry == 0
+        reuse_plan = json.loads(capsys.readouterr().out)
+        assert reuse_plan["ok"] is True
+        assert reuse_plan["steps"][0]["prerequisites"]["reuses_existing_pr"] is True
+        assert reuse_plan["steps"][0]["prerequisites"]["existing_pr_number"] == 42
+        pr_state["existingOpen"] = False
+
         # 3b. create --dry-run fails closed when token is rejected (HTTP 401) by the provider.
         pr_state["rejectAuth"] = True
         rc_401 = cli.main([
@@ -709,7 +731,7 @@ def test_no_checkout_ado_status_create_wait_merge_and_dry_run_parity(
         ])
         assert rc_unk_merge == 2
         unk_out = json.loads(capsys.readouterr().out)
-        assert unk_out["ok"] is False and "mergeability is unknown" in unk_out["error"]
+        assert unk_out["ok"] is False and "mergeability is not confirmed" in unk_out["error"]
         pr_state["mergeStatus"] = "succeeded"
         assert mutations == []
 
@@ -759,6 +781,12 @@ def test_no_checkout_ado_status_create_wait_merge_and_dry_run_parity(
         assert cli.main(["-p", "ado-bound", "status", "--number", "42", "--json"]) == 0
         cross_st = json.loads(capsys.readouterr().out)
         assert cross_st["repo"] == "ExampleProj/example-app" and cross_st["provider"] == "azure-devops"
+
+        # 5c. Misspelled/unregistered explicit -p must fail closed rather than falling back to CWD's repo!
+        rc_bad_proj = cli.main(["-p", "misspelled-proj", "merge", "--number", "99", "--dry-run", "--json"])
+        assert rc_bad_proj == 2
+        bad_proj_out = json.loads(capsys.readouterr().out)
+        assert bad_proj_out["ok"] is False and "cannot resolve repository for project" in bad_proj_out["error"]
         monkeypatch.chdir(empty_cwd)
 
         # 6. End-to-end no-checkout ADO create (--head), status, merge (--now), and wait (--until merged):
@@ -792,3 +820,84 @@ def test_no_checkout_ado_status_create_wait_merge_and_dry_run_parity(
     finally:
         protocol_drivers.clear_binding_caches()
         srv.close()
+
+
+def test_dry_run_no_open_skips_provider_auth_gitea_no_label_and_github_unknown_mergeable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    home, wt_home, empty_cwd = _isolate_no_checkout_env(tmp_path, monkeypatch)
+    git_bin = shutil.which("git") or "git"
+
+    # 1. create --no-open --dry-run skips forge API auth/reachability checks when pushing via Git only.
+    local_wt = tmp_path / "local-no-open"
+    local_wt.mkdir()
+    subprocess.run([git_bin, "init", "-b", "feat/no-open"], cwd=local_wt, check=True, capture_output=True)  # noqa: S603
+    subprocess.run([git_bin, "config", "user.name", "Test"], cwd=local_wt, check=True, capture_output=True)  # noqa: S603
+    subprocess.run([git_bin, "config", "user.email", "t@example.test"], cwd=local_wt, check=True, capture_output=True)  # noqa: S603
+    subprocess.run(  # noqa: S603
+        [git_bin, "remote", "add", "origin", "https://dev.azure.com/contoso/ExampleProj/_git/example-app"],
+        cwd=local_wt, check=True, capture_output=True,
+    )
+    (local_wt / "f.txt").write_text("hi\n", encoding="utf-8")
+    subprocess.run([git_bin, "add", "f.txt"], cwd=local_wt, check=True, capture_output=True)  # noqa: S603
+    subprocess.run([git_bin, "commit", "-m", "Add f"], cwd=local_wt, check=True, capture_output=True)  # noqa: S603
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "local-ado": {
+                    "remote": "https://dev.azure.com/contoso/ExampleProj/_git/example-app",
+                },
+                "gitea-no-label": {
+                    "remote": "https://gitea.example.test/org/app.git",
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(local_wt)
+    # Intentionally no AZURE_DEVOPS_EXT_PAT and no az token: --no-open --dry-run must still succeed.
+    monkeypatch.setattr("agent_pull_requests.protocol_base._az_aad_access_token", lambda: None)
+    rc_no_open = cli.main(["create", "--no-open", "--dry-run", "--json"])
+    assert rc_no_open == 0
+    no_open_plan = json.loads(capsys.readouterr().out)
+    assert no_open_plan["ok"] is True
+    assert no_open_plan["steps"][0]["prerequisites"]["no_open"] is True
+    assert no_open_plan["steps"][0]["prerequisites"]["credentials_verified"] is None
+    monkeypatch.chdir(empty_cwd)
+
+    # 2. Gitea merge --auto --dry-run without pr.automerge_label fails closed before reporting ok: true.
+    (home / ".gitea-no-label").mkdir()
+    (home / ".gitea-no-label" / "config.yaml").write_text(
+        yaml.safe_dump({"pr": {"provider": "gitea", "api_base": "https://gitea.example.test"}}),
+        encoding="utf-8",
+    )
+    rc_gt = cli.main([
+        "-p", "gitea-no-label", "merge", "--repo", "org/app", "--number", "5",
+        "--auto", "--dry-run", "--json",
+    ])
+    assert rc_gt == 2
+    gt_out = json.loads(capsys.readouterr().out)
+    assert gt_out["ok"] is False and gt_out["dry_run"] is True
+    assert "automerge_label" in gt_out["error"]
+
+    # 3. GitHub mergeable="UNKNOWN" fails closed for immediate merge --now --dry-run.
+    class _UnknownMergeableDriver:
+        protocol = "github"
+
+        def get_status(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+            return {
+                "repo": repo, "number": number, "state": "OPEN", "isDraft": False,
+                "mergeable": "UNKNOWN", "reviewDecision": "APPROVED", "headRefOid": "c" * 40,
+            }
+
+        def get_checks(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+            return {"state": "success", "checks": []}
+
+    monkeypatch.setitem(protocol_drivers._DRIVERS, "github", _UnknownMergeableDriver())
+    rc_unk = cli.main([
+        "merge", "--repo", "octo/demo", "--number", "7", "--now", "--dry-run", "--json",
+    ])
+    assert rc_unk == 2
+    unk_out = json.loads(capsys.readouterr().out)
+    assert unk_out["ok"] is False and "mergeability is not confirmed" in unk_out["error"]
+

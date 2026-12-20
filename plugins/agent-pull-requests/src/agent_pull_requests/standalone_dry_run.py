@@ -9,8 +9,46 @@ from collections.abc import Callable
 from typing import Any
 
 from .cli_convergence import build_mutation_dry_run
+from .protocol_base import ProtocolError
 from .repo_config import ResolvedRepoConfig
 from .standalone_cli import emit_error
+
+
+def find_reusable_open_pr(
+    driver: Any,
+    repo: str,
+    *,
+    head: str,
+    base: str,
+    config: ResolvedRepoConfig,
+    raise_on_list_error: bool = False,
+) -> dict[str, Any] | None:
+    """Return an existing same-repository open PR matching ``(head, base)``, if any."""
+    try:
+        open_pulls = driver.list_pulls(repo, state="open", limit=100, config=config)
+    except Exception:
+        if raise_on_list_error:
+            raise
+        return None
+    for item in open_pulls:
+        item_head = str(item.get("headRefName") or item.get("head_branch") or "")
+        item_base = str(item.get("baseRefName") or item.get("base_branch") or "")
+        item_num = int(item.get("number") or 0)
+        if item_num <= 0 or item_head != head or (base and item_base and item_base != base):
+            continue
+        try:
+            cand_status: dict[str, Any] | None = driver.get_status(repo, item_num, config=config)
+        except (ProtocolError, RuntimeError, ValueError, OSError):
+            cand_status = None
+        if cand_status is None:
+            continue
+        cand_head_repo = str(cand_status.get("headRepository") or "").strip()
+        if cand_status.get("isCrossRepository") is True or (
+            cand_head_repo and cand_head_repo.casefold() != repo.casefold()
+        ):
+            continue
+        return item
+    return None
 
 
 def validate_required_body_sections(body: str, required_sections: tuple[str, ...]) -> None:
@@ -87,25 +125,48 @@ def execute_create_dry_run(
     config: ResolvedRepoConfig,
 ) -> int:
     """Verify body sections, credentials, and read-only target reachability for ``create --dry-run``."""
-    if not getattr(args, "no_open", False):
-        validate_required_body_sections(eff_body, config.required_body_sections)
-    cred_info: dict[str, str] = {}
-    verifier = getattr(driver, "verify_credentials", None)
-    if callable(verifier):
-        cred_info = verifier(config)
-    driver.list_pulls(repo, state="open", limit=1, config=config)
-    prerequisites: dict[str, object] = {
-        "protocol": config.protocol,
-        "api_base": config.api_base,
-        "config_source": config.source,
-        "project": config.project,
-        "checkout_required": explicit_head is None,
-        "credentials_verified": True,
-        "target_reachable": True,
-        "required_body_sections_ok": True,
-    }
-    if cred_info.get("auth_kind"):
-        prerequisites["auth_kind"] = cred_info["auth_kind"]
+    no_open = bool(getattr(args, "no_open", False))
+    if no_open:
+        prerequisites: dict[str, object] = {
+            "protocol": config.protocol,
+            "api_base": config.api_base,
+            "config_source": config.source,
+            "project": config.project,
+            "checkout_required": explicit_head is None,
+            "no_open": True,
+            "credentials_verified": None,
+            "target_reachable": None,
+            "required_body_sections_ok": None,
+        }
+    else:
+        cred_info: dict[str, str] = {}
+        verifier = getattr(driver, "verify_credentials", None)
+        if callable(verifier):
+            cred_info = verifier(config)
+        existing_pr: dict[str, Any] | None = None
+        if not getattr(args, "new", False):
+            existing_pr = find_reusable_open_pr(
+                driver, repo, head=head, base=base, config=config, raise_on_list_error=True,
+            )
+        else:
+            driver.list_pulls(repo, state="open", limit=1, config=config)
+        if existing_pr is None:
+            validate_required_body_sections(eff_body, config.required_body_sections)
+        prerequisites = {
+            "protocol": config.protocol,
+            "api_base": config.api_base,
+            "config_source": config.source,
+            "project": config.project,
+            "checkout_required": explicit_head is None,
+            "credentials_verified": True,
+            "target_reachable": True,
+            "reuses_existing_pr": existing_pr is not None,
+            "required_body_sections_ok": True,
+        }
+        if existing_pr is not None and int(existing_pr.get("number") or 0) > 0:
+            prerequisites["existing_pr_number"] = int(existing_pr["number"])
+        if cred_info.get("auth_kind"):
+            prerequisites["auth_kind"] = cred_info["auth_kind"]
     args.repo = repo
     args.head = head
     args.base = base
@@ -135,6 +196,11 @@ def execute_merge_dry_run(
     check_eligibility: Callable[..., tuple[bool, str, str]],
 ) -> int:
     """Verify credentials, PR state, checks, and mergeability for ``merge --dry-run`` without mutating."""
+    if config.protocol == "gitea" and eff_auto and not eff_label:
+        raise ValueError(
+            f"Gitea repository {repo!r} does not support native --auto merge without a "
+            "configured pr.automerge_label"
+        )
     pr_status = driver.get_status(repo, number, config=config)
     immediate_merge = not eff_auto and not eff_label
     consent_mode = bool(eff_auto or eff_label or explicit_consent)
@@ -150,9 +216,11 @@ def execute_merge_dry_run(
     ).lower()
     mergeable = str(pr_status.get("mergeable") or "")
     if eligible and immediate_merge:
-        if not mergeable.strip():
+        if mergeable.strip().upper() != "MERGEABLE":
             eligible = False
-            ineligible_reason = "pull request mergeability is unknown or still computing"
+            ineligible_reason = (
+                f"pull request mergeability is not confirmed (observed: {mergeable or 'unknown'})"
+            )
         elif checks_state in {"failure", "error"}:
             eligible = False
             ineligible_reason = f"checks are failing ({checks_state})"

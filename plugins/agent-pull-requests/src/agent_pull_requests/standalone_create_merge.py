@@ -44,6 +44,7 @@ from .standalone_dry_run import (
     emit_create_or_merge_error,
     execute_create_dry_run,
     execute_merge_dry_run,
+    find_reusable_open_pr,
 )
 from .standalone_dry_run import (
     validate_required_body_sections as _validate_required_body_sections,
@@ -625,33 +626,11 @@ def run_create(
                 return 0
 
         # Reconcile an existing open PR on the target head branch unless --new is set.
-        existing_pr: dict[str, Any] | None = None
-        if not getattr(args, "new", False) and not getattr(args, "no_open", False):
-            try:
-                open_pulls = driver.list_pulls(repo, state="open", limit=100, config=config)
-            except Exception:
-                open_pulls = []
-            for item in open_pulls:
-                item_head = str(item.get("headRefName") or item.get("head_branch") or "")
-                item_base = str(item.get("baseRefName") or item.get("base_branch") or "")
-                item_num = int(item.get("number") or 0)
-                if item_num <= 0 or item_head != head or (base and item_base and item_base != base):
-                    continue
-                # Verify same-repository head so a contributor's fork PR sharing the same
-                # branch name is never adopted as this repository's PR.
-                try:
-                    cand_status: dict[str, Any] | None = driver.get_status(repo, item_num, config=config)
-                except (ProtocolError, RuntimeError, ValueError, OSError):
-                    cand_status = None
-                if cand_status is None:
-                    continue
-                cand_head_repo = str(cand_status.get("headRepository") or "").strip()
-                if cand_status.get("isCrossRepository") is True or (
-                    cand_head_repo and cand_head_repo.casefold() != repo.casefold()
-                ):
-                    continue
-                existing_pr = item
-                break
+        existing_pr: dict[str, Any] | None = (
+            find_reusable_open_pr(driver, repo, head=head, base=base, config=config)
+            if not getattr(args, "new", False) and not getattr(args, "no_open", False)
+            else None
+        )
 
         if existing_pr is None and not getattr(args, "no_open", False):
             try:

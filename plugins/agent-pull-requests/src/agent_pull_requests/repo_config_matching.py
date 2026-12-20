@@ -68,14 +68,16 @@ def merge_pr_section(
     *,
     normalize_protocol: Callable[[object], Any],
     validate_api_base: Callable[[str], str],
+    base_default_proto: str | None = None,
+    base_default_api: str = "",
 ) -> dict[str, Any]:
     """Merge PR config layers while clearing inherited credentials on provider/endpoint changes."""
     merged = dict(base)
-    base_proto = normalize_protocol(base.get("provider"))
+    base_proto = normalize_protocol(base.get("provider")) or base_default_proto
     over_proto = normalize_protocol(overlay.get("provider")) if overlay.get("provider") is not None else None
     proto_changed = over_proto is not None and base_proto is not None and over_proto != base_proto
 
-    base_api_raw = str(base.get("api_base") or "").strip()
+    base_api_raw = str(base.get("api_base") or "").strip() or base_default_api.strip()
     over_api_raw = str(overlay.get("api_base") or "").strip() if overlay.get("api_base") is not None else ""
     api_changed = False
     if over_api_raw and base_api_raw:

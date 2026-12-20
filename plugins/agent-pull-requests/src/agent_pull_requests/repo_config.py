@@ -531,9 +531,20 @@ def _project_config_dir(
     return home / f".{name}"
 
 
-def _merge_pr_section(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+def _merge_pr_section(
+    base: dict[str, Any],
+    overlay: dict[str, Any],
+    *,
+    base_default_proto: str | None = None,
+    base_default_api: str = "",
+) -> dict[str, Any]:
     return _merge_pr_section_impl(
-        base, overlay, normalize_protocol=normalize_protocol, validate_api_base=_validate_api_base,
+        base,
+        overlay,
+        normalize_protocol=normalize_protocol,
+        validate_api_base=_validate_api_base,
+        base_default_proto=base_default_proto,
+        base_default_api=base_default_api,
     )
 
 
@@ -664,6 +675,11 @@ def resolve_repo_config(
             platform=platform,
             related_pr_map=related_pr_map,
         )
+        if not raw_repo:
+            raise ValueError(
+                f"cannot resolve repository for project {project!r}; "
+                "register the project or pass --repo owner/name explicitly"
+            )
     if not raw_repo:
         raw_repo = checkout_slug or ""
 
@@ -738,6 +754,13 @@ def resolve_repo_config(
         if inrepo_root is not None else ({}, "")
     )
 
+    remote_for_inference = matched_remote or (
+        checkout_remote if checkout_matches_target else ""
+    )
+    _, inferred_proto, inferred_api = parse_remote_slug_and_protocol(
+        remote_for_inference, gitea_hosts=gitea_hosts,
+    )
+
     # Layer PR sections: global defaults < registry pr < in-repo config < control-plane related pr < project config < repos.<name>.pr.
     merged_pr: dict[str, Any] = {}
     source = "inferred"
@@ -745,27 +768,36 @@ def resolve_repo_config(
         merged_pr = _merge_pr_section(merged_pr, global_cfg["pr"])
         source = "global"
     if isinstance(matched.registry_pr, dict):
-        merged_pr = _merge_pr_section(merged_pr, matched.registry_pr)
+        merged_pr = _merge_pr_section(
+            merged_pr, matched.registry_pr,
+            base_default_proto=inferred_proto, base_default_api=inferred_api,
+        )
         source = "registry"
     if isinstance(inrepo_cfg.get("pr"), dict):
-        merged_pr = _merge_pr_section(merged_pr, inrepo_cfg["pr"])
+        merged_pr = _merge_pr_section(
+            merged_pr, inrepo_cfg["pr"],
+            base_default_proto=inferred_proto, base_default_api=inferred_api,
+        )
         source = inrepo_src or "inrepo"
     if isinstance(matched.related_pr, dict):
-        merged_pr = _merge_pr_section(merged_pr, matched.related_pr)
+        merged_pr = _merge_pr_section(
+            merged_pr, matched.related_pr,
+            base_default_proto=inferred_proto, base_default_api=inferred_api,
+        )
         source = "related"
     if isinstance(project_cfg.get("pr"), dict):
-        merged_pr = _merge_pr_section(merged_pr, project_cfg["pr"])
+        merged_pr = _merge_pr_section(
+            merged_pr, project_cfg["pr"],
+            base_default_proto=inferred_proto, base_default_api=inferred_api,
+        )
         source = "project"
     if isinstance(machine_repo.get("pr"), dict):
-        merged_pr = _merge_pr_section(merged_pr, machine_repo["pr"])
+        merged_pr = _merge_pr_section(
+            merged_pr, machine_repo["pr"],
+            base_default_proto=inferred_proto, base_default_api=inferred_api,
+        )
         source = "project"
 
-    remote_for_inference = matched_remote or (
-        checkout_remote if checkout_matches_target else ""
-    )
-    _, inferred_proto, inferred_api = parse_remote_slug_and_protocol(
-        remote_for_inference, gitea_hosts=gitea_hosts,
-    )
     # A registered metadata-only entry (repos.yaml/projects.yaml) with a matching remote
     # is an explicit approved repository binding, not an untrusted inferred endpoint.
     if source == "inferred" and matched_project and (inferred_proto is not None or bool(inferred_api)):
