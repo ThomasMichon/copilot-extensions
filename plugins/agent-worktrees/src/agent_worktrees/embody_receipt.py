@@ -7,11 +7,13 @@ import json
 import math
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
 import uuid
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from agent_procutil import no_window_kwargs
@@ -39,6 +41,21 @@ _FINAL_PANE_PROBE_WINDOW_SECONDS = 2.5
 _WINDOW_PANE_RE = re.compile(r"^[0-9]+\.[0-9]+$")
 _CONSOLE_HELPER_NAMES = frozenset({"conhost.exe", "openconsole.exe"})
 _DIRECT_COPILOT_NAMES = frozenset({"copilot", "copilot.exe"})
+_PYTHON_EXE_RE = re.compile(r"^pythonw?(?:3(?:\.[0-9]+)?)?(?:\.exe)?$")
+_WRAPPER_HELPER_MODULES = frozenset({
+    "worktree_manager.pane_lifecycle",
+    "worktree_manager.mux_callback",
+})
+_UNVERIFIED_HELPER_EXES = frozenset({
+    "uv",
+    "uv.exe",
+    "agent-worktrees",
+    "agent-worktrees.exe",
+    "psmux",
+    "psmux.exe",
+    "tmux",
+    "env",
+})
 DEFAULT_WINDOWS_WAIT_SESSION_SECONDS = 90.0
 DEFAULT_POSIX_WAIT_SESSION_SECONDS = 30.0
 
@@ -158,12 +175,217 @@ def _launch_exit(worktree: str, launch_id: str, *, include_zero: bool = False) -
     return None
 
 
+def _exe_basename(raw: str) -> str:
+    return raw.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+
+
+def _split_cmdline(cmdline: str) -> list[str]:
+    text = cmdline.strip()
+    if not text:
+        return []
+    try:
+        raw_tokens = shlex.split(text, posix=False)
+    except ValueError:
+        raw_tokens = text.split()
+    tokens: list[str] = []
+    for token in raw_tokens:
+        if len(token) >= 2 and token[0] == token[-1] and token[0] in {'"', "'"}:
+            token = token[1:-1]
+        if token:
+            tokens.append(token)
+    return tokens
+
+
+def _is_python_exe(exe: str) -> bool:
+    return bool(_PYTHON_EXE_RE.fullmatch(exe))
+
+
+def _is_helper_capable_exe(exe: str, *, pane_base: str) -> bool:
+    return (
+        _is_python_exe(exe)
+        or exe in _UNVERIFIED_HELPER_EXES
+        or (pane_base in {"bash", "sh"} and exe == pane_base)
+    )
+
+
+def _is_python_module_helper(args: list[str]) -> bool:
+    if len(args) < 2 or args[0] != "-m":
+        return False
+    mod = args[1]
+    if mod in _WRAPPER_HELPER_MODULES:
+        return True
+    return mod == "agent_worktrees" and args[2:4] == ["activity-log", "pane_exited"]
+
+
+def _is_python_helper_args(args: list[str]) -> bool:
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "-m":
+            return _is_python_module_helper(args[idx:])
+        if tok in {"-X", "-W"}:
+            idx += 2
+            continue
+        if tok.startswith("-") and tok not in {"-", "--", "-c"}:
+            idx += 1
+            continue
+        if _exe_basename(tok) == "runtime_launcher.py":
+            return _is_python_module_helper(args[idx + 1 :])
+        return False
+    return False
+
+
+def _unwrap_helper_tokens(base_name: str, tokens: list[str]) -> tuple[str, list[str]]:
+    exe = base_name or (_exe_basename(tokens[0]) if tokens else "")
+    args = tokens[1:] if len(tokens) > 1 else []
+    if exe in _CONSOLE_HELPER_NAMES:
+        if len(args) >= 2 and args[0].casefold() == "--headless":
+            exe = _exe_basename(args[1])
+            args = args[2:]
+        else:
+            return exe, []
+    while exe == "env" and args:
+        idx = 0
+        while idx < len(args):
+            tok = args[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if tok in {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"}:
+                idx += 2
+                continue
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            if "=" in tok and not tok.startswith("="):
+                idx += 1
+                continue
+            break
+        if idx >= len(args):
+            return exe, []
+        exe = _exe_basename(args[idx])
+        args = args[idx + 1 :]
+    if exe in {"bash", "sh"} and args:
+        idx = 0
+        while idx < len(args):
+            tok = args[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if tok == "-c":
+                return exe, args
+            if tok in {"-o", "+o"}:
+                idx += 2
+                continue
+            if tok.startswith("-") or tok.startswith("+"):
+                idx += 1
+                continue
+            break
+        if idx < len(args) and _exe_basename(args[idx]) in {
+            "agent-worktrees",
+            "agent-worktrees.sh",
+        }:
+            exe = "agent-worktrees"
+            args = args[idx + 1 :]
+    return exe, args
+
+
+def _is_wrapper_helper_tokens(base_name: str, tokens: list[str]) -> bool:
+    """True for post-exit/lifecycle helpers spawned by pane-wrapper.{ps1,sh}."""
+    exe, args = _unwrap_helper_tokens(base_name, tokens)
+    if _is_python_exe(exe):
+        return _is_python_helper_args(args)
+    if exe in {"uv", "uv.exe"} and args and args[0] == "run":
+        idx = 1
+        while idx < len(args):
+            tok = args[idx]
+            if tok == "--":
+                idx += 1
+                break
+            if tok in {"--project", "--directory", "-p", "--python", "--with", "--from"}:
+                idx += 2
+                continue
+            if tok == "-m":
+                break
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            break
+        return _is_python_module_helper(args[idx:])
+    if exe in {"agent-worktrees", "agent-worktrees.exe"}:
+        idx = 0
+        while idx < len(args):
+            tok = args[idx]
+            if tok in {"-p", "--project"}:
+                idx += 2
+                continue
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            break
+        return args[idx : idx + 2] == ["activity-log", "pane_exited"]
+    if exe in {"psmux", "psmux.exe", "tmux"}:
+        idx = 0
+        while idx < len(args):
+            tok = args[idx]
+            if tok in {"-L", "-S", "-f", "-T"}:
+                idx += 2
+                continue
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            break
+        return idx < len(args) and args[idx] == "display-message"
+    return False
+
+
+def _is_wrapper_subshell(base_name: str, tokens: list[str]) -> bool:
+    if base_name not in {"bash", "sh"} or len(tokens) < 2:
+        return False
+    idx = 1
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--":
+            idx += 1
+            break
+        if tok == "-c":
+            return False
+        if tok in {"-o", "+o"}:
+            idx += 2
+            continue
+        if tok.startswith("-") or tok.startswith("+"):
+            idx += 1
+            continue
+        break
+    return idx < len(tokens) and _exe_basename(tokens[idx]) == "pane-wrapper.sh"
+
+
+def _process_cmdline_tokens(pid: int, info: dict[str, Any]) -> tuple[list[str] | None, bool]:
+    for key in ("cmd", "cmdline"):
+        raw_existing = info.get(key)
+        if isinstance(raw_existing, str) and raw_existing.strip():
+            return _split_cmdline(raw_existing), False
+    if sys.platform == "win32":
+        from . import windows_process_census
+
+        raw_win = windows_process_census.command_line(pid)
+        return (_split_cmdline(raw_win) if raw_win else None), True
+    if sys.platform == "darwin":
+        return None, False
+    try:
+        raw_bytes = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return None, True
+    parts = [part.decode("utf-8", errors="replace") for part in raw_bytes.split(b"\x00") if part]
+    return (parts or None), True
+
+
 def _build_process_table(timeout: float = 2.0) -> dict[int, dict[str, Any]]:
     """Return a cross-platform ``pid -> {ppid, name, cmd}`` process table."""
     if sys.platform == "darwin":
         try:
             proc = subprocess.run(
-                ["ps", "-axo", "pid=,ppid=,comm="],
+                ["ps", "-axo", "pid=,ppid=,args="],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -188,9 +410,10 @@ def _build_process_table(timeout: float = 2.0) -> dict[int, dict[str, Any]]:
                 continue
             if pid <= 0:
                 continue
-            comm = parts[2].strip()
-            name = comm.replace("\\", "/").rsplit("/", 1)[-1]
-            table[pid] = {"ppid": ppid, "name": name, "cmd": comm}
+            cmdline = parts[2].strip()
+            tokens = _split_cmdline(cmdline)
+            name = _exe_basename(tokens[0] if tokens else cmdline)
+            table[pid] = {"ppid": ppid, "name": name, "cmd": cmdline}
         return table
     return reclaim.build_process_table()
 
@@ -200,18 +423,18 @@ def _is_direct_copilot_root(pane_pid: int, table: dict[int, dict[str, Any]]) -> 
     info = table.get(pane_pid)
     if not isinstance(info, dict):
         return False
-    raw_name = str(info.get("name") or "")
-    base_name = raw_name.replace("\\", "/").rsplit("/", 1)[-1].casefold()
-    return base_name in _DIRECT_COPILOT_NAMES
+    return _exe_basename(str(info.get("name") or "")) in _DIRECT_COPILOT_NAMES
 
 
 def _active_launch_pids(pane_pid: int, *, timeout: float = 2.0) -> list[int]:
-    """Return live launched PIDs proving the pane is not merely an idle post-exit wrapper."""
+    """Return live launched workload PIDs, excluding post-exit wrapper helpers."""
     table = _build_process_table(timeout=timeout)
     if not table:
         return []
     if _is_direct_copilot_root(pane_pid, table):
         return [pane_pid]
+    pane_info = table.get(pane_pid) or {}
+    pane_base = _exe_basename(str(pane_info.get("name") or ""))
     children_by_ppid: dict[int, list[int]] = {}
     for pid, info in table.items():
         ppid = info.get("ppid")
@@ -219,10 +442,10 @@ def _active_launch_pids(pane_pid: int, *, timeout: float = 2.0) -> list[int]:
             children_by_ppid.setdefault(ppid, []).append(pid)
     active: list[int] = []
     seen = {pane_pid}
-    queue = [pane_pid]
+    queue: list[tuple[int, bool]] = [(pane_pid, False)]
     is_win = sys.platform == "win32"
     while queue and len(seen) < 256:
-        parent = queue.pop(0)
+        parent, parent_is_wrapper_subshell = queue.pop(0)
         parent_win_start = sessions._windows_process_start_time(parent) if is_win else None
         for child in children_by_ppid.get(parent, ()):
             if child in seen:
@@ -235,15 +458,32 @@ def _active_launch_pids(pane_pid: int, *, timeout: float = 2.0) -> list[int]:
                     or parent_win_start > child_win_start
                 ):
                     continue
-            if not locks.process_start_time(child):
+            child_start = locks.process_start_time(child)
+            if not child_start:
                 continue
             seen.add(child)
-            queue.append(child)
             info = table.get(child) or {}
-            raw_name = str(info.get("name") or "")
-            base_name = raw_name.replace("\\", "/").rsplit("/", 1)[-1].casefold()
-            if base_name in _CONSOLE_HELPER_NAMES:
+            base_name = _exe_basename(str(info.get("name") or ""))
+            tokens, read_from_os = _process_cmdline_tokens(child, info)
+            if read_from_os and locks.process_start_time(child) != child_start:
                 continue
+            if tokens is not None and _is_wrapper_helper_tokens(base_name, tokens):
+                continue
+            if base_name in _CONSOLE_HELPER_NAMES:
+                queue.append((child, False))
+                continue
+            if tokens is not None and _is_wrapper_subshell(base_name, tokens):
+                queue.append((child, True))
+                continue
+            if (
+                parent_is_wrapper_subshell
+                and base_name == "sleep"
+                and (tokens is None or tokens[1:] == ["0.05"])
+            ):
+                continue
+            if tokens is None and _is_helper_capable_exe(base_name, pane_base=pane_base):
+                continue
+            queue.append((child, False))
             active.append(child)
     return active
 

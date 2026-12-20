@@ -571,3 +571,246 @@ def test_slow_observe_crossing_final_window_still_preserves_reserved_pane_sample
     assert result["startup_in_progress"] is True
     assert len(probe_starts) == 1
     assert probe_starts[0] < 5.0
+
+
+@pytest.mark.parametrize(
+    ("label", "table"),
+    [
+        (
+            "conhost-headless-activity-log",
+            {
+                4242: {"ppid": 100, "name": "pwsh.exe"},
+                4243: {
+                    "ppid": 4242,
+                    "name": "conhost.exe",
+                    "cmd": (
+                        r'conhost.exe --headless "C:\venv\Scripts\python.exe" '
+                        r"-m agent_worktrees activity-log pane_exited "
+                        r"--source launcher --field exit_code=1 --field runtime=0"
+                    ),
+                },
+                4244: {
+                    "ppid": 4243,
+                    "name": "python.exe",
+                    "cmd": (
+                        r'"C:\venv\Scripts\python.exe" -m agent_worktrees '
+                        r"activity-log pane_exited --source launcher"
+                    ),
+                },
+            },
+        ),
+        (
+            "plain-conhost-with-python-activity-log",
+            {
+                4242: {"ppid": 100, "name": "pwsh.exe"},
+                4243: {"ppid": 4242, "name": "conhost.exe", "cmd": r"conhost.exe 0x4"},
+                4244: {
+                    "ppid": 4243,
+                    "name": "python.exe",
+                    "cmd": (
+                        r'"C:\venv\Scripts\python.exe" -m agent_worktrees '
+                        r"activity-log pane_exited --source launcher"
+                    ),
+                },
+            },
+        ),
+        (
+            "managed-pane-lifecycle-end",
+            {
+                4242: {"ppid": 100, "name": "pwsh.exe"},
+                4243: {
+                    "ppid": 4242,
+                    "name": "python.exe",
+                    "cmd": (
+                        r'"C:\wm\.venv\Scripts\python.exe" -I -S -B -X utf8 '
+                        r'C:\wm\.runtime-bootstrap\runtime_launcher.py '
+                        r"-m worktree_manager.pane_lifecycle end --contract-version 1"
+                    ),
+                },
+                4244: {"ppid": 4243, "name": "helper-child.exe", "cmd": "helper-child.exe"},
+            },
+        ),
+        (
+            "legacy-mux-callback-remove-via-uv",
+            {
+                4242: {"ppid": 100, "name": "pwsh.exe"},
+                4243: {
+                    "ppid": 4242,
+                    "name": "uv.exe",
+                    "cmd": (
+                        r'uv.exe run --quiet --project C:\wm\payload '
+                        r"-m worktree_manager.mux_callback remove --project=p --worktree-id=w"
+                    ),
+                },
+                4244: {
+                    "ppid": 4243,
+                    "name": "python.exe",
+                    "cmd": r"python.exe -m worktree_manager.mux_callback remove",
+                },
+            },
+        ),
+        (
+            "psmux-display-message-teardown-probe",
+            {
+                4242: {"ppid": 100, "name": "pwsh.exe"},
+                4243: {
+                    "ppid": 4242,
+                    "name": "psmux.exe",
+                    "cmd": "psmux.exe display-message -p #{session_id}:#{session_created}",
+                },
+            },
+        ),
+    ],
+)
+def test_post_exit_helper_only_windows_subtrees_reject_startup_in_progress(
+    tmp_path: Path,
+    capfd: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+    table: dict[int, dict[str, Any]],
+) -> None:
+    """Helper-only post-exit subtrees must not produce exit 0 / startup-in-progress."""
+    _setup_clock(monkeypatch)
+    missing_log = tmp_path / f"missing-{label}.jsonl"
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: tmp_path)
+    monkeypatch.setattr(activity, "log_path", lambda: missing_log)
+    monkeypatch.setattr(tracking, "load_record", lambda _p: _record(None))
+    monkeypatch.setattr(sessions_pane_retire, "_mux_bin", lambda _m=None: "psmux")
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda argv, **_kw: subprocess.CompletedProcess(
+            argv, 0, "wt-example|%1|0.0|4242|0|pwsh\n", "",
+        ),
+    )
+    monkeypatch.setattr(locks, "process_start_time", lambda _pid: "12345")
+    monkeypatch.setattr(reclaim, "build_process_table", lambda: table)
+    monkeypatch.setattr(sessions, "_windows_process_start_time", lambda pid: pid * 10)
+
+    def operation(_target: dict[str, Any]) -> int:
+        output._json_output({
+            "ok": True,
+            "created": True,
+            "resumed": False,
+            "worktree_id": "example",
+            "session": "wt-example",
+            "new_pane": "%1",
+        })
+        return 0
+
+    rc = embody_receipt.run(argparse.Namespace(wait_session_timeout=1.0), operation)
+    result = json.loads(capfd.readouterr().out)
+    assert rc == 3
+    assert result["ok"] is False
+    assert result["session_wait"] == "timeout"
+    assert result["startup_in_progress"] is False
+    assert result["pane_observation"]["status"] == "wrapper-idle"
+    assert result["pane_observation"]["launch_active"] is False
+
+
+def test_posix_post_exit_helper_subshell_is_excluded_while_configured_launchers_pass(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POSIX wrapper teardown subshells return []; configured launchers stay active."""
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(locks, "process_start_time", lambda _pid: "99999")
+
+    teardown_table: dict[int, dict[str, Any]] = {
+        4242: {
+            "ppid": 100,
+            "name": "bash",
+            "cmd": "bash /opt/wm/bin/pane-wrapper.sh --aw-wt example copilot",
+        },
+        4250: {
+            "ppid": 4242,
+            "name": "bash",
+            "cmd": "bash /opt/wm/bin/pane-wrapper.sh --aw-wt example copilot",
+        },
+        4251: {
+            "ppid": 4250,
+            "name": "env",
+            "cmd": (
+                "env -u PYTHONPATH WORKTREE_MANAGER_ROOT=/opt/wm "
+                "/opt/wm/.venv/bin/python -I -S -B -X utf8 "
+                "/opt/wm/.runtime-bootstrap/runtime_launcher.py "
+                "-m worktree_manager.pane_lifecycle end --shell"
+            ),
+        },
+        4252: {"ppid": 4250, "name": "sleep", "cmd": "sleep 0.05"},
+        4253: {
+            "ppid": 4242,
+            "name": "agent-worktrees",
+            "cmd": "agent-worktrees activity-log pane_exited --source launcher",
+        },
+        4254: {
+            "ppid": 4242,
+            "name": "bash",
+            "cmd": "/bin/bash /home/dev/.local/bin/agent-worktrees activity-log pane_exited",
+        },
+        4255: {
+            "ppid": 4242,
+            "name": "tmux",
+            "cmd": "tmux display-message -p #{session_id}:#{session_created}",
+        },
+    }
+    monkeypatch.setattr(reclaim, "build_process_table", lambda: teardown_table)
+    assert embody_receipt._active_launch_pids(4242) == []
+
+    # Configured launchers (Python, uv, default-setup, copilot with helper text in
+    # prompt) must stay active.
+    configured_cases: list[tuple[dict[int, dict[str, Any]], list[int]]] = [
+        (
+            {
+                4242: {"ppid": 100, "name": "pwsh.exe"},
+                4243: {"ppid": 4242, "name": "conhost.exe", "cmd": "conhost.exe 0x4"},
+                4244: {
+                    "ppid": 4243,
+                    "name": "python.exe",
+                    "cmd": r'"C:\Python312\python.exe" C:\repo\scripts\custom_launcher.py',
+                },
+            },
+            [4244],
+        ),
+        (
+            {
+                4242: {"ppid": 100, "name": "bash"},
+                4243: {
+                    "ppid": 4242,
+                    "name": "uv",
+                    "cmd": "uv run --project /repo/tools custom-copilot-launcher",
+                },
+            },
+            [4243],
+        ),
+        (
+            {
+                4242: {"ppid": 100, "name": "pwsh.exe"},
+                4243: {
+                    "ppid": 4242,
+                    "name": "copilot.exe",
+                    "cmd": (
+                        'copilot.exe --interactive '
+                        '"Fix -m worktree_manager.pane_lifecycle end and activity-log pane_exited"'
+                    ),
+                },
+            },
+            [4243],
+        ),
+        # Unreadable command line on a helper-capable binary (python.exe) fails closed.
+        (
+            {
+                4242: {"ppid": 100, "name": "pwsh.exe"},
+                4243: {"ppid": 4242, "name": "conhost.exe"},
+                4244: {"ppid": 4243, "name": "python.exe"},
+            },
+            [],
+        ),
+    ]
+    for case_table, expected in configured_cases:
+        def _table(current: dict[int, dict[str, Any]] = case_table) -> dict[int, dict[str, Any]]:
+            return current
+
+        monkeypatch.setattr(reclaim, "build_process_table", _table)
+        assert embody_receipt._active_launch_pids(4242) == expected
+
