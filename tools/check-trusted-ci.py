@@ -19,12 +19,13 @@ TRUSTED_JOB_CONDITION = (
     "vars.TRUSTED_SELF_HOSTED_CI == 'enabled'"
 )
 UNIT_CONDITION = "steps.impact.outputs.run == 'true'"
-METADATA_ONLY_PR_EDIT = (
-    "github.run_attempt == 1 && github.event.action == 'edited' && "
+METADATA_PR_EDIT = (
+    "github.event.action == 'edited' && "
     "github.event.pull_request.head.repo.full_name == github.repository && "
     "github.event.changes != null && github.event.changes.base == null && "
     "(github.event.changes.title != null || github.event.changes.body != null)"
 )
+METADATA_ONLY_PR_EDIT = f"github.run_attempt == 1 && {METADATA_PR_EDIT}"
 NOT_METADATA_ONLY_PR_EDIT = f"!({METADATA_ONLY_PR_EDIT})"
 SOURCE_JOB_CONDITION = (
     "github.event_name != 'pull_request' || "
@@ -52,7 +53,7 @@ UNIT_GATE_PERMISSIONS = {
 }
 UNIT_GATE_ENV = {
     "RESULTS": "${{ toJson(needs) }}",
-    "METADATA_ONLY": "${{ " + METADATA_ONLY_PR_EDIT + " }}",
+    "METADATA_EDIT": "${{ " + METADATA_PR_EDIT + " }}",
     "GH_TOKEN": "${{ github.token }}",
     "REPO": "${{ github.repository }}",
     "PR_NUMBER": "${{ github.event.pull_request.number }}",
@@ -143,9 +144,13 @@ import time
 rows = json.loads(os.environ["RESULTS"])
 if set(rows) != {"checks", "unit-tests"}:
     raise RuntimeError("source guard or unit-impact execution failed")
-metadata_only = os.environ.get("METADATA_ONLY", "false")
-if metadata_only == "true":
-    if any(row["result"] != "skipped" for row in rows.values()):
+metadata_edit = os.environ["METADATA_EDIT"]
+if metadata_edit not in ("true", "false"):
+    raise RuntimeError("metadata edit flag is invalid")
+jobs_skipped = all(row["result"] == "skipped" for row in rows.values())
+# A failed-job-only retry can retain both skips from the initial edit.
+if metadata_edit == "true" and (os.environ["GITHUB_RUN_ATTEMPT"] == "1" or jobs_skipped):
+    if not jobs_skipped:
         raise RuntimeError("metadata-only PR edit did not skip executable jobs")
     repo = os.environ["REPO"]
     pr_number = int(os.environ["PR_NUMBER"])
@@ -255,7 +260,7 @@ if metadata_only == "true":
         if newest_real is None:
             raise RuntimeError(
                 "no completed executable PR CI run matches this head and base; "
-                "rerun this workflow to execute full CI"
+                "rerun all jobs in this workflow to execute full CI"
             )
         run, by_name = newest_real
         gate_job = by_name.get("PR gate (required check)")
@@ -271,8 +276,6 @@ if metadata_only == "true":
             raise RuntimeError(f"latest executable PR CI run {run['id']} did not pass required jobs")
         print(f"Metadata-only PR edit verified against executable CI run {run['id']} for {head_sha[:12]}.")
         raise SystemExit(0)
-if metadata_only != "false":
-    raise RuntimeError("metadata-only edit flag is missing or invalid")
 if any(row["result"] != "success" for row in rows.values()):
     raise RuntimeError("source guard or unit-impact execution failed")
 outputs = rows["unit-tests"]["outputs"]
