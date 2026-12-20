@@ -60,13 +60,10 @@ function Invoke-StubVenvPython {{
         throw 'Preinstall bypassed canonical dependency policy'
     }}
     # PowerShell consumes the standalone separator when binding a function spy.
-    $pathIndex = if ($haveUv) {{ 9 }} else {{ 8 }}
-    if ($haveUv -and $args[7] -ne '--reinstall-package') {{
-        throw 'Preinstall omitted package reinstall'
-    }}
+    $pathIndex = if ($haveUv) {{ 7 }} else {{ 8 }}
     if ($haveUv) {{
-        if ($args[-2] -ne $PluginDir -or @($args | Where-Object {{$_ -eq '--reinstall-package'}}).Count -ne 10) {{
-            throw 'Root transaction lost workspace refresh inputs'
+        if ($args[-2] -ne $PluginDir -or $args -contains '--reinstall-package') {{
+            throw 'Root transaction must install the plugin closure without cache busts'
         }}
         [Console]::Out.Write('ROOT_INSTALL:' + $args[-2] + '|')
         $global:LASTEXITCODE = 0

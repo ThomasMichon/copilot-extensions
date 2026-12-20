@@ -21,6 +21,10 @@ authors = [
 dependencies = []
 
 [tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "src/update_telemetry/**/*.py" },
+]
 exclude-newer = "7 days"
 
 [tool.setuptools.packages.find]

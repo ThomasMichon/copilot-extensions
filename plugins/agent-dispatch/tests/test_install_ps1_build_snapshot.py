@@ -796,7 +796,6 @@ $ErrorActionPreference = 'Stop'
 $BuildSrcDir = '{str(build_dir).replace("'", "''")}'
 $VenvPython = '{sys.executable.replace("'", "''")}'
 $UvCommand = 'uv'
-$StaleCacheRefreshPackages = @()
 function Remove-PluginBuildArtifacts {{ param($PluginDir) }}
 function Invoke-UvPipInstallResilient {{
     param([string]$UvCommand, [string[]]$Arguments)

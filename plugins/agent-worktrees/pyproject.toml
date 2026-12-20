@@ -3,6 +3,30 @@ requires = ["setuptools>=83.0.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "readiness-isolation.json" },
+    { file = "setup.py" },
+    { file = "_standalone_runtime_build.py" },
+    { file = "packaged-assets.json" },
+    { file = "scripts/**/*.py" },
+    { file = "scripts/**/*.ps1" },
+    { file = "scripts/**/*.sh" },
+    { file = "scripts/**/*.cmd" },
+    { file = "scripts/**/*.conf" },
+    { file = "scripts/**/*.pyz" },
+    { file = "scripts/**/*.json" },
+    { file = "scripts/**/*.yaml" },
+    { file = "scripts/**/*.awk" },
+    { file = "scripts/**/*.cs" },
+    { file = "scripts/**/*.mjs" },
+    { file = "scripts/*python-version.txt" },
+    { file = "../../libs/versioned-runtime/standalone_build.py" },
+    { file = "../../libs/versioned-runtime/versioned_runtime*.py" },
+    { file = "src/agent_worktrees/**/*.json" },
+    { file = "src/agent_worktrees/**/*.py" },
+    { file = "src/agent_worktrees/**/*.sh" },
+]
 exclude-newer = "7 days"
 
 [project]

@@ -223,13 +223,13 @@ def test_installers_copy_canonical_workspace_dependencies() -> None:
         ("remote-login-shell", "REMOTE_LOGIN_SHELL_DIR", "RemoteLoginShellDir"),
     ):
         assert f'{shell_var}="$PLUGIN_DIR/libs/{lib}"' in install_sh
-        assert f'"${shell_var}"' in install_sh
-        assert f"agent-{lib}" in install_sh
+        assert f'"${shell_var}/pyproject.toml"' in install_sh
         assert f"Join-Path $PluginDir 'libs\\{lib}'" in install_ps1
-        assert f"'agent-{lib}' = ${ps_var}" in install_ps1
-    assert 'install_args+=(--reinstall-package "${packages[$i]}" "${sources[$i]}")' in install_sh
+        assert f"Join-Path ${ps_var} 'pyproject.toml'" in install_ps1
+    assert "--reinstall-package" not in install_sh
     assert "--editable" not in install_sh
-    assert 'invoke_uv_pip_install_resilient "$UV_CMD" "${install_args[@]}" --quiet' in install_sh
-    assert "$installArguments += @('--reinstall-package', $entry.Key, $entry.Value)" in install_ps1
+    assert 'invoke_uv_pip_install_resilient "$UV_CMD" --python "$py" "$PLUGIN_DIR" --quiet' in install_sh
+    assert "-Arguments @('--python', $Python, $PluginDir, '--quiet')" in install_ps1
+    assert "--reinstall-package" not in install_ps1
     assert "-Editable" not in install_ps1
     assert "Invoke-UvPipInstallResilient -UvCommand $UvCommand" in install_ps1

@@ -28,6 +28,19 @@ dev = [
 ]
 
 [tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "setup.py" },
+    { file = "_standalone_runtime_build.py" },
+    { file = "plugin.json" },
+    { file = "packaged-assets.json" },
+    { file = "extensions/**/*.mjs" },
+    { file = "extensions/**/native-connector.json" },
+    { file = "../../libs/versioned-runtime/standalone_build.py" },
+    { file = "../../libs/copilot-driver-core/src/agent_remote_driver/bridge_extension/*.mjs" },
+    { file = "../../libs/copilot-driver-core/src/agent_remote_driver/headed/*.mjs" },
+    { file = "src/agent_remote_driver_app/**/*.py" },
+]
 exclude-newer = "7 days"
 
 [tool.uv.sources]

@@ -886,27 +886,10 @@ function Install-PackageInto {
     # a fresh one (Windows denies overwriting an in-use .exe -- os error 5; the
     # stale binstub or a live `agent-codespaces ssh` session may hold it open).
     Remove-ConsoleTrampolines -VenvDir (Split-Path -Parent (Split-Path -Parent $Python))
-    $sources = [ordered]@{
-        'agent-ssh-manager' = $SshMgrDir
-        'agent-credential-relay' = $CredRelayDir
-        'agent-config-migrate' = $CfgMigrateDir
-        'agent-zdd' = $ZddDir
-        'agent-venue-copilot' = $VenueCopilotDir
-        'agent-session-liveness-probe' = $SessionLivenessProbeDir
-        'agent-single-instance-lease' = $SingleInstanceLeaseDir
-        'agent-remote-login-shell' = $RemoteLoginShellDir
-        'agent-update-driver' = $UpdateDriverDir
-        'agent-process-telemetry' = $ProcessTelemetryDir
-        'agent-cli-core' = $CliCoreDir
-        'agent-killswitch' = $KillswitchDir
-        'agent-codespaces' = $PluginDir
-    }
-    $installArguments = @('--python', $Python)
-    foreach ($entry in $sources.GetEnumerator()) {
-        $installArguments += @('--reinstall-package', $entry.Key, $entry.Value)
-    }
+    # One transaction resolves every vendored lib through [tool.uv.sources];
+    # each lib's [tool.uv] cache-keys rebuilds it when its source changes.
     $result = Invoke-UvPipInstallResilient -UvCommand $UvCommand `
-        -Arguments ($installArguments + @('--quiet'))
+        -Arguments @('--python', $Python, $PluginDir, '--quiet')
     if ($result.ExitCode -ne 0) {
         Write-ServiceErr "agent-codespaces closure install failed (exit $($result.ExitCode)): $($result.Output)"
         return $false

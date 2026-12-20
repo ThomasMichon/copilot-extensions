@@ -1443,28 +1443,10 @@ install_package() {
     exit 1
   fi
   # Local first-party code still resolves its external and build dependencies
-  # through the configured, seasoned index, in one retained transaction.
-  local -a install_args=(--python "${VENV}/bin/python")
-  local lib_spec lib_dir lib_package
-  for lib_spec in \
-    configuration-layers:agent-configuration-layers \
-    config-migrate:agent-config-migrate \
-    agent-procutil:agent-procutil \
-    single-instance-lease:agent-single-instance-lease \
-    update-driver:agent-update-driver \
-    dropin-registry:agent-dropin-registry \
-    plugin-resolve:agent-plugin-resolve \
-    plugin-activation:agent-plugin-activation; do
-    lib_dir="${PLUGIN_DIR}/libs/${lib_spec%%:*}"
-    lib_package="${lib_spec#*:}"
-    if [[ ! -f "${lib_dir}/pyproject.toml" ]]; then
-      lib_dir="$(cd "${PLUGIN_DIR}/../.." && pwd)/libs/${lib_spec%%:*}"
-    fi
-    if [[ -f "${lib_dir}/pyproject.toml" ]]; then
-      install_args+=(--reinstall-package "$lib_package" "$lib_dir")
-    fi
-  done
-  install_args+=(--reinstall-package agent-logger "${PLUGIN_DIR}" --quiet)
+  # through the configured, seasoned index, in one retained transaction: uv
+  # resolves every vendored lib through [tool.uv.sources], and each lib's
+  # [tool.uv] cache-keys rebuilds it when its source changes.
+  local -a install_args=(--python "${VENV}/bin/python" "${PLUGIN_DIR}" --quiet)
   export INSTALLER_ENGINE_PAYLOAD_DIR_TO_SCRUB="${PLUGIN_DIR}"
   local install_out
   if ! install_out=$(invoke_uv_pip_install_resilient "${UV_CMD}" "${install_args[@]}"); then

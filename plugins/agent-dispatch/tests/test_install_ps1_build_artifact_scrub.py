@@ -63,15 +63,12 @@ def _extract_function_block(name: str) -> str:
 
 def _extract_install_pkg_block() -> str:
     """Extract `Remove-PluginBuildArtifacts` (which `$scrubArtifacts` now
-    delegates to) plus the `$StaleCacheRefreshPackages = @(...)`
-    declaration through the end of the `$installPkg = { ... }` scriptblock,
-    by brace-counting from the scriptblock's own opening `{` (the leading
-    `@(...)` array is copied verbatim first since $installPkg's body
-    references it)."""
+    delegates to) plus the `$installPkg = { ... }` scriptblock, by
+    brace-counting from the scriptblock's own opening `{`."""
     text = _INSTALL_PS1.read_text(encoding="utf-8")
     remove_artifacts_fn = _extract_function_block("Remove-PluginBuildArtifacts")
-    array_start = text.index("$StaleCacheRefreshPackages = @(")
-    block_start = text.index("$installPkg = {")
+    array_start = text.index("$installPkg = {")
+    block_start = array_start
     brace_start = text.index("{", block_start)
     depth = 0
     i = brace_start
@@ -89,7 +86,7 @@ def _extract_install_pkg_block() -> str:
 def _run_harness(
     plugin_dir: Path, stub_body: str, extra_script: str, *,
     have_uv: bool = True, block: str | None = None, repository: Path | None = None,
-) -> subprocess.CompletedProcess:
+) -> subprocess.CompletedProcess[str]:
     libraries = {
         package: plugin_dir / "libs" / lib
         for package, lib in LIBRARIES.items()
@@ -176,7 +173,7 @@ exit $code
         encoding="utf-8",
     )
     return subprocess.run(
-        [_PWSH, "-NoProfile", "-NonInteractive", "-File", str(harness)],
+        [str(_PWSH), "-NoProfile", "-NonInteractive", "-File", str(harness)],
         cwd=plugin_dir,
         capture_output=True,
         text=True,
@@ -282,7 +279,7 @@ def test_uv_preparation_installs_workspace_once(tmp_path: Path) -> None:
     plugin_dir.mkdir()
     text = _INSTALL_PS1.read_text(encoding="utf-8")
     start = text.index("# The selected MCP extra is part")
-    end = text.index("# -ReinstallPackage/-RefreshPackage", start)
+    end = text.index("$installPkg = {", start)
     preparation = text[start:end]
     setup = """
 function Remove-ConsoleTrampolines {}
@@ -465,6 +462,10 @@ function Write-Ok {{ param($m) Write-Output "OK: $m" }}
 function Write-Fail {{ param($m) throw $m }}
 function Write-Skip {{ param($m) Write-Output "SKIP: $m" }}
 function Resolve-Zdd {{ param($LibRoot) return "{zdd_dir}" }}
+# The standalone pre-install runs only on the non-uv policy path.
+$script:InstallerDependencyPolicy = 'installer_dependency_policy.py'
+function Invoke-StubPython {{ uv @args }}
+$VenvPython = 'Invoke-StubPython'
 $prevEAP = $ErrorActionPreference
 """
     result = _run_harness(
@@ -512,6 +513,10 @@ function Write-Ok {{ param($m) Write-Output "OK: $m" }}
 function Write-Fail {{ param($m) throw $m }}
 function Write-Skip {{ param($m) Write-Output "SKIP: $m" }}
 function Resolve-Zdd {{ param($LibRoot) return "{external_zdd_dir}" }}
+# The standalone pre-install runs only on the non-uv policy path.
+$script:InstallerDependencyPolicy = 'installer_dependency_policy.py'
+function Invoke-StubPython {{ uv @args }}
+$VenvPython = 'Invoke-StubPython'
 $prevEAP = $ErrorActionPreference
 """
     result = _run_harness(

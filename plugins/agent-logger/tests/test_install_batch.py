@@ -89,7 +89,7 @@ Set-Item Function:Invoke-NativeInstall -Value ${{function:Invoke-UvPipInstallRes
 function Invoke-UvPipInstallResilient {{
     param($UvCommand,$Arguments,$PayloadDirToScrub)
     Add-Content '{log}' (ConvertTo-Json -InputObject @($Arguments) -Compress)
-    if ('{failure}' -eq 'bootstrap' -or ('{failure}' -eq 'closure' -and $Arguments -contains '--reinstall-package')) {{
+    if ('{failure}' -eq 'bootstrap' -or ('{failure}' -eq 'closure' -and $Arguments -notcontains 'setuptools>=83.0.0')) {{
         return @{{ExitCode=23;Output='permanent failure'}}
     }}
     if (${str(native).lower()}) {{
@@ -127,7 +127,7 @@ _fail() {{ echo "$*" >&2; }}
 eval "$(declare -f invoke_uv_pip_install_resilient | sed '1s/invoke_uv_pip_install_resilient/invoke_native_install/')"
 invoke_uv_pip_install_resilient() {{
     '{sys.executable}' -c 'import json,sys; print(json.dumps(sys.argv[1:]))' "${{@:2}}" >> '{log}'
-    if [[ '{failure}' == bootstrap || ( '{failure}' == closure && " $* " == *' --reinstall-package '* ) ]]; then
+    if [[ '{failure}' == bootstrap || ( '{failure}' == closure && " $* " != *' setuptools>=83.0.0 '* ) ]]; then
         echo 'permanent failure'; return 23
     fi
     if [[ '{int(native)}' == 1 ]]; then invoke_native_install "$@"; fi
@@ -206,11 +206,10 @@ def _assert_batches(calls: list[list[str]], sources: dict[str, Path]) -> None:
     assert calls[0][-3:] == ["setuptools>=83.0.0", "pyyaml>=6.0", "--quiet"]
     batch = calls[1]
     assert "--no-editable" not in batch and "--editable" not in batch
-    assert set(sources) == {
-        batch[i + 1] for i, argument in enumerate(batch) if argument == "--reinstall-package"
-    }
+    # One transaction on the plugin; [tool.uv.sources] supplies every lib.
+    assert "--reinstall-package" not in batch and "--refresh-package" not in batch
     assert [Path(argument).resolve() for argument in batch if Path(argument).is_dir()] == [
-        path.resolve() for path in sources.values()
+        sources["agent-logger"].resolve()
     ]
 
 

@@ -115,8 +115,6 @@ def test_package_install_refuses_broken_uv_without_unrestricted_fallback(
     )
     python = venv / "Scripts/python.exe"
     payload = _release_payload(tmp_path)
-    dependency_a = payload / "libs" / "ssh-manager"
-    dependency_b = payload / "libs" / "agent-procutil"
 
     def ps_quote(value: str) -> str:
         return value.replace("'", "''")
@@ -137,10 +135,6 @@ def test_package_install_refuses_broken_uv_without_unrestricted_fallback(
                     "$ok = Install-AgentSshPackage "
                     f"-Python '{ps_quote(str(python))}' "
                     f"-Source '{ps_quote(str(payload))}' "
-                    "-Dependencies @("
-                    f"'{ps_quote(str(dependency_a))}',"
-                    f"'{ps_quote(str(dependency_b))}'"
-                    ") "
                     f"-UvCommand '{ps_quote(str(fake_bin / 'uv.exe'))}'"
                 ),
                 "if ($ok) { throw 'broken UV produced a successful dependency install' }",
@@ -155,7 +149,7 @@ def test_package_install_refuses_broken_uv_without_unrestricted_fallback(
 
     assert PWSH is not None
     proc = subprocess.run(
-        [PWSH, "-NoProfile", "-File", str(script)],
+        [str(PWSH), "-NoProfile", "-File", str(script)],
         cwd=payload,
         capture_output=True,
         text=True,
@@ -165,8 +159,7 @@ def test_package_install_refuses_broken_uv_without_unrestricted_fallback(
     )
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "Selected dependency installation failed" in proc.stdout
-    assert "configuration probe failed" in proc.stdout
+    assert "Canonical dependency installation exited" in proc.stdout
     assert not marker.exists()
     assert not list((venv / "Lib/site-packages").glob("pyyaml*"))
 
@@ -189,21 +182,18 @@ def test_uv_receives_the_complete_local_dependency_graph_in_one_call(tmp_path: P
         "  $script:calls += ,@($Arguments)",
         "  return [pscustomobject]@{ ExitCode = 0; Output = '' }",
         "}",
-        "$ok = Install-AgentSshPackage -Python 'python' -Source 'plugin' "
-        "-Dependencies @('local-procutil','local-venue','local-machine-transport','local-plugin-resolve') -UvCommand 'uv'",
-        "if (-not $ok -or $script:calls.Count -ne 2) { throw 'expected dependency batch and plugin install' }",
-        "foreach ($source in @('pyyaml>=6.0.3','local-procutil','local-venue','local-machine-transport','local-plugin-resolve')) {",
-        "  if ($script:calls[0] -notcontains $source) { throw ('missing dependency ' + $source) }",
+        "$ok = Install-AgentSshPackage -Python 'python' -Source 'plugin' -UvCommand 'uv'",
+        "if (-not $ok -or $script:calls.Count -ne 1) { throw 'expected one plugin transaction' }",
+        "if ($script:calls[0] -contains '--reinstall-package' -or $script:calls[0] -contains '--refresh-package') {",
+        "  throw 'cache-keys replace per-package cache busts'",
         "}",
-        "if ($script:calls[0] -notcontains 'agent-venue-copilot') { throw 'lost forced venue reinstall' }",
-        "if ($script:calls[0] -notcontains 'agent-plugin-resolve') { throw 'lost forced preparation reinstall' }",
-        "if ($script:calls[1] -contains '--no-deps' -or $script:calls[1] -notcontains 'plugin') {",
-        "  throw 'plugin must resolve its closure after the dependency batch'",
+        "if ($script:calls[0] -contains '--no-deps' -or $script:calls[0] -notcontains 'plugin') {",
+        "  throw 'plugin must resolve its closure in one transaction'",
         "}",
     ]), encoding="utf-8")
     assert PWSH is not None
     result = subprocess.run(
-        [PWSH, "-NoProfile", "-File", str(script)],
+        [str(PWSH), "-NoProfile", "-File", str(script)],
         cwd=tmp_path, capture_output=True, text=True, timeout=10, check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
@@ -284,7 +274,7 @@ def test_shell_canonical_install_includes_vendored_dependencies(tmp_path: Path, 
 
     assert BASH is not None
     proc = subprocess.run(
-        [BASH, str(script)],
+        [str(BASH), str(script)],
         capture_output=True,
         text=True,
         env=env,
@@ -298,17 +288,15 @@ def test_shell_canonical_install_includes_vendored_dependencies(tmp_path: Path, 
         assert not marker.exists()
         return
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    fallback_args = marker.read_text(encoding="ascii")
-    assert str(plugin / "libs" / "agent-procutil") in fallback_args
-    assert str(plugin / "libs" / "dropin-registry") in fallback_args
-    assert str(plugin / "libs" / "ssh-manager") in fallback_args
-    assert str(plugin / "libs" / "venue-copilot") in fallback_args
-    assert str(plugin / "libs" / "zdd") in fallback_args
-    assert str(plugin / "libs" / "remote-login-shell") in fallback_args
-    assert str(plugin / "libs" / "fleet-contracts") in fallback_args
-    assert str(plugin / "libs" / "machine-transport") in fallback_args
-    assert str(plugin / "libs" / "plugin-resolve") in fallback_args
-    assert str(plugin) in fallback_args
+    # Every vendored lib must resolve, but uv installs only the plugin root in one
+    # transaction and reaches the libs through [tool.uv.sources].
+    calls = [line for line in marker.read_text(encoding="ascii").splitlines() if line.strip()]
+    assert len(calls) == 1, calls
+    assert str(plugin) in calls[0]
+    assert str(plugin / "libs") not in calls[0]
+    assert "--reinstall-package" not in calls[0]
+    assert "--refresh-package" not in calls[0]
+    assert "--no-deps" not in calls[0]
 
 
 @pytest.mark.skipif(
@@ -367,6 +355,7 @@ def test_shell_canonical_install_resolves_sources_when_local_copy_absent(tmp_pat
     (canonical_plugin_resolve / "pyproject.toml").write_text("", encoding="utf-8")
 
     marker = tmp_path / "pip-fallback-ran"
+    resolved_log = tmp_path / "resolved-libs"
     fake_python = tmp_path / "python"
     fake_python.write_text(
         '#!/usr/bin/env bash\nprintf "%s\\n" "$*" > "$TEST_FALLBACK_MARKER"\n',
@@ -383,15 +372,15 @@ def test_shell_canonical_install_resolves_sources_when_local_copy_absent(tmp_pat
                 "_fail() { printf '%s\\n' \"$1\" >&2; }",
                 'invoke_uv_pip_install_resilient() { printf "%s\\n" "$*" >> "$TEST_FALLBACK_MARKER"; }',
                 resolve_vendored_lib,
-                "_resolve_ssh_manager() { _resolve_vendored_lib ssh-manager; }",
-                "_resolve_agent_procutil() { _resolve_vendored_lib agent-procutil; }",
-                "_resolve_dropin_registry() { _resolve_vendored_lib dropin-registry; }",
-                "_resolve_venue_copilot() { _resolve_vendored_lib venue-copilot; }",
-                "_resolve_zdd() { _resolve_vendored_lib zdd; }",
-                "_resolve_remote_login_shell() { _resolve_vendored_lib remote-login-shell; }",
-                "_resolve_fleet_contracts() { _resolve_vendored_lib fleet-contracts; }",
-                "_resolve_machine_transport() { _resolve_vendored_lib machine-transport; }",
-                "_resolve_plugin_resolve() { _resolve_vendored_lib plugin-resolve; }",
+                "_resolve_ssh_manager() { _resolve_vendored_lib ssh-manager | tee -a \"$TEST_RESOLVED_LOG\"; }",
+                "_resolve_agent_procutil() { _resolve_vendored_lib agent-procutil | tee -a \"$TEST_RESOLVED_LOG\"; }",
+                "_resolve_dropin_registry() { _resolve_vendored_lib dropin-registry | tee -a \"$TEST_RESOLVED_LOG\"; }",
+                "_resolve_venue_copilot() { _resolve_vendored_lib venue-copilot | tee -a \"$TEST_RESOLVED_LOG\"; }",
+                "_resolve_zdd() { _resolve_vendored_lib zdd | tee -a \"$TEST_RESOLVED_LOG\"; }",
+                "_resolve_remote_login_shell() { _resolve_vendored_lib remote-login-shell | tee -a \"$TEST_RESOLVED_LOG\"; }",
+                "_resolve_fleet_contracts() { _resolve_vendored_lib fleet-contracts | tee -a \"$TEST_RESOLVED_LOG\"; }",
+                "_resolve_machine_transport() { _resolve_vendored_lib machine-transport | tee -a \"$TEST_RESOLVED_LOG\"; }",
+                "_resolve_plugin_resolve() { _resolve_vendored_lib plugin-resolve | tee -a \"$TEST_RESOLVED_LOG\"; }",
                 install_package,
                 f"HAVE_UV={1 if have_uv else 0}",
                 f"UV_CMD={'fixture-uv' if have_uv else ''}",
@@ -402,11 +391,14 @@ def test_shell_canonical_install_resolves_sources_when_local_copy_absent(tmp_pat
         ),
         encoding="utf-8",
     )
-    env = {**os.environ, "TEST_FALLBACK_MARKER": str(marker), "HOME": str(tmp_path / "home")}
+    env = {
+        **os.environ, "TEST_FALLBACK_MARKER": str(marker), "TEST_RESOLVED_LOG": str(resolved_log),
+        "HOME": str(tmp_path / "home"),
+    }
 
     assert BASH is not None
     proc = subprocess.run(
-        [BASH, str(script)],
+        [str(BASH), str(script)],
         capture_output=True,
         text=True,
         env=env,
@@ -420,15 +412,21 @@ def test_shell_canonical_install_resolves_sources_when_local_copy_absent(tmp_pat
         assert not marker.exists()
         return
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    fallback_args = marker.read_text(encoding="ascii")
-    assert str(canonical_ssh_manager.resolve()) in fallback_args
-    assert str(canonical_agent_procutil.resolve()) in fallback_args
-    assert str(canonical_dropin_registry.resolve()) in fallback_args
-    assert str(canonical_venue_copilot.resolve()) in fallback_args
-    assert str(canonical_zdd.resolve()) in fallback_args
-    assert str(canonical_remote_login_shell.resolve()) in fallback_args
-    assert str(canonical_fleet_contracts.resolve()) in fallback_args
-    assert str(canonical_machine_transport.resolve()) in fallback_args
+    # Every lib resolved to its canonical checkout copy, not a local plugin/libs copy.
+    assert not (plugin / "libs").exists()
+    resolved = resolved_log.read_text(encoding="utf-8").splitlines()
+    libs = (
+        "ssh-manager", "agent-procutil", "dropin-registry", "venue-copilot", "zdd",
+        "remote-login-shell", "fleet-contracts", "machine-transport", "plugin-resolve",
+    )
+    assert sorted(resolved) == sorted(str((repo_root / "libs" / name).resolve()) for name in libs)
+    calls = [line for line in marker.read_text(encoding="ascii").splitlines() if line.strip()]
+    assert len(calls) == 1, calls
+    assert str(plugin) in calls[0]
+    assert str(repo_root / "libs") not in calls[0]
+    assert "--reinstall-package" not in calls[0]
+    assert "--refresh-package" not in calls[0]
+    assert "--no-deps" not in calls[0]
 
 
 def test_powershell_installer_resolves_uv_editable_libs_via_shared_helper() -> None:
@@ -445,9 +443,8 @@ def test_powershell_installer_resolves_uv_editable_libs_via_shared_helper() -> N
     assert "Resolve-VendoredLib -LibName 'venue-copilot'" in installer
     assert "$venueCopilotDir = Resolve-VenueCopilot" in installer
     assert "$pkgResult = Invoke-UvPipInstallResilient" in installer
-    assert "$depResult = Invoke-UvPipInstallResilient" in installer
-    assert "--reinstall-package" in installer
-    assert "agent-venue-copilot" in installer
+    assert "--reinstall-package" not in installer
+    assert "--refresh-package" not in installer
     assert "-UvCommand $uvPath" in installer
     assert "function Resolve-Zdd" in installer
     assert "Resolve-VendoredLib -LibName 'zdd'" in installer

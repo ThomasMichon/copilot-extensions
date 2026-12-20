@@ -24,6 +24,13 @@ otlp = [
 ]
 
 [tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "src/process_telemetry/**/*.ps1" },
+    { file = "src/process_telemetry/**/*.py" },
+    { file = "src/process_telemetry/**/*.sh" },
+    { file = "src/process_telemetry/**/*.tsv" },
+]
 exclude-newer = "7 days"
 
 [tool.uv.sources]

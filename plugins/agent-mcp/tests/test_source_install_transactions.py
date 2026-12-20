@@ -1177,7 +1177,7 @@ function Remove-ConsoleTrampolines {{ param($VenvDir) }}
 function Invoke-UvPipInstallResilient {{
     param($UvCommand, $Arguments)
     if ($Arguments -contains '--editable') {{ throw 'Editable escaped source admission' }}
-    if ($Arguments -notcontains '--reinstall-package') {{ throw 'Reinstall lost' }}
+    if ($Arguments -contains '--reinstall-package') {{ throw 'Redundant reinstall' }}
     [IO.File]::WriteAllText((Join-Path $InstallDir 'install-arguments.json'),
         (ConvertTo-Json -InputObject @($Arguments) -Compress))
     Rec 'INSTALL'
@@ -1202,7 +1202,7 @@ Assert-SourceRuntime
         script += f"""
 UV_CMD=fixture-uv
 invoke_uv_pip_install_resilient() {{
-    [[ " $* " != *" --editable "* && " $* " == *" --reinstall-package "* ]] || return 1
+    [[ " $* " != *" --editable "* && " $* " != *" --reinstall-package "* ]] || return 1
     "$(_bootstrap_python)" -c 'import json,pathlib,sys; pathlib.Path(sys.argv[1]).write_text(json.dumps(sys.argv[2:]))' \
         "$INSTALL_DIR/install-arguments.json" "$@"
     rec INSTALL
@@ -1217,15 +1217,10 @@ _assert_source_runtime
     assert (tmp_path / "events").read_text().splitlines() == ["INSTALL"]
     arguments = json.loads((tmp_path / "install/install-arguments.json").read_text())
     assert "--no-editable" not in arguments and "--editable" not in arguments
-    indices = [index for index, argument in enumerate(arguments) if argument == "--reinstall-package"]
-    assert [arguments[index + 1] for index in indices] == [
-        "agent-ssh-manager", "agent-credential-relay", "agent-config-migrate", "agent-zdd",
-        "agent-venue-copilot", "agent-session-liveness-probe", "agent-single-instance-lease",
-        "agent-remote-login-shell", "agent-update-driver", "agent-codespaces",
-    ]
-    assert [_quote(arguments[index + 2], language)[1:-1] for index in indices] == [
-        _quote(payload / "libs/local-lib", language)[1:-1],
-    ] * 9 + [_quote(payload, language)[1:-1]]
+    # One transaction on the plugin; [tool.uv.sources] supplies every lib.
+    assert "--reinstall-package" not in arguments
+    assert _quote(arguments[-2], language)[1:-1] == _quote(payload, language)[1:-1]
+    assert arguments[-1] == "--quiet"
 
 
 @pytest.mark.parametrize("language", ["ps1", "sh"])

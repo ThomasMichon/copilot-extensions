@@ -1344,10 +1344,10 @@ function Remove-PluginBuildArtifacts {
        residue -- confirmed live: a stale libs/agent-procutil/build/lib
        silently shipped a version of agent_procutil missing a since-added
        function even after a fully clean `uv cache clean` + a forced
-       `--reinstall-package`/`--refresh-package` rebuild, because every
-       rebuild kept reading the stale build/lib copy instead of the fresh
-       src/ underneath it (those flags bust uv's resolution/build cache, not
-       a stale artifact sitting directly in the source tree uv builds FROM).
+       rebuild, because every rebuild kept reading the stale build/lib copy
+       instead of the fresh src/ underneath it (uv's cache only governs its
+       own wheels, not a stale artifact sitting directly in the source tree
+       uv builds FROM).
 
        Shared by BOTH the standalone zdd pre-install (which runs before the
        main package install below) and that main install's own scrub --
@@ -2249,14 +2249,8 @@ function Install-Runtime {
         # change if it runs first without this -- pass $ZddDir explicitly
         # so an external resolved path is reached too, not just libs/*.
         Remove-PluginBuildArtifacts -PluginDir $BuildSrcDir -ExtraDir $ZddDir
-        if ($UvCommand) {
-            $zddResult = Invoke-UvPipInstallResilient -UvCommand $UvCommand -Arguments @('--python', $VenvPython, "$ZddDir", '--reinstall-package', 'agent-zdd', '--refresh-package', 'agent-zdd', '--quiet')
-            $zddOut = $zddResult.Output
-            $zddCode = $zddResult.ExitCode
-        } else {
-            $zddOut = & $VenvPython -I $script:InstallerDependencyPolicy --uv uv -- --python $VenvPython "$ZddDir" 2>&1
-            $zddCode = $LASTEXITCODE
-        }
+        $zddOut = & $VenvPython -I $script:InstallerDependencyPolicy --uv uv -- --python $VenvPython "$ZddDir" 2>&1
+        $zddCode = $LASTEXITCODE
         Remove-PluginBuildArtifacts -PluginDir $BuildSrcDir -ExtraDir $ZddDir
         if ($zddCode -ne 0) {
             $ErrorActionPreference = $prevEAP
@@ -2300,14 +2294,8 @@ function Install-Runtime {
             exit 1
         }
         Remove-PluginBuildArtifacts -PluginDir $BuildSrcDir -ExtraDir $libDir
-        if ($UvCommand) {
-            $libResult = Invoke-UvPipInstallResilient -UvCommand $UvCommand -Arguments @('--python', $VenvPython, "$libDir", '--reinstall-package', $lib.Pkg, '--refresh-package', $lib.Pkg, '--quiet')
-            $libOut = $libResult.Output
-            $libCode = $libResult.ExitCode
-        } else {
-            $libOut = & $VenvPython -I $script:InstallerDependencyPolicy --uv uv -- --python $VenvPython "$libDir" 2>&1
-            $libCode = $LASTEXITCODE
-        }
+        $libOut = & $VenvPython -I $script:InstallerDependencyPolicy --uv uv -- --python $VenvPython "$libDir" 2>&1
+        $libCode = $LASTEXITCODE
         Remove-PluginBuildArtifacts -PluginDir $BuildSrcDir -ExtraDir $libDir
         if ($libCode -ne 0) {
             $ErrorActionPreference = $prevEAP
@@ -2320,38 +2308,6 @@ function Install-Runtime {
 
     }
 
-    # -ReinstallPackage/-RefreshPackage (uv only): this installs from a local
-    # PATH source (not a registry), and uv's local-path build cache is keyed
-    # by source path, not source content. A version string that was ever
-    # built before -- at this exact path, or a different one -- can silently
-    # serve a stale cached wheel instead of rebuilding from what's actually
-    # on disk right now. This is the confirmed root cause behind
-    # ThomasMichon/copilot-extensions#2863: a deployed package was missing a
-    # function its own import site required, even though every verified copy
-    # of that release's actual source (git history and the exact snapshot
-    # used for the install alike) defined it correctly. Force a fresh
-    # build/install every time so a stale cache entry can never silently ship
-    # again -- covering agent-dispatch itself AND its own local
-    # `[tool.uv.sources]` workspace path deps (agent-procutil, agent-zdd,
-    # agent-dropin-registry, agent-plugin-activation, agent-plugin-resolve,
-    # agent-single-instance-lease, agent-worktree-identity), which are equally
-    # local PATH sources and vulnerable. #2863 also flagged a same-class ImportError
-    # in the self-update fallback (`from agent_procutil import ...`) --
-    # agent-procutil is exactly one of these.
-    $StaleCacheRefreshPackages = @(
-        'agent-dispatch',
-        'agent-update-driver',
-        'agent-procutil',
-        'agent-zdd',
-        'agent-dropin-registry',
-        'agent-plugin-activation',
-        'agent-plugin-resolve',
-        'agent-single-instance-lease',
-        'agent-worktree-identity',
-        'agent-process-telemetry',
-        'agent-cli-core',
-        'agent-killswitch'
-    )
     $installPkg = {
         param([string]$Spec)
         # Installing FROM $BuildSrcDir (the durable per-version snapshot, NOT
@@ -2390,11 +2346,9 @@ function Install-Runtime {
             # a staged $PluginDir or unrelated caller repository.
             [IO.Directory]::SetCurrentDirectory($BuildSrcDir)
             if ($UvCommand) {
-                $refreshFlags = @()
-                foreach ($pkg in $StaleCacheRefreshPackages) {
-                    $refreshFlags += @('--reinstall-package', $pkg, '--refresh-package', $pkg)
-                }
-                $result = Invoke-UvPipInstallResilient -UvCommand $UvCommand -Arguments (@('--python', $VenvPython) + $refreshFlags + @($Spec))
+                # Each vendored lib's [tool.uv] cache-keys rebuilds it when its
+                # source changes, so no per-package cache bust is needed.
+                $result = Invoke-UvPipInstallResilient -UvCommand $UvCommand -Arguments @('--python', $VenvPython, $Spec)
                 return [pscustomobject]@{ Code = $result.ExitCode; Output = $result.Output }
             } else {
                 # The refresh pre-pass's own exit status must gate the real

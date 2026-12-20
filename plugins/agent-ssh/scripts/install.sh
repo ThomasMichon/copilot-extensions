@@ -146,24 +146,9 @@ _install_agent_ssh_package() {
         return 1
     }
     if [[ -n "${UV_CMD:-}" ]]; then
-        local lib_out pkg_out
-        if ! lib_out=$(invoke_uv_pip_install_resilient "$UV_CMD" --python "$VENV_PYTHON" \
-            --reinstall-package agent-venue-copilot --quiet \
-            --reinstall-package agent-plugin-resolve --refresh-package agent-plugin-resolve \
-            "pyyaml>=6.0.3" \
-            "$agent_procutil_dir" \
-            "$dropin_registry_dir" \
-            "$ssh_manager_dir" \
-            "$venue_copilot_dir" \
-            "$zdd_dir" \
-            "$remote_login_shell_dir" \
-            "$fleet_contracts_dir" \
-            "$machine_transport_dir" \
-            "$plugin_resolve_dir"); then
-            [[ -n "$lib_out" ]] && printf '%s\n' "$lib_out" >&2
-            _fail 'Selected dependency installation failed'
-            return 1
-        fi
+        local pkg_out
+        # One transaction resolves every vendored lib via [tool.uv.sources];
+        # each lib's [tool.uv] cache-keys rebuilds it when its source changes.
         if pkg_out=$(INSTALLER_ENGINE_PAYLOAD_DIR_TO_SCRUB="$PLUGIN_DIR" invoke_uv_pip_install_resilient "$UV_CMD" --python "$VENV_PYTHON" "$PLUGIN_DIR" --quiet); then
             return 0
         fi

@@ -17,7 +17,7 @@ import venv
 import zipfile
 from importlib import metadata
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import pytest
 
@@ -174,7 +174,10 @@ import shutil
 import subprocess
 import sys
 import sysconfig
-import tomllib
+if sys.version_info >= (3, 11):
+    import tomllib
+else:
+    import tomli as tomllib
 import venv
 import zipfile
 from datetime import datetime, timedelta, timezone
@@ -204,7 +207,7 @@ if args[:1] == ['build']:
         [str(python), '-I', '-B', '-c',
          'import setuptools.build_meta as backend; print(backend.build_wheel(' + repr(str(output)) + '))'],
         cwd=project, capture_output=True, text=True, check=True, timeout=60,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0,
     )
     with (fixture / 'installs.jsonl').open('a') as log:
         log.write(json.dumps(args) + '\\n')
@@ -259,7 +262,7 @@ assert python.resolve().is_relative_to(root.resolve())
 result = subprocess.run(
     [str(python), '-I', '-c', 'import sysconfig; print(sysconfig.get_paths()["purelib"])'],
     capture_output=True, text=True, check=True, timeout=20,
-    creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0,
+    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0,
 )
 site = Path(result.stdout.strip())
 assert site.resolve().is_relative_to(root.resolve())
@@ -329,11 +332,8 @@ if sources or wheel_arguments:
         assert len(sources) == 3 and '--no-editable' not in args and '--link-mode' in args
         assert args[args.index('--link-mode') + 1] == 'copy'
     elif 'agent-logger' in names:
-        expected = {{'agent-configuration-layers', 'agent-config-migrate', 'agent-procutil', 'agent-single-instance-lease',
-                    'agent-update-driver', 'agent-dropin-registry', 'agent-plugin-resolve',
-                    'agent-plugin-activation', 'agent-logger'}}
-        assert names == expected and len(sources) == 9 and '--no-editable' not in args, args
-        assert {{args[i + 1] for i, arg in enumerate(args) if arg == '--reinstall-package'}} == expected
+        assert len(sources) == 1 and '--no-editable' not in args, args
+        assert '--reinstall-package' not in args and '--refresh-package' not in args, args
         assert (site / 'setuptools-83.0.0.dist-info').is_dir()
         assert (site / 'yaml').is_dir()
     elif not wheel_arguments:
@@ -719,7 +719,7 @@ def test_native_uninstall_removes_only_owned_commands(
                 "logger-policy", sys.executable, str(payload / "scripts"), str(root), str(local_bin)]
     result = subprocess.run(
         argv, cwd=root.parent, env=env, capture_output=True, text=True, timeout=60,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False,
+        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     for name in foreign:
@@ -1393,11 +1393,7 @@ def test_provision_publishes_durable_compatibility_wrappers(
     installs = [json.loads(line) for line in calls.read_text().splitlines()]
     bootstrap = [args for args in installs if "setuptools>=83.0.0" in args]
     assert len(bootstrap) == 1 and "pyyaml>=6.0" in bootstrap[0]
-    closure = [
-        args for args in installs
-        if "--reinstall-package" in args and "agent-logger" in args
-    ]
-    assert len(closure) == 1
+    assert not any("--reinstall-package" in args for args in installs)
     _assert_complete_runtime(home)
     manifest = json.loads((home / ".agent-logger" / "deploy-manifest.json").read_text(encoding="utf-8-sig"))
     assert manifest["commandLifecycle"]["owner"]["pluginId"] == "agent-logger"
@@ -1796,71 +1792,20 @@ def _vendored_path_dependencies() -> dict[str, str]:
 _VENDORED_LIB_DIRS = sorted(_vendored_path_dependencies().values())
 
 
-def _install_sh_lib_positions() -> dict[str, int]:
-    text = _INSTALL_SH.read_text(encoding="utf-8")
-    main_marker = text.index(
-        'invoke_uv_pip_install_resilient "${UV_CMD}" "${install_args[@]}"'
-    )
-    body = text[:main_marker]
-    positions = {}
+def test_installers_resolve_every_vendored_lib_in_one_transaction() -> None:
+    """uv resolves the helper closure through [tool.uv.sources] in one call;
+    each vendored lib's [tool.uv] cache-keys rebuild it on source change."""
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:
+        import tomli as tomllib
+
+    sh = _INSTALL_SH.read_text(encoding="utf-8")
+    ps1 = _INSTALL_PS1.read_text(encoding="utf-8")
+    assert 'install_args=(--python "${VENV}/bin/python" "${PLUGIN_DIR}" --quiet)' in sh
+    assert "$installArgs = @('--python', $VenvPython, $PluginDir, '--quiet')" in ps1
+    assert "--reinstall-package" not in sh and "--reinstall-package" not in ps1
+    libs = _INSTALL_SH.parents[3] / "libs"
     for lib in _VENDORED_LIB_DIRS:
-        package = next(name for name, directory in _vendored_path_dependencies().items() if directory == lib)
-        index = body.find(f"{lib}:{package}")
-        assert index != -1, f"install.sh has no batch root for libs/{lib}"
-        positions[lib] = index
-    return positions
-
-
-def _install_ps1_lib_positions() -> dict[str, int]:
-    text = _INSTALL_PS1.read_text(encoding="utf-8")
-    main_marker = text.index("-PayloadDirToScrub $PluginDir -Arguments $installArgs")
-    body = text[:main_marker]
-    positions = {}
-    for lib in _VENDORED_LIB_DIRS:
-        index = body.find(f"Dir = '{lib}'")
-        assert index != -1, f"install.ps1 has no install step for lib dir '{lib}'"
-        positions[lib] = index
-    return positions
-
-
-@pytest.mark.parametrize(
-    "positions_fn", [_install_sh_lib_positions, _install_ps1_lib_positions]
-)
-def test_installers_include_every_pyproject_vendored_lib_in_main_batch(
-    positions_fn: Callable[[], dict[str, int]],
-) -> None:
-    """Canonical and materialized helpers remain explicit batch roots."""
-    positions_fn()
-
-
-@pytest.mark.parametrize(
-    "positions_fn", [_install_sh_lib_positions, _install_ps1_lib_positions]
-)
-def test_installers_enumerate_plugin_activation_transitive_deps(
-    positions_fn: Callable[[], dict[str, int]],
-) -> None:
-    """The batch retains the complete helper closure for UV to resolve."""
-    positions = positions_fn()
-    assert positions["plugin-activation"] > positions["dropin-registry"]
-    assert positions["plugin-activation"] > positions["plugin-resolve"]
-
-
-@pytest.mark.parametrize(
-    "positions_fn", [_install_sh_lib_positions, _install_ps1_lib_positions]
-)
-def test_installers_install_driver_after_its_own_transitive_deps(
-    positions_fn: Callable[[], dict[str, int]],
-) -> None:
-    positions = positions_fn()
-    assert positions["update-driver"] > positions["agent-procutil"]
-    assert positions["update-driver"] > positions["single-instance-lease"]
-
-
-def test_install_ps1_falls_back_to_monorepo_libs_dir() -> None:
-    """Unlike a plugin-local vendored copy (always present in a deployed
-    payload), a local monorepo dev checkout may stage the plugin without its
-    own libs\\ copy -- install.ps1 must resolve each lib against the
-    top-level libs\\ directory in that case, mirroring install.sh's own
-    ${PLUGIN_DIR}/../../libs/<lib> fallback."""
-    text = _INSTALL_PS1.read_text(encoding="utf-8")
-    assert r"..\..\libs\$($lib.Dir)" in text
+        project = tomllib.loads((libs / lib / "pyproject.toml").read_text(encoding="utf-8"))
+        assert {"file": "pyproject.toml"} in project["tool"]["uv"]["cache-keys"], lib

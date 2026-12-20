@@ -1148,38 +1148,6 @@ _ensure_runtime() {
     # surface must not abort the whole install: fall back to a base install so
     # the coordinator CLI still deploys; only `agent-dispatch mcp` stays dark
     # until the toolchain is present.
-    # --reinstall-package/--refresh-package (uv only): this installs from a
-    # local PATH source (not a registry), and uv's local-path build cache is
-    # keyed by source path, not source content. A version string that was
-    # ever built before -- at this exact path, or a different one -- can
-    # silently serve a stale cached wheel instead of rebuilding from what's
-    # actually on disk right now. This is the confirmed root cause behind
-    # ThomasMichon/copilot-extensions#2863: a deployed package was missing a
-    # function its own import site required, even though every verified copy
-    # of that release's actual source (git history and the exact snapshot
-    # used for the install alike) defined it correctly. Force a fresh
-    # build/install every time so a stale cache entry can never silently ship
-    # again -- covering agent-dispatch itself AND its own local
-    # `[tool.uv.sources]` workspace path deps (agent-procutil, agent-zdd,
-    # agent-dropin-registry, agent-plugin-activation, agent-plugin-resolve,
-    # agent-single-instance-lease, agent-worktree-identity), which are equally
-    # local PATH sources and vulnerable. #2863 also flagged a same-class ImportError
-    # in the self-update fallback (`from agent_procutil import ...`) --
-    # agent-procutil is exactly one of these.
-    _STALE_CACHE_REFRESH_PACKAGES=(
-        agent-dispatch
-        agent-update-driver
-        agent-procutil
-        agent-zdd
-        agent-dropin-registry
-        agent-plugin-activation
-        agent-plugin-resolve
-        agent-single-instance-lease
-        agent-worktree-identity
-        agent-process-telemetry
-        agent-cli-core
-        agent-killswitch
-    )
     _scrub_payload_build_artifacts() {
         # Installing FROM the pristine payload directory ("$PLUGIN_DIR",
         # under ~/.copilot/installed-plugins/) leaves setuptools' own
@@ -1203,10 +1171,9 @@ _ensure_runtime() {
         # libs/<name>/ is its OWN independent setuptools build root -- it
         # accumulates the exact same build/lib + *.egg-info residue as
         # $PLUGIN_DIR, equally shadowing its own fresh src/ on a later
-        # install, and _STALE_CACHE_REFRESH_PACKAGES' --reinstall-package /
-        # --refresh-package flags do nothing to prevent it (those bust
-        # uv's resolution/build cache, not a stale build artifact sitting
-        # directly in the source tree uv builds FROM). Confirmed live
+        # install, and uv's cache keys do nothing to prevent it (they bust
+        # uv's wheel cache, not a stale build artifact sitting directly in
+        # the source tree uv builds FROM). Confirmed live
         # (2026-09-27): agent-procutil's own libs/agent-procutil/build/lib
         # silently shipped a version missing windowless_python_env even
         # after a fully clean `uv cache clean` + forced rebuild, because
@@ -1235,12 +1202,9 @@ _ensure_runtime() {
         # for ~8h before anyone noticed. See #2863 background below.
         _scrub_payload_build_artifacts
         if [[ "$have_uv" -eq 1 ]]; then
-            local refresh_flags=()
-            local pkg
-            for pkg in "${_STALE_CACHE_REFRESH_PACKAGES[@]}"; do
-                refresh_flags+=(--reinstall-package "$pkg" --refresh-package "$pkg")
-            done
-            invoke_uv_pip_install_resilient "$UV_CMD" --python "$VENV_PYTHON" "${refresh_flags[@]}" "$1"
+            # Each vendored lib's [tool.uv] cache-keys rebuilds it when its
+            # source changes, so no per-package cache bust is needed.
+            invoke_uv_pip_install_resilient "$UV_CMD" --python "$VENV_PYTHON" "$1"
             rc=$?
         else
             # Two sequential pip calls, not one: the first (--force-reinstall

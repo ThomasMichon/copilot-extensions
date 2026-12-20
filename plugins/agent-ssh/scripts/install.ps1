@@ -366,7 +366,6 @@ function Install-AgentSshPackage {
     param(
         [Parameter(Mandatory = $true)][string]$Python,
         [Parameter(Mandatory = $true)][string]$Source,
-        [string[]]$Dependencies = @(),
         [string]$UvCommand
     )
 
@@ -375,21 +374,8 @@ function Install-AgentSshPackage {
         Push-Location -LiteralPath $Source
         try {
             [IO.Directory]::SetCurrentDirectory($Source)
-            $resolvedVenueCopilot = Resolve-VenueCopilot
-            $dependencyArgs = @('--python', $Python, '--quiet', 'pyyaml>=6.0.3') + $Dependencies
-            if ($resolvedVenueCopilot -and $Dependencies -contains $resolvedVenueCopilot) {
-                $dependencyArgs += @('--reinstall-package', 'agent-venue-copilot')
-            }
-            $resolvedPluginResolve = Resolve-PluginResolve
-            if ($resolvedPluginResolve -and $Dependencies -contains $resolvedPluginResolve) {
-                $dependencyArgs += @('--reinstall-package', 'agent-plugin-resolve', '--refresh-package', 'agent-plugin-resolve')
-            }
-            $depResult = Invoke-UvPipInstallResilient -UvCommand $UvCommand -Arguments $dependencyArgs
-            if ($depResult.ExitCode -ne 0) {
-                if ($depResult.Output) { Write-Host ($depResult.Output | Out-String) }
-                Write-Fail 'Selected dependency installation failed'
-                return $false
-            }
+            # One transaction resolves every vendored lib via [tool.uv.sources];
+            # each lib's [tool.uv] cache-keys rebuilds it when its source changes.
             $pkgResult = Invoke-UvPipInstallResilient -UvCommand $UvCommand -PayloadDirToScrub $Source -Arguments @('--python', $Python, $Source, '--quiet')
             if ($pkgResult.ExitCode -eq 0) { return $true }
             if ($pkgResult.Output) { Write-Host ($pkgResult.Output | Out-String) }
@@ -1417,25 +1403,13 @@ if (-not $dropinRegistryDir) {
     Write-Fail 'Cannot locate dropin-registry library'
     exit 1
 }
-$vendoredDependencies = @(
-    $agentProcutilDir,
-    $dropinRegistryDir,
-    $sshManagerDir,
-    $venueCopilotDir,
-    $zddDir,
-    $remoteLoginShellDir,
-    $fleetContractsDir,
-    $machineTransportDir,
-    (Resolve-PluginResolve)
-)
-if (-not $vendoredDependencies[-1]) {
+if (-not (Resolve-PluginResolve)) {
     Write-Fail 'Cannot locate plugin-resolve library'
     exit 1
 }
 $pkgInstalled = Install-AgentSshPackage `
     -Python $VenvPython `
     -Source $PluginDir `
-    -Dependencies $vendoredDependencies `
     -UvCommand $uvPath
 $ErrorActionPreference = $prevEAP
 if (-not $pkgInstalled) {
