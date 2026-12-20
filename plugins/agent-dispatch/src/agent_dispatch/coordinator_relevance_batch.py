@@ -12,7 +12,8 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 from .coordinator_relevance import RelevanceBody
-from .queue import TaskError, TaskQueue
+from .queue import TaskQueue
+from .queue_records import TaskError
 from .queue_relevance_registration import RelevanceAdmission, RelevanceRegistration
 from .relevance_source import RelevanceSource
 from .task_relevance_contract import RELEVANCE_PATH
@@ -30,8 +31,8 @@ class ReportBatch(BaseModel):
 
 def register_batch_routes(
     app: FastAPI, queue: TaskQueue, *, dependencies: list[Any], source: RelevanceSource,
-    decide: Callable[[str, RelevanceBody, Request, RelevanceAdmission], dict | JSONResponse],
-    envelope: Callable[[dict], dict],
+    decide: Callable[[str, RelevanceBody, Request, RelevanceAdmission], dict[str, Any] | JSONResponse],
+    envelope: Callable[[dict[str, Any]], dict[str, Any]],
     policy: Callable[[], AbstractContextManager[tuple[str, str, frozenset[str]]]],
 ) -> None:
     @app.get(f"{RELEVANCE_PATH}/candidates", dependencies=dependencies)
@@ -39,7 +40,7 @@ def register_batch_routes(
         registration_id: str = Query(min_length=1, max_length=4096),
         after: str = Query(default="", max_length=4096),
         limit: int = Query(default=25, ge=1, le=100),
-    ) -> dict:
+    ) -> dict[str, Any]:
         admission = source.prepare()
         try:
             with policy() as (machine, env, disabled):
@@ -58,7 +59,7 @@ def register_batch_routes(
         task_ids: list[Annotated[str, Field(min_length=1, max_length=4096)]] = Query(
             min_length=1, max_length=100,
         ),
-    ) -> dict:
+    ) -> dict[str, Any]:
         admission = source.prepare()
         results = []
         for task_id in task_ids:
@@ -75,7 +76,7 @@ def register_batch_routes(
         return envelope({"items": results})
 
     @app.post(f"{RELEVANCE_PATH}/reports", dependencies=dependencies)
-    def reports(body: ReportBatch, request: Request) -> dict:
+    def reports(body: ReportBatch, request: Request) -> dict[str, Any]:
         admission = source.prepare()
         results = []
         for row in body.reports:
@@ -87,7 +88,7 @@ def register_batch_routes(
                 item = {"error": "relevance outcome unknown; recover the original receipt"}
             else:
                 if isinstance(result, JSONResponse):
-                    item = json.loads(result.body)
+                    item = json.loads(bytes(result.body))
                 else:
                     item = {"result": result["result"]}
             results.append({"task_id": row.task_id, "request_id": row.request_id, **item})

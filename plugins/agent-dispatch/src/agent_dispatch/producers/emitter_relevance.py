@@ -15,6 +15,7 @@ from agent_procutil import no_window_kwargs
 
 from ..client import DispatchClient
 from ..client_errors import RelevanceNotSent
+from ..identity import canonicalize_remote
 from ..queue_records import Status
 from ..repository_resources import resolve_execution_resources, validate_resource_arguments
 from ..task_relevance_contract import emitter_spec_revision
@@ -49,7 +50,10 @@ def validate_config(spec: dict[str, Any]) -> None:
         validate_resource_arguments(command)
         if "task_repo" in config:
             repo = config["task_repo"]
-            if not isinstance(repo, str) or not repo or repo.strip() != repo or "\0" in repo:
+            if (
+                not isinstance(repo, str) or not repo or "\0" in repo
+                or canonicalize_remote(repo) != repo
+            ):
                 raise emitter.EmitterError("relevance.task_repo needs a canonical task repository")
     size = config.get("batch_size", 25)
     if type(size) is not int or not 1 <= size <= 100:

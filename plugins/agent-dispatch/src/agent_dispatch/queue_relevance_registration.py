@@ -8,6 +8,7 @@ import json
 import sqlite3
 from typing import Any
 
+from .identity import canonicalize_remote
 from .queue_common import Task
 from .queue_records import TaskError
 from .registrations import RegistrationKind, RegistrationStatus
@@ -73,7 +74,7 @@ def emitter_candidate_scope(
     config = spec.get("relevance")
     repo = config.get("task_repo") if isinstance(config, dict) else None
     if (
-        not isinstance(repo, str) or not repo.strip()
+        not isinstance(repo, str) or not repo or "\0" in repo or canonicalize_remote(repo) != repo
         or spec.get("task_output") != "json" or not spec.get("command")
     ):
         raise TaskError("relevance task discovery needs a repository-scoped command emitter")
