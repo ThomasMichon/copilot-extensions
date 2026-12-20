@@ -2360,4 +2360,46 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
             worktrees_home=wt_home,
         )
 
+    # 31. Per-field credential provenance prevents an org-new checkout token_env from relabeling an
+    #     inherited org-old registry token_command across organizations.
+    new_org_wt = tmp_path / "new-org-wt"
+    new_org_wt.mkdir()
+    subprocess.run([git_bin, "init", "-b", "main"], cwd=new_org_wt, check=True, capture_output=True)  # noqa: S603
+    subprocess.run(  # noqa: S603
+        [git_bin, "remote", "add", "origin", "https://dev.azure.com/org-new/SplitProj/_git/split-app"],
+        cwd=new_org_wt, check=True, capture_output=True,
+    )
+    (new_org_wt / ".agent-worktrees").mkdir()
+    (new_org_wt / ".agent-worktrees" / "config.yaml").write_text(
+        yaml.safe_dump({"pr": {"provider": "azure-devops", "token_env": "NEW_ORG_PAT"}}),
+        encoding="utf-8",
+    )
+    (wt_home / "config.yaml").write_text("{}\n", encoding="utf-8")
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "split-cred": {
+                    "remote": "https://dev.azure.com/org-old/SplitProj/_git/split-app",
+                    "pr": {"token_command": "echo old-org-token"},
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    (home / ".split-cred").mkdir(exist_ok=True)
+    (home / ".split-cred" / "config.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "split-cred": {"remote": "https://dev.azure.com/org-new/SplitProj/_git/split-app"},
+            },
+        }),
+        encoding="utf-8",
+    )
+    cfg_split = resolve_repo_config(
+        "SplitProj/split-app", project="split-cred", cwd=new_org_wt, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_split.api_base == "https://dev.azure.com/org-new"
+    assert cfg_split.token_command == ""
+    assert cfg_split.token_env == "NEW_ORG_PAT"
+
 

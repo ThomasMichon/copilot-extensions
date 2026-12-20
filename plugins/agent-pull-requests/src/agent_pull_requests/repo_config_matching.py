@@ -183,8 +183,7 @@ def layer_pr_sections(
 
     merged_pr: dict[str, Any] = {}
     source = "inferred"
-    cred_proto: str | None = None
-    cred_api = ""
+    cred_bindings: dict[str, tuple[str | None, str]] = {}
 
     if isinstance(global_cfg.get("pr"), dict):
         merged_pr = rc._merge_pr_section(merged_pr, global_cfg["pr"])
@@ -233,8 +232,9 @@ def layer_pr_sections(
                 merged_pr.pop("api_base", None)
             elif remote_api_mismatch and matched.project:
                 merged_pr.pop("api_base", None)
-        if merged_pr.get("token_command") or merged_pr.get("token_env"):
-            cred_proto, cred_api = g_proto, g_api
+        for cred_field in ("token_command", "token_env"):
+            if merged_pr.get(cred_field):
+                cred_bindings[cred_field] = (g_proto, g_api)
 
     repo_explicit_proto: str | None = None
     repo_explicit_api = ""
@@ -245,12 +245,12 @@ def layer_pr_sections(
         layer_r_proto: str | None,
         layer_r_api: str,
     ) -> None:
-        nonlocal merged_pr, source, cred_proto, cred_api, repo_explicit_proto, repo_explicit_api
+        nonlocal merged_pr, source, repo_explicit_proto, repo_explicit_api
         if not isinstance(layer_obj, dict):
             return
-        has_existing_creds = bool(merged_pr.get("token_command") or merged_pr.get("token_env"))
-        if has_existing_creds:
-            d_proto, d_api = cred_proto, cred_api
+        active_binding = cred_bindings.get("token_command") or cred_bindings.get("token_env")
+        if active_binding is not None:
+            d_proto, d_api = active_binding
         elif source == "global":
             d_proto, d_api = "github", ""
         else:
@@ -268,40 +268,45 @@ def layer_pr_sections(
             repo_explicit_proto = rc.normalize_protocol(layer_obj["provider"])
         if "api_base" in layer_obj and layer_obj["api_base"] is not None:
             repo_explicit_api = str(layer_obj["api_base"]).strip()
-        if layer_obj.get("token_command") or layer_obj.get("token_env"):
-            cred_proto, cred_api = _layer_endpoint(
-                layer_obj,
-                layer_r_proto,
-                layer_r_api,
-                repo_explicit_proto=repo_explicit_proto,
-                repo_explicit_api=repo_explicit_api,
-                normalize_protocol=rc.normalize_protocol,
-                validate_api_base=rc._validate_api_base,
-            )
-        elif not (merged_pr.get("token_command") or merged_pr.get("token_env")):
-            cred_proto, cred_api = None, ""
+        layer_bound: tuple[str | None, str] | None = None
+        for cred_field in ("token_command", "token_env"):
+            if layer_obj.get(cred_field):
+                if layer_bound is None:
+                    layer_bound = _layer_endpoint(
+                        layer_obj,
+                        layer_r_proto,
+                        layer_r_api,
+                        repo_explicit_proto=repo_explicit_proto,
+                        repo_explicit_api=repo_explicit_api,
+                        normalize_protocol=rc.normalize_protocol,
+                        validate_api_base=rc._validate_api_base,
+                    )
+                cred_bindings[cred_field] = layer_bound
+            elif not merged_pr.get(cred_field):
+                cred_bindings.pop(cred_field, None)
 
     def _clear_creds_if_endpoint_shifted() -> None:
-        nonlocal cred_proto, cred_api
-        if not (merged_pr.get("token_command") or merged_pr.get("token_env")):
-            return
-        final_proto = rc.normalize_protocol(merged_pr.get("provider")) or inferred_proto or cred_proto
-        explicit_merged_api = str(merged_pr.get("api_base") or "").strip()
-        final_api_raw = explicit_merged_api or inferred_api
-        try:
-            final_api = _effective_endpoint(final_proto, final_api_raw, rc._validate_api_base)
-        except ValueError:
-            final_api = ""
-        proto_shifted = (
-            cred_proto is not None and final_proto is not None and cred_proto != final_proto
-        )
-        api_shifted = (bool(cred_api) or bool(final_api)) and not api_bases_match(
-            final_proto or cred_proto, cred_api, final_api,
-        )
-        if proto_shifted or api_shifted:
-            merged_pr.pop("token_command", None)
-            merged_pr.pop("token_env", None)
-            cred_proto, cred_api = None, ""
+        for cred_field in ("token_command", "token_env"):
+            if not merged_pr.get(cred_field):
+                cred_bindings.pop(cred_field, None)
+                continue
+            c_proto, c_api = cred_bindings.get(cred_field, (None, ""))
+            final_proto = rc.normalize_protocol(merged_pr.get("provider")) or inferred_proto or c_proto
+            explicit_merged_api = str(merged_pr.get("api_base") or "").strip()
+            final_api_raw = explicit_merged_api or inferred_api
+            try:
+                final_api = _effective_endpoint(final_proto, final_api_raw, rc._validate_api_base)
+            except ValueError:
+                final_api = ""
+            proto_shifted = (
+                c_proto is not None and final_proto is not None and c_proto != final_proto
+            )
+            api_shifted = (bool(c_api) or bool(final_api)) and not api_bases_match(
+                final_proto or c_proto, c_api, final_api,
+            )
+            if proto_shifted or api_shifted:
+                merged_pr.pop(cred_field, None)
+                cred_bindings.pop(cred_field, None)
 
     reg_remote = matched.registry_remote
     eff_inrepo_remote = inrepo_remote or reg_remote
