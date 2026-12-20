@@ -14,13 +14,18 @@ sync:
 ```
 
 - **`session_files: essential`** publishes only these files from each
-  session: `events.jsonl`, `workspace.yaml`, `origin.json`, `context.json`,
-  `agent-worktrees.json`, `checkpoints/index.md`, and
+  session: `events.jsonl`, canonical rotated journal segments
+  (`events.<n>.jsonl`, where `<n>` is a positive integer without leading
+  zeros), `usage-evidence.json`, `workspace.yaml`, `origin.json`,
+  `context.json`, `agent-worktrees.json`, `checkpoints/index.md`, and
   `review-annotations.json`. Everything else stays local, including
   `files/`, `rewind-file-snapshots/`, other checkpoints, `session.db`,
-  `instructions/`, provenance sidecars, the session index, and any file kind
-  added later. Change detection uses the same list, so editing an unlisted
-  file publishes nothing.
+  `instructions/`, provenance sidecars, the session index, non-canonical
+  `events.*` filenames, and any file kind added later. Change detection
+  uses the same projection, so editing an unlisted file publishes nothing.
+  When `redact_secrets: true` is also enabled, canonical rotated
+  `events.<n>.jsonl` segments receive the same record-by-record streaming
+  JSONL redaction and whole-file deferral as `events.jsonl`.
 - **`redact_secrets: true`** replaces known secret shapes (access tokens,
   keys, connection strings, credential assignments, PEM private keys) with
   `[REDACTED]` in each *pushed* copy. The local source is never modified.

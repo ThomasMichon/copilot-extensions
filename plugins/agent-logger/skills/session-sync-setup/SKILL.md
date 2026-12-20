@@ -322,8 +322,9 @@ all eligible idle sessions (add `--limit <N>` to bound a sweep, or
 `--session-state-dir <path>` to target a specific session-state directory).
 
 - **Safe by default:** automatically skips live/locked sessions (`inuse.*`) and
-  logs modified within `--min-idle-seconds` (default `1800`), refuses
-  `sync.session_files: essential` when creating new segments, verifies
+  logs modified within `--min-idle-seconds` (default `1800`), works with
+  `sync.session_files: essential` (which publishes canonical `events.<n>.jsonl`
+  predecessor segments alongside `events.jsonl`), verifies
   standalone head window-ordinal parity against `recovery/agents/*/checkpoint.json`
   fail-closed before mutating, and writes a SHA-256-verified lossless pre-chunk
   (or pre-repair) ZIP backup under `<agent-logger-home>/events-backups/<session-id>/`
