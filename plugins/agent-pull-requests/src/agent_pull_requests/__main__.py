@@ -223,7 +223,7 @@ def _cmd_checks(args: argparse.Namespace) -> int:
 
 def _cmd_native(args: argparse.Namespace) -> int:
     if getattr(args, "worktrees_command", None) is not None or args.command in (
-        "associations", "cancel-creation",
+        "associations", "cancel-creation", "reconcile-creation",
     ):
         from .native_cli import run
 

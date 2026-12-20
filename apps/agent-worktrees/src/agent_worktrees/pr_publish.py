@@ -432,8 +432,13 @@ def publish_lock(cwd: str, *, acquire_timeout: float | None = None,
     if key in held:
         yield
         return
+    from . import git_acquisition_budget
+    effective_timeout = git_acquisition_budget.remaining_timeout(acquire_timeout)
     with path.open("a+b") as fh:
-        _lock_publish_file(fh, timeout=acquire_timeout)
+        _lock_publish_file(
+            fh,
+            timeout=effective_timeout if effective_timeout is not None else acquire_timeout,
+        )
         held.add(key)
         try:
             yield

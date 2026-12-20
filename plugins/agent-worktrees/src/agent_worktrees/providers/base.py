@@ -787,10 +787,20 @@ def run_cli(
       headers. Convert it to ``returncode=124`` at this boundary and never retain
       secret-bearing command metadata in the returned result.
     """
+    from .. import git_acquisition_budget
+
     full_env = {**os.environ, **(env or {})}
     exe = shutil.which(args[0], path=full_env.get("PATH")) or args[0]
     resolved = [exe, *args[1:]]
     sanitized = _sanitize_cli_args(resolved)
+    try:
+        budgeted = git_acquisition_budget.remaining_timeout(timeout)
+    except TimeoutError as exc:
+        return subprocess.CompletedProcess(
+            args=sanitized, returncode=124, stdout="", stderr=str(exc),
+        )
+    if budgeted is not None:
+        timeout = budgeted
     if max_stdout_bytes is not None:
         from .bounded_read_cli import run_bounded
         return cast(_RunBounded, run_bounded)(
