@@ -43,8 +43,14 @@ def test_cache_enabled_validation_is_native_only_strict_bool() -> None:
     with pytest.raises(RuntimeError, match="cache_enabled must be a boolean"):
         config_mod._validate_config_data({"cache_enabled": "yes"}, "global", allow_native_only=True)
 
+    with pytest.raises(RuntimeError, match="cache_enabled must be a boolean"):
+        config_mod._validate_config_data({"cache_enabled": None}, "global", allow_native_only=True)
+
     with pytest.raises(RuntimeError, match="only allowed in native global"):
         config_mod._validate_config_data({"cache_enabled": True}, "repo", allow_native_only=False)
+
+    with pytest.raises(RuntimeError, match="only allowed in native global"):
+        config_mod._validate_config_data({"cache_enabled": None}, "repo", allow_native_only=False)
 
 
 def test_native_cache_enabled_reuses_stat_snapshot_and_observes_updates(
@@ -80,3 +86,46 @@ def test_native_cache_enabled_reuses_stat_snapshot_and_observes_updates(
     cfg.unlink()
     assert cache_mod.cache_enabled() is False
     assert reads == 2
+
+
+def test_native_cache_enabled_retries_transient_read_error_after_backoff(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.delenv(cache_mod.CACHE_ENABLE_ENV, raising=False)
+    monkeypatch.delenv(cache_mod.CACHE_DIR_ENV, raising=False)
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"cache_enabled": True}), encoding="utf-8")
+    monkeypatch.setenv("AGENT_VAULT_CONFIG", str(cfg))
+    monkeypatch.setattr(config_mod, "_NATIVE_CACHE_ENABLED_SNAPSHOT", None)
+
+    clock = 100.0
+    monkeypatch.setattr(config_mod.time, "monotonic", lambda: clock)
+
+    attempts = 0
+    real_load = config_mod.load_global_config
+
+    def flaky_load(*, strict: bool = False) -> dict[str, object]:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("transient read failure")
+        return real_load(strict=strict)
+
+    monkeypatch.setattr(config_mod, "load_global_config", flaky_load)
+
+    # Initial transient failure returns False and does not hammer within backoff.
+    assert cache_mod.cache_enabled() is False
+    assert attempts == 1
+    clock += config_mod._NATIVE_CACHE_ENABLED_ERROR_BACKOFF_SECONDS / 2
+    assert cache_mod.cache_enabled() is False
+    assert attempts == 1
+
+    # Once backoff expires, unchanged file metadata is retried and recovers.
+    clock += config_mod._NATIVE_CACHE_ENABLED_ERROR_BACKOFF_SECONDS
+    assert cache_mod.cache_enabled() is True
+    assert attempts == 2
+
+    # Valid snapshot is reused afterward.
+    clock += config_mod._NATIVE_CACHE_ENABLED_ERROR_BACKOFF_SECONDS * 10
+    assert cache_mod.cache_enabled() is True
+    assert attempts == 2

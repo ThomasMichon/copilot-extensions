@@ -251,7 +251,8 @@ def load_global_config(*, strict: bool = False) -> dict[str, Any]:
     return data
 
 
-_NATIVE_CACHE_ENABLED_SNAPSHOT: tuple[Path, tuple[int, int] | None, bool] | None = None
+_NATIVE_CACHE_ENABLED_ERROR_BACKOFF_SECONDS = 1.0
+_NATIVE_CACHE_ENABLED_SNAPSHOT: tuple[Path, tuple[int, int] | None, bool, float | None] | None = None
 
 
 def native_cache_enabled() -> bool:
@@ -259,6 +260,8 @@ def native_cache_enabled() -> bool:
 
     Reuses a path + stat-keyed snapshot so repeated checks avoid re-reading and
     re-parsing ``config.json`` unless the file changes, appears, or disappears.
+    Transient read or parse failures are retried after a bounded backoff rather
+    than cached indefinitely for unchanged file metadata.
     """
     global _NATIVE_CACHE_ENABLED_SNAPSHOT
     path = _global_config_path()
@@ -267,11 +270,29 @@ def native_cache_enabled() -> bool:
         sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
     except OSError:
         sig = None
+    now = time.monotonic()
     cached = _NATIVE_CACHE_ENABLED_SNAPSHOT
-    if cached is not None and cached[0] == path and cached[1] == sig:
+    if (
+        cached is not None
+        and cached[0] == path
+        and cached[1] == sig
+        and (cached[3] is None or now < cached[3])
+    ):
         return cached[2]
-    enabled = (load_global_config().get("cache_enabled") is True) if sig is not None else False
-    _NATIVE_CACHE_ENABLED_SNAPSHOT = (path, sig, enabled)
+    if sig is None:
+        _NATIVE_CACHE_ENABLED_SNAPSHOT = (path, None, False, None)
+        return False
+    try:
+        enabled = load_global_config(strict=True).get("cache_enabled") is True
+    except RuntimeError:
+        _NATIVE_CACHE_ENABLED_SNAPSHOT = (
+            path,
+            sig,
+            False,
+            now + _NATIVE_CACHE_ENABLED_ERROR_BACKOFF_SECONDS,
+        )
+        return False
+    _NATIVE_CACHE_ENABLED_SNAPSHOT = (path, sig, enabled, None)
     return enabled
 
 
@@ -465,7 +486,7 @@ def _validate_config_data(
         from .cache_targets import validate_configuration
 
         validate_configuration(data, label)
-    if "cache_enabled" in data and data["cache_enabled"] is not None:
+    if "cache_enabled" in data:
         if not allow_native_only:
             raise RuntimeError(
                 f"{label}: cache_enabled is only allowed in native global vault configuration",
