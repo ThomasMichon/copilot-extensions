@@ -1486,4 +1486,29 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
     assert cfg_ado_clean.token_env == ""
     assert cfg_ado_clean.token_command == ""
 
+    # 11. Global GHE /api/v3 credentials are preserved when the registered remote uses the web root.
+    (wt_home / "config.yaml").write_text(
+        yaml.safe_dump({
+            "pr": {
+                "provider": "github",
+                "api_base": "https://ghe.example.test/api/v3",
+                "token_env": "GHE_SCOPED_PAT",
+            },
+        }),
+        encoding="utf-8",
+    )
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "ghe-alias": {"remote": "https://ghe.example.test/org/ghe-alias.git"},
+            },
+        }),
+        encoding="utf-8",
+    )
+    cfg_ghe_alias = resolve_repo_config(
+        "org/ghe-alias", project="ghe-alias", cwd=empty_cwd, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_ghe_alias.protocol == "github"
+    assert cfg_ghe_alias.token_env == "GHE_SCOPED_PAT"
+
 

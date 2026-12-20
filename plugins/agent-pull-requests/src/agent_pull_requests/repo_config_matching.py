@@ -18,9 +18,16 @@ _ADO_ORG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 
 
 def api_bases_match(protocol: str | None, left: str, right: str) -> bool:
-    """Compare normalized API base URLs with provider-aware equivalence (e.g. ADO org aliases)."""
+    """Compare normalized API base URLs with provider-aware equivalence (GitHub/GHE & ADO org aliases)."""
     if left == right:
         return True
+    if protocol == "github" and left and right:
+        from .protocol_github import github_endpoints
+
+        try:
+            return github_endpoints(left)[0].casefold() == github_endpoints(right)[0].casefold()
+        except ValueError:
+            return False
     if protocol is not None and left and right:
         return endpoint_matches(protocol, left, right)
     return False
