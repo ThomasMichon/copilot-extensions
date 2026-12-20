@@ -19,6 +19,7 @@ from typing import Any, Callable
 
 from work_coalescing_singleton import client as wcs_client
 
+from . import mux_discovery
 from .mux_mapping_registry import (
     MuxMappingRegistry,
     get_mapping,
@@ -331,20 +332,63 @@ def remove_managed_mapping(
     return result
 
 
+def _enumerate_by_mux_bin(
+    live_entries: list[dict[str, Any]],
+    enumerate_sessions: Callable[[str], dict[str, str | None] | None],
+) -> dict[str, dict[str, str | None] | None]:
+    enumerated: dict[str, dict[str, str | None] | None] = {}
+    psmux_cache: tuple[dict[str, str | None] | None] | None = None
+    for entry in live_entries:
+        mux_bin = entry["mux_bin"]
+        if mux_bin in enumerated:
+            continue
+        if (
+            enumerate_sessions is mux_discovery.list_live_sessions
+            and not mux_discovery.passive_cli_supported(mux_bin)
+        ):
+            if psmux_cache is None:
+                psmux_cache = (enumerate_sessions(mux_bin),)
+            enumerated[mux_bin] = psmux_cache[0]
+        else:
+            enumerated[mux_bin] = enumerate_sessions(mux_bin)
+    return enumerated
+
+
 def republish_live_mappings(
     registry: MuxMappingRegistry,
     *,
     ensure_monitor: bool,
     publish: Callable[..., dict[str, Any]] | None = None,
+    enumerate_sessions: Callable[[str], dict[str, str | None] | None] | None = None,
 ) -> bool:
     publish = publish if publish is not None else publish_live_observation
+    enumerate_fn = (
+        enumerate_sessions
+        if enumerate_sessions is not None
+        else mux_discovery.list_live_sessions
+    )
+    live_entries = [
+        entry for entry in registry.snapshot().values() if entry.get("live")
+    ]
+    if not live_entries:
+        return True
+    live_by_bin = _enumerate_by_mux_bin(live_entries, enumerate_fn)
+    still_live: list[dict[str, Any]] = []
+    retired_any = False
+    for entry in live_entries:
+        observed = live_by_bin[entry["mux_bin"]]
+        if observed is not None and mux_discovery.mapping_confirmed_absent(entry, observed):
+            mux_discovery.retire_missing_mapping(
+                registry, entry, publish=publish, ensure_monitor=ensure_monitor,
+            )
+            retired_any = True
+        else:
+            still_live.append(entry)
     published_any = False
-    for entry in registry.snapshot().values():
-        if not entry.get("live"):
-            continue
+    for entry in still_live:
         result = publish(entry, ensure_monitor=ensure_monitor)
         if result.get("applied"):
             published_any = True
         else:
             return False
-    return published_any or not registry.has_any_live()
+    return published_any or retired_any

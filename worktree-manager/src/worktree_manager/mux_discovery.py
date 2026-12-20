@@ -12,7 +12,10 @@ from pathlib import PureWindowsPath
 from typing import Any
 
 from agent_procutil import no_window_kwargs
-from agent_remote_driver.mux_observation import observe_psmux as observe_psmux
+from agent_remote_driver.mux_observation import (
+    list_psmux as list_psmux,
+    observe_psmux as observe_psmux,
+)
 
 from .mux_child_process import run as run_mux_child
 from .mux_mapping_registry import MuxMappingRegistry
@@ -144,9 +147,16 @@ def status_fence_failure(
     return None
 
 
-def retire_missing_mapping(registry: MuxMappingRegistry, entry: dict[str, Any]) -> dict[str, Any]:
+def retire_missing_mapping(
+    registry: MuxMappingRegistry,
+    entry: dict[str, Any],
+    *,
+    publish: Callable[..., dict[str, Any]] | None = None,
+    ensure_monitor: bool = False,
+) -> dict[str, Any]:
     from .mux_daemon_live import publish_live_observation
 
+    publish_fn = publish if publish is not None else publish_live_observation
     result = registry.remove(
         entry["project"], entry["worktree_id"],
         mapping_revision=entry["mapping_revision"], mux_session=entry["mux_session"],
@@ -158,8 +168,73 @@ def retire_missing_mapping(registry: MuxMappingRegistry, entry: dict[str, Any]) 
             current.get(field) == entry.get(field)
             for field in ("mapping_revision", "mux_session", "session_incarnation")
         ):
-            publish_live_observation(current, ensure_monitor=False)
+            publish_fn(current, ensure_monitor=ensure_monitor)
     return {"applied": False, "reason": "not-live"}
+
+
+def list_live_sessions(
+    mux_bin: str, *, timeout_s: float = 2.0,
+) -> dict[str, str | None] | None:
+    """Batch-enumerate live sessions for ``mux_bin``; fail closed (``None``) on error."""
+    if not passive_cli_supported(mux_bin):
+        observed = list_psmux(timeout=min(timeout_s, 5.0))
+        if observed is None or any(
+            item.status not in {"present", "absent"} for item in observed.values()
+        ):
+            return None
+        return {
+            name: item.incarnation
+            for name, item in observed.items()
+            if item.status == "present"
+        }
+    try:
+        probe = run_mux_child(
+            [mux_bin, "list-sessions", "-F", "#{session_name}\t#{session_id}:#{session_created}"],
+            capture_output=True, text=True, timeout=timeout_s, **no_window_kwargs(),
+        )
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        LOG.warning("Batch mux session enumeration failed using %s: %s", mux_bin, exc)
+        return None
+    if probe.returncode != 0:
+        if (
+            (probe.stdout is None or isinstance(probe.stdout, str))
+            and (probe.stderr is None or isinstance(probe.stderr, str))
+            and _is_empty_tmux_listing(mux_bin, probe)
+        ):
+            return {}
+        return None
+    if not isinstance(probe.stdout, str) or (probe.stderr or "").strip():
+        return None
+    sessions: dict[str, str | None] = {}
+    for line in probe.stdout.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split("\t")
+        if (
+            len(parts) != 2
+            or not parts[0]
+            or not _valid_native_incarnation(parts[1])
+            or parts[0] in sessions
+        ):
+            return None
+        sessions[parts[0]] = parts[1]
+    return sessions
+
+
+def mapping_confirmed_absent(
+    entry: dict[str, Any], live_sessions: dict[str, str | None],
+) -> bool:
+    """Return True only when ``live_sessions`` proves this mapping's session is gone."""
+    name = entry["mux_session"]
+    if name not in live_sessions:
+        return True
+    expected = entry.get("session_incarnation")
+    observed = live_sessions[name]
+    return (
+        _valid_native_incarnation(expected)
+        and _valid_native_incarnation(observed)
+        and observed != expected
+    )
 
 
 def _is_tmux_binary(binary: object) -> bool:
