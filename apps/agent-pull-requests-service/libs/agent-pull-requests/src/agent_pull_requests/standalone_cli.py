@@ -118,7 +118,9 @@ def resolve_target(
     if require_number:
         if resolved_number is not None and (type(resolved_number) is not int or resolved_number < 1):
             raise ValueError("--number must be positive")
-        if resolved_repo is None or resolved_number is None:
+        if (resolved_repo is None or resolved_number is None) and not (
+            resolved_repo is None and resolved_number is not None and project
+        ):
             active = resolve_active_tracked_pr(cwd, project=project)
             if active is None:
                 raise ValueError(

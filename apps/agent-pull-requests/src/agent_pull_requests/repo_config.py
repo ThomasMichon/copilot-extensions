@@ -25,10 +25,21 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 import yaml
 from agent_procutil import no_window_kwargs
+
+from .repo_config_matching import (
+    api_bases_match as _api_bases_match,
+    layer_pr_sections as _layer_pr_sections,
+    load_control_plane_related_pr as _load_control_plane_related_pr,
+    match_registered_repo as _match_registered_repo,
+    merge_pr_section as _merge_pr_section_impl,
+    merge_project_config_layer as _merge_project_config_layer_impl,
+    normalize_ado_three_part_repo as _normalize_ado_three_part_repo_impl,
+    resolve_project_binding as _resolve_project_binding,
+)
 
 Protocol = Literal["github", "gitea", "azure-devops"]
 Perspective = Literal["author", "reviewer"]
@@ -170,11 +181,16 @@ def parse_remote_slug_and_protocol(
     host = ""
     path_part = ""
     scheme = "https"
+    parsed_port: int | None = None
     if "://" in raw:
         parsed = urlsplit(raw)
-        scheme = parsed.scheme or "https"
+        scheme = (parsed.scheme or "https").lower()
         host = (parsed.hostname or "").lower()
-        port = f":{parsed.port}" if parsed.port else ""
+        try:
+            parsed_port = parsed.port
+        except ValueError:
+            return None, None, ""
+        port = f":{parsed_port}" if parsed_port else ""
         host_with_port = f"{host}{port}"
         path_part = parsed.path.lstrip("/")
     elif ":" in raw and "@" in raw.split(":", 1)[0]:
@@ -193,34 +209,57 @@ def parse_remote_slug_and_protocol(
     # Azure DevOps: https://dev.azure.com/{org}/{project}/_git/{repo}
     # or https://{org}.visualstudio.com/{project}/_git/{repo}
     # or git@ssh.dev.azure.com:v3/{org}/{project}/{repo}
+    from .repository_contract import canonical_ado_org, validate_repo_slug
+
     if host == "dev.azure.com" and "_git" in segments:
+        if scheme != "https" or parsed_port not in (None, 443):
+            return None, None, ""
         git_idx = segments.index("_git")
         if git_idx >= 2 and git_idx + 1 < len(segments):
             org = segments[0]
-            project = segments[git_idx - 1]
-            repo_name = segments[git_idx + 1]
-            return f"{project}/{repo_name}", "azure-devops", f"https://dev.azure.com/{org}"
+            if canonical_ado_org(f"https://dev.azure.com/{org}") is not None:
+                project = unquote(segments[git_idx - 1])
+                repo_name = unquote(segments[git_idx + 1])
+                slug = f"{project}/{repo_name}"
+                if validate_repo_slug(slug, provider="azure-devops"):
+                    return slug, "azure-devops", f"https://dev.azure.com/{org}"
+        return None, None, ""
     if host == "ssh.dev.azure.com" and len(segments) >= 4 and segments[0] == "v3":
-        org, project, repo_name = segments[1], segments[2], segments[3]
-        return f"{project}/{repo_name}", "azure-devops", f"https://dev.azure.com/{org}"
+        org = segments[1]
+        project = unquote(segments[2])
+        repo_name = unquote(segments[3])
+        slug = f"{project}/{repo_name}"
+        if (
+            canonical_ado_org(f"https://dev.azure.com/{org}") is not None
+            and validate_repo_slug(slug, provider="azure-devops")
+        ):
+            return slug, "azure-devops", f"https://dev.azure.com/{org}"
+        return None, None, ""
     if host.endswith(".visualstudio.com") and "_git" in segments:
+        if scheme != "https" or parsed_port not in (None, 443):
+            return None, None, ""
+        ado_org = canonical_ado_org(f"https://{host}")
         git_idx = segments.index("_git")
-        if git_idx + 1 < len(segments):
-            org = host.split(".", 1)[0]
-            project = segments[git_idx - 1] if git_idx >= 1 else segments[git_idx + 1]
-            repo_name = segments[git_idx + 1]
-            return f"{project}/{repo_name}", "azure-devops", f"https://dev.azure.com/{org}"
+        if ado_org is not None and git_idx + 1 < len(segments):
+            raw_proj = segments[git_idx - 1] if git_idx >= 1 else segments[git_idx + 1]
+            project = unquote(raw_proj)
+            repo_name = unquote(segments[git_idx + 1])
+            slug = f"{project}/{repo_name}"
+            if validate_repo_slug(slug, provider="azure-devops"):
+                return slug, "azure-devops", f"https://dev.azure.com/{ado_org}"
+        return None, None, ""
 
     if len(segments) >= 2:
         slug = f"{segments[-2]}/{segments[-1]}"
+        prefix_path = "/" + "/".join(segments[:-2]) if len(segments) > 2 else ""
         if host == "github.com":
             return slug, "github", ""
         if host in gitea_hosts or "gitea" in host:
-            api = f"{scheme}://{host_with_port}" if scheme in {"http", "https"} else f"https://{host}"
-            return slug, "gitea", api
+            base_origin = f"{scheme}://{host_with_port}" if scheme in {"http", "https"} else f"https://{host}"
+            return slug, "gitea", f"{base_origin}{prefix_path}"
         if host.endswith(".github.com"):
-            return slug, "github", f"https://{host_with_port}/api/v3"
-        return slug, None, f"https://{host_with_port}"
+            return slug, "github", f"https://{host_with_port}{prefix_path}/api/v3"
+        return slug, None, f"https://{host_with_port}{prefix_path}"
     return None, None, ""
 
 
@@ -405,20 +444,7 @@ def _load_inrepo_config(root: Path, *, default_branch: str = "") -> tuple[dict[s
     return {}, ""
 
 
-def _deep_merge_dicts(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
-    merged = dict(base)
-    for key, value in overlay.items():
-        if value is None:
-            continue
-        existing = merged.get(key)
-        if isinstance(existing, dict) and isinstance(value, dict):
-            merged[key] = _deep_merge_dicts(existing, value)
-        else:
-            merged[key] = value
-    return merged
-
-
-def _load_project_config(project_dir: Path) -> dict[str, Any]:
+def _load_project_config(project_dir: Path, *, default_remote: str = "") -> dict[str, Any]:
     """Load machine-project layers: sorted ``config.d/*.yaml`` beneath ``config.yaml``."""
     merged: dict[str, Any] = {}
     dropin_dir = project_dir / "config.d"
@@ -433,10 +459,24 @@ def _load_project_config(project_dir: Path) -> dict[str, Any]:
         for path in dropins:
             data = _load_yaml(path)
             if data:
-                merged = _deep_merge_dicts(merged, data)
+                merged = _merge_project_config_layer_impl(
+                    merged,
+                    data,
+                    normalize_protocol=normalize_protocol,
+                    validate_api_base=_validate_api_base,
+                    parse_remote=parse_remote_slug_and_protocol,
+                    default_remote=default_remote,
+                )
     top = _load_yaml(project_dir / "config.yaml")
     if top:
-        merged = _deep_merge_dicts(merged, top)
+        merged = _merge_project_config_layer_impl(
+            merged,
+            top,
+            normalize_protocol=normalize_protocol,
+            validate_api_base=_validate_api_base,
+            parse_remote=parse_remote_slug_and_protocol,
+            default_remote=default_remote,
+        )
     return merged
 
 
@@ -512,12 +552,33 @@ def _project_config_dir(
     return home / f".{name}"
 
 
-def _merge_pr_section(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
-    merged = dict(base)
-    for key, value in overlay.items():
-        if value is not None:
-            merged[key] = value
-    return merged
+def _merge_pr_section(
+    base: dict[str, Any],
+    overlay: dict[str, Any],
+    *,
+    base_default_proto: str | None = None,
+    base_default_api: str = "",
+    overlay_default_proto: str | None = None,
+    overlay_default_api: str | None = None,
+) -> dict[str, Any]:
+    return _merge_pr_section_impl(
+        base,
+        overlay,
+        normalize_protocol=normalize_protocol,
+        validate_api_base=_validate_api_base,
+        base_default_proto=base_default_proto,
+        base_default_api=base_default_api,
+        overlay_default_proto=overlay_default_proto,
+        overlay_default_api=overlay_default_api,
+    )
+
+
+def _normalize_ado_three_part_repo(
+    raw_repo: str, explicit_proto: Protocol | None, explicit_api: str,
+) -> tuple[str, str]:
+    return _normalize_ado_three_part_repo_impl(
+        raw_repo, explicit_proto, explicit_api, validate_api_base=_validate_api_base,
+    )
 
 
 def _as_str_tuple(raw: object) -> tuple[str, ...]:
@@ -562,148 +623,14 @@ def _repo_override_block(
         entry = repos_map.get(candidate)
         if isinstance(entry, dict):
             return entry
+    for candidate in (repo, project_name):
+        if not candidate:
+            continue
+        cand_cf = candidate.casefold()
+        for key, entry in repos_map.items():
+            if isinstance(key, str) and key.casefold() == cand_cf and isinstance(entry, dict):
+                return entry
     return {}
-
-
-def _match_registered_repo(
-    repo: str,
-    *,
-    home: Path,
-    worktrees_home: Path,
-    mode: str,
-    project: str | None,
-    gitea_hosts: frozenset[str],
-    platform: str,
-    expected_protocol: Protocol | None = None,
-    expected_api_base: str = "",
-) -> tuple[str, Path | None, str, str]:
-    """Match ``repo`` to ``(project_name, anchor_path, remote_url, registry_default_branch)``.
-
-    Matches explicit ``--project`` or full repository+provider+endpoint identity.
-    Refuses ambiguous equal-scoring slug matches across distinct providers/hosts
-    instead of silently choosing by registry order.
-    """
-    target_cf = repo.casefold()
-    norm_expected_api = _validate_api_base(expected_api_base) if expected_api_base else ""
-    best_score = 0
-    best_matches: list[tuple[str, Path | None, str, str]] = []
-
-    for name, meta in _iter_registered_repos(worktrees_home):
-        proj_dir = _project_config_dir(name, home=home, worktrees_home=worktrees_home, mode=mode)
-        proj_cfg = _load_project_config(proj_dir) if proj_dir is not None else {}
-        machine_repo = _repo_override_block(proj_cfg, repo=repo, project_name=name)
-
-        anchor: Path | None = None
-        for raw_anchor in (machine_repo.get("anchor"), proj_cfg.get("anchor")):
-            if isinstance(raw_anchor, str) and raw_anchor.strip():
-                anchor = Path(raw_anchor.strip()).expanduser()
-                break
-        if anchor is None:
-            anchor = _platform_anchor_from_meta(meta, platform=platform)
-
-        remote = str(
-            machine_repo.get("remote")
-            or meta.get("remote")
-            or meta.get("url")
-            or meta.get("origin")
-            or ""
-        )
-        if not remote and anchor is not None and anchor.is_dir():
-            remote = _read_git_origin_url(anchor)
-        slug, remote_proto, remote_api = parse_remote_slug_and_protocol(
-            remote, gitea_hosts=gitea_hosts,
-        )
-
-        raw_proj_pr = proj_cfg.get("pr")
-        proj_pr: dict[str, Any] = raw_proj_pr if isinstance(raw_proj_pr, dict) else {}
-        raw_repo_pr = machine_repo.get("pr")
-        repo_pr: dict[str, Any] = raw_repo_pr if isinstance(raw_repo_pr, dict) else {}
-        explicit_repo = str(repo_pr.get("repository") or proj_pr.get("repository") or "")
-        reg_branch = str(meta.get("default_branch") or "").strip()
-
-        entry_proto = (
-            normalize_protocol(repo_pr.get("provider"))
-            or normalize_protocol(proj_pr.get("provider"))
-            or remote_proto
-        )
-        entry_api_raw = str(repo_pr.get("api_base") or proj_pr.get("api_base") or remote_api or "")
-        try:
-            entry_api = _validate_api_base(entry_api_raw) if entry_api_raw else ""
-        except ValueError:
-            entry_api = ""
-
-        slug_matches = (
-            (explicit_repo and explicit_repo.casefold() == target_cf)
-            or (slug and slug.casefold() == target_cf)
-        )
-        if not slug_matches:
-            continue
-        if expected_protocol is not None and entry_proto is not None and entry_proto != expected_protocol:
-            continue
-        if norm_expected_api and entry_api and entry_api != norm_expected_api:
-            continue
-        if project and name.casefold() == project.casefold():
-            score = 5
-        elif (
-            (expected_protocol is not None and entry_proto == expected_protocol)
-            and (not norm_expected_api or entry_api == norm_expected_api)
-        ):
-            score = 4
-        elif norm_expected_api and entry_api == norm_expected_api:
-            score = 4
-        else:
-            score = 3
-
-        candidate = (name, anchor, remote, reg_branch)
-        if score > best_score:
-            best_score = score
-            best_matches = [candidate]
-        elif score == best_score:
-            if not any(existing[0].casefold() == name.casefold() for existing in best_matches):
-                best_matches.append(candidate)
-
-    if len(best_matches) > 1:
-        names = ", ".join(sorted(item[0] for item in best_matches))
-        raise ValueError(
-            f"ambiguous repository {repo!r} matches multiple registered projects ({names}); "
-            "pass --project, --protocol, or --api-base to disambiguate"
-        )
-    if len(best_matches) == 1:
-        return best_matches[0]
-    if project:
-        proj_dir = _project_config_dir(project, home=home, worktrees_home=worktrees_home, mode=mode)
-        proj_cfg = _load_project_config(proj_dir) if proj_dir is not None else {}
-        machine_repo = _repo_override_block(proj_cfg, repo=repo, project_name=project)
-        anchor_raw = machine_repo.get("anchor") or proj_cfg.get("anchor")
-        anchor = Path(str(anchor_raw)).expanduser() if isinstance(anchor_raw, str) and anchor_raw else None
-        remote = str(machine_repo.get("remote") or "")
-        if not remote and anchor is not None and anchor.is_dir():
-            remote = _read_git_origin_url(anchor)
-        slug, remote_proto, remote_api = parse_remote_slug_and_protocol(
-            remote, gitea_hosts=gitea_hosts,
-        )
-        raw_proj_pr = proj_cfg.get("pr")
-        proj_pr_fb: dict[str, Any] = raw_proj_pr if isinstance(raw_proj_pr, dict) else {}
-        raw_repo_pr = machine_repo.get("pr")
-        repo_pr_fb: dict[str, Any] = raw_repo_pr if isinstance(raw_repo_pr, dict) else {}
-        explicit_repo = str(repo_pr_fb.get("repository") or proj_pr_fb.get("repository") or "")
-        entry_proto = (
-            normalize_protocol(repo_pr_fb.get("provider"))
-            or normalize_protocol(proj_pr_fb.get("provider"))
-            or remote_proto
-        )
-        entry_api_raw = str(repo_pr_fb.get("api_base") or proj_pr_fb.get("api_base") or remote_api or "")
-        try:
-            entry_api = _validate_api_base(entry_api_raw) if entry_api_raw else ""
-        except ValueError:
-            entry_api = ""
-        if (
-            ((explicit_repo and explicit_repo.casefold() == target_cf) or (slug and slug.casefold() == target_cf))
-            and (expected_protocol is None or entry_proto is None or entry_proto == expected_protocol)
-            and (not norm_expected_api or not entry_api or entry_api == norm_expected_api)
-        ):
-            return project, anchor, remote, ""
-    return "", None, "", ""
 
 
 def resolve_perspective(
@@ -747,51 +674,144 @@ def resolve_repo_config(
     wt_home, wt_mode = _resolve_worktrees_root(resolved_home, worktrees_home)
     global_cfg = _load_project_config(wt_home)
     gitea_hosts = _known_gitea_hosts(global_cfg)
+    platform = _current_platform()
 
     checkout = _find_git_root(cwd) if cwd is not None else _find_git_root(Path.cwd())
     checkout_remote = _read_git_origin_url(checkout) if checkout is not None else ""
     checkout_slug, checkout_proto, checkout_api = parse_remote_slug_and_protocol(
         checkout_remote, gitea_hosts=gitea_hosts,
     )
+    related_pr_map = _load_control_plane_related_pr(
+        checkout,
+        checkout_slug=checkout_slug,
+        checkout_proto=checkout_proto,
+        checkout_api=checkout_api,
+        home=resolved_home,
+        worktrees_home=wt_home,
+        mode=wt_mode,
+        gitea_hosts=gitea_hosts,
+        platform=platform,
+    )
 
-    effective_repo = (repo or "").strip() or (checkout_slug or "")
+    explicit_proto = normalize_protocol(protocol)
+    explicit_api = _validate_api_base(api_base) if api_base else ""
+
+    raw_repo = (repo or "").strip()
+    if raw_repo:
+        raw_repo, explicit_api = _normalize_ado_three_part_repo(
+            raw_repo, explicit_proto, explicit_api,
+        )
+    project_proto: Protocol | None = None
+    project_norm_api = ""
+    proj_slug = ""
+    raw_proj_proto: str | None = None
+    proj_api = ""
+    if project:
+        proj_slug, raw_proj_proto, proj_api = _resolve_project_binding(
+            project,
+            repo=raw_repo,
+            home=resolved_home,
+            worktrees_home=wt_home,
+            mode=wt_mode,
+            gitea_hosts=gitea_hosts,
+            platform=platform,
+            related_pr_map=related_pr_map,
+        )
+        if not proj_slug:
+            raise ValueError(
+                f"cannot resolve repository for project {project!r}; "
+                "register the project or omit --project"
+            )
+    if not raw_repo and project:
+        raw_repo = proj_slug
+    if not raw_repo:
+        raw_repo = checkout_slug or ""
+
+    effective_repo, explicit_api = _normalize_ado_three_part_repo(
+        raw_repo, explicit_proto, explicit_api,
+    )
     from .repository_contract import validate_repo_slug
     if not effective_repo or not validate_repo_slug(effective_repo, allow_ado_spaces=True):
         raise ValueError(
             f"cannot resolve repository slug ({effective_repo!r}); pass --repo owner/name"
         )
+    project_matches_repo = bool(project and proj_slug and proj_slug.casefold() == effective_repo.casefold())
+    if project and not project_matches_repo:
+        raise ValueError(
+            f"repository {effective_repo!r} does not match explicit project {project!r} "
+            f"(bound to {proj_slug!r})"
+        )
+    if project_matches_repo:
+        project_proto = normalize_protocol(raw_proj_proto)
+        project_norm_api = proj_api
+        project_eff_api = project_norm_api or ("https://github.com" if project_proto == "github" else "")
+        if explicit_proto is not None and project_proto is not None and explicit_proto != project_proto:
+            raise ValueError(
+                f"explicit --protocol {explicit_proto!r} conflicts with explicit project {project!r} "
+                f"(bound to {project_proto!r})"
+            )
+        if (
+            explicit_api
+            and project_eff_api
+            and not _api_bases_match(explicit_proto or project_proto, project_eff_api, explicit_api)
+        ):
+            raise ValueError(
+                f"explicit --api-base {explicit_api!r} conflicts with explicit project {project!r} "
+                f"(bound to {project_eff_api!r})"
+            )
 
-    explicit_proto = normalize_protocol(protocol)
-    explicit_api = _validate_api_base(api_base) if api_base else ""
     checkout_norm_api = _validate_api_base(checkout_api) if checkout_api else ""
+    checkout_eff_api = checkout_norm_api or ("https://github.com" if checkout_proto == "github" else "")
+    project_eff_api = project_norm_api or ("https://github.com" if project_proto == "github" else "")
     checkout_matches_target = bool(
         checkout is not None
+        and (not project or project_matches_repo)
         and checkout_slug
         and checkout_slug.casefold() == effective_repo.casefold()
         and (explicit_proto is None or checkout_proto is None or checkout_proto == explicit_proto)
-        and (not explicit_api or not checkout_norm_api or checkout_norm_api == explicit_api)
+        and (project_proto is None or checkout_proto is None or checkout_proto == project_proto)
+        and (
+            not explicit_api
+            or not checkout_eff_api
+            or _api_bases_match(explicit_proto or checkout_proto, checkout_eff_api, explicit_api)
+        )
+        and (
+            not project_eff_api
+            or not checkout_eff_api
+            or _api_bases_match(project_proto or checkout_proto, checkout_eff_api, project_eff_api)
+        )
     )
-    expected_proto = explicit_proto or (
+    expected_proto = explicit_proto or project_proto or (
         checkout_proto if checkout_matches_target else None
     )
-    expected_api = explicit_api or (checkout_norm_api if checkout_matches_target else "")
-    matched_project, anchor, matched_remote, registry_default_branch = _match_registered_repo(
+    expected_api = explicit_api or project_eff_api or (
+        checkout_eff_api if checkout_matches_target else ""
+    )
+    matched = _match_registered_repo(
         effective_repo,
         home=resolved_home,
         worktrees_home=wt_home,
         mode=wt_mode,
         project=project,
         gitea_hosts=gitea_hosts,
-        platform=_current_platform(),
+        platform=platform,
         expected_protocol=expected_proto,
         expected_api_base=expected_api,
+        related_pr_map=related_pr_map,
     )
+    matched_project = matched.project
+    anchor = matched.anchor
+    matched_remote = matched.remote
+    registry_default_branch = matched.default_branch
 
     proj_dir = (
         _project_config_dir(matched_project, home=resolved_home, worktrees_home=wt_home, mode=wt_mode)
         if matched_project else None
     )
-    project_cfg = _load_project_config(proj_dir) if proj_dir is not None else {}
+    project_cfg = (
+        _load_project_config(proj_dir, default_remote=matched.project_remote or matched.registry_remote)
+        if proj_dir is not None else {}
+    )
     machine_repo = _repo_override_block(
         project_cfg, repo=effective_repo, project_name=matched_project,
     )
@@ -815,28 +835,29 @@ def resolve_repo_config(
         _load_inrepo_config(inrepo_root, default_branch=hint_branch)
         if inrepo_root is not None else ({}, "")
     )
-
-    # Layer PR sections: global defaults < in-repo config < project config < repos.<name>.pr.
-    merged_pr: dict[str, Any] = {}
-    source = "inferred"
-    if isinstance(global_cfg.get("pr"), dict):
-        merged_pr = _merge_pr_section(merged_pr, global_cfg["pr"])
-        source = "global"
-    if isinstance(inrepo_cfg.get("pr"), dict):
-        merged_pr = _merge_pr_section(merged_pr, inrepo_cfg["pr"])
-        source = inrepo_src or "inrepo"
-    if isinstance(project_cfg.get("pr"), dict):
-        merged_pr = _merge_pr_section(merged_pr, project_cfg["pr"])
-        source = "project"
-    if isinstance(machine_repo.get("pr"), dict):
-        merged_pr = _merge_pr_section(merged_pr, machine_repo["pr"])
-        source = "project"
+    inrepo_remote = (
+        _read_git_origin_url(inrepo_root)
+        if inrepo_root is not None and inrepo_root.is_dir() else ""
+    )
 
     remote_for_inference = matched_remote or (
         checkout_remote if checkout_matches_target else ""
     )
     _, inferred_proto, inferred_api = parse_remote_slug_and_protocol(
         remote_for_inference, gitea_hosts=gitea_hosts,
+    )
+
+    merged_pr, source = _layer_pr_sections(
+        global_cfg=global_cfg,
+        matched=matched,
+        inrepo_cfg=inrepo_cfg,
+        inrepo_src=inrepo_src,
+        project_cfg=project_cfg,
+        machine_repo=machine_repo,
+        inferred_proto=inferred_proto,
+        inferred_api=inferred_api,
+        gitea_hosts=gitea_hosts,
+        inrepo_remote=inrepo_remote,
     )
 
     concrete_protocol = (
@@ -866,7 +887,7 @@ def resolve_repo_config(
     # Never carry configured forge credentials across an explicit protocol or endpoint override.
     override_mismatches_binding = (
         (explicit_proto is not None and explicit_proto != configured_protocol)
-        or (bool(explicit_api) and resolved_api != configured_api)
+        or (bool(explicit_api) and not _api_bases_match(resolved_protocol, resolved_api, configured_api))
     )
     if override_mismatches_binding:
         source = "inferred"

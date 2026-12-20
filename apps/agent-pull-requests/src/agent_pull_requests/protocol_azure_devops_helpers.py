@@ -109,10 +109,82 @@ def normalize_branch_ref(branch: str) -> str:
     return f"refs/heads/{cleaned}"
 
 
+def policy_evaluations_url(org_base: str, project: str, project_id: str, number: int) -> str:
+    from urllib.parse import quote, urlencode
+
+    artifact = f"vstfs:///CodeReview/CodeReviewId/{project_id}/{number}"
+    query = urlencode({
+        "artifactId": artifact,
+        "includeNotApplicable": "true",
+        "api-version": "7.1-preview.1",
+    })
+    return f"{org_base}/{quote(project, safe='')}/_apis/policy/evaluations?{query}"
+
+
+def extract_unmet_blocking_policies(items: list[Any]) -> list[dict[str, str]]:
+    unmet: list[dict[str, str]] = []
+    for ev in items:
+        if not isinstance(ev, dict):
+            continue
+        cfg = ev.get("configuration")
+        if not isinstance(cfg, dict) or not cfg.get("isBlocking", False):
+            continue
+        if not cfg.get("isEnabled", True) or cfg.get("isDeleted", False):
+            continue
+        ev_status = str(ev.get("status") or "").strip().lower()
+        if ev_status in {"approved", "notapplicable"}:
+            continue
+        ptype = cfg.get("type")
+        name = (
+            str(ptype.get("displayName") or "").strip() if isinstance(ptype, dict) else ""
+        ) or f"policy-{cfg.get('id', 'unknown')}"
+        unmet.append({"name": name, "status": ev_status or "unknown"})
+    return unmet
+
+
+def fetch_policy_evaluations(
+    driver: Any, repo: str, number: int, *, project_id: str,
+    config: Any, token: Any,
+) -> dict[str, Any]:
+    """Read current Azure DevOps PR branch-policy evaluations (read-only)."""
+    from .github_contract import parse_repo_slug
+    from .protocol_base import ProtocolError, is_transient_status
+
+    tok = driver._token(config, token)
+    pid = project_id.strip()
+    if not pid:
+        pr = driver._fetch_pr_raw(repo, number, config=config, token=tok)
+        repo_obj = pr.get("repository") or {}
+        proj_obj = repo_obj.get("project") if isinstance(repo_obj, dict) else {}
+        pid = str(proj_obj.get("id") or "").strip() if isinstance(proj_obj, dict) else ""
+    if not pid:
+        raise ProtocolError(
+            f"Azure DevOps PR #{number} omitted repository.project.id; cannot verify blocking branch policies"
+        )
+    project, _ = parse_repo_slug(repo)
+    url = policy_evaluations_url(driver._org_base(config), project, pid, number)
+    status, data = driver._request("GET", url, token=tok)
+    if status != 200 or not isinstance(data, dict) or not isinstance(data.get("value"), list):
+        raise ProtocolError(
+            f"Azure DevOps PR #{number} policy evaluations failed (HTTP {status}): {ado_error_detail(data)}",
+            transient=is_transient_status(status),
+            http_status=status,
+        )
+    items = data["value"]
+    return {
+        "supported": True,
+        "blocking_unmet": extract_unmet_blocking_policies(items),
+        "evaluated_count": len(items),
+    }
+
+
 __all__ = [
     "ado_error_detail",
     "derive_ado_checks_state",
     "derive_ado_review_decision",
+    "extract_unmet_blocking_policies",
+    "fetch_policy_evaluations",
     "normalize_branch_ref",
+    "policy_evaluations_url",
     "votes_observation",
 ]

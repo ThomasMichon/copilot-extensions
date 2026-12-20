@@ -20,6 +20,9 @@ from .protocol_azure_devops_helpers import (
     derive_ado_review_decision as _derive_ado_review_decision,
 )
 from .protocol_azure_devops_helpers import (
+    fetch_policy_evaluations as _fetch_policy_evaluations,
+)
+from .protocol_azure_devops_helpers import (
     normalize_branch_ref as _normalize_branch_ref,
 )
 from .protocol_azure_devops_helpers import (
@@ -99,6 +102,11 @@ class AzureDevOpsProtocolDriver:
 
     def _token(self, config: ResolvedRepoConfig, token: ResolvedToken | None) -> ResolvedToken:
         return token if token is not None else resolve_driver_token(config)
+
+    def resolve_token(
+        self, config: ResolvedRepoConfig, *, token: ResolvedToken | None = None,
+    ) -> ResolvedToken:
+        return self._token(config, token)
 
     def _request(
         self,
@@ -264,6 +272,9 @@ class AzureDevOpsProtocolDriver:
         reviewers: list[Any] = raw_reviewers if isinstance(raw_reviewers, list) else []
         created_by = pr.get("createdBy") or {}
         head_commit = pr.get("lastMergeSourceCommit") or {}
+        repo_obj = pr.get("repository") or {}
+        proj_obj = repo_obj.get("project") if isinstance(repo_obj, dict) else {}
+        project_id = str(proj_obj.get("id") or "") if isinstance(proj_obj, dict) else ""
         labels = [
             str(lbl["name"])
             for lbl in pr.get("labels") or []
@@ -284,6 +295,7 @@ class AzureDevOpsProtocolDriver:
             "headRefName": str(pr.get("sourceRefName") or "").removeprefix("refs/heads/"),
             "baseRefName": str(pr.get("targetRefName") or "").removeprefix("refs/heads/"),
             "headRefOid": str(head_commit.get("commitId") or "") if isinstance(head_commit, dict) else "",
+            "projectId": project_id,
             "updatedAt": str(pr.get("closedDate") or pr.get("creationDate") or ""),
             "author": (
                 str(created_by.get("displayName") or created_by.get("uniqueName") or "")
@@ -392,6 +404,14 @@ class AzureDevOpsProtocolDriver:
             "checks": checks,
             "provider": "azure-devops",
         }
+
+    def get_policy_evaluations(
+        self, repo: str, number: int, *, project_id: str = "",
+        config: ResolvedRepoConfig, token: ResolvedToken | None = None,
+    ) -> dict[str, Any]:
+        return _fetch_policy_evaluations(
+            self, repo, number, project_id=project_id, config=config, token=token,
+        )
 
     def get_diff(
         self,
