@@ -1,0 +1,743 @@
+"""Tests for ``--profile analysis`` collation, rendering, and ``00-analytics.json``."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+import agent_logger.segmenter.collate as collate
+import agent_logger.segmenter.digest as digest
+import agent_logger.segmenter.turn_stream as turn_stream
+
+
+def _ts(hms: str) -> str:
+    return f"2026-02-01T{hms}Z"
+
+
+def _write_session(session_dir: Path, events: list[dict[str, Any]]) -> Path:
+    session_dir.mkdir(parents=True, exist_ok=True)
+    lines = [json.dumps(e) for e in events]
+    (session_dir / "events.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (session_dir / "workspace.yaml").write_text(
+        "id: sid-analysis\ncwd: /repo\nbranch: feat/analysis\nsummary: Test session\n",
+        encoding="utf-8",
+    )
+    return session_dir
+
+
+def _rich_events() -> list[dict[str, Any]]:
+    """Build a synthetic session exercising usage, retries, subagents, and markers."""
+    return [
+        {
+            "type": "session.start",
+            "timestamp": _ts("00:00:00"),
+            "data": {
+                "sessionId": "sid-analysis",
+                "copilotVersion": "1.5.0",
+                "startTime": _ts("00:00:00"),
+                "context": {
+                    "cwd": "/repo",
+                    "gitRoot": "/repo",
+                    "branch": "feat/analysis",
+                    "headCommit": "abcdef0123456789",
+                },
+            },
+        },
+        # Pre-turn startup instruction update (turn 0)
+        {
+            "type": "instruction.update",
+            "timestamp": _ts("00:00:01"),
+            "data": {
+                "name": "repo-policy",
+                "authority": "repository",
+                "boundary": "workspace",
+                "lifetime": "session",
+                "content": "SECRET_BODY_SHOULD_NOT_BE_DUMPED " * 20,
+            },
+        },
+        # Turn 1: skill + usage + tool timing + 2 consecutive failures + subagent
+        {
+            "type": "user.message",
+            "timestamp": _ts("00:01:00"),
+            "data": {"content": "Investigate and fix the build"},
+        },
+        {
+            "type": "skill.invoked",
+            "timestamp": _ts("00:01:01"),
+            "data": {
+                "name": "working-cross-repo",
+                "pluginName": "agent-worktrees",
+                "source": "plugin",
+                "trigger": "tool",
+                "model": "model-alpha",
+            },
+        },
+        {
+            "type": "assistant.message",
+            "timestamp": _ts("00:01:02"),
+            "data": {
+                "content": "Checking the build now.",
+                "toolRequests": [
+                    {"name": "report_intent", "toolCallId": "ri-1", "arguments": {"intent": "test"}},
+                    {"name": "powershell", "toolCallId": "tc-1", "arguments": {"command": "pytest", "description": "Run tests"}},
+                    {"name": "report_intent", "toolCallId": "ri-2", "arguments": {"intent": "retry"}},
+                    {"name": "powershell", "toolCallId": "tc-2", "arguments": {"command": "pytest -k foo", "description": "Retry tests"}},
+                    {"name": "task", "toolCallId": "sub-1", "arguments": {"agent_type": "explore", "description": "Scan module"}},
+                ],
+            },
+        },
+        {
+            "type": "session.usage_record",
+            "timestamp": _ts("00:01:02.500"),
+            "data": {
+                "usage": {
+                    "apiCallId": "api-1",
+                    "model": "model-alpha",
+                    "inputTokens": 10000,
+                    "outputTokens": 500,
+                    "cacheReadTokens": 8000,
+                    "cacheWriteTokens": 500,
+                    "reasoningTokens": 120,
+                    "duration": 2400,
+                    "copilotUsage": {"totalNanoAiu": 1500000000},
+                }
+            },
+        },
+        # Duplicate legacy assistant.usage for the same apiCallId -> must dedup
+        {
+            "type": "assistant.usage",
+            "timestamp": _ts("00:01:02.600"),
+            "data": {
+                "apiCallId": "api-1",
+                "model": "model-alpha",
+                "inputTokens": 10000,
+                "outputTokens": 500,
+                "duration": 2400,
+                "totalNanoAiu": 1500000000,
+            },
+        },
+        # Skipped tool completes between failures — must NOT break the retry streak
+        {"type": "tool.execution_start", "timestamp": _ts("00:01:03.000"), "data": {"toolCallId": "tc-1", "toolName": "powershell"}},
+        {
+            "type": "tool.execution_complete",
+            "timestamp": _ts("00:01:03.450"),
+            "data": {
+                "toolCallId": "tc-1",
+                "success": False,
+                "result": {"content": "AssertionError: boom"},
+                "error": {"message": "exit code 1"},
+            },
+        },
+        {"type": "tool.execution_start", "timestamp": _ts("00:01:03.500"), "data": {"toolCallId": "ri-2", "toolName": "report_intent"}},
+        {"type": "tool.execution_complete", "timestamp": _ts("00:01:03.510"), "data": {"toolCallId": "ri-2", "success": True, "result": {"content": "ok"}}},
+        {"type": "tool.execution_start", "timestamp": _ts("00:01:04.000"), "data": {"toolCallId": "tc-2", "toolName": "powershell"}},
+        {
+            "type": "tool.execution_complete",
+            "timestamp": _ts("00:01:04.800"),
+            "data": {
+                "toolCallId": "tc-2",
+                "success": False,
+                "result": {"content": "AssertionError: still failing"},
+            },
+        },
+        # Subagent started in Turn 1 (parent) + nested child subagent
+        {
+            "type": "subagent.started",
+            "timestamp": _ts("00:01:05.000"),
+            "data": {
+                "toolCallId": "sub-1",
+                "agentName": "explore",
+                "agentDisplayName": "Explore Agent",
+                "agentType": "explore",
+                "model": "model-fast",
+                "executionMode": "sync",
+            },
+        },
+        {
+            "type": "subagent.completed",
+            "timestamp": _ts("00:01:09.200"),
+            "data": {
+                "toolCallId": "sub-1",
+                "agentName": "explore",
+                "agentDisplayName": "Explore Agent",
+                "model": "model-fast",
+                "durationMs": 4200,
+                "totalTokens": 6400,
+                "totalToolCalls": 3,
+                "cancelled": False,
+            },
+        },
+        {"type": "tool.execution_start", "timestamp": _ts("00:01:05.000"), "data": {"toolCallId": "sub-1", "toolName": "task"}},
+        {"type": "tool.execution_complete", "timestamp": _ts("00:01:09.250"), "data": {"toolCallId": "sub-1", "success": True, "result": {"content": "found root cause"}}},
+        # Turn 2: third failure on powershell (new streak after task succeeded) -> wait, let's test recovery + compaction + context_cleared
+        {
+            "type": "user.message",
+            "timestamp": _ts("00:02:00"),
+            "data": {"content": "Apply fix and re-run"},
+        },
+        {
+            "type": "assistant.message",
+            "timestamp": _ts("00:02:01"),
+            "data": {
+                "content": "Retrying edit and tests.",
+                "toolRequests": [
+                    {"name": "edit", "toolCallId": "tc-3", "arguments": {"path": "/repo/a.py", "old_str": "x = 1"}},
+                    {"name": "edit", "toolCallId": "tc-4", "arguments": {"path": "/repo/a.py", "old_str": "x = 2"}},
+                    {"name": "edit", "toolCallId": "tc-5", "arguments": {"path": "/repo/a.py", "old_str": "x = 3"}},
+                ],
+            },
+        },
+        {
+            "type": "assistant.usage",
+            "timestamp": _ts("00:02:01.500"),
+            "data": {
+                "apiCallId": "api-2",
+                "model": "model-beta",
+                "inputTokens": 12000,
+                "outputTokens": 700,
+                "cacheReadTokens": 9000,
+                "duration": 3100,
+                "copilotUsage": {"totalNanoAiu": 2000000000},
+            },
+        },
+        {
+            "type": "tool.execution_complete",
+            "timestamp": _ts("00:02:02.000"),
+            "data": {
+                "toolCallId": "tc-3",
+                "success": False,
+                "durationMs": 55,
+                "result": {"content": "no match"},
+            },
+        },
+        {
+            "type": "tool.execution_complete",
+            "timestamp": _ts("00:02:02.200"),
+            "data": {
+                "toolCallId": "tc-4",
+                "success": False,
+                "toolTelemetry": {"metrics": {"duration_seconds": 0.12}},
+                "result": {"content": "no match again"},
+            },
+        },
+        {
+            "type": "tool.execution_complete",
+            "timestamp": _ts("00:02:02.400"),
+            "data": {
+                "toolCallId": "tc-5",
+                "success": True,
+                "durationMs": 80,
+                "result": {"content": "updated /repo/a.py"},
+            },
+        },
+        {
+            "type": "session.compaction_start",
+            "timestamp": _ts("00:02:10"),
+            "data": {
+                "compactionAttemptId": "cmp-1",
+                "trigger": "auto",
+                "model": "model-beta",
+                "currentTokens": 160000,
+                "tokenLimit": 200000,
+            },
+        },
+        {
+            "type": "session.compaction_complete",
+            "timestamp": _ts("00:02:15"),
+            "data": {
+                "compactionAttemptId": "cmp-1",
+                "success": True,
+                "outcome": "applied",
+                "trigger": "auto",
+                "preCompactionTokens": 160000,
+                "postCompactionTokens": 45000,
+                "tokensRemoved": 115000,
+                "messagesRemoved": 32,
+                "tokenLimit": 200000,
+                "checkpointNumber": 1,
+                "attemptMetrics": {"durationMs": 5000},
+            },
+        },
+        {
+            "type": "session.context_cleared",
+            "timestamp": _ts("00:02:20"),
+            "data": {
+                "messagesCleared": 40,
+                "initialMessage": "Continue from checkpoint",
+            },
+        },
+    ]
+
+
+def _read_dir(path: Path) -> dict[str, bytes]:
+    return {p.name: p.read_bytes() for p in sorted(path.iterdir())}
+
+
+def test_default_log_profile_is_byte_identical_even_with_analysis_events(tmp_path: Path) -> None:
+    session_dir = _write_session(tmp_path / "sess", _rich_events())
+
+    # Turn dicts under log profile must keep exact legacy keys only.
+    log_parsed = collate.parse_events(session_dir, None, 200)
+    explicit_log = collate.parse_events(session_dir, None, 200, profile="log")
+    assert log_parsed == explicit_log
+    assert len(log_parsed["turns"]) == 2
+    for turn in log_parsed["turns"]:
+        assert set(turn.keys()) == {"user_message", "timestamp", "assistant_messages", "tool_calls"}
+        for tc in turn["tool_calls"]:
+            assert set(tc.keys()) == {"id", "tool", "args", "result", "success"}
+
+    # Segmented digests must be 100% byte-identical and emit no 00-analytics.json.
+    out_default = tmp_path / "out_default"
+    out_explicit = tmp_path / "out_explicit"
+    res_default = digest.build_session_digest(session_dir, out_default, segment_size=500, max_tool_output=200)
+    res_explicit = digest.build_session_digest(
+        session_dir, out_explicit, segment_size=500, max_tool_output=200, profile="log",
+    )
+    assert res_default.files == res_explicit.files
+    assert digest.DIGEST_ANALYTICS_FILE not in res_default.files
+    assert _read_dir(out_default) == _read_dir(out_explicit)
+    assert res_default.analytics is None
+
+    # Single-file render must be byte-identical.
+    s_default = digest.render_session_digest(session_dir, max_tool_output=200)
+    s_explicit = digest.render_session_digest(session_dir, max_tool_output=200, profile="log")
+    assert s_default == s_explicit
+
+
+def test_clear_digest_dir_removes_stale_analytics_sidecar_on_log_rerun(tmp_path: Path) -> None:
+    session_dir = _write_session(tmp_path / "sess", _rich_events())
+    out = tmp_path / "out"
+
+    digest.build_session_digest(session_dir, out, profile="analysis")
+    assert (out / digest.DIGEST_ANALYTICS_FILE).exists()
+
+    digest.build_session_digest(session_dir, out, profile="log", clean=True)
+    assert not (out / digest.DIGEST_ANALYTICS_FILE).exists()
+
+
+def test_invalid_profile_raises_value_error(tmp_path: Path) -> None:
+    session_dir = _write_session(tmp_path / "sess", _rich_events())
+    with pytest.raises(ValueError, match="Unknown digest profile"):
+        turn_stream.TurnStream(session_dir, None, 200, profile="bogus")
+    with pytest.raises(ValueError, match="Unknown digest profile"):
+        digest.build_session_digest(session_dir, tmp_path / "out", profile="bogus")
+    with pytest.raises(ValueError, match="Unknown digest profile"):
+        digest.render_session_digest(session_dir, profile="bogus")
+
+
+def test_analysis_profile_turn_stream_and_sidecar_complete_coverage(tmp_path: Path) -> None:
+    session_dir = _write_session(tmp_path / "sess", _rich_events())
+    out = tmp_path / "out"
+
+    res = digest.build_session_digest(
+        session_dir, out, segment_size=10_000, max_tool_output=200, profile="analysis",
+    )
+
+    assert res.profile == "analysis"
+    assert res.files[:2] == [digest.DIGEST_CONTEXT_FILE, digest.DIGEST_ANALYTICS_FILE]
+    assert res.analytics is not None
+
+    sidecar_path = out / digest.DIGEST_ANALYTICS_FILE
+    assert sidecar_path.exists()
+    analytics = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    assert analytics == res.analytics
+
+    assert analytics["schema"] == digest.ANALYTICS_SCHEMA
+    assert analytics["schema_version"] == 1
+    assert analytics["profile"] == "analysis"
+    assert analytics["session_id"] == "sid-analysis"
+
+    # Q1: usage, models, tokens, api_ms, nano_aiu (deduped api-1 + api-2)
+    summary = analytics["summary"]
+    assert summary["turns"] == 2
+    assert summary["api_calls"] == 2
+    assert summary["models"] == ["model-alpha", "model-beta"]
+    assert summary["input_tokens"] == 22000
+    assert summary["output_tokens"] == 1200
+    assert summary["cache_read_tokens"] == 17000
+    assert summary["cache_write_tokens"] == 500
+    assert summary["reasoning_tokens"] == 120
+    assert summary["api_ms"] == 5500
+    assert summary["nano_aiu"] == 3500000000
+    assert summary["cache_hit_ratio"] == round(17000 / 22000, 4)
+    assert summary["wall_ms"] == 140_000  # 00:00:00 -> 00:02:20
+
+    assert analytics["models"]["model-alpha"]["api_ms"] == 2400
+    assert analytics["models"]["model-alpha"]["nano_aiu"] == 1500000000
+    assert analytics["models"]["model-beta"]["api_ms"] == 3100
+    assert analytics["models"]["model-beta"]["nano_aiu"] == 2000000000
+
+    # Q2: tool duration, failures, retry streaks
+    assert summary["tool_calls"] == 6
+    assert summary["failed_tool_calls"] == 4
+    assert summary["retry_streak_count"] == 2
+    assert summary["max_retry_streak"] == 2
+    assert analytics["tools"]["powershell"] == {
+        "calls": 2,
+        "failures": 2,
+        "total_duration_ms": 1250,  # 450 + 800
+        "max_duration_ms": 800,
+    }
+    assert analytics["tools"]["edit"] == {
+        "calls": 3,
+        "failures": 2,
+        "total_duration_ms": 255,  # 55 + 120 + 80
+        "max_duration_ms": 120,
+    }
+    streaks = analytics["retry_streaks"]
+    assert len(streaks) == 2
+    # Streak 1: powershell failed twice (intervening report_intent ignored), then task succeeded -> recovered=False
+    assert streaks[0] == {
+        "tool": "powershell",
+        "length": 2,
+        "start_turn": 1,
+        "end_turn": 1,
+        "recovered": False,
+        "tool_call_ids": ["tc-1", "tc-2"],
+    }
+    # Streak 2: edit failed twice, then edit succeeded -> recovered=True
+    assert streaks[1] == {
+        "tool": "edit",
+        "length": 2,
+        "start_turn": 2,
+        "end_turn": 2,
+        "recovered": True,
+        "tool_call_ids": ["tc-3", "tc-4"],
+    }
+    assert [ft["id"] for ft in analytics["failed_tools"]] == ["tc-1", "tc-2", "tc-3", "tc-4"]
+    assert analytics["failed_tools"][0]["error"] == "exit code 1"
+    assert analytics["failed_tools"][1]["retry_streak"] == 2
+    assert analytics["failed_tools"][3]["retry_streak"] == 2
+
+    # Q3: subagent lineage
+    assert summary["subagent_count"] == 1
+    assert analytics["subagents"] == [
+        {
+            "tool_call_id": "sub-1",
+            "parent_tool_call_id": None,
+            "agent_name": "explore",
+            "agent_display_name": "Explore Agent",
+            "agent_type": "explore",
+            "model": "model-fast",
+            "execution_mode": "sync",
+            "started_turn": 1,
+            "completed_turn": 1,
+            "started_at": _ts("00:01:05.000"),
+            "completed_at": _ts("00:01:09.200"),
+            "status": "completed",
+            "duration_ms": 4200,
+            "total_tokens": 6400,
+            "total_tool_calls": 3,
+            "error": None,
+        }
+    ]
+
+    # Q4: skills & instruction updates (including pre-turn turn=0 without dumping body)
+    assert summary["skill_invocations"] == 1
+    assert analytics["skills"][0]["name"] == "working-cross-repo"
+    assert analytics["skills"][0]["plugin_name"] == "agent-worktrees"
+    assert analytics["skills"][0]["turn"] == 1
+
+    assert summary["instruction_updates"] == 1
+    iu = analytics["instruction_updates"][0]
+    assert iu["turn"] == 0
+    assert iu["name"] == "repo-policy"
+    assert iu["authority"] == "repository"
+    assert iu["content_chars"] == len("SECRET_BODY_SHOULD_NOT_BE_DUMPED " * 20)
+    assert "SECRET_BODY_SHOULD_NOT_BE_DUMPED" not in sidecar_path.read_text(encoding="utf-8")
+
+    # Q5: compactions & context clears
+    assert summary["compactions"] == 1
+    assert summary["context_clears"] == 1
+    assert len(analytics["compactions"]) == 2  # start + complete
+    complete_cmp = [c for c in analytics["compactions"] if c["event"] == "complete"][0]
+    assert complete_cmp["pre_tokens"] == 160000
+    assert complete_cmp["post_tokens"] == 45000
+    assert complete_cmp["tokens_removed"] == 115000
+    assert complete_cmp["messages_removed"] == 32
+    assert complete_cmp["duration_ms"] == 5000
+    assert analytics["context_clears"] == [
+        {
+            "turn": 2,
+            "timestamp": _ts("00:02:20"),
+            "messages_cleared": 40,
+            "has_initial_message": True,
+        }
+    ]
+
+    # Verify rendered Markdown markers & context file
+    ctx_md = (out / digest.DIGEST_CONTEXT_FILE).read_text(encoding="utf-8")
+    assert "- **Profile:** analysis" in ctx_md
+    assert "00-analytics.json" in ctx_md
+    assert "- **Retry streaks:** 2 (max=2)" in ctx_md
+    assert "- **Total nano AIU:** 3,500,000,000" in ctx_md
+
+    turns_md = (out / "01-turns.md").read_text(encoding="utf-8")
+    assert "*Usage: model=`model-alpha`" in turns_md
+    assert "api_ms=2400" in turns_md
+    assert "nano_aiu=1500000000" in turns_md
+    assert "[✗ FAILED 450ms]" in turns_md
+    assert "[✗ FAILED 800ms] [RETRY-STREAK x2]" in turns_md
+    assert "[RECOVERED after 2 failures]" in turns_md
+    assert "`[subagent.started]` `explore`" in turns_md
+    assert "`[subagent.completed]` `explore`" in turns_md
+    assert "`[skill.invoked]` `working-cross-repo`" in turns_md
+    assert "`[compaction.complete]`" in turns_md
+    assert "`[context_cleared]`" in turns_md
+    assert "SECRET_BODY_SHOULD_NOT_BE_DUMPED" not in turns_md
+
+
+def test_unknown_usage_and_duration_remain_none_not_zero(tmp_path: Path) -> None:
+    events = [
+        {"type": "user.message", "timestamp": _ts("00:01:00"), "data": {"content": "hello"}},
+        {
+            "type": "assistant.message",
+            "timestamp": _ts("00:01:01"),
+            "data": {
+                "content": "hi",
+                "toolRequests": [{"name": "view", "toolCallId": "v1", "arguments": {"path": "/a"}}],
+            },
+        },
+        {
+            "type": "assistant.usage",
+            "timestamp": _ts("00:01:01"),
+            "data": {
+                "model": "legacy-model",
+                "inputTokens": 100,
+                "outputTokens": 20,
+                # bool values must be rejected, missing nanoAiu/duration must stay None
+                "cacheReadTokens": True,
+            },
+        },
+        {
+            "type": "tool.execution_complete",
+            "timestamp": _ts("00:01:02"),
+            "data": {"toolCallId": "v1", "success": True, "result": {"content": "ok"}},
+        },
+    ]
+    session_dir = _write_session(tmp_path / "sess", events)
+    res = digest.build_session_digest(session_dir, tmp_path / "out", profile="analysis")
+    assert res.analytics is not None
+    summary = res.analytics["summary"]
+    assert summary["api_ms"] is None
+    assert summary["nano_aiu"] is None
+    assert summary["tool_duration_ms"] is None
+    assert summary["cache_read_tokens"] == 0
+    assert res.analytics["tools"]["view"]["total_duration_ms"] is None
+
+
+def test_cross_turn_retry_streak_and_failed_or_cancelled_subagents(tmp_path: Path) -> None:
+    events = [
+        {"type": "user.message", "timestamp": _ts("00:01:00"), "data": {"content": "t1"}},
+        {
+            "type": "assistant.message",
+            "timestamp": _ts("00:01:01"),
+            "data": {
+                "toolRequests": [
+                    {"name": "powershell", "toolCallId": "p1", "arguments": {"command": "cmd1"}},
+                ],
+            },
+        },
+        {
+            "type": "tool.execution_complete",
+            "timestamp": _ts("00:01:02"),
+            "data": {"toolCallId": "p1", "success": False, "result": "fail1"},
+        },
+        {
+            "type": "subagent.started",
+            "timestamp": _ts("00:01:03"),
+            "data": {
+                "toolCallId": "s-parent",
+                "agentName": "general-purpose",
+                "model": "m1",
+            },
+        },
+        {
+            "type": "subagent.started",
+            "timestamp": _ts("00:01:04"),
+            "data": {
+                "toolCallId": "s-child",
+                "parentToolCallId": "s-parent",
+                "agentName": "explore",
+                "model": "m2",
+            },
+        },
+        {"type": "user.message", "timestamp": _ts("00:02:00"), "data": {"content": "t2"}},
+        {
+            "type": "assistant.message",
+            "timestamp": _ts("00:02:01"),
+            "data": {
+                "toolRequests": [
+                    {"name": "powershell", "toolCallId": "p2", "arguments": {"command": "cmd2"}},
+                    {"name": "powershell", "toolCallId": "p3", "arguments": {"command": "cmd3"}},
+                ],
+            },
+        },
+        {
+            "type": "tool.execution_complete",
+            "timestamp": _ts("00:02:02"),
+            "data": {"toolCallId": "p2", "success": False, "result": "fail2"},
+        },
+        {
+            "type": "tool.execution_complete",
+            "timestamp": _ts("00:02:03"),
+            "data": {"toolCallId": "p3", "success": False, "result": "fail3"},
+        },
+        {
+            "type": "subagent.failed",
+            "timestamp": _ts("00:02:04"),
+            "data": {
+                "toolCallId": "s-child",
+                "parentToolCallId": "s-parent",
+                "agentName": "explore",
+                "error": {"message": "timed out"},
+            },
+        },
+        {
+            "type": "subagent.completed",
+            "timestamp": _ts("00:02:08"),
+            "data": {
+                "toolCallId": "s-parent",
+                "agentName": "general-purpose",
+                "cancelled": True,
+            },
+        },
+    ]
+    session_dir = _write_session(tmp_path / "sess", events)
+    res = digest.build_session_digest(session_dir, tmp_path / "out", profile="analysis")
+    assert res.analytics is not None
+
+    assert res.analytics["retry_streaks"] == [
+        {
+            "tool": "powershell",
+            "length": 3,
+            "start_turn": 1,
+            "end_turn": 2,
+            "recovered": False,
+            "tool_call_ids": ["p1", "p2", "p3"],
+        }
+    ]
+
+    by_id = {s["tool_call_id"]: s for s in res.analytics["subagents"]}
+    assert by_id["s-child"]["parent_tool_call_id"] == "s-parent"
+    assert by_id["s-child"]["status"] == "failed"
+    assert by_id["s-child"]["error"] == "timed out"
+    assert by_id["s-child"]["duration_ms"] == 60_000  # timestamp fallback 01:04 -> 02:04
+    assert by_id["s-parent"]["status"] == "cancelled"
+    assert by_id["s-parent"]["duration_ms"] == 65_000  # timestamp fallback 01:03 -> 02:08
+
+
+def test_analysis_window_respects_since_and_cutoff(tmp_path: Path) -> None:
+    session_dir = _write_session(tmp_path / "sess", _rich_events())
+    res = digest.build_session_digest(
+        session_dir,
+        tmp_path / "out",
+        since=_ts("00:01:30"),
+        cutoff=_ts("00:02:16"),
+        profile="analysis",
+    )
+    assert res.analytics is not None
+    assert res.analytics["summary"]["turns"] == 1
+    assert res.analytics["summary"]["models"] == ["model-beta"]
+    assert res.analytics["summary"]["compactions"] == 1
+    assert res.analytics["summary"]["context_clears"] == 0  # at 00:02:20 > cutoff
+    assert res.analytics["summary"]["wall_ms"] == 15_000  # 00:02:00 -> 00:02:15 (excludes pre-since session.start)
+
+
+def test_interrupted_analysis_write_segments_removes_analytics_and_context(tmp_path: Path) -> None:
+    events = [
+        *_rich_events(),
+        {"type": "user.message", "timestamp": _ts("00:03:00"), "data": {"content": "turn 3"}},
+        {"type": "assistant.message", "timestamp": _ts("00:03:01"), "data": {"content": "reply 3"}},
+    ]
+    session_dir = _write_session(tmp_path / "sess", events)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / digest.DIGEST_CONTEXT_FILE).write_text("stale", encoding="utf-8")
+    (out / digest.DIGEST_ANALYTICS_FILE).write_text("{}", encoding="utf-8")
+
+    def _boom() -> Iterator[dict[str, Any]]:
+        for i, turn in enumerate(turn_stream.TurnStream(session_dir, None, 200, profile="analysis")):
+            if i == 2:
+                raise RuntimeError("boom")
+            yield turn
+
+    with pytest.raises(RuntimeError, match="boom"):
+        digest.write_segments({}, {}, [], _boom(), [], None, out, 1, 200, profile="analysis")
+
+    # Turn 1's segment was closed when turn 2 opened 02-turns.md; open 02-turns.md,
+    # 00-analytics.json, and 00-context.md are removed on interruption.
+    assert not (out / digest.DIGEST_CONTEXT_FILE).exists()
+    assert not (out / digest.DIGEST_ANALYTICS_FILE).exists()
+    assert sorted(p.name for p in out.iterdir()) == ["01-turns.md"]
+
+
+def test_collate_cli_and_nas_analysis_profile_do_not_clobber_log(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    session_dir = _write_session(tmp_path / "sid-analysis", _rich_events())
+
+    # CLI segmented mode (--output-dir)
+    out = tmp_path / "cli-out"
+    collate.main([str(session_dir), "--output-dir", str(out), "--profile", "analysis"])
+    stdout = capsys.readouterr().out
+    assert "00-analytics.json" in stdout
+    assert (out / "00-analytics.json").exists()
+    assert (out / "00-context.md").exists()
+
+    # CLI single-file stdout mode
+    collate.main([str(session_dir), "--profile", "analysis"])
+    single_out = capsys.readouterr().out
+    assert "- **Profile:** analysis" in single_out
+    assert "[✗ FAILED 450ms]" in single_out
+    assert "nano_aiu=1500000000" in single_out
+
+    # NAS mode: log writes full/, analysis writes full--analysis/ without clobbering full/
+    nas = tmp_path / "nas"
+    _, log_dir = collate.write_to_nas(
+        session_dir, "sid-analysis", "box", nas, None, 200, 80_000, backfill=False,
+    )
+    _, analysis_dir = collate.write_to_nas(
+        session_dir, "sid-analysis", "box", nas, None, 200, 80_000, backfill=False, profile="analysis",
+    )
+    assert log_dir.name == "full"
+    assert analysis_dir.name == "full--analysis"
+    assert not (log_dir / "00-analytics.json").exists()
+    assert (analysis_dir / "00-analytics.json").exists()
+    assert 'profile: "analysis"' in (analysis_dir / "manifest.yaml").read_text(encoding="utf-8")
+    assert "profile:" not in (log_dir / "manifest.yaml").read_text(encoding="utf-8")
+
+
+def test_secret_redaction_in_analysis_error_and_sidecar(tmp_path: Path) -> None:
+    fake_tok = "ghp_" + "A" * 36
+    events = [
+        {"type": "user.message", "timestamp": _ts("00:01:00"), "data": {"content": "run"}},
+        {
+            "type": "assistant.message",
+            "timestamp": _ts("00:01:01"),
+            "data": {
+                "toolRequests": [
+                    {"name": "powershell", "toolCallId": "c1", "arguments": {"command": "echo ok"}},
+                ],
+            },
+        },
+        {
+            "type": "tool.execution_complete",
+            "timestamp": _ts("00:01:02"),
+            "data": {
+                "toolCallId": "c1",
+                "success": False,
+                "result": {"content": f"leak {fake_tok}"},
+                "error": {"message": f"bad token {fake_tok}"},
+            },
+        },
+    ]
+    session_dir = _write_session(tmp_path / "sess", events)
+    out = tmp_path / "out"
+    digest.build_session_digest(session_dir, out, profile="analysis")
+    assert fake_tok not in (out / "00-analytics.json").read_text(encoding="utf-8")
+    assert fake_tok not in (out / "01-turns.md").read_text(encoding="utf-8")

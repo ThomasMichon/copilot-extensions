@@ -14,11 +14,15 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterator
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from agent_logger.journal_chain import iter_session_history
 from agent_logger.secret_patterns import redact
+
+DEFAULT_PROFILE = "log"
+VALID_PROFILES = ("log", "analysis")
 
 # Event types to skip entirely — no useful log content
 SKIP_EVENT_TYPES = {
@@ -30,6 +34,298 @@ SKIP_EVENT_TYPES = {
 SKIP_TOOL_NAMES = {
     "report_intent",
 }
+
+_ANALYSIS_MARKER_TYPES = frozenset({
+    "skill.invoked",
+    "instruction.update",
+    "session.compaction_start",
+    "session.compaction_complete",
+    "session.context_cleared",
+})
+
+_SUBAGENT_EVENT_TYPES = frozenset({
+    "subagent.started",
+    "subagent.completed",
+    "subagent.failed",
+})
+
+
+def validate_profile(profile: str) -> str:
+    """Validate and return a digest profile name."""
+    if profile not in VALID_PROFILES:
+        valid = ", ".join(VALID_PROFILES)
+        raise ValueError(f"Unknown digest profile {profile!r}; expected one of: {valid}")
+    return profile
+
+
+def _int_or_none(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value
+    return None
+
+
+def _ms_or_none(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, float):
+        return int(round(value)) if value >= 0 else None
+    return None
+
+
+def _parse_iso_ms(ts: str | None) -> float | None:
+    if not ts:
+        return None
+    try:
+        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        return dt.timestamp() * 1000.0
+    except Exception:
+        return None
+
+
+def _duration_ms(start_ts: str | None, end_ts: str | None) -> int | None:
+    start_ms = _parse_iso_ms(start_ts)
+    end_ms = _parse_iso_ms(end_ts)
+    if start_ms is None or end_ms is None or end_ms < start_ms:
+        return None
+    return int(round(end_ms - start_ms))
+
+
+def _extract_usage_record(evt_type: str, data: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract normalized usage fields from ``session.usage_record`` or ``assistant.usage``."""
+    raw = data.get("usage") if evt_type == "session.usage_record" else data
+    if not isinstance(raw, dict):
+        return None
+
+    model = raw.get("model")
+    model_str = model if isinstance(model, str) and model else None
+    api_call_id = raw.get("apiCallId") or raw.get("providerCallId")
+    api_call_id_str = api_call_id if isinstance(api_call_id, str) and api_call_id else None
+
+    duration_raw = raw.get("duration")
+    if duration_raw is None:
+        duration_raw = raw.get("durationMs")
+    if duration_raw is None:
+        duration_raw = raw.get("apiMs")
+
+    meter = raw.get("copilotUsage")
+    nano_raw = meter.get("totalNanoAiu") if isinstance(meter, dict) else None
+    if nano_raw is None:
+        nano_raw = raw.get("totalNanoAiu")
+    if nano_raw is None:
+        nano_raw = raw.get("nanoAiu")
+
+    parent_tc = raw.get("parentToolCallId")
+    agent_id = raw.get("agentId")
+
+    return {
+        "model": model_str,
+        "api_call_id": api_call_id_str,
+        "parent_tool_call_id": parent_tc if isinstance(parent_tc, str) and parent_tc else None,
+        "agent_id": agent_id if isinstance(agent_id, str) and agent_id else None,
+        "input_tokens": _int_or_none(raw.get("inputTokens")),
+        "output_tokens": _int_or_none(raw.get("outputTokens")),
+        "cache_read_tokens": _int_or_none(raw.get("cacheReadTokens")),
+        "cache_write_tokens": _int_or_none(raw.get("cacheWriteTokens")),
+        "reasoning_tokens": _int_or_none(raw.get("reasoningTokens")),
+        "api_ms": _ms_or_none(duration_raw),
+        "nano_aiu": _int_or_none(nano_raw),
+    }
+
+
+def _empty_usage_bucket() -> dict[str, Any]:
+    return {
+        "api_calls": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_tokens": 0,
+        "cache_write_tokens": 0,
+        "reasoning_tokens": 0,
+        "api_ms": None,
+        "nano_aiu": None,
+    }
+
+
+def _add_to_usage_bucket(bucket: dict[str, Any], rec: dict[str, Any]) -> None:
+    bucket["api_calls"] += 1
+    for field in (
+        "input_tokens",
+        "output_tokens",
+        "cache_read_tokens",
+        "cache_write_tokens",
+        "reasoning_tokens",
+    ):
+        val = rec.get(field)
+        if val is not None:
+            bucket[field] += val
+    api_ms = rec.get("api_ms")
+    if api_ms is not None:
+        bucket["api_ms"] = (bucket["api_ms"] or 0) + api_ms
+    nano_aiu = rec.get("nano_aiu")
+    if nano_aiu is not None:
+        bucket["nano_aiu"] = (bucket["nano_aiu"] or 0) + nano_aiu
+
+
+def _new_turn_usage() -> dict[str, Any]:
+    bucket = _empty_usage_bucket()
+    bucket["models"] = []
+    bucket["by_model"] = {}
+    return bucket
+
+
+def _attach_usage(turn: dict[str, Any], rec: dict[str, Any]) -> None:
+    usage = turn.get("usage")
+    if usage is None:
+        usage = _new_turn_usage()
+        turn["usage"] = usage
+    _add_to_usage_bucket(usage, rec)
+    model = rec.get("model")
+    if model:
+        if model not in usage["models"]:
+            usage["models"].append(model)
+        by_model = usage["by_model"]
+        if model not in by_model:
+            by_model[model] = _empty_usage_bucket()
+        _add_to_usage_bucket(by_model[model], rec)
+
+
+def _extract_tool_duration_ms(
+    data: dict[str, Any],
+    start_ts: str | None,
+    end_ts: str | None,
+) -> int | None:
+    explicit = _ms_or_none(data.get("durationMs"))
+    if explicit is not None:
+        return explicit
+    from_ts = _duration_ms(start_ts, end_ts)
+    if from_ts is not None:
+        return from_ts
+    telemetry = data.get("toolTelemetry")
+    metrics = telemetry.get("metrics") if isinstance(telemetry, dict) else None
+    if isinstance(metrics, dict):
+        ms = _ms_or_none(metrics.get("durationMs"))
+        if ms is not None:
+            return ms
+        for sec_key in ("duration_seconds", "elapsed_seconds"):
+            sec = metrics.get(sec_key)
+            if not isinstance(sec, bool) and isinstance(sec, (int, float)) and sec >= 0:
+                return int(round(sec * 1000.0))
+    return None
+
+
+def _extract_tool_error(data: dict[str, Any], max_len: int) -> str | None:
+    err = data.get("error")
+    if err is None:
+        return None
+    if isinstance(err, dict):
+        msg = err.get("message") or err.get("code") or json.dumps(err, default=str)
+        text = str(msg)
+    else:
+        text = str(err)
+    text = text.strip()
+    if not text:
+        return None
+    return truncate(redact(text), max_len)
+
+
+def _extract_subagent_event(
+    evt_type: str,
+    data: dict[str, Any],
+    timestamp: str,
+) -> dict[str, Any]:
+    parent_tc = data.get("parentToolCallId")
+    base: dict[str, Any] = {
+        "event": evt_type.split(".", 1)[1],
+        "timestamp": timestamp,
+        "tool_call_id": str(data.get("toolCallId", "") or ""),
+        "parent_tool_call_id": parent_tc if isinstance(parent_tc, str) and parent_tc else None,
+        "agent_name": str(data.get("agentName", "") or ""),
+        "agent_display_name": str(data.get("agentDisplayName", "") or ""),
+        "model": data.get("model") if isinstance(data.get("model"), str) and data.get("model") else None,
+    }
+    if evt_type == "subagent.started":
+        base["agent_type"] = str(data.get("agentType", "") or "")
+        exec_mode = data.get("executionMode")
+        base["execution_mode"] = exec_mode if isinstance(exec_mode, str) and exec_mode else None
+    elif evt_type == "subagent.completed":
+        base["duration_ms"] = _ms_or_none(data.get("durationMs"))
+        base["total_tokens"] = _int_or_none(data.get("totalTokens"))
+        base["total_tool_calls"] = _int_or_none(data.get("totalToolCalls"))
+        base["cancelled"] = bool(data.get("cancelled", False))
+    elif evt_type == "subagent.failed":
+        base["duration_ms"] = _ms_or_none(data.get("durationMs"))
+        base["error"] = _extract_tool_error(data, 200)
+    return base
+
+
+def _extract_marker_event(
+    evt_type: str,
+    data: dict[str, Any],
+    timestamp: str,
+) -> dict[str, Any]:
+    if evt_type == "skill.invoked":
+        return {
+            "type": evt_type,
+            "timestamp": timestamp,
+            "name": str(data.get("name", "") or ""),
+            "plugin_name": data.get("pluginName") or None,
+            "source": data.get("source") or None,
+            "trigger": data.get("trigger") or None,
+            "model": data.get("model") or None,
+        }
+    if evt_type == "instruction.update":
+        content = data.get("content", "")
+        return {
+            "type": evt_type,
+            "timestamp": timestamp,
+            "name": data.get("name") or None,
+            "authority": data.get("authority") or None,
+            "boundary": data.get("boundary") or None,
+            "lifetime": data.get("lifetime") or None,
+            "content_chars": len(content) if isinstance(content, str) else 0,
+        }
+    if evt_type == "session.compaction_start":
+        return {
+            "type": evt_type,
+            "timestamp": timestamp,
+            "attempt_id": data.get("compactionAttemptId") or None,
+            "trigger": data.get("trigger") or None,
+            "model": data.get("model") or None,
+            "current_tokens": _int_or_none(data.get("currentTokens")),
+            "token_limit": _int_or_none(data.get("tokenLimit")),
+        }
+    if evt_type == "session.compaction_complete":
+        metrics = data.get("attemptMetrics")
+        dur_raw = (
+            metrics.get("durationMs")
+            if isinstance(metrics, dict) and metrics.get("durationMs") is not None
+            else data.get("durationMs")
+        )
+        return {
+            "type": evt_type,
+            "timestamp": timestamp,
+            "attempt_id": data.get("compactionAttemptId") or None,
+            "success": data.get("success") if isinstance(data.get("success"), bool) else None,
+            "outcome": data.get("outcome") or None,
+            "trigger": data.get("trigger") or None,
+            "pre_tokens": _int_or_none(data.get("preCompactionTokens")),
+            "post_tokens": _int_or_none(data.get("postCompactionTokens")),
+            "tokens_removed": _int_or_none(data.get("tokensRemoved")),
+            "messages_removed": _int_or_none(data.get("messagesRemoved")),
+            "token_limit": _int_or_none(data.get("tokenLimit")),
+            "checkpoint_number": _int_or_none(data.get("checkpointNumber")),
+            "duration_ms": _ms_or_none(dur_raw),
+        }
+    # session.context_cleared
+    return {
+        "type": evt_type,
+        "timestamp": timestamp,
+        "messages_cleared": _int_or_none(data.get("messagesCleared")),
+        "has_initial_message": bool(data.get("initialMessage")),
+    }
 
 
 def truncate(text: str, limit: int) -> str:
@@ -72,20 +368,46 @@ class TurnStream:
         cutoff: str | None,
         max_tool_output: int,
         since: str | None = None,
+        *,
+        profile: str = DEFAULT_PROFILE,
     ) -> None:
         self.events_file = session_dir / "events.jsonl"
         self.cutoff = cutoff
         self.max_tool_output = max_tool_output
         self.since = since
+        self.profile = validate_profile(profile)
         self.session_start: dict[str, Any] = {}
+        self.pre_turn_markers: list[dict[str, Any]] = []
+        self.pre_turn_subagents: list[dict[str, Any]] = []
+        self.pre_turn_usage: dict[str, Any] | None = None
+        self.first_timestamp: str | None = None
+        self.last_timestamp: str | None = None
         self.turn_count = 0
 
     def __iter__(self) -> Iterator[dict[str, Any]]:
         self.session_start.clear()
+        self.pre_turn_markers.clear()
+        self.pre_turn_subagents.clear()
+        self.pre_turn_usage = None
+        self.first_timestamp = None
+        self.last_timestamp = None
         self.turn_count = 0
         for turn in self._turns():
             self.turn_count += 1
             yield turn
+
+    def _new_turn(self, user_message: str, timestamp: str) -> dict[str, Any]:
+        turn: dict[str, Any] = {
+            "user_message": user_message,
+            "timestamp": timestamp,
+            "assistant_messages": [],
+            "tool_calls": [],
+        }
+        if self.profile == "analysis":
+            turn["usage"] = None
+            turn["subagents"] = []
+            turn["markers"] = []
+        return turn
 
     def _turns(self) -> Iterator[dict[str, Any]]:
         if not self.events_file.exists():
@@ -94,7 +416,12 @@ class TurnStream:
         since = self.since
         cutoff = self.cutoff
         max_tool_output = self.max_tool_output
+        analysis = self.profile == "analysis"
         current_turn: dict[str, Any] | None = None
+        tool_starts: dict[str, str] = {}
+        turn_seen_api_calls: set[str] = set()
+        last_fail_tool: str | None = None
+        fail_streak = 0
 
         for line in iter_session_history(self.events_file.parent):
             line = line.strip()
@@ -107,52 +434,55 @@ class TurnStream:
 
             evt_type = evt.get("type", "")
             data = evt.get("data", {})
+            if not isinstance(data, dict):
+                data = {}
             timestamp = evt.get("timestamp", "")
 
             # Time window checks
-            if since and timestamp and timestamp < since:
+            before_since = bool(since and timestamp and timestamp < since)
+            if before_since:
                 # Still parse session.start for metadata even if before window
                 if evt_type != "session.start":
                     continue
             if cutoff and timestamp and timestamp > cutoff:
                 break
 
+            if analysis and timestamp and not before_since:
+                if self.first_timestamp is None:
+                    self.first_timestamp = timestamp
+                self.last_timestamp = timestamp
+
             if evt_type in SKIP_EVENT_TYPES:
                 continue
 
             if evt_type == "session.start":
                 self.session_start.clear()
+                ctx = data.get("context", {})
+                if not isinstance(ctx, dict):
+                    ctx = {}
                 self.session_start.update({
                     "session_id": data.get("sessionId", ""),
                     "version": data.get("copilotVersion", ""),
                     "start_time": data.get("startTime", ""),
-                    "cwd": data.get("context", {}).get("cwd", ""),
-                    "git_root": data.get("context", {}).get("gitRoot", ""),
-                    "branch": data.get("context", {}).get("branch", ""),
-                    "head_commit": data.get("context", {}).get("headCommit", ""),
+                    "cwd": ctx.get("cwd", ""),
+                    "git_root": ctx.get("gitRoot", ""),
+                    "branch": ctx.get("branch", ""),
+                    "head_commit": ctx.get("headCommit", ""),
                 })
 
             elif evt_type == "user.message":
                 # A new turn starts; the previous one can no longer change.
                 if current_turn is not None:
                     yield current_turn
+                turn_seen_api_calls.clear()
                 content = data.get("content", "")
                 content = strip_system_tags(content)
-                current_turn = {
-                    "user_message": redact(content),
-                    "timestamp": timestamp,
-                    "assistant_messages": [],
-                    "tool_calls": [],
-                }
+                current_turn = self._new_turn(redact(content), timestamp)
 
             elif evt_type == "assistant.turn_start":
                 if current_turn is None:
-                    current_turn = {
-                        "user_message": "",
-                        "timestamp": timestamp,
-                        "assistant_messages": [],
-                        "tool_calls": [],
-                    }
+                    turn_seen_api_calls.clear()
+                    current_turn = self._new_turn("", timestamp)
 
             elif evt_type == "assistant.message":
                 if current_turn is None:
@@ -179,18 +509,27 @@ class TurnStream:
                     tool_call_id = tr.get("toolCallId", "")
                     # Summarize args — keep small ones, truncate large
                     args_summary = _summarize_tool_args(tool_name, args)
-                    current_turn["tool_calls"].append({
+                    tc: dict[str, Any] = {
                         "id": tool_call_id,
                         "tool": tool_name,
                         "args": args_summary,
                         "result": None,  # filled by execution_complete
                         "success": None,
-                    })
+                    }
+                    if analysis:
+                        tc["duration_ms"] = None
+                    current_turn["tool_calls"].append(tc)
+
+            elif analysis and evt_type == "tool.execution_start":
+                call_id = data.get("toolCallId", "")
+                if isinstance(call_id, str) and call_id and timestamp:
+                    tool_starts[call_id] = timestamp
 
             elif evt_type == "tool.execution_complete":
+                call_id = data.get("toolCallId", "")
+                start_ts = tool_starts.pop(call_id, None) if analysis else None
                 if current_turn is None:
                     continue
-                call_id = data.get("toolCallId", "")
                 success = data.get("success", True)
                 result = data.get("result", {})
                 result_content = (
@@ -205,7 +544,65 @@ class TurnStream:
                             redact(str(result_content)),
                             max_tool_output,
                         )
+                        if analysis:
+                            tc["duration_ms"] = _extract_tool_duration_ms(
+                                data, start_ts, timestamp,
+                            )
+                            if success is False:
+                                err_text = _extract_tool_error(data, max_tool_output)
+                                if err_text is not None:
+                                    tc["error"] = err_text
+                                tool_name = tc["tool"]
+                                if last_fail_tool == tool_name:
+                                    fail_streak += 1
+                                else:
+                                    last_fail_tool = tool_name
+                                    fail_streak = 1
+                                if fail_streak >= 2:
+                                    tc["retry_streak"] = fail_streak
+                            else:
+                                if last_fail_tool == tc["tool"] and fail_streak >= 2:
+                                    tc["recovered_after_failures"] = fail_streak
+                                last_fail_tool = None
+                                fail_streak = 0
                         break
+
+            elif analysis and evt_type in ("session.usage_record", "assistant.usage"):
+                rec = _extract_usage_record(evt_type, data)
+                if rec is not None:
+                    api_call_id = rec.get("api_call_id")
+                    if api_call_id and api_call_id in turn_seen_api_calls:
+                        continue
+                    if api_call_id:
+                        turn_seen_api_calls.add(api_call_id)
+                    if current_turn is not None:
+                        _attach_usage(current_turn, rec)
+                    else:
+                        if self.pre_turn_usage is None:
+                            self.pre_turn_usage = _new_turn_usage()
+                        _add_to_usage_bucket(self.pre_turn_usage, rec)
+                        model = rec.get("model")
+                        if model:
+                            if model not in self.pre_turn_usage["models"]:
+                                self.pre_turn_usage["models"].append(model)
+                            by_model = self.pre_turn_usage["by_model"]
+                            if model not in by_model:
+                                by_model[model] = _empty_usage_bucket()
+                            _add_to_usage_bucket(by_model[model], rec)
+
+            elif analysis and evt_type in _SUBAGENT_EVENT_TYPES:
+                entry = _extract_subagent_event(evt_type, data, timestamp)
+                if current_turn is not None:
+                    current_turn["subagents"].append(entry)
+                else:
+                    self.pre_turn_subagents.append(entry)
+
+            elif analysis and evt_type in _ANALYSIS_MARKER_TYPES:
+                marker = _extract_marker_event(evt_type, data, timestamp)
+                if current_turn is not None:
+                    current_turn["markers"].append(marker)
+                else:
+                    self.pre_turn_markers.append(marker)
 
         if current_turn is not None:
             yield current_turn
@@ -216,6 +613,8 @@ def parse_events(
     cutoff: str | None,
     max_tool_output: int,
     since: str | None = None,
+    *,
+    profile: str = DEFAULT_PROFILE,
 ) -> dict[str, Any]:
     """Parse events.jsonl into structured sections.
 
@@ -226,7 +625,7 @@ def parse_events(
     This materializes every turn; prefer iterating a :class:`TurnStream`
     directly when the turns can be consumed one at a time.
     """
-    stream = TurnStream(session_dir, cutoff, max_tool_output, since=since)
+    stream = TurnStream(session_dir, cutoff, max_tool_output, since=since, profile=profile)
     turns = list(stream)
     return {
         "session_start": stream.session_start,
