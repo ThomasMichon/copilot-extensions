@@ -16,7 +16,7 @@ from urllib.parse import unquote, urlsplit
 
 from agent_procutil._daemon_instance_owner import private_temp_dir
 
-from . import harness_state, registered_suite, runtime_source_repository, source_config
+from . import footprint_migration_receipt, harness_state, registered_suite, runtime_source_repository, source_config
 from .config_write_lock import config_write_lock, retained_sidecar_lock
 from .footprint_migration_copy import write_private
 from .git_routing import checkout_environment
@@ -42,24 +42,70 @@ def _github(value: str) -> tuple[str, str]:
     return parts[1], "https://github.com/" + "/".join(parts)
 
 
+def _azure_repos_parts(host: str, parts: list[str]) -> tuple[list[str], str] | None:
+    """Return (prefix_segments, repo_segment) for a supported Azure Repos path."""
+    if host == "dev.azure.com":
+        git_index = 2
+    elif re.fullmatch(r"[a-z0-9-]+\.visualstudio\.com", host):
+        if len(parts) >= 4 and parts[0] == "DefaultCollection" and parts[2] == "_git":
+            git_index = 2
+        else:
+            git_index = 1
+    else:
+        return None
+    if len(parts) <= git_index + 1 or parts[git_index] != "_git":
+        return None
+    tail = parts[git_index + 1:]
+    if len(tail) == 1:
+        return parts[:git_index], tail[0]
+    if len(tail) == 2 and tail[0] == "_optimized":
+        return parts[:git_index], tail[1]
+    return None
+
+
 def repository_remote(value: str) -> tuple[str, str]:
     """GitHub shorthand or a provider-qualified Azure Repos HTTPS clone URL."""
     if "://" not in value or value.startswith("https://github.com/"):
         return _github(value)
     parsed = urlsplit(value)
     host = parsed.hostname or ""
-    parts = parsed.path.lstrip("/").split("/")
-    azure = ((host == "dev.azure.com" and len(parts) == 4) or
-             (re.fullmatch(r"[a-z0-9-]+\.visualstudio\.com", host) and len(parts) == 3))
+    parts = parsed.path.removeprefix("/").split("/")
+    azure = _azure_repos_parts(host, parts)
     if (parsed.scheme != "https" or parsed.netloc != host or parsed.query or parsed.fragment
-            or not azure or parts[-2] != "_git"):
+            or azure is None):
         raise ValueError("Expected a GitHub or Azure Repos HTTPS clone URL; use a local checkout for other hosts")
-    if not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._ -]*", unquote(p)) for p in (*parts[:-2], parts[-1])):
+    prefix, repo_segment = azure
+    if not all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._ -]*", unquote(p)) for p in (*prefix, repo_segment)):
         raise ValueError("Invalid Azure Repos path")
-    name = unquote(parts[-1]).removesuffix(".git")
+    name = unquote(repo_segment).removesuffix(".git")
     if not _NAME.fullmatch(name):
         raise ValueError("Repository name is not a supported registration label")
     return name, value
+
+
+def _is_other_host_remote(value: str) -> bool:
+    """True when *value* is a non-credential-bearing remote outside GitHub/Azure Repos HTTPS."""
+    if not isinstance(value, str) or not value or any(ch.isspace() or ord(ch) < 32 for ch in value):
+        return False
+    if "://" in value:
+        parsed = urlsplit(value)
+        host = (parsed.hostname or "").casefold()
+        if not host or parsed.password is not None or parsed.query or parsed.fragment or not parsed.path.strip("/"):
+            return False
+        if parsed.username is not None and parsed.scheme != "ssh":
+            return False
+        if parsed.scheme == "ssh":
+            return True
+        if host in {"github.com", "dev.azure.com"} or host.endswith(".visualstudio.com"):
+            return False
+        return parsed.scheme in {"https", "http", "git"}
+    scp = re.fullmatch(
+        r"(?:(?P<user>[^:@/\s]+)@)?(?P<host>\[[0-9A-Fa-f:]+\]|[A-Za-z0-9][A-Za-z0-9._-]*):(?P<path>[^\\?#\s]+)",
+        value,
+    )
+    if scp is not None:
+        return scp.group("user") is not None or len(scp.group("host")) > 1
+    return False
 
 
 def _anchor(path: Path) -> Path:
@@ -88,6 +134,10 @@ def _refresh_clean(checkout: Path) -> bool:
             and isinstance(marker.get("marketplaces"), dict) and isinstance(marker.get("enabledPlugins"), dict))
 
 
+class DirtyCheckoutError(ValueError):
+    """Raised when an existing checkout has uncommitted changes that block refresh."""
+
+
 def acquire_checkout(srcroot: Path, checkout: Path, remote: str) -> Path:
     """Clone without executing repository hooks, or fast-forward a matching clean anchor."""
     runtime_source_repository._ordinary(srcroot)
@@ -103,7 +153,7 @@ def acquire_checkout(srcroot: Path, checkout: Path, remote: str) -> Path:
         if repository_remote(actual)[1].casefold() != remote.casefold():
             raise ValueError("Existing checkout has a different origin")
         if not _refresh_clean(checkout):
-            raise ValueError("Refusing to update a dirty checkout")
+            raise DirtyCheckoutError(f"Refusing to update a dirty checkout: {checkout}")
         branch = _git(checkout, "symbolic-ref", "--short", "HEAD")
         upstream = _git(checkout, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}")
         if upstream != f"origin/{branch}":
@@ -434,7 +484,59 @@ def first_registration(root: Path, srcroot: Path, repository: str) -> Path:
     return registered_suite.registrations(root)[1][name]
 
 
+def reconcile_migrated_receipt(root: Path, srcroot: Path) -> bool:
+    """Backfill registry/footprint.json for a valid pre-receipt migrated new-footprint registry."""
+    if not root.is_absolute():
+        raise ValueError("Footprint root must be absolute")
+    runtime_source_repository._ordinary(root)
+    registry = root / "registry"
+    runtime_source_repository._ordinary(registry)
+    receipt = registry / "footprint.json"
+    if not registry.is_dir() or receipt.exists() or receipt.is_symlink():
+        return False
+    projects_path = registry / "projects.yaml"
+    if not (projects_path.exists() or projects_path.is_symlink()):
+        return False
+    if not srcroot.is_absolute():
+        raise ValueError("Source root must be absolute")
+    runtime_source_repository._ordinary(srcroot)
+    with _registry_publication_lock(root, registry), config_write_lock(registry / "repos.yaml"):
+        if receipt.exists() or receipt.is_symlink():
+            return False
+        projects_doc, existing_projects, repos_doc, existing_repos = _read_migrated_state(registry)
+        if not existing_projects:
+            return False
+        config_path = registry / "config.yaml"
+        config_doc = (
+            _load_existing_yaml(config_path)
+            if (config_path.exists() or config_path.is_symlink())
+            else {}
+        )
+        default, ambiguous = footprint_migration_receipt._select_default_project(
+            projects_doc, existing_projects, existing_repos, config_doc,
+        )
+        if default is None:
+            choices = ", ".join(ambiguous) if ambiguous else "none"
+            raise ValueError(
+                f"Migrated registry has ambiguous default project ({choices}) and no footprint.json; "
+                "pass --repo to select the default harness"
+            )
+        prospective_projects = {**projects_doc, "projects": existing_projects}
+        prospective_repos = {**repos_doc, "repos": existing_repos}
+        _validate_prospective_anchors(registry, prospective_projects, prospective_repos)
+        receipt_doc: dict[str, object] = {
+            "schema": "copilot-extensions.suite-footprint",
+            "version": 1,
+            "root": str(root),
+            "default_project": default,
+            "srcroot": str(srcroot),
+        }
+        write_private(receipt, (json.dumps(receipt_doc) + "\n").encode("utf-8"))
+        return True
+
+
 def refresh_registrations(root: Path, srcroot: Path, repository: str | None) -> Path:
+    reconcile_migrated_receipt(root, srcroot)
     default, anchors = registered_suite.registrations(root)
     rows = harness_state.repos_registry(
         strict=True, input_roots=harness_state.ProfileInputRoots(root / "registry", {}),
@@ -447,7 +549,31 @@ def refresh_registrations(root: Path, srcroot: Path, repository: str | None) -> 
         entry = rows.get(name)
         remote = entry.get("remote") if isinstance(entry, dict) else None
         if remote:
-            acquire_checkout(srcroot, anchor, repository_remote(remote)[1])
+            if _is_other_host_remote(remote):
+                _anchor(anchor)
+                continue
+            try:
+                acquire_checkout(srcroot, anchor, repository_remote(remote)[1])
+            except (DirtyCheckoutError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+                if name == default:
+                    raise
+                if isinstance(exc, DirtyCheckoutError):
+                    print(
+                        f"WARNING: skipping refresh of dirty secondary anchor {name}: {anchor}",
+                        file=sys.stderr,
+                    )
+                elif isinstance(exc, subprocess.TimeoutExpired):
+                    print(
+                        f"WARNING: skipping refresh of secondary anchor {name} "
+                        f"(timed out after {exc.timeout:g}s): {anchor}",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        f"WARNING: skipping refresh of secondary anchor {name} "
+                        f"(git exited {exc.returncode}): {anchor}",
+                        file=sys.stderr,
+                    )
     return anchors[default]
 
 
@@ -461,6 +587,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.repo:
         anchor = first_registration(args.root, args.srcroot, args.repo)
     elif (args.root / "registry").exists():
+        reconcile_migrated_receipt(args.root, args.srcroot)
         default, anchors = registered_suite.registrations(args.root)
         anchor = anchors[default]
     selection = runtime_source_repository.read(anchor, default_repository=source_config.DEFAULT_REPO)

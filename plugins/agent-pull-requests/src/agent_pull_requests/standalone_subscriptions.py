@@ -201,6 +201,59 @@ def ensure_subscription_for_verb(
     return local_resp
 
 
+def notify_master_refresh_hint(
+    repo: str,
+    number: int,
+    *,
+    config: ResolvedRepoConfig,
+    state_root: Path | None = None,
+    master_config: str | Path | None = None,
+    master_client: Any = None,
+    timeout_seconds: float = 3.0,
+) -> bool:
+    """Best-effort post-write refresh-hint to a covering federated master.
+
+    Never raises or obscures an already-confirmed PR write. Returns True iff the
+    configured master covers the exact ``(repo, protocol, api_base)`` binding,
+    advertises ``agent-pull-requests.refresh-hint/v1``, and accepted the hint.
+    """
+    if type(number) is not int or number < 1:
+        return False
+    from .master_cli import _master_binding_matches, resolve_client
+    from .master_federation import MasterUnavailableError
+
+    root = resolve_state_root(explicit=state_root)
+    if master_client is not None:
+        client = master_client
+    else:
+        try:
+            client = resolve_client(explicit=master_config, state_root=root)
+        except (ValueError, OSError):
+            return False
+    if client is None:
+        return False
+    try:
+        norm_api = _normalize_api_base(config.api_base)
+        scoped = client.for_repo(repo) if hasattr(client, "for_repo") else client
+        mono = getattr(scoped, "_monotonic", None)
+        now_mono = float(mono()) if callable(mono) else __import__("time").monotonic()
+        deadline = now_mono + max(0.5, float(timeout_seconds))
+        if not _master_binding_matches(
+            scoped, repo, config.protocol, norm_api, deadline_override=deadline,
+        ):
+            return False
+        target = scoped.resolve_target(repo, deadline_override=deadline)
+        if target is None:
+            return False
+        binding = scoped._binding(target, deadline_override=deadline)
+        if not getattr(binding, "refresh_hint_supported", False):
+            return False
+        scoped.refresh_hint(target, number, deadline_override=deadline)
+        return True
+    except (MasterUnavailableError, ValueError, OSError):
+        return False
+
+
 def enroll_for_read(
     repo: str,
     number: int | None,

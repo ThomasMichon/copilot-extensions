@@ -437,6 +437,216 @@ def test_docker_failure_still_raises_with_docker_fleets(fake: SimpleNamespace, n
         lifecycle.list_containers(config)
 
 
+def _recorded_runs(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str]]:
+    """Record which public owned runner each protocol call uses, answering in-process."""
+    from agent_procutil import owned_process
+
+    calls: list[tuple[str, str]] = []
+    member = {"name": "example-1", "id": "a" * 12, "fleet": "example", "state": "running"}
+
+    def answer(argv: list[str]) -> subprocess.CompletedProcess[str]:
+        body = {"protocolVersion": 1, "ok": True, "member": member,
+                "members": [member], "exitCode": 0}
+        return subprocess.CompletedProcess(argv, 0, json.dumps(body), "")
+
+    def installation_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        # The JSON request still reaches the driver as bounded stdin.
+        payload = json.loads(cast(str, kwargs["input_text"]))
+        assert (payload.get("member") or payload)["name"] == "example-1"
+        calls.append((argv[-2], "installation"))
+        return answer(argv)
+
+    def strict_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append((argv[-2], "strict"))
+        return answer(argv)
+
+    monkeypatch.setattr(owned_process, "run_installation_owned", installation_run)
+    monkeypatch.setattr(owned_process, "run_caller_owned", strict_run)
+    return calls
+
+
+@pytest.mark.parametrize("owns_relay", [True, False])
+def test_relay_owning_driver_lifecycle_verbs_allow_daemon_breakaway(
+    monkeypatch: pytest.MonkeyPatch, owns_relay: bool,
+) -> None:
+    calls = _recorded_runs(monkeypatch)
+    driver = ExternalDriver(
+        external_driver.DriverSpec("example-driver", ("example-driver",), "PATH"),
+        "example", driver_fleet(),
+    )
+    driver._capabilities = runtime_drivers.DriverCapabilities(
+        owns_relay=owns_relay, ssh_transport=False,
+    )
+    driver.provision(name="example-1", workspace_folder="/workspaces/example", exec_user="vscode")
+    driver.start("example-1")
+    driver.list_members()
+    driver.lookup_member("example-1", timeout=5.0)
+    driver.stop("example-1")
+    driver.exec("example-1", ["true"])
+    # Only relay-owning lifecycle verbs may let detached host daemons break away.
+    route = "installation" if owns_relay else "strict"
+    assert calls == [
+        ("provision", route), ("start", route), ("list", "strict"),
+        ("inspect", "strict"), ("stop", "strict"), ("exec", "strict"),
+    ]
+
+
+@pytest.mark.parametrize("verb", ["provision", "start"])
+def test_capabilities_failure_propagates_from_lifecycle_verbs(
+    fake: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, verb: str,
+) -> None:
+    monkeypatch.setenv("FAKE_DRIVER_FAIL", "capabilities:unsupported")
+    driver = runtime_drivers.driver_for_fleet(driver_config(), "example", driver_fleet())
+    assert isinstance(driver, ExternalDriver)
+    with pytest.raises(DriverError) as raised:
+        if verb == "provision":
+            driver.provision(name="example-1", workspace_folder="/w", exec_user="vscode")
+        else:
+            driver.start("example-1")
+    assert (raised.value.verb, raised.value.code) == ("capabilities", "unsupported")
+    assert [c["verb"] for c in fake.state()["calls"]] == ["capabilities"]
+
+
+def _set_member_fields(fake: SimpleNamespace, **fields: object) -> int:
+    """Overwrite fake member fields; return the current call count."""
+    path = fake.root / "state.json"
+    state = json.loads(path.read_text())
+    state["members"]["example-1"].update(fields)
+    path.write_text(json.dumps(state))
+    return len(state["calls"])
+
+
+def _verbs_since(fake: SimpleNamespace, before: int) -> list[str]:
+    calls = cast(list[dict[str, object]], fake.state()["calls"])
+    return [str(call["verb"]) for call in calls[before:]]
+
+
+@pytest.mark.parametrize("fields", [{"ready": False}, {"status": "created"}])
+def test_running_but_unready_member_is_started(
+    fake: SimpleNamespace, no_docker: None, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, fields: dict[str, object],
+) -> None:
+    config = _write_config(tmp_path, monkeypatch)
+    fleet.reconcile_up(config, "example")
+    _set_member_fields(fake, **fields)
+    [member] = lifecycle.list_containers(config)
+    assert member.is_running and not external_driver.is_member_ready(member)
+
+    before = _set_member_fields(fake, **fields)
+    assert fleet.start(config, "example") == ["example-1"]
+    assert _verbs_since(fake, before).count("start") == 1
+    assert [external_driver.is_member_ready(c) for c in lifecycle.list_containers(config)] == [True]
+
+    before = _set_member_fields(fake, **fields)
+    asyncio.run(resolver.ContainerResolver().ensure_ready("example-1"))
+    assert _verbs_since(fake, before).count("start") == 1
+
+    _set_member_fields(fake, **fields)
+    assert fleet.down_fleet(config, "example").stopped == ["example-1"]
+
+
+@pytest.mark.parametrize("fields", [
+    {"status": "Up 3 minutes"}, {"status": "Running"}, {"status": "running"},
+    {"status": "ready"}, {"ready": True},
+])
+def test_ready_running_member_is_not_restarted(
+    fake: SimpleNamespace, no_docker: None, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, fields: dict[str, object],
+) -> None:
+    config = _write_config(tmp_path, monkeypatch)
+    fleet.reconcile_up(config, "example")
+    before = _set_member_fields(fake, **fields)
+    runtime_drivers.clear_bindings()
+    assert [external_driver.is_member_ready(c) for c in lifecycle.list_containers(config)] == [True]
+    assert lifecycle.inspect_state("example-1") == "running"
+    # Readiness is parsed from the member itself, never from capabilities.
+    assert "capabilities" not in _verbs_since(fake, before)
+    assert fleet.start(config, "example") == []
+    before = len(cast(list[object], fake.state()["calls"]))
+    asyncio.run(resolver.ContainerResolver().ensure_ready("example-1"))
+    # One live inspect supplies both state and readiness.
+    assert _verbs_since(fake, before) == ["inspect"]
+
+
+def test_member_readiness_is_bound_to_each_snapshot() -> None:
+    spec = external_driver.DriverSpec("example-driver", ("example-driver",), "PATH")
+    driver = ExternalDriver(spec, "example", driver_fleet())
+    payload: dict[str, object] = {
+        "name": "example-1", "id": "a" * 12, "fleet": "example", "state": "running",
+    }
+    # Same driver, name and id: a later-parsed opposite observation never
+    # rewrites an earlier snapshot, in either direction.
+    unready = driver._member({**payload, "ready": False})
+    ready = driver._member({**payload, "ready": True})
+    assert not external_driver.is_member_ready(unready)
+    assert external_driver.is_member_ready(ready)
+    created = driver._member({**payload, "status": "created"})
+    assert external_driver.is_member_ready(ready)
+    assert not external_driver.is_member_ready(created)
+    # Docker members carry no readiness and stay ready.
+    assert external_driver.is_member_ready(object())
+
+
+@pytest.mark.parametrize(("fields", "ready"), [
+    ({"state": "exited", "status": "Exited (0) 2 minutes ago"}, False),
+    ({"state": "exited", "ready": True}, False),
+    ({"ready": None}, True),
+    ({"ready": None, "status": "created"}, False),
+])
+def test_member_is_ready_only_when_running(fields: dict[str, object], ready: bool) -> None:
+    spec = external_driver.DriverSpec("example-driver", ("example-driver",), "PATH")
+    driver = ExternalDriver(spec, "example", driver_fleet())
+    payload: dict[str, object] = {
+        "name": "example-1", "id": "a" * 12, "fleet": "example", "state": "running", **fields,
+    }
+    assert external_driver.is_member_ready(driver._member(payload)) is ready
+
+
+@pytest.mark.parametrize("value", ["false", 1])
+def test_non_boolean_member_ready_is_a_protocol_error(
+    fake: SimpleNamespace, no_docker: None, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, value: object,
+) -> None:
+    config = _write_config(tmp_path, monkeypatch)
+    fleet.reconcile_up(config, "example")
+    _set_member_fields(fake, ready=value)
+    driver = runtime_drivers.driver_for_fleet(config, "example", config.fleets["example"])
+    assert isinstance(driver, ExternalDriver)
+    with pytest.raises(DriverError) as raised:
+        driver.lookup_member("example-1", timeout=5.0)
+    assert raised.value.code == "protocol_error"
+
+
+def test_dispatch_honors_member_readiness_without_extra_calls(
+    fake: SimpleNamespace, no_docker: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("FAKE_DRIVER_CAPS", json.dumps({"owns_relay": True}))
+    config = _write_config(tmp_path, monkeypatch, relay_enabled=True)
+    fleet.reconcile_up(config, "example")
+    monkeypatch.setattr(resolver, "payload_command_argv", lambda: ["/payload/bin/agent-containers"])
+    observed: dict[bool, tuple[object, list[str], list[str]]] = {}
+    for ready, fields in (
+        (False, {"ready": False, "status": "created"}),
+        (True, {"ready": True, "status": "Up 1 minute"}),
+    ):
+        before = _set_member_fields(fake, **fields)
+        runtime_drivers.clear_bindings()
+        spec = asyncio.run(resolver.ContainerResolver().resolve_spec("example-1"))
+        spec_verbs = _verbs_since(fake, before)
+        before = _set_member_fields(fake, **fields)
+        runtime_drivers.clear_bindings()
+        if ready:
+            resolver.resolve_live_exec_target("example-1", config=config)
+        else:
+            with pytest.raises(RuntimeError, match="is not ready"):
+                resolver.resolve_live_exec_target("example-1", config=config)
+        observed[ready] = (spec["venue"]["ready"], spec_verbs, _verbs_since(fake, before))
+    assert observed[False][0] is False and observed[True][0] is True
+    # Readiness is read from the snapshot each path already loads: no extra calls.
+    assert observed[False][1:] == observed[True][1:]
+    assert observed[True][1] == ["inspect", "capabilities"]
+
+
 # -- exec, streaming exec and copy ---------------------------------------
 
 

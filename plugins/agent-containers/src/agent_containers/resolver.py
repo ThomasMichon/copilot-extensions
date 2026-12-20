@@ -561,9 +561,10 @@ def resolve_live_exec_target(
             f"Container '{name}' changed identity during validation; "
             "refusing dispatch"
         )
+    from .external_driver import is_member_ready
     state = getattr(info, "state", "running")
     is_running = bool(getattr(info, "is_running", state == "running"))
-    if not is_running:
+    if not is_running or not is_member_ready(info):
         raise RuntimeError(
             f"Container '{name}' is not ready (state={state!r}); refusing dispatch"
         )
@@ -771,6 +772,7 @@ class ContainerResolver:
         forward_gh, relay_enabled = config.credentials_for(fleet)
         if restricted or profile_mismatch:
             forward_gh, relay_enabled = False, False
+        from .external_driver import is_member_ready
         spec["venue"] = {
             "schema_version": VENUE_SCHEMA_VERSION,
             "provider": VENUE_PROVIDER,
@@ -790,6 +792,7 @@ class ContainerResolver:
             "state": getattr(info, "state", "unknown"),
             "ready": (
                 bool(getattr(info, "is_running", False))
+                and is_member_ready(info)
                 and not profile_mismatch
                 and hold_status["state"] == "none"
             ),
@@ -927,7 +930,7 @@ class ContainerResolver:
         return agents
 
     async def ensure_ready(self, name: str) -> None:
-        """Ensure the container exists and is running (start if stopped)."""
+        """Ensure the container exists and is running (start if stopped or unready)."""
         from .dispatch_target import parse, resolve
 
         if parse(name) is not None:
@@ -975,10 +978,16 @@ class ContainerResolver:
                     f"Container '{name}' does not satisfy the restricted "
                     f"security policy: {'; '.join(errors)}"
                 )
-        state = await asyncio.to_thread(inspect_state, name)
+        # A driver member's lookup already inspected it live: use that one snapshot.
+        state = (
+            getattr(info, "state", None)
+            if getattr(info, "driver", None)
+            else await asyncio.to_thread(inspect_state, name)
+        )
         if state is None:
             raise RuntimeError(f"Container '{name}' not found")
-        if state == "running":
+        from .external_driver import is_member_ready
+        if state == "running" and is_member_ready(info):
             validate_session_owner(fleet, info.labels)
             return
         reason = lifecycle_blocker(config, info.name, info.labels, getattr(info, "container_id", None))

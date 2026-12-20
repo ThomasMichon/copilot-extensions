@@ -8,13 +8,17 @@ overrides — without inventing a global default vault fallback.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
+
+from .repository_contract import validate_repo_slug
 
 _TARGET_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -73,8 +77,7 @@ def validate_targets(raw: object) -> dict[str, str]:
     normalized: dict[str, str] = {}
     for repo, target in raw.items():
         if (
-            not isinstance(repo, str)
-            or not _REPO_RE.fullmatch(repo)
+            not validate_repo_slug(repo, allow_ado_spaces=True)
             or not isinstance(target, str)
             or not _TARGET_RE.fullmatch(target)
         ):
@@ -269,7 +272,10 @@ def parse_harnesses(
             if not isinstance(repos_raw, list) or len(repos_raw) > 128:
                 raise ValueError(f"harness {hid!r} repos must be a list of owner/repo slugs")
             for item in repos_raw:
-                if not isinstance(item, str) or not repo_re.fullmatch(item):
+                if not isinstance(item, str) or (
+                    not repo_re.fullmatch(item)
+                    and not validate_repo_slug(item, allow_ado_spaces=True)
+                ):
                     raise ValueError(f"invalid repo slug {item!r} in harness {hid!r}")
                 repos_list.append(item)
         ca_raw = body.get("ca_file")
@@ -541,3 +547,53 @@ def format_credential_diagnostic(
     if not token.isascii() or any(not ch.isprintable() or ch.isspace() for ch in token):
         return f"credential output contains whitespace or non-ASCII characters{scope}"
     return f"invalid credential output{scope}"
+
+
+AUTHORITATIVE_DECISIONS = frozenset({"APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED"})
+
+
+def derive_review_decision(facts: dict[str, Any]) -> str:
+    """Preserve only an authoritative upstream aggregate decision; never synthesize one."""
+    decision = facts.get("review_decision")
+    if isinstance(decision, str) and decision in AUTHORITATIVE_DECISIONS:
+        return decision
+    return ""
+
+
+def render_master_pr_url(identity: dict[str, Any], repo: str, number: int) -> str:
+    provider = str(identity.get("provider") or "")
+    endpoint = str(identity.get("endpoint") or "").rstrip("/")
+    if provider == "github":
+        return f"https://github.com/{repo}/pull/{number}"
+    if provider == "gitea" and endpoint:
+        return f"{endpoint}/{repo}/pulls/{number}"
+    if provider == "azure-devops" and endpoint and "/" in repo:
+        project, repository = repo.split("/", 1)
+        return (
+            f"{endpoint}/{quote(project, safe='')}/_git/"
+            f"{quote(repository, safe='')}/pullrequest/{number}"
+        )
+    return f"{endpoint}/{repo}/pull/{number}" if endpoint else f"{repo}#{number}"
+
+
+def build_review_observation(facts: dict[str, Any]) -> dict[str, Any] | None:
+    """Carry authoritative review-change fingerprints without fabricating reviewDecision."""
+    if facts.get("reviews_complete") is not True:
+        return None
+    reviews = facts.get("reviews")
+    if not isinstance(reviews, list):
+        return None
+    canonical = json.dumps(reviews, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return {"fingerprints": {"approvals": digest}}
+
+
+def provider_identity_matches(identity: dict[str, Any], expected_provider: str | None) -> bool:
+    if expected_provider is None:
+        return True
+    if str(identity.get("provider") or "").casefold() != expected_provider.casefold():
+        return False
+    if expected_provider.casefold() == "github":
+        host = (urlsplit(str(identity.get("endpoint") or "")).hostname or "").casefold()
+        return host in ("github.com", "api.github.com")
+    return True

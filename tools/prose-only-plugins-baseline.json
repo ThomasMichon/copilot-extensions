@@ -7,8 +7,6 @@
   "plugins/agent-containers/src": "src",
   "plugins/agent-dispatch/pyproject.toml": "pyproject",
   "plugins/agent-dispatch/src": "src",
-  "plugins/agent-index/libs/dropin-registry/pyproject.toml": "pyproject",
-  "plugins/agent-index/libs/dropin-registry/src": "src",
   "plugins/agent-index/pyproject.toml": "pyproject",
   "plugins/agent-index/scripts/configuration-layers/src": "src",
   "plugins/agent-index/server/pyproject.toml": "pyproject",
@@ -24,8 +22,6 @@
   "plugins/agent-pull-requests/src": "src",
   "plugins/agent-remote-driver/pyproject.toml": "pyproject",
   "plugins/agent-remote-driver/src": "src",
-  "plugins/agent-ssh/libs/dropin-registry/pyproject.toml": "pyproject",
-  "plugins/agent-ssh/libs/dropin-registry/src": "src",
   "plugins/agent-ssh/pyproject.toml": "pyproject",
   "plugins/agent-ssh/src": "src",
   "plugins/agent-vault/pyproject.toml": "pyproject",
@@ -40,12 +36,6 @@
   "plugins/agent-worktrees/scripts/_runtime_admission/libs/zdd/src": "src",
   "plugins/agent-worktrees/scripts/_runtime_admission/worktree-manager/src": "src",
   "plugins/agent-worktrees/src": "src",
-  "plugins/customizing-copilot/libs/dropin-registry/pyproject.toml": "pyproject",
-  "plugins/customizing-copilot/libs/dropin-registry/src": "src",
   "plugins/customizing-copilot/libs/plugin-activation/pyproject.toml": "pyproject",
-  "plugins/customizing-copilot/libs/plugin-activation/src": "src",
-  "plugins/customizing-copilot/libs/plugin-resolve/pyproject.toml": "pyproject",
-  "plugins/customizing-copilot/libs/plugin-resolve/src": "src",
-  "plugins/customizing-copilot/libs/single-instance-lease/pyproject.toml": "pyproject",
-  "plugins/customizing-copilot/libs/single-instance-lease/src": "src"
+  "plugins/customizing-copilot/libs/plugin-activation/src": "src"
 }

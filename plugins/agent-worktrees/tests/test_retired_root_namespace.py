@@ -350,7 +350,7 @@ def _quiet_retirement(relocated: _Relocated, monkeypatch: pytest.MonkeyPatch) ->
     revoked: list[str] = []
     monkeypatch.setattr(execution_spaces, "project_record_config", lambda record: relocated.config)
     monkeypatch.setattr(cleanup_reap, "retirement_blocker", lambda record: None)
-    monkeypatch.setattr(disposition_history, "remove", lambda worktree_id: None)
+    monkeypatch.setattr(disposition_history, "remove", lambda worktree_id, *, tracking_path=None: None)
     monkeypatch.setattr(handoff_trace, "remove_trace", lambda project, worktree_id: None)
     monkeypatch.setattr(activity, "log_event", lambda *args, **kwargs: None)
     monkeypatch.setattr(permissions, "remove_trusted_folder", revoked.append)

@@ -420,27 +420,7 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     repo = config.default_repo
     tracking_path = cfg.tracking_dir()
 
-    records = tracking.list_records(tracking_path)
-    if not records:
-        print("No tracked sessions.")
-        return 0
-
-    # System worktrees are daemon-owned (never auto-removed here). Archived
-    # records have nothing left to reap -- exclude both from cleanup.
-    # A dispatch-created worktree that hasn't yet been concluded (its `kind`
-    # is still an ordinary one, not yet flipped to a MANAGED_KINDS value by
-    # `terminal_conclusion.conclude_disposable_worktree`) is excluded too:
-    # only that explicit conclusion step -- driven by the owning
-    # agent-dispatch task reaching a terminal state -- may hand it to the
-    # managed sweep. Without this, a dispatch-created worktree sitting idle
-    # between retry attempts (clean, no commits yet, no active session --
-    # indistinguishable from an ordinary "unused" worktree) is a routine
-    # auto-clean candidate for THIS sweep despite a still-pending task
-    # depending on it (observed live: a dispatch task's spawn kept retrying a
-    # worktree that had been swept out from under it between retry attempts).
-    records = [r for r in records if r.kind not in tracking.MANAGED_KINDS
-               and r.status != "archived"
-               and r.dispatch_attempt is None]
+    records = paired_cleanup_bulk.list_unpaired_cleanup_records(tracking_path)
     if not records:
         print("No tracked sessions.")
         return 0
@@ -566,6 +546,10 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
                 dirty_count += 1
             elif not skip_reason and disp.bucket == "wip":
                 wip_count += 1
+
+        if cleanable and (pair_skip := paired_cleanup_bulk.unpaired_pair_skip_reason(rec)):
+            cleanable = False
+            skip_reason = pair_skip
 
         if cleanable:
             to_clean.append((rec, info))

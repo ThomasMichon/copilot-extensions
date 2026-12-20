@@ -120,15 +120,16 @@ def _legacy_retired_primary(
     primary: tracking.WorktreeRecord,
     sibling: tracking.WorktreeRecord,
     configs: list[cfg.Config],
-) -> bool:
+) -> tuple[bool, str | None]:
     """Admit a pre-joint-cleanup finalized pair whose harness was already Git-retired.
 
     Distinguishes a genuinely retired harness (unregistered in Git, branch
-    deleted, finalized, claim on companion settled, no retirement blockers or
-    open follow-ups, inactive) from an unreceipted manual ``rmtree`` or a
-    missing companion checkout, both of which still refuse without a receipt.
+    deleted or still at its finalized merged head, finalized, claim on
+    companion settled, no retirement blockers or open follow-ups, inactive)
+    from an unreceipted manual ``rmtree``, an unmerged or modified branch, or a
+    missing companion checkout, all of which still refuse without a receipt.
     """
-    from . import retained_checkout
+    from . import finalize_local, retained_checkout
     from .checkout_hydration_catalog import is_dehydrated
     from .retirement_safety import retirement_blocker
 
@@ -141,21 +142,56 @@ def _legacy_retired_primary(
         or not primary.checkout_managed or not sibling.checkout_managed
         or is_dehydrated(primary) or is_dehydrated(sibling)
     ):
-        return False
+        return False, None
     if not terminal_pair_progress.reciprocal_identity_valid(_subject(primary), _subject(sibling)):
-        return False
+        return False, None
     try:
         primary_repo = retained_checkout._receiving_repo(primary, configs[0], retired=True)
         if primary_repo is None or Path(primary.worktree_path).name != primary.worktree_id:
-            return False
+            return False, None
         target = os.path.normcase(str(Path(primary.worktree_path).resolve()))
         if target in retained_checkout._registered_checkouts(Path(primary_repo.anchor).expanduser()):
-            return False
-        if _branch_head(primary, configs[0]) is not None:
-            return False
+            return False, None
+        primary_head = _branch_head(primary, configs[0])
+        if primary_head is not None:
+            finalized = primary.finalized_checkout
+            if (
+                not primary.branch
+                or primary.branch == primary_repo.default_branch
+                or not isinstance(finalized, dict)
+                or finalized.get("branch") != primary.branch
+                or finalized.get("head") != primary_head
+            ):
+                return False, None
+            upstream, local_only = finalize_local.resolve_upstream(primary_repo, pr_mode=False)
+            if local_only:
+                if finalize_local.content_error(
+                    primary_repo, primary.worktree_path, primary.branch, upstream,
+                ):
+                    return False, None
+            else:
+                if not git_ops.has_remote(primary_repo.remote, cwd=primary_repo.anchor):
+                    return False, None
+                remote_ref = f"refs/remotes/{primary_repo.remote}/{primary_repo.default_branch}"
+                remote_head = git_ops.git(
+                    "rev-parse", "--verify", "--quiet", "--end-of-options", f"{remote_ref}^{{commit}}",
+                    cwd=primary_repo.anchor, check=False,
+                )
+                remote_sha = remote_head.stdout.strip()
+                if (
+                    remote_head.returncode != 0
+                    or re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", remote_sha) is None
+                ):
+                    return False, None
+                contained = git_ops.git(
+                    "merge-base", "--is-ancestor", primary_head, remote_sha,
+                    cwd=primary_repo.anchor, check=False,
+                )
+                if contained.returncode != 0:
+                    return False, None
         pair_ref = primary.pair_claim_ref
         if pair_ref is None or not pair_ref.is_qualified:
-            return False
+            return False, None
         matching = [
             claim for claim in primary.resources
             if tracking.parse_claim_ref(claim.ref) == pair_ref
@@ -168,19 +204,19 @@ def _legacy_retired_primary(
             or claim.handoff_bundle
             for claim in matching
         ):
-            return False
+            return False, None
         if retirement_blocker(primary) is not None:
-            return False
+            return False, None
         if tracking.effective_open_follow_up_count(primary):
-            return False
+            return False, None
         live = sessions.verify_worktree_active(primary, strict=True)
         if live.active or not live.probes_ok or not live.mux_probe_ok:
-            return False
+            return False, None
         if retained_checkout.recorded_branch_matches(sibling, configs[1]) is not True:
-            return False
+            return False, None
     except (OSError, ValueError, RuntimeError, TypeError, git_ops.GitError):
-        return False
-    return True
+        return False, None
+    return True, primary_head
 
 
 def _legacy_probe_snapshot(record: tracking.WorktreeRecord) -> tuple[Any, ...]:
@@ -196,10 +232,11 @@ def _legacy_probe_snapshot(record: tracking.WorktreeRecord) -> tuple[Any, ...]:
 def _prepare_members(
     members: tuple[tracking.WorktreeRecord, tracking.WorktreeRecord],
     paths: tuple[Path, Path], receipt_path: Path, configs: list[cfg.Config],
-) -> tuple[tracking.WorktreeRecord, tracking.WorktreeRecord, bool]:
+) -> tuple[tracking.WorktreeRecord, tracking.WorktreeRecord, bool, str | None]:
     from . import root_chain, worktree_lifecycle
 
     legacy_retired = False
+    legacy_primary_head: str | None = None
     with ExitStack() as lifecycle:
         for path in sorted(paths):
             lifecycle.enter_context(worktree_lifecycle.guard(path))
@@ -222,7 +259,8 @@ def _prepare_members(
         if needs_legacy_probe:
             # Perform Git and strict session probes outside the sidecar record locks
             # while lifecycle/launch/finalization leases remain held.
-            if not _legacy_retired_primary(current[0], current[1], configs):
+            admitted_legacy, legacy_primary_head = _legacy_retired_primary(current[0], current[1], configs)
+            if not admitted_legacy:
                 raise ValueError(
                     "missing pair checkout requires an existing validated joint-cleanup receipt. "
                     f"Next step: verify the missing checkout is unregistered in Git and its branch is settled, "
@@ -270,7 +308,7 @@ def _prepare_members(
                         raise ValueError("native pair incarnation migration did not complete")
                 flush: Callable[[Iterable[Path]], None] = checkout_durability.files
                 flush(paths)
-    return current[0], current[1], legacy_retired
+    return current[0], current[1], legacy_retired, legacy_primary_head
 
 
 @contextmanager
@@ -359,12 +397,22 @@ def reap_pair(
         if sibling_path.is_symlink():
             raise ValueError("joint cleanup refuses a redirected companion record")
         if not receipt_path.exists():
+            from .checkout_hydration_catalog import is_dehydrated
+
             if primary.status != "finalized":
                 result["reason"] = "harness member not finalized"
                 return result
             if sibling.status != "finalized":
                 result["reason"] = "companion member not finalized"
                 return result
+            for member in (primary, sibling):
+                if is_dehydrated(member):
+                    result["reason"] = (
+                        f"{member.worktree_id}: checkout is dehydrated; rehydrate first. "
+                        f"Next step: run 'agent-worktrees -p {member.repo} rehydrate "
+                        f"{member.worktree_id}', then retry paired cleanup."
+                    )
+                    return result
             # Without an existing receipt, only a fully extant pair or a
             # pre-joint-cleanup retired harness with an extant companion can be
             # admitted; fail closed before acquiring locks when the companion
@@ -400,7 +448,7 @@ def reap_pair(
                 locks.enter_context(finalize_lock.FinalizeLock(lock, timeout=3, stale_after=3600))
             for path in sorted((primary_path, sibling_path)):
                 locks.enter_context(launch_admission.guard(path))
-            primary, sibling, legacy_retired = _prepare_members(
+            primary, sibling, legacy_retired, legacy_primary_head = _prepare_members(
                 (primary, sibling), (primary_path, sibling_path), receipt_path, configs,
             )
             expected = [_subject(member) for member in (primary, sibling)]
@@ -420,8 +468,10 @@ def reap_pair(
                 result.update(ok=True, already_retired=True, reason="pair already retired; completed history retained")
                 return result
             receipt, _ = _capture((primary, sibling), configs)
-            if legacy_retired and receipt["branch_heads"][0]["head"] is not None:
-                raise ValueError("retired harness branch reappeared before joint cleanup admission")
+            if legacy_retired and receipt["branch_heads"][0]["head"] != legacy_primary_head:
+                if legacy_primary_head is None:
+                    raise ValueError("retired harness branch reappeared before joint cleanup admission")
+                raise ValueError("retired harness branch changed before joint cleanup admission")
             if receipt_path.exists():
                 retained_receipt = _read(receipt_path)
                 if not _compatible(receipt, retained_receipt):

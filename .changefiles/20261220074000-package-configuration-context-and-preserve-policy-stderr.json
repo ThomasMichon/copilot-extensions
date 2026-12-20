@@ -1,0 +1,9 @@
+{
+  "comment": "Package configuration_context submodules and service_federation in worktree-manager policy assets, close agent-procutil manifest imports, and preserve onboarding_policy subprocess stderr",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

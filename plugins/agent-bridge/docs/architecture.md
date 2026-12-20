@@ -1596,9 +1596,14 @@ spawn (a resync, or a resume without a Session Host),
 advertised as HTTP generation 26 (`codespace_launch_policy`).
 
 Codespace admission and teardown run finite claim/release provider commands
-off the serving loop, using the existing contained process runner and 30-second
-provider deadline. Relay launch-environment resolution uses the same boundary
-and the same 30-second deadline, both on fresh start and cold recovery. These calls
+off the serving loop, using the existing contained process runner with a
+30-second claim deadline and a 90-second release deadline (accommodating
+multi-step durable return coordination on Windows; both the legacy
+`DELETE /api/v1/sessions/{id}` client budget and the daemon shutdown watchdog
+grace are at least 180 seconds so cold host shutdown or rollback plus claim
+release settle within one request). Relay
+launch-environment resolution uses the same boundary with its unchanged 30-second
+deadline, both on fresh start and cold recovery. These calls
 prefer the active registered provider command, preserving its installation
 context; `PATH` is the legacy fallback.
 

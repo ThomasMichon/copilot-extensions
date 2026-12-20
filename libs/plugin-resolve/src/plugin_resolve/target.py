@@ -12,7 +12,7 @@ from typing import Any, cast
 
 from .conventions import LOCAL_MARKETPLACE_SOURCE_KINDS
 from .execution import execution_environment, execution_executable
-from .settings import RepoPluginSettings, read_repo_settings, split_source
+from .settings import RepoPluginSettings, read_committed_repo_settings, read_repo_settings, split_source
 
 
 def github_repository_slug(remote: str) -> str | None:
@@ -33,12 +33,18 @@ def github_repository_slug(remote: str) -> str | None:
 
 def requires_repository_binding(
     specs: Sequence[dict[str, Any]], repo_roots: Sequence[Path],
+    *, environment: Mapping[str, str] | None = None,
 ) -> bool:
+    from .promoted_override import is_host_promoted_overlay
+
     marketplaces = {split_source(spec["source"])[1] for spec in specs}
     for root in repo_roots:
         settings = read_repo_settings(root)
         for marketplace in marketplaces:
-            source = settings.marketplaces.get(marketplace, {}).get("source", {})
+            definition = settings.marketplaces.get(marketplace)
+            if is_host_promoted_overlay(marketplace, root, settings, env=environment):
+                definition = read_committed_repo_settings(root).marketplaces.get(marketplace)
+            source = definition.get("source", {}) if isinstance(definition, dict) else {}
             if (
                 source.get("source") in LOCAL_MARKETPLACE_SOURCE_KINDS
                 and isinstance(source.get("path"), str) and Path(source["path"]).is_absolute()

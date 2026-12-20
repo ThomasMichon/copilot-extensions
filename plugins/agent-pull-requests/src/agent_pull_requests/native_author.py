@@ -43,11 +43,13 @@ def anchor_caller_path(raw: str, *, has_claimant_dir: bool) -> str:
 
 def add_parsers(subparsers: Any, *, repo_type: Any, handler: Any) -> None:
     from .native_cli import validate_selector
+    from .native_creation_reconcile import add_parser as add_reconciliation_parser
     from .native_source_complete import add_parser as add_complete_parser
     from .native_thread_resolution import parse_thread_id
     from .worktree_author_parsers import add_binding_arguments
 
     add_complete_parser(subparsers, repo_type, handler)
+    add_reconciliation_parser(subparsers, handler)
 
     for name in (
         "author-capabilities", "update", "push", "ready", "nudge",

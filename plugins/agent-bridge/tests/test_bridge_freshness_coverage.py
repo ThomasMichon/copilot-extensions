@@ -447,3 +447,53 @@ async def test_answered_reprobe_clears_the_previous_unreachable_cooldown() -> No
     assert reads.count("reprobed") == 3
     assert not again["complete"] and not again["unreachable_hosts"]
     assert again["sources"]["hosts"]["reprobed"]["reason"] == "remote_bridge_error"
+
+
+@pytest.mark.asyncio
+async def test_cached_redundant_loopback_alias_does_not_poison_local_strict_completeness(
+    metadata_boundary: Any, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import bridge_observations, inventory_freshness, target_inventory
+
+    now = 510.0
+    clock = SimpleNamespace(monotonic=lambda: now)
+    for module in (bridge_observations, inventory_freshness, refresh, target_inventory):
+        monkeypatch.setattr(module, "time", clock)
+    bound = metadata_boundary
+    state = bound.request.app.state
+    resolver = state.resolver
+    resolver._local_machine = SimpleNamespace(key=bound.entry.machine)
+    authority = resolver.agents["example"]
+    authority.worktree_discovery, authority.host, authority.provider = True, None, None
+    resolver.agents["redundant-loopback"] = SimpleNamespace(
+        **{**vars(authority), "host": "local-loopback"},
+    )
+    resolver._is_local_loopback_agent = lambda config: config.host == "local-loopback"
+    resolver.inventory_sources = {}
+    cache = state.worktree_discovery_cache
+    owner = cache._refresh
+    owner.bind(("two sources",), ["example", "redundant-loopback"], available=True)
+    # A prior fleet crawl populated cached rows for the redundant loopback alias,
+    # and later only the authoritative local source was refreshed.
+    cache._cache = {"example": [bound.entry], "redundant-loopback": [bound.entry]}
+    owner.published(owner.epoch, {"example": None, "redundant-loopback": None})
+    now += 120.0
+    owner.published(owner.epoch, {"example": None, "redundant-loopback": "source-stale"})
+
+    local = cached_local_worktrees(bound.request, warm=False)
+    assert "redundant-loopback" not in local["groups"]
+    discovery = local["discovery"]
+    assert discovery["sources"]["example"]["authoritative"] is True
+    redundant = discovery["sources"]["redundant-loopback"]
+    assert redundant["authoritative"] is False and redundant["legacy_counted"] is False
+    assert discovery["completeness"] == "complete" and discovery["freshness"] == "fresh"
+    assert discovery["complete_strict"] is True
+
+    peer = await inventory(bound.request, local_only=True)
+    assert peer["complete_authoritative"] is True
+    assert peer["complete"] is True
+    assert peer["complete_strict"] is True
+    with pytest.raises(BridgeSelectionError) as miss:
+        select_bridge(peer, "missing")
+    assert miss.value.status == 404
+    assert miss.value.reason == "bridge_not_found"

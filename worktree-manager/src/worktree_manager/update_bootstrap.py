@@ -567,7 +567,7 @@ def _repair_application_engine(
     deadline = time.monotonic() + 1800.0
     with tempfile.TemporaryDirectory(prefix="engine-repair-", dir=staging_parent) as staging:
         footprint = prepare_footprint(
-            preparer(), runtime_source, Path(staging),
+            preparer(), runtime_source, Path(staging) / "output",
             applications=("agent-worktrees",), deadline=deadline, environment=environment,
         )
         return _install_repaired_engine_footprint(footprint, environment, deadline=deadline)

@@ -74,6 +74,7 @@
     "fm:gateway_service_server.py::start": "fleet-manager-service-gateway",
     "fm:gateway_host_runtime.py::run": "fleet-manager-service-gateway",
     "fm:wsl_podman_keeper.py::_admit_and_run_keeper": "fleet-manager-wsl-podman-keeper",
+    "fm:workstation_opt_in.py::_admit_and_run_conduit": "fleet-manager-gateway-conduit",
     "sc:hosting.py::_run": "agent-chat-service",
     "b:federation_hub_app.py::run_hub_server": "agent-bridge-hub",
     "sc:hosting.py::HostedChat.__init__": "agent-chat-service",
@@ -264,6 +265,9 @@
     ],
     "fm:wsl_podman_keeper.py": [
       "fm:wsl_podman_keeper.py::_admit_and_run_keeper"
+    ],
+    "fm:workstation_opt_in.py": [
+      "fm:workstation_opt_in.py::_admit_and_run_conduit"
     ],
     "fm:gateway_service_server.py": [
       "fm:gateway_service_server.py::serve",
@@ -499,6 +503,7 @@
     "supervised-service-child": {
       "b:decision_client.py::PersistentDecisionClient._ensure_started_locked::create_subprocess_exec": 1,
       "fm:wsl_podman_keeper.py::_run_child_keepalive::Popen": 1,
+      "fm:workstation_opt_in.py::_spawn_ssh_tunnel::Popen": 1,
       "ss:relay.py::NativeRelay.run::Popen": 1,
       "d:supervisor_registration.py::SubprocessLauncher.launch::spawn_instance": 1,
       "d:companion.py::_launch_gated::Popen": 1,

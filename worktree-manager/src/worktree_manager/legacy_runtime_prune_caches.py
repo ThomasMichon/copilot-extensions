@@ -22,7 +22,7 @@ from .legacy_runtime_prune_io import (
 )
 from .legacy_runtime_prune_managed import _drain_detached_dir
 
-PREPARATION_MIN_AGE_SECONDS = 7200.0  # exceeds runtime_source_update.SUITE_PREPARATION_MAX_S (5400s)
+PREPARATION_MIN_AGE_SECONDS = 7200.0  # exceeds runtime_source_update.SUITE_PREPARATION_MAX_S (6000s)
 
 _ACQUIRE_PREFIXES = (".acquire-", ".a-")
 _PRUNE_LOCK_NAME = ".prune.lock"

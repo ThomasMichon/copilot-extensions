@@ -6,17 +6,15 @@ import threading
 import time
 from collections.abc import Callable, Collection, Iterable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass
 from types import MappingProxyType
-from urllib.parse import urlsplit
 
+from .observation_binding import NativeObservationBinding as NativeObservationBinding
 from .watch_contract import PRSnapshot
-from .watch_provider import command_path, fetch_snapshot
-from .watch_replay import ConsumerScope, ObservationTarget, ReplayEventTooLarge
+from .watch_provider import fetch_snapshot
+from .watch_replay import ObservationTarget, ReplayEventTooLarge
 from .watch_replay_store import ReplayStore
 from single_instance_lease import OperationLockedError
 from .repository_contract import RepositoryBackpressure, RepositoryIdentity
-from pathlib import Path
 from typing import Protocol, TypedDict, TypeVar, cast
 from .repository_native import (
     RepositoryNativeUnsupported, inventory as fetch_inventory,
@@ -25,6 +23,15 @@ from .repository_native import (
 from .repository_projection import RepositoryProjection, commit_ancestry, normalized, validate_identity
 from .filtered_projection import FilteredProjection, PopulationDemand
 from .filtered_state import Authority, Checkpoint, Document
+from .read_pacing import (
+    READ_DEFERRED as _READ_DEFERRED,
+    ReadPacingController,
+    advance_window as _advance_window_impl,
+    canonical_endpoint as _canonical_endpoint_impl,
+    select_waiting_slice as _select_waiting_slice,
+    select_window as _select_window_impl,
+    validate_read_controls,
+)
 from .refresh_hints import RefreshHintQueue
 
 _MAX_READS = 4
@@ -52,74 +59,6 @@ class _SnapshotConfig(TypedDict, total=False):
     config_file: str
 
 
-@dataclass(frozen=True)
-class NativeObservationBinding:
-    """Trusted deployment configuration; labels do not establish authorization."""
-
-    account: str
-    repo: str
-    command: str
-    prefix: tuple[str, ...] | None = None
-    credential_command: tuple[str, ...] | None = None
-    repository_identity: RepositoryIdentity | None = None
-    inventory_config: str | None = None
-    snapshot_batch: str | None = None
-    inventory_query: str | None = None
-    population_filter: object | None = None
-
-    def __post_init__(self) -> None:
-        ConsumerScope("observer", self.account, self.repo)
-        command_path(self.command)
-        if self.repository_identity is not None:
-            if (
-                type(self.repository_identity) is not RepositoryIdentity
-                or self.repository_identity.key != self.account
-                or self.repository_identity.repo != self.repo
-                or self.credential_command is None
-                or not isinstance(self.inventory_config, str)
-                or not Path(self.inventory_config).is_absolute()
-            ):
-                raise ValueError("repository observation requires a full selected native read binding")
-        elif self.inventory_config is not None:
-            raise ValueError("inventory configuration requires repository observation selection")
-        if self.snapshot_batch is not None:
-            from .snapshot_batch_state import PROTOCOL
-            if (
-                self.snapshot_batch != PROTOCOL or self.repository_identity is None
-                or self.repository_identity.provider != "github"
-                or self.repository_identity.endpoint not in ("https://github.com", "https://api.github.com")
-            ):
-                raise ValueError("snapshot batch selection requires the explicit GitHub.com binding")
-        if self.inventory_query is not None:
-            from .inventory_query_native import PROTOCOL as INVENTORY_PROTOCOL
-            if (
-                self.inventory_query != INVENTORY_PROTOCOL or self.repository_identity is None
-                or self.repository_identity.provider != "github"
-                or self.repository_identity.endpoint not in ("https://github.com", "https://api.github.com")
-            ):
-                raise ValueError("compact inventory requires the explicit GitHub.com binding")
-        if self.population_filter is not None:
-            from pr_filters import Expression
-            from .population_inventory_observer import validate_population_filter
-            if (
-                self.repository_identity is None
-                or self.repository_identity.provider != "azure-devops"
-                or self.snapshot_batch is not None
-                or self.inventory_query is not None
-                or not isinstance(self.population_filter, Expression)
-            ):
-                raise ValueError("population_filter requires an explicit Azure DevOps Expression binding")
-            validate_population_filter(self.population_filter, self.repository_identity.repo)
-        for argv in (self.prefix, self.credential_command):
-            if argv is not None:
-                if (
-                    not isinstance(argv, tuple) or not argv
-                    or any(not isinstance(item, str) or not item or "\0" in item for item in argv)
-                ):
-                    raise ValueError("native observation argv must be immutable")
-                command_path(argv[0])
-
-
 class ReplayObserver:
     """Share native reads only within the owner's configured account/repo scope.
 
@@ -131,12 +70,18 @@ class ReplayObserver:
     def __init__(
         self, store: ReplayStore, *, bindings: tuple[NativeObservationBinding, ...],
         native_read_concurrency: int | None = None,
+        native_read_burst_limit: int | None = None,
+        native_read_pacing_seconds: float | None = None,
     ) -> None:
         if native_read_concurrency is not None and (
             type(native_read_concurrency) is not int or not 1 <= native_read_concurrency <= 4
         ):
             raise ValueError("native_read_concurrency must be an integer from 1 to 4")
         self.native_read_concurrency = native_read_concurrency
+        self.native_read_burst_limit = native_read_burst_limit
+        self.native_read_pacing_seconds = validate_read_controls(
+            native_read_burst_limit, native_read_pacing_seconds, max_burst=_MAX_REPOSITORY_READS,
+        )
         if not isinstance(bindings, tuple):
             raise ValueError("native observation bindings must be immutable")
         selected: dict[tuple[str, str], NativeObservationBinding] = {}
@@ -159,12 +104,17 @@ class ReplayObserver:
             for binding in bindings
         ):
             raise ValueError("compact inventory and population_filter require unfiltered repository observation")
+        if self.native_read_burst_limit is not None or self.native_read_pacing_seconds > 0.0:
+            if store.repository_filtered or not bindings or any(
+                b.repository_identity is None for b in bindings
+            ):
+                raise ValueError("native read burst/pacing controls require full repository-local bindings")
         self.bindings = MappingProxyType(selected)
         identities = tuple(b.repository_identity for b in bindings if b.repository_identity is not None)
         filtered_inventory_revisions = {
-            b.account: cast(str, getattr(b.population_filter, "revision"))
+            b.account: b.filter_revision
             for b in bindings
-            if b.repository_identity is not None and b.population_filter is not None
+            if b.repository_identity is not None and b.filter_revision is not None
         }
         self.repositories: FilteredProjection | RepositoryProjection | None
         if identities and store.repository_filtered:
@@ -182,6 +132,8 @@ class ReplayObserver:
             )
         self._repository_cursor = 0
         self._repository_reconcile_cursor = 0
+        self._waiting_cursor = 0
+        self._waiting_turn_toggle = True
         self._deferred_member_resume: dict[str, TargetKey] = {}
         self._deferred_reconcile_resume: dict[str, TargetKey] = {}
         self._query_cursors: dict[str, int] = {}
@@ -190,6 +142,7 @@ class ReplayObserver:
         self._population_not_before: dict[tuple[str, str, str], float] = {}
         # In-process monotonic ADO cooldown keyed by (provider, canonical_api_base, account).
         self._ado_cooldown_not_before: dict[tuple[str, str, str], float] = {}
+        self._read_pacing = ReadPacingController(self.native_read_pacing_seconds)
         self._population_qualify_cache: dict[tuple[object, ...], tuple[float, Document]] = {}
         self._refresh_hints = RefreshHintQueue()
         self.last_cycle_hints_completed = 0
@@ -369,15 +322,31 @@ class ReplayObserver:
         def capture_waiting_batch(reads: list[tuple[ObservationTarget, PRSnapshot | None]]) -> None:
             capture_batch(reads, on_committed=_complete_waiting_hints)
 
+        cycle_read_budget = (
+            _MAX_REPOSITORY_READS if self.native_read_burst_limit is None else self.native_read_burst_limit
+        )
+        waiting_reads = 0
+        selected_waiting, self._waiting_cursor, self._waiting_turn_toggle = _select_waiting_slice(
+            [t for t in waiting if (t.account, t.repo) in configured],
+            burst_limit=self.native_read_burst_limit,
+            cursor=self._waiting_cursor,
+            prefer_waiting_turn=self._waiting_turn_toggle,
+        )
         for binding in self.bindings.values():
             if binding.repository_identity is None:
                 continue
-            if binding.population_filter is not None and self._is_ado_cooled_down(binding):
-                inventories[binding.account] = {
+            if self._is_read_backed_off(binding):
+                inv_cool: Document = {
                     "outcome": "unavailable", "numbers": [], "pages": 0,
-                    "error": "provider_retry_after_cooldown",
-                    "filter_revision": getattr(binding.population_filter, "revision"),
+                    "error": (
+                        "provider_retry_after_cooldown"
+                        if binding.population_filter is not None and self._is_ado_cooled_down(binding)
+                        else "provider_read_backoff_cooldown"
+                    ),
                 }
+                if binding.filter_revision is not None:
+                    inv_cool["filter_revision"] = binding.filter_revision
+                inventories[binding.account] = inv_cool
                 continue
             try:
                 if binding.population_filter is not None:
@@ -396,24 +365,36 @@ class ReplayObserver:
                     "outcome": "unavailable", "numbers": [], "pages": 0,
                     "error": "qualification_unavailable",
                 }
-                if binding.population_filter is not None:
-                    inv_err["filter_revision"] = getattr(binding.population_filter, "revision")
+                if binding.filter_revision is not None:
+                    inv_err["filter_revision"] = binding.filter_revision
                 inventories[binding.account] = inv_err
                 continue
-            current = [target for target in waiting if (
+            current = [target for target in selected_waiting if (
                 target.account, target.repo
             ) == (binding.account, binding.repo)]
+            if not current:
+                continue
             result = self._consume(
                 current, on_read=capture_waiting, on_read_batch=capture_waiting_batch,
                 deferred_scopes=deferred_scopes, **authority,
             )
             if result["status"] != "observed":
                 return result
+            waiting_reads += result["observed"] + result["unavailable"]
             for name in totals:
                 totals[name] += result[name]
         pre_inventory_hints = self._refresh_hints.snapshot()
         for binding in self.bindings.values():
             if (binding.account, binding.repo) not in qualified:
+                continue
+            if self._is_read_backed_off(binding):
+                inv_backed: Document = {
+                    "outcome": "unavailable", "numbers": [], "pages": 0,
+                    "error": "provider_read_backoff_cooldown",
+                }
+                if binding.filter_revision is not None:
+                    inv_backed["filter_revision"] = binding.filter_revision
+                inventories[binding.account] = inv_backed
                 continue
             try:
                 if binding.population_filter is not None:
@@ -437,8 +418,8 @@ class ReplayObserver:
                     "outcome": "unavailable", "numbers": [], "pages": 0,
                     "error": "inventory_unavailable",
                 }
-                if binding.population_filter is not None:
-                    inv_unavail["filter_revision"] = getattr(binding.population_filter, "revision")
+                if binding.filter_revision is not None:
+                    inv_unavail["filter_revision"] = binding.filter_revision
                 inventories[binding.account] = inv_unavail
         totals["unavailable"] += sum(
             scan["outcome"] == "unavailable" for scan in inventories.values()
@@ -463,12 +444,17 @@ class ReplayObserver:
             known_pairs=known_pairs,
         )
         seen = set(prepared)
+        remaining_cycle_budget = (
+            max(0, cycle_read_budget - waiting_reads)
+            if self.native_read_burst_limit is not None
+            else cycle_read_budget
+        )
         from .population_inventory_observer import publish_or_drain_inventory
         recovery_reads, drained_keys, early_result = publish_or_drain_inventory(
             self, repositories, inventories, prepared, prepared_ancestry,
             qualified=qualified, deferred_scopes=deferred_scopes,
             observed_at=observed_at, totals=totals,
-            budget=_MAX_REPOSITORY_READS, batch_size=_MAX_READS, **authority,
+            budget=remaining_cycle_budget, batch_size=_MAX_READS, **authority,
         )
         if early_result is not None:
             return early_result
@@ -489,7 +475,7 @@ class ReplayObserver:
             if key not in seen and key not in repository_targets and key[:2] in qualified
         )
         hint_available_keys = keys + retained_hint_keys
-        read_budget = _MAX_REPOSITORY_READS - recovery_reads
+        read_budget = max(0, remaining_cycle_budget - recovery_reads)
         if hint_available_keys and read_budget > 0:
             current_keys = self._disk_call(lambda: repositories.members(**authority), **authority)
             # Keep the full un-excluded rings so periodic cursors never skip indices across hinted cycles.
@@ -724,11 +710,7 @@ class ReplayObserver:
 
     @staticmethod
     def _canonical_endpoint(endpoint: str) -> str:
-        parsed = urlsplit(endpoint)
-        host = (parsed.hostname or "").casefold()
-        port = parsed.port or (443 if parsed.scheme.casefold() == "https" else 80)
-        authority = f"{host}:{port}" if host else endpoint.rstrip("/")
-        return f"{parsed.scheme.casefold()}://{authority}{parsed.path.rstrip('/')}"
+        return _canonical_endpoint_impl(endpoint)
 
     @classmethod
     def _population_cooldown_bucket(cls, identity: RepositoryIdentity) -> tuple[str, str, str]:
@@ -756,6 +738,32 @@ class ReplayObserver:
         bucket = self._ado_cooldown_bucket(identity)
         return time.monotonic() < self._ado_cooldown_not_before.get(bucket, 0.0)
 
+    def _read_bucket(self, binding: NativeObservationBinding) -> tuple[str, str, str]:
+        identity = binding.repository_identity
+        if identity is not None:
+            return (identity.provider, self._canonical_endpoint(identity.endpoint), identity.account)
+        return ("legacy", binding.repo, binding.account)
+
+    def _is_read_backed_off(self, binding: NativeObservationBinding) -> bool:
+        return self._is_ado_cooled_down(binding) or self._read_pacing.is_backed_off(self._read_bucket(binding))
+
+    def _record_read_outcome(
+        self, binding: NativeObservationBinding, *, succeeded: bool,
+        pr_keys: Iterable[tuple[str, int]] = (),
+    ) -> None:
+        self._read_pacing.record_outcome(self._read_bucket(binding), succeeded=succeeded, pr_keys=pr_keys)
+
+    def _pace_native_read(
+        self, binding: NativeObservationBinding, *, stopped: threading.Event,
+        expires_at: int, checkpoint: Callable[[], None] | None,
+    ) -> bool:
+        return self._read_pacing.wait_for_slot(
+            self._read_bucket(binding),
+            stopped=stopped,
+            check_authority=lambda: self.store.check_current(expires_at, checkpoint),
+            is_cooled_down=lambda: self._is_ado_cooled_down(binding),
+        )
+
     def _scope_id(self, key: TargetKey) -> str:
         binding = self.bindings.get(key[:2])
         if (
@@ -771,62 +779,17 @@ class ReplayObserver:
         self, all_keys: list[TargetKey], cursor: int, limit: int,
         resume: dict[str, TargetKey],
     ) -> tuple[list[TargetKey], list[TargetKey], int]:
-        if not all_keys:
-            return [], [], 0
-        start = cursor % len(all_keys)
-        rotated = all_keys[start:] + all_keys[:start]
-        for scope_key, target_key in list(resume.items()):
-            indices = [idx for idx, key in enumerate(rotated) if self._scope_id(key) == scope_key]
-            if not indices:
-                resume.pop(scope_key, None)
-                continue
-            scope_sorted = sorted(rotated[idx] for idx in indices)
-            offset = next((i for i, key in enumerate(scope_sorted) if key >= target_key), 0)
-            scope_rotated = scope_sorted[offset:] + scope_sorted[:offset]
-            for idx, key in zip(indices, scope_rotated):
-                rotated[idx] = key
-        return rotated[:limit], rotated, start
+        return _select_window_impl(all_keys, cursor, limit, resume, self._scope_id)
 
     def _advance_window(
         self, all_keys: list[TargetKey], rotated: list[TargetKey], window: list[TargetKey],
         start: int, completed_keys: set[TargetKey], deferred_keys: set[TargetKey],
         completed_count: int, resume: dict[str, TargetKey],
     ) -> int:
-        by_scope: dict[str, list[TargetKey]] = {}
-        for key in window:
-            by_scope.setdefault(self._scope_id(key), []).append(key)
-        window_deferred = [key for key in window if key in deferred_keys]
-        for scope_key, items in by_scope.items():
-            first_deferred = next(
-                (key for key in items if key in deferred_keys and key not in completed_keys), None,
-            )
-            first_unfinished = next((key for key in items if key not in completed_keys), None)
-            if first_deferred is not None:
-                resume[scope_key] = first_deferred
-            elif scope_key in resume:
-                if first_unfinished is not None:
-                    resume[scope_key] = first_unfinished
-                else:
-                    all_scope = sorted(key for key in all_keys if self._scope_id(key) == scope_key)
-                    if not all_scope or items[-1] == all_scope[-1]:
-                        resume.pop(scope_key, None)
-                    else:
-                        idx = all_scope.index(items[-1])
-                        resume[scope_key] = all_scope[(idx + 1) % len(all_scope)]
-        if not window_deferred:
-            return start + max(1, completed_count)
-        deferred_scope_ids = {self._scope_id(key) for key in window_deferred}
-        prefix = 0
-        for key in window:
-            if key in completed_keys:
-                prefix += 1
-            else:
-                break
-        if any(self._scope_id(key) not in deferred_scope_ids for key in all_keys):
-            for offset in [*range(prefix, len(rotated)), *range(0, prefix)]:
-                if self._scope_id(rotated[offset]) not in deferred_scope_ids:
-                    return start + int(offset)
-        return start + prefix
+        return _advance_window_impl(
+            all_keys, rotated, window, start, completed_keys, deferred_keys,
+            completed_count, resume, self._scope_id,
+        )
 
     def _consume(
         self, targets: Iterable[ObservationTarget], *, expires_at: int, checkpoint: Checkpoint | None,
@@ -866,7 +829,7 @@ class ReplayObserver:
         targets = iter(targets)
         observed = unbound = 0
         unavailable = 0
-        pending: dict[Future[PRSnapshot | None], ObservationTarget] = {}
+        pending: dict[Future[PRSnapshot | None | object], ObservationTarget] = {}
         exhausted = False
         stopped = threading.Event()
         concurrency = _MAX_READS if self.native_read_concurrency is None else self.native_read_concurrency
@@ -895,16 +858,18 @@ class ReplayObserver:
                     if binding is None:
                         unbound += 1
                         continue
-                    if self._is_ado_cooled_down(binding):
+                    if self._is_read_backed_off(binding):
                         if deferred_keys is not None:
                             deferred_keys.add((target.account, target.repo, target.number))
+                        else:
+                            unavailable += 1
                         continue
                     if (target.account, target.repo, target.number) not in cache_keys:
                         waiting = target
                         target = self._disk_call(lambda: self.store.waiting_target(waiting, **authority), **authority)
                     if target is not None:
                         future = readers.submit(
-                            self._read, target, binding, stopped=stopped, **authority,
+                            self._read_with_defer, target, binding, stopped=stopped, **authority,
                         )
                         pending[future] = target
                 if not pending:
@@ -913,7 +878,14 @@ class ReplayObserver:
                 for future in done:
                     target = pending.pop(future)
                     self.store.check_current(expires_at, checkpoint)
-                    snapshot = future.result()
+                    raw_snapshot = future.result()
+                    if raw_snapshot is _READ_DEFERRED:
+                        if deferred_keys is not None:
+                            deferred_keys.add((target.account, target.repo, target.number))
+                        else:
+                            unavailable += 1
+                        continue
+                    snapshot = cast(PRSnapshot | None, raw_snapshot)
                     if snapshot is None:
                         unavailable += 1
                     else:
@@ -942,19 +914,21 @@ class ReplayObserver:
             "unavailable": unavailable, "unbound": unbound,
         }
 
-    def _read(
+    def _read_with_defer(
         self, target: ObservationTarget, binding: NativeObservationBinding, *,
         stopped: threading.Event, expires_at: int, checkpoint: Callable[[], None] | None,
-    ) -> PRSnapshot | None:
+    ) -> PRSnapshot | None | object:
         if stopped.is_set():
-            return None
+            return _READ_DEFERRED
         self.store.check_current(expires_at, checkpoint)
-        if self._is_ado_cooled_down(binding):
-            return None
+        if self._is_read_backed_off(binding) or not self._pace_native_read(
+            binding, stopped=stopped, expires_at=expires_at, checkpoint=checkpoint,
+        ) or self._is_read_backed_off(binding):
+            return _READ_DEFERRED
         try:
             from .snapshot_batch_observer import allowed
             if not allowed(self, binding, expires_at=expires_at, checkpoint=checkpoint):
-                return None
+                return _READ_DEFERRED
             configuration: _SnapshotConfig = (
                 {"config_file": binding.inventory_config} if binding.inventory_config else {}
             )
@@ -971,6 +945,23 @@ class ReplayObserver:
                 cast(Callable[[PRSnapshot, RepositoryIdentity, int], Document], validate_identity)(
                     snapshot, binding.repository_identity, target.number,
                 )
+            if not stopped.is_set():
+                self._record_read_outcome(
+                    binding, succeeded=(snapshot is not None), pr_keys=((target.repo, target.number),),
+                )
             return snapshot
         except ValueError:
+            if not stopped.is_set():
+                self._record_read_outcome(
+                    binding, succeeded=False, pr_keys=((target.repo, target.number),),
+                )
             return None
+
+    def _read(
+        self, target: ObservationTarget, binding: NativeObservationBinding, *,
+        stopped: threading.Event, expires_at: int, checkpoint: Callable[[], None] | None,
+    ) -> PRSnapshot | None:
+        outcome = self._read_with_defer(
+            target, binding, stopped=stopped, expires_at=expires_at, checkpoint=checkpoint,
+        )
+        return None if outcome is _READ_DEFERRED else cast(PRSnapshot | None, outcome)

@@ -822,6 +822,8 @@ def cmd_create_pr(args: argparse.Namespace) -> int:
                 output.ok(str(result["history_action"]))
             if result.get("topic_note"):
                 output.warn(result["topic_note"])
+            for warning in result.get("warnings") or ():
+                output.warn(str(warning))
             print(
                 f"  base: {result.get('base_sha', '')[:10]}  "
                 f"head: {result.get('head_sha', '')[:10]}"

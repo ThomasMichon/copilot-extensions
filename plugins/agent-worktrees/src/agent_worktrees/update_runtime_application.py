@@ -160,6 +160,26 @@ def _declared_global_filenames(commands: list[str]) -> tuple[str, ...]:
     return tuple(dict.fromkeys(names))
 
 
+def activation_helper_payload(
+    primary: Path, fallback: Path | None, script_name: str, *, allow_fallback: bool,
+) -> Path:
+    """Resolve the payload root containing an activation helper, failing closed on linked paths."""
+    candidates: list[Path] = [primary]
+    if allow_fallback and fallback is not None and fallback != primary:
+        candidates.append(fallback)
+    for root in candidates:
+        scripts = root / "scripts"
+        script = scripts / script_name
+        for member in (root, scripts, script):
+            if _is_indirect(member):
+                raise ValueError(f"Activation helper must not be linked: {script}")
+        if script.is_file():
+            if not script.resolve().is_relative_to(root.resolve()):
+                raise ValueError(f"Activation helper escapes payload root: {script}")
+            return root
+    return primary
+
+
 def uses_decoupled_applications(sources: Mapping[str, Any] | None) -> bool:
     """Return True when updates consume prepared applications on the new footprint without global plugin installs."""
     from . import reconcile
@@ -277,6 +297,7 @@ class PreparedApplication:
     component: str
     profile: str
     payload: Path = dataclasses.field(init=False)
+    application_dir: Path = dataclasses.field(init=False)
     identity: str = dataclasses.field(init=False)
     selection: str = dataclasses.field(init=False)
     declaration: str = dataclasses.field(init=False)
@@ -326,7 +347,8 @@ class PreparedApplication:
                 "Prepared application requires complete wheel/profile/application inputs"
             )
         payload = _member(snapshot, project["payload"])
-        declaration = _read(_member(snapshot, project["application"]) / "application.json")
+        application_dir = _member(snapshot, project["application"])
+        declaration = _read(application_dir / "application.json")
         construction = declaration.get("construction")
         if (
             not isinstance(construction, dict)
@@ -412,6 +434,7 @@ class PreparedApplication:
                     raise ValueError("Prepared application has invalid runtime_scope")
         object.__setattr__(self, "snapshot", snapshot)
         object.__setattr__(self, "payload", payload)
+        object.__setattr__(self, "application_dir", application_dir)
         object.__setattr__(self, "identity", json.dumps(construction["identity"], sort_keys=True))
         object.__setattr__(self, "selection", json.dumps(selection, sort_keys=True))
         object.__setattr__(self, "declaration", json.dumps(declaration, sort_keys=True))
@@ -442,19 +465,86 @@ class PreparedApplication:
                 return scope
         return None
 
-    def validate(self, owner: Path, root: Path, environment: Mapping[str, str]) -> None:
-        from .update_runtime_target import application_profile
+    def helper(self, filename: str, *, owner: Path | None = None) -> Path:
+        """Resolve an ordinary helper from owner/payload ``scripts/`` or bundled ``runtime/``."""
+        candidates: list[tuple[Path, Path]] = []
+        if owner is not None:
+            candidates.append((owner, owner / "scripts" / filename))
+        candidates.append((self.snapshot, self.payload / "scripts" / filename))
+        candidates.append((self.snapshot, self.application_dir / "runtime" / filename))
+        for root, candidate in candidates:
+            current = candidate
+            while True:
+                if _is_indirect(current):
+                    raise ValueError(f"Prepared application helper must not be linked: {candidate}")
+                if current == root:
+                    break
+                parent = current.parent
+                if parent == current:
+                    raise ValueError(f"Prepared application helper escapes admitted root: {candidate}")
+                current = parent
+            if candidate.is_file():
+                if not candidate.resolve().is_relative_to(root.resolve()):
+                    raise ValueError(f"Prepared application helper escapes admitted root: {candidate}")
+                return candidate
+        raise FileNotFoundError(f"Prepared application helper is missing: {filename}")
+
+    def validate(
+        self, owner: Path, root: Path, environment: Mapping[str, str],
+        *, profile_owner: Path | None = None,
+    ) -> None:
+        from .update_runtime_target import application_profile, installed_application_profile
 
         observed = PreparedApplication(self.snapshot, self.component, self.profile)
         if observed != self:
             raise ValueError("Prepared application inputs changed after selection")
-        profile = application_profile(self.component, owner, root, environment)
+        profile_source = owner
+        if (
+            not os.path.lexists(owner / "runtime-source-target.json")
+            and profile_owner is not None
+            and profile_owner != owner
+        ):
+            fallback_decl = profile_owner / "runtime-source-target.json"
+            if _is_indirect(profile_owner) or _is_indirect(fallback_decl):
+                raise ValueError(f"Prepared application profile provider must not be linked: {fallback_decl}")
+            if fallback_decl.is_file():
+                profile_source = profile_owner
+        if (
+            not os.path.lexists(profile_source / "runtime-source-target.json")
+            and self.component == "agent-containers"
+            and (root / "current-version").is_file()
+            and not _is_indirect(root / "current-version")
+            and not _is_indirect(root / "versions")
+        ):
+            slot_name = (root / "current-version").read_text(encoding="utf-8").strip()
+            versions_dir = root / "versions"
+            slot = versions_dir / slot_name
+            valid_slot = (
+                bool(slot_name)
+                and "/" not in slot_name
+                and "\\" not in slot_name
+                and slot_name not in {".", ".."}
+                and slot.is_dir()
+                and not _is_indirect(slot)
+                and slot.resolve().is_relative_to(versions_dir.resolve())
+            )
+            profile = (
+                installed_application_profile(self.component, root, slot, environment)
+                if valid_slot
+                else application_profile(self.component, profile_source, root, environment)
+            )
+        else:
+            profile = application_profile(self.component, profile_source, root, environment)
         selected = json.loads(self.selection)
         if json.dumps(profile, sort_keys=True) != self.profile or selected["extras"] != (
             profile["extras"] if profile is not None else []
         ):
             raise ValueError("Application profile changed after preparation")
-        helper = self.payload / "scripts" / "install_source.py"
+        helper = self.helper("install_source.py")
+        provider_roots_helper = helper.parent / "installer_provider_roots.py"
+        if _is_indirect(provider_roots_helper):
+            raise ValueError(f"Prepared application helper must not be linked: {provider_roots_helper}")
+        has_provider_roots = provider_roots_helper.is_file()
         supported = False
         for node in ast.parse(helper.read_text(encoding="utf-8")).body:
             if isinstance(node, ast.Assign) and any(
@@ -508,7 +598,7 @@ class PreparedApplication:
             "provider_roots" in expected
             and "provider_roots" not in actual
             and expected["provider_roots"] == []
-            and not (self.payload / "scripts" / "installer_provider_roots.py").is_file()
+            and not has_provider_roots
         ):
             expected = {k: v for k, v in expected.items() if k != "provider_roots"}
         if json.dumps(actual, sort_keys=True) != json.dumps(expected, sort_keys=True):
@@ -582,7 +672,7 @@ class PreparedApplication:
             sys.executable,
             "-I",
             "-B",
-            str(self.payload / "scripts" / "install_source.py"),
+            str(self.helper("install_source.py")),
             "--install-source",
             str(self.snapshot),
             "--component",
@@ -640,7 +730,7 @@ class PreparedApplication:
                     sys.executable,
                     "-I",
                     "-B",
-                    str(owner / "scripts" / "versioned_runtime.py"),
+                    str(self.helper("versioned_runtime.py", owner=owner)),
                     "--root",
                     str(root),
                     "--json",
@@ -652,7 +742,7 @@ class PreparedApplication:
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=120 if os.name == "nt" else 30,
                 check=False,
                 **no_window_kwargs(),
             )

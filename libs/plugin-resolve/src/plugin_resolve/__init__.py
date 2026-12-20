@@ -59,6 +59,7 @@ from .promoted_override import (
     PromotedMarketplaceOverride,
     PromotedOverrideError,
     configured_promoted_footprint_root,
+    is_host_promoted_overlay,
     resolve_leased_promoted_marketplace_override,
     resolve_promoted_marketplace_override,
 )
@@ -68,6 +69,7 @@ from .settings import (
     local_marketplace_path,
     marketplace_manifest_name,
     marketplace_source_kind,
+    read_committed_repo_settings,
     read_repo_settings,
     split_source,
 )
@@ -98,6 +100,7 @@ __all__ = [
     "configured_promoted_footprint_root",
     "default_promoted_staging_dir",
     "has_plugin_manifest",
+    "is_host_promoted_overlay",
     "load_marketplace",
     "local_marketplace_path",
     "marketplace_manifest_name",
@@ -106,6 +109,7 @@ __all__ = [
     "plugin_dir",
     "promoted_lease_file_path",
     "promoted_lease_lock",
+    "read_committed_repo_settings",
     "read_promoted_footprint_lease",
     "read_repo_settings",
     "remove_promoted_footprint_lease",

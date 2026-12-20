@@ -81,9 +81,10 @@ class RepositoryConfig:
             reminder_options = {"stale_reminders"} if (
                 isinstance(raw, dict) and "stale_reminders" in raw
             ) else set()
-            population_options = {"population_filter"} if (
-                isinstance(raw, dict) and "population_filter" in raw
-            ) else set()
+            population_options = {
+                name for name in ("population_filter", "pulls_views")
+                if isinstance(raw, dict) and name in raw
+            }
             entry = _fields(raw, names | query_options | reminder_options | population_options)
             if (query_options or reminder_options or population_options) and (
                 filtered or any(
@@ -119,19 +120,34 @@ class RepositoryConfig:
             identity = RepositoryIdentity.parse(entry["identity"])
             if not filtered:
                 if identity.provider == "azure-devops":
-                    if "population_filter" not in entry:
+                    if "population_filter" not in entry and "pulls_views" not in entry:
                         raise ValueError("unselected population driver unsupported")
                 elif identity.provider in ("github", "gitea"):
                     if "population_filter" in entry:
                         raise ValueError("population_filter is supported only for azure-devops")
+                    if "pulls_views" in entry:
+                        raise ValueError("pulls_views is supported only for azure-devops")
                 else:
                     raise ValueError("unselected population driver unsupported")
+            pulls_views: tuple[str, ...] = ()
+            if "pulls_views" in entry:
+                if "pulls_views" not in inspect.signature(NativeObservationBinding).parameters:
+                    raise ValueError("selected pulls_views core unsupported")
+                from agent_pull_requests.population_inventory_observer import validate_pulls_views
+                pulls_views = validate_pulls_views(entry["pulls_views"])
             population_filter = None
             if "population_filter" in entry:
                 if "population_filter" not in inspect.signature(NativeObservationBinding).parameters:
                     raise ValueError("selected population filter core unsupported")
                 from agent_pull_requests.population_inventory_observer import load_population_filter
-                population_filter = load_population_filter(entry["population_filter"], identity.repo)
+                population_filter = load_population_filter(
+                    entry["population_filter"],
+                    identity.repo,
+                    allow_unbounded_cover=bool(pulls_views),
+                )
+            elif pulls_views:
+                from agent_pull_requests.population_inventory_observer import default_repo_filter
+                population_filter = default_repo_filter(identity.repo)
             if identity.namespace != namespace:
                 raise ValueError("repository selection namespace differs from host")
             prefix, credential = _argv(entry["prefix"]), _argv(entry["credential_command"])
@@ -145,6 +161,8 @@ class RepositoryConfig:
             extra_options: dict[str, Any] = {name: entry[name] for name in query_options}
             if population_filter is not None:
                 extra_options["population_filter"] = population_filter
+            if pulls_views:
+                extra_options["pulls_views"] = pulls_views
             observations.append(NativeObservationBinding(
                 identity.key, identity.repo, prefix[0], prefix, credential,
                 identity, entry["source_config"],

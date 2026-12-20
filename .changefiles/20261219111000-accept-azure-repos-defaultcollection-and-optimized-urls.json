@@ -1,0 +1,9 @@
+{
+  "changes": [
+    {
+      "type": "patch",
+      "plugin": "worktree-manager"
+    }
+  ],
+  "comment": "Accept Azure Repos DefaultCollection and /_git/_optimized/ HTTPS clone URLs in bootstrap_harness.repository_remote() and the new-footprint bootstrap preflight regexes"
+}

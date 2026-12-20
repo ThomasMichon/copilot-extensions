@@ -99,6 +99,7 @@ raise SystemExit(1)
 }
 _resolve_ssh_manager() { _resolve_vendored_lib ssh-manager; }
 _resolve_agent_procutil() { _resolve_vendored_lib agent-procutil; }
+_resolve_dropin_registry() { _resolve_vendored_lib dropin-registry; }
 _resolve_venue_copilot() { _resolve_vendored_lib venue-copilot; }
 _resolve_zdd() { _resolve_vendored_lib zdd; }
 _resolve_remote_login_shell() { _resolve_vendored_lib remote-login-shell; }
@@ -107,9 +108,13 @@ _resolve_machine_transport() { _resolve_vendored_lib machine-transport; }
 _resolve_plugin_resolve() { _resolve_vendored_lib plugin-resolve; }
 
 _install_agent_ssh_package() {
-    local agent_procutil_dir ssh_manager_dir venue_copilot_dir zdd_dir remote_login_shell_dir fleet_contracts_dir machine_transport_dir plugin_resolve_dir
+    local agent_procutil_dir dropin_registry_dir ssh_manager_dir venue_copilot_dir zdd_dir remote_login_shell_dir fleet_contracts_dir machine_transport_dir plugin_resolve_dir
     agent_procutil_dir="$(_resolve_agent_procutil)" || {
         _fail 'Cannot locate agent-procutil library'
+        return 1
+    }
+    dropin_registry_dir="$(_resolve_dropin_registry)" || {
+        _fail 'Cannot locate dropin-registry library'
         return 1
     }
     ssh_manager_dir="$(_resolve_ssh_manager)" || {
@@ -147,7 +152,7 @@ _install_agent_ssh_package() {
             --reinstall-package agent-plugin-resolve --refresh-package agent-plugin-resolve \
             "pyyaml>=6.0.3" \
             "$agent_procutil_dir" \
-            "$PLUGIN_DIR/libs/dropin-registry" \
+            "$dropin_registry_dir" \
             "$ssh_manager_dir" \
             "$venue_copilot_dir" \
             "$zdd_dir" \
@@ -642,7 +647,7 @@ _materialize_snapshot_vendored_libs() {
     local snapshot_dir="$1"
     mkdir -p "$snapshot_dir/libs"
     local lib source destination
-    for lib in agent-procutil ssh-manager venue-copilot zdd remote-login-shell fleet-contracts machine-transport plugin-resolve update-driver single-instance-lease configuration-layers cli-core killswitch; do
+    for lib in agent-procutil dropin-registry ssh-manager venue-copilot zdd remote-login-shell fleet-contracts machine-transport plugin-resolve update-driver single-instance-lease configuration-layers cli-core killswitch; do
         source="$(_resolve_vendored_lib "$lib")" || {
             _fail "Cannot locate required snapshot library: $lib"
             return 1
@@ -663,7 +668,7 @@ _materialize_snapshot_vendored_libs() {
     local manifest
     for manifest in "$snapshot_dir/pyproject.toml" "$snapshot_dir"/libs/*/pyproject.toml; do
         if ! awk '
-        BEGIN { split("agent-procutil ssh-manager venue-copilot zdd remote-login-shell fleet-contracts machine-transport plugin-resolve update-driver single-instance-lease configuration-layers cli-core killswitch", libs, " ") }
+        BEGIN { split("agent-procutil dropin-registry ssh-manager venue-copilot zdd remote-login-shell fleet-contracts machine-transport plugin-resolve update-driver single-instance-lease configuration-layers cli-core killswitch", libs, " ") }
         /^\[/ { sources = ($0 ~ /^\[tool\.uv\.sources\][[:space:]]*$/) }
         sources && $0 !~ /^[[:space:]]*#/ {
             for (i in libs) {

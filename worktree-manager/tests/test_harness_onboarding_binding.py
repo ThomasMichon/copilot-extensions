@@ -74,6 +74,116 @@ def check_registered_checkout_readback(tmp_path: Path, case: unittest.TestCase) 
 
 
 class BindingTest(unittest.TestCase):
+    def test_bind_companion_accepts_existing_git_suffix_and_rejects_different_remote(self) -> None:
+        cases = (
+            ("example/records", "https://github.com/example/records.git", "https://github.com/other/records.git"),
+            (
+                "https://dev.azure.com/example/project/_git/records",
+                "https://dev.azure.com/example/project/_git/records.git",
+                "https://dev.azure.com/other/project/_git/records.git",
+            ),
+            (
+                "https://example.visualstudio.com/project/_git/records",
+                "https://example.visualstudio.com/project/_git/records.git",
+                "https://other.visualstudio.com/project/_git/records.git",
+            ),
+        )
+        for requested, recorded_with_git, mismatched in cases:
+            with self.subTest(requested=requested), TemporaryDirectory() as directory:
+                tmp_path = Path(directory)
+                root = tmp_path / "footprint"
+                src = tmp_path / "src"
+                harness, companion = src / "control", src / "records"
+                harness.mkdir(parents=True)
+                companion.mkdir(parents=True)
+                bootstrap_harness._git(harness, "init", "--quiet")
+                bootstrap_harness._git(
+                    harness, "remote", "add", "origin", "https://github.com/example/control.git",
+                )
+                bootstrap_harness._git(companion, "init", "--quiet")
+                bootstrap_harness._git(companion, "remote", "add", "origin", recorded_with_git)
+                bootstrap_harness.first_registration(root, src, str(harness))
+                repos_path = root / "registry" / "repos.yaml"
+                repos_doc = json.loads(repos_path.read_text(encoding="utf-8"))
+                platform_key = harness_state._platform_key()
+                repos_doc["repos"]["records"] = {
+                    "class": "knowledge",
+                    "remote": recorded_with_git,
+                    platform_key: str(companion),
+                }
+                repos_path.write_text(json.dumps(repos_doc), encoding="utf-8")
+
+                class PersistingWriter(ModuleType):
+                    def write_binding(
+                        self, cfg: Path, _project: str, repo_name: str, *, preserve: bool = True,
+                        precondition: object = None,
+                    ) -> None:
+                        if callable(precondition):
+                            precondition()
+                        cfg.parent.mkdir(parents=True, exist_ok=True)
+                        cfg.write_text(f"knowledge_repo: {repo_name}\n", encoding="utf-8")
+
+                writer = PersistingWriter("persisting_writer")
+                bound = onboarding.bind_companion(root, harness.name, requested, companion, writer)
+                self.assertTrue(bound.samefile(companion))
+
+                # A genuinely different remote must still fail closed.
+                repos_doc["repos"]["records"]["remote"] = mismatched
+                repos_path.write_text(json.dumps(repos_doc), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "differs from the selected checkout"):
+                    onboarding.bind_companion(root, harness.name, requested, companion, writer)
+
+        # Double .git suffix on GitHub or Azure Repos must not collapse to a different repository.
+        self.assertFalse(
+            onboarding._same_remote("https://github.com/example/records.git.git", "https://github.com/example/records"),
+        )
+        self.assertTrue(
+            onboarding._same_remote("https://github.com/example/records.git.git", "https://github.com/example/records.git"),
+        )
+        for azure_base in (
+            "https://dev.azure.com/example/project/_git/records",
+            "https://example.visualstudio.com/project/_git/records",
+        ):
+            self.assertFalse(
+                onboarding._same_remote(f"{azure_base}.git", f"{azure_base}.git.git", allow_canonical_match=True),
+            )
+            self.assertFalse(
+                onboarding._same_remote(f"{azure_base}.git.git", azure_base, allow_canonical_match=True),
+            )
+        with TemporaryDirectory() as directory:
+            tmp_path = Path(directory)
+            root, src = tmp_path / "footprint", tmp_path / "src"
+            harness, dotgit_repo = src / "control", src / "records.git"
+            for repo_path, origin_url in (
+                (harness, "https://github.com/example/control.git"),
+                (dotgit_repo, "https://github.com/example/records.git.git"),
+            ):
+                repo_path.mkdir(parents=True)
+                bootstrap_harness._git(repo_path, "init", "--quiet")
+                bootstrap_harness._git(repo_path, "remote", "add", "origin", origin_url)
+            bootstrap_harness.first_registration(root, src, str(harness))
+
+            class _Writer(ModuleType):
+                def write_binding(
+                    self, cfg: Path, _project: str, repo_name: str, *, preserve: bool = True,
+                    precondition: object = None,
+                ) -> None:
+                    if callable(precondition):
+                        precondition()
+                    cfg.parent.mkdir(parents=True, exist_ok=True)
+                    cfg.write_text(f"knowledge_repo: {repo_name}\n", encoding="utf-8")
+
+            dotgit_writer = _Writer("dotgit_writer")
+            bound = onboarding.bind_companion(
+                root, harness.name, "https://github.com/example/records.git.git", dotgit_repo, dotgit_writer,
+            )
+            self.assertTrue(bound.samefile(dotgit_repo))
+            # Re-binding against the just-persisted canonical repos.yaml entry also succeeds.
+            bound_again = onboarding.bind_companion(
+                root, harness.name, "https://github.com/example/records.git.git", dotgit_repo, dotgit_writer,
+            )
+            self.assertTrue(bound_again.samefile(dotgit_repo))
+
     def test_marketplace_opt_out_then_machine_override(self) -> None:
         with TemporaryDirectory() as directory:
             root = Path(directory)

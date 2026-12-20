@@ -44,6 +44,79 @@ if [[ "$ACTION" == uninstall ]]; then
     set -- "${__uninstall_args[@]}"
 fi
 
+_normalize_posix_path() {
+    local raw="$1"
+    while [[ "$raw" != "/" && "$raw" == */ ]]; do
+        raw="${raw%/}"
+    done
+    if [[ -d "$raw" ]]; then
+        (cd -P -- "$raw" 2>/dev/null && pwd) || printf '%s\n' "$raw"
+        return 0
+    fi
+    local parent="$raw"
+    local suffix=""
+    while [[ "$parent" != "/" && "$parent" != "." && ! -d "$parent" ]]; do
+        suffix="/${parent##*/}${suffix}"
+        parent="${parent%/*}"
+        [[ -n "$parent" ]] || parent="/"
+    done
+    if [[ -d "$parent" ]]; then
+        local resolved_parent
+        resolved_parent="$(cd -P -- "$parent" 2>/dev/null && pwd || printf '%s' "$parent")"
+        if [[ "$resolved_parent" == "/" ]]; then
+            printf '%s\n' "${suffix:-/}"
+        else
+            printf '%s\n' "${resolved_parent}${suffix}"
+        fi
+        return 0
+    fi
+    printf '%s\n' "$raw"
+}
+
+# Refuse running the legacy .venv/bin installer against a new-footprint
+# application root (~/.copilot-extensions/apps/agent-logger or any root whose
+# versions/ slots carry application.json) so it can never overwrite
+# apps/agent-logger/current-version.
+_assert_not_new_footprint_target() {
+    local target_root="$1"
+    local explicit_install_dir="$2"
+    local normalized_target
+    normalized_target="$(_normalize_posix_path "$target_root")"
+    if [[ -n "${HOME:-}" ]]; then
+        local apps_prefix
+        apps_prefix="$(_normalize_posix_path "${HOME%/}/.copilot-extensions/apps")"
+        if [[ "$normalized_target" == "$apps_prefix" || "$normalized_target" == "$apps_prefix/"* ]]; then
+            printf "Refusing to run legacy agent-logger install.sh against new-footprint application root '%s'. Manage new-footprint applications via worktree-manager/bootstrap.\n" "$normalized_target" >&2
+            exit 1
+        fi
+    fi
+    if [[ -d "$normalized_target/versions" ]]; then
+        local slot_json
+        for slot_json in "$normalized_target"/versions/*/application.json; do
+            if [[ -f "$slot_json" ]]; then
+                printf "Refusing to run legacy agent-logger install.sh against new-footprint application root '%s' (contains application.json slots). Manage new-footprint applications via worktree-manager/bootstrap instead of overwriting current-version.\n" "$normalized_target" >&2
+                exit 1
+            fi
+        done
+    fi
+    if [[ "$explicit_install_dir" == 0 && -n "${HOME:-}" ]]; then
+        local selector="${HOME%/}/.copilot-extensions/install-footprint"
+        local new_app_root="${HOME%/}/.copilot-extensions/apps/agent-logger"
+        if [[ -f "$selector" && ! -L "$selector" && -d "$new_app_root" ]]; then
+            local sel_size
+            sel_size="$(wc -c < "$selector" 2>/dev/null | tr -d '[:space:]')"
+            if [[ "$sel_size" =~ ^[0-9]+$ && "$sel_size" -le 64 ]]; then
+                local sel_text
+                sel_text="$(tr -d '\r' < "$selector" && printf x)"
+                if [[ "$sel_text" == "newx" || "$sel_text" == $'new\nx' ]]; then
+                    printf "Refusing to run legacy agent-logger install.sh on a new-footprint host (install-footprint=new; active app root '%s'). Manage new-footprint applications via worktree-manager/bootstrap.\n" "$new_app_root" >&2
+                    exit 1
+                fi
+            fi
+        fi
+    fi
+}
+
 # Staging itself writes installation state, so publication admission precedes it.
 case "$ACTION" in
     install|update|stamp|provision)
@@ -64,13 +137,16 @@ case "$ACTION" in
         export COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT="$__publication_project"
         __publication_args=("$@")
         __publication_root="$INSTALL_DIR"
+        __publication_explicit_install_dir=0
         for ((__publication_i=1; __publication_i<${#__publication_args[@]}; __publication_i++)); do
             if [[ "${__publication_args[__publication_i]}" == --install-dir ]]; then
                 __publication_i=$((__publication_i + 1))
                 __publication_root="${__publication_args[__publication_i]:?--install-dir requires a directory}"
+                __publication_explicit_install_dir=1
             fi
         done
         [[ "$__publication_root" == /* ]] || __publication_root="$PWD/$__publication_root"
+        _assert_not_new_footprint_target "$__publication_root" "$__publication_explicit_install_dir"
         for ((__publication_i=1; __publication_i<${#__publication_args[@]}; __publication_i++)); do
             if [[ "${__publication_args[__publication_i]}" == --install-dir ]]; then
                 __publication_i=$((__publication_i + 1))

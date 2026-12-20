@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 import hashlib
+import json
 import os
 import re
 import stat
 import sys
 from pathlib import Path
+from typing import Any
 
 INSTALL_DIR_ENV = "AGENT_DISPATCH_INSTALL_DIR"
 LEGACY_INSTALL_DIRNAME = ".agent-dispatch"  # marketplace-isolation: allow legacy-compatibility
@@ -228,22 +232,342 @@ def coordinator_service_environment(
     return apply_service_env_overlay(env, root, strict=strict)
 
 
-def capture_service_environment(root: Path) -> dict[str, str]:
+def _validate_captured_root_pins(
+    original: dict[str, str], effective: dict[str, str], root: Path, *, source_name: str,
+) -> dict[str, str]:
     from . import config
 
-    original = dict(os.environ)
-    effective = coordinator_service_environment(original, root, strict=True)
     if effective.get(INSTALL_DIR_ENV) != original.get(INSTALL_DIR_ENV) and (
         not effective.get(INSTALL_DIR_ENV) or Path(effective[INSTALL_DIR_ENV]).expanduser() != root
     ):
-        raise ValueError("service.env cannot redirect the selected installation")
+        raise ValueError(f"{source_name} cannot redirect the selected installation")
     key = "COPILOT_EXTENSIONS_CONTEXT"
     if effective.get(key, "").strip() != original.get(key, "").strip():
-        raise ValueError("service.env cannot change installation context")
+        raise ValueError(f"{source_name} cannot change installation context")
     routing = config.routing_dir()
     key = config.ROUTING_DIR_ENV
     if effective.get(key) != original.get(key) and Path(effective.get(key) or root).expanduser() != routing:
-        raise ValueError("service.env cannot redirect the selected routing directory")
+        raise ValueError(f"{source_name} cannot redirect the selected routing directory")
     effective[INSTALL_DIR_ENV] = str(root)
     effective[key] = str(routing)
     return effective
+
+
+def capture_service_environment(root: Path) -> dict[str, str]:
+    original = dict(os.environ)
+    effective = coordinator_service_environment(original, root, strict=True)
+    return _validate_captured_root_pins(original, effective, root, source_name="service.env")
+
+
+_COORDINATOR_SHARED_KEYS = ("AGENT_DISPATCH_TOKEN", "AGENT_DISPATCH_DB")
+_SECRET_OVERLAY_KEYS = frozenset({"AGENT_DISPATCH_TOKEN"})
+COORDINATOR_CONFIG_IDENTITY_ENV = "_AGENT_DISPATCH_COORDINATOR_CONFIG_IDENTITY"
+SUPERVISOR_PRE_OVERLAY_ENV = "_AGENT_DISPATCH_SUPERVISOR_PRE_OVERLAY"
+SUPERVISOR_PROFILE_SOURCE_ENV = "_AGENT_DISPATCH_SUPERVISOR_PROFILE_SOURCE"
+SUPERVISOR_ISOLATED_ENV = "_AGENT_DISPATCH_SUPERVISOR_ISOLATED"
+
+
+def _del_env_key(env: dict[str, str], key: str) -> None:
+    if os.name == "nt":
+        upper = key.upper()
+        for existing in [name for name in env if name.upper() == upper]:
+            del env[existing]
+    else:
+        env.pop(key, None)
+
+
+def _set_env_key(env: dict[str, str], key: str, value: str) -> None:
+    _del_env_key(env, key)
+    env[key.upper() if os.name == "nt" else key] = value
+
+
+def _get_env_key(env: Mapping[str, str], key: str) -> str | None:
+    if os.name == "nt":
+        upper = key.upper()
+        for existing, value in env.items():
+            if existing.upper() == upper:
+                return value
+        return None
+    return env.get(key)
+
+
+def clean_supervisor_base(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Restore pre-overlay env values and strip carried coordinator-identity metadata."""
+    cleaned = dict(os.environ if env is None else env)
+    raw_snapshot = _get_env_key(cleaned, SUPERVISOR_PRE_OVERLAY_ENV)
+    if raw_snapshot:
+        try:
+            snapshot = json.loads(raw_snapshot)
+        except json.JSONDecodeError:
+            snapshot = None
+        if isinstance(snapshot, dict):
+            for key, prior in snapshot.items():
+                if not isinstance(key, str) or not key.strip():
+                    continue
+                if prior is None:
+                    _del_env_key(cleaned, key)
+                elif isinstance(prior, str):
+                    _set_env_key(cleaned, key, prior)
+    _del_env_key(cleaned, SUPERVISOR_PRE_OVERLAY_ENV)
+    _del_env_key(cleaned, SUPERVISOR_PROFILE_SOURCE_ENV)
+    _del_env_key(cleaned, COORDINATOR_CONFIG_IDENTITY_ENV)
+    _del_env_key(cleaned, SUPERVISOR_ISOLATED_ENV)
+    return cleaned
+
+
+def scrub_leaked_coordinator_env(
+    env: dict[str, str],
+    root: Path,
+    *,
+    profile_values: Mapping[str, str] | None = None,
+) -> list[str]:
+    """Strip coordinator-only service.env keys inherited from a pre-isolation incumbent."""
+    if _get_env_key(env, SUPERVISOR_ISOLATED_ENV) == "1":
+        return []
+    removed: list[str] = []
+    env_file = root / "service.env"
+    if env_file.is_file():
+        from .registrar_discovery import _parse_env_file
+
+        raw_service = _parse_env_file(env_file, strict=True)
+        expanded = coordinator_service_environment(dict(env), root, strict=True)
+        preserved = {
+            *(k.upper() for k in _COORDINATOR_SHARED_KEYS),
+            *(k.upper() for k in (profile_values or ())),
+            INSTALL_DIR_ENV.upper(),
+            "AGENT_DISPATCH_REGISTRAR_DIR",
+            "COPILOT_EXTENSIONS_CONTEXT",
+            "AGENT_DISPATCH_ROUTING_DIR",
+        }
+        for key in raw_service:
+            if key.upper() in preserved:
+                continue
+            current = _get_env_key(env, key)
+            leaked = _get_env_key(expanded, key)
+            if current is not None and current == leaked:
+                _del_env_key(env, key)
+                removed.append(key)
+    _set_env_key(env, SUPERVISOR_ISOLATED_ENV, "1")
+    return removed
+
+
+def scrub_legacy_bootstrap_environment(
+    daemon: Any, root: Path, *, logger: Any = None,
+) -> list[str]:
+    """Drop coordinator-only service.env vars leaked by a pre-isolation incumbent."""
+    from .registrar_discovery import _parse_env_file
+
+    if _get_env_key(os.environ, SUPERVISOR_ISOLATED_ENV) == "1":
+        return []
+    master_profile = getattr(daemon, "_master_profile", None)
+    profile_values: Mapping[str, str] | None = None
+    try:
+        if master_profile is not None:
+            if getattr(master_profile, "profile_values", None) is not None:
+                profile_values = master_profile.profile_values
+            elif master_profile.path.is_file():
+                profile_values = _parse_env_file(master_profile.path, strict=True)
+        elif (root / "supervisor.env").is_file():
+            profile_values = _parse_env_file(root / "supervisor.env", strict=True)
+        env_copy = dict(os.environ)
+        removed = scrub_leaked_coordinator_env(env_copy, root, profile_values=profile_values)
+        for key in removed:
+            for existing in [name for name in list(os.environ) if name.upper() == key.upper()]:
+                os.environ.pop(existing, None)
+        os.environ[SUPERVISOR_ISOLATED_ENV] = "1"
+        if hasattr(daemon, "pool_publication_enabled"):
+            daemon.pool_publication_enabled = (
+                (_get_env_key(os.environ, "AGENT_DISPATCH_POOL_PUBLICATION") or "").strip().lower()
+                in {"1", "true", "yes", "on"}
+            )
+        if removed and logger is not None:
+            logger.info(
+                "Scrubbed legacy leaked coordinator service.env key(s) at supervisor bootstrap: %s",
+                ", ".join(sorted(removed)),
+            )
+        return removed
+    except (OSError, ValueError, RuntimeError):
+        if logger is not None:
+            logger.warning("Could not scrub legacy leaked coordinator env at supervisor bootstrap", exc_info=True)
+        return []
+
+
+@contextmanager
+def temporary_environment(env: dict[str, str] | None) -> Iterator[None]:
+    if env is None:
+        yield
+        return
+    saved = dict(os.environ)
+    try:
+        os.environ.clear()
+        os.environ.update(env)
+        yield
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+
+def _record_pre_overlay(
+    pre_overlay: dict[str, str | None], original: Mapping[str, str], key: str,
+) -> None:
+    norm = key.upper() if os.name == "nt" else key
+    if norm in pre_overlay:
+        return
+    prior = _get_env_key(original, key)
+    if prior is not None and norm.upper() in _SECRET_OVERLAY_KEYS:
+        return
+    pre_overlay[norm] = prior
+
+
+def capture_supervisor_environment(
+    root: Path,
+    *,
+    profile_values: dict[str, str] | None = None,
+    profile_name: str = "supervisor.env",
+    base: Mapping[str, str] | None = None,
+    service_env: dict[str, str] | None = None,
+    coordinator_identity: str | None = None,
+) -> dict[str, str]:
+    """Build supervisor env from clean base + shared client pins + captured profile values."""
+    original = dict(os.environ if base is None else base)
+    effective = dict(original)
+    _del_env_key(effective, COORDINATOR_CONFIG_IDENTITY_ENV)
+    _del_env_key(effective, SUPERVISOR_PRE_OVERLAY_ENV)
+    _del_env_key(effective, SUPERVISOR_PROFILE_SOURCE_ENV)
+    pre_overlay: dict[str, str | None] = {}
+    if service_env is not None:
+        for shared_key in _COORDINATOR_SHARED_KEYS:
+            value = _get_env_key(service_env, shared_key)
+            if value is not None:
+                _record_pre_overlay(pre_overlay, original, shared_key)
+                _set_env_key(effective, shared_key, value)
+    _set_env_key(effective, "AGENT_DISPATCH_REGISTRAR_DIR", str(root.expanduser().absolute() / "registrar"))
+    if profile_values is not None:
+        for k, value in profile_values.items():
+            _record_pre_overlay(pre_overlay, original, k)
+            _set_env_key(effective, k, _expand_service_env_value(value, effective))
+        _set_env_key(effective, SUPERVISOR_PROFILE_SOURCE_ENV, profile_name)
+    if pre_overlay:
+        _set_env_key(effective, SUPERVISOR_PRE_OVERLAY_ENV, json.dumps(pre_overlay, sort_keys=True))
+    _set_env_key(effective, SUPERVISOR_ISOLATED_ENV, "1")
+    if coordinator_identity:
+        _set_env_key(effective, COORDINATOR_CONFIG_IDENTITY_ENV, coordinator_identity)
+    return _validate_captured_root_pins(original, effective, root, source_name=profile_name)
+
+
+def _config_from_env(env: Mapping[str, str], root: Path) -> Any:
+    from .config import Config, DEFAULT_HOST
+
+    def _truthy(name: str) -> bool:
+        return (_get_env_key(env, name) or "").strip().lower() in {"1", "true", "yes", "on"}
+
+    raw_install = (_get_env_key(env, INSTALL_DIR_ENV) or "").strip()
+    install_root = Path(raw_install).expanduser() if raw_install else root
+    return Config(
+        host=_get_env_key(env, "AGENT_DISPATCH_HOST") or DEFAULT_HOST,
+        db_path=_get_env_key(env, "AGENT_DISPATCH_DB") or str(install_root / "tasks.db"),
+        pool_publication_enabled=_truthy("AGENT_DISPATCH_POOL_PUBLICATION"),
+        relationship_admission=_get_env_key(env, "AGENT_DISPATCH_RELATIONSHIP_ADMISSION"),
+        relationship_authority=_get_env_key(env, "AGENT_DISPATCH_RELATIONSHIP_AUTHORITY"),
+    )
+
+
+def _identity_for_env(
+    root: Path,
+    service_env: dict[str, str],
+    *,
+    load_config_fn: Callable[[], Any],
+    config_identity_fn: Callable[..., str],
+) -> str:
+    from . import config as config_mod
+
+    if load_config_fn is config_mod.load_config:
+        return str(config_identity_fn(_config_from_env(service_env, root), base_dir=root))
+    with temporary_environment(service_env):
+        return str(config_identity_fn(load_config_fn(), base_dir=root))
+
+
+def coordinator_config_identity(
+    root: Path,
+    *,
+    load_config_fn: Callable[[], Any],
+    config_identity_fn: Callable[..., str],
+    base: Mapping[str, str] | None = None,
+    captured: dict[str, str] | None = None,
+) -> str:
+    """Return the pre-profile coordinator config identity without supervisor leakage."""
+    if captured is not None:
+        return _identity_for_env(
+            root, captured, load_config_fn=load_config_fn, config_identity_fn=config_identity_fn,
+        )
+    if base is None:
+        carried = _get_env_key(os.environ, COORDINATOR_CONFIG_IDENTITY_ENV)
+        if carried:
+            return carried
+    source = clean_supervisor_base(os.environ) if base is None else dict(base)
+    service_env = coordinator_service_environment(source, root, strict=True)
+    service_env = _validate_captured_root_pins(source, service_env, root, source_name="service.env")
+    return _identity_for_env(
+        root, service_env, load_config_fn=load_config_fn, config_identity_fn=config_identity_fn,
+    )
+
+
+def successor_supervisor_environment(
+    root: Path,
+    *,
+    load_config_fn: Callable[[], Any],
+    config_identity_fn: Callable[..., str],
+    profile_values: dict[str, str] | None = None,
+    profile_name: str = "supervisor.env",
+    base: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Refresh coordinator pins, config identity, and profile values for a successor."""
+    source_env = os.environ if base is None else base
+    already_isolated = _get_env_key(source_env, SUPERVISOR_ISOLATED_ENV) == "1"
+    clean_base = clean_supervisor_base(source_env)
+    if not already_isolated:
+        scrub_leaked_coordinator_env(clean_base, root, profile_values=profile_values)
+        _del_env_key(clean_base, SUPERVISOR_ISOLATED_ENV)
+    service_env = coordinator_service_environment(clean_base, root, strict=True)
+    service_env = _validate_captured_root_pins(
+        clean_base, service_env, root, source_name="service.env",
+    )
+    coord_id = coordinator_config_identity(
+        root,
+        load_config_fn=load_config_fn,
+        config_identity_fn=config_identity_fn,
+        captured=service_env,
+    )
+    return capture_supervisor_environment(
+        root,
+        profile_values=profile_values,
+        profile_name=profile_name,
+        base=clean_base,
+        service_env=service_env,
+        coordinator_identity=coord_id,
+    )
+
+
+def resolve_plan_supervisor_environment(
+    root: Path,
+    plan: Any,
+    *,
+    base: dict[str, str],
+    service_env: dict[str, str],
+    coordinator_identity: str,
+    default_env: dict[str, str],
+) -> dict[str, str]:
+    """Validate and build the captured supervisor environment for a startup plan."""
+    if hasattr(plan, "profile_values"):
+        return capture_supervisor_environment(
+            root, profile_values=plan.profile_values, base=base,
+            service_env=service_env, coordinator_identity=coordinator_identity,
+        )
+    if hasattr(plan, "profile_environments"):
+        for profile, _, _ in plan.profiles:
+            capture_supervisor_environment(
+                root, profile_values=plan.profile_environments.get(profile),
+                profile_name=profile.name, base=base,
+                service_env=service_env, coordinator_identity=coordinator_identity,
+            )
+    return default_env

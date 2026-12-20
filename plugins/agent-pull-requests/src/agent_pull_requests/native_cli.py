@@ -316,6 +316,19 @@ def run(
             if diagnostic and diagnostic != cancel_payload["error"]:
                 print(f"agent-pull-requests: {diagnostic}", file=sys.stderr)
         return int(cancel_code)
+    if args.command == "reconcile-creation":
+        from .native_creation_reconcile import run as reconciliation_run
+        rec_code, rec_payload = cast(
+            Callable[..., tuple[int, dict[str, Any]]], reconciliation_run
+        )(args, prefix_factory)
+        if args.json or not rec_payload.get("error"):
+            print(json.dumps(rec_payload, indent=2, sort_keys=True))
+        else:
+            print(f"agent-pull-requests: {rec_payload['error']}", file=sys.stderr)
+            diagnostic = rec_payload["frontend"].get("diagnostic")
+            if diagnostic and diagnostic != rec_payload["error"]:
+                print(f"agent-pull-requests: {diagnostic}", file=sys.stderr)
+        return int(rec_code)
     sanitized_cleanup: list[Any] = []
     retain_temp = False
     try:

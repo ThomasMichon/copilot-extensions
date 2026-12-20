@@ -450,6 +450,32 @@ def test_v2_stale_earlier_boot_hint_first_is_rejected_for_current_boot_host(
     assert targets_loc[0]["registration"]["session_id"] is None
 
 
+@pytest.mark.parametrize(
+    "state,identity,availability,reason",
+    [
+        ("bound", "dead", "available", None),
+        ("bound", "reused", "available", None),
+        ("bound", "matching", "unavailable", "host_metadata_unconfirmed"),
+        ("bound", "unknown", "unavailable", "host_metadata_unconfirmed"),
+        ("reserved", "unknown", "unavailable", "host_metadata_unconfirmed"),
+        ("reserved", "dead", "unavailable", "host_metadata_unconfirmed"),
+    ],
+)
+def test_non_running_host_record_ignores_dead_or_reused_bound_process_and_fails_closed_otherwise(
+    host: Any,
+    state: str,
+    identity: str,
+    availability: str,
+    reason: str | None,
+) -> None:
+    record, _, _, _ = host
+    record["state"] = state
+    record["process_identity_state"] = identity
+    targets, source = inventory.registered_hosts()
+    assert targets == []
+    assert source == {"availability": availability, "reason": reason}
+
+
 def test_v2_warm_reads_skip_historical_directory_scans_beyond_cache_capacity(
     host: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

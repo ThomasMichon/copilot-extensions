@@ -573,7 +573,9 @@ def resolve_owner(
             if not (paired or ordinary):
                 return None
         receiving = config if config.repo_name == ref.project else execution_spaces.project_record_config(record)
-        if is_local(record, receiving):
+        from .checkout_hydration_catalog import placement_matches
+
+        if is_local(record, receiving) or placement_matches(record, receiving):
             return path
     except (AttributeError, KeyError, TypeError, OSError, ValueError, RuntimeError, cfg.yaml.YAMLError, git_ops.GitError):
         pass
@@ -583,13 +585,18 @@ def resolve_owner(
 def resolve_retired_finalized_owner(
     ref: ClaimRef | None, config: cfg.Config, *, child: WorktreeRecord,
 ) -> Path | None:
-    """Resolve a same-host retired parent ledger during cleanup of a finalized child.
+    """Resolve a same-host absent-checkout parent ledger during cleanup of a finalized child.
 
     Guards the actual cross-space and live-claim invariants without spawning
-    Git or mux subprocesses on an already-retired parent:
+    Git or mux subprocesses on an absent-checkout parent:
     - Never applies to active/unfinalized children or paired knowledge companions.
-    - Requires same-host reporter, finalized/archived absent local parent ledger
-      unregistered in Git's worktree inventory, and a unique settled claim.
+    - Requires same-host reporter, non-dehydrated local parent ledger whose
+      checkout is absent on disk and unregistered in Git's worktree inventory
+      (still rejecting raw ``rmtree`` and dehydrated checkouts), and a unique
+      settled claim (``released``, ``abandoned``, or ``at-rest``). An active
+      parent whose checkout exists already admits cleanup of a finalized child
+      via :func:`resolve_owner`; accepting the same settled-claim proof when
+      its checkout was unregistered avoids permanent deadlocks.
     """
     from . import execution_spaces, tracking
     from .checkout_hydration_catalog import is_dehydrated
@@ -616,7 +623,10 @@ def resolve_retired_finalized_owner(
             return None
         reporting_context = child._reporting_context if ref.project == child.repo else None
         parent = tracking.load_record(path, copy_result=False, reporting_context=reporting_context)
-        if parent.status not in {"finalized", "archived"} or is_dehydrated(parent):
+        if (
+            parent.status not in {"active", "complete", "completed", "finalized", "archived"}
+            or is_dehydrated(parent)
+        ):
             return None
         if any(
             getattr(getattr(subject, "_reporting_context", None), "unavailable", False)

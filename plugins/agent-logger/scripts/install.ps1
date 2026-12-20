@@ -97,8 +97,61 @@ function Copy-InstallerStageDirectory {
 }
 # === end install-contract:v4 payload-copy ===
 
+# Refuse running the legacy .venv/bin installer against a new-footprint
+# application root (~/.copilot-extensions/apps/agent-logger or any root whose
+# versions/ slots carry application.json) so it can never overwrite
+# apps/agent-logger/current-version.
+function Assert-NotNewFootprintTarget {
+    param([string]$TargetRoot, [bool]$ExplicitInstallDir)
+    $profileRoot = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+    $normalizedTarget = [IO.Path]::GetFullPath($TargetRoot).TrimEnd('\', '/')
+    if ($profileRoot) {
+        $appsPrefix = [IO.Path]::GetFullPath((Join-Path $profileRoot '.copilot-extensions\apps')).TrimEnd('\', '/')
+        if (
+            $normalizedTarget.Equals($appsPrefix, [StringComparison]::OrdinalIgnoreCase) -or
+            $normalizedTarget.StartsWith($appsPrefix + '\', [StringComparison]::OrdinalIgnoreCase) -or
+            $normalizedTarget.StartsWith($appsPrefix + '/', [StringComparison]::OrdinalIgnoreCase)
+        ) {
+            throw ("Refusing to run legacy agent-logger install.ps1 against new-footprint application root '$normalizedTarget'. " +
+                'Manage new-footprint applications via worktree-manager/bootstrap (application.json __source-start reconciles Windows scheduling when windows_scheduled_task: enabled is set in config.yaml).')
+        }
+    }
+    $versionsDir = Join-Path $normalizedTarget 'versions'
+    if (Test-Path -LiteralPath $versionsDir -PathType Container) {
+        $hasAppSlot = @(Get-ChildItem -LiteralPath $versionsDir -Directory -ErrorAction SilentlyContinue | Where-Object {
+            Test-Path -LiteralPath (Join-Path $_.FullName 'application.json') -PathType Leaf
+        }).Count -gt 0
+        if ($hasAppSlot) {
+            throw ("Refusing to run legacy agent-logger install.ps1 against new-footprint application root '$normalizedTarget' (contains application.json slots). " +
+                'Manage new-footprint applications via worktree-manager/bootstrap instead of overwriting current-version.')
+        }
+    }
+    if (-not $ExplicitInstallDir -and $profileRoot) {
+        $selector = Join-Path $profileRoot '.copilot-extensions\install-footprint'
+        $newAppRoot = Join-Path $profileRoot '.copilot-extensions\apps\agent-logger'
+        if ((Test-Path -LiteralPath $selector -PathType Leaf) -and (Test-Path -LiteralPath $newAppRoot -PathType Container)) {
+            try {
+                $selItem = Get-Item -LiteralPath $selector -Force -ErrorAction Stop
+                if (-not ($selItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $selItem.Length -le 64) {
+                    $selText = [IO.File]::ReadAllText($selector, [Text.UTF8Encoding]::new($false, $true))
+                    if ($selText -cmatch '^new(?:\r?\n)?\z') {
+                        throw ("Refusing to run legacy agent-logger install.ps1 on a new-footprint host (install-footprint=new; active app root '$newAppRoot'). " +
+                            'Manage new-footprint applications via worktree-manager/bootstrap (application.json __source-start reconciles Windows scheduling when windows_scheduled_task: enabled is set in config.yaml).')
+                    }
+                }
+            } catch {
+                if ($_.Exception.Message -like 'Refusing to run legacy agent-logger install.ps1*') { throw }
+            }
+        }
+    }
+}
+
 # Staging itself writes installation state, so publication admission precedes it.
 if ($Action -in @('install', 'update', 'stamp', 'provision')) {
+    $guardRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($(if ($InstallDir) {
+        $InstallDir
+    } else { Join-Path $env:USERPROFILE '.agent-logger' }))
+    Assert-NotNewFootprintTarget -TargetRoot $guardRoot -ExplicitInstallDir ([bool]$InstallDir)
     . (Join-Path $PSScriptRoot 'versioned_runtime_native.ps1')
     $publicationProject = if ($env:COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT -and (
         $env:COPILOT_EXTENSIONS_COMMAND_LIFECYCLE -or

@@ -14,12 +14,13 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
+from .conventions import LOCAL_MARKETPLACE_SOURCE_KINDS
 from .execution import execution_environment
 from .marketplace import Marketplace, load_marketplace, plugin_dir
 from .payload import dependencies, plugin_manifest, publication_metadata, report_diagnostic
 from .settings import (
-    RepoPluginSettings, local_marketplace_path, marketplace_manifest_name, read_repo_settings,
-    split_source,
+    RepoPluginSettings, local_marketplace_path, marketplace_manifest_name,
+    read_committed_repo_settings, read_repo_settings, split_source,
 )
 from .target import common_identity, owned_relative, repository_info
 
@@ -357,6 +358,61 @@ def build_plan(
                     override.marketplace_dir,
                     RepoPluginSettings(marketplaces={_PROMOTED_MP: definition}),
                 )
+    elif local_mode == "copy" and any(
+        identity(selection_spec(spec)["source"])[1] == "copilot-extensions"
+        for spec in specs
+    ):
+        from .promoted_override import (
+            MARKETPLACE_NAME as _PROMOTED_MP,
+            is_host_promoted_overlay,
+        )
+
+        existing_owner = owners.get(_PROMOTED_MP)
+        if existing_owner is not None:
+            owner_root, owner_settings = existing_owner
+            if is_host_promoted_overlay(
+                _PROMOTED_MP, owner_root, owner_settings, env=environment,
+            ):
+                overlay_def = owner_settings.marketplaces.get(_PROMOTED_MP)
+                replacement: tuple[Path, RepoPluginSettings, dict[str, Any]] | None = None
+                for candidate_root in repo_roots:
+                    effective = owner_settings if candidate_root == owner_root else read_repo_settings(candidate_root)
+                    if _PROMOTED_MP not in effective.marketplaces:
+                        continue
+                    if is_host_promoted_overlay(_PROMOTED_MP, candidate_root, effective, env=environment):
+                        committed = read_committed_repo_settings(candidate_root)
+                        if _PROMOTED_MP not in committed.marketplaces:
+                            continue
+                        candidate_def = committed.marketplaces[_PROMOTED_MP]
+                        candidate_settings = RepoPluginSettings(
+                            enabled=effective.enabled,
+                            marketplaces={**effective.marketplaces, _PROMOTED_MP: candidate_def},
+                        )
+                    else:
+                        candidate_def = effective.marketplaces[_PROMOTED_MP]
+                        candidate_settings = effective
+                    replacement = (candidate_root, candidate_settings, candidate_def)
+                    break
+                if replacement is not None:
+                    rep_root, rep_settings, rep_def = replacement
+                    owners[_PROMOTED_MP] = (rep_root, rep_settings)
+                    declarations[_PROMOTED_MP] = rep_def
+                else:
+                    owners.pop(_PROMOTED_MP, None)
+                    caller_def = (marketplaces or {}).get(_PROMOTED_MP)
+                    caller_kind = (
+                        caller_def.get("source", {}).get("source")
+                        if isinstance(caller_def, dict) and isinstance(caller_def.get("source"), dict)
+                        else None
+                    )
+                    if (
+                        caller_def is not None
+                        and caller_def != overlay_def
+                        and caller_kind not in LOCAL_MARKETPLACE_SOURCE_KINDS
+                    ):
+                        declarations[_PROMOTED_MP] = caller_def
+                    elif declarations.get(_PROMOTED_MP) == overlay_def:
+                        declarations.pop(_PROMOTED_MP, None)
     plugins = []
     visited = set()
     for spec in specs:

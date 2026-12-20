@@ -104,4 +104,4 @@ publication-state and numbered-abandonment controls. Their disposable Git
 fixtures and read-only provider adapters do not qualify a production runtime or
 authorize cancellation of any real record.
 
-See [CLI reference](cli-reference.md) and [publication architecture](architecture.md).
+See [CLI reference](cli-reference.md), [publication architecture](architecture.md), and [reconciling ambiguous legacy creations](pr-creation-reconciliation.md).

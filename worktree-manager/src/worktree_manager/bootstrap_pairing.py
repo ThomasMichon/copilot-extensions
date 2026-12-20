@@ -30,6 +30,8 @@ def _portable_file(onedrive: Path, harness: str) -> Path:
 def remember_bound(local_config: Path, harness_remote: str, knowledge_remote: str, onedrive: Path,
                    *, registered_knowledge: Path) -> None:
     """Persist only repo identities; never replace a different saved preference implicitly."""
+    if bootstrap_harness._is_other_host_remote(harness_remote):
+        return
     harness = _portable_identity(harness_remote)
     name, knowledge = bootstrap_harness.repository_remote(knowledge_remote)
     if select(local_config, harness, None, None) != ("local", name):
@@ -70,6 +72,8 @@ def select(
     if explicit is not None:
         return "explicit", bootstrap_harness.repository_remote(explicit)[1]
     if onedrive is None or not harness_remote:
+        return "absent", None
+    if bootstrap_harness._is_other_host_remote(harness_remote):
         return "absent", None
     normalized = _portable_identity(harness_remote)
     path = _portable_file(onedrive, normalized)

@@ -1,0 +1,9 @@
+{
+  "comment": "Allow Windows daemon breakaway for owns_relay external drivers and recover running-but-unready members on start",
+  "changes": [
+    {
+      "plugin": "agent-containers",
+      "type": "patch"
+    }
+  ]
+}

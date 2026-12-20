@@ -5,7 +5,14 @@
     {
       "canonicalDir": "libs/configuration-layers/src",
       "payloadDir": "scripts/runtime-source-tools/policy",
-      "files": ["configuration_layers/__init__.py", "configuration_context/__init__.py"]
+      "files": [
+        "configuration_layers/__init__.py",
+        "configuration_layers/service_federation.py",
+        "configuration_context/__init__.py",
+        "configuration_context/footprint.py",
+        "configuration_context/readiness.py",
+        "configuration_context/runtime.py"
+      ]
     },
     {
       "canonicalDir": "plugins/agent-index/scripts",
@@ -27,7 +34,7 @@
     {
       "canonicalDir": "plugins/agent-worktrees/src/agent_worktrees",
       "payloadDir": "scripts/runtime-source-tools/knowledge_composition",
-      "files": ["knowledge_overlay.py", "knowledge_plugin_committed.py"]
+      "files": ["knowledge_overlay.py", "knowledge_plugin_committed.py", "promoted_footprint_ledger.py"]
     },
     {
       "canonicalDir": "tools",
@@ -134,7 +141,9 @@
       "canonicalDir": "libs/agent-procutil/src/agent_procutil",
       "payloadDir": "scripts/runtime-input-provider/libs/agent-procutil/src/agent_procutil",
       "files": [
-        "__init__.py", "_async.py", "_caller_owned.py", "_daemon_instance_child.py",
+        "__init__.py", "_async.py", "_caller_owned.py",
+        "_daemon_instance_bootstrap.py", "_daemon_instance_bootstrap_contract.py",
+        "_daemon_instance_bootstrap_identity.py", "_daemon_instance_child.py",
         "_daemon_instance_cli.py", "_daemon_instance_clock.py", "_daemon_instance_identity.py",
         "_daemon_instance_io.py",
         "_daemon_instance_linux.py", "_daemon_instance_native.py", "_daemon_instance_owner.py",
@@ -145,7 +154,8 @@
         "_native_query.py", "_output_relay.py", "_retirement_channel.py",
         "_retirement_custodian.py", "_shell_caller_owned.py", "_spawn_signals.py", "_terminal_offer.py",
         "_suspended_handoff.py", "async_foreground.py",
-        "_windows_caller_owned.py", "_windows_job_types.py", "_windows_parent_job.py", "_windows_owned_output.py",
+        "_windows_caller_owned.py", "_windows_job_types.py", "_windows_low_integrity.py",
+        "_windows_low_integrity_io.py", "_windows_parent_job.py", "_windows_owned_output.py",
         "cleanup_diagnostics.py",
         "daemon_broker.py", "daemon_instance_runtime.pyz", "daemon_instances.ps1",
         "daemon_instances.py", "daemon_instances.sh", "daemon.py", "diagnostics.py",
@@ -193,6 +203,9 @@
         "agent-procutil/src/agent_procutil/__init__.py",
         "agent-procutil/src/agent_procutil/_async.py",
         "agent-procutil/src/agent_procutil/_caller_owned.py",
+        "agent-procutil/src/agent_procutil/_daemon_instance_bootstrap.py",
+        "agent-procutil/src/agent_procutil/_daemon_instance_bootstrap_contract.py",
+        "agent-procutil/src/agent_procutil/_daemon_instance_bootstrap_identity.py",
         "agent-procutil/src/agent_procutil/_daemon_instance_child.py",
         "agent-procutil/src/agent_procutil/_daemon_instance_cli.py",
         "agent-procutil/src/agent_procutil/_daemon_instance_clock.py",
@@ -225,6 +238,8 @@
         "agent-procutil/src/agent_procutil/_terminal_offer.py",
         "agent-procutil/src/agent_procutil/_windows_caller_owned.py",
         "agent-procutil/src/agent_procutil/_windows_job_types.py",
+        "agent-procutil/src/agent_procutil/_windows_low_integrity.py",
+        "agent-procutil/src/agent_procutil/_windows_low_integrity_io.py",
         "agent-procutil/src/agent_procutil/_windows_parent_job.py",
         "agent-procutil/src/agent_procutil/_windows_owned_output.py",
         "agent-procutil/src/agent_procutil/async_foreground.py",

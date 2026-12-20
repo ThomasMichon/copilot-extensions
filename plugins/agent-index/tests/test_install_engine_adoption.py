@@ -711,8 +711,8 @@ def snapshot_source(tmp_path: Path) -> Path:
         "zdd", "agent-procutil", "dropin-registry", "single-instance-lease", "update-driver",
         "configuration-layers",
     ):
-        origin = (PLUGIN if library == "dropin-registry" else REPO) / "libs" / library
-        destination = (source if library == "dropin-registry" else source.parents[1]) / "libs" / library
+        origin = REPO / "libs" / library
+        destination = source.parents[1] / "libs" / library
         destination.mkdir(parents=True)
         shutil.copy2(origin / "pyproject.toml", destination / "pyproject.toml")
         (destination / "fixture.py").write_text("identity = 1\n", encoding="utf-8")

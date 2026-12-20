@@ -208,6 +208,78 @@ def main(argv: Sequence[str] | None = None) -> int:
     reconcile_cmd.add_argument("--dirty", action="store_true")
     reconcile_cmd.add_argument("--dry-run", action="store_true")
     reconcile_cmd.add_argument("--json", action="store_true")
+    init_gw = commands.add_parser(
+        "init-gateway",
+        help="Generate unified Fleet Gateway CA, server TLS cert, P-256 principal keys, listener.json, and policy.json v4",
+    )
+    init_gw.add_argument("--output-dir", type=Path, required=True)
+    init_gw.add_argument("--fleet", required=True)
+    init_gw.add_argument("--gateway", required=True)
+    init_gw.add_argument("--host", default=None)
+    init_gw.add_argument("--port", type=int, default=8443)
+    init_gw.add_argument("--origin", default="https://fleet-gateway:8443")
+    init_gw.add_argument("--container-tls-dir", default="/run/tls")
+    init_gw.add_argument("--local-only", action="store_true", help="Bind loopback-only (remote=false)")
+    init_gw.add_argument("--san-dns", action="append", default=[])
+    init_gw.add_argument("--san-ip", action="append", default=[])
+    init_gw.add_argument(
+        "--extra-caller",
+        action="append",
+        help="Repeatable principal=slot1,slot2[:METHOD1,METHOD2] caller binding",
+    )
+    init_gw.add_argument("--cert-days", type=int, default=365)
+    init_gw.add_argument("--trust-days", type=int, default=365)
+    init_gw.add_argument("--revision", type=int, default=None)
+    init_gw.add_argument("--force", action="store_true")
+    init_gw.add_argument("--dry-run", action="store_true")
+    wp_cmd = commands.add_parser(
+        "render-worker-periphery",
+        help="Render worker komodo-core-tunnel.service, komodo-periphery.container Quadlet, and restricted authorized_keys line",
+    )
+    wp_cmd.add_argument("--server-name", required=True)
+    wp_cmd.add_argument("--controller-host", required=True)
+    wp_cmd.add_argument("--controller-ssh-user", required=True)
+    wp_cmd.add_argument("--service-user", required=True)
+    wp_cmd.add_argument("--service-uid", type=int, required=True)
+    wp_cmd.add_argument("--service-gid", type=int, required=True)
+    wp_cmd.add_argument("--linger-enabled", action="store_true")
+    wp_cmd.add_argument("--state-root", required=True)
+    wp_cmd.add_argument("--periphery-image", required=True)
+    wp_cmd.add_argument("--periphery-env-file", required=True)
+    wp_cmd.add_argument("--ssh-identity-file", required=True)
+    wp_cmd.add_argument("--ssh-known-hosts-file", required=True)
+    wp_cmd.add_argument("--ssh-public-key")
+    wp_cmd.add_argument("--ssh-public-key-file", type=Path)
+    wp_cmd.add_argument("--podman-socket")
+    wp_cmd.add_argument("--local-core-port", type=int, default=9120)
+    wp_cmd.add_argument("--remote-core-port", type=int, default=9120)
+    wp_cmd.add_argument("--selinux-label", default="none")
+    wp_cmd.add_argument("--ssh-binary", default="/usr/bin/ssh")
+    wp_cmd.add_argument("--systemd-user-dir", type=Path)
+    wp_cmd.add_argument("--quadlet-dir", type=Path)
+    wp_cmd.add_argument("--dry-run", action="store_true")
+    enroll_cmd = commands.add_parser(
+        "enroll-komodo-server",
+        help="Idempotently register a Komodo Core server, bind its Periphery public key, and verify Ok state",
+    )
+    enroll_cmd.add_argument("--komodo-url", default="http://127.0.0.1:9120")
+    enroll_cmd.add_argument("--server-name", required=True)
+    enroll_key = enroll_cmd.add_mutually_exclusive_group(required=True)
+    enroll_key.add_argument("--periphery-public-key")
+    enroll_key.add_argument("--periphery-public-key-file", type=Path)
+    enroll_cmd.add_argument("--region")
+    enroll_cmd.add_argument("--admin-username-secret", default="fleet-komodo-admin-username")
+    enroll_cmd.add_argument("--admin-password-secret", default="fleet-komodo-admin-password")
+    enroll_cmd.add_argument("--no-wait", action="store_true")
+    enroll_cmd.add_argument("--max-polls", type=int, default=30)
+    enroll_cmd.add_argument("--dry-run", action="store_true")
+    from .komodo_reconcile_cli import register_komodo_reconcile_cli
+    from .vault_token_fetch import register_vault_token_fetch_cli
+    from .workstation_opt_in_cli import register_workstation_opt_in_cli
+
+    register_komodo_reconcile_cli(commands)
+    register_vault_token_fetch_cli(commands)
+    register_workstation_opt_in_cli(commands)
     inspection = commands.add_parser("inspect", help="Inspect explicit release snapshots; never probe or install")
     inspection.add_argument("--release", type=Path, required=True)
     inspection.add_argument("--observation", type=Path, help="Explicit installation observation; absent means unknown")
@@ -412,6 +484,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .gateway_ssh import role_cli as gateway_role_cli
 
         return gateway_role_cli.run_cli(args)
+    if args.command == "vault-token-fetch":
+        from .vault_token_fetch import run_vault_token_fetch_cli
+
+        return run_vault_token_fetch_cli(args)
     if args.command == "credential":
         from .gateway_contract import ForgeScope, GatewayError, encode, parse, require
 
@@ -704,6 +780,123 @@ def main(argv: Sequence[str] | None = None) -> int:
             from .reconciler_adapters import run_cli_reconcile
 
             result = run_cli_reconcile(args, read_json=read)
+        elif args.command == "init-gateway":
+            try:
+                from .gateway_bootstrap import (
+                    DEFAULT_CALLERS,
+                    DEFAULT_DISJOINT_SLOTS,
+                    init_gateway_bundle,
+                    parse_extra_callers,
+                )
+            except ImportError as exc:
+                raise PlanError("init-gateway requires the auth/service-gateway extra") from exc
+
+            extra = parse_extra_callers(
+                args.extra_caller,
+                valid_slots=[slot.name for slot in DEFAULT_DISJOINT_SLOTS],
+            )
+            result = init_gateway_bundle(
+                output_dir=args.output_dir,
+                fleet=args.fleet,
+                gateway=args.gateway,
+                host=args.host,
+                port=args.port,
+                origin=args.origin,
+                remote=not args.local_only,
+                container_tls_dir=args.container_tls_dir,
+                slots=DEFAULT_DISJOINT_SLOTS,
+                callers=(*DEFAULT_CALLERS, *extra),
+                san_dns=args.san_dns,
+                san_ips=args.san_ip,
+                cert_days=args.cert_days,
+                trust_days=args.trust_days,
+                revision=args.revision,
+                force=args.force,
+                dry_run=args.dry_run,
+            )
+        elif args.command == "render-worker-periphery":
+            from .worker_periphery import (
+                WORKER_PERIPHERY_SCHEMA,
+                WorkerPeripherySpec,
+                render_worker_periphery_units,
+                write_worker_periphery_units,
+            )
+
+            ssh_pubkey = args.ssh_public_key
+            if args.ssh_public_key_file is not None:
+                try:
+                    ssh_pubkey = args.ssh_public_key_file.read_text(encoding="utf-8").strip()
+                except OSError:
+                    raise PlanError("ssh_public_key_file could not be read") from None
+            wp_spec = WorkerPeripherySpec(
+                server_name=args.server_name,
+                controller_host=args.controller_host,
+                controller_ssh_user=args.controller_ssh_user,
+                service_user=args.service_user,
+                service_uid=args.service_uid,
+                service_gid=args.service_gid,
+                linger_enabled=args.linger_enabled,
+                state_root=args.state_root,
+                periphery_image=args.periphery_image,
+                periphery_env_file=args.periphery_env_file,
+                ssh_identity_file=args.ssh_identity_file,
+                ssh_known_hosts_file=args.ssh_known_hosts_file,
+                ssh_public_key=ssh_pubkey,
+                podman_socket=args.podman_socket,
+                local_core_port=args.local_core_port,
+                remote_core_port=args.remote_core_port,
+                selinux_label=args.selinux_label,
+                ssh_binary=args.ssh_binary,
+            )
+            if not args.dry_run and (
+                args.systemd_user_dir is not None or args.quadlet_dir is not None
+            ):
+                if args.systemd_user_dir is None or args.quadlet_dir is None:
+                    raise PlanError(
+                        "writing worker units requires both --systemd-user-dir and --quadlet-dir"
+                    )
+                result = write_worker_periphery_units(
+                    wp_spec,
+                    systemd_user_dir=args.systemd_user_dir,
+                    quadlet_dir=args.quadlet_dir,
+                )
+            else:
+                result = {
+                    "schema": WORKER_PERIPHERY_SCHEMA,
+                    "version": 1,
+                    "server_name": wp_spec.server_name,
+                    "dry_run": bool(args.dry_run),
+                    "units": render_worker_periphery_units(wp_spec),
+                }
+        elif args.command == "enroll-komodo-server":
+            from .worker_periphery import enroll_komodo_server
+
+            if args.periphery_public_key_file is not None:
+                try:
+                    pubkey_val = args.periphery_public_key_file.read_text(encoding="utf-8").strip()
+                except OSError:
+                    raise PlanError("periphery_public_key_file could not be read") from None
+            else:
+                pubkey_val = args.periphery_public_key
+            result = enroll_komodo_server(
+                komodo_url=args.komodo_url,
+                server_name=args.server_name,
+                periphery_public_key=pubkey_val,
+                region=args.region,
+                admin_username_secret=args.admin_username_secret,
+                admin_password_secret=args.admin_password_secret,
+                wait_ok=not args.no_wait,
+                max_polls=args.max_polls,
+                dry_run=args.dry_run,
+            )
+        elif args.command in ("komodo-reconcile", "render-reconcile-timer"):
+            from .komodo_reconcile_cli import run_komodo_reconcile_cli
+
+            result = run_komodo_reconcile_cli(args)
+        elif args.command in ("workstation-opt-in", "gateway-tunnel-conduit"):
+            from .workstation_opt_in_cli import run_workstation_opt_in_cli
+
+            result = run_workstation_opt_in_cli(args, read_json=read)
         elif args.command == "design":
             from .loadouts import design_loadout
 
@@ -731,7 +924,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"fleet-manager: {exc}", file=sys.stderr)
         return 1
     print(serialized)
-    if args.command in ("doctor", "client-state", "client-generation", "compile-manifest"):
+    if args.command in (
+        "doctor",
+        "client-state",
+        "client-generation",
+        "compile-manifest",
+        "init-gateway",
+        "render-worker-periphery",
+        "enroll-komodo-server",
+        "komodo-reconcile",
+        "render-reconcile-timer",
+        "workstation-opt-in",
+        "gateway-tunnel-conduit",
+    ):
         return 0
     if args.command == "admit-manifest":
         return 0 if result["status"] == "admitted_standing" else 2

@@ -30,7 +30,7 @@ def test_real_wheels_verify_and_reject_frozen_pre_seam_core(distribution_root: P
         repo / "plugins" / "agent-index",
         repo / "libs" / "zdd",
         repo / "libs" / "agent-procutil",
-        repo / "plugins" / "agent-index" / "libs" / "dropin-registry",
+        repo / "libs" / "dropin-registry",
     )
     bundle = distribution_root / "bundle"
     bundle.mkdir()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -337,6 +338,89 @@ class TestAzLoginErrors:
             )
 
         assert result is None
+
+
+class TestSingleFlightAndGhAuthCaching:
+
+    @pytest.mark.asyncio
+    async def test_az_login_single_flights_concurrent_cold_misses(self) -> None:
+        resource = "https://management.azure.com/"
+        source = AzLoginSource(allowed_resources=[resource])
+        calls = 0
+
+        async def slow_exec(*_args: object, **_kwargs: object) -> MagicMock:
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0.03)
+            return _mock_process(stdout=_make_az_response(token=f"tok-{calls}"))
+
+        with patch("asyncio.create_subprocess_exec", side_effect=slow_exec):
+            results = await asyncio.gather(
+                source.resolve("get-azure-token", {"resource": resource}),
+                source.resolve("get-azure-token", {"resource": resource}),
+                source.resolve("get-azure-token", {"resource": resource}),
+            )
+
+        assert calls == 1
+        assert all(r is not None and "token=tok-1" in r for r in results)
+
+    @pytest.mark.asyncio
+    async def test_gh_auth_caches_single_flights_and_expires(self) -> None:
+        from credential_relay.sources.gh_auth import GhAuthSource
+
+        source = GhAuthSource(account="alice", github_hosts=["github.com"], cache_ttl_seconds=0.08)
+        calls = 0
+
+        async def slow_gh(*_args: object, **_kwargs: object) -> MagicMock:
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(0.02)
+            return _mock_process(stdout=f"gho_tok_{calls}\n")
+
+        with patch("asyncio.create_subprocess_exec", side_effect=slow_gh):
+            first_batch = await asyncio.gather(
+                source.resolve("get-github-token", {"host": "github.com"}),
+                source.resolve("get-github-token", {"host": "github.com"}),
+            )
+            cached_hit = await source.resolve("get-github-token", {"host": "github.com"})
+            assert calls == 1
+            assert all(r is not None and "token=gho_tok_1" in r for r in (*first_batch, cached_hit))
+            await asyncio.sleep(0.11)
+            refreshed = await source.resolve("get-github-token", {"host": "github.com"})
+            assert calls == 2
+            assert refreshed is not None and "token=gho_tok_2" in refreshed
+
+    @pytest.mark.asyncio
+    async def test_gh_auth_unbound_hostless_request_bypasses_cache(self) -> None:
+        from credential_relay.sources.gh_auth import GhAuthSource
+
+        source = GhAuthSource(account=None, github_hosts=["github.com"], cache_ttl_seconds=60.0)
+        calls = 0
+
+        async def next_gh(*_args: object, **_kwargs: object) -> MagicMock:
+            nonlocal calls
+            calls += 1
+            return _mock_process(stdout=f"gho_ambient_{calls}\n")
+
+        with patch("asyncio.create_subprocess_exec", side_effect=next_gh):
+            r1 = await source.resolve("get-github-token", {"host": "github.com"})
+            r2 = await source.resolve("get-github-token", {})
+            assert calls == 2
+            assert r1 is not None and "token=gho_ambient_1" in r1
+            assert r2 is not None and "token=gho_ambient_2" in r2
+
+    @pytest.mark.asyncio
+    async def test_account_relay_reuses_gh_source_instance(self, tmp_path: Path) -> None:
+        from credential_relay.account_relay import AccountRelay
+
+        policy = tmp_path / "policy.json"
+        policy.write_text("{}", encoding="utf-8")
+        relay = AccountRelay(str(policy))
+        s1 = relay._gh_source_for("alice", "github.com")
+        s2 = relay._gh_source_for("alice", "GITHUB.COM")
+        s3 = relay._gh_source_for("bob", "github.com")
+        assert s1 is s2
+        assert s1 is not s3
 
 
 # ---------------------------------------------------------------------------

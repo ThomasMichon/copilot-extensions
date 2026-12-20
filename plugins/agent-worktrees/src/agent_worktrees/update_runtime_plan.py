@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -53,11 +54,8 @@ def _machine_gate_blocks(name: str, scope: str, context: Path | None) -> bool:
     return bool(_seam("update_runtime", "_machine_gate_blocks")(name, scope, context))
 
 
-def _installer_timeout(
-    owner: str, name: str, environment: Mapping[str, str], plugin_dir: Path,
-) -> int:
-    deadline: int = _seam(owner, "_installer_timeout")(name, environment, plugin_dir)
-    return deadline
+def _installer_timeout(owner: str, name: str, environment: Mapping[str, str], plugin_dir: Path) -> int:
+    return int(_seam(owner, "_installer_timeout")(name, environment, plugin_dir))
 
 
 def _installer_deadline_status(owner: str, error: Exception) -> str:
@@ -82,6 +80,7 @@ class RuntimeUpdateStep:
     source_target: SourceRuntimeTarget | None = None
     project_root: Path | None = None
     repository_contexts: tuple[Path, ...] | None = None
+    profile_owner: Path | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "environment", MappingProxyType(dict(self.environment)))
@@ -163,11 +162,7 @@ def _multi_repository(name: str, contexts: tuple[Path, ...]) -> bool:
 
 
 def _prepared_application(source: PreparedRuntimeSource | None) -> Any | None:
-    if source is None or source.application is None:
-        return None
-    import os
-
-    if os.environ.get("COPILOT_EXTENSIONS_CONTEXT"):
+    if source is None or source.application is None or os.environ.get("COPILOT_EXTENSIONS_CONTEXT"):
         return None
     footprint_fn = getattr(reconcile, "install_footprint", None)
     if callable(footprint_fn) and footprint_fn() != "new":
@@ -179,14 +174,20 @@ def _prepared_application(source: PreparedRuntimeSource | None) -> Any | None:
     return source.application if isinstance(source.application, PreparedApplication) else None
 
 
-def _source_runtime_scope(
-    source: PreparedRuntimeSource, fallback_payload: Path | None = None,
-) -> str | None:
+def _source_runtime_scope(source: PreparedRuntimeSource, fallback_payload: Path | None = None) -> str | None:
     app = _prepared_application(source)
     if app is not None:
         resolved = app.resolved_runtime_scope(fallback_payload)
         return resolved if isinstance(resolved, str) else None
     return reconcile.manifest_runtime_scope(source.payload)
+
+
+def _resolve_activation_payload(primary: Path, fallback: Path | None, script_name: str, *, allow_fallback: bool) -> Path:
+    try:
+        from .update_runtime_application import activation_helper_payload
+        return activation_helper_payload(primary, fallback, script_name, allow_fallback=allow_fallback)
+    except ImportError:
+        return primary
 
 
 def _select_inputs(
@@ -201,11 +202,7 @@ def _select_inputs(
         scope_fallback = step.payload
         owner_payload = (
             app.payload
-            if (
-                app is not None
-                and callable(is_app_managed)
-                and bool(is_app_managed(step.name, reconcile._home()))
-            )
+            if app is not None and callable(is_app_managed) and bool(is_app_managed(step.name, reconcile._home()))
             else step.payload
         )
         if owner_payload != step.payload:
@@ -224,15 +221,14 @@ def _select_inputs(
                 raise ValueError("Prepared payload does not declare an installable runtime scope")
             if step.name == "agent-index":
                 source.validate(step.name, owner_payload, environment)
-                project = _index_repository(source.payload, project, repository_contexts, environment)
+                index_payload = _resolve_activation_payload(source.payload, scope_fallback, "resolve-activation-role.py", allow_fallback=app is not None)
+                project = _index_repository(index_payload, project, repository_contexts, environment)
                 if project is not None and not environment.get("AGENT_INDEX_REPO"):
                     environment["AGENT_INDEX_REPO"] = str(project.resolve())
             try:
                 per_repo_gate = step.name == "agent-vault" and len(repository_contexts) > 1
                 if not per_repo_gate and _machine_gate_blocks(step.name, scope, project):
-                    return dataclasses.replace(
-                        step, status=MACHINE_GATED_SKIP, eligible=False, source=source,
-                    )
+                    return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False, source=source)
             except MachineDetectionError as error:
                 return dataclasses.replace(step, status=f"machine detection failed: {error}")
             if step.name != "agent-index":
@@ -243,6 +239,7 @@ def _select_inputs(
         install_project = (project or Path.cwd()).resolve()
         if step.name == "agent-vault":
             payload = source.payload if source else step.payload
+            vault_payload = _resolve_activation_payload(payload, scope_fallback, "runtime-activation.py", allow_fallback=app is not None)
             candidates = tuple(dict.fromkeys(p.resolve() for p in repository_contexts or (install_project,)))
             if _multi_repository(step.name, repository_contexts):
                 if source is not None and _prepared_application(source) is not None:
@@ -263,7 +260,7 @@ def _select_inputs(
                     continue
                 allowed = True
                 environment["COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT"] = str(candidate)
-                if not _vault_inactive(payload, candidate, environment) and selected is None:
+                if not _vault_inactive(vault_payload, candidate, environment) and selected is None:
                     selected = candidate
             if not allowed:
                 return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False, source=source)
@@ -273,7 +270,7 @@ def _select_inputs(
         environment["COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT"] = str(install_project)
         if source is not None:
             if source.application is not None:
-                source.application.validate(owner_payload, root, environment)
+                source.application.validate(owner_payload, root, environment, profile_owner=scope_fallback)
             else:
                 source.installer_arguments("windows" if sys.platform == "win32" else "posix")
                 source_target = (
@@ -297,6 +294,7 @@ def _select_inputs(
                 source.version if source else reconcile.payload_version(step.payload)
             ),
             project_root=project,
+            profile_owner=scope_fallback,
         )
     except MachineDetectionError as error:
         return dataclasses.replace(step, status=f"machine detection failed: {error}")
@@ -548,6 +546,22 @@ def _local_checkout_plugin_dir(name: str, context: Path | None) -> Path | None:
     return local_checkout_plugin_dir(name, context)
 
 
+def _resolve_non_override_payload_dir(name: str, context: Path | None) -> tuple[bool, Path | None]:
+    try:
+        from ._promoted_payload import resolve_non_override_payload_dir
+        return resolve_non_override_payload_dir(name, context)
+    except ImportError:
+        return False, reconcile.core_installed_payload_dir(name)
+
+
+def _live_directory_lookup(name: str, context: Path | None) -> tuple[str, Path | None]:
+    try:
+        from ._promoted_payload import lookup_live_directory_plugin
+        return lookup_live_directory_plugin(name, context)
+    except ImportError:
+        return "inactive", None
+
+
 def plan_registered(
     name: str, platform_name: str, *, force: bool, gate_context: Path | None = None,
     source: PreparedRuntimeSource | None = None,
@@ -558,14 +572,15 @@ def plan_registered(
         if active_override is not None and not _namespaced_cell_active(name):
             pdir = active_override.plugin_dir(name)
         else:
-            pdir = reconcile.core_installed_payload_dir(name)
-        if pdir is None:
-            pdir = _local_checkout_plugin_dir(name, gate_context)
+            removed, pdir = _resolve_non_override_payload_dir(name, gate_context)
+            if removed and _prepared_application(source) is None:
+                return RuntimeUpdateStep(
+                    name, "runtime_reconcile", Path(),
+                    status="SKIPPED (not in live marketplace)", required=False,
+                )
         return _plan_registered_scoped(
-            name, platform_name, force=force, gate_context=gate_context,
-            source=source, repository_contexts=repository_contexts,
-            check_footprint=check_footprint,
-            pdir=pdir,
+            name, platform_name, force=force, gate_context=gate_context, source=source,
+            repository_contexts=repository_contexts, check_footprint=check_footprint, pdir=pdir,
         )
 
 
@@ -846,38 +861,33 @@ def plan_modules(
             )
         else:
             with _promoted_scope(target_ctx) as active_override:
+                app_source = sources.get(name) if sources is not None else None
+                app = _prepared_application(app_source)
+                mod_pdir: Path | None = pdir
+                live_kind = "inactive"
                 if active_override is not None:
                     if _namespaced_cell_active(name):
-                        cell_pdir = reconcile.core_installed_payload_dir(name) or pdir
-                        step = plan_module(
-                            name, cell_pdir, platform_name, force=force or name in force_runtimes,
-                            gate_context=target_ctx,
-                            repository_contexts=target.planning_contexts(name) if target else (),
-                            source=sources.get(name) if sources is not None else None,
-                        )
+                        mod_pdir = reconcile.core_installed_payload_dir(name) or pdir
                     else:
-                        promoted_pdir = active_override.plugin_dir(name)
-                        app_source = sources.get(name) if sources is not None else None
-                        app = _prepared_application(app_source)
-                        if promoted_pdir is None and app is not None:
-                            promoted_pdir = app.payload
-                        if promoted_pdir is None:
-                            step = RuntimeUpdateStep(
-                                name, "module_update", Path(), status="payload not installed",
-                            )
+                        mod_pdir = active_override.plugin_dir(name) or (app.payload if app is not None else None)
+                else:
+                    live_kind, live_pdir = _live_directory_lookup(name, target_ctx)
+                    if live_kind != "inactive":
+                        if live_kind == "remote" or _namespaced_cell_active(name):
+                            mod_pdir = reconcile.core_installed_payload_dir(name) or pdir
                         else:
-                            step = plan_module(
-                                name, promoted_pdir, platform_name, force=force or name in force_runtimes,
-                                gate_context=target_ctx,
-                                repository_contexts=target.planning_contexts(name) if target else (),
-                                source=app_source,
-                            )
+                            mod_pdir = live_pdir if live_pdir is not None else (app.payload if app is not None else None)
+                if mod_pdir is None:
+                    missing_status, missing_req = (
+                        ("SKIPPED (not in live marketplace)", False) if active_override is None and live_kind == "absent"
+                        else ("payload not installed", True)
+                    )
+                    step = RuntimeUpdateStep(name, "module_update", Path(), status=missing_status, required=missing_req)
                 else:
                     step = plan_module(
-                        name, pdir, platform_name, force=force or name in force_runtimes,
-                        gate_context=target_ctx,
+                        name, mod_pdir, platform_name, force=force or name in force_runtimes,
+                        gate_context=target_ctx, source=app_source,
                         repository_contexts=target.planning_contexts(name) if target else (),
-                        source=sources.get(name) if sources is not None else None,
                     )
         steps.append(step)
     return tuple(steps)

@@ -483,7 +483,7 @@ if ! "$cleanup"; then
         [[ -z $selected || -d $selected ]] && continue
         if [[ $selected =~ ^[[:alnum:]][[:alnum:]._-]*/[[:alnum:]][[:alnum:]._-]*$ ]]; then
             url="https://github.com/$selected.git"
-        elif [[ $selected =~ ^https://(github\.com/[^/?#]+/[^/?#]+|dev\.azure\.com/[^/?#]+/[^/?#]+/_git/[^/?#]+|[a-z0-9-]+\.visualstudio\.com/[^/?#]+/_git/[^/?#]+)$ ]]; then
+        elif [[ $selected =~ ^https://(github\.com/[^/?#]+/[^/?#]+|dev\.azure\.com/[^/?#]+/[^/?#]+/_git/(_optimized/)?[^/?#]+|[a-z0-9-]+\.visualstudio\.com/(DefaultCollection/)?[^/?#]+/_git/(_optimized/)?[^/?#]+)$ ]]; then
             url=$selected
         else
             printf 'Unsupported remote repository locator\n' >&2; exit 2

@@ -924,11 +924,13 @@ def test_json_and_passthrough_share_exact_scoped_command_and_environment(
 def test_e22_prepare_suite_scales_preparation_budget_for_new_footprint_portfolio(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """E22: prepare_suite scales deadline with portfolio size instead of timing out at 600s."""
-    assert update._preparation_budget_seconds(1) == 1800.0
-    assert update._preparation_budget_seconds(6) == 1800.0
-    assert update._preparation_budget_seconds(12) == 3600.0
-    assert update._preparation_budget_seconds(25) == 5400.0
+    """E22: prepare_suite scales deadline with fixed overhead + portfolio size inside the 7200s ceiling."""
+    assert update._preparation_budget_seconds(1) == 1860.0
+    assert update._preparation_budget_seconds(4) == 2940.0
+    assert update._preparation_budget_seconds(6) == 3660.0
+    assert update._preparation_budget_seconds(11) == 5460.0
+    assert update._preparation_budget_seconds(12) == 5820.0
+    assert update._preparation_budget_seconds(25) == 6000.0
 
     # Simulate selector=new with 11 updatable apps + 2 protected SSH carriers.
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
@@ -996,9 +998,9 @@ def test_e22_prepare_suite_scales_preparation_budget_for_new_footprint_portfolio
 
     prepared = update.prepare_suite(None, [])
     assert seen_names == [tuple(sorted(non_ssh))]
-    assert seen_deadlines == [("acquire", 4300.0), ("prepare", 4300.0)]
+    assert seen_deadlines == [("acquire", 6460.0), ("prepare", 6460.0)]
     assert len(synced_calls) == 1
-    assert synced_calls[0][1] == 4300.0
+    assert synced_calls[0][1] == 6460.0
     packet = json.loads(prepared.arguments[prepared.arguments.index("--runtime-sources") + 1])
     assert set(packet["sources"]) == set(non_ssh)
     assert "agent-ssh" not in packet["sources"] and "agent-ssh-service" not in packet["sources"]
@@ -1529,5 +1531,103 @@ def test_prepare_suite_local_promotion_ignores_profile_error_for_retired_target(
     packet = json.loads(prepared.arguments[prepared.arguments.index("--runtime-sources") + 1])
     assert tuple(sorted(packet["sources"])) == ("agent-worktrees",)
     assert "budget-guidance" not in packet["sources"]
+
+
+def test_prepare_applications_discards_failed_output_directory_without_touching_siblings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failed or timed-out application preparation removes its own partial output directory."""
+    from types import SimpleNamespace
+    from worktree_manager import runtime_source_prepare as rsp
+
+    tool_dir = tmp_path / "tools"
+    tool_dir.mkdir()
+    tool = tool_dir / "prepare.py"
+    tool.write_text("# stub\n", encoding="utf-8")
+    (tool_dir / "local_install_source.py").write_text("# stub\n", encoding="utf-8")
+
+    apps_dir = tmp_path / "runtime-sources" / "applications"
+    output = apps_dir / "failed-run-uuid"
+    sibling = apps_dir / "good-sibling-uuid"
+    sibling.mkdir(parents=True)
+    (sibling / "keep.txt").write_text("keep", encoding="utf-8")
+
+    def fake_run_owned(*_args: Any, **_kwargs: Any) -> Any:
+        (output / "source").mkdir(parents=True, exist_ok=True)
+        readonly = output / "source" / "partial.bin"
+        readonly.write_bytes(b"partial-build")
+        os.chmod(readonly, 0o444)
+        raise subprocess.TimeoutExpired(["local_install_source.py"], 1800)
+
+    fake_engine = SimpleNamespace(
+        _select_uv_executable=lambda path: path,
+        _native_retained_path=lambda p: str(p),
+        run_owned=fake_run_owned,
+    )
+    monkeypatch.setattr(rsp, "_runtime_installer", lambda: SimpleNamespace(engine=fake_engine))
+    resolved = ResolvedSource(
+        config.RuntimeSource("main"), tmp_path / "src", "a" * 40, "b" * 40, "a" * 40, "a" * 40,
+    )
+    with pytest.raises(ValueError, match="Complete-application preparation failed"):
+        rsp.prepare_applications(
+            tool, resolved, ("agent-worktrees",), output,
+            deadline=time.monotonic() + 60, uv=Path("uv"),
+        )
+    assert not output.exists()
+    assert (sibling / "keep.txt").read_text(encoding="utf-8") == "keep"
+
+    # Pre-existing output directory is refused before launch and survives intact.
+    existing = apps_dir / "existing-good-uuid"
+    existing.mkdir(parents=True)
+    (existing / "snapshot.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="already exists"):
+        rsp.prepare_applications(
+            tool, resolved, ("agent-worktrees",), existing,
+            deadline=time.monotonic() + 60, uv=Path("uv"),
+        )
+    assert (existing / "snapshot.json").read_text(encoding="utf-8") == "{}"
+
+    # Symlink output refuses traversal and preserves the external target.
+    external = tmp_path / "external-target"
+    external.mkdir()
+    (external / "precious.txt").write_text("safe", encoding="utf-8")
+    link_output: Path | None = apps_dir / "linked-uuid"
+    try:
+        assert link_output is not None
+        link_output.symlink_to(external, target_is_directory=True)
+    except OSError:
+        link_output = None
+    if link_output is not None:
+        rsp._discard_failed_output(link_output, native=str)
+        assert (external / "precious.txt").read_text(encoding="utf-8") == "safe"
+
+    # Cleanup permission/open failure never masks the original preparation error.
+    locked_output = apps_dir / "locked-uuid"
+    locked_output.mkdir(parents=True)
+    monkeypatch.setattr("agent_procutil.scratch.remove_scratch", lambda *_a, **_kw: (_ for _ in ()).throw(PermissionError("denied")))
+    rsp._discard_failed_output(locked_output, native=str)
+    assert locked_output.exists()
+
+    # _repair_application_engine passes a fresh non-existing output path under its staging tempdir.
+    from worktree_manager import update_bootstrap
+
+    repair_outputs: list[Path] = []
+    monkeypatch.setattr("worktree_manager.self_install.default_root", lambda: tmp_path / "mgr-root")
+    monkeypatch.setattr("worktree_manager.runtime_source_prepare.preparer", lambda: tool)
+
+    def fake_prepare_fp(_tool: Path, _src: ResolvedSource, out: Path, **_kw: Any) -> Path:
+        assert not out.exists()
+        repair_outputs.append(out)
+        return out / "footprint"
+
+    monkeypatch.setattr("worktree_manager.runtime_source_prepare.prepare_footprint", fake_prepare_fp)
+    monkeypatch.setattr(
+        update_bootstrap, "_install_repaired_engine_footprint",
+        lambda fp, _env, **_kw: update_bootstrap.RepairResult(True, None),
+    )
+    res = update_bootstrap._repair_application_engine(resolved, {})
+    assert len(repair_outputs) == 1 and repair_outputs[0].name == "output"
+    assert res == update_bootstrap.RepairResult(True, None)
+
 
 

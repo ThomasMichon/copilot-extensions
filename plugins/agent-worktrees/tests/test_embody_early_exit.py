@@ -71,6 +71,16 @@ def test_embody_wait_distinguishes_exact_early_exit_from_another_attempt(
     monkeypatch.setattr(tracking, "load_record", lambda _path: SimpleNamespace(
         resolved_head_session=None,
     ))
+    monkeypatch.setattr(
+        embody_receipt,
+        "observe_starting_pane",
+        lambda session_name, pane_id, **_kw: {
+            "status": "absent",
+            "session_name": session_name,
+            "pane_id": pane_id,
+            "process_alive": False,
+        },
+    )
     monkeypatch.setattr(time, "monotonic", lambda: now[0])
 
     def exit_when_due() -> None:

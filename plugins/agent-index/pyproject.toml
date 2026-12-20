@@ -52,7 +52,7 @@ agent-zdd = { path = "../../libs/zdd", editable = true }
 agent-procutil = { path = "../../libs/agent-procutil", editable = true }
 agent-update-driver = { path = "../../libs/update-driver", editable = true }
 agent-single-instance-lease = { path = "../../libs/single-instance-lease", editable = true }
-agent-dropin-registry = { path = "libs/dropin-registry" }
+agent-dropin-registry = { path = "../../libs/dropin-registry", editable = true }
 
 [project.optional-dependencies]
 native-installer = ["agent-update-driver"]

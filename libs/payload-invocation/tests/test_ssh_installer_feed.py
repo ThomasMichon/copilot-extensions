@@ -9,8 +9,8 @@ from test_ssh_installer_construction import install_section
 def feed_program(seed: Seed, shell: str, reuse: bool) -> str:
     (seed.scripts.parent / "src/agent_ssh").mkdir(parents=True, exist_ok=True)
     libraries = (
-        "agent_procutil", "ssh_manager", "venue_copilot", "zdd", "remote_login_shell",
-        "fleet_contracts", "machine_transport", "plugin_resolve",
+        "agent_procutil", "dropin_registry", "ssh_manager", "venue_copilot", "zdd",
+        "remote_login_shell", "fleet_contracts", "machine_transport", "plugin_resolve",
     )
     if shell == "bash":
         return (
@@ -39,8 +39,8 @@ def feed_program(seed: Seed, shell: str, reuse: bool) -> str:
             + 'printf "%s\\n" "${UV_DEFAULT_INDEX-__absent__}"\n'
         )
     resolvers = (
-        "AgentProcutil", "SshManager", "VenueCopilot", "Zdd", "RemoteLoginShell",
-        "FleetContracts", "MachineTransport", "PluginResolve",
+        "AgentProcutil", "DropinRegistry", "SshManager", "VenueCopilot", "Zdd",
+        "RemoteLoginShell", "FleetContracts", "MachineTransport", "PluginResolve",
     )
     return (
         "$ErrorActionPreference='Stop'\nSet-StrictMode -Version 2\n"

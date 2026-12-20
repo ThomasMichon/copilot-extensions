@@ -158,22 +158,37 @@ def _master_binding_matches(
     repo: str,
     expected_proto: str,
     norm_api: str,
+    *,
+    deadline_override: float | None = None,
 ) -> bool:
     """Return True iff the upstream master serves ``repo`` at the exact provider and endpoint."""
     from .dynamic_subscriptions import _normalize_api_base
     from .repo_config import normalize_protocol
+    from .repository_contract import endpoint_matches
 
     scoped = client.for_repo(repo) if hasattr(client, "for_repo") else client
-    target = scoped.resolve_target(repo)
+    target = (
+        scoped.resolve_target(repo, deadline_override=deadline_override)
+        if deadline_override is not None
+        else scoped.resolve_target(repo)
+    )
     if target is None:
         return False
-    binding = scoped._binding(target)
+    binding = (
+        scoped._binding(target, deadline_override=deadline_override)
+        if deadline_override is not None
+        else scoped._binding(target)
+    )
+    if binding.repo.casefold() != repo.casefold():
+        return False
     if normalize_protocol(binding.provider) != expected_proto:
         return False
     bound_endpoint = _normalize_api_base(binding.endpoint)
     if expected_proto == "github" and not norm_api:
         return bound_endpoint in {"", "https://github.com", "https://api.github.com"}
-    return bool(bound_endpoint) and bound_endpoint == norm_api
+    if not bound_endpoint or not norm_api:
+        return False
+    return bound_endpoint == norm_api or endpoint_matches(expected_proto, bound_endpoint, norm_api)
 
 
 def wrap_daemon_bound_fetch(
@@ -553,7 +568,7 @@ def add_parser(subparsers: Any) -> None:
     )
     emit_rev.add_argument("--repo", default=None, help="optional expected owner/repo assertion")
     emit_rev.add_argument(
-        "--provider", choices=("github", "gitea"), default=None,
+        "--provider", choices=("github", "gitea", "azure-devops"), default=None,
         help="optional expected forge provider assertion",
     )
     emit_rev.add_argument("--endpoint", default=None, help="optional expected HTTPS endpoint")

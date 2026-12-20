@@ -38,6 +38,9 @@ _HANDOFF_FILE = re.compile(r"handoff-[A-Za-z0-9_.-]+\.json")
 _SINGLE_INSTANCE_SIDECAR_LOCKS = frozenset({"launch-admission.lock", "lifecycle.lock"})
 _RECORD_SIDECAR_LOCKS = frozenset({"dehydration-candidate.lock"})
 _MAX_CONSUMED_HANDOFF_BYTES = 1024 * 1024
+_MAX_BIND_NUDGE_BYTES = 64
+_MAX_HISTORY_BYTES = 10 * 1024 * 1024
+_BIND_NUDGE_STAMP = re.compile(r"\d+(?:\.\d+)?")
 _OTHER_PASSES = (
     "recovery_report", "repair_machine_record", "from_machine", "to_machine",
     "guest_distribution", "repair_creation", "seed_id", "repair_record",
@@ -129,7 +132,7 @@ def _probe_single_instance_lock(lock: Path, sidecar_name: str) -> None:
 
 
 def _is_consumed_handoff(path: Path) -> bool:
-    """True only when *path* is an ordinary regular consumed handoff JSON file."""
+    """True only when *path* is an ordinary regular consumed or aborted handoff JSON file."""
     try:
         info = path.lstat()
         if (
@@ -140,7 +143,7 @@ def _is_consumed_handoff(path: Path) -> bool:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError):
         return False
-    return isinstance(data, dict) and data.get("consumed") is True
+    return isinstance(data, dict) and (data.get("consumed") is True or data.get("aborted") is True)
 
 
 def _is_finished_launch_seed(path: Path) -> bool:
@@ -219,20 +222,70 @@ def _residual_sidecar(sidecar: Path) -> str:
     return f"{sidecar.name}/ (non-live residue: {', '.join(classified)})"
 
 
+def _residual_bind_nudge(path: Path) -> str:
+    """Accept only an ordinary numeric cooldown stamp left by bind-nudge."""
+    try:
+        info = path.lstat()
+        if (
+            path.is_symlink() or _is_reparse_point(info)
+            or not path.is_file() or info.st_size > _MAX_BIND_NUDGE_BYTES
+        ):
+            raise _present(path.name)
+        text = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise _present(path.name) from exc
+    if not _BIND_NUDGE_STAMP.fullmatch(text):
+        raise _present(path.name)
+    return f"{path.name} (nudge cooldown)"
+
+
+def _residual_history(path: Path) -> str:
+    """Accept only an ordinary JSONL disposition-history sidecar."""
+    try:
+        info = path.lstat()
+        if (
+            path.is_symlink() or _is_reparse_point(info)
+            or not path.is_file() or info.st_size > _MAX_HISTORY_BYTES
+        ):
+            raise _present(path.name)
+        text = path.read_text(encoding="utf-8")
+        for line in text.split("\n"):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            item = json.loads(stripped)
+            if not isinstance(item, dict):
+                raise _present(path.name)
+    except OrphanedOwnerRefused:
+        raise
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise _present(path.name) from exc
+    return f"{path.name} (disposition history)"
+
+
 def _parent_tracking_absent(records: Path, worktree_id: str) -> list[str]:
     """Refuse on any parent tracking state; return tolerated removal residue.
 
-    Ordinary record removal leaves the sidecar ``<id>.lock`` behind, and
-    handoff sidecar directories can outlive their record as empty trees. An
-    unheld empty lock and an all-directory sidecar are reported, never removed.
+    Check ``<id>.yaml`` first so a still-present parent ledger is never masked
+    by a sidecar that sorts earlier alphabetically. Ordinary record removal
+    leaves empty unheld locks, nudge cooldown stamps, disposition history
+    sidecars, and non-live handoff/hook-facts sidecar directories behind;
+    verified non-live residue is reported, never removed.
     """
     if not records.is_dir() or records.is_symlink():
         raise OrphanedOwnerRefused("parent project tracking directory is not locally resolvable")
+    yaml_entry = records / f"{worktree_id}.yaml"
+    if yaml_entry.exists() or yaml_entry.is_symlink():
+        raise _present(yaml_entry.name)
     prefix = f"{worktree_id}."
     residuals: list[str] = []
     for entry in sorted(records.iterdir()):
-        if entry.name == f"{worktree_id}.lock":
+        if entry.name in {f"{worktree_id}.lock", f"{worktree_id}.pr-authority.lock"}:
             residuals.append(_residual_lock(entry))
+        elif entry.name == f"{worktree_id}.bind-nudge-at":
+            residuals.append(_residual_bind_nudge(entry))
+        elif entry.name == f"{worktree_id}.history.jsonl":
+            residuals.append(_residual_history(entry))
         elif entry.name == worktree_id:
             residuals.append(_residual_sidecar(entry))
         elif entry.name.startswith(prefix):

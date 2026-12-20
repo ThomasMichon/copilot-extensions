@@ -139,6 +139,17 @@ def deliver_to_live_session(
                 "    (message receipt observation requires daemon protocol "
                 f"{LIVE_MESSAGE_RECEIPT_PROTOCOL_VERSION} or newer)"
             )
+    omitted_reason = result.get("reply_to_omitted_reason")
+    if omitted_reason and reply_to:
+        print(
+            f"[!] Omitted unroutable reply-to '{reply_to}' ({omitted_reason}): "
+            "no fresh live registration on local bridge.",
+            file=sys.stderr,
+        )
+    if "reply_to" in result:
+        reply_to = result["reply_to"]
+    elif omitted_reason:
+        reply_to = None
     if reply_to:
         print(f"    reply-to: {reply_to}")
     else:

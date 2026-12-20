@@ -1,0 +1,9 @@
+{
+  "comment": "Warn and skip secondary registered anchors in bootstrap_harness.refresh_registrations on subprocess.CalledProcessError (e.g. diverged ff-only merge) and subprocess.TimeoutExpired (e.g. slow large-repo fetch) while keeping the default harness anchor strict",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

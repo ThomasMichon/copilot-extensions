@@ -50,7 +50,7 @@ agent-fleet-contracts = { path = "../../libs/fleet-contracts", editable = true }
 # local copy.
 agent-procutil = { path = "../../libs/agent-procutil", editable = true }
 # Tri-state managed-fragment scans and bounded operational warnings.
-agent-dropin-registry = { path = "libs/dropin-registry" }
+agent-dropin-registry = { path = "../../libs/dropin-registry", editable = true }
 # Shared OpenSSH process/config primitives. This is a `uv`-editable
 # canonical reference (vendor-pointer-generalization effort, Phase 1):
 # `path` escapes this plugin's own root and resolves live to

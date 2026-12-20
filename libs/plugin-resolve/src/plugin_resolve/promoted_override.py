@@ -31,6 +31,7 @@ from .promoted_lease import (
     active_promoted_footprint_lease,
     active_promoted_lease_root_best_effort,
 )
+from .settings import RepoPluginSettings, local_marketplace_path, read_committed_repo_settings
 
 MARKETPLACE_NAME = "copilot-extensions"
 OVERRIDE_ENV = "COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT"
@@ -510,6 +511,66 @@ def configured_promoted_footprint_root(
         return candidate.resolve(strict=False) if candidate.is_absolute() else None
     except OSError:
         return None
+
+
+def is_host_promoted_overlay(
+    marketplace: str,
+    repo_dir: str | Path,
+    settings: RepoPluginSettings,
+    *,
+    env: Mapping[str, str] | None = None,
+    root: Path | None = None,
+) -> bool:
+    """True when ``marketplace`` is a host-local promoted-footprint overlay in ``settings.local.json``.
+
+    Returns ``False`` if ``marketplace`` is not ``copilot-extensions``, if the
+    path is inside ``repo_dir``, if it traverses symlinks/reparse points, if the
+    repo's committed ``settings.json`` already declares an external local path,
+    or if the path does not lie inside this host's configured promoted-footprint
+    root (including Manager-owned ``main-marketplace`` when ``install-footprint``
+    is ``new``).
+    """
+    if marketplace != MARKETPLACE_NAME:
+        return False
+    local = local_marketplace_path(marketplace, settings, repo_dir=repo_dir)
+    if local is None:
+        return False
+    try:
+        _ordinary(local)
+        resolved_local = local.resolve(strict=False)
+        resolved_repo = Path(repo_dir).resolve(strict=False)
+    except (PromotedOverrideError, OSError):
+        return False
+    if resolved_local.is_relative_to(resolved_repo):
+        return False
+    committed = read_committed_repo_settings(repo_dir)
+    committed_local = local_marketplace_path(marketplace, committed, repo_dir=repo_dir)
+    if committed_local is not None:
+        try:
+            if not committed_local.resolve(strict=False).is_relative_to(resolved_repo):
+                return False
+        except OSError:
+            return False
+    allowed_roots: list[Path] = []
+    configured = configured_promoted_footprint_root(root=root, env=env)
+    if configured is not None:
+        allowed_roots.append(configured)
+    environ = os.environ if env is None else env
+    if environ.get(OVERRIDE_DISABLE_ENV) != "1" and not environ.get(OVERRIDE_ENV):
+        config_root = default_override_root() if root is None else Path(root)
+        main_mp = _default_main_marketplace_candidate(config_root)
+        if main_mp is not None:
+            try:
+                allowed_roots.append(main_mp.resolve(strict=False))
+            except OSError:
+                pass
+    for allowed in allowed_roots:
+        try:
+            if resolved_local.is_relative_to(allowed.resolve(strict=False)):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _resolve_override_candidate(

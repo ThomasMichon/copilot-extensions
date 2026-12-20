@@ -990,3 +990,57 @@ def test_orphaned_owner_repair_allows_paired_harness_external_owner_but_refuses_
     code, report = _doctor(orphaned)
     assert code == 1 and "paired records keep their reciprocal relation" in report["error"]
 
+
+def test_orphaned_owner_repair_tolerates_bind_nudge_history_and_aborted_handoff(
+    orphaned: SimpleNamespace,
+) -> None:
+    parent_dir = orphaned.parent.parent
+    parent_id = orphaned.parent.stem
+    (parent_dir / f"{parent_id}.bind-nudge-at").write_text("1731628800.5", encoding="utf-8")
+    (parent_dir / f"{parent_id}.history.jsonl").write_text(
+        json.dumps(
+            {"at": "2026-11-04T21:52:32", "changed": ["title"], "title": "line1\u2028line2\u2029next"},
+            ensure_ascii=False,
+        ) + "\n",
+        encoding="utf-8",
+    )
+    (parent_dir / f"{parent_id}.pr-authority.lock").write_bytes(b"")
+    sidecar = orphaned.parent.with_suffix("")
+    (sidecar / "handoff").mkdir(parents=True)
+    (sidecar / "handoff" / "handoff-aborted-01.json").write_text(
+        json.dumps({"consumed": False, "aborted": True}), encoding="utf-8",
+    )
+
+    code, report = _doctor(orphaned)
+    assert (code, report["error"], report["repairable"]) == (0, None, True)
+    artifacts = report["evidence"]["residual_parent_artifacts"]
+    assert f"{parent_id}.bind-nudge-at (nudge cooldown)" in artifacts
+    assert f"{parent_id}.history.jsonl (disposition history)" in artifacts
+    assert f"{parent_id}.pr-authority.lock (empty, unheld)" in artifacts
+
+    code, report = _doctor(orphaned, "--fix")
+    assert (code, report["repaired"]) == (0, True)
+
+
+@pytest.mark.parametrize(("fault", "expected"), [
+    ("yaml-beats-sidecars", "parent tracking state is still present (retired-parent.yaml)"),
+    ("bad-bind-nudge", "parent tracking state is still present (retired-parent.bind-nudge-at)"),
+    ("bad-history", "parent tracking state is still present (retired-parent.history.jsonl)"),
+])
+def test_orphaned_owner_repair_reports_yaml_first_and_refuses_corrupt_sidecars(
+    orphaned: SimpleNamespace, fault: str, expected: str,
+) -> None:
+    parent_dir = orphaned.parent.parent
+    parent_id = orphaned.parent.stem
+    if fault == "yaml-beats-sidecars":
+        (parent_dir / f"{parent_id}.bind-nudge-at").write_text("not-a-timestamp", encoding="utf-8")
+        (parent_dir / f"{parent_id}.history.jsonl").write_text("not-json\n", encoding="utf-8")
+        orphaned.parent.write_text(yaml.safe_dump(orphaned.parent_data), encoding="utf-8")
+    elif fault == "bad-bind-nudge":
+        (parent_dir / f"{parent_id}.bind-nudge-at").write_text("unexpected-text", encoding="utf-8")
+    else:
+        (parent_dir / f"{parent_id}.history.jsonl").write_text("{broken json\n", encoding="utf-8")
+
+    code, report = _doctor(orphaned)
+    assert code == 1 and expected in report["error"] and not report["repaired"]
+

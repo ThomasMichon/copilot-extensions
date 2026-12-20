@@ -1,0 +1,9 @@
+{
+  "comment": "Add --profile analysis digest mode and 00-analytics.json sidecar to collate-session / TurnStream / build_session_digest",
+  "changes": [
+    {
+      "plugin": "agent-logger",
+      "type": "patch"
+    }
+  ]
+}

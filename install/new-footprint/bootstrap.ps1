@@ -377,7 +377,7 @@ try {
                 if (-not $value -or (Test-Path -LiteralPath $value -PathType Container)) { continue }
                 if ($value -match '^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$') {
                     $url = "https://github.com/$value.git"
-                } elseif ($value -match '^https://(github\.com/[^/?#]+/[^/?#]+|dev\.azure\.com/[^/?#]+/[^/?#]+/_git/[^/?#]+|[a-z0-9-]+\.visualstudio\.com/[^/?#]+/_git/[^/?#]+)$') {
+                } elseif ($value -match '^https://(github\.com/[^/?#]+/[^/?#]+|dev\.azure\.com/[^/?#]+/[^/?#]+/_git/(_optimized/)?[^/?#]+|[a-z0-9-]+\.visualstudio\.com/(DefaultCollection/)?[^/?#]+/_git/(_optimized/)?[^/?#]+)$') {
                     $url = $value
                 } else {
                     throw 'Use a GitHub or Azure Repos HTTPS clone URL, or a separately configured local checkout.'

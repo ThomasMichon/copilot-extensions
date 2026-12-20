@@ -241,7 +241,7 @@ if TYPE_CHECKING:
     )
     from .pr_state_cli import (
         cmd_set_pr as cmd_set_pr, cmd_pr_ready as cmd_pr_ready, cmd_pr_status as cmd_pr_status, cmd_pr_nudge
-        as cmd_pr_nudge, cmd_pr_complete as cmd_pr_complete, cmd_pr_abandon as cmd_pr_abandon, cmd_pr_diff as
+        as cmd_pr_nudge, cmd_pr_complete as cmd_pr_complete, cmd_pr_abandon as cmd_pr_abandon, cmd_pr_reconcile_creation as cmd_pr_reconcile_creation, cmd_pr_diff as
         cmd_pr_diff, cmd_pr_comment as cmd_pr_comment, cmd_pr_review as cmd_pr_review,
     )
     from .status_cli import cmd_status as cmd_status
@@ -5327,6 +5327,8 @@ def build_parser() -> argparse.ArgumentParser:
     status_monitor_reap_stale.add_parsers(sub)
     pane_lifecycle.register_cli(sub)
     handoff_cli.add_parsers(sub)
+    from . import launch_seed_clear
+    launch_seed_clear.add_parsers(sub)
 
     copilot_cli.add_copilot_parser(sub)
 
@@ -5521,6 +5523,7 @@ _LAZY_DISPATCH_TABLE: dict[str, tuple[str, str]] = {
     'effort-focus': ('session_metadata_cli', 'cmd_effort_focus'),
     'embody': ('handoff_cli', 'cmd_embody'),
     'bridge-seed-settle': ('handoff_cli', 'cmd_bridge_seed_settle'),
+    'launch-seed-clear': ('launch_seed_clear', 'clear_launch_seed'),
     'finalize': ('finalize_cli', 'cmd_finalize'),
     'follow-ups': ('follow_ups_cli', 'cmd_follow_ups'),
     'closeout-plan': ('closeout_plan_cli', 'cmd_closeout_plan'),
@@ -5557,7 +5560,7 @@ _LAZY_DISPATCH_TABLE: dict[str, tuple[str, str]] = {
     'pr-comment': ('pr_state_cli', 'cmd_pr_comment'),
     'pr-review': ('pr_state_cli', 'cmd_pr_review'),
     'pr-create': ('finalize_cli', 'cmd_create_pr'),
-    'pr-abandon': ('pr_state_cli', 'cmd_pr_abandon'),
+    'pr-abandon': ('pr_state_cli', 'cmd_pr_abandon'), 'pr-reconcile-creation': ('pr_state_cli', 'cmd_pr_reconcile_creation'),
     'pr-nudge': ('pr_state_cli', 'cmd_pr_nudge'),
     'pr-ready': ('pr_state_cli', 'cmd_pr_ready'),
     'pr-status': ('pr_state_cli', 'cmd_pr_status'),
@@ -5753,7 +5756,7 @@ def _load_full_command_surface() -> None:
     global cmd_git_merge_to_feature, cmd_git_sync, cmd_handoff_cutover, cmd_handoff_trace, cmd_handoffs_check, cmd_handoff_cutover_trigger, cmd_head_session, cmd_history_digest, cmd_hygiene
     global cmd_install, cmd_install_status, cmd_installer_readiness, cmd_knowledge_dispatch, cmd_link_succession, cmd_list, cmd_list_sessions, cmd_machine_context, cmd_repair_stale_anchor
     global cmd_mark_complete, cmd_note_handoff, cmd_cancel_handoff, cmd_picker, cmd_post_exit, cmd_pr_complete, cmd_pr_dispatch, cmd_pr_merge_dispatch, cmd_pr_nudge, cmd_pr_ready
-    global cmd_pr_abandon
+    global cmd_pr_abandon, cmd_pr_reconcile_creation
     global cmd_pr_diff, cmd_pr_comment, cmd_pr_review
     global cmd_pr_research_dispatch, cmd_pr_status, cmd_pr_watch_dispatch, cmd_pre_launch, cmd_push_changes, cmd_reap_sessions, cmd_reap_shells
     global cmd_recent_messages, cmd_reclaim, cmd_reconcile_binstubs, cmd_reconcile_marketplaces, cmd_reconcile_plugins, cmd_reconcile_sessions, cmd_register, cmd_register_project_entry
@@ -5884,7 +5887,7 @@ def _load_full_command_surface() -> None:
         cmd_attribution_audit, cmd_mark_complete,
     )
     from .pr_state_cli import (
-        cmd_set_pr, cmd_pr_ready, cmd_pr_status, cmd_pr_nudge, cmd_pr_complete, cmd_pr_abandon, cmd_pr_diff,
+        cmd_set_pr, cmd_pr_ready, cmd_pr_status, cmd_pr_nudge, cmd_pr_complete, cmd_pr_abandon, cmd_pr_reconcile_creation, cmd_pr_diff,
         cmd_pr_comment, cmd_pr_review,
     )
     from .status_cli import cmd_status
@@ -6017,7 +6020,7 @@ def _load_full_command_surface() -> None:
     from . import update_launch_cli
 
     from .session_observations_cli import cmd_session_attention, cmd_session_observations
-    from . import agenda_cli, checkout_hydration_cli, handoff_head_observation, owner_observation_cli, worktree_data_cli
+    from . import agenda_cli, checkout_hydration_cli, handoff_head_observation, launch_seed_clear, owner_observation_cli, worktree_data_cli
     COMMAND_MAP = {
         **dict.fromkeys(("dehydrate", "rehydrate", "hydration"), checkout_hydration_cli.cmd_hydration),
         "worktree-data-read": worktree_data_cli.cmd_worktree_data,
@@ -6047,7 +6050,7 @@ def _load_full_command_surface() -> None:
         "pr-status": cmd_pr_status,
         "pr-nudge": cmd_pr_nudge,
         "pr-complete": cmd_pr_complete,
-        "pr-abandon": cmd_pr_abandon,
+        "pr-abandon": cmd_pr_abandon, "pr-reconcile-creation": cmd_pr_reconcile_creation,
         "pr-diff": cmd_pr_diff,
         "pr-comment": cmd_pr_comment,
         "pr-review": cmd_pr_review,
@@ -6070,6 +6073,7 @@ def _load_full_command_surface() -> None:
         "handoff-cutover-trigger": cmd_handoff_cutover_trigger,
         "embody": cmd_embody,
         "bridge-seed-settle": handoff_cli.cmd_bridge_seed_settle,
+        "launch-seed-clear": launch_seed_clear.clear_launch_seed,
         "copilot": cmd_copilot,
         "list": cmd_list,
         "claims": cmd_claims,

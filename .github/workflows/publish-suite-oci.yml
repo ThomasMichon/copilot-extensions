@@ -36,6 +36,11 @@ on:
         required: false
         default: true
         type: boolean
+      skip_if_unchanged:
+        description: Skip publishing when target_sha already has a release or no OCI-relevant paths changed since the last suite-oci-* release
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: publish-suite-oci-${{ github.ref }}
@@ -76,6 +81,7 @@ jobs:
           REPO: ${{ github.repository }}
           INPUT_RELEASE_ID: ${{ inputs.release_id }}
           INPUT_TARGET_SHA: ${{ inputs.target_sha }}
+          INPUT_SKIP_IF_UNCHANGED: ${{ inputs.skip_if_unchanged }}
           REPO_OWNER: ${{ github.repository_owner }}
           KEY_ID_VAR: ${{ vars.SUITE_RELEASE_KEY_ID }}
         run: |
@@ -100,7 +106,7 @@ jobs:
           fi
 
           SKIP_PUBLISH="false"
-          if [ "$EVENT_NAME" = "workflow_run" ]; then
+          if [ "$EVENT_NAME" = "workflow_run" ] || [ "$INPUT_SKIP_IF_UNCHANGED" = "true" ]; then
             EXACT_MATCH="$(gh api --paginate "repos/${REPO}/releases?per_page=100" --jq ".[] | select((.tag_name | startswith(\"suite-oci-\")) and (.draft | not) and .target_commitish == \"${COMMIT}\") | .tag_name" 2>/dev/null | head -n 1 || true)"
             LAST_PUBLISHED_SHA="$(gh api --paginate "repos/${REPO}/releases?per_page=100" --jq '.[] | select((.tag_name | startswith("suite-oci-")) and (.draft | not)) | .target_commitish' 2>/dev/null | head -n 1 || true)"
             if [ -n "$EXACT_MATCH" ]; then

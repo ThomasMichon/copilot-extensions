@@ -104,7 +104,8 @@ roots).
 | **Pure-schema marketplace overlay** | Untracked, git-excluded `<checkout>/.github/copilot/settings.local.json` (zero non-Copilot keys) pointing `extraKnownMarketplaces.copilot-extensions` to `<root>/marketplace`, with ownership provenance in `~/.copilot-extensions/agent-worktrees/promoted-footprint-overlays.json` |
 | Shared in-place Worktrees files | `~/.agent-worktrees/control-plane-providers.d/` and `~/.agent-worktrees/accounts.yaml` (stay in place on both new and legacy footprints) <!-- marketplace-isolation: allow deployed-runtime-diagnostics --> |
 | Legacy runtime roots (unmigrated hosts) | `~/.agent-*` and `~/.worktree-manager/` when `install-footprint` is unset or `legacy`; migrated hosts retain `~/.<app>/bin/resolve-runtime.{ps1,sh}` forwarding shims for pre-switch sessions <!-- marketplace-isolation: allow deployed-runtime-diagnostics --> |
-| Installed plugin payloads | `~/.copilot/installed-plugins/copilot-extensions/<plugin>/` (zero non-Copilot files belong under `~/.copilot/`) |
+| Installed plugin payloads | `~/.copilot/installed-plugins/<marketplace>/<plugin>/` (`copilot-extensions` for this suite; zero non-Copilot files belong under `~/.copilot/`) |
+| Installed plugin manifests | Default Copilot layout: `<plugin-root>/plugin.json` directly at the resolved payload root (`~/.copilot/installed-plugins/<marketplace>/<plugin>/plugin.json`, Windows `<home>\.copilot\installed-plugins\<marketplace>\<plugin>\plugin.json`). Alternative layout: `<plugin-root>/.claude-plugin/plugin.json`, only when that directory is actually present in another repository or plugin layout. Derive `<plugin-root>` from installation evidence; do not append guessed subdirectories. |
 | **Source checkout** | For authorized source research, running `tools/runtime_smoke_test.py`, or an explicit contribution, resolve it with `agent-worktrees related resolve copilot-extensions`. Resolution is not edit authority and is not required merely to offer a failure report. <!-- marketplace-isolation: allow deployed-runtime-diagnostics --> |
 | Public `PATH` binstubs | `~/.local/bin/worktree-manager`, `~/.local/bin/agent-*`, and per-project `~/.local/bin/<repo>` (`.ps1` primary + `.cmd` fallback on Windows) <!-- marketplace-isolation: allow deployed-runtime-diagnostics --> |
 | Enablement | Effective user/repo Copilot settings (`enabledPlugins` / `extraKnownMarketplaces`); ordinary payload loading and user-level session-extension activation have distinct gates in `docs/installation.md` |
@@ -160,8 +161,13 @@ the existing update/repair authority.
 
 Compare the admitted promoted install-source, delivered payload,
 completed/selected runtime slot (`apps/<app>/current-version` or legacy
-`current-version`) and actual running generation separately. A deployed
-`plugin.json` comparison alone cannot establish whole-installation currency.
+`current-version`) and actual running generation separately. When checking an
+installed payload's version, read `plugin.json` directly at the resolved
+Copilot payload root (`~/.copilot/installed-plugins/<marketplace>/<plugin>/plugin.json`)
+and check `<plugin-root>/.claude-plugin/plugin.json` only when that alternative
+layout is actually present; derive the root from installation evidence rather
+than guessing extra directory segments. A deployed `plugin.json` comparison
+alone cannot establish whole-installation currency.
 
 ## Reset is not state-preserving repair
 

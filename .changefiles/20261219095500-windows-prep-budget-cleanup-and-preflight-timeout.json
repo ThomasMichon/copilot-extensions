@@ -1,0 +1,13 @@
+{
+  "comment": "Scale suite preparation budget for fixed overhead plus per-app build time, discard failed/timed-out runtime-sources/applications output directories immediately, and raise Windows cold-Defender preflight validation timeouts in update_runtime_source.py",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

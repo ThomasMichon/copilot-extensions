@@ -200,6 +200,33 @@ def _validate_application_extras(
     return {name: values for name, values in extras.items() if values}
 
 
+def _require_fresh_output(output: Path, *, native: Callable[[Path], str]) -> None:
+    if os.path.lexists(Path(native(output))):
+        raise ValueError(f"Preparation output path already exists: {output}")
+
+
+def _discard_failed_output(output: Path, *, native: Callable[[Path], str]) -> None:
+    """Best-effort, symlink-safe removal of a failed/partial exclusively allocated output dir."""
+    import stat
+    from agent_procutil.scratch import remove_scratch
+
+    target = Path(native(output))
+    try:
+        info = target.lstat()
+    except OSError:
+        return
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or not stat.S_ISDIR(info.st_mode)
+        or bool(getattr(info, "st_file_attributes", 0) & 0x400)
+    ):
+        return
+    try:
+        remove_scratch(target, expected_directory_identity=(info.st_dev, info.st_ino))
+    except OSError:
+        return
+
+
 def prepare_footprint(
     tool: Path, resolved: ResolvedSource, output: Path, *,
     deadline: float, environment: dict[str, str] | None = None,
@@ -245,33 +272,38 @@ def prepare_footprint(
 
     if install_footprint() == "new":
         command.append("--published-applications")
+    _require_fresh_output(output, native=native)
     _ensure_private_parent(output.parent, native=native)
     child_env = _engine_environment(environment)
     try:
-        result = engine.run_owned(
-            command, cwd=_windows_safe_cwd(provider),
-            env=child_env,
-            timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
-        )
-    except subprocess.CalledProcessError as error:
-        raise RuntimeError(
-            _format_preparer_failure(
-                "Application footprint preparation", error, environment=child_env,
+        try:
+            result = engine.run_owned(
+                command, cwd=_windows_safe_cwd(provider),
+                env=child_env,
+                timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
             )
-        ) from error
-    if (
-        not isinstance(result.stdout, str) or len(result.stdout.encode("utf-8")) > 65536
-        or time.monotonic() >= deadline
-    ):
-        raise ValueError("Application footprint preparation returned an over-budget receipt")
-    record = json.loads(result.stdout)
-    if (
-        not isinstance(record, dict) or set(record) != {"footprint"}
-        or not isinstance(record["footprint"], str)
-        or Path(native(Path(record["footprint"]))) != Path(native(output / "footprint"))
-    ):
-        raise ValueError("Application footprint preparer returned a different output")
-    return output / "footprint"
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError(
+                _format_preparer_failure(
+                    "Application footprint preparation", error, environment=child_env,
+                )
+            ) from error
+        if (
+            not isinstance(result.stdout, str) or len(result.stdout.encode("utf-8")) > 65536
+            or time.monotonic() >= deadline
+        ):
+            raise ValueError("Application footprint preparation returned an over-budget receipt")
+        record = json.loads(result.stdout)
+        if (
+            not isinstance(record, dict) or set(record) != {"footprint"}
+            or not isinstance(record["footprint"], str)
+            or Path(native(Path(record["footprint"]))) != Path(native(output / "footprint"))
+        ):
+            raise ValueError("Application footprint preparer returned a different output")
+        return output / "footprint"
+    except BaseException:
+        _discard_failed_output(output, native=native)
+        raise
 
 
 def _load_local_promoted_fs(tool: Path) -> Any | None:
@@ -419,29 +451,34 @@ def prepare_local_footprint(
             raise ValueError(f"Local footprint preparation does not support extras for {name}: {values}")
     if applications and install_footprint() == "new":
         command.append("--published-applications")
+    _require_fresh_output(output, native=native)
     _ensure_private_parent(output.parent, native=native)
     child_env = _engine_environment(environment)
     try:
-        result = engine.run_owned(
-            command, cwd=_windows_safe_cwd(provider),
-            env=child_env,
-            timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
-        )
-    except subprocess.CalledProcessError as error:
-        raise RuntimeError(
-            _format_preparer_failure(
-                "Local application footprint preparation", error, environment=child_env,
+        try:
+            result = engine.run_owned(
+                command, cwd=_windows_safe_cwd(provider),
+                env=child_env,
+                timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
             )
-        ) from error
-    if (
-        not isinstance(result.stdout, str) or len(result.stdout.encode("utf-8")) > 65536
-        or time.monotonic() >= deadline
-    ):
-        raise ValueError("Local application footprint preparation returned an over-budget receipt")
-    reported = result.stdout.strip()
-    if not reported or Path(native(Path(reported))) != Path(native(output / "footprint")):
-        raise ValueError("Local application footprint preparer returned a different output")
-    return output / "footprint"
+        except subprocess.CalledProcessError as error:
+            raise RuntimeError(
+                _format_preparer_failure(
+                    "Local application footprint preparation", error, environment=child_env,
+                )
+            ) from error
+        if (
+            not isinstance(result.stdout, str) or len(result.stdout.encode("utf-8")) > 65536
+            or time.monotonic() >= deadline
+        ):
+            raise ValueError("Local application footprint preparation returned an over-budget receipt")
+        reported = result.stdout.strip()
+        if not reported or Path(native(Path(reported))) != Path(native(output / "footprint")):
+            raise ValueError("Local application footprint preparer returned a different output")
+        return output / "footprint"
+    except BaseException:
+        _discard_failed_output(output, native=native)
+        raise
 
 
 def prepare_local_applications(
@@ -487,40 +524,45 @@ def prepare_local_applications(
             "--application-extras",
             json.dumps({name: list(values) for name, values in validated_extras.items()}, sort_keys=True),
         ])
+    _require_fresh_output(output, native=native)
     _ensure_private_parent(output.parent, native=native)
     child_env = _engine_environment(environment)
     try:
-        result = engine.run_owned(
-            command, cwd=_windows_safe_cwd(provider),
-            env=child_env,
-            timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
-        )
-    except subprocess.CalledProcessError as error:
-        raise ValueError(
-            _format_preparer_failure(
-                "Local application preparation", error, environment=child_env,
+        try:
+            result = engine.run_owned(
+                command, cwd=_windows_safe_cwd(provider),
+                env=child_env,
+                timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
             )
-        ) from error
-    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-        raise ValueError(f"Local application preparation failed: {error}") from error
-    if (
-        not isinstance(result.stdout, str) or len(result.stdout.encode("utf-8")) > 4 << 20
-        or time.monotonic() >= deadline
-    ):
-        raise ValueError("Local application preparation returned an over-budget receipt")
-    record = json.loads(result.stdout)
-    if not isinstance(record, dict) or set(record) != set(names):
-        raise ValueError("Local application preparer returned a different portfolio")
-    snapshots: dict[str, Path] = {}
-    for name, value in record.items():
-        if not isinstance(value, str) or not Path(value).is_absolute() or ".." in Path(value).parts:
-            raise ValueError(f"Local application preparer returned an invalid snapshot for {name}")
-        snapshot = Path(native(Path(value)))
-        expected = Path(native(output / "profiles" / name / "snapshot"))
-        if snapshot != expected:
-            raise ValueError(f"Local application preparer returned a different snapshot for {name}")
-        snapshots[name] = snapshot
-    return snapshots
+        except subprocess.CalledProcessError as error:
+            raise ValueError(
+                _format_preparer_failure(
+                    "Local application preparation", error, environment=child_env,
+                )
+            ) from error
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            raise ValueError(f"Local application preparation failed: {error}") from error
+        if (
+            not isinstance(result.stdout, str) or len(result.stdout.encode("utf-8")) > 4 << 20
+            or time.monotonic() >= deadline
+        ):
+            raise ValueError("Local application preparation returned an over-budget receipt")
+        record = json.loads(result.stdout)
+        if not isinstance(record, dict) or set(record) != set(names):
+            raise ValueError("Local application preparer returned a different portfolio")
+        snapshots: dict[str, Path] = {}
+        for name, value in record.items():
+            if not isinstance(value, str) or not Path(value).is_absolute() or ".." in Path(value).parts:
+                raise ValueError(f"Local application preparer returned an invalid snapshot for {name}")
+            snapshot = Path(native(Path(value)))
+            expected = Path(native(output / "profiles" / name / "snapshot"))
+            if snapshot != expected:
+                raise ValueError(f"Local application preparer returned a different snapshot for {name}")
+            snapshots[name] = snapshot
+        return snapshots
+    except BaseException:
+        _discard_failed_output(output, native=native)
+        raise
 
 
 def prepare(tool: Path, resolved: ResolvedSource, name: str, output: Path) -> dict[str, Any]:
@@ -619,46 +661,51 @@ def prepare_applications(
         command.extend(["--project", name])
     if extras is not None:
         command.extend(["--application-extras", json.dumps(extras, sort_keys=True)])
+    _require_fresh_output(output, native=native)
     _ensure_private_parent(output.parent, native=native)
     child_env = _engine_environment(environment)
     try:
-        result = installer.engine.run_owned(
-            command, cwd=_windows_safe_cwd(provider), env=child_env,
-            timeout=deadline - time.monotonic(), deadline=deadline,
-            procutil=agent_procutil, construction_fd=None,
-        )
-    except subprocess.CalledProcessError as error:
-        raise ValueError(
-            _format_preparer_failure(
-                "Complete-application preparation", error, environment=child_env,
+        try:
+            result = installer.engine.run_owned(
+                command, cwd=_windows_safe_cwd(provider), env=child_env,
+                timeout=deadline - time.monotonic(), deadline=deadline,
+                procutil=agent_procutil, construction_fd=None,
             )
-        ) from error
-    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
-        raise ValueError(f"Complete-application preparation failed: {error}") from error
-    if (
-        not isinstance(result.stdout, str) or len(result.stdout.encode("utf-8")) > 4 << 20
-        or time.monotonic() >= deadline
-    ):
-        raise ValueError("Application preparation returned an over-budget receipt")
-    record = json.loads(result.stdout)
-    if not isinstance(record, dict) or set(record) != set(names):
-        raise ValueError("Application preparer returned a different portfolio")
-    snapshots = {}
-    preparation_roots = set()
-    for name, value in record.items():
-        if not isinstance(value, str) or not Path(value).is_absolute() or ".." in Path(value).parts:
-            raise ValueError("Application preparer returned an invalid snapshot")
-        snapshot = Path(native(Path(value)))
-        if len(snapshot.parents) < 3:
-            raise ValueError("Application preparer returned a different snapshot")
-        preparation_root = snapshot.parents[2]
+        except subprocess.CalledProcessError as error:
+            raise ValueError(
+                _format_preparer_failure(
+                    "Complete-application preparation", error, environment=child_env,
+                )
+            ) from error
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            raise ValueError(f"Complete-application preparation failed: {error}") from error
         if (
-            preparation_root.parent != Path(native(output)).parent
-            or snapshot != preparation_root / "profiles" / name / "snapshot"
+            not isinstance(result.stdout, str) or len(result.stdout.encode("utf-8")) > 4 << 20
+            or time.monotonic() >= deadline
         ):
-            raise ValueError("Application preparer returned a different snapshot")
-        preparation_roots.add(preparation_root)
-        snapshots[name] = snapshot
-    if len(preparation_roots) != 1:
-        raise ValueError("Application preparer returned snapshots from different preparations")
-    return snapshots
+            raise ValueError("Application preparation returned an over-budget receipt")
+        record = json.loads(result.stdout)
+        if not isinstance(record, dict) or set(record) != set(names):
+            raise ValueError("Application preparer returned a different portfolio")
+        snapshots = {}
+        preparation_roots = set()
+        for name, value in record.items():
+            if not isinstance(value, str) or not Path(value).is_absolute() or ".." in Path(value).parts:
+                raise ValueError("Application preparer returned an invalid snapshot")
+            snapshot = Path(native(Path(value)))
+            if len(snapshot.parents) < 3:
+                raise ValueError("Application preparer returned a different snapshot")
+            preparation_root = snapshot.parents[2]
+            if (
+                preparation_root.parent != Path(native(output)).parent
+                or snapshot != preparation_root / "profiles" / name / "snapshot"
+            ):
+                raise ValueError("Application preparer returned a different snapshot")
+            preparation_roots.add(preparation_root)
+            snapshots[name] = snapshot
+        if len(preparation_roots) != 1:
+            raise ValueError("Application preparer returned snapshots from different preparations")
+        return snapshots
+    except BaseException:
+        _discard_failed_output(output, native=native)
+        raise

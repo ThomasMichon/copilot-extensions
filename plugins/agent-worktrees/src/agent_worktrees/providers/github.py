@@ -87,9 +87,9 @@ class GitHubProvider:
     def __init__(self, *, report_capture: Any = None) -> None:
         self._report_capture = report_capture
 
-    def confirm_no_pull_by_head_v1(self, repo: str, head: str, *, api_base: str = "", token: str | None = None) -> bool:
+    def confirm_no_pull_by_head_v1(self, repo: str, head: str, *, api_base: str = "", token: str | None = None, known_terminal: dict[int, str] | None = None) -> bool:
         from .github_head_absence import confirm
-        return bool(confirm(self, repo, head, api_base=api_base, token=token))
+        return bool(confirm(self, repo, head, api_base=api_base, token=token, known_terminal=known_terminal))
 
     def authority_endpoint(self, api_base: str = "") -> str:
         configured = (api_base or "").strip()

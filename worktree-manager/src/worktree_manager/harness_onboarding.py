@@ -37,6 +37,38 @@ def _asset(directory: Path, name: str) -> ModuleType:
     return module
 
 
+def _normalize_remote_once(value: str) -> str:
+    _, normalized = boot.repository_remote(value)
+    if not normalized.startswith("https://github.com/"):
+        normalized = normalized.removesuffix(".git")
+    return normalized.casefold()
+
+
+def _same_remote(
+    recorded: object, canonical_expected: str, *, allow_canonical_match: bool = False,
+) -> bool:
+    """Compare a recorded remote against an already-canonical expected remote.
+
+    Registry entries may already hold the canonical value (including a repo whose
+    canonical name ends in ``.git``) OR a raw clone URL with one trailing ``.git``.
+    Raw Git origins (``allow_canonical_match=False``) are always normalized once.
+    """
+    if not isinstance(recorded, str) or not recorded:
+        return False
+    if allow_canonical_match and recorded.casefold() == canonical_expected.casefold():
+        return True
+    expected_canonical = (
+        canonical_expected
+        if canonical_expected.startswith("https://github.com/")
+        else canonical_expected.removesuffix(".git")
+    ).casefold()
+    try:
+        recorded_canonical = _normalize_remote_once(recorded)
+    except ValueError:
+        return False
+    return recorded_canonical == expected_canonical
+
+
 def register_companion(root: Path, name: str, remote: str, checkout: Path) -> None:
     path = root / "registry" / "repos.yaml"
     runtime_source_repository._ordinary(path)
@@ -51,7 +83,8 @@ def register_companion(root: Path, name: str, remote: str, checkout: Path) -> No
             state = {"repos": {}}
         existing = state["repos"].get(name)
         if existing is not None:
-            if (existing.get("class") not in {"knowledge", "worktree"} or existing.get("remote") != remote
+            if (existing.get("class") not in {"knowledge", "worktree"}
+                    or not _same_remote(existing.get("remote"), remote, allow_canonical_match=True)
                     or not Path(existing.get(platform_key, "")).samefile(checkout)):
                 raise ValueError("Existing companion registration differs from the selected checkout")
             return
@@ -70,13 +103,14 @@ def bind_companion(root: Path, project: str, remote: str, checkout: Path, writer
     runtime_source_repository._ordinary(config)
     name, remote = boot.repository_remote(remote)
     checkout = boot._anchor(checkout)
-    if boot.repository_remote(boot._git(checkout, "remote", "get-url", "origin"))[1] != remote:
+    if not _same_remote(boot._git(checkout, "remote", "get-url", "origin"), remote):
         raise ValueError("Knowledge origin changed before binding")
 
     def registered_checkout() -> Path:
         inputs = harness_state.ProfileInputRoots(root / "registry", {})
         entry = harness_state.repos_registry(strict=True, input_roots=inputs)["repos"].get(name)
-        if not entry or entry.get("class") not in {"worktree", "knowledge"} or entry.get("remote") != remote:
+        if (not entry or entry.get("class") not in {"worktree", "knowledge"}
+                or not _same_remote(entry.get("remote"), remote, allow_canonical_match=True)):
             raise ValueError("Selected knowledge registration changed")
         path = Path(entry[harness_state._platform_key()])
         if not path.is_absolute() or not path.samefile(checkout):
@@ -139,6 +173,25 @@ def compose_checkout(harness: Path, companion: Path, *, enabled: bool = True) ->
             overlay._compose_locked(harness, companion)
         else:
             overlay.retire_composed_locked(output)
+
+
+def _resolve_activation_policy(
+    app: str, root: Path, project: str, anchor: Path, companion: Path | None, target: str,
+) -> str:
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-m", "worktree_manager.onboarding_policy", app,
+         str(root), project, str(anchor), str(companion or ""), target],
+        executable=sys.executable, check=False, capture_output=True, text=True, timeout=30,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if result.returncode:
+        detail = (result.stderr or result.stdout or "").strip()
+        suffix = f": {detail[-1000:]}" if detail else ""
+        raise ValueError(
+            f"{app} activation policy could not be resolved "
+            f"(exit {result.returncode}){suffix}"
+        )
+    return result.stdout.strip()
 
 
 def target_machines(anchor: Path, project_config: Path) -> tuple[str, ...]:
@@ -365,15 +418,9 @@ def main(argv: list[str] | None = None) -> int:
             def activation(app: str) -> str:
                 if (project, app) in roles:
                     return roles[project, app]
-                result = subprocess.run(
-                    [sys.executable, "-I", "-B", "-m", "worktree_manager.onboarding_policy", app,
-                     str(root), project, str(anchor), str(companion or ""), target],
-                    executable=sys.executable, check=False, capture_output=True, text=True, timeout=30,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                roles[project, app] = _resolve_activation_policy(
+                    app, root, project, anchor, companion, target,
                 )
-                if result.returncode:
-                    raise ValueError(f"{app} activation policy could not be resolved")
-                roles[project, app] = result.stdout.strip()
                 return roles[project, app]
             return registered_suite.HarnessPolicy(gate, machines, fleet_config=fleet if fleet and fleet.exists() else None,
                                                   fleet_target=target if fleet and fleet.exists() else None, activation=activation)

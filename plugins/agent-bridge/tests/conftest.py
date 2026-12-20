@@ -65,6 +65,12 @@ def _isolate_runtime_dirs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
     runtime = tmp_path / "agent-bridge-runtime"
     runtime.mkdir(exist_ok=True)
     monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(runtime))
+    # Tests that launch real Session Host subprocesses write daemon-instance
+    # records. Isolate the registry per test so early crashes or timeout kills
+    # never pollute the developer's live machine registry.
+    daemon_registry = tmp_path / "daemon-instances"
+    daemon_registry.mkdir(exist_ok=True)
+    monkeypatch.setenv("COPILOT_EXTENSIONS_DAEMON_REGISTRY", str(daemon_registry))
 
 
 @pytest.fixture(autouse=True)

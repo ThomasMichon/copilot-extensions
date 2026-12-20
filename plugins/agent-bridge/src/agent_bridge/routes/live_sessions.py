@@ -14,6 +14,7 @@ import asyncio as asyncio
 from collections.abc import AsyncIterator
 import json
 import math
+import sqlite3
 import time
 from typing import TYPE_CHECKING, Any, cast
 
@@ -241,6 +242,7 @@ async def register_live_session(
     Idempotent: a re-POST for the same ``session_id`` upserts the row and
     refreshes ``updated_at``, which is how the extension heartbeats liveness.
     """
+    from ..ordinary_resume_gates import cached_local_worktree_head
     from ..placement_locality import sync_resolver_locality
 
     _require_finite_start(body.process_started_at)
@@ -249,23 +251,24 @@ async def register_live_session(
     local_host = sync_resolver_locality(db, getattr(request.app.state, "resolver", None))
     # Whether another process may take this id over is decided inside the
     # atomic upsert (``_incarnation_mismatch``): never a live row, always a dead one.
-    status = await asyncio.to_thread(
-        db.register_live_session,
-        body.session_id,
-        machine=body.machine,
-        cwd=body.cwd,
-        worktree_id=body.worktree_id,
-        repo=body.repo,
-        branch=body.branch,
-        pid=body.pid,
-        role=body.role,
-        driven_by=body.driven_by,
-        venue=body.venue.model_dump_json() if body.venue is not None else None,
-        process_started_at=body.process_started_at,
-        clear_targeting_metadata=body.clear_targeting_metadata,
-        local_machine=local_host,
-        now=now,
-    )
+    try:
+        status = await asyncio.to_thread(
+            db.register_live_session, body.session_id,
+            machine=body.machine, cwd=body.cwd, worktree_id=body.worktree_id,
+            repo=body.repo, branch=body.branch, pid=body.pid, role=body.role,
+            driven_by=body.driven_by,
+            venue=body.venue.model_dump_json() if body.venue is not None else None,
+            process_started_at=body.process_started_at,
+            clear_targeting_metadata=body.clear_targeting_metadata, local_machine=local_host,
+            head_lookup=lambda wid: cached_local_worktree_head(request.app.state, wid), now=now,
+        )
+    except sqlite3.IntegrityError as exc:
+        if "acquisition launch fence held" not in str(exc):
+            raise
+        raise HTTPException(
+            status_code=409,
+            detail={"reason": "launch_gate_held", "session_id": body.session_id, "worktree_id": body.worktree_id},
+        ) from exc
     if status != "live":
         # Registration refused by an ownership primitive (#2912): either an
         # active owned-ACP reservation holds the worktree (``reserved``) or this
