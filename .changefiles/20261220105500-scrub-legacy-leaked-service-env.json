@@ -1,0 +1,9 @@
+{
+  "changes": [
+    {
+      "type": "patch",
+      "plugin": "agent-dispatch"
+    }
+  ],
+  "comment": "Scrub legacy leaked coordinator-only service.env keys on supervisor upgrade from pre-isolation incumbents so core_v2 self-heals without manual restarts"
+}
