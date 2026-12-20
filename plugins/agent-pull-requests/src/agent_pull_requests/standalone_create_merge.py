@@ -29,6 +29,7 @@ from .protocol_drivers import get_protocol_driver, resolve_driver_and_config
 from .protocol_github import github_endpoints
 from .repo_config import (
     ResolvedRepoConfig,
+    _api_bases_match,
     _find_git_root,
     _git_output,
     _read_git_origin_url,
@@ -151,7 +152,9 @@ def validate_checkout_push_binding(cwd: Path, repo: str, config: ResolvedRepoCon
         else:
             norm_origin_api = _normalize_api_base(origin_api) if origin_api else ""
             norm_cfg_api = _normalize_api_base(config.api_base) if config.api_base else ""
-            if norm_origin_api and norm_cfg_api and norm_origin_api != norm_cfg_api:
+            if norm_origin_api and norm_cfg_api and not _api_bases_match(
+                config.protocol, norm_origin_api, norm_cfg_api,
+            ):
                 raise ValueError(
                     f"refusing local push: effective push destination endpoint {norm_origin_api!r} "
                     f"does not match target endpoint {norm_cfg_api!r}"
@@ -603,11 +606,39 @@ def run_create(
         if is_dry:
             if ledger is not None:
                 ledger.lookup(scope, raw_key, fp)
+            if not getattr(args, "no_open", False):
+                _validate_required_body_sections(eff_body, config.required_body_sections)
+            cred_info: dict[str, str] = {}
+            verifier = getattr(driver, "verify_credentials", None)
+            if callable(verifier):
+                cred_info = verifier(config)
+            # Perform a read-only authenticated target check so expired/unauthorized tokens
+            # or nonexistent repos fail closed instead of reporting ok: true.
+            driver.list_pulls(repo, state="open", limit=1, config=config)
+            prerequisites: dict[str, object] = {
+                "protocol": config.protocol,
+                "api_base": config.api_base,
+                "config_source": config.source,
+                "project": config.project,
+                "checkout_required": explicit_head is None,
+                "credentials_verified": True,
+                "target_reachable": True,
+                "required_body_sections_ok": True,
+            }
+            if cred_info.get("auth_kind"):
+                prerequisites["auth_kind"] = cred_info["auth_kind"]
             args.repo = repo
             args.head = head
             args.base = base
             args.title = eff_title
-            plan = build_mutation_dry_run(args)
+            plan = build_mutation_dry_run(
+                args,
+                extra_step_fields={
+                    "protocol": config.protocol,
+                    "api_base": config.api_base,
+                    "prerequisites": prerequisites,
+                },
+            )
             print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
             return 0
 
@@ -778,7 +809,13 @@ def run_create(
         if ledger is not None:
             ledger.complete(scope, raw_key, token, {**result, "created": True})
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
-        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None))
+        emit_error(
+            str(exc),
+            json_mode=json_mode or is_dry,
+            repo=getattr(args, "repo", None),
+            exc=exc,
+            dry_run=is_dry,
+        )
         return 2 if isinstance(exc, ValueError) else 1
 
     if json_mode:
@@ -897,9 +934,74 @@ def run_merge(
         if is_dry:
             if ledger is not None:
                 ledger.lookup(scope, raw_key, fp)
+            pr_status = driver.get_status(repo, number, config=config)
+            immediate_merge = not eff_auto and not eff_label
+            consent_mode = bool(eff_auto or eff_label or explicit_consent)
+            eligible, ineligible_reason, head_sha = _check_merge_eligibility(
+                pr_status,
+                config=config,
+                immediate_merge=immediate_merge,
+                consent_mode=consent_mode,
+            )
+            checks_payload = driver.get_checks(repo, number, config=config)
+            checks_state = str(
+                checks_payload.get("state") or checks_payload.get("checks_state") or ""
+            ).lower()
+            mergeable = str(pr_status.get("mergeable") or "")
+            if eligible and immediate_merge:
+                if not mergeable.strip():
+                    eligible = False
+                    ineligible_reason = "pull request mergeability is unknown or still computing"
+                elif checks_state in {"failure", "error"}:
+                    eligible = False
+                    ineligible_reason = f"checks are failing ({checks_state})"
+                elif checks_state in {"pending", "in_progress", "queued"}:
+                    eligible = False
+                    ineligible_reason = f"checks are still pending ({checks_state})"
+            merge_mode = (
+                "consent"
+                if (eff_label or explicit_consent)
+                else ("auto" if eff_auto else "now")
+            )
+            prerequisites: dict[str, object] = {
+                "protocol": config.protocol,
+                "api_base": config.api_base,
+                "config_source": config.source,
+                "project": config.project,
+                "checkout_required": False,
+                "credentials_verified": True,
+                "mode": merge_mode,
+                "state": str(pr_status.get("state") or ""),
+                "is_draft": bool(pr_status.get("isDraft", False)),
+                "mergeable": mergeable,
+                "review_decision": str(pr_status.get("reviewDecision") or ""),
+                "checks_state": checks_state,
+                "head_sha": head_sha,
+                "eligible": eligible,
+            }
+            if not eligible:
+                prerequisites["reason"] = ineligible_reason
+                emit_error(
+                    f"cannot merge {repo}#{number}: {ineligible_reason}",
+                    json_mode=True,
+                    repo=repo,
+                    number=number,
+                    dry_run=True,
+                    prerequisites=prerequisites,
+                )
+                return 2
             args.repo = repo
             args.number = number
-            plan = build_mutation_dry_run(args)
+            plan = build_mutation_dry_run(
+                args,
+                extra_step_fields={
+                    "protocol": config.protocol,
+                    "api_base": config.api_base,
+                    "mode": merge_mode,
+                    "head_sha": head_sha,
+                    "prerequisites": prerequisites,
+                },
+            )
             print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
             return 0
 
@@ -982,7 +1084,14 @@ def run_merge(
         if ledger is not None:
             ledger.complete(scope, raw_key, token, result)
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
-        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
+        emit_error(
+            str(exc),
+            json_mode=json_mode or is_dry,
+            repo=getattr(args, "repo", None),
+            number=getattr(args, "number", None),
+            exc=exc,
+            dry_run=is_dry,
+        )
         return 2 if isinstance(exc, ValueError) else 1
 
     if json_mode:

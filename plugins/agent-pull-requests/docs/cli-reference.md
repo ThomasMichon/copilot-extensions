@@ -26,8 +26,17 @@ and `<repo> pull-requests <verb>` front-door routing) and checkout-free
 Inside a tracked worktree, omit `--repo` / `--number` to act on the active
 tracked PR (using the repo's configured provider binding — GitHub, Gitea, or
 Azure DevOps). Supply `--repo <owner/repo>` (and `--number <n>`) for explicit
-or checkout-free cross-repo targets. For target-qualified native author
-operations and their optional delivered worker `--config`, see
+or checkout-free cross-repo targets. For Azure DevOps checkout-free targets,
+canonical identity is `<Project>/<repo>` paired with a registered binding or
+equivalent org `--api-base` (`https://dev.azure.com/<org>` or
+`https://<org>.visualstudio.com`); with `--protocol azure-devops`, three-part
+`<org>/<Project>/<repo>` inputs canonicalize to `<Project>/<repo>` plus
+`https://dev.azure.com/<org>` (failing closed on conflicting `--api-base`),
+ambiguous multi-project registrations require `-p <project>`, unmatched or
+untrusted endpoints refuse ambient credentials fail-closed, and `create
+--dry-run` / `merge --dry-run` verify credentials, required body sections, and
+live merge eligibility before reporting `ok: true`. For target-qualified native
+author operations and their optional delivered worker `--config`, see
 [native author operations](author-operations.md). Native status, wait and merge
 retain the selected Worktrees peer's policy and do not accept that author-only
 configuration option.

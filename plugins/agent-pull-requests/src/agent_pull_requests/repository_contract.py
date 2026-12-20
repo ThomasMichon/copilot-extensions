@@ -79,7 +79,12 @@ def _canonical_ado_org(endpoint: object) -> str | None:
     if not isinstance(endpoint, str) or not endpoint:
         return None
     parsed = urlsplit(endpoint.rstrip("/"))
-    if parsed.scheme.lower() != "https" or not parsed.hostname:
+    if (
+        parsed.scheme.lower() != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
         return None
     try:
         port = parsed.port
@@ -97,6 +102,9 @@ def _canonical_ado_org(endpoint: object) -> str | None:
         if len(parts) == 1 and _ADO_ORG_SEG_RE.fullmatch(parts[0].lower()):
             return parts[0].lower()
     return None
+
+
+canonical_ado_org = _canonical_ado_org
 
 
 def endpoint_matches(provider: str, observed: object, selected: str) -> bool:

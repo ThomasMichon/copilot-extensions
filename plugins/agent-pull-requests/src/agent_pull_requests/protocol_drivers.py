@@ -27,6 +27,7 @@ from .repo_config import (
     Perspective,
     Protocol,
     ResolvedRepoConfig,
+    _api_bases_match,
     _home_dir,
     _iter_registered_repos,
     _resolve_worktrees_root,
@@ -163,10 +164,18 @@ def _resolve_matching_registered_binding(
             )
         except ValueError:
             continue
-        if resolved.protocol == protocol and _normalize_api_base(resolved.api_base) == norm_api:
+        if resolved.protocol == protocol and _api_bases_match(
+            protocol, _normalize_api_base(resolved.api_base), norm_api,
+        ):
             candidates.append(replace(resolved, protocol=protocol, api_base=norm_api))
     if len(candidates) == 1:
         return candidates[0]
+    if len(candidates) > 1:
+        names = ", ".join(sorted(item.project for item in candidates if item.project))
+        raise ProtocolError(
+            f"ambiguous repository {repo!r} matches multiple registered projects ({names}); "
+            "disambiguate with --project"
+        )
     return None
 
 
@@ -239,11 +248,13 @@ def _config_for_binding(
                     worktrees_home=worktrees_home,
                 )
                 orig_api = _normalize_api_base(resolved.api_base)
-                if resolved.protocol != protocol or orig_api != norm_api:
+                if resolved.protocol != protocol or not _api_bases_match(protocol, orig_api, norm_api):
                     result = bare
                 else:
                     result = replace(resolved, protocol=protocol, api_base=norm_api)
-            except ValueError:
+            except ValueError as exc:
+                if "ambiguous repository" in str(exc):
+                    raise ProtocolError(str(exc)) from exc
                 result = bare
 
         with _CACHE_LOCK:

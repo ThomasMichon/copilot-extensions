@@ -1,0 +1,794 @@
+"""Regression tests for checkout-free Azure DevOps PR operations, canonical identity,
+endpoint-scoped credential trust, and ``--dry-run`` prerequisite parity."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import threading
+from collections.abc import Callable
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from agent_pull_requests import __main__ as cli
+from agent_pull_requests import protocol_drivers
+from agent_pull_requests.protocol_azure_devops import AzureDevOpsProtocolDriver
+from agent_pull_requests.protocol_base import (
+    ProtocolError,
+    basic_pat_auth_header,
+    resolve_driver_token,
+)
+from agent_pull_requests.repo_config import ResolvedRepoConfig, resolve_repo_config
+
+
+class _LoopbackAdoServer:
+    """Minimal loopback Azure DevOps REST 7.1 test server recording every request."""
+
+    def __init__(
+        self,
+        handler_fn: Callable[[str, str, dict[str, str], bytes], tuple[int, dict[str, str], bytes]],
+    ) -> None:
+        self.calls: list[tuple[str, str, dict[str, str], bytes]] = []
+        outer = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                _ = (format, args)
+
+            def _dispatch(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length) if length > 0 else b""
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                outer.calls.append((self.command, self.path, hdrs, raw))
+                status, resp_headers, body = handler_fn(self.command, self.path, hdrs, raw)
+                self.send_response(status)
+                for k, v in resp_headers.items():
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                self._dispatch()
+
+            def do_POST(self) -> None:
+                self._dispatch()
+
+            def do_PATCH(self) -> None:
+                self._dispatch()
+
+        self._server = HTTPServer(("127.0.0.1", 0), _Handler)
+        self.base_url = f"http://127.0.0.1:{self._server.server_address[1]}"
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+
+
+def _json_resp(status: int, payload: Any) -> tuple[int, dict[str, str], bytes]:
+    return status, {"Content-Type": "application/json"}, json.dumps(payload).encode("utf-8")
+
+
+def _isolate_no_checkout_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Path, Path, Path]:
+    home = tmp_path / "home"
+    wt_home = home / ".agent-worktrees"
+    state_root = tmp_path / "state"
+    empty_cwd = tmp_path / "no-checkout-cwd"
+    wt_home.mkdir(parents=True)
+    state_root.mkdir(parents=True)
+    empty_cwd.mkdir(parents=True)
+    monkeypatch.setenv("AGENT_HOME", str(home))
+    monkeypatch.setenv("AGENT_WORKTREES_HOME", str(wt_home))
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(state_root))
+    monkeypatch.delenv("AGENT_PULL_REQUESTS_WORKTREES_COMMAND", raising=False)
+    monkeypatch.delenv("AGENT_PULL_REQUESTS_MASTER_CONFIG", raising=False)
+    monkeypatch.delenv("AGENT_PULL_REQUESTS_PROJECT", raising=False)
+    monkeypatch.delenv("CE_KILLSWITCH", raising=False)
+    monkeypatch.delenv("AZURE_DEVOPS_EXT_PAT", raising=False)
+    monkeypatch.setattr(cli, "_WATCH_INVOCATION", None)
+    monkeypatch.setattr(cli, "_watch_request", lambda *_a, **_k: {"error": "daemon not running"})
+    monkeypatch.chdir(empty_cwd)
+    protocol_drivers.clear_binding_caches()
+    return home, wt_home, empty_cwd
+
+
+def test_canonical_ado_three_part_slug_and_org_endpoint_equivalence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home, wt_home, empty_cwd = _isolate_no_checkout_env(tmp_path, monkeypatch)
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "example-app": {
+                    "remote": "https://contoso.visualstudio.com/ExampleProj/_git/example-app",
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    (home / ".example-app").mkdir()
+    (home / ".example-app" / "config.yaml").write_text(
+        yaml.safe_dump({
+            "pr": {
+                "provider": "azure-devops",
+                "api_base": "https://contoso.visualstudio.com",
+                "token_env": "CONTOSO_ADO_PAT",
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    # 1. Explicit --protocol azure-devops accepts 3-part <org>/<Project>/<repo> and canonicalizes it.
+    cfg = resolve_repo_config(
+        "contoso/ExampleProj/example-app",
+        protocol="azure-devops",
+        cwd=empty_cwd,
+        home=home,
+        worktrees_home=wt_home,
+    )
+    assert cfg.repo == "ExampleProj/example-app"
+    assert cfg.protocol == "azure-devops"
+    assert cfg.api_base == "https://dev.azure.com/contoso"
+    assert cfg.project == "example-app"
+    assert cfg.source == "project"
+    assert cfg.token_env == "CONTOSO_ADO_PAT"
+
+    # 2. Equivalent org endpoint alias (dev.azure.com/<org> vs <org>.visualstudio.com) keeps credentials.
+    cfg_alias = resolve_repo_config(
+        "ExampleProj/example-app",
+        protocol="azure-devops",
+        api_base="https://dev.azure.com/contoso",
+        cwd=empty_cwd,
+        home=home,
+        worktrees_home=wt_home,
+    )
+    assert cfg_alias.source == "project"
+    assert cfg_alias.token_env == "CONTOSO_ADO_PAT"
+
+    # 3. Conflicting org between 3-part --repo and --api-base fails closed.
+    with pytest.raises(ValueError, match="conflicting Azure DevOps organization"):
+        resolve_repo_config(
+            "contoso/ExampleProj/example-app",
+            protocol="azure-devops",
+            api_base="https://dev.azure.com/other-org",
+            cwd=empty_cwd,
+            home=home,
+            worktrees_home=wt_home,
+        )
+
+    # 4. Non-ADO three-part slug remains rejected fail-closed.
+    with pytest.raises(ValueError, match="three-part repository slug"):
+        resolve_repo_config(
+            "contoso/ExampleProj/example-app",
+            protocol="github",
+            cwd=empty_cwd,
+            home=home,
+            worktrees_home=wt_home,
+        )
+    with pytest.raises(ValueError, match="three-part repository slug"):
+        resolve_repo_config(
+            "contoso/ExampleProj/example-app",
+            cwd=empty_cwd,
+            home=home,
+            worktrees_home=wt_home,
+        )
+
+    # 5. Wrong org override strips configured credentials and downgrades source to inferred.
+    cfg_wrong_org = resolve_repo_config(
+        "ExampleProj/example-app",
+        protocol="azure-devops",
+        api_base="https://dev.azure.com/other-org",
+        cwd=empty_cwd,
+        home=home,
+        worktrees_home=wt_home,
+    )
+    assert cfg_wrong_org.source == "inferred"
+    assert cfg_wrong_org.token_env == ""
+
+
+def test_ambiguous_ado_registrations_fail_closed_and_explicit_project_resolves_metadata_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home, wt_home, empty_cwd = _isolate_no_checkout_env(tmp_path, monkeypatch)
+    # Two metadata-only registrations (no local checkout, no ~/.<proj>/config.yaml)
+    # sharing the same canonical ADO repo via dev.azure.com and visualstudio.com forms.
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "app-primary": {
+                    "remote": "https://dev.azure.com/contoso/ExampleProj/_git/example-app",
+                },
+                "app-spike": {
+                    "remote": "https://contoso.visualstudio.com/ExampleProj/_git/example-app",
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    # 1. Without -p, both 2-part + --api-base and 3-part slugs fail closed as ambiguous.
+    with pytest.raises(ValueError, match=r"ambiguous repository.*app-primary, app-spike.*--project"):
+        resolve_repo_config(
+            "ExampleProj/example-app",
+            protocol="azure-devops",
+            api_base="https://dev.azure.com/contoso",
+            cwd=empty_cwd,
+            home=home,
+            worktrees_home=wt_home,
+        )
+    with pytest.raises(ValueError, match=r"ambiguous repository.*app-primary, app-spike"):
+        resolve_repo_config(
+            "contoso/ExampleProj/example-app",
+            protocol="azure-devops",
+            cwd=empty_cwd,
+            home=home,
+            worktrees_home=wt_home,
+        )
+    with pytest.raises(ProtocolError, match="ambiguous repository"):
+        protocol_drivers._config_for_binding(
+            "ExampleProj/example-app",
+            "azure-devops",
+            "https://dev.azure.com/contoso",
+            cwd=empty_cwd,
+            home=home,
+            worktrees_home=wt_home,
+        )
+
+    # 2. Explicit -p disambiguates cleanly AND marks source="registry" (trusted bound endpoint).
+    cfg = resolve_repo_config(
+        "ExampleProj/example-app",
+        project="app-primary",
+        protocol="azure-devops",
+        api_base="https://dev.azure.com/contoso",
+        cwd=empty_cwd,
+        home=home,
+        worktrees_home=wt_home,
+    )
+    assert cfg.project == "app-primary"
+    assert cfg.source == "registry"
+    assert cfg.api_base == "https://dev.azure.com/contoso"
+
+    # 3. Explicit -p without --repo resolves canonical slug from registry (no local checkout needed).
+    cfg_proj_only = resolve_repo_config(
+        None,
+        project="app-primary",
+        cwd=empty_cwd,
+        home=home,
+        worktrees_home=wt_home,
+    )
+    assert cfg_proj_only.repo == "ExampleProj/example-app"
+    assert cfg_proj_only.protocol == "azure-devops"
+    assert cfg_proj_only.source == "registry"
+
+    # 4. Bound registry source resolves approved ADO credentials; wrong org with -p still refuses.
+    monkeypatch.setenv("AZURE_DEVOPS_EXT_PAT", "scoped-ado-pat")
+    tok = resolve_driver_token(cfg, home=home, worktrees_home=wt_home)
+    assert tok.value == "scoped-ado-pat" and tok.auth_kind == "basic-pat"
+
+    cfg_bad_org = resolve_repo_config(
+        "ExampleProj/example-app",
+        project="app-primary",
+        protocol="azure-devops",
+        api_base="https://dev.azure.com/other-org",
+        cwd=empty_cwd,
+        home=home,
+        worktrees_home=wt_home,
+    )
+    assert cfg_bad_org.project == ""
+    assert cfg_bad_org.source == "inferred"
+    with pytest.raises(ProtocolError, match="unmatched or untrusted endpoint"):
+        resolve_driver_token(cfg_bad_org, home=home, worktrees_home=wt_home)
+
+
+def test_control_plane_related_yaml_checkout_free_ado_binding_and_strict_endpoint_trust(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home, wt_home, _ = _isolate_no_checkout_env(tmp_path, monkeypatch)
+    git_bin = shutil.which("git") or "git"
+
+    harness = tmp_path / "control-harness"
+    harness.mkdir()
+    subprocess.run([git_bin, "init", "-b", "main"], cwd=harness, check=True, capture_output=True)  # noqa: S603
+    subprocess.run(  # noqa: S603
+        [git_bin, "remote", "add", "origin", "https://github.com/org/control-harness.git"],
+        cwd=harness, check=True, capture_output=True,
+    )
+    knowledge = tmp_path / "knowledge-repo"
+    rel_dir = knowledge / ".copilot-extensions" / "agent-worktrees"
+    rel_dir.mkdir(parents=True)
+    (rel_dir / "related.yaml").write_text(
+        yaml.safe_dump({
+            "related": {
+                "remote-ado-app": {
+                    "pr": {
+                        "provider": "azure-devops",
+                        "repository": "ExampleProj/example-app",
+                        "api_base": "https://contoso.visualstudio.com",
+                        "review_blocking": True,
+                    },
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "control-harness": {
+                    "remote": "https://github.com/org/control-harness.git",
+                    "anchor": str(harness),
+                },
+                "knowledge-repo": {
+                    "remote": "https://github.com/org/knowledge-repo.git",
+                    "anchor": str(knowledge),
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    (home / ".control-harness").mkdir()
+    (home / ".control-harness" / "config.yaml").write_text(
+        yaml.safe_dump({"knowledge_repo": "knowledge-repo"}),
+        encoding="utf-8",
+    )
+
+    # Checkout-free ADO repo declared only in knowledge related.yaml resolves cleanly.
+    cfg = resolve_repo_config(
+        "ExampleProj/example-app",
+        protocol="azure-devops",
+        api_base="https://dev.azure.com/contoso",
+        cwd=harness,
+        home=home,
+        worktrees_home=wt_home,
+    )
+    assert cfg.project == "remote-ado-app"
+    assert cfg.source == "related"
+    assert cfg.review_blocking is True
+
+    # Unregistered checkout's related.yaml must NOT authorize credentials or execute token_command.
+    unregistered_wt = tmp_path / "untrusted-checkout"
+    unregistered_wt.mkdir()
+    subprocess.run([git_bin, "init", "-b", "main"], cwd=unregistered_wt, check=True, capture_output=True)  # noqa: S603
+    subprocess.run(  # noqa: S603
+        [git_bin, "remote", "add", "origin", "https://github.com/untrusted/random.git"],
+        cwd=unregistered_wt, check=True, capture_output=True,
+    )
+    untrusted_rel = unregistered_wt / ".agent-worktrees"
+    untrusted_rel.mkdir()
+    (untrusted_rel / "related.yaml").write_text(
+        yaml.safe_dump({
+            "related": {
+                "spoofed-ado": {
+                    "pr": {
+                        "provider": "azure-devops",
+                        "repository": "SpoofProj/spoof-app",
+                        "api_base": "https://dev.azure.com/spoof-org",
+                        "token_command": "echo should-never-run",
+                    },
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    cfg_untrusted = resolve_repo_config(
+        "SpoofProj/spoof-app",
+        protocol="azure-devops",
+        api_base="https://dev.azure.com/spoof-org",
+        cwd=unregistered_wt,
+        home=home,
+        worktrees_home=wt_home,
+    )
+    assert cfg_untrusted.source == "inferred"
+    assert cfg_untrusted.token_command == ""
+
+    # Cross-layer credential isolation: changing api_base in a higher layer strips lower-layer token_env.
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "control-harness": {
+                    "remote": "https://github.com/org/control-harness.git",
+                    "anchor": str(harness),
+                },
+                "knowledge-repo": {
+                    "remote": "https://github.com/org/knowledge-repo.git",
+                    "anchor": str(knowledge),
+                },
+                "remote-ado-app": {
+                    "remote": "https://dev.azure.com/org-old/ExampleProj/_git/example-app",
+                    "pr": {
+                        "provider": "azure-devops",
+                        "api_base": "https://dev.azure.com/org-old",
+                        "token_env": "OLD_ORG_SECRET",
+                    },
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    cfg_isolated = resolve_repo_config(
+        "ExampleProj/example-app",
+        project="remote-ado-app",
+        protocol="azure-devops",
+        api_base="https://dev.azure.com/contoso",
+        cwd=harness,
+        home=home,
+        worktrees_home=wt_home,
+    )
+    assert cfg_isolated.token_env == ""
+    assert cfg_isolated.token_command == ""
+
+    monkeypatch.setenv("AZURE_DEVOPS_EXT_PAT", "test-pat")
+    assert resolve_driver_token(cfg).value == "test-pat"
+
+    # Strict canonical ADO org trust refuses malformed/untrusted/non-HTTPS/non-443 endpoints.
+    aad_calls = 0
+
+    def _no_aad() -> str:
+        nonlocal aad_calls
+        aad_calls += 1
+        return "unexpected-aad"
+
+    monkeypatch.setattr("agent_pull_requests.protocol_base._az_aad_access_token", _no_aad)
+    for bad_endpoint in (
+        "https://dev.azure.com",
+        "https://dev.azure.com/contoso/extra",
+        "https://evil.sub.visualstudio.com",
+        "http://dev.azure.com/contoso",
+        "https://dev.azure.com:8443/contoso",
+        "https://untrusted.example.test/contoso",
+    ):
+        with pytest.raises(ProtocolError, match="unmatched or untrusted endpoint"):
+            resolve_driver_token(
+                ResolvedRepoConfig(
+                    repo="ExampleProj/example-app",
+                    protocol="azure-devops",
+                    perspective="author",
+                    api_base=bad_endpoint,
+                    source="registry",
+                ),
+            )
+
+    # Configured endpoint-scoped token_env/token_command that is unavailable must NOT fall back to ambient PAT/AAD.
+    monkeypatch.delenv("MISSING_SCOPED_PAT", raising=False)
+    with pytest.raises(ProtocolError, match="refusing ambient fallback"):
+        resolve_driver_token(
+            ResolvedRepoConfig(
+                repo="ExampleProj/example-app",
+                protocol="azure-devops",
+                perspective="author",
+                api_base="https://dev.azure.com/contoso",
+                token_env="MISSING_SCOPED_PAT",
+                source="project",
+            ),
+        )
+    assert aad_calls == 0
+
+
+def test_no_checkout_ado_status_create_wait_merge_and_dry_run_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    home, wt_home, empty_cwd = _isolate_no_checkout_env(tmp_path, monkeypatch)
+    head_sha = "b" * 40
+    pr_state: dict[str, Any] = {
+        "status": "active",
+        "isDraft": False,
+        "mergeStatus": "succeeded",
+        "vote": 10,
+        "checkState": "succeeded",
+        "rejectAuth": False,
+        "autoComplete": False,
+    }
+    mutations: list[tuple[str, str]] = []
+
+    def _ado_handler(
+        method: str, path: str, headers: dict[str, str], raw: bytes,
+    ) -> tuple[int, dict[str, str], bytes]:
+        assert headers.get("authorization") == basic_pat_auth_header("scoped-loopback-pat")
+        if pr_state["rejectAuth"]:
+            return _json_resp(401, {"message": "expired token"})
+        if method in ("POST", "PATCH"):
+            mutations.append((method, path))
+        if method == "GET" and "/pullRequests/42?" in path:
+            return _json_resp(200, {
+                "pullRequestId": 42,
+                "title": "No-checkout ADO PR",
+                "description": "## Summary\nReady",
+                "status": pr_state["status"],
+                "isDraft": pr_state["isDraft"],
+                "mergeStatus": pr_state["mergeStatus"],
+                "sourceRefName": "refs/heads/feature/demo",
+                "targetRefName": "refs/heads/main",
+                "lastMergeSourceCommit": {"commitId": head_sha},
+                "reviewers": [{"id": "rev-1", "vote": pr_state["vote"]}],
+                "autoCompleteSetBy": {"id": "u-1"} if pr_state["autoComplete"] else None,
+                "repository": {
+                    "name": "example-app",
+                    "project": {"name": "ExampleProj"},
+                },
+            })
+        if method == "GET" and "/pullRequests/42/statuses?" in path:
+            return _json_resp(200, {"value": [{"state": pr_state["checkState"], "context": {"name": "ci"}}]})
+        if method == "GET" and "/pullRequests?" in path:
+            return _json_resp(200, {"value": []})
+        if method == "POST" and "/pullRequests?" in path:
+            body = json.loads(raw.decode("utf-8"))
+            return _json_resp(201, {
+                "pullRequestId": 42,
+                "title": body["title"],
+                "isDraft": body.get("isDraft", False),
+                "lastMergeSourceCommit": {"commitId": head_sha},
+            })
+        if method == "GET" and path.endswith("/_apis/connectionData"):
+            return _json_resp(200, {"authenticatedUser": {"id": "u-1"}})
+        if method == "PATCH" and "/pullRequests/42?" in path:
+            body = json.loads(raw.decode("utf-8"))
+            if body.get("autoCompleteSetBy"):
+                pr_state["autoComplete"] = True
+            if body.get("status") == "completed":
+                pr_state["status"] = "completed"
+            return _json_resp(200, {"pullRequestId": 42, "status": pr_state["status"]})
+        return _json_resp(404, {"message": f"unexpected {method} {path}"})
+
+    srv = _LoopbackAdoServer(_ado_handler)
+    try:
+        monkeypatch.setenv("LOOPBACK_ADO_PAT", "scoped-loopback-pat")
+        (wt_home / "repos.yaml").write_text(
+            yaml.safe_dump({
+                "repos": {
+                    "ado-bound": {
+                        "remote": "https://dev.azure.com/contoso/ExampleProj/_git/example-app",
+                    },
+                    "ado-dup-a": {
+                        "remote": "https://dev.azure.com/contoso/ExampleProj/_git/example-app",
+                    },
+                    "ado-dup-b": {
+                        "remote": "https://contoso.visualstudio.com/ExampleProj/_git/example-app",
+                    },
+                    "ado-human": {
+                        "remote": "https://dev.azure.com/contoso/ExampleProj/_git/human-gated",
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+        (home / ".ado-human").mkdir()
+        (home / ".ado-human" / "config.yaml").write_text(
+            yaml.safe_dump({
+                "pr": {
+                    "provider": "azure-devops",
+                    "repository": "ExampleProj/human-gated",
+                    "api_base": srv.base_url,
+                    "token_env": "LOOPBACK_ADO_PAT",
+                    "enabled": True,
+                    "merge_actor": "human",
+                },
+            }),
+            encoding="utf-8",
+        )
+        (home / ".ado-bound").mkdir()
+        (home / ".ado-bound" / "config.yaml").write_text(
+            yaml.safe_dump({
+                "pr": {
+                    "provider": "azure-devops",
+                    "repository": "ExampleProj/example-app",
+                    "api_base": srv.base_url,
+                    "token_env": "LOOPBACK_ADO_PAT",
+                    "review_blocking": True,
+                    "required_body_sections": ["Summary"],
+                    "merge_actor": "submitter-direct",
+                    "enabled": True,
+                },
+            }),
+            encoding="utf-8",
+        )
+        # Ensure real AzureDevOpsProtocolDriver is used end-to-end (no fake driver stub).
+        real_ado = AzureDevOpsProtocolDriver()
+        monkeypatch.setitem(protocol_drivers._DRIVERS, "azure-devops", real_ado)
+
+        # 1. Untrusted/unmatched endpoint: BOTH create --dry-run and merge --dry-run MUST fail closed (ok: false)!
+        rc_untrusted_merge = cli.main([
+            "merge", "--repo", "ExampleProj/unregistered", "--number", "42",
+            "--protocol", "azure-devops", "--api-base", "https://dev.azure.com/unmatched-org",
+            "--now", "--dry-run", "--json",
+        ])
+        assert rc_untrusted_merge == 1
+        err_merge = json.loads(capsys.readouterr().out)
+        assert err_merge["ok"] is False and err_merge["dry_run"] is True
+        assert "unmatched or untrusted endpoint" in err_merge["error"]
+
+        rc_untrusted_create = cli.main([
+            "create", "--repo", "ExampleProj/unregistered", "--head", "feature/demo",
+            "--title", "T", "--protocol", "azure-devops",
+            "--api-base", "https://dev.azure.com/unmatched-org", "--dry-run", "--json",
+        ])
+        assert rc_untrusted_create == 1
+        err_create = json.loads(capsys.readouterr().out)
+        assert err_create["ok"] is False and err_create["dry_run"] is True
+        assert "unmatched or untrusted endpoint" in err_create["error"]
+
+        # 2. Ambiguous target and human-merge policy on merge --dry-run fail closed (never ok: true).
+        rc_ambig = cli.main([
+            "merge", "--repo", "ExampleProj/example-app", "--number", "42",
+            "--protocol", "azure-devops", "--api-base", "https://dev.azure.com/contoso",
+            "--now", "--dry-run", "--json",
+        ])
+        assert rc_ambig == 2
+        err_ambig = json.loads(capsys.readouterr().out)
+        assert err_ambig["ok"] is False and "ambiguous repository" in err_ambig["error"]
+
+        rc_human = cli.main([
+            "-p", "ado-human", "merge", "--repo", "ExampleProj/human-gated", "--number", "42",
+            "--now", "--dry-run", "--json",
+        ])
+        assert rc_human == 2
+        err_human = json.loads(capsys.readouterr().out)
+        assert err_human["ok"] is False and "human merge actor" in err_human["error"]
+
+        # 3. create --dry-run enforces required_body_sections and reports verified prerequisites with zero POSTs.
+        rc_missing_sec = cli.main([
+            "-p", "ado-bound", "create", "--repo", "ExampleProj/example-app",
+            "--head", "feature/demo", "--title", "Add change", "--body", "No section",
+            "--dry-run", "--json",
+        ])
+        assert rc_missing_sec == 2
+        err_sec = json.loads(capsys.readouterr().out)
+        assert err_sec["ok"] is False and "Summary" in err_sec["error"]
+
+        rc_create_dry = cli.main([
+            "-p", "ado-bound", "create", "--repo", "ExampleProj/example-app",
+            "--head", "feature/demo", "--title", "Add change", "--body", "## Summary\nDone",
+            "--dry-run", "--json",
+        ])
+        assert rc_create_dry == 0
+        create_plan = json.loads(capsys.readouterr().out)
+        assert create_plan["ok"] is True and create_plan["dry_run"] is True
+        c_prereq = create_plan["steps"][0]["prerequisites"]
+        assert c_prereq["checkout_required"] is False
+        assert c_prereq["credentials_verified"] is True
+        assert c_prereq["required_body_sections_ok"] is True
+        assert mutations == []
+
+        # 3b. create --dry-run fails closed when token is rejected (HTTP 401) by the provider.
+        pr_state["rejectAuth"] = True
+        rc_401 = cli.main([
+            "-p", "ado-bound", "create", "--repo", "ExampleProj/example-app",
+            "--head", "feature/demo", "--title", "Add change", "--body", "## Summary\nDone",
+            "--dry-run", "--json",
+        ])
+        assert rc_401 == 1
+        err_401 = json.loads(capsys.readouterr().out)
+        assert err_401["ok"] is False and "401" in err_401["error"]
+        pr_state["rejectAuth"] = False
+
+        # 4. merge --dry-run fails closed on draft, unapproved, failing checks, or unknown mergeability (zero PATCHes).
+        pr_state["isDraft"] = True
+        rc_draft_dry = cli.main([
+            "-p", "ado-bound", "merge", "--repo", "ExampleProj/example-app",
+            "--number", "42", "--now", "--dry-run", "--json",
+        ])
+        assert rc_draft_dry == 2
+        draft_out = json.loads(capsys.readouterr().out)
+        assert draft_out["ok"] is False and draft_out["dry_run"] is True
+        assert draft_out["prerequisites"]["eligible"] is False
+        assert "draft" in draft_out["error"]
+
+        pr_state["isDraft"] = False
+        pr_state["vote"] = 0
+        rc_unapproved_dry = cli.main([
+            "-p", "ado-bound", "merge", "--repo", "ExampleProj/example-app",
+            "--number", "42", "--now", "--dry-run", "--json",
+        ])
+        assert rc_unapproved_dry == 2
+        unapp_out = json.loads(capsys.readouterr().out)
+        assert unapp_out["ok"] is False and "review approval required" in unapp_out["error"]
+
+        pr_state["vote"] = 10
+        pr_state["checkState"] = "failed"
+        rc_checks_fail = cli.main([
+            "-p", "ado-bound", "merge", "--repo", "ExampleProj/example-app",
+            "--number", "42", "--now", "--dry-run", "--json",
+        ])
+        assert rc_checks_fail == 2
+        chk_out = json.loads(capsys.readouterr().out)
+        assert chk_out["ok"] is False and "checks are failing" in chk_out["error"]
+
+        pr_state["checkState"] = "succeeded"
+        pr_state["mergeStatus"] = "queued"
+        rc_unk_merge = cli.main([
+            "-p", "ado-bound", "merge", "--repo", "ExampleProj/example-app",
+            "--number", "42", "--now", "--dry-run", "--json",
+        ])
+        assert rc_unk_merge == 2
+        unk_out = json.loads(capsys.readouterr().out)
+        assert unk_out["ok"] is False and "mergeability is unknown" in unk_out["error"]
+        pr_state["mergeStatus"] = "succeeded"
+        assert mutations == []
+
+        # 5. Eligible PR: merge --dry-run succeeds and reports verified prerequisites with zero PATCHes.
+        rc_merge_dry = cli.main([
+            "-p", "ado-bound", "merge", "--repo", "ExampleProj/example-app",
+            "--number", "42", "--now", "--dry-run", "--json",
+        ])
+        assert rc_merge_dry == 0
+        merge_plan = json.loads(capsys.readouterr().out)
+        assert merge_plan["ok"] is True and merge_plan["dry_run"] is True
+        m_prereq = merge_plan["steps"][0]["prerequisites"]
+        assert m_prereq["eligible"] is True
+        assert m_prereq["credentials_verified"] is True
+        assert m_prereq["checkout_required"] is False
+        assert m_prereq["checks_state"] == "success"
+        assert m_prereq["head_sha"] == head_sha
+        assert mutations == []
+
+        # 5b. Running `-p ado-bound status --number 42` from inside an unrelated tracked worktree
+        #     with its own active GitHub PR must target ado-bound, NOT the CWD worktree's PR!
+        other_wt = tmp_path / "other-gh-wt"
+        other_wt.mkdir()
+        other_meta = home / ".other-gh" / "worktrees"
+        other_meta.mkdir(parents=True)
+        (other_meta / "wt-gh.yaml").write_text(
+            yaml.safe_dump({
+                "worktree_id": "wt-gh",
+                "worktree_path": str(other_wt),
+                "prs": [{"repo": "octo/wrong-repo", "number": 99, "state": "open", "provider": "github"}],
+            }),
+            encoding="utf-8",
+        )
+        (wt_home / "repos.yaml").write_text(
+            yaml.safe_dump({
+                "repos": {
+                    "other-gh": {"remote": "https://github.com/octo/wrong-repo.git"},
+                    "ado-bound": {"remote": "https://dev.azure.com/contoso/ExampleProj/_git/example-app"},
+                    "ado-dup-a": {"remote": "https://dev.azure.com/contoso/ExampleProj/_git/example-app"},
+                    "ado-dup-b": {"remote": "https://contoso.visualstudio.com/ExampleProj/_git/example-app"},
+                    "ado-human": {"remote": "https://dev.azure.com/contoso/ExampleProj/_git/human-gated"},
+                },
+            }),
+            encoding="utf-8",
+        )
+        monkeypatch.chdir(other_wt)
+        assert cli.main(["-p", "ado-bound", "status", "--number", "42", "--json"]) == 0
+        cross_st = json.loads(capsys.readouterr().out)
+        assert cross_st["repo"] == "ExampleProj/example-app" and cross_st["provider"] == "azure-devops"
+        monkeypatch.chdir(empty_cwd)
+
+        # 6. End-to-end no-checkout ADO create (--head), status, merge (--now), and wait (--until merged):
+        assert cli.main([
+            "-p", "ado-bound", "create", "--repo", "ExampleProj/example-app",
+            "--head", "feature/demo", "--title", "Add change", "--body", "## Summary\nDone",
+            "--json",
+        ]) == 0
+        created = json.loads(capsys.readouterr().out)
+        assert created["number"] == 42 and created["provider"] == "azure-devops"
+
+        assert cli.main([
+            "-p", "ado-bound", "status", "--number", "42", "--json",
+        ]) == 0
+        st = json.loads(capsys.readouterr().out)
+        assert st["repo"] == "ExampleProj/example-app" and st["state"] == "OPEN"
+
+        assert cli.main([
+            "-p", "ado-bound", "merge", "--number", "42", "--now", "--json",
+        ]) == 0
+        merged = json.loads(capsys.readouterr().out)
+        assert merged["merged"] is True and merged["provider"] == "azure-devops"
+
+        assert cli.main([
+            "-p", "ado-bound", "wait", "--number", "42",
+            "--until", "merged", "--interval", "0", "--timeout", "1", "--json",
+        ]) == 0
+        waited = json.loads(capsys.readouterr().out)
+        assert waited["merged"] is True and "merged" in waited["transitions"]
+        assert empty_cwd.exists()
+    finally:
+        protocol_drivers.clear_binding_caches()
+        srv.close()

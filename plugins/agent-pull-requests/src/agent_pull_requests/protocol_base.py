@@ -735,11 +735,17 @@ def resolve_driver_token(
         )
 
     if config.protocol == "azure-devops":
-        parsed_ado = urlsplit(config.api_base) if config.api_base else None
-        ado_host = (parsed_ado.hostname or "").lower() if parsed_ado is not None else ""
-        trusted_ado_host = ado_host == "dev.azure.com" or ado_host.endswith(".visualstudio.com")
+        if config.token_command or config.token_env:
+            configured_source = "pr.token_command" if config.token_command else "pr.token_env"
+            raise ProtocolError(
+                f"configured Azure DevOps credential ({configured_source}) unavailable for "
+                f"{config.repo}; refusing ambient fallback"
+            )
+        from .repository_contract import canonical_ado_org
+
+        trusted_ado_endpoint = canonical_ado_org(config.api_base) is not None
         # Never send ambient host PAT or Azure CLI AAD tokens to an unmatched or untrusted endpoint.
-        if config.source == "inferred" or not trusted_ado_host:
+        if config.source == "inferred" or not trusted_ado_endpoint:
             raise ProtocolError(
                 f"refusing ambient Azure DevOps credentials for unmatched or untrusted endpoint "
                 f"{config.api_base!r} ({config.repo}); bind this repository in config or "
