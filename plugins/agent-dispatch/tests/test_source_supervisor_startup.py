@@ -897,13 +897,14 @@ def test_successor_handoff_preserves_inherited_path_clears_deleted_pins_and_decl
 def test_legacy_leaked_service_env_scrubbed_on_bootstrap_and_successor_handoff(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    from agent_dispatch import install_paths
+    from agent_dispatch import config, install_paths, source_start
 
     (tmp_path / "service.env").write_text(
         "AGENT_DISPATCH_HOST=127.0.0.1\n"
         "AGENT_DISPATCH_TOKEN=shared-tok\n"
         "AGENT_DISPATCH_FEDERATION_ROLE=standby\n"
         "AGENT_DISPATCH_SHARED_URL=https://hub.example/agent-dispatch\n"
+        "AGENT_DISPATCH_POOL_PUBLICATION=1\n"
         "AGENT_DISPATCH_CORE_V2=1\n",
         encoding="utf-8",
     )
@@ -918,14 +919,34 @@ def test_legacy_leaked_service_env_scrubbed_on_bootstrap_and_successor_handoff(
         "AGENT_DISPATCH_TOKEN": "shared-tok",
         "AGENT_DISPATCH_FEDERATION_ROLE": "standby",
         "AGENT_DISPATCH_SHARED_URL": "https://hub.example/agent-dispatch",
+        "AGENT_DISPATCH_POOL_PUBLICATION": "1",
         "AGENT_DISPATCH_CORE_V2": "1",
     }
-    monkeypatch.setattr(os, "environ", dict(leaked))
 
-    install_paths.scrub_legacy_bootstrap_environment(SimpleNamespace(_master_profile=None), tmp_path)
+    # 1. Successor handoff from an unmarked (pre-isolation) incumbent scrubs leaked keys.
+    handoff_env = install_paths.successor_supervisor_environment(
+        tmp_path,
+        load_config_fn=config.load_config,
+        config_identity_fn=source_start.config_identity,
+        profile_values={"AGENT_DISPATCH_SUPERVISE_MODE": "serve", "AGENT_DISPATCH_CORE_V2": "1"},
+        base=leaked,
+    )
+    assert "AGENT_DISPATCH_SHARED_URL" not in handoff_env
+    assert "AGENT_DISPATCH_FEDERATION_ROLE" not in handoff_env
+    assert "AGENT_DISPATCH_POOL_PUBLICATION" not in handoff_env
+    assert handoff_env["AGENT_DISPATCH_TOKEN"] == "shared-tok"
+    assert handoff_env["AGENT_DISPATCH_CORE_V2"] == "1"
+    assert handoff_env[install_paths.SUPERVISOR_ISOLATED_ENV] == "1"
+
+    # 2. Candidate bootstrap scrubs leaked keys and refreshes cached pool_publication_enabled.
+    monkeypatch.setattr(os, "environ", dict(leaked))
+    fake_daemon = SimpleNamespace(_master_profile=None, pool_publication_enabled=True)
+    install_paths.scrub_legacy_bootstrap_environment(fake_daemon, tmp_path)
     assert "AGENT_DISPATCH_SHARED_URL" not in os.environ
     assert "AGENT_DISPATCH_FEDERATION_ROLE" not in os.environ
+    assert "AGENT_DISPATCH_POOL_PUBLICATION" not in os.environ
     assert "AGENT_DISPATCH_HOST" not in os.environ
+    assert fake_daemon.pool_publication_enabled is False
     assert os.environ["AGENT_DISPATCH_TOKEN"] == "shared-tok"
     assert os.environ["AGENT_DISPATCH_CORE_V2"] == "1"
     assert os.environ[install_paths.SUPERVISOR_ISOLATED_ENV] == "1"

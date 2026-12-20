@@ -375,6 +375,11 @@ def scrub_legacy_bootstrap_environment(
             for existing in [name for name in list(os.environ) if name.upper() == key.upper()]:
                 os.environ.pop(existing, None)
         os.environ[SUPERVISOR_ISOLATED_ENV] = "1"
+        if hasattr(daemon, "pool_publication_enabled"):
+            daemon.pool_publication_enabled = (
+                (_get_env_key(os.environ, "AGENT_DISPATCH_POOL_PUBLICATION") or "").strip().lower()
+                in {"1", "true", "yes", "on"}
+            )
         if removed and logger is not None:
             logger.info(
                 "Scrubbed legacy leaked coordinator service.env key(s) at supervisor bootstrap: %s",
