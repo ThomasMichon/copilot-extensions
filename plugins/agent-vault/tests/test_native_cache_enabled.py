@@ -13,6 +13,7 @@ import pytest
 from agent_vault import cache as cache_mod
 from agent_vault import config as config_mod
 from agent_vault import service_cache as service_cache_mod
+from agent_vault import service_cache_store as service_cache_store_mod
 
 
 def test_native_global_config_cache_enabled_and_env_override(
@@ -146,6 +147,7 @@ def test_native_cache_enabled_retries_transient_read_error_after_backoff(
     dummy_persistent = cast(cache_mod.PersistentCache, object())
     dummy_service = cast(Any, SimpleNamespace(_request_ctx=SimpleNamespace(group=None)))
     assert service_cache_mod.invalidate_entry(dummy_persistent, "db.kdbx", "entry", None) is False
+    assert service_cache_store_mod.revoke_records(dummy_persistent, service_cache_store_mod.PREFIX) is False
     assert (
         service_cache_mod.remember_password(
             dummy_service, dummy_persistent, "db.kdbx", "entry", "new-pw", 7, None,
@@ -172,3 +174,40 @@ def test_native_cache_enabled_retries_transient_read_error_after_backoff(
     clock += config_mod._NATIVE_CACHE_ENABLED_ERROR_BACKOFF_SECONDS * 10
     assert cache_mod.cache_enabled() is True
     assert attempts == 2
+
+
+def test_native_cache_enabled_fails_closed_on_malformed_value_and_stat_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.delenv(cache_mod.CACHE_ENABLE_ENV, raising=False)
+    monkeypatch.delenv(cache_mod.CACHE_DIR_ENV, raising=False)
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"cache_enabled": "yes"}), encoding="utf-8")
+    monkeypatch.setenv("AGENT_VAULT_CONFIG", str(cfg))
+    monkeypatch.setattr(config_mod, "_NATIVE_CACHE_ENABLED_SNAPSHOT", None)
+
+    clock = 200.0
+    monkeypatch.setattr(time, "monotonic", lambda: clock)
+    dummy_persistent = cast(cache_mod.PersistentCache, object())
+
+    # Malformed cache_enabled (non-bool) reports unavailable (None) and fails revocation closed.
+    assert cache_mod.cache_enabled_state() is None
+    assert service_cache_mod.invalidate_entry(dummy_persistent, "db.kdbx", "entry", None) is False
+    assert service_cache_store_mod.revoke_records(dummy_persistent, service_cache_store_mod.PREFIX) is False
+
+    # Fixing the config file recovers cleanly.
+    cfg.write_text(json.dumps({"cache_enabled": True, "fixed": 1}), encoding="utf-8")
+    assert cache_mod.cache_enabled_state() is True
+
+    # Non-FileNotFoundError stat failure (e.g. PermissionError) also fails closed, not absent.
+    real_stat = Path.stat
+
+    def deny_cfg(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == cfg:
+            raise PermissionError("access denied")
+        return real_stat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", deny_cfg)
+    assert cache_mod.cache_enabled_state() is None
+    assert service_cache_mod.invalidate_entry(dummy_persistent, "db.kdbx", "entry", None) is False
+    assert service_cache_store_mod.revoke_records(dummy_persistent, service_cache_store_mod.PREFIX) is False

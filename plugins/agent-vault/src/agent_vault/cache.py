@@ -50,17 +50,14 @@ def default_cache_dir() -> Path:
 
 
 def cache_enabled_state() -> bool | None:
-    """Return True/False for confirmed cache enablement, or None if native config failed to load."""
+    """Return True/False for confirmed cache enablement, or None when native config is unavailable."""
     explicit = os.environ.get(CACHE_ENABLE_ENV)
     if explicit is not None and explicit.strip():
         return _truthy(explicit)
-    if os.environ.get(CACHE_DIR_ENV):
-        return True
-    return native_cache_enabled_state()
+    return True if os.environ.get(CACHE_DIR_ENV) else native_cache_enabled_state()
 
 
 def cache_enabled() -> bool:
-    """Report whether the persistent cache is enabled via env or native global config."""
     return cache_enabled_state() is True
 
 

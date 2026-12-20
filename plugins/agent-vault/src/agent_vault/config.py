@@ -256,41 +256,29 @@ _NATIVE_CACHE_ENABLED_SNAPSHOT: tuple[Path, tuple[int, int] | None, bool | None,
 
 
 def native_cache_enabled_state() -> bool | None:
-    """Return True/False for confirmed native cache config, or None on read/parse failure.
-
-    Reuses a path + stat-keyed snapshot so repeated checks avoid re-reading and
-    re-parsing ``config.json`` unless the file changes, appears, or disappears.
-    Transient read or parse failures return ``None`` and retry after a bounded
-    backoff rather than being cached indefinitely as explicit disablement.
-    """
+    """Return True/False for confirmed native cache config, or None when unavailable."""
     global _NATIVE_CACHE_ENABLED_SNAPSHOT
     path = _global_config_path()
+    now = time.monotonic()
     try:
         st = path.stat()
         sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
-    except OSError:
-        sig = None
-    now = time.monotonic()
-    cached = _NATIVE_CACHE_ENABLED_SNAPSHOT
-    if (
-        cached is not None
-        and cached[0] == path
-        and cached[1] == sig
-        and (cached[3] is None or now < cached[3])
-    ):
-        return cached[2]
-    if sig is None:
+    except FileNotFoundError:
         _NATIVE_CACHE_ENABLED_SNAPSHOT = (path, None, False, None)
         return False
+    except OSError:
+        _NATIVE_CACHE_ENABLED_SNAPSHOT = (path, None, None, now + _NATIVE_CACHE_ENABLED_ERROR_BACKOFF_SECONDS)
+        return None
+    cached = _NATIVE_CACHE_ENABLED_SNAPSHOT
+    if cached is not None and cached[0] == path and cached[1] == sig and (cached[3] is None or now < cached[3]):
+        return cached[2]
     try:
-        enabled = load_global_config(strict=True).get("cache_enabled") is True
+        data = load_global_config(strict=True)
+        if "cache_enabled" in data and type(data["cache_enabled"]) is not bool:
+            raise RuntimeError(f"{path}: cache_enabled must be a boolean")
+        enabled = data.get("cache_enabled") is True
     except RuntimeError:
-        _NATIVE_CACHE_ENABLED_SNAPSHOT = (
-            path,
-            sig,
-            None,
-            now + _NATIVE_CACHE_ENABLED_ERROR_BACKOFF_SECONDS,
-        )
+        _NATIVE_CACHE_ENABLED_SNAPSHOT = (path, sig, None, now + _NATIVE_CACHE_ENABLED_ERROR_BACKOFF_SECONDS)
         return None
     _NATIVE_CACHE_ENABLED_SNAPSHOT = (path, sig, enabled, None)
     return enabled

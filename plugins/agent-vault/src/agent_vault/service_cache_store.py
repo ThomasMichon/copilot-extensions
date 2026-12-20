@@ -10,7 +10,7 @@ from pathlib import Path
 import time
 
 from . import config, service_cache_epochs
-from .cache import PersistentCache, cache_enabled
+from .cache import PersistentCache, cache_enabled, cache_enabled_state
 from .cache_dpapi import CacheProtectionError
 from .credential_fields import canonical_field
 from .identity_context import identity_cache_digest
@@ -275,8 +275,11 @@ class ServiceCacheStore:
 
 
 def revoke_records(persistent: PersistentCache, prefix: str) -> bool:
-    if not cache_enabled():
+    state = cache_enabled_state()
+    if state is False:
         return True
+    if state is None:
+        return False
     try:
         with service_cache_epochs.guard(persistent):
             service_cache_epochs.revoke(persistent._root_dir, None if prefix == PREFIX else prefix)
