@@ -55,6 +55,8 @@ class _CacheValidation(Protocol):
 
 class _NativeReadSelection(TypedDict, total=False):
     native_read_concurrency: int
+    native_read_burst_limit: int
+    native_read_pacing_seconds: float
 
 
 class WatchService:
@@ -81,6 +83,8 @@ class WatchService:
         operation_seconds: int = 60, filter_definitions: Definitions | None = None,
         filter_sponsors: Iterable[Document] = (),
         native_read_concurrency: int | None = None,
+        native_read_burst_limit: int | None = None,
+        native_read_pacing_seconds: float | None = None,
         min_wake_interval: float = 5.0,
         stale_reminders: Mapping[str, Any] | None = None,
     ) -> None:
@@ -108,9 +112,13 @@ class WatchService:
         self._disk: asyncio.Task[Document | None] | None = None
         self._reminder_task: asyncio.Task[Document | None] | None = None
         self._tasks: tuple[asyncio.Task[None], ...] = ()
-        native_options: _NativeReadSelection = (
-            {"native_read_concurrency": native_read_concurrency} if native_read_concurrency is not None else {}
-        )
+        native_options: _NativeReadSelection = {}
+        if native_read_concurrency is not None:
+            native_options["native_read_concurrency"] = native_read_concurrency
+        if native_read_burst_limit is not None:
+            native_options["native_read_burst_limit"] = native_read_burst_limit
+        if native_read_pacing_seconds is not None:
+            native_options["native_read_pacing_seconds"] = native_read_pacing_seconds
         self.observer = ReplayObserver(store, bindings=observations, **native_options)
         self._stale_reminders: Any = None
         if stale_reminders:

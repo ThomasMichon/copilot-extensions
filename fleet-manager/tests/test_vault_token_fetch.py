@@ -412,3 +412,120 @@ def test_vault_token_fetch_cli_refuses_tty(
     )
     assert rc == 1
     assert "captured-output-required" in capsys.readouterr().err
+
+
+def test_vault_token_fetch_cache_reuse_invalidation_and_503_retry(tmp_path: Path) -> None:
+    key_file = tmp_path / "proof.pem"
+    _write_p256_key(key_file)
+    cap_file = _write_cap(tmp_path / "cap", "a" * 64)
+    cache_dir = tmp_path / "token-cache"
+    clock = [1_766_100_000]
+    fetch_calls = 0
+    nonce_seq = 0
+
+    def fake_exchange(
+        _orig: str, method: str, _path: str, _headers: Mapping[str, str], _body: bytes
+    ) -> tuple[int, bytes]:
+        nonlocal fetch_calls, nonce_seq
+        if method == "GET":
+            nonce_seq += 1
+            return 200, canonical({"nonce": f"{nonce_seq:043d}", "profile": MACHINE_PROFILE})
+        fetch_calls += 1
+        if fetch_calls == 1:
+            # Transient 503 on first attempt should retry with a fresh nonce and succeed.
+            return 503, b'{"error":"service-unavailable"}'
+        return 200, canonical(
+            {
+                "source": "ado-main",
+                "account": "operator@example.com",
+                "recipient": "fleet-pull-requests",
+                "host": "dev.azure.com",
+                "action": "get-azure-token",
+                "fetch_contract": NORMAL_FETCH_CONTRACT,
+                "installationId": "vault-1",
+                "acquisition": "normal-fetch",
+                "token": f"ado_tok_{fetch_calls}",
+                "token_expires_at": clock[0] + 1800,
+                "resource": "499b84ac-1321-427f-aa17-267ca6975798",
+                "tenant": "tenant-guid-1",
+            }
+        )
+
+    sleeps: list[float] = []
+    req = VaultTokenFetchRequest(
+        origin="https://fleet-gateway:8443",
+        principal="fleet-pull-requests",
+        resource="vault-relay",
+        key_file=key_file,
+        source="ado-main",
+        account="operator@example.com",
+        capability_file=cap_file,
+        installation_id="vault-1",
+        repository="Contoso/sample-repo",
+        host="dev.azure.com",
+        action="get-azure-token",
+        provider="azure-devops",
+        api_base="https://contoso.visualstudio.com",
+        azure_resource="499b84ac-1321-427f-aa17-267ca6975798",
+        azure_tenant="tenant-guid-1",
+        cache_dir=cache_dir,
+    )
+
+    c1 = fetch_vault_forge_credential(
+        req, exchange=fake_exchange, now_fn=lambda: clock[0], sleep_fn=sleeps.append,
+    )
+    assert c1["token"] == "ado_tok_2"
+    assert fetch_calls == 2
+    assert nonce_seq == 2
+    assert len(sleeps) == 1
+
+    # Subsequent call well before expiry hits cache with zero Gateway roundtrips.
+    clock[0] += 1500
+    c2 = fetch_vault_forge_credential(
+        req, exchange=fake_exchange, now_fn=lambda: clock[0], sleep_fn=sleeps.append,
+    )
+    assert c2["token"] == "ado_tok_2"
+    assert fetch_calls == 2
+
+    # Within the 60s safety skew margin, refreshes transparently.
+    clock[0] += 250
+    c3 = fetch_vault_forge_credential(
+        req, exchange=fake_exchange, now_fn=lambda: clock[0], sleep_fn=sleeps.append,
+    )
+    assert c3["token"] == "ado_tok_3"
+    assert fetch_calls == 3
+
+    # Rotating capability file immediately misses cache even when token is fresh.
+    _write_cap(cap_file, "b" * 64)
+    c4 = fetch_vault_forge_credential(
+        req, exchange=fake_exchange, now_fn=lambda: clock[0], sleep_fn=sleeps.append,
+    )
+    assert c4["token"] == "ado_tok_4"
+    assert fetch_calls == 4
+
+    # Changing loopback connect_port / trust config misses cache.
+    req_alt_port = VaultTokenFetchRequest(
+        origin=req.origin,
+        principal=req.principal,
+        resource=req.resource,
+        key_file=req.key_file,
+        source=req.source,
+        account=req.account,
+        capability_file=req.capability_file,
+        installation_id=req.installation_id,
+        repository=req.repository,
+        host=req.host,
+        action=req.action,
+        provider=req.provider,
+        api_base=req.api_base,
+        azure_resource=req.azure_resource,
+        azure_tenant=req.azure_tenant,
+        connect_host="127.0.0.1",
+        connect_port=18443,
+        cache_dir=cache_dir,
+    )
+    c5 = fetch_vault_forge_credential(
+        req_alt_port, exchange=fake_exchange, now_fn=lambda: clock[0], sleep_fn=sleeps.append,
+    )
+    assert c5["token"] == "ado_tok_5"
+    assert fetch_calls == 5

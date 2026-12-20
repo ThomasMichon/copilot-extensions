@@ -34,6 +34,8 @@ _Entry = TypeVar("_Entry", bound=Callable[..., object])
 
 class _NativeReadSelection(TypedDict, total=False):
     native_read_concurrency: int
+    native_read_burst_limit: int
+    native_read_pacing_seconds: float
 
 
 class _StaleRemindersSelection(TypedDict, total=False):
@@ -233,10 +235,13 @@ async def _serve(config: ServiceConfig, scope: LaunchScope, stop: asyncio.Event)
         active_review_core()
         report_options["response_limit"] = max(report_options.get("response_limit", 0), RESPONSE_BYTES)
     if isinstance(config, LocalHostConfig):
-        native_options: _NativeReadSelection = (
-            {"native_read_concurrency": config.native_read_concurrency}
-            if config.native_read_concurrency is not None else {}
-        )
+        native_options: _NativeReadSelection = {}
+        if config.native_read_concurrency is not None:
+            native_options["native_read_concurrency"] = config.native_read_concurrency
+        if config.native_read_burst_limit is not None:
+            native_options["native_read_burst_limit"] = config.native_read_burst_limit
+        if config.native_read_pacing_seconds is not None:
+            native_options["native_read_pacing_seconds"] = config.native_read_pacing_seconds
         stale_options: _StaleRemindersSelection = (
             {"stale_reminders": config.repositories.stale_reminders_map}
             if config.repositories.stale_reminders else {}

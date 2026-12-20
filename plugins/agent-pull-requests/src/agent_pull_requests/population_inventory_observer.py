@@ -601,8 +601,9 @@ def publish_or_drain_inventory(
     authority: Authority = {"expires_at": expires_at, "checkpoint": checkpoint}
 
     def _publish() -> None:
-        while len(prepared) > budget:
-            chunk = list(prepared)[:budget]
+        chunk_limit = max(1, budget)
+        while len(prepared) > chunk_limit:
+            chunk = list(prepared)[:chunk_limit]
             batch = {key: prepared[key] for key in chunk}
             batch_ancestry = {
                 key: prepared_ancestry[key] for key in chunk if key in prepared_ancestry

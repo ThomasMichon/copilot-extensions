@@ -164,6 +164,7 @@ class AzLoginSource:
         self._cache_ttl_override = cache_ttl_override
         # {(resource, tenant): (response_text, expiry_time)}
         self._cache: dict[tuple[str, str], tuple[str, float]] = {}
+        self._locks: dict[tuple[str, str], asyncio.Lock] = {}
 
     @property
     def name(self) -> str:
@@ -244,29 +245,44 @@ class AzLoginSource:
                     int(expiry - time.time()),
                 )
                 return response_text
-            del self._cache[cache_key]
+            self._cache.pop(cache_key, None)
 
-        # Call az CLI
-        result = await self._run_az_get_token(
-            resource=resource, scope=scope, tenant=tenant, timeout=timeout,
-        )
-        if result is None:
-            return None
+        # Single-flight per (target, tenant) so concurrent misses mint one token.
+        lock = self._locks.setdefault(cache_key, asyncio.Lock())
+        async with lock:
+            cached = self._cache.get(cache_key)
+            if cached is not None:
+                response_text, expiry = cached
+                if time.time() < expiry:
+                    log.info(
+                        "Cache hit for target=%s (expires in %ds)",
+                        target,
+                        int(expiry - time.time()),
+                    )
+                    return response_text
+                self._cache.pop(cache_key, None)
 
-        token_data, response_text = result
-
-        # Cache with TTL from token expiry (minus safety margin)
-        expiry_time = self._compute_cache_expiry(token_data)
-        if expiry_time > time.time():
-            self._cache[cache_key] = (response_text, expiry_time)
-            log.info(
-                "Cached token for target=%s tenant=%s (expires in %ds)",
-                target,
-                token_data.get("tenant", "default"),
-                int(expiry_time - time.time()),
+            # Call az CLI
+            result = await self._run_az_get_token(
+                resource=resource, scope=scope, tenant=tenant, timeout=timeout,
             )
+            if result is None:
+                return None
 
-        return response_text
+            token_data, response_text = result
+
+            # Cache with TTL from token expiry (minus safety margin)
+            expiry_time = self._compute_cache_expiry(token_data)
+            if expiry_time > time.time():
+                self._cache[cache_key] = (response_text, expiry_time)
+                log.info(
+                    "Cached token for target=%s tenant=%s (expires in %ds)",
+                    target,
+                    token_data.get("tenant", "default"),
+                    int(expiry_time - time.time()),
+                )
+
+            return response_text
 
     def _compute_cache_expiry(self, token_data: dict[str, Any]) -> float:
         """Compute cache expiry from Azure CLI token response."""

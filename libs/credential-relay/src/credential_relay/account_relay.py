@@ -29,6 +29,7 @@ SOURCE_LEASE_CONTRACT = "credential-relay.account-source-lease/v1"
 SOURCE_LEASE_EXCHANGE = "connection-bound/v1"
 REQUEST_FIELDS = frozenset({"source", "account", "recipient", "host", "action"})
 MAX_AZ_SOURCES = 64
+MAX_GH_SOURCES = 64
 
 
 class _WindowsLocking(Protocol):
@@ -163,6 +164,7 @@ class AccountRelay:
             raise ValueError("absolute policy reference required")
         self._azure_account_verifier = azure_account_verifier
         self._az_sources: OrderedDict[str, AzLoginSource] = OrderedDict()
+        self._gh_sources: OrderedDict[tuple[str, str], GhAuthSource] = OrderedDict()
         self._server: asyncio.Server | None = None
         self._closing_server: asyncio.Server | None = None
         self._publication: _Publication | None = None
@@ -179,6 +181,18 @@ class AccountRelay:
         self._az_sources[resource] = source
         while len(self._az_sources) > MAX_AZ_SOURCES:
             self._az_sources.popitem(last=False)
+        return source
+
+    def _gh_source_for(self, account: str, host: str) -> GhAuthSource:
+        key = (account, host.casefold())
+        source = self._gh_sources.get(key)
+        if source is not None:
+            self._gh_sources.move_to_end(key)
+            return source
+        source = GhAuthSource(account=account, github_hosts=[host])
+        self._gh_sources[key] = source
+        while len(self._gh_sources) > MAX_GH_SOURCES:
+            self._gh_sources.popitem(last=False)
         return source
 
     async def prepare(self) -> None:
@@ -452,7 +466,7 @@ class AccountRelay:
                     f"resource={provider_cfg['resource']}\ntenant={provider_cfg['tenant']}\n\n"
                 )
             else:
-                gh_source = GhAuthSource(account=fields["account"], github_hosts=[fields["host"]])
+                gh_source = self._gh_source_for(fields["account"], fields["host"])
                 raw = await gh_source.resolve(
                     fields["action"], {"host": fields["host"]}, timeout=15,
                 )

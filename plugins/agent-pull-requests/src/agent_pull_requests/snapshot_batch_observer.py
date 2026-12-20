@@ -61,16 +61,32 @@ def _read_outcome(
             on_deferred(group)
         return empty, True
     if binding.snapshot_batch is None:
+        from .watch_observer import _READ_DEFERRED
         target = group[0]
-        if owner._is_ado_cooled_down(binding):
+        outcome = owner._read_with_defer(
+            target, binding, stopped=stopped, expires_at=expires_at, checkpoint=checkpoint,
+        )
+        if outcome is _READ_DEFERRED:
             if on_deferred is not None:
                 on_deferred(group)
             return empty, True
-        return [(target, owner._read(
-            target, binding, stopped=stopped, expires_at=expires_at, checkpoint=checkpoint,
-        ))], False
+        return [(target, outcome)], False  # type: ignore[list-item]
     identity = binding.repository_identity
     assert identity is not None
+    if owner._is_read_backed_off(binding):
+        if on_deferred is not None:
+            on_deferred(group)
+        return empty, True
+    if not owner._pace_native_read(
+        binding, stopped=stopped, expires_at=expires_at, checkpoint=checkpoint,
+    ):
+        if on_deferred is not None:
+            on_deferred(group)
+        return empty, True
+    if owner._is_read_backed_off(binding):
+        if on_deferred is not None:
+            on_deferred(group)
+        return empty, True
     admission, key = BatchAdmission(owner.store), scope(identity)
     numbers = tuple(target.number for target in group if 1 <= target.number <= 2_147_483_647)
     if not numbers:
@@ -111,6 +127,12 @@ def _read_outcome(
     except ValueError:
         # No trustworthy result means no proof of the provider's throttle state.
         # Keep the durable pending marker; time, restart and another PR cannot clear it.
+        if not stopped.is_set():
+            owner._record_read_outcome(
+                binding,
+                succeeded=False,
+                pr_keys=((t.repo, t.number) for t in group),
+            )
         check()
         return empty, False
     if deferred and on_deferred is not None:
@@ -119,6 +141,15 @@ def _read_outcome(
         raise ValueError("native query omitted its durable admission")
     if resolved:
         admission.finish(key, operation, backoff, expires_at=expires_at, checkpoint=checkpoint)
+    if not deferred and not stopped.is_set():
+        batch_succeeded = resolved and backoff is None and any(
+            snap is not None for snap in snapshots.values()
+        )
+        owner._record_read_outcome(
+            binding,
+            succeeded=batch_succeeded,
+            pr_keys=((t.repo, t.number) for t in group),
+        )
     return [(target, snapshots.get(target.number)) for target in group], deferred
 
 
@@ -194,7 +225,7 @@ def consume(
                 if skip_deferred:
                     groups.pop(index)
                     continue
-                if owner._is_ado_cooled_down(binding):
+                if owner._is_read_backed_off(binding):
                     record_deferred(tuple(selected), None)
                     groups.pop(index)
                     continue

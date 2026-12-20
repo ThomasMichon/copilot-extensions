@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from collections.abc import Callable, Collection, Iterable
@@ -30,6 +31,7 @@ from .refresh_hints import RefreshHintQueue
 _MAX_READS = 4
 _CHECK_INTERVAL = 0.1
 _MAX_REPOSITORY_READS = 32
+_READ_DEFERRED = object()
 _T = TypeVar("_T")
 TargetKey = tuple[str, str, int]
 
@@ -143,12 +145,32 @@ class ReplayObserver:
     def __init__(
         self, store: ReplayStore, *, bindings: tuple[NativeObservationBinding, ...],
         native_read_concurrency: int | None = None,
+        native_read_burst_limit: int | None = None,
+        native_read_pacing_seconds: float | None = None,
     ) -> None:
         if native_read_concurrency is not None and (
             type(native_read_concurrency) is not int or not 1 <= native_read_concurrency <= 4
         ):
             raise ValueError("native_read_concurrency must be an integer from 1 to 4")
+        if native_read_burst_limit is not None and (
+            type(native_read_burst_limit) is not int
+            or not 1 <= native_read_burst_limit <= _MAX_REPOSITORY_READS
+        ):
+            raise ValueError(
+                f"native_read_burst_limit must be an integer from 1 to {_MAX_REPOSITORY_READS}"
+            )
+        if native_read_pacing_seconds is not None and (
+            isinstance(native_read_pacing_seconds, bool)
+            or not isinstance(native_read_pacing_seconds, (int, float))
+            or not math.isfinite(float(native_read_pacing_seconds))
+            or not 0.0 <= float(native_read_pacing_seconds) <= 10.0
+        ):
+            raise ValueError("native_read_pacing_seconds must be a finite number from 0 to 10")
         self.native_read_concurrency = native_read_concurrency
+        self.native_read_burst_limit = native_read_burst_limit
+        self.native_read_pacing_seconds = (
+            float(native_read_pacing_seconds) if native_read_pacing_seconds is not None else 0.0
+        )
         if not isinstance(bindings, tuple):
             raise ValueError("native observation bindings must be immutable")
         selected: dict[tuple[str, str], NativeObservationBinding] = {}
@@ -202,6 +224,12 @@ class ReplayObserver:
         self._population_not_before: dict[tuple[str, str, str], float] = {}
         # In-process monotonic ADO cooldown keyed by (provider, canonical_api_base, account).
         self._ado_cooldown_not_before: dict[tuple[str, str, str], float] = {}
+        # In-process pacing & exponential backoff per (provider, canonical_api_base, account).
+        self._read_pacing_lock = threading.Lock()
+        self._read_next_allowed: dict[tuple[str, str, str], float] = {}
+        self._read_backoff_failed_prs: dict[tuple[str, str, str], set[tuple[str, int]]] = {}
+        self._read_backoff_streak: dict[tuple[str, str, str], int] = {}
+        self._read_backoff_not_before: dict[tuple[str, str, str], float] = {}
         self._population_qualify_cache: dict[tuple[object, ...], tuple[float, Document]] = {}
         self._refresh_hints = RefreshHintQueue()
         self.last_cycle_hints_completed = 0
@@ -381,6 +409,12 @@ class ReplayObserver:
         def capture_waiting_batch(reads: list[tuple[ObservationTarget, PRSnapshot | None]]) -> None:
             capture_batch(reads, on_committed=_complete_waiting_hints)
 
+        cycle_read_budget = (
+            _MAX_REPOSITORY_READS
+            if self.native_read_burst_limit is None
+            else self.native_read_burst_limit
+        )
+        waiting_reads = 0
         for binding in self.bindings.values():
             if binding.repository_identity is None:
                 continue
@@ -415,12 +449,18 @@ class ReplayObserver:
             current = [target for target in waiting if (
                 target.account, target.repo
             ) == (binding.account, binding.repo)]
+            if self.native_read_burst_limit is not None:
+                remaining_for_waiting = max(0, cycle_read_budget - waiting_reads)
+                current = current[:remaining_for_waiting]
+            if not current:
+                continue
             result = self._consume(
                 current, on_read=capture_waiting, on_read_batch=capture_waiting_batch,
                 deferred_scopes=deferred_scopes, **authority,
             )
             if result["status"] != "observed":
                 return result
+            waiting_reads += result["observed"] + result["unavailable"]
             for name in totals:
                 totals[name] += result[name]
         pre_inventory_hints = self._refresh_hints.snapshot()
@@ -475,12 +515,17 @@ class ReplayObserver:
             known_pairs=known_pairs,
         )
         seen = set(prepared)
+        remaining_cycle_budget = (
+            max(0, cycle_read_budget - waiting_reads)
+            if self.native_read_burst_limit is not None
+            else cycle_read_budget
+        )
         from .population_inventory_observer import publish_or_drain_inventory
         recovery_reads, drained_keys, early_result = publish_or_drain_inventory(
             self, repositories, inventories, prepared, prepared_ancestry,
             qualified=qualified, deferred_scopes=deferred_scopes,
             observed_at=observed_at, totals=totals,
-            budget=_MAX_REPOSITORY_READS, batch_size=_MAX_READS, **authority,
+            budget=remaining_cycle_budget, batch_size=_MAX_READS, **authority,
         )
         if early_result is not None:
             return early_result
@@ -501,7 +546,7 @@ class ReplayObserver:
             if key not in seen and key not in repository_targets and key[:2] in qualified
         )
         hint_available_keys = keys + retained_hint_keys
-        read_budget = _MAX_REPOSITORY_READS - recovery_reads
+        read_budget = max(0, remaining_cycle_budget - recovery_reads)
         if hint_available_keys and read_budget > 0:
             current_keys = self._disk_call(lambda: repositories.members(**authority), **authority)
             # Keep the full un-excluded rings so periodic cursors never skip indices across hinted cycles.
@@ -768,6 +813,77 @@ class ReplayObserver:
         bucket = self._ado_cooldown_bucket(identity)
         return time.monotonic() < self._ado_cooldown_not_before.get(bucket, 0.0)
 
+    def _read_bucket(self, binding: NativeObservationBinding) -> tuple[str, str, str]:
+        identity = binding.repository_identity
+        if identity is not None:
+            return (identity.provider, self._canonical_endpoint(identity.endpoint), identity.account)
+        return ("legacy", binding.repo, binding.account)
+
+    def _is_read_backed_off(self, binding: NativeObservationBinding) -> bool:
+        if self._is_ado_cooled_down(binding):
+            return True
+        bucket = self._read_bucket(binding)
+        with self._read_pacing_lock:
+            return time.monotonic() < self._read_backoff_not_before.get(bucket, 0.0)
+
+    def _record_read_outcome(
+        self,
+        binding: NativeObservationBinding,
+        *,
+        succeeded: bool,
+        pr_keys: Iterable[tuple[str, int]] = (),
+    ) -> None:
+        bucket = self._read_bucket(binding)
+        with self._read_pacing_lock:
+            if succeeded:
+                self._read_backoff_failed_prs.pop(bucket, None)
+                self._read_backoff_streak.pop(bucket, None)
+                self._read_backoff_not_before.pop(bucket, None)
+                return
+            failed_prs = self._read_backoff_failed_prs.setdefault(bucket, set())
+            before = len(failed_prs)
+            added = False
+            for pair in pr_keys:
+                if pair not in failed_prs:
+                    failed_prs.add(pair)
+                    added = True
+            # Require at least 2 distinct PR targets to fail consecutively before
+            # tripping bucket-wide exponential backoff so one deleted/404 PR cannot
+            # suppress healthy PRs in the same provider bucket.
+            if len(failed_prs) >= 2 and (added or before >= 2):
+                streak = self._read_backoff_streak.get(bucket, 0) + 1
+                self._read_backoff_streak[bucket] = streak
+                delay = min(300.0, 5.0 * (2 ** min(streak - 1, 6)))
+                hold_until = time.monotonic() + delay
+                self._read_backoff_not_before[bucket] = max(
+                    self._read_backoff_not_before.get(bucket, 0.0), hold_until,
+                )
+
+    def _pace_native_read(
+        self,
+        binding: NativeObservationBinding,
+        *,
+        stopped: threading.Event,
+        expires_at: int,
+        checkpoint: Callable[[], None] | None,
+    ) -> bool:
+        pacing = self.native_read_pacing_seconds
+        if pacing <= 0.0:
+            return not stopped.is_set()
+        bucket = self._read_bucket(binding)
+        with self._read_pacing_lock:
+            now = time.monotonic()
+            slot = max(now, self._read_next_allowed.get(bucket, 0.0))
+            self._read_next_allowed[bucket] = slot + pacing
+        while True:
+            if stopped.is_set():
+                return False
+            self.store.check_current(expires_at, checkpoint)
+            remaining = slot - time.monotonic()
+            if remaining <= 0.0:
+                return True
+            time.sleep(min(0.05, remaining))
+
     def _scope_id(self, key: TargetKey) -> str:
         binding = self.bindings.get(key[:2])
         if (
@@ -878,7 +994,7 @@ class ReplayObserver:
         targets = iter(targets)
         observed = unbound = 0
         unavailable = 0
-        pending: dict[Future[PRSnapshot | None], ObservationTarget] = {}
+        pending: dict[Future[PRSnapshot | None | object], ObservationTarget] = {}
         exhausted = False
         stopped = threading.Event()
         concurrency = _MAX_READS if self.native_read_concurrency is None else self.native_read_concurrency
@@ -907,7 +1023,7 @@ class ReplayObserver:
                     if binding is None:
                         unbound += 1
                         continue
-                    if self._is_ado_cooled_down(binding):
+                    if self._is_read_backed_off(binding):
                         if deferred_keys is not None:
                             deferred_keys.add((target.account, target.repo, target.number))
                         continue
@@ -916,7 +1032,7 @@ class ReplayObserver:
                         target = self._disk_call(lambda: self.store.waiting_target(waiting, **authority), **authority)
                     if target is not None:
                         future = readers.submit(
-                            self._read, target, binding, stopped=stopped, **authority,
+                            self._read_with_defer, target, binding, stopped=stopped, **authority,
                         )
                         pending[future] = target
                 if not pending:
@@ -925,7 +1041,12 @@ class ReplayObserver:
                 for future in done:
                     target = pending.pop(future)
                     self.store.check_current(expires_at, checkpoint)
-                    snapshot = future.result()
+                    raw_snapshot = future.result()
+                    if raw_snapshot is _READ_DEFERRED:
+                        if deferred_keys is not None:
+                            deferred_keys.add((target.account, target.repo, target.number))
+                        continue
+                    snapshot = cast(PRSnapshot | None, raw_snapshot)
                     if snapshot is None:
                         unavailable += 1
                     else:
@@ -954,19 +1075,27 @@ class ReplayObserver:
             "unavailable": unavailable, "unbound": unbound,
         }
 
-    def _read(
+    def _read_with_defer(
         self, target: ObservationTarget, binding: NativeObservationBinding, *,
         stopped: threading.Event, expires_at: int, checkpoint: Callable[[], None] | None,
-    ) -> PRSnapshot | None:
+    ) -> PRSnapshot | None | object:
         if stopped.is_set():
-            return None
+            return _READ_DEFERRED
         self.store.check_current(expires_at, checkpoint)
-        if self._is_ado_cooled_down(binding):
-            return None
+        if self._is_read_backed_off(binding):
+            return _READ_DEFERRED
+        if not self._pace_native_read(
+            binding, stopped=stopped, expires_at=expires_at, checkpoint=checkpoint,
+        ):
+            return _READ_DEFERRED
+        # Recheck backoff after waiting for the pacing slot so a peer worker's
+        # newly tripped cooldown withholds this launch as deferred rather than running.
+        if self._is_read_backed_off(binding):
+            return _READ_DEFERRED
         try:
             from .snapshot_batch_observer import allowed
             if not allowed(self, binding, expires_at=expires_at, checkpoint=checkpoint):
-                return None
+                return _READ_DEFERRED
             configuration: _SnapshotConfig = (
                 {"config_file": binding.inventory_config} if binding.inventory_config else {}
             )
@@ -983,6 +1112,27 @@ class ReplayObserver:
                 cast(Callable[[PRSnapshot, RepositoryIdentity, int], Document], validate_identity)(
                     snapshot, binding.repository_identity, target.number,
                 )
+            if not stopped.is_set():
+                self._record_read_outcome(
+                    binding,
+                    succeeded=(snapshot is not None),
+                    pr_keys=((target.repo, target.number),),
+                )
             return snapshot
         except ValueError:
+            if not stopped.is_set():
+                self._record_read_outcome(
+                    binding,
+                    succeeded=False,
+                    pr_keys=((target.repo, target.number),),
+                )
             return None
+
+    def _read(
+        self, target: ObservationTarget, binding: NativeObservationBinding, *,
+        stopped: threading.Event, expires_at: int, checkpoint: Callable[[], None] | None,
+    ) -> PRSnapshot | None:
+        outcome = self._read_with_defer(
+            target, binding, stopped=stopped, expires_at=expires_at, checkpoint=checkpoint,
+        )
+        return None if outcome is _READ_DEFERRED else cast(PRSnapshot | None, outcome)
