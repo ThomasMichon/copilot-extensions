@@ -106,6 +106,38 @@ def test_pane_appended_prompt_and_recovery_keep_same_host_semantics(startup):
     assert not result.stderr
 
 
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_pane_appended_prompt_merges_into_real_default_setup_native_envelope(startup, wrapped):
+    record, runtime, prepared = startup
+    backend = runtime.with_name("backend.ps1")
+    backend.write_text(
+        "[Console]::WriteLine((ConvertTo-Json -Depth 4 -Compress -InputObject @($args)))\n"
+        "exit 7\n",
+        encoding="utf-8",
+    )
+    pwsh = shutil.which("pwsh")
+    initial = ["--allow-all", "--model", "fixture", "--name", "--", "--", "literal-tail"]
+    command = [
+        pwsh, "-NoProfile", "-NoLogo", "-File", str(prepared.wrapper),
+        "-CopilotPath", str(backend), "-RuntimePython", str(runtime / "missing-python.exe"),
+        "-NativeArgumentsJson", json.dumps({"args": initial}),
+    ]
+    if wrapped:
+        command = [*command[:4], str(prepared.directory / "launch-command.ps1"), "--", *command]
+    compact = session_shell.startup_command(command)
+    prompt = "two words; $literal 'single' \"double\"\nnext line"
+    result = run([*compact, "--interactive", prompt], record, runtime)
+    assert result.returncode == 7, result.stdout + result.stderr
+    assert "Native argument envelope cannot be combined" not in result.stderr
+    assert json.loads(result.stdout.splitlines()[-1]) == [
+        "--allow-all", "--model", "fixture", "--name", "--",
+        "--interactive", prompt,
+        "--", "literal-tail",
+    ]
+    assert not Path(compact[-1]).exists()
+    assert not result.stderr
+
+
 def test_non_inert_inner_host_options_keep_original_spawn_semantics(startup):
     record, runtime, prepared = startup
     prepared.wrapper.write_text(

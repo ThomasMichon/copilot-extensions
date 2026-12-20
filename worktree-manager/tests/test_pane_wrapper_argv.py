@@ -307,3 +307,149 @@ def test_actual_wrapper_exit_reaps_its_native_child(tmp_path, pane_wrapper):
                 assert kernel.TerminateProcess(handle, 1)
                 assert kernel.WaitForSingleObject(handle, 5000) == 0
             assert kernel.CloseHandle(handle)
+
+
+@pytest.mark.parametrize("shape", ["direct-setup", "wrapped-setup", "startup-manifest"])
+def test_initial_prompt_merges_into_default_setup_native_arguments_json(tmp_path: Path, shape: str):
+    """handoff-cutover launches default-setup.ps1 with -NativeArgumentsJson;
+    pane-wrapper.ps1 (and launch-command.ps1 --startup-manifest) must merge
+    --interactive <prompt> into the JSON envelope instead of appending remaining
+    arguments that default-setup.ps1 rejects."""
+    import base64
+
+    pwsh = _pwsh()
+    scripts_src = WRAPPER.parents[2] / "plugins" / "agent-worktrees" / "scripts"
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir()
+    for name in ("default-setup.ps1", "launch-command.ps1", "reconcile-machine-settings.ps1"):
+        shutil.copy2(scripts_src / name, scripts_dir / name)
+
+    captured = tmp_path / "captured.json"
+    backend = tmp_path / "fake-copilot.ps1"
+    backend.write_text(
+        "[IO.File]::WriteAllText($env:TEST_CAPTURED_ARGS, "
+        "(ConvertTo-Json -InputObject @($args) -Compress))\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+
+    prompt = "Task: Rebase onto main | Resume: /consume-handoff 'quoted' \"$literal\"\nline2"
+    receipt = tmp_path / "receipt.txt"
+    initial_args = ["--allow-all", "--model", "fixture", "--name", "--", "--", "literal-tail"]
+    setup_cmd = [
+        pwsh, "-NoProfile", "-NoLogo", "-File", str(scripts_dir / "default-setup.ps1"),
+        "-CopilotPath", str(backend),
+        "-RuntimePython", str(tmp_path / "missing-python.exe"),
+        "-NativeArgumentsJson", json.dumps({"args": initial_args}),
+    ]
+    if shape == "direct-setup":
+        payload = setup_cmd
+    elif shape == "wrapped-setup":
+        payload = [
+            pwsh, "-NoProfile", "-NoLogo", "-File", str(scripts_dir / "launch-command.ps1"),
+            "--", *setup_cmd,
+        ]
+    else:
+        manifest = tmp_path / "startup-manifest.json"
+        manifest.write_text(
+            json.dumps({
+                "version": 1,
+                "wrapper": str(scripts_dir / "launch-command.ps1"),
+                "argv": ["--recovery", "--", *setup_cmd],
+            }),
+            encoding="utf-8",
+        )
+        payload = [
+            pwsh, "-NoProfile", "-NoLogo", "-File", str(scripts_dir / "launch-command.ps1"),
+            "--startup-manifest", str(manifest),
+        ]
+
+    b64 = lambda value: base64.b64encode(str(value).encode("utf-8")).decode("ascii")
+    env = os.environ.copy()
+    env.update(
+        WORKTREE_PANE_MIN_RUNTIME="0",
+        WORKTREE_PANE_WAIT_TIMEOUT="0",
+        WORKTREE_PROMPT_STARTUP_GRACE="0",
+        AGENT_WORKTREES_MACHINE_SETTINGS_RECONCILED="1",
+        USERPROFILE=str(tmp_path / "isolated-home"),
+        TEST_CAPTURED_ARGS=str(captured),
+    )
+    result = subprocess.run(
+        [
+            pwsh, "-NoProfile", "-NoLogo", "-File", str(WRAPPER),
+            "--aw-prompt-b64", b64(prompt),
+            "--aw-prompt-receipt-b64", b64(receipt),
+            *payload,
+        ],
+        cwd=tmp_path, env=env, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=30, **no_window_kwargs(),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Native argument envelope cannot be combined" not in result.stderr
+    assert receipt.read_text(encoding="utf-8").strip() == "launching"
+    assert json.loads(captured.read_text(encoding="utf-8")) == [
+        "--allow-all", "--model", "fixture", "--name", "--",
+        "--interactive", prompt,
+        "--", "literal-tail",
+    ]
+
+
+def test_initial_prompt_merges_into_prepared_powershell_command_and_rejects_bad_envelope(
+    tmp_path: Path,
+):
+    """Prepared `pwsh -Command "& '...'"` invocations receive --interactive
+    inside the quoted call before `--`; malformed `-NativeArgumentsJson`
+    refuses before publishing the launch receipt."""
+    import base64
+
+    pwsh = _pwsh()
+    b64 = lambda value: base64.b64encode(str(value).encode("utf-8")).decode("ascii")
+    captured = tmp_path / "cmd-captured.json"
+    backend = tmp_path / "fake-copilot.ps1"
+    backend.write_text(
+        "[IO.File]::WriteAllText($env:TEST_CAPTURED_ARGS, "
+        "(ConvertTo-Json -InputObject @($args) -Compress))\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    prompt = "two words; 'quote' $literal"
+    receipt = tmp_path / "cmd-receipt.txt"
+    prepared_command = f"& {_quote(backend)} '--allow-all' '--' 'tail'"
+    env = os.environ.copy()
+    env.update(
+        WORKTREE_PANE_MIN_RUNTIME="0",
+        WORKTREE_PANE_WAIT_TIMEOUT="0",
+        WORKTREE_PROMPT_STARTUP_GRACE="0",
+        TEST_CAPTURED_ARGS=str(captured),
+    )
+    ok_res = subprocess.run(
+        [
+            pwsh, "-NoProfile", "-NoLogo", "-File", str(WRAPPER),
+            "--aw-prompt-b64", b64(prompt),
+            "--aw-prompt-receipt-b64", b64(receipt),
+            pwsh, "-NoProfile", "-NoLogo", "-Command", prepared_command,
+        ],
+        cwd=tmp_path, env=env, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=20, **no_window_kwargs(),
+    )
+    assert ok_res.returncode == 0, ok_res.stdout + ok_res.stderr
+    assert receipt.read_text(encoding="utf-8").strip() == "launching"
+    assert json.loads(captured.read_text(encoding="utf-8")) == [
+        "--allow-all", "--interactive", prompt, "--", "tail",
+    ]
+
+    bad_receipt = tmp_path / "bad-receipt.txt"
+    bad_res = subprocess.run(
+        [
+            pwsh, "-NoProfile", "-NoLogo", "-File", str(WRAPPER),
+            "--aw-prompt-b64", b64(prompt),
+            "--aw-prompt-receipt-b64", b64(bad_receipt),
+            pwsh, "-NoProfile", "-NoLogo", "-File", str(tmp_path / "default-setup.ps1"),
+            "-NativeArgumentsJson", "{not-json",
+        ],
+        cwd=tmp_path, env=env, stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=20, **no_window_kwargs(),
+    )
+    assert bad_res.returncode == 2
+    assert not bad_receipt.exists()
+
