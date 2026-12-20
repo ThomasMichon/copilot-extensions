@@ -48,6 +48,22 @@ def _records(store: dict[str, Any]) -> dict[str, Any]:
 
 
 def _has_persisted_cache(persistent: PersistentCache) -> bool:
+    root_dir = getattr(persistent, "_root_dir", None)
+    if isinstance(root_dir, Path) and callable(getattr(persistent, "_select_base", None)):
+        from .cache_recovery import require_source, selected_cache
+
+        with persistent._selection_guard():
+            if persistent._store_pinned:
+                if persistent._recovery is not None:
+                    require_source(root_dir, persistent._recovery)
+            else:
+                base, recovery = selected_cache(root_dir)
+                if persistent._recovery is not None and (
+                    recovery is None or recovery["source"] != persistent._recovery["source"]
+                ):
+                    raise CacheProtectionError("selected Vault changed during cache recovery")
+                persistent._recovery = recovery
+                persistent._select_base(base)
     cache_file = getattr(persistent, "_cache_file", None)
     return isinstance(cache_file, Path) and cache_file.exists()
 

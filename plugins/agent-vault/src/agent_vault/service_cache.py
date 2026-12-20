@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Callable, Iterator
-from pathlib import Path
 import time
 from typing import TYPE_CHECKING, Any, cast
 
@@ -171,11 +170,8 @@ def invalidate_entry(
     state = cache_enabled_state()
     if state is None:
         return False
-    cache_file = getattr(persistent, "_cache_file", None)
-    if state is False and not (isinstance(cache_file, Path) and cache_file.exists()):
-        return True
     return ServiceCacheStore(persistent, kpdb, group).invalidate(
-        entry, field, legacy=legacy, canonical=True,
+        entry, field, legacy=(legacy or state is False), canonical=True,
     )
 
 

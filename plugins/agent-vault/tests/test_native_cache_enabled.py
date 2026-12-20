@@ -265,3 +265,40 @@ def test_unavailable_config_blocks_warmed_read_and_inner_invalidate_and_disabled
     assert service_cache_store_mod.revoke_records(persistent, service_cache_store_mod.PREFIX) is True
     cfg.write_text(json.dumps({"cache_enabled": True, "step": 4}), encoding="utf-8")
     assert store.record("Aperture/Secret2", "password", canonical=True) is None
+
+    # 4. Disabled password change (legacy=False pre-mutation invalidation) also revokes
+    #    legacy CLI password records so re-enabling cannot serve the old offline password.
+    assert persistent.put("Aperture/LegacyPw", "password", "old-offline") is True
+    cfg.write_text(json.dumps({"cache_enabled": False, "step": 5}), encoding="utf-8")
+    assert (
+        service_cache_mod.invalidate_entry(
+            persistent, kpdb, "Aperture/LegacyPw", "Aperture", "password", legacy=False,
+        )
+        is True
+    )
+    cfg.write_text(json.dumps({"cache_enabled": True, "step": 6}), encoding="utf-8")
+    assert persistent.get("Aperture/LegacyPw", "password") is None
+
+    # 5. Fresh disabled PersistentCache resolves recovery compartment before checking
+    #    whether persisted ciphertext exists (not the empty original root).
+    from agent_vault import cache_recovery as cache_recovery_mod
+
+    monkeypatch.setattr(cache_recovery_mod, "_require", lambda *_a, **_k: None)
+    rec_root = tmp_path / "rec-cache"
+    comp = rec_root / "preserved-cache" / "src1" / "current"
+    comp.mkdir(parents=True)
+    (rec_root / "cache-selection.json").write_text(
+        json.dumps({"version": 1, "active": "preserved-cache/src1/current", "source": "src1"}),
+        encoding="utf-8",
+    )
+    enabled_rec = cache_mod.PersistentCache(base_dir=rec_root)
+    enabled_store = service_cache_store_mod.ServiceCacheStore(enabled_rec, kpdb, "Aperture")
+    assert enabled_store.put("Aperture/Recovered", "password", "rec-v1", 1, canonical=True) == 1
+    cfg.write_text(json.dumps({"cache_enabled": False, "step": 7}), encoding="utf-8")
+    fresh_disabled = cache_mod.PersistentCache(base_dir=rec_root)
+    assert service_cache_mod.invalidate_entry(fresh_disabled, kpdb, "Aperture/Recovered", "Aperture", "password") is True
+    cfg.write_text(json.dumps({"cache_enabled": True, "step": 8}), encoding="utf-8")
+    re_enabled = cache_mod.PersistentCache(base_dir=rec_root)
+    assert service_cache_store_mod.ServiceCacheStore(re_enabled, kpdb, "Aperture").record(
+        "Aperture/Recovered", "password", canonical=True,
+    ) is None
