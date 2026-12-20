@@ -568,3 +568,84 @@ def test_master_cli_emit_reviewer_end_to_end_and_fail_closed(
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def test_master_emitter_supports_azure_devops_and_spaced_project_names() -> None:
+    ado_id = {
+        "namespace": "cache-main",
+        "provider": "azure-devops",
+        "endpoint": "https://contoso.visualstudio.com",
+        "account": "observer",
+        "repo": "My Project/My.Repo",
+    }
+    reviewer_uuid = "00000000-0000-4000-8000-000000000001"
+    # Azure DevOps emitter must require explicit endpoint and expected_repo pins.
+    with pytest.raises(MasterUnavailableError, match="invalid_emitter_scope"):
+        ReviewerEmitterConfig(
+            target="ado-sample",
+            reviewer=reviewer_uuid,
+            task_label="review-ado-sample",
+            dispatch_repo="contoso.visualstudio.com/My Project/_git/My.Repo",
+            expected_provider="azure-devops",
+        )
+    cfg = ReviewerEmitterConfig(
+        target="ado-sample",
+        reviewer=reviewer_uuid,
+        task_label="review-ado-sample",
+        dispatch_repo="contoso.visualstudio.com/My Project/_git/My.Repo",
+        expected_provider="azure-devops",
+        expected_endpoint="https://contoso.visualstudio.com",
+        expected_repo="My Project/My.Repo",
+        max_age_seconds=300,
+    )
+    act = {**_action(99), "actor": reviewer_uuid}
+    page = {**_page([act], identity=ado_id), "reviewer": reviewer_uuid}
+    tasks, unavail = collect_reviewer_tasks(_StubSource([page]), cfg, clock=lambda: 150)
+    assert unavail == 0 and len(tasks) == 1
+    assert tasks[0]["repo"] == "contoso.visualstudio.com/My Project/_git/My.Repo"
+    assert tasks[0]["target_repo"] == "contoso.visualstudio.com/My Project/_git/My.Repo"
+    payload = json.loads(tasks[0]["payload_inline"])
+    assert payload["identity"]["provider"] == "azure-devops"
+    assert payload["identity"]["repo"] == "My Project/My.Repo"
+
+    # dev.azure.com/<org> preserves the org prefix and inserts /_git/.
+    dev_id = {**ado_id, "endpoint": "https://dev.azure.com/contoso"}
+    dev_cfg = ReviewerEmitterConfig(
+        target="ado-sample",
+        reviewer=reviewer_uuid,
+        task_label="review-ado-sample",
+        dispatch_repo="dev.azure.com/contoso/My Project/_git/My.Repo",
+        expected_provider="azure-devops",
+        expected_endpoint="https://dev.azure.com/contoso",
+        expected_repo="My Project/My.Repo",
+        max_age_seconds=300,
+    )
+    dev_task = build_task_spec(dev_id, dev_cfg, act)
+    assert dev_task is not None
+    assert dev_task["target_repo"] == "dev.azure.com/contoso/My Project/_git/My.Repo"
+
+    # CLI parser accepts --provider azure-devops.
+    parser = argparse.ArgumentParser()
+    master_cli.add_parser(parser.add_subparsers(dest="command", required=True))
+    parsed = parser.parse_args(
+        [
+            "master",
+            "emit-reviewer",
+            "--target",
+            "ado-sample",
+            "--reviewer",
+            reviewer_uuid,
+            "--task-label",
+            "review-ado-sample",
+            "--dispatch-repo",
+            "contoso.visualstudio.com/My Project/_git/My.Repo",
+            "--provider",
+            "azure-devops",
+            "--endpoint",
+            "https://contoso.visualstudio.com",
+            "--repo",
+            "My Project/My.Repo",
+        ]
+    )
+    assert parsed.provider == "azure-devops"
+

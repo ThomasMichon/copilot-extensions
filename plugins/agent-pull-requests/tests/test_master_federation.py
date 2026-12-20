@@ -69,6 +69,7 @@ class _FakeRepositoryGatewayServer:
         self.redirect_next = False
         self.oversized_next = False
         self.slow_stream_next = False
+        self.refresh_hint_supported = False
         server_ref = self
 
         class _Handler(BaseHTTPRequestHandler):
@@ -155,21 +156,26 @@ class _FakeRepositoryGatewayServer:
                     )
                     return
                 if self.path == "/v1/repositories/sample-repo/capabilities":
-                    self._send_json(
-                        {
-                            "protocol": REPOSITORY_PROTOCOL,
+                    cap_doc: dict[str, Any] = {
+                        "protocol": REPOSITORY_PROTOCOL,
+                        "namespace": server_ref.namespace,
+                        "repository_key": server_ref.repo_key,
+                        "target": "sample-repo",
+                        "identity": {
                             "namespace": server_ref.namespace,
-                            "repository_key": server_ref.repo_key,
-                            "target": "sample-repo",
-                            "identity": {
-                                "namespace": server_ref.namespace,
-                                "provider": server_ref.identity_provider,
-                                "endpoint": server_ref.identity_endpoint,
-                                "account": "reviewer-a",
-                                "repo": server_ref.identity_repo,
-                            },
+                            "provider": server_ref.identity_provider,
+                            "endpoint": server_ref.identity_endpoint,
+                            "account": "reviewer-a",
+                            "repo": server_ref.identity_repo,
+                        },
+                    }
+                    if server_ref.refresh_hint_supported:
+                        cap_doc["refresh_hint"] = {
+                            "protocol": "agent-pull-requests.refresh-hint/v1",
+                            "supported": True,
+                            "max_pending": 128,
                         }
-                    )
+                    self._send_json(cap_doc)
                     return
                 if self.path == "/v1/repositories/added-repo/capabilities":
                     self._send_json(
@@ -208,6 +214,21 @@ class _FakeRepositoryGatewayServer:
                 assert body.get("protocol") == REPOSITORY_PROTOCOL
                 assert body.get("namespace") == server_ref.namespace
                 req = body.get("request") or {}
+                if self.path.endswith("/refresh-hint"):
+                    self._send_json(
+                        {
+                            "protocol": REPOSITORY_PROTOCOL,
+                            "namespace": server_ref.namespace,
+                            "repository_key": server_ref.repo_key,
+                            "target": "sample-repo",
+                            "result": {
+                                "accepted": True,
+                                "number": req.get("number"),
+                            },
+                        },
+                        status=202,
+                    )
+                    return
                 if self.path == "/v1/repositories/sample-repo/query":
                     num = req.get("number", 42)
                     pulls = []
@@ -1143,3 +1164,315 @@ def test_governed_ensure_refuses_incumbent_when_state_root_master_config_differs
     )
     with pytest.raises(PermissionError, match="different master configuration"):
         watch_entry.ensure(inv)  # type: ignore[arg-type]
+
+
+def test_federated_azure_devops_spaced_repo_urls_binding_and_post_write_refresh_hint(
+    tmp_path: Path,
+) -> None:
+    from agent_pull_requests.dynamic_subscriptions import DynamicSubscriptionStore
+    from agent_pull_requests.master_cli import _master_binding_matches
+    from agent_pull_requests.repo_config import ResolvedRepoConfig
+    from agent_pull_requests.standalone_subscriptions import notify_master_refresh_hint
+
+    server = _FakeRepositoryGatewayServer()
+    server.identity_provider = "azure-devops"
+    server.identity_endpoint = "https://contoso.visualstudio.com"
+    server.identity_repo = "My Project/My.Repo"
+    server.refresh_hint_supported = True
+    try:
+        cfg_path = _write_config(
+            tmp_path / "master.json",
+            {
+                "schema": SCHEMA,
+                "version": 1,
+                "url": server.url,
+                "targets": {"My Project/My.Repo": "sample-repo"},
+            },
+        )
+        client = MasterClient(
+            discover_master_config(explicit=cfg_path),  # type: ignore[arg-type]
+            clock=lambda: float(server.now),
+        )
+        # Spaced ADO Project/repo succeeds through list_repositories, capabilities, and fetch_pr.
+        listed = client.list_repositories()
+        assert listed["repositories"][0]["identity"]["repo"] == "My Project/My.Repo"
+        snap, status = client.fetch_pr(
+            "My Project/My.Repo", 42, expected_provider="azure-devops",
+        )
+        assert snap.provider == "azure-devops"
+        assert status["url"] == (
+            "https://contoso.visualstudio.com/My%20Project/_git/My.Repo/pullrequest/42"
+        )
+
+        # Equivalent ADO endpoints (dev.azure.com/<org> vs <org>.visualstudio.com) match cleanly.
+        assert _master_binding_matches(
+            client,
+            "My Project/My.Repo",
+            "azure-devops",
+            "https://dev.azure.com/contoso",
+        ) is True
+        assert _master_binding_matches(
+            client,
+            "My Project/My.Repo",
+            "azure-devops",
+            "https://dev.azure.com/otherorg",
+        ) is False
+
+        # DynamicSubscriptionStore accepts spaced ADO Project/repo and persists/reloads cleanly.
+        sub_store = DynamicSubscriptionStore(state_root=tmp_path / "subs", persist=True)
+        ensured = sub_store.ensure(
+            scope="pr",
+            repo="My Project/My.Repo",
+            protocol="azure-devops",
+            perspective="reviewer",
+            number=42,
+            api_base="https://contoso.visualstudio.com",
+        )
+        assert ensured["subscription"]["repo"] == "My Project/My.Repo"
+        reloaded = DynamicSubscriptionStore(state_root=tmp_path / "subs", persist=True)
+        assert len(reloaded.list_subscriptions(repo="My Project/My.Repo")) == 1
+
+        # Best-effort post-write refresh-hint hits /v1/repositories/sample-repo/refresh-hint.
+        ado_cfg = ResolvedRepoConfig(
+            repo="My Project/My.Repo",
+            protocol="azure-devops",
+            api_base="https://dev.azure.com/contoso",
+            perspective="reviewer",
+            binding_concrete=True,
+        )
+        server.requests.clear()
+        assert notify_master_refresh_hint(
+            "My Project/My.Repo", 42, config=ado_cfg, master_client=client,
+        ) is True
+        assert any(
+            m == "POST" and p == "/v1/repositories/sample-repo/refresh-hint"
+            for m, p, _ in server.requests
+        )
+
+        # When master does not advertise refresh-hint, helper returns False without raising.
+        server.refresh_hint_supported = False
+        client_no_hint = MasterClient(
+            discover_master_config(explicit=cfg_path),  # type: ignore[arg-type]
+            clock=lambda: float(server.now),
+        )
+        assert notify_master_refresh_hint(
+            "My Project/My.Repo", 42, config=ado_cfg, master_client=client_no_hint,
+        ) is False
+
+        # Stale explicit mapping pointing to a different repo must fail closed (never hint wrong repo).
+        stale_cfg_path = _write_config(
+            tmp_path / "stale-master.json",
+            {
+                "schema": SCHEMA,
+                "version": 1,
+                "url": server.url,
+                "targets": {"My Project/Other.Repo": "sample-repo"},
+            },
+        )
+        stale_client = MasterClient(
+            discover_master_config(explicit=stale_cfg_path),  # type: ignore[arg-type]
+            clock=lambda: float(server.now),
+        )
+        assert _master_binding_matches(
+            stale_client, "My Project/Other.Repo", "azure-devops", "https://contoso.visualstudio.com",
+        ) is False
+
+        # Strict ADO alias equivalence rejects non-default ports and multi-label subdomains.
+        assert _master_binding_matches(
+            client, "My Project/My.Repo", "azure-devops", "https://dev.azure.com:8443/contoso",
+        ) is False
+
+        # Standalone repo_config and federated subscription wire validators accept spaced ADO repos
+        # and reject spaced slugs for GitHub.
+        from agent_pull_requests.dynamic_subscriptions_federation import (
+            validate_ensure_request,
+            validate_list_request,
+            validate_observe_request,
+            validate_retire_request,
+        )
+        from agent_pull_requests.repo_config import resolve_repo_config
+
+        resolved_ado = resolve_repo_config(
+            repo="My Project/My.Repo",
+            protocol="azure-devops",
+            api_base="https://contoso.visualstudio.com",
+            cwd=tmp_path,
+            home=tmp_path,
+        )
+        assert resolved_ado.repo == "My Project/My.Repo"
+        with pytest.raises(ValueError, match="invalid repository slug"):
+            resolve_repo_config(
+                repo="My Project/My.Repo",
+                protocol="github",
+                cwd=tmp_path,
+                home=tmp_path,
+            )
+        assert validate_ensure_request({
+            "scope": "pr", "repo": "My Project/My.Repo",
+            "protocol": "azure-devops", "number": 42,
+        })["repo"] == "My Project/My.Repo"
+        assert validate_retire_request({
+            "repo": "My Project/My.Repo", "protocol": "azure-devops", "number": 42,
+        })["repo"] == "My Project/My.Repo"
+        assert validate_list_request({
+            "repo": "My Project/My.Repo", "protocol": "azure-devops",
+        })["repo"] == "My Project/My.Repo"
+        assert validate_observe_request({
+            "repo": "My Project/My.Repo", "protocol": "azure-devops",
+            "number": 42, "snapshot": {"pr_state": "open", "merged": False},
+        })["repo"] == "My Project/My.Repo"
+        with pytest.raises(ValueError, match="invalid repository slug"):
+            validate_ensure_request({
+                "scope": "pr", "repo": "My Project/My.Repo",
+                "protocol": "github", "number": 42,
+            })
+        # Dot-segment traversal slugs are rejected for all providers.
+        from agent_pull_requests.repository_contract import validate_repo_slug
+        for bad_slug in ("../b", "./b", "a/..", "a/."):
+            assert validate_repo_slug(bad_slug, provider="github") is False
+            assert validate_repo_slug(bad_slug, provider="azure-devops") is False
+            assert validate_repo_slug(bad_slug, allow_ado_spaces=True) is False
+    finally:
+        server.close()
+
+
+def test_filtered_native_pulls_views_forwarding_refusal_and_max_pages_v3_negotiation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    from agent_pull_requests import filtered_native
+    from agent_pull_requests.population_inventory_observer import (
+        default_repo_filter,
+        effective_filter_revision,
+    )
+    from agent_pull_requests.repository_contract import RepositoryIdentity
+    from agent_pull_requests.repository_native import RepositoryNativeUnsupported
+    from agent_pull_requests.watch_observer import NativeObservationBinding
+
+    identity = RepositoryIdentity(
+        namespace="ns-1",
+        provider="azure-devops",
+        endpoint="https://contoso.visualstudio.com",
+        account="observer",
+        repo="My Project/My.Repo",
+    )
+    expr = default_repo_filter(identity.repo)
+    assert effective_filter_revision(expr, ("viewA",)) != effective_filter_revision(expr, ("viewB",))
+    assert effective_filter_revision(expr, ("viewA",)) != expr.revision
+
+    src_cfg = tmp_path / "ado.yaml"
+    src_cfg.write_text("repos: {}\n", encoding="utf-8")
+    binding = NativeObservationBinding(
+        identity.key,
+        identity.repo,
+        sys.executable,
+        (sys.executable,),
+        (sys.executable,),
+        identity,
+        str(src_cfg),
+        population_filter=expr,
+        pulls_views=("customQuery2", "AssignedToMe"),
+    )
+    assert binding.filter_revision == effective_filter_revision(expr, ("customQuery2", "AssignedToMe"))
+
+    providers_v3 = {
+        "azure-devops": {
+            "protocol": "agent-pull-requests.filters/v1",
+            "fields": ["repo", "from", "assigned", "age", "tags", "publication"],
+            "groups": ["assigned"],
+            "age_fields": ["created"],
+            "assigned_groups_semantics": "native-container-ids/v1",
+            "acquisition": {
+                "protocol": "agent-pull-requests.filter-acquisition/v2",
+                "user_ids": "uuid-lowercase",
+                "group_ids": "uuid-lowercase",
+                "query_fields": {"from": "creatorId", "assigned": "reviewerId"},
+                "query_group_fields": {"assigned": "reviewerId"},
+                "max_query_branches": 20,
+            },
+        }
+    }
+    base_contract: dict[str, Any] = {
+        "protocol": "agent-worktrees.pr-population/v1",
+        "filter_protocol": "agent-pull-requests.filters/v1",
+        "result_versions": [1, 2, 3],
+        "providers": {"azure-devops": providers_v3["azure-devops"]},
+        "providers_v3": providers_v3,
+        "credential": "observe/per-request",
+        "effects": "read-only",
+        "max_pages": 20,
+        "max_pulls": 1000,
+        "max_requests": 64,
+        "max_seconds": 60,
+        "max_capture_bytes": 1048584,
+        "max_json_bytes": 1048576,
+        "query_rotation": "offset/v1",
+    }
+    invoked: list[list[str]] = []
+    contract_state: dict[str, Any] = dict(base_contract)
+
+    def fake_invoke(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        invoked.append(list(argv))
+        if "--contract" in argv:
+            return subprocess.CompletedProcess(argv, 0, json.dumps(contract_state), "")
+        req_pages = int(argv[argv.index("--max-pages") + 1])
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            json.dumps({
+                "schema": "agent-worktrees.pr-population",
+                "version": 3,
+                "provider": "azure-devops",
+                "api_base": "https://contoso.visualstudio.com",
+                "repo": "My Project/My.Repo",
+                "filter_revision": expr.revision,
+                "outcome": "complete",
+                "pages": 1,
+                "max_pages": req_pages,
+                "max_pulls": 200,
+                "error": "",
+                "retry_after_seconds": None,
+                "pulls": [],
+            }),
+            "",
+        )
+
+    monkeypatch.setattr(filtered_native, "_invoke", fake_invoke)
+
+    # 1. Legacy provider omitting pulls_views must refuse before invoking population with --pulls-view.
+    with pytest.raises(RepositoryNativeUnsupported):
+        filtered_native.population(
+            binding, expr, root=tmp_path, checkpoint=lambda: None, native_groups=True,
+        )
+    assert len(invoked) == 1 and "--contract" in invoked[0]
+
+    # 2. Provider advertising pulls_views WITHOUT max_pages_v3 falls back to legacy 20-page budget
+    #    and forwards --pulls-view arguments.
+    invoked.clear()
+    contract_state["pulls_views"] = "ado-prs-list-data-provider/v1"
+    res_legacy_pages = filtered_native.population(
+        binding, expr, root=tmp_path, checkpoint=lambda: None, native_groups=True,
+    )
+    assert res_legacy_pages["max_pages"] == 20
+    pop_argv = invoked[-1]
+    assert pop_argv[pop_argv.index("--max-pages") + 1] == "20"
+    view_pairs = [pop_argv[i + 1] for i, a in enumerate(pop_argv) if a == "--pulls-view"]
+    assert view_pairs == ["customQuery2", "AssignedToMe"]
+
+    # 3. Default repository-filtered/v2 calls stay at 20 pages; allow_extended_pages=True negotiates 48.
+    invoked.clear()
+    contract_state["max_pages_v3"] = 48
+    res_filtered_cap = filtered_native.population(
+        binding, expr, root=tmp_path, checkpoint=lambda: None, native_groups=True,
+    )
+    assert res_filtered_cap["max_pages"] == 20
+    assert invoked[-1][invoked[-1].index("--max-pages") + 1] == "20"
+
+    invoked.clear()
+    res_48 = filtered_native.population(
+        binding, expr, root=tmp_path, checkpoint=lambda: None, native_groups=True,
+        allow_extended_pages=True,
+    )
+    assert res_48["max_pages"] == 48
+    assert invoked[-1][invoked[-1].index("--max-pages") + 1] == "48"
+

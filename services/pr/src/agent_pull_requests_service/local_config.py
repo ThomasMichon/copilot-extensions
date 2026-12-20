@@ -6,16 +6,216 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 import inspect
+import math
 import os
+import re
 import stat
 
 from .config import HostConfig, _fields, _path, _seconds, load_config
 
 if TYPE_CHECKING:
+    from .http_master import HttpMasterConfig
     from .repository_config import RepositoryConfig
     from agent_pull_requests.watch_gateway import WatchScopeBinding
     from agent_pull_requests.watch_observer import NativeObservationBinding
     from agent_pull_requests.watch_replay_store import ReplayStore
+
+_HTTP_MASTER_HEADER_RE = re.compile(r"^[A-Za-z0-9-]+$")
+_HTTP_MASTER_TARGET_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+
+
+def _master_argv(value: object, label: str) -> tuple[str, ...]:
+    if (
+        not isinstance(value, list)
+        or not 1 <= len(value) <= 64
+        or any(not isinstance(item, str) or not item or "\0" in item for item in value)
+        or not Path(value[0]).is_absolute()
+        or ".." in Path(value[0]).parts
+        or sum(len(s) for s in value) > 16384
+    ):
+        raise ValueError(f"http_master.{label} requires a bounded absolute argv")
+    return tuple(value)
+
+
+def _master_abs_path(value: object, label: str) -> Path:
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise ValueError(f"http_master.{label} must be an absolute path")
+    path = Path(value)
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"http_master.{label} must be a canonical absolute path")
+    return path
+
+
+@dataclass(frozen=True)
+class HttpMasterHostConfig:
+    """Declarative in-container read-only HTTP master listener for ``repository-local/v1``."""
+
+    host: str
+    port: int
+    targets: tuple[str, ...]
+    capability_file: Path | None = None
+    capability_command: tuple[str, ...] = ()
+    allow_loopback_unauthenticated: bool = False
+    auth_header: str = "Authorization"
+    max_concurrency: int = 4
+    read_deadline_seconds: float = 25.0
+    webhook_secret_file: Path | None = None
+    webhook_secret_command: tuple[str, ...] = ()
+    webhook_relay_config: Path | None = None
+    subscriptions_state_root: Path | None = None
+
+    @classmethod
+    def parse(
+        cls,
+        raw: object,
+        *,
+        available_targets: tuple[str, ...],
+        bound_targets: frozenset[str],
+    ) -> HttpMasterHostConfig:
+        value = _fields(
+            raw,
+            set(),
+            {
+                "host",
+                "port",
+                "targets",
+                "capability_file",
+                "capability_command",
+                "allow_loopback_unauthenticated",
+                "auth_header",
+                "max_concurrency",
+                "read_deadline_seconds",
+                "webhook_secret_file",
+                "webhook_secret_command",
+                "webhook_relay_config",
+                "subscriptions_state_root",
+            },
+        )
+        host = value.get("host", "127.0.0.1")
+        if not isinstance(host, str) or not host.strip() or any(ord(c) < 32 for c in host):
+            raise ValueError("http_master.host must be a non-empty string")
+        host = host.strip()
+        port = value.get("port", 8789)
+        if type(port) is not int or not 0 <= port <= 65535:
+            raise ValueError("http_master.port must be an integer in 0..65535")
+        raw_targets = value.get("targets")
+        if raw_targets is None:
+            targets = available_targets
+        else:
+            if (
+                not isinstance(raw_targets, list)
+                or not 1 <= len(raw_targets) <= 64
+                or any(
+                    not isinstance(t, str) or not _HTTP_MASTER_TARGET_RE.fullmatch(t)
+                    for t in raw_targets
+                )
+                or len(set(raw_targets)) != len(raw_targets)
+            ):
+                raise ValueError("http_master.targets must be a non-empty list of unique target slugs")
+            targets = tuple(raw_targets)
+        available_set = set(available_targets)
+        if not targets or any(t not in available_set for t in targets):
+            raise ValueError("http_master.targets must reference configured repository_cache targets")
+        if any(t not in bound_targets for t in targets):
+            raise ValueError("http_master.targets must reference bound repository_cache targets")
+
+        cap_file_raw = value.get("capability_file")
+        cap_cmd_raw = value.get("capability_command")
+        allow_unauth = value.get("allow_loopback_unauthenticated", False)
+        if type(allow_unauth) is not bool:
+            raise ValueError("http_master.allow_loopback_unauthenticated must be a boolean")
+        auth_modes = sum(
+            (cap_file_raw is not None, cap_cmd_raw is not None, allow_unauth),
+        )
+        if auth_modes != 1:
+            raise ValueError(
+                "http_master requires exactly one of capability_file, capability_command, "
+                "or allow_loopback_unauthenticated: true"
+            )
+        if allow_unauth and host != "127.0.0.1":
+            raise ValueError("unauthenticated http_master is permitted only on 127.0.0.1")
+        cap_file = _master_abs_path(cap_file_raw, "capability_file") if cap_file_raw is not None else None
+        cap_cmd = _master_argv(cap_cmd_raw, "capability_command") if cap_cmd_raw is not None else ()
+
+        auth_header = value.get("auth_header", "Authorization")
+        if not isinstance(auth_header, str) or not _HTTP_MASTER_HEADER_RE.fullmatch(auth_header):
+            raise ValueError("http_master.auth_header must be a valid HTTP header name")
+        max_concurrency = value.get("max_concurrency", 4)
+        if type(max_concurrency) is not int or not 1 <= max_concurrency <= 32:
+            raise ValueError("http_master.max_concurrency must be an integer in 1..32")
+        read_deadline = value.get("read_deadline_seconds", 25.0)
+        if (
+            isinstance(read_deadline, bool)
+            or not isinstance(read_deadline, (int, float))
+            or not math.isfinite(float(read_deadline))
+            or not 0.5 <= float(read_deadline) <= 120.0
+        ):
+            raise ValueError("http_master.read_deadline_seconds must be in 0.5..120")
+
+        wh_file_raw = value.get("webhook_secret_file")
+        wh_cmd_raw = value.get("webhook_secret_command")
+        if wh_file_raw is not None and wh_cmd_raw is not None:
+            raise ValueError("http_master webhook_secret_file and webhook_secret_command are mutually exclusive")
+        wh_file = _master_abs_path(wh_file_raw, "webhook_secret_file") if wh_file_raw is not None else None
+        wh_cmd = _master_argv(wh_cmd_raw, "webhook_secret_command") if wh_cmd_raw is not None else ()
+        wh_relay_raw = value.get("webhook_relay_config")
+        wh_relay = _master_abs_path(wh_relay_raw, "webhook_relay_config") if wh_relay_raw is not None else None
+        sub_root_raw = value.get("subscriptions_state_root")
+        sub_root = _master_abs_path(sub_root_raw, "subscriptions_state_root") if sub_root_raw is not None else None
+
+        return cls(
+            host=host,
+            port=port,
+            targets=targets,
+            capability_file=cap_file,
+            capability_command=cap_cmd,
+            allow_loopback_unauthenticated=allow_unauth,
+            auth_header=auth_header,
+            max_concurrency=max_concurrency,
+            read_deadline_seconds=float(read_deadline),
+            webhook_secret_file=wh_file,
+            webhook_secret_command=wh_cmd,
+            webhook_relay_config=wh_relay,
+            subscriptions_state_root=sub_root,
+        )
+
+    def build(self, *, namespace: str) -> HttpMasterConfig:
+        from .http_master import (
+            HttpMasterConfig,
+            read_capability_command,
+            read_capability_file,
+        )
+        from .http_master_webhook import load_webhook_relay_module
+
+        capability: str | None = None
+        if self.capability_file is not None:
+            capability = read_capability_file(self.capability_file)
+        elif self.capability_command:
+            capability = read_capability_command(self.capability_command)
+        webhook_secret: str | None = None
+        if self.webhook_secret_file is not None:
+            webhook_secret = read_capability_file(self.webhook_secret_file)
+        elif self.webhook_secret_command:
+            webhook_secret = read_capability_command(self.webhook_secret_command)
+        relay_cfg = (
+            load_webhook_relay_module().load_webhook_relay_config(self.webhook_relay_config)
+            if self.webhook_relay_config is not None
+            else None
+        )
+        return HttpMasterConfig(
+            namespace=namespace,
+            targets=self.targets,
+            host=self.host,
+            port=self.port,
+            capability=capability,
+            require_capability=not self.allow_loopback_unauthenticated,
+            auth_header=self.auth_header,
+            max_concurrency=self.max_concurrency,
+            read_deadline_seconds=self.read_deadline_seconds,
+            webhook_secret=webhook_secret,
+            webhook_relay_config=relay_cfg,
+            subscriptions_state_root=self.subscriptions_state_root,
+        )
 
 
 class _ActivitySelection(TypedDict, total=False):
@@ -144,6 +344,7 @@ class LocalHostConfig:
     native_read_concurrency: int | None = None
     github_snapshot_batches: bool = False
     stale_pending_cooldown_seconds: int | None = None
+    http_master: HttpMasterHostConfig | None = None
 
     @property
     def bindings(self) -> tuple[WatchScopeBinding, ...]:
@@ -222,7 +423,7 @@ class LocalHostConfig:
         }, {"interval", "operation_seconds", "drain_timeout", "reviewer_actions",
             "stale_reminders_storage",
             "native_read_concurrency", "github_snapshot_batches",
-            "stale_pending_cooldown_seconds"})
+            "stale_pending_cooldown_seconds", "http_master"})
         filtered_v1 = (value["version"], value["profile"]) == (3, "repository-filtered/v1")
         filtered_v2 = (value["version"], value["profile"]) == (4, "repository-filtered/v2")
         filtered = filtered_v1 or filtered_v2
@@ -270,10 +471,21 @@ class LocalHostConfig:
         )
         from .repository_config import RepositoryConfig
         root = _path(value["root"])
+        repositories = RepositoryConfig.parse(
+            value["repository_cache"], value["namespace"], root, filtered=filtered,
+        )
+        raw_http_master = value.get("http_master")
+        http_master: HttpMasterHostConfig | None = None
+        if raw_http_master is not None:
+            if filtered:
+                raise ValueError("http_master requires repository-local/v1")
+            http_master = HttpMasterHostConfig.parse(
+                raw_http_master,
+                available_targets=tuple(target for target, _ in repositories.identities),
+                bound_targets=frozenset(b.target for b in repositories.bindings),
+            )
         config = cls(
-            root, value["namespace"], RepositoryConfig.parse(
-                value["repository_cache"], value["namespace"], root, filtered=filtered,
-            ),
+            root, value["namespace"], repositories,
             _seconds(value.get("interval", 5)), _seconds(value.get("operation_seconds", 60)),
             _seconds(value.get("drain_timeout", 60)),
             filtered=filtered, filtered_groups=filtered_v2,
@@ -282,6 +494,7 @@ class LocalHostConfig:
             native_read_concurrency=concurrency,
             github_snapshot_batches=batches,
             stale_pending_cooldown_seconds=stale_cooldown,
+            http_master=http_master,
         )
         if config.repositories.stale_reminders and not stale_storage:
             raise ValueError("per-repository stale_reminders requires top-level stale_reminders_storage: true")
