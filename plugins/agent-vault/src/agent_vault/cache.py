@@ -18,7 +18,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .config import IS_WINDOWS as IS_WINDOWS, default_config_path, home_dir, native_cache_enabled
+from .config import IS_WINDOWS as IS_WINDOWS, default_config_path, home_dir, native_cache_enabled_state
 from .config import normalize_entry
 from .credential_fields import canonical_field
 
@@ -49,12 +49,19 @@ def default_cache_dir() -> Path:
     return default_config_path().parent / "cache"
 
 
-def cache_enabled() -> bool:
-    """Report whether the persistent cache is enabled via env or native global config."""
+def cache_enabled_state() -> bool | None:
+    """Return True/False for confirmed cache enablement, or None if native config failed to load."""
     explicit = os.environ.get(CACHE_ENABLE_ENV)
     if explicit is not None and explicit.strip():
         return _truthy(explicit)
-    return bool(os.environ.get(CACHE_DIR_ENV)) or native_cache_enabled()
+    if os.environ.get(CACHE_DIR_ENV):
+        return True
+    return native_cache_enabled_state()
+
+
+def cache_enabled() -> bool:
+    """Report whether the persistent cache is enabled via env or native global config."""
+    return cache_enabled_state() is True
 
 
 def _path_exists(path: Path) -> bool:

@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
 from agent_vault import cache as cache_mod
 from agent_vault import config as config_mod
+from agent_vault import service_cache as service_cache_mod
 
 
 def test_native_global_config_cache_enabled_and_env_override(
@@ -99,7 +103,7 @@ def test_native_cache_enabled_retries_transient_read_error_after_backoff(
     monkeypatch.setattr(config_mod, "_NATIVE_CACHE_ENABLED_SNAPSHOT", None)
 
     clock = 100.0
-    monkeypatch.setattr(config_mod.time, "monotonic", lambda: clock)
+    monkeypatch.setattr(time, "monotonic", lambda: clock)
 
     attempts = 0
     real_load = config_mod.load_global_config
@@ -113,17 +117,56 @@ def test_native_cache_enabled_retries_transient_read_error_after_backoff(
 
     monkeypatch.setattr(config_mod, "load_global_config", flaky_load)
 
-    # Initial transient failure returns False and does not hammer within backoff.
+    # Initial transient failure reports unavailable (None), not disabled, and backs off.
+    assert cache_mod.cache_enabled_state() is None
     assert cache_mod.cache_enabled() is False
     assert attempts == 1
     clock += config_mod._NATIVE_CACHE_ENABLED_ERROR_BACKOFF_SECONDS / 2
+    assert cache_mod.cache_enabled_state() is None
     assert cache_mod.cache_enabled() is False
     assert attempts == 1
 
-    # Once backoff expires, unchanged file metadata is retried and recovers.
+    # Credential mutations during transient-failure backoff must fail closed rather than
+    # silently skipping revocation/updates and later exposing stale cached secrets.
+    store_calls: list[str] = []
+
+    class FakeStore:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def invalidate(self, *_args: Any, **_kwargs: Any) -> bool:
+            store_calls.append("invalidate")
+            return True
+
+        def put(self, *_args: Any, **_kwargs: Any) -> int:
+            store_calls.append("put")
+            return 7
+
+    monkeypatch.setattr(service_cache_mod, "ServiceCacheStore", FakeStore)
+    dummy_persistent = cast(cache_mod.PersistentCache, object())
+    dummy_service = cast(Any, SimpleNamespace(_request_ctx=SimpleNamespace(group=None)))
+    assert service_cache_mod.invalidate_entry(dummy_persistent, "db.kdbx", "entry", None) is False
+    assert (
+        service_cache_mod.remember_password(
+            dummy_service, dummy_persistent, "db.kdbx", "entry", "new-pw", 7, None,
+        )
+        is None
+    )
+    assert store_calls == []
+
+    # Once backoff expires, unchanged file metadata is retried, recovers, and mutations proceed.
     clock += config_mod._NATIVE_CACHE_ENABLED_ERROR_BACKOFF_SECONDS
+    assert cache_mod.cache_enabled_state() is True
     assert cache_mod.cache_enabled() is True
     assert attempts == 2
+    assert service_cache_mod.invalidate_entry(dummy_persistent, "db.kdbx", "entry", None) is True
+    assert (
+        service_cache_mod.remember_password(
+            dummy_service, dummy_persistent, "db.kdbx", "entry", "new-pw", 7, None,
+        )
+        == 7
+    )
+    assert store_calls == ["invalidate", "put"]
 
     # Valid snapshot is reused afterward.
     clock += config_mod._NATIVE_CACHE_ENABLED_ERROR_BACKOFF_SECONDS * 10

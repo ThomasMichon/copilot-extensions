@@ -252,16 +252,16 @@ def load_global_config(*, strict: bool = False) -> dict[str, Any]:
 
 
 _NATIVE_CACHE_ENABLED_ERROR_BACKOFF_SECONDS = 1.0
-_NATIVE_CACHE_ENABLED_SNAPSHOT: tuple[Path, tuple[int, int] | None, bool, float | None] | None = None
+_NATIVE_CACHE_ENABLED_SNAPSHOT: tuple[Path, tuple[int, int] | None, bool | None, float | None] | None = None
 
 
-def native_cache_enabled() -> bool:
-    """Return True when native global configuration enables the persistent cache.
+def native_cache_enabled_state() -> bool | None:
+    """Return True/False for confirmed native cache config, or None on read/parse failure.
 
     Reuses a path + stat-keyed snapshot so repeated checks avoid re-reading and
     re-parsing ``config.json`` unless the file changes, appears, or disappears.
-    Transient read or parse failures are retried after a bounded backoff rather
-    than cached indefinitely for unchanged file metadata.
+    Transient read or parse failures return ``None`` and retry after a bounded
+    backoff rather than being cached indefinitely as explicit disablement.
     """
     global _NATIVE_CACHE_ENABLED_SNAPSHOT
     path = _global_config_path()
@@ -288,12 +288,17 @@ def native_cache_enabled() -> bool:
         _NATIVE_CACHE_ENABLED_SNAPSHOT = (
             path,
             sig,
-            False,
+            None,
             now + _NATIVE_CACHE_ENABLED_ERROR_BACKOFF_SECONDS,
         )
-        return False
+        return None
     _NATIVE_CACHE_ENABLED_SNAPSHOT = (path, sig, enabled, None)
     return enabled
+
+
+def native_cache_enabled() -> bool:
+    """Return True when native global configuration enables the persistent cache."""
+    return native_cache_enabled_state() is True
 
 
 def save_global_config(data: dict[str, Any]) -> None:

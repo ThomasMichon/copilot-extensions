@@ -8,7 +8,7 @@ import time
 from typing import TYPE_CHECKING, Any, cast
 
 from . import config
-from .cache import PersistentCache, cache_enabled, get_cache as _raw_get_cache
+from .cache import PersistentCache, cache_enabled, cache_enabled_state, get_cache as _raw_get_cache
 from .credential_fields import canonical_field
 from .service_cache_store import (
     PREFIX as PREFIX, RevocationChanged, ServiceCacheStore, binding_for as binding_for,
@@ -161,8 +161,11 @@ def invalidate_entry(
     persistent: PersistentCache, kpdb: str, entry: str, group: str | None,
     field: str | None = None, *, legacy: bool = True,
 ) -> bool:
-    if not cache_enabled():
+    state = cache_enabled_state()
+    if state is False:
         return True
+    if state is None:
+        return False
     return ServiceCacheStore(persistent, kpdb, group).invalidate(
         entry, field, legacy=legacy, canonical=True,
     )
@@ -172,8 +175,11 @@ def remember_password(
     service: VaultService, persistent: PersistentCache, kpdb: str, entry: str,
     password: str, generation: int, operation: int | None,
 ) -> int | None:
-    if not cache_enabled():
+    state = cache_enabled_state()
+    if state is False:
         return generation
+    if state is None:
+        return None
     return ServiceCacheStore(
         persistent, kpdb, getattr(service._request_ctx, "group", None),
     ).put(entry, "password", password, generation, operation=operation, canonical=True)
