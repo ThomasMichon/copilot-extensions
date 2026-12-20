@@ -1,0 +1,344 @@
+"""Local reconciliation for ambiguous legacy creating/publishing PR attempts."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from agent_worktrees import __main__ as cli
+from agent_worktrees import config as cfg
+from agent_worktrees import finalize, finalize_open_pr_gate, git_ops
+from agent_worktrees import pr_creation_cancel, pr_creation_reconcile as reconcile
+from agent_worktrees import pr_creation_state as state
+from agent_worktrees import pr_ops, pr_publish, providers, tracking
+
+pytestmark = pytest.mark.contract("agent_worktrees.pr_publish.publication_state")
+
+
+@pytest.fixture
+def publishing_reservation(pr_repo, monkeypatch):
+    config, wid, wt, remote = pr_repo
+    host_platform = "windows" if os.name == "nt" else "linux"
+    config = replace(config, platform=host_platform, repos={
+        config.repo_name: replace(
+            config.default_repo, pr=replace(config.default_repo.pr, provider="github"),
+        ),
+    })
+    old_tracking_dir = cfg.tracking_dir()
+    ledger_dir = cfg.project_dir(config.repo_name) / "worktrees"
+    ledger_dir.mkdir(parents=True, exist_ok=True)
+    for item in old_tracking_dir.iterdir():
+        dest = ledger_dir / item.name
+        if item.is_file() and not dest.exists():
+            shutil.copy2(item, dest)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: ledger_dir)
+    monkeypatch.setattr(cfg, "load_config", lambda *a, **k: config)
+    monkeypatch.setattr(git_ops, "remote_slug", lambda *a, **k: "example/repo")
+    snapshot = pr_publish._remote_snapshot
+
+    def synthetic_destination(remote_name, *, cwd):
+        fetch, urls, _destination = snapshot(remote_name, cwd=cwd)
+        return fetch, urls, pr_publish.PushTarget(
+            remote_name, "example/repo", "github.com/example/repo",
+        )
+
+    monkeypatch.setattr(pr_publish, "_remote_snapshot", synthetic_destination)
+    real_rebase = git_ops.rebase
+    monkeypatch.setattr(git_ops, "rebase", lambda *a, **k: False)
+    failed = pr_ops.create_pr(wid, config, title="Example contribution", open_pr=False)
+    assert not failed["success"] and "genuine conflicts" in failed["error"]
+    monkeypatch.setattr(git_ops, "rebase", real_rebase)
+
+    # Land worktree source on remote default branch and enter legacy publishing phase
+    # with no prepared push fields or provider number (#13279 deadlock shape).
+    default_branch = config.default_repo.default_branch
+    git_ops.git("push", "origin", f"HEAD:refs/heads/{default_branch}", cwd=str(wt))
+    git_ops.git(
+        "fetch", "--no-tags", "origin",
+        f"+refs/heads/{default_branch}:refs/remotes/origin/{default_branch}",
+        cwd=str(wt),
+    )
+
+    path = cfg.tracking_dir() / f"{wid}.yaml"
+    record = tracking.load_record(path)
+    assert state.reserved(record.pr, record)
+    record.pr.creation = {**record.pr.creation, "phase": "publishing"}
+    record.pr.pr_revision += 1
+    tracking.save_record(record)
+    record = tracking.load_record(path)
+
+    provider = SimpleNamespace(
+        authority_endpoint=lambda *a: "github.com",
+        find_pull_by_head=lambda *a, **k: None,
+        confirm_no_pull_by_head_v1=lambda *a, **k: True,
+    )
+    monkeypatch.setattr(providers, "get_provider", lambda *a: provider)
+    monkeypatch.setattr(providers, "account_token_for_slug", lambda *a: "")
+    return config, wid, wt, remote, path, record, provider
+
+
+def run_reconcile(publishing_reservation, **overrides):
+    config, wid, _wt, _remote, _path, record, _provider = publishing_reservation
+    options = dict(
+        creation_id=record.pr.pr_id,
+        expected_revision=record.pr.pr_revision,
+        reason="Source landed via follow-up PR; no provider PR exists for stale publishing attempt",
+        confirm=True,
+    )
+    options.update(overrides)
+    return reconcile.reconcile_creation(wid, config, **options)
+
+
+def test_deadlock_before_reconciliation_and_unblocked_after(publishing_reservation, monkeypatch, capfd):
+    config, wid, wt, _remote, path, record, _provider = publishing_reservation
+    # Never-started cancellation refuses publishing attempts, and finalize refuses live creating PR.
+    cancelled = pr_creation_cancel.cancel_creation(
+        wid, config,
+        creation_id=record.pr.pr_id, expected_revision=record.pr.pr_revision,
+        reason="Attempted cancel", confirm=True,
+    )
+    assert not cancelled["success"]
+    assert not finalize_open_pr_gate.assert_no_live_pr(record, config, wid)
+
+    # pr-status advertises reconciliation contract alongside cancellation contract.
+    status = pr_ops.pr_status(wid, all_prs=True, live=False, config=config)
+    assert status["creation_reconciliation_contract"] == reconcile.CONTRACT
+    assert status["creation_cancellation_contract"] == state.CONTRACT
+
+    # CLI reconciliation retires only the selected attempt and preserves unknown outcome.
+    capfd.readouterr()
+    monkeypatch.setenv("COPILOT_AGENT_SESSION_ID", "test-reconcile-session")
+    args = cli.build_parser().parse_args([
+        "pr-reconcile-creation", wid,
+        "--creation", record.pr.pr_id,
+        "--expected-revision", str(record.pr.pr_revision),
+        "--reason", "Source already landed; no provider PR exists",
+        "--confirm", "--json",
+    ])
+    from agent_worktrees.pr_state_cli import cmd_pr_reconcile_creation
+    assert cmd_pr_reconcile_creation(args) == 0
+    payload = json.loads(capfd.readouterr().out)
+    assert payload["success"] is True
+    assert payload["contract"] == reconcile.CONTRACT
+    assert payload["creation_reconciled"] is True
+    assert payload["already_reconciled"] is False
+    assert payload["publication_outcome"] == "unknown"
+    assert payload["provider_closed"] is False
+    assert payload["claim_released"] is False
+    assert payload["state"] == "abandoned"
+
+    fresh = tracking.load_record(path)
+    retired_pr = fresh.prs[0]
+    assert reconcile.retired(retired_pr)
+    assert not state.cancelled(retired_pr)
+    assert retired_pr.creation["phase"] == "publishing"
+    assert retired_pr.creation["recovery_outcome"] == "unknown"
+    assert retired_pr.creation["recovery_actor"] == "test-reconcile-session"
+    assert retired_pr.branch == record.pr.branch
+    assert retired_pr.number is None and retired_pr.url == ""
+    assert not fresh.has_live_pr()
+    assert finalize_open_pr_gate.assert_no_live_pr(fresh, config, wid)
+    assert finalize_open_pr_gate._pr_entry_merge_status(retired_pr, config.default_repo) is False
+    assert finalize._pr_finalize_precondition(
+        fresh, config.default_repo, str(wt), config.default_repo.anchor,
+    )[0] is True
+
+
+@pytest.mark.parametrize("gate", ["none", "dirty", "child", "other-pr"])
+def test_ordinary_finalization_keeps_all_other_gates(publishing_reservation, gate, git_only_mux):
+    config, wid, wt, _remote, path, _record, _provider = publishing_reservation
+    assert run_reconcile(publishing_reservation)["success"]
+    record = tracking.load_record(path)
+    if gate == "dirty":
+        (wt / "uncommitted.txt").write_text("Retain this file\n", encoding="utf-8")
+    elif gate == "child":
+        record.resources.append(tracking.ResourceClaim(
+            kind="worktree", ref="test/ext/child", state="active", created_at=tracking._now_iso(),
+        ))
+        tracking.save_record(record)
+    elif gate == "other-pr":
+        record.prs.append(tracking.PRRecord(
+            state="open", branch="pr/other", repo="example/repo", provider="github", number=42,
+        ))
+        tracking.save_record(record)
+    result = finalize.validate_and_finalize(wid, config)
+    assert result is (gate == "none")
+    if gate != "none":
+        assert wt.is_dir()
+        assert tracking.load_record(path).status == "active"
+
+
+def test_two_stale_reservations_reconcile_independently(publishing_reservation):
+    config, wid, _wt, _remote, path, record, _provider = publishing_reservation
+    second = replace(
+        record.pr, pr_id="second-stale-attempt", branch="pr/second-stale",
+        pr_revision=2,
+    )
+    second.creation = {**record.pr.creation}
+    second.creation["binding"] = state._binding(second)
+    record.prs.append(second)
+    tracking.save_record(record)
+    record = tracking.load_record(path)
+
+    first_res = reconcile.reconcile_creation(
+        wid, config,
+        creation_id=record.prs[0].pr_id, expected_revision=record.prs[0].pr_revision,
+        reason="Retire first stale attempt", confirm=True,
+    )
+    assert first_res["success"], first_res
+    mid = tracking.load_record(path)
+    assert reconcile.retired(mid.prs[0])
+    assert mid.has_live_pr()
+    assert mid.active_pr().pr_id == "second-stale-attempt"
+
+    second_res = reconcile.reconcile_creation(
+        wid, config,
+        creation_id=mid.prs[1].pr_id, expected_revision=mid.prs[1].pr_revision,
+        reason="Retire second stale attempt", confirm=True,
+    )
+    assert second_res["success"], second_res
+    done = tracking.load_record(path)
+    assert reconcile.retired(done.prs[1])
+    assert not done.has_live_pr()
+
+
+def test_idempotent_repeat_and_mismatched_confirmation_refusal(publishing_reservation):
+    first = run_reconcile(publishing_reservation)
+    assert first["success"], first
+    path = publishing_reservation[4]
+    saved = path.read_bytes()
+    again = run_reconcile(publishing_reservation)
+    assert again["success"] and again["already_reconciled"] is True
+    assert path.read_bytes() == saved
+    assert not run_reconcile(publishing_reservation, reason="Different reason")["success"]
+    assert not run_reconcile(publishing_reservation, expected_revision=first["pr_revision"])["success"]
+
+
+@pytest.mark.parametrize("confirm,reason", [(False, "Stale attempt"), (False, ""), (True, "   ")])
+def test_unconfirmed_or_blank_reason_performs_no_io(monkeypatch, confirm, reason):
+    monkeypatch.setattr(tracking, "load_record", lambda *a: pytest.fail("record read"))
+    monkeypatch.setattr(providers, "get_provider", lambda *a: pytest.fail("provider read"))
+    result = reconcile.reconcile_creation(
+        "example", SimpleNamespace(), creation_id="attempt", expected_revision=2,
+        reason=reason, confirm=confirm,
+    )
+    assert not result["success"]
+    assert result.get("needs_confirm", False) == bool(reason.strip() and not confirm)
+
+
+def test_refuses_when_provider_finds_existing_pr(publishing_reservation, monkeypatch):
+    provider = SimpleNamespace(
+        authority_endpoint=lambda *a: "github.com",
+        find_pull_by_head=lambda *a, **k: SimpleNamespace(number=42, state="open"),
+        confirm_no_pull_by_head_v1=lambda *a, **k: False,
+    )
+    monkeypatch.setattr(providers, "get_provider", lambda *a: provider)
+    res = run_reconcile(publishing_reservation)
+    assert not res["success"]
+    assert "PR #42" in res["error"]
+
+
+def test_refuses_on_provider_error_or_unconfirmed_absence(publishing_reservation, monkeypatch):
+    def boom(*a, **k):
+        raise providers.ProviderError("rate limited")
+
+    monkeypatch.setattr(providers, "get_provider", lambda *a: SimpleNamespace(
+        authority_endpoint=lambda *a: "github.com",
+        find_pull_by_head=boom,
+        confirm_no_pull_by_head_v1=lambda *a, **k: True,
+    ))
+    assert not run_reconcile(publishing_reservation)["success"]
+
+    monkeypatch.setattr(providers, "get_provider", lambda *a: SimpleNamespace(
+        authority_endpoint=lambda *a: "github.com",
+        find_pull_by_head=lambda *a, **k: None,
+        confirm_no_pull_by_head_v1=lambda *a, **k: False,
+    ))
+    assert not run_reconcile(publishing_reservation)["success"]
+
+
+def test_refuses_when_source_dirty_or_unlanded(publishing_reservation):
+    _config, _wid, wt, _remote, _path, _record, _provider = publishing_reservation
+    dirty_file = Path(wt) / "uncommitted.txt"
+    dirty_file.write_text("wip\n", encoding="utf-8")
+    dirty_res = run_reconcile(publishing_reservation)
+    assert not dirty_res["success"]
+    assert "uncommitted or untracked" in dirty_res["error"]
+
+    git_ops.git("add", "uncommitted.txt", cwd=str(wt))
+    git_ops.git("commit", "-m", "unlanded wip", cwd=str(wt))
+    unlanded_res = run_reconcile(publishing_reservation)
+    assert not unlanded_res["success"]
+    assert "not yet landed" in unlanded_res["error"]
+
+
+def test_refuses_when_remote_or_local_pr_branch_exists(publishing_reservation):
+    _config, _wid, wt, _remote, _path, record, _provider = publishing_reservation
+    git_ops.git("branch", record.pr.branch, cwd=str(wt))
+    local_res = run_reconcile(publishing_reservation)
+    assert not local_res["success"]
+    assert "Local PR-head absence" in local_res["error"]
+
+    git_ops.git("push", "origin", f"{record.pr.branch}:refs/heads/{record.pr.branch}", cwd=str(wt))
+    git_ops.git("branch", "-D", record.pr.branch, cwd=str(wt))
+    remote_res = run_reconcile(publishing_reservation)
+    assert not remote_res["success"]
+    assert "remote PR head still exists" in remote_res["error"]
+
+
+def test_refuses_reserved_prepared_or_owner_mismatched_attempts(publishing_reservation):
+    _config, _wid, _wt, _remote, path, record, _provider = publishing_reservation
+    # Reserved attempts belong to cancel-creation.
+    record.pr.creation = {**record.pr.creation, "phase": "reserved"}
+    tracking.save_record(record)
+    res_reserved = run_reconcile(publishing_reservation)
+    assert not res_reserved["success"]
+    assert "cancel-creation" in res_reserved["error"]
+
+    # Prepared first-push attempts retain retry contract rather than legacy retirement.
+    record.pr.creation = {
+        **record.pr.creation, "phase": "publishing",
+        "push_head": "a" * 40, "push_source": "worktree/x",
+        "push_base": "b" * 40, "push_binding": "c" * 64,
+    }
+    tracking.save_record(record)
+    assert not run_reconcile(publishing_reservation)["success"]
+
+    # Mismatched owner refuses even when binding digest is internally consistent.
+    record.pr.creation = {
+        k: v for k, v in record.pr.creation.items() if k in state._RESERVATION_KEYS
+    }
+    record.pr.creation["owner"] = "0" * 64
+    record.pr.creation["binding"] = state._binding(record.pr)
+    tracking.save_record(record)
+    assert not run_reconcile(publishing_reservation)["success"]
+
+
+def test_refuses_source_movement_during_observation(publishing_reservation, monkeypatch):
+    _config, _wid, wt, _remote, _path, _record, _provider = publishing_reservation
+    moved = False
+
+    def move_head(*a, **k):
+        nonlocal moved
+        if not moved:
+            moved = True
+            f = Path(wt) / "late.txt"
+            f.write_text("late\n", encoding="utf-8")
+            git_ops.git("add", "late.txt", cwd=str(wt))
+            git_ops.git("commit", "-m", "late commit", cwd=str(wt))
+        return True
+
+    monkeypatch.setattr(providers, "get_provider", lambda *a: SimpleNamespace(
+        authority_endpoint=lambda *a: "github.com",
+        find_pull_by_head=lambda *a, **k: None,
+        confirm_no_pull_by_head_v1=move_head,
+    ))
+    res = run_reconcile(publishing_reservation)
+    assert not res["success"]
+    assert "changed during observation" in res["error"]
