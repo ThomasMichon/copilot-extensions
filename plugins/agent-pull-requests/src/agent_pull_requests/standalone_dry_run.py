@@ -9,7 +9,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .cli_convergence import build_mutation_dry_run
-from .protocol_base import ProtocolError, ResolvedToken
+from .protocol_base import ProtocolError, ResolvedToken, enforce_ado_mutation_allowed
 from .repo_config import ResolvedRepoConfig
 from .standalone_cli import emit_error
 
@@ -175,6 +175,10 @@ def execute_create_dry_run(
         else:
             driver.list_pulls(repo, state="open", limit=1, config=config)
         if existing_pr is None:
+            if config.protocol == "azure-devops":
+                enforce_ado_mutation_allowed(
+                    "create_pull", shadow_only=bool(getattr(driver, "shadow_only", False)),
+                )
             validate_required_body_sections(eff_body, config.required_body_sections)
         prerequisites = {
             "protocol": config.protocol,
@@ -224,6 +228,10 @@ def execute_merge_dry_run(
         raise ValueError(
             f"Gitea repository {repo!r} does not support native --auto merge without a "
             "configured pr.automerge_label"
+        )
+    if config.protocol == "azure-devops":
+        enforce_ado_mutation_allowed(
+            "merge_pull", shadow_only=bool(getattr(driver, "shadow_only", False)),
         )
     resolved_tok = _resolve_driver_token_once(driver, config)
     pr_status = (

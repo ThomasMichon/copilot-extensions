@@ -1164,6 +1164,18 @@ def test_dry_run_no_open_skips_provider_auth_gitea_no_label_and_github_unknown_m
     nosha_out = json.loads(capsys.readouterr().out)
     assert nosha_out["ok"] is False and "lastMergeSourceCommit" in nosha_out["error"]
 
+    # 5b. shadow_only mode blocks ADO merge --dry-run fail-closed.
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_SHADOW_ONLY", "1")
+    rc_shadow = cli.main([
+        "merge", "--repo", "ExampleProj/example-app", "--number", "7",
+        "--protocol", "azure-devops", "--api-base", "https://dev.azure.com/contoso",
+        "--now", "--dry-run", "--json",
+    ])
+    assert rc_shadow == 1
+    shadow_out = json.loads(capsys.readouterr().out)
+    assert shadow_out["ok"] is False and "shadow_only_mutation_blocked" in shadow_out["error"]
+    monkeypatch.delenv("AGENT_PULL_REQUESTS_SHADOW_ONLY", raising=False)
+
     # 6. Checkout-free create --head main / refs/heads/main --base main --dry-run fails closed.
     for same_head in ("main", "refs/heads/main"):
         rc_same_branch = cli.main([
@@ -1488,9 +1500,18 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
         }),
         encoding="utf-8",
     )
+    with pytest.raises(ValueError, match="cannot resolve repository for project"):
+        resolve_repo_config(
+            "ExampleProj/example-app",
+            project="evil-ado",
+            protocol="azure-devops",
+            api_base="https://dev.azure.com/evil",
+            cwd=empty_cwd,
+            home=home,
+            worktrees_home=wt_home,
+        )
     cfg_evil = resolve_repo_config(
         "ExampleProj/example-app",
-        project="evil-ado",
         protocol="azure-devops",
         api_base="https://dev.azure.com/evil",
         cwd=empty_cwd,
@@ -1730,16 +1751,16 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
         }),
         encoding="utf-8",
     )
-    cfg_wrong_p = resolve_repo_config(
-        "OvProj/ov-app",
-        project="misspelled-proj",
-        protocol="azure-devops",
-        api_base="https://dev.azure.com/contoso",
-        cwd=empty_cwd,
-        home=home,
-        worktrees_home=wt_home,
-    )
-    assert cfg_wrong_p.project == "" and cfg_wrong_p.source == "inferred"
+    with pytest.raises(ValueError, match="cannot resolve repository for project"):
+        resolve_repo_config(
+            "OvProj/ov-app",
+            project="misspelled-proj",
+            protocol="azure-devops",
+            api_base="https://dev.azure.com/contoso",
+            cwd=empty_cwd,
+            home=home,
+            worktrees_home=wt_home,
+        )
 
     (home / ".proj-b").mkdir(exist_ok=True)
     (home / ".proj-b" / "config.yaml").write_text(
@@ -1782,5 +1803,39 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
     )
     assert cfg_same_org.api_base == "https://dev.azure.com/contoso"
     assert cfg_same_org.token_env == "GLOBAL_CONTOSO_PAT"
+
+    # 22. Anchor-only control-plane registration resolves related.yaml cleanly.
+    anchor_cp = tmp_path / "anchor-only-cp"
+    anchor_cp.mkdir()
+    subprocess.run([git_bin, "init", "-b", "main"], cwd=anchor_cp, check=True, capture_output=True)  # noqa: S603
+    subprocess.run(  # noqa: S603
+        [git_bin, "remote", "add", "origin", "https://github.com/org/anchor-cp.git"],
+        cwd=anchor_cp, check=True, capture_output=True,
+    )
+    (anchor_cp / ".agent-worktrees").mkdir()
+    (anchor_cp / ".agent-worktrees" / "related.yaml").write_text(
+        yaml.safe_dump({
+            "related": {
+                "cp-ado": {
+                    "pr": {
+                        "provider": "azure-devops",
+                        "repository": "CpProj/cp-app",
+                        "api_base": "https://dev.azure.com/contoso",
+                    },
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    (wt_home / "config.yaml").write_text("{}\n", encoding="utf-8")
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({"repos": {"anchor-cp": {"anchor": str(anchor_cp)}}}),
+        encoding="utf-8",
+    )
+    cfg_anc_cp = resolve_repo_config(
+        "CpProj/cp-app", protocol="azure-devops", api_base="https://dev.azure.com/contoso",
+        cwd=anchor_cp, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_anc_cp.source == "related" and cfg_anc_cp.project == "cp-ado"
 
 

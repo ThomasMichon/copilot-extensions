@@ -704,13 +704,13 @@ def resolve_repo_config(
             platform=platform,
             related_pr_map=related_pr_map,
         )
-    if not raw_repo and project:
-        raw_repo = proj_slug
-        if not raw_repo:
+        if not proj_slug:
             raise ValueError(
                 f"cannot resolve repository for project {project!r}; "
-                "register the project or pass --repo owner/name explicitly"
+                "register the project or omit --project"
             )
+    if not raw_repo and project:
+        raw_repo = proj_slug
     if not raw_repo:
         raw_repo = checkout_slug or ""
 
@@ -722,13 +722,15 @@ def resolve_repo_config(
         raise ValueError(
             f"cannot resolve repository slug ({effective_repo!r}); pass --repo owner/name"
         )
-    if project and proj_slug and proj_slug.casefold() == effective_repo.casefold():
+    project_matches_repo = bool(project and proj_slug and proj_slug.casefold() == effective_repo.casefold())
+    if project_matches_repo:
         project_proto = normalize_protocol(raw_proj_proto)
         project_norm_api = proj_api
 
     checkout_norm_api = _validate_api_base(checkout_api) if checkout_api else ""
     checkout_matches_target = bool(
         checkout is not None
+        and (not project or project_matches_repo)
         and checkout_slug
         and checkout_slug.casefold() == effective_repo.casefold()
         and (explicit_proto is None or checkout_proto is None or checkout_proto == explicit_proto)

@@ -319,42 +319,39 @@ def load_control_plane_related_pr(
 
     registered_entries = rc._iter_registered_repos(worktrees_home)
     norm_checkout_api = rc._validate_api_base(checkout_api) if checkout_api else ""
-    matching_projects: list[tuple[str, dict[str, Any]]] = []
+    checkout_resolved = checkout.resolve()
+    checkout_git_common = _git_common_dir(checkout_resolved)
+    path_matched: list[str] = []
     seen_cp: set[str] = set()
     for name, meta in registered_entries:
         if name.casefold() in seen_cp:
             continue
-        remote = str(meta.get("remote") or meta.get("url") or meta.get("origin") or "")
-        slug, reg_proto, reg_api = rc.parse_remote_slug_and_protocol(remote, gitea_hosts=gitea_hosts)
-        if not slug or slug.casefold() != checkout_slug.casefold():
+        seen_cp.add(name.casefold())
+        ident = _resolve_entry_identity(
+            name,
+            meta,
+            repo=checkout_slug,
+            home=home,
+            worktrees_home=worktrees_home,
+            mode=mode,
+            gitea_hosts=gitea_hosts,
+            platform=platform,
+            rel_map={},
+        )
+        slug_ok = (
+            (ident.explicit_repo and ident.explicit_repo.casefold() == checkout_slug.casefold())
+            or (ident.remote_slug and ident.remote_slug.casefold() == checkout_slug.casefold())
+        )
+        if not slug_ok:
             continue
-        if checkout_proto is not None and reg_proto is not None and reg_proto != checkout_proto:
+        if checkout_proto is not None and ident.entry_proto is not None and ident.entry_proto != checkout_proto:
             continue
-        norm_reg_api = rc._validate_api_base(reg_api) if reg_api else ""
-        if norm_checkout_api and norm_reg_api and not api_bases_match(
-            reg_proto or checkout_proto, norm_reg_api, norm_checkout_api,
+        if norm_checkout_api and ident.entry_api and not api_bases_match(
+            ident.entry_proto or checkout_proto, ident.entry_api, norm_checkout_api,
         ):
             continue
-        seen_cp.add(name.casefold())
-        matching_projects.append((name, meta))
-    if not matching_projects:
-        return {}
-    checkout_resolved = checkout.resolve()
-    checkout_git_common = _git_common_dir(checkout_resolved)
-    path_matched: list[str] = []
-    for name, meta in matching_projects:
-        proj_dir = rc._project_config_dir(name, home=home, worktrees_home=worktrees_home, mode=mode)
-        proj_cfg = rc._load_project_config(proj_dir) if proj_dir is not None else {}
-        machine_repo = rc._repo_override_block(proj_cfg, repo=checkout_slug, project_name=name)
-        anchor: Path | None = None
-        for raw_anchor in (machine_repo.get("anchor"), proj_cfg.get("anchor")):
-            if isinstance(raw_anchor, str) and raw_anchor.strip():
-                anchor = Path(raw_anchor.strip()).expanduser()
-                break
-        if anchor is None:
-            anchor = rc._platform_anchor_from_meta(meta, platform=platform)
-        if anchor is not None and anchor.is_dir():
-            anchor_resolved = anchor.resolve()
+        if ident.anchor is not None and ident.anchor.is_dir():
+            anchor_resolved = ident.anchor.resolve()
             if checkout_resolved == anchor_resolved:
                 path_matched.append(name)
                 continue
