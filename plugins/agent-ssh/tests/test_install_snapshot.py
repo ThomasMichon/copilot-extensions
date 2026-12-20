@@ -19,7 +19,7 @@ import materialize_main as mm
 _PLUGIN_ROOT = Path(__file__).resolve().parents[1]
 _HARNESS_TIMEOUT_SECONDS = 30
 _RUNTIME_LIBS = (
-    "agent-procutil", "ssh-manager", "venue-copilot", "zdd", "remote-login-shell",
+    "agent-procutil", "dropin-registry", "ssh-manager", "venue-copilot", "zdd", "remote-login-shell",
     "fleet-contracts", "machine-transport", "plugin-resolve",
     "update-driver", "single-instance-lease", "configuration-layers",
     "cli-core", "killswitch",

@@ -1,0 +1,9 @@
+{
+  "comment": "Include the checkout path in bootstrap_harness.acquire_checkout dirty-checkout errors and warn-and-skip dirty secondary registered anchors in refresh_registrations while keeping the default harness anchor strict",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

@@ -44,7 +44,7 @@ def _repo_pythonpath_entries() -> list[str]:
         )
     ]
     entries.append(str(repo_root / "worktree-manager" / "src"))
-    entries.append(str(repo_root / "plugins" / "agent-ssh" / "libs" / "dropin-registry" / "src"))
+    entries.append(str(repo_root / "libs" / "dropin-registry" / "src"))
     for lib_dir in sorted((repo_root / "libs").iterdir()):
         src_dir = lib_dir / "src"
         if src_dir.is_dir():

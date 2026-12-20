@@ -1,0 +1,13 @@
+{
+  "comment": "Merge native interactive handoff prompts into default-setup.ps1 -NativeArgumentsJson envelopes (and prepared PowerShell -Command / direct copilot invocations) in pane-wrapper.ps1 and launch-command.ps1 --startup-manifest so Windows handoff-cutover does not append remaining arguments rejected by default-setup.ps1",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

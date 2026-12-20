@@ -134,6 +134,10 @@ def _refresh_clean(checkout: Path) -> bool:
             and isinstance(marker.get("marketplaces"), dict) and isinstance(marker.get("enabledPlugins"), dict))
 
 
+class DirtyCheckoutError(ValueError):
+    """Raised when an existing checkout has uncommitted changes that block refresh."""
+
+
 def acquire_checkout(srcroot: Path, checkout: Path, remote: str) -> Path:
     """Clone without executing repository hooks, or fast-forward a matching clean anchor."""
     runtime_source_repository._ordinary(srcroot)
@@ -149,7 +153,7 @@ def acquire_checkout(srcroot: Path, checkout: Path, remote: str) -> Path:
         if repository_remote(actual)[1].casefold() != remote.casefold():
             raise ValueError("Existing checkout has a different origin")
         if not _refresh_clean(checkout):
-            raise ValueError("Refusing to update a dirty checkout")
+            raise DirtyCheckoutError(f"Refusing to update a dirty checkout: {checkout}")
         branch = _git(checkout, "symbolic-ref", "--short", "HEAD")
         upstream = _git(checkout, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}")
         if upstream != f"origin/{branch}":
@@ -548,7 +552,28 @@ def refresh_registrations(root: Path, srcroot: Path, repository: str | None) -> 
             if _is_other_host_remote(remote):
                 _anchor(anchor)
                 continue
-            acquire_checkout(srcroot, anchor, repository_remote(remote)[1])
+            try:
+                acquire_checkout(srcroot, anchor, repository_remote(remote)[1])
+            except (DirtyCheckoutError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+                if name == default:
+                    raise
+                if isinstance(exc, DirtyCheckoutError):
+                    print(
+                        f"WARNING: skipping refresh of dirty secondary anchor {name}: {anchor}",
+                        file=sys.stderr,
+                    )
+                elif isinstance(exc, subprocess.TimeoutExpired):
+                    print(
+                        f"WARNING: skipping refresh of secondary anchor {name} "
+                        f"(timed out after {exc.timeout:g}s): {anchor}",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        f"WARNING: skipping refresh of secondary anchor {name} "
+                        f"(git exited {exc.returncode}): {anchor}",
+                        file=sys.stderr,
+                    )
     return anchors[default]
 
 
