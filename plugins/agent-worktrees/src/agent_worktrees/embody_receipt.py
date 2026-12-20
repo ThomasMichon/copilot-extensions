@@ -35,8 +35,10 @@ _LAUNCH_LOG_TAIL_BYTES = 64 * 1024
 
 _BINDING_RETRY_SECONDS = 2.0
 _PROGRESS_INTERVAL_SECONDS = 15.0
+_FINAL_PANE_PROBE_WINDOW_SECONDS = 0.35
 _WINDOW_PANE_RE = re.compile(r"^[0-9]+\.[0-9]+$")
 _CONSOLE_HELPER_NAMES = frozenset({"conhost.exe", "openconsole.exe"})
+_DIRECT_COPILOT_NAMES = frozenset({"copilot", "copilot.exe"})
 DEFAULT_WINDOWS_WAIT_SESSION_SECONDS = 90.0
 DEFAULT_POSIX_WAIT_SESSION_SECONDS = 30.0
 
@@ -156,13 +158,60 @@ def _launch_exit(worktree: str, launch_id: str, *, include_zero: bool = False) -
     return None
 
 
-def _active_launch_pids(pane_pid: int) -> list[int]:
+def _build_process_table(timeout: float = 2.0) -> dict[int, dict[str, Any]]:
+    """Return a cross-platform ``pid -> {ppid, name, cmd}`` process table."""
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                ["ps", "-axo", "pid=,ppid=,comm="],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                stdin=subprocess.DEVNULL,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return {}
+        if proc.returncode != 0:
+            return {}
+        table: dict[int, dict[str, Any]] = {}
+        for raw_line in (proc.stdout or "").splitlines():
+            parts = raw_line.strip().split(None, 2)
+            if len(parts) < 3:
+                continue
+            try:
+                pid = int(parts[0])
+                ppid = int(parts[1])
+            except ValueError:
+                continue
+            if pid <= 0:
+                continue
+            comm = parts[2].strip()
+            name = comm.replace("\\", "/").rsplit("/", 1)[-1]
+            table[pid] = {"ppid": ppid, "name": name, "cmd": comm}
+        return table
+    return reclaim.build_process_table()
+
+
+def _is_direct_copilot_root(pane_pid: int, table: dict[int, dict[str, Any]]) -> bool:
+    """True only when ``pane_pid``'s own executable is ``copilot``, not a shell wrapper."""
+    info = table.get(pane_pid)
+    if not isinstance(info, dict):
+        return False
+    raw_name = str(info.get("name") or "")
+    base_name = raw_name.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+    return base_name in _DIRECT_COPILOT_NAMES
+
+
+def _active_launch_pids(pane_pid: int, *, timeout: float = 2.0) -> list[int]:
     """Return live launched PIDs proving the pane is not merely an idle post-exit wrapper."""
-    if sessions._is_copilot_process(pane_pid):
-        return [pane_pid]
-    table = reclaim.build_process_table()
+    table = _build_process_table(timeout=timeout)
     if not table:
         return []
+    if _is_direct_copilot_root(pane_pid, table):
+        return [pane_pid]
     children_by_ppid: dict[int, list[int]] = {}
     for pid, info in table.items():
         ppid = info.get("ppid")
@@ -276,7 +325,7 @@ def observe_starting_pane(
     start_time = locks.process_start_time(pane_pid)
     if not start_time:
         return {**base, "status": "exited", "window_pane": valid_wp, "pane_pid": pane_pid}
-    active_pids = _active_launch_pids(pane_pid)
+    active_pids = _active_launch_pids(pane_pid, timeout=timeout)
     if not active_pids:
         return {
             "status": "wrapper-idle",
@@ -408,6 +457,21 @@ def run(args: argparse.Namespace, operation: Callable[[dict[str, Any]], int]) ->
         waiting = bool(timeout and not rc)
         next_exit_read = 0.0
         next_progress = wait_started + _PROGRESS_INTERVAL_SECONDS
+        pane_obs: dict[str, Any] | None = None
+        wt_id = result.get("worktree_id")
+        session_name = result.get("session")
+        pane_id = result.get("new_pane")
+        eligible_startup_target = (
+            action in {"create", "resume"}
+            and bool(result.get("created"))
+            and not result.get("anchor")
+            and isinstance(wt_id, str)
+            and bool(wt_id)
+            and isinstance(session_name, str)
+            and session_name == sessions.mux_session_name(wt_id)
+            and isinstance(pane_id, str)
+            and bool(pane_id)
+        )
         while True:
             if not waiting or time.monotonic() < deadline:
                 observation = _observe(result, bindings)
@@ -427,14 +491,41 @@ def run(args: argparse.Namespace, operation: Callable[[dict[str, Any]], int]) ->
                 and launch_id and result.get("worktree_id") and not result.get("anchor")
                 and (remaining <= 0 or time.monotonic() >= next_exit_read)
             ):
-                code = _launch_exit(result["worktree_id"], launch_id)
+                code = _launch_exit(
+                    result["worktree_id"], launch_id, include_zero=(remaining <= 0),
+                )
                 next_exit_read = time.monotonic() + 1.0
                 if code is not None:
+                    receipt["startup_in_progress"] = False
                     rc = _apply_launch_exit(result, receipt, code)
                     break
             now_mono = time.monotonic()
             remaining = deadline - now_mono
+            if (
+                waiting
+                and pane_obs is None
+                and eligible_startup_target
+                and 0 < remaining <= _FINAL_PANE_PROBE_WINDOW_SECONDS
+                and (
+                    receipt["state"] == "starting"
+                    or receipt["session_reason"] == "mux-binding-unconfirmed"
+                )
+            ):
+                assert isinstance(session_name, str) and isinstance(pane_id, str)
+                pane_obs = observe_starting_pane(
+                    session_name, pane_id, timeout=min(2.0, max(0.1, remaining)),
+                )
+                now_mono = time.monotonic()
+                remaining = deadline - now_mono
             if remaining <= 0:
+                if (
+                    waiting and action in {"resume", "create"}
+                    and launch_id and result.get("worktree_id") and not result.get("anchor")
+                ):
+                    code = _launch_exit(result["worktree_id"], launch_id, include_zero=True)
+                    if code is not None:
+                        receipt["startup_in_progress"] = False
+                        rc = _apply_launch_exit(result, receipt, code)
                 break
             if waiting and now_mono >= next_progress:
                 elapsed = max(0.0, now_mono - wait_started)
@@ -449,75 +540,47 @@ def run(args: argparse.Namespace, operation: Callable[[dict[str, Any]], int]) ->
                 next_progress = now_mono + _PROGRESS_INTERVAL_SECONDS
             time.sleep(min(0.3, remaining))
         if waiting and not rc and not receipt["session_verified"]:
-            pane_obs: dict[str, Any] | None = None
-            wt_id = result.get("worktree_id")
-            session_name = result.get("session")
-            pane_id = result.get("new_pane")
-            can_probe_startup = (
-                action in {"create", "resume"}
-                and bool(result.get("created"))
-                and not result.get("anchor")
-                and isinstance(wt_id, str)
-                and bool(wt_id)
-                and isinstance(session_name, str)
-                and session_name == sessions.mux_session_name(wt_id)
-                and isinstance(pane_id, str)
-                and bool(pane_id)
+            if pane_obs is not None:
+                receipt["pane_observation"] = pane_obs
+            hints = build_diagnostic_hints(result, pane_observation=pane_obs)
+            receipt.update(hints)
+            diag = hints.get("diagnostic_command")
+            inspect_suffix = f" Inspect with: {diag}" if diag else ""
+            if (
+                pane_obs is not None
+                and eligible_startup_target
                 and (
                     receipt["state"] == "starting"
                     or receipt["session_reason"] == "mux-binding-unconfirmed"
                 )
-            )
-            if can_probe_startup:
-                assert isinstance(session_name, str) and isinstance(pane_id, str)
-                pane_obs = observe_starting_pane(session_name, pane_id)
-                receipt["pane_observation"] = pane_obs
-            hints = build_diagnostic_hints(result, pane_observation=pane_obs)
-            receipt.update(hints)
-            if (
-                launch_id
-                and action in {"create", "resume"}
-                and isinstance(wt_id, str)
-                and bool(wt_id)
-                and not result.get("anchor")
+                and pane_obs.get("status") == "live"
+                and pane_obs.get("process_alive") is True
+                and pane_obs.get("launch_active") is True
+                and pane_obs.get("session_name") == session_name
+                and pane_obs.get("pane_id") == pane_id
             ):
-                code = _launch_exit(wt_id, launch_id, include_zero=True)
-                if code is not None:
-                    receipt["startup_in_progress"] = False
-                    rc = _apply_launch_exit(result, receipt, code)
-            if not rc:
-                diag = hints.get("diagnostic_command")
-                inspect_suffix = f" Inspect with: {diag}" if diag else ""
-                if (
-                    pane_obs is not None
-                    and pane_obs.get("status") == "live"
-                    and pane_obs.get("process_alive") is True
-                    and pane_obs.get("launch_active") is True
-                    and pane_obs.get("session_name") == session_name
-                    and pane_obs.get("pane_id") == pane_id
-                ):
-                    receipt["state"] = "starting"
-                    receipt["session_verified"] = False
-                    receipt["session_wait"] = "startup-in-progress"
-                    receipt["startup_in_progress"] = True
-                    result["ok"] = True
-                    result["note"] = (
-                        f"Exact pane {session_name} ({pane_id}, pid={pane_obs['pane_pid']}) is "
-                        f"live and still starting after the {timeout:g}s observation deadline; "
-                        "native session registration and any staged prompt remain unconfirmed. "
-                        "Do not create another process or resend an unconfirmed prompt."
-                        f"{inspect_suffix}"
-                    )
-                else:
-                    receipt["session_wait"] = "timeout"
-                    receipt["startup_in_progress"] = False
-                    result["ok"] = False
-                    result["error"] = (
-                        "Native session was not confirmed before the observation deadline; "
-                        "launch may have occurred. Inspect this target before retrying; "
-                        "do not create another process or resend an unconfirmed prompt."
-                        f"{inspect_suffix}"
-                    )
-                    rc = 3
+                receipt["state"] = "starting"
+                receipt["session_verified"] = False
+                receipt["session_wait"] = "startup-in-progress"
+                receipt["startup_in_progress"] = True
+                result["ok"] = True
+                result["note"] = (
+                    f"Exact pane {session_name} ({pane_id}, pid={pane_obs['pane_pid']}) is "
+                    f"live and still starting after the {timeout:g}s observation deadline; "
+                    "native session registration and any staged prompt remain unconfirmed. "
+                    "Do not create another process or resend an unconfirmed prompt."
+                    f"{inspect_suffix}"
+                )
+            else:
+                receipt["session_wait"] = "timeout"
+                receipt["startup_in_progress"] = False
+                result["ok"] = False
+                result["error"] = (
+                    "Native session was not confirmed before the observation deadline; "
+                    "launch may have occurred. Inspect this target before retrying; "
+                    "do not create another process or resend an unconfirmed prompt."
+                    f"{inspect_suffix}"
+                )
+                rc = 3
     output._json_output({**result, **receipt})
     return rc

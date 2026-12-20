@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import subprocess
+import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -310,7 +311,6 @@ def test_missing_exit_log_with_idle_wrapper_rejects_startup_in_progress(
         ),
     )
     monkeypatch.setattr(locks, "process_start_time", lambda _pid: "12345")
-    monkeypatch.setattr(sessions, "_is_copilot_process", lambda _pid: False)
     # Only the wrapper + conhost.exe console helper exist (launched child already exited).
     monkeypatch.setattr(
         reclaim,
@@ -385,7 +385,7 @@ def test_observe_starting_pane_parses_mux_output_strictly(
         lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, stdout, ""),
     )
     monkeypatch.setattr(locks, "process_start_time", lambda _pid: start_time)
-    monkeypatch.setattr(embody_receipt, "_active_launch_pids", lambda _pid: active_pids)
+    monkeypatch.setattr(embody_receipt, "_active_launch_pids", lambda _pid, **_kw: active_pids)
 
     obs = embody_receipt.observe_starting_pane("wt-example", "%1", mux="psmux")
     assert obs["status"] == expected_status
@@ -416,3 +416,99 @@ def test_build_diagnostic_hints_targets_exact_non_active_launched_pane() -> None
     # Without pane_observation coordinates, falls back cleanly to session target.
     fallback = embody_receipt.build_diagnostic_hints(payload, mux="psmux")
     assert fallback["diagnostic_command"] == "psmux capture-pane -p -t wt-abc-1234 -S -15"
+
+
+def test_linux_bash_wrapper_with_copilot_cmdline_arg_is_not_mistaken_for_copilot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bash wrapper whose cmdline mentions 'copilot' still requires live descendants."""
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(
+        reclaim,
+        "build_process_table",
+        lambda: {
+            4242: {
+                "ppid": 100,
+                "name": "bash",
+                "cmd": "bash /opt/pane-wrapper.sh copilot --allow-all",
+            },
+        },
+    )
+    assert embody_receipt._active_launch_pids(4242) == []
+
+    # Direct copilot executable root IS recognized without needing descendants.
+    monkeypatch.setattr(
+        reclaim,
+        "build_process_table",
+        lambda: {4242: {"ppid": 100, "name": "copilot", "cmd": "/usr/local/bin/copilot"}},
+    )
+    assert embody_receipt._active_launch_pids(4242) == [4242]
+
+
+def test_darwin_wrapped_launch_uses_ps_descendant_census(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """macOS wrapped launches detect live Copilot children via ps instead of /proc."""
+    monkeypatch.setattr(sys, "platform", "darwin")
+    ps_stdout = (
+        "  100     1 /usr/local/bin/tmux\n"
+        " 4242   100 /bin/bash\n"
+        " 4243  4242 /Users/dev/.local/bin/copilot\n"
+    )
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda argv, **_kw: subprocess.CompletedProcess(argv, 0, ps_stdout, ""),
+    )
+    monkeypatch.setattr(locks, "process_start_time", lambda _pid: "2026-12-20T00:00:00")
+    assert embody_receipt._active_launch_pids(4242) == [4243]
+
+
+def test_final_pane_probe_starts_within_deadline_and_handles_clock_advance(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """observe_starting_pane starts strictly before deadline and never re-starts after."""
+    now = _setup_clock(monkeypatch)
+    log = tmp_path / "activity.jsonl"
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: tmp_path)
+    monkeypatch.setattr(activity, "log_path", lambda: log)
+    monkeypatch.setattr(tracking, "load_record", lambda _p: _record(None))
+    monkeypatch.setattr(sessions_pane_retire, "_mux_bin", lambda _m=None: "psmux")
+
+    probe_starts: list[tuple[float, float]] = []
+
+    def slow_probe(sess: str, pane: str, *, timeout: float = 2.0, **_kw: Any) -> dict[str, Any]:
+        probe_starts.append((now[0], timeout))
+        # Simulate the probe taking 0.5s, pushing the clock past the 1.0s deadline.
+        now[0] += 0.5
+        return {
+            "status": "live",
+            "session_name": sess,
+            "pane_id": pane,
+            "window_pane": "0.0",
+            "pane_pid": 4242,
+            "process_alive": True,
+            "launch_active": True,
+        }
+
+    monkeypatch.setattr(embody_receipt, "observe_starting_pane", slow_probe)
+
+    def operation(_target: dict[str, Any]) -> int:
+        output._json_output({
+            "ok": True,
+            "created": True,
+            "resumed": False,
+            "worktree_id": "example",
+            "session": "wt-example",
+            "new_pane": "%1",
+        })
+        return 0
+
+    rc = embody_receipt.run(argparse.Namespace(wait_session_timeout=1.0), operation)
+    result = json.loads(capfd.readouterr().out)
+    assert rc == 0
+    assert result["session_wait"] == "startup-in-progress"
+    assert len(probe_starts) == 1
+    started_at, probe_timeout = probe_starts[0]
+    assert started_at < 1.0
+    assert probe_timeout <= 0.35 + 1e-6
