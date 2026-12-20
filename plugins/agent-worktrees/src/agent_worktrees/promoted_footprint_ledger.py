@@ -12,9 +12,10 @@ import json
 import os
 import stat
 import sys
+import threading
 import time
-from collections.abc import Callable
-from contextlib import AbstractContextManager, nullcontext
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,10 @@ LEDGER_VERSION = 1
 
 _READ_RETRY_ATTEMPTS = 5
 _READ_RETRY_SLEEP_SECONDS = 0.02
+_LOCK_POLL_SLEEP_SECONDS = 0.05
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict[str, threading.RLock] = {}
+_THREAD_LOCK_STATE = threading.local()
 
 
 class PromotedFootprintOverlayError(RuntimeError):
@@ -68,6 +73,123 @@ def _check_ordinary_file(path: Path) -> None:
             raise PromotedFootprintOverlayError(
                 f"Refusing linked overlay ledger path: {candidate}"
             )
+
+
+def _path_rlock(path: Path) -> threading.RLock:
+    key = os.path.normcase(os.path.abspath(str(path)))
+    with _PATH_LOCKS_GUARD:
+        lock = _PATH_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _PATH_LOCKS[key] = lock
+        return lock
+
+
+def _thread_sidecar_counts() -> dict[str, int]:
+    counts: dict[str, int] | None = getattr(_THREAD_LOCK_STATE, "counts", None)
+    if counts is None:
+        counts = {}
+        _THREAD_LOCK_STATE.counts = counts
+    return counts
+
+
+def _try_lock_fd(fd: int) -> str | None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return "windows"
+        except OSError:
+            return None
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return "posix"
+    except (OSError, BlockingIOError):
+        return None
+
+
+def _unlock_fd(fd: int, backend: str) -> None:
+    if backend == "windows" and sys.platform == "win32":
+        import msvcrt
+
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+    elif backend == "posix" and sys.platform != "win32":
+        import fcntl
+
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+
+
+@contextmanager
+def _standalone_sidecar_lock(path: Path, *, timeout: float = 10.0) -> Iterator[None]:
+    """Acquire the same ``.lock`` sidecar as ``tracking._RecordLock``."""
+    lock_path = path.with_suffix(".lock")
+    _check_ordinary_file(lock_path)
+    key = os.path.normcase(os.path.abspath(str(path)))
+    plock = _path_rlock(path)
+    if not plock.acquire(timeout=max(0.0, timeout)):
+        raise TimeoutError(f"timed out acquiring in-process lock {path}")
+    counts = _thread_sidecar_counts()
+    fd: int | None = None
+    held: str | None = None
+    nested = False
+    try:
+        if counts.get(key, 0) > 0:
+            counts[key] += 1
+            nested = True
+            yield
+            return
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR)
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            held = _try_lock_fd(fd)
+            if held is not None:
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"timed out acquiring cross-process lock {lock_path}")
+            time.sleep(_LOCK_POLL_SLEEP_SECONDS)
+        counts[key] = counts.get(key, 0) + 1
+        yield
+    finally:
+        if nested:
+            depth = counts.get(key, 0)
+            if depth <= 1:
+                counts.pop(key, None)
+            else:
+                counts[key] = depth - 1
+        elif fd is not None:
+            try:
+                if held is not None:
+                    _unlock_fd(fd, held)
+                os.close(fd)
+            finally:
+                if held is not None:
+                    depth = counts.get(key, 0)
+                    if depth <= 1:
+                        counts.pop(key, None)
+                    else:
+                        counts[key] = depth - 1
+        plock.release()
+
+
+def _default_lock(path: Path) -> AbstractContextManager[Any]:
+    if __package__:
+        sibling = sys.modules.get(f"{__package__}.promoted_footprint_overlay")
+        factory = getattr(sibling, "_default_ledger_lock", None)
+        if callable(factory):
+            return factory(path)  # type: ignore[no-any-return]
+    return _standalone_sidecar_lock(path, timeout=10.0)
 
 
 def _read_text_with_replace_retry(path: Path) -> str | None:
@@ -132,7 +254,7 @@ def is_ledger_owned_marketplace(
         if not path.is_file():
             return False
         lock_cm: AbstractContextManager[Any] = (
-            lock_factory(path) if lock_factory is not None else nullcontext()
+            lock_factory(path) if lock_factory is not None else _default_lock(path)
         )
         with lock_cm:
             entries = _load_ledger_unlocked(path)

@@ -149,6 +149,10 @@ def _write_ledger_unlocked(path: Path, entries: dict[str, dict[str, Any]]) -> No
                 pass
 
 
+def _default_ledger_lock(path: Path) -> tracking._RecordLock:
+    return tracking._RecordLock(path, timeout=10.0, require_sidecar=True)
+
+
 def is_ledger_owned_marketplace(
     settings_local_path: Path,
     marketplace: str,
@@ -162,7 +166,7 @@ def is_ledger_owned_marketplace(
         marketplace,
         current_value,
         suite_root=suite_root,
-        lock_factory=lambda p: tracking._RecordLock(p, timeout=10.0, require_sidecar=True),
+        lock_factory=_default_ledger_lock,
     )
 
 
