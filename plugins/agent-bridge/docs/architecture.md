@@ -462,8 +462,9 @@ header, only `X-Agent-Bridge-Continuity`. The far side checks the session and
 session is a plain `404` (or `409 cursor_invalidated`) rather than a `200`
 stream. Each durable event carries its id as the carrier position, so a carrier
 reconnect resumes after the last delivered event. On every daemon, opening or
-reconnecting the far stream rechecks continuity through the carrier's `/cursor`
-check (`409 cursor_invalidated`) and the log head (`409 replay_gap`). Updated
+reconnecting the far stream checks continuity through the carrier's `/cursor`
+check (`409 cursor_invalidated`); the explicit log-head check
+(`409 replay_gap`) runs on far-side reconnect only. Updated
 daemons also fence an uninterrupted live stream by that `continuity_id`, so a
 live event-log rebuild ends it with `cursor_invalidated`; older pre-change
 daemons have only the open/reconnect checks. The
