@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -80,10 +81,11 @@ class _Witness:
 
 
 def _boottime() -> float:
-    clock = getattr(time, "CLOCK_BOOTTIME", None)
-    if clock is None:
-        raise RuntimeError("Sleep-inclusive elapsed clock unavailable")
-    return time.clock_gettime(clock)
+    if sys.platform == "linux":
+        clock = getattr(time, "CLOCK_BOOTTIME", None)
+        if clock is not None:
+            return time.clock_gettime(clock)
+    raise RuntimeError("Sleep-inclusive elapsed clock unavailable")
 
 
 class CentralReadClient:

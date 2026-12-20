@@ -43,7 +43,9 @@ authoritative miss replaces the replica with a fence; a failed fence
 blocks offline issuance for that owner without blocking authorized
 online reads. An in-memory witness for the latest delivery and a
 sleep-inclusive clock are required, so offline reads fail closed after
-owner restart, clock rollback, or loss of the protected cache.
+owner restart, clock rollback, or loss of the protected cache. The default
+elapsed clock uses Linux boot time; without a qualified clock, reads remain
+online-only.
 
 The integration tests exercise the owner-to-broker contract using a
 synthetic machine and cache field, injected transport and clocks, and

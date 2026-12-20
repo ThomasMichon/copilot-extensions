@@ -120,7 +120,7 @@ def test_additive_preparation_and_primary_first_reads(protected: SimpleNamespace
 
 def test_central_read_backup_is_not_copied_to_machine_scope(protected: SimpleNamespace) -> None:
     backup = ProtectedBackup(protected.open)
-    record = {"reply": {"value": "synthetic-owner-only"}}
+    record: dict[str, object] = {"reply": {"value": "synthetic-owner-only"}}
     backup.replace("scope", record)
     prepare(protected)
     assert COLLECTION not in cache_machine.read_store(protected.open())
