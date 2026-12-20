@@ -153,6 +153,42 @@ def test_orphaned_extension_cannot_replace_the_current_native_identity() -> None
     assert row["control"] == "unavailable"
 
 
+@pytest.mark.parametrize(
+    ("lock_live", "live_ids", "expected_live", "expected_status"),
+    [
+        (False, [], False, "dormant"),
+        (None, [], None, "retained"),
+        (True, ["native-a"], True, "running"),
+    ],
+)
+def test_worktrees_only_holder_projection_respects_stale_unknown_and_live_locks(
+    lock_live: bool | None,
+    live_ids: list[str],
+    expected_live: bool | None,
+    expected_status: str,
+) -> None:
+    """Worktrees-only rows whose stale Windows lock was rejected as dead must not be
+    counted as live in Bridge inventory, while unknown stays distinct from dead."""
+    item = workspace(live=None)
+    item["worktree"]["last_session_id"] = "native-a"
+    item["worktree"]["session_bound_live"] = None
+    item["worktree"]["session_lock_live"] = lock_live
+    if live_ids:
+        item["worktree"]["live_session_ids"] = live_ids
+    else:
+        item["worktree"].pop("live_session_ids", None)
+    if lock_live is False:
+        item["worktree"]["session_lock_stale"] = True
+        item["worktree"]["stale_lock_pids"] = [4242]
+    report = project_bridges([item], sources(), project="demo")
+    (row,) = report["bridges"]
+    assert row["sources"] == ["worktrees"]
+    assert row["live"] is expected_live
+    assert row["status"] == expected_status
+    live_count = sum(1 for entry in report["bridges"] if entry.get("live") is True)
+    assert live_count == (1 if expected_live is True else 0)
+
+
 def test_native_owner_head_joins_a_registration_without_reconstructing_its_machine() -> None:
     from agent_bridge.bridge_inventory import select_bridge
 

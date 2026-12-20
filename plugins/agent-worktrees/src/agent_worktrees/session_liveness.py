@@ -12,9 +12,11 @@ import errno
 import logging
 import os
 import platform
+import shlex
 import stat
+import sys
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from . import locks, sessions
@@ -24,6 +26,15 @@ NATIVE_BINDING_PROOF = "inuse-hold-v1"
 _MAX_BINDING_DESCRIPTORS = 1024
 
 _ERROR_INVALID_PARAMETER = 87  # OpenProcess on a PID that doesn't exist
+_WINDOWS_EPOCH_DIFF_100NS = 116444736000000000
+_LOCK_BIRTH_TOLERANCE_SECONDS = 5.0
+_WINDOWS_CLI_EXES = frozenset({"copilot.exe", "copilot"})
+_WINDOWS_NODE_EXES = frozenset({"node.exe", "node", "nodejs.exe", "nodejs"})
+_ELECTRON_SUBPROCESS_FLAGS = frozenset({
+    "--type=renderer",
+    "--type=gpu-process",
+    "--type=utility",
+})
 
 
 def _darwin_copilot_pid_state(pid: int) -> bool | None:
@@ -79,9 +90,162 @@ def _darwin_copilot_pid_state(pid: int) -> bool | None:
     return resolved.split("/")[-3:] == ["@github", "copilot", "npm-loader.js"]
 
 
-def copilot_pid_state(pid: int) -> bool | None:
-    """True: a Copilot process holds ``pid``; False: provably not (no such
-    process, or another program reused the PID); None: can't tell here."""
+def _windows_process_cmdline(pid: int) -> str | None:
+    """Read a Windows process command line lazily without importing WinDLL on POSIX."""
+    if sys.platform != "win32":
+        return None
+    from . import windows_process_census
+
+    return windows_process_census.command_line(pid)
+
+
+def _split_windows_cmdline(cmdline: str) -> list[str]:
+    text = cmdline.strip()
+    if not text:
+        return []
+    try:
+        raw_tokens = shlex.split(text, posix=False)
+    except ValueError:
+        raw_tokens = text.split()
+    tokens: list[str] = []
+    for token in raw_tokens:
+        if len(token) >= 2 and token[0] == token[-1] and token[0] in {'"', "'"}:
+            token = token[1:-1]
+        if token:
+            tokens.append(token)
+    return tokens
+
+
+def _windows_image_is_copilot_cli(image_path: str, pid: int) -> bool | None:
+    """Verify a Windows executable is Copilot CLI, never Copilot Desktop or a foreign app."""
+    normalized = image_path.replace("\\", "/")
+    exe_name = normalized.rsplit("/", 1)[-1].casefold()
+    lower_path = normalized.casefold()
+    if exe_name in _WINDOWS_CLI_EXES:
+        if "/microsoft/copilot/" in lower_path or "/windowsapps/microsoft.copilot" in lower_path:
+            return False
+        cmdline = _windows_process_cmdline(pid)
+        if cmdline:
+            flag_tokens = {tok.casefold() for tok in _split_windows_cmdline(cmdline)}
+            if flag_tokens & _ELECTRON_SUBPROCESS_FLAGS:
+                return False
+        return True
+    if exe_name in _WINDOWS_NODE_EXES:
+        cmdline = _windows_process_cmdline(pid)
+        if not cmdline:
+            return None
+        tokens = _split_windows_cmdline(cmdline)
+        if len(tokens) < 2 or not tokens[1] or tokens[1].startswith("-"):
+            return None
+        script = tokens[1]
+        is_abs = (
+            (len(script) >= 3 and script[1] == ":" and script[2] in {"\\", "/"})
+            or script.startswith(("\\\\", "//"))
+        )
+        if not is_abs:
+            return None
+        entry_parts = [p for p in script.replace("\\", "/").casefold().split("/") if p]
+        if entry_parts[-3:] == ["@github", "copilot", "npm-loader.js"]:
+            return True
+        try:
+            resolved = os.path.realpath(script)
+        except (OSError, ValueError):
+            return False
+        res_parts = [p for p in resolved.replace("\\", "/").casefold().split("/") if p]
+        return res_parts[-3:] == ["@github", "copilot", "npm-loader.js"]
+    return False
+
+
+def _windows_handle_creation_filetime(
+    kernel32: Any, handle: Any, pid: int,
+) -> tuple[bool, int | None]:
+    """Return ``(probe_supported, filetime_100ns)`` for an already-open Windows handle."""
+    import ctypes
+    from ctypes import wintypes
+
+    get_times = getattr(kernel32, "GetProcessTimes", None)
+    if get_times is not None:
+        created = wintypes.FILETIME()
+        exited = wintypes.FILETIME()
+        kernel = wintypes.FILETIME()
+        user = wintypes.FILETIME()
+        try:
+            get_times.argtypes = [
+                wintypes.HANDLE,
+                ctypes.POINTER(wintypes.FILETIME),
+                ctypes.POINTER(wintypes.FILETIME),
+                ctypes.POINTER(wintypes.FILETIME),
+                ctypes.POINTER(wintypes.FILETIME),
+            ]
+            get_times.restype = wintypes.BOOL
+        except AttributeError:
+            pass
+        if not get_times(
+            handle,
+            ctypes.byref(created),
+            ctypes.byref(exited),
+            ctypes.byref(kernel),
+            ctypes.byref(user),
+        ):
+            return True, None
+        filetime = (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
+        return (True, filetime if filetime > 0 else None)
+    raw_start = locks.process_start_time(pid)
+    if isinstance(raw_start, str) and raw_start.isdigit():
+        return True, int(raw_start)
+    return False, None
+
+
+def _windows_birth_matches(
+    kernel32: Any,
+    handle: Any,
+    pid: int,
+    *,
+    lock_path: Path | None = None,
+    expected_birth: str | int | None = None,
+) -> bool | None:
+    """Confirm the live Windows process birth does not contradict original lock/session identity."""
+    if expected_birth is None and lock_path is None:
+        return True
+    supported, filetime = _windows_handle_creation_filetime(kernel32, handle, pid)
+    if expected_birth is not None:
+        expected_str = str(expected_birth)
+        if filetime is None:
+            if supported:
+                return None
+            current = locks.process_start_time(pid)
+            if current is None:
+                return None
+            if str(current) != expected_str:
+                return False
+        elif str(filetime) != expected_str:
+            return False
+    if lock_path is not None:
+        try:
+            lock_stat = lock_path.stat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return None
+        if filetime is None:
+            return None if supported else True
+        if filetime < _WINDOWS_EPOCH_DIFF_100NS:
+            return None
+        proc_created_s = (filetime - _WINDOWS_EPOCH_DIFF_100NS) / 10_000_000.0
+        if proc_created_s > lock_stat.st_mtime + _LOCK_BIRTH_TOLERANCE_SECONDS:
+            return False
+    return True
+
+
+def copilot_pid_state(
+    pid: int,
+    *,
+    lock_path: Path | None = None,
+    expected_birth: str | int | None = None,
+) -> bool | None:
+    """True: a matching Copilot CLI process holds ``pid``; False: provably not
+    (no such process, another program/Desktop app reused the PID, or process
+    birth postdates/contradicts original identity); None: can't tell here."""
     if platform.system() == "Windows":
         import ctypes
         from ctypes import wintypes
@@ -103,7 +267,12 @@ def copilot_pid_state(pid: int) -> bool | None:
             size = wintypes.DWORD(len(buf))
             if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
                 return None
-            return "copilot" in Path(buf.value).name.lower()
+            image_ok = _windows_image_is_copilot_cli(buf.value, pid)
+            if image_ok is not True:
+                return image_ok
+            return _windows_birth_matches(
+                kernel32, handle, pid, lock_path=lock_path, expected_birth=expected_birth,
+            )
         finally:
             kernel32.CloseHandle(handle)
     if platform.system() == "Darwin":
@@ -125,8 +294,27 @@ def copilot_pid_state(pid: int) -> bool | None:
     return None
 
 
-def session_liveness(session_id: str | None) -> Liveness:
-    """``live`` when a Copilot holds one of the session's ``inuse.<pid>.lock``
+_DEFAULT_COPILOT_PID_STATE = copilot_pid_state
+
+
+def lock_pid_state(
+    pid: int,
+    *,
+    lock_path: Path | None = None,
+    expected_birth: str | int | None = None,
+) -> bool | None:
+    """Invoke ``copilot_pid_state`` with lock/birth context while preserving 1-arg test patches."""
+    if copilot_pid_state is _DEFAULT_COPILOT_PID_STATE:
+        return copilot_pid_state(pid, lock_path=lock_path, expected_birth=expected_birth)
+    return copilot_pid_state(pid)
+
+
+def session_liveness(
+    session_id: str | None,
+    *,
+    expected_births: dict[int, str | int] | None = None,
+) -> Liveness:
+    """``live`` when a Copilot CLI holds one of the session's ``inuse.<pid>.lock``
     files, ``dead`` when its conversation is on this machine and every lock
     is provably stale (or there are none), else ``unknown``."""
     if not session_id:
@@ -138,18 +326,21 @@ def session_liveness(session_id: str | None) -> Liveness:
         # scandir, not glob: glob can swallow an unreadable directory and
         # return nothing, which would read as "no live lock".
         with os.scandir(sdir) as entries:
-            locks = [Path(e.path) for e in entries
-                     if e.name.startswith("inuse.") and e.name.endswith(".lock")]
+            lock_files = [
+                Path(e.path) for e in entries
+                if e.name.startswith("inuse.") and e.name.endswith(".lock")
+            ]
     except OSError:
         return "unknown"
     unknown = False
-    for lock in locks:
+    for lock in lock_files:
         try:
             pid = int(lock.stem.split(".")[1])
         except (IndexError, ValueError):
             unknown = True
             continue
-        state = copilot_pid_state(pid)
+        birth = expected_births.get(pid) if expected_births else None
+        state = lock_pid_state(pid, lock_path=lock, expected_birth=birth)
         if state is True:
             return "live"
         if state is None:
