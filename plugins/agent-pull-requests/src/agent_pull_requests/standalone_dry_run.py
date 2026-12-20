@@ -249,6 +249,8 @@ def execute_merge_dry_run(
     ).lower()
     checks_head = str(checks_payload.get("head_sha") or "").strip()
     mergeable = str(pr_status.get("mergeable") or "")
+    unmet_policies: list[dict[str, str]] = []
+    policies_checked = False
     if eligible and immediate_merge:
         if checks_head and head_sha and checks_head.casefold() != head_sha.casefold():
             eligible = False
@@ -267,6 +269,27 @@ def execute_merge_dry_run(
         elif checks_state in {"pending", "in_progress", "queued", "expected"}:
             eligible = False
             ineligible_reason = f"checks are still pending ({checks_state})"
+        else:
+            policy_reader = getattr(driver, "get_policy_evaluations", None)
+            if callable(policy_reader):
+                pol = policy_reader(
+                    repo,
+                    number,
+                    project_id=str(pr_status.get("projectId") or ""),
+                    config=config,
+                    token=resolved_tok,
+                )
+                policies_checked = True
+                raw_unmet = pol.get("blocking_unmet") if isinstance(pol, dict) else None
+                if isinstance(raw_unmet, list) and raw_unmet:
+                    unmet_policies = [
+                        {"name": str(item.get("name") or "policy"), "status": str(item.get("status") or "unknown")}
+                        for item in raw_unmet
+                        if isinstance(item, dict)
+                    ]
+                    detail = ", ".join(f"{p['name']} ({p['status']})" for p in unmet_policies)
+                    eligible = False
+                    ineligible_reason = f"blocking branch policy unsatisfied: {detail}"
     merge_mode = (
         "consent"
         if (eff_label or explicit_consent)
@@ -288,6 +311,10 @@ def execute_merge_dry_run(
         "head_sha": head_sha,
         "eligible": eligible,
     }
+    if policies_checked:
+        prerequisites["blocking_policies_ok"] = len(unmet_policies) == 0
+        if unmet_policies:
+            prerequisites["unmet_blocking_policies"] = unmet_policies
     if not eligible:
         prerequisites["reason"] = ineligible_reason
         emit_dry_run_error(

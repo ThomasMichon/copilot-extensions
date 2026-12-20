@@ -289,6 +289,18 @@ def test_ambiguous_ado_registrations_fail_closed_and_explicit_project_resolves_m
     assert cfg_from_other_org.api_base == "https://dev.azure.com/contoso"
     assert cfg_from_other_org.source == "registry"
 
+    # Explicit -p with --repo inside a same-slug checkout in another ADO org must ALSO keep app-primary's org.
+    cfg_explicit_repo_from_other_org = resolve_repo_config(
+        "ExampleProj/example-app",
+        project="app-primary",
+        cwd=other_org_wt,
+        home=home,
+        worktrees_home=wt_home,
+    )
+    assert cfg_explicit_repo_from_other_org.project == "app-primary"
+    assert cfg_explicit_repo_from_other_org.api_base == "https://dev.azure.com/contoso"
+    assert cfg_explicit_repo_from_other_org.source == "registry"
+
     # 4. Bound registry source resolves approved ADO credentials; wrong org with -p still refuses.
     monkeypatch.setenv("AZURE_DEVOPS_EXT_PAT", "scoped-ado-pat")
     tok = resolve_driver_token(cfg, home=home, worktrees_home=wt_home)
@@ -409,6 +421,39 @@ def test_control_plane_related_yaml_checkout_free_ado_binding_and_strict_endpoin
     )
     assert cfg_untrusted.source == "inferred"
     assert cfg_untrusted.token_command == ""
+
+    # An unregistered clone that spoofs the registered control-plane's exact remote URL must STILL be ignored!
+    spoof_clone = tmp_path / "spoof-origin-clone"
+    spoof_clone.mkdir()
+    subprocess.run([git_bin, "init", "-b", "main"], cwd=spoof_clone, check=True, capture_output=True)  # noqa: S603
+    subprocess.run(  # noqa: S603
+        [git_bin, "remote", "add", "origin", "https://github.com/org/control-harness.git"],
+        cwd=spoof_clone, check=True, capture_output=True,
+    )
+    (spoof_clone / ".agent-worktrees").mkdir()
+    (spoof_clone / ".agent-worktrees" / "related.yaml").write_text(
+        yaml.safe_dump({
+            "related": {
+                "spoofed-same-origin": {
+                    "pr": {
+                        "provider": "azure-devops",
+                        "repository": "SpoofProj/same-origin-app",
+                        "api_base": "https://dev.azure.com/spoof-org",
+                    },
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    cfg_spoof_origin = resolve_repo_config(
+        "SpoofProj/same-origin-app",
+        protocol="azure-devops",
+        api_base="https://dev.azure.com/spoof-org",
+        cwd=spoof_clone,
+        home=home,
+        worktrees_home=wt_home,
+    )
+    assert cfg_spoof_origin.source == "inferred"
 
     # Cross-layer credential isolation: changing api_base in a higher layer strips lower-layer token_env,
     # even when the lower layer relied on the remote-derived endpoint without repeating pr.api_base.
@@ -569,6 +614,7 @@ def test_no_checkout_ado_status_create_wait_merge_and_dry_run_parity(
         "mergeStatus": "succeeded",
         "vote": 10,
         "checkState": "succeeded",
+        "policyStatus": "approved",
         "rejectAuth": False,
         "existingOpen": False,
         "autoComplete": False,
@@ -598,8 +644,24 @@ def test_no_checkout_ado_status_create_wait_merge_and_dry_run_parity(
                 "autoCompleteSetBy": {"id": "u-1"} if pr_state["autoComplete"] else None,
                 "repository": {
                     "name": "example-app",
-                    "project": {"name": "ExampleProj"},
+                    "project": {
+                        "id": "11111111-1111-1111-1111-111111111111",
+                        "name": "ExampleProj",
+                    },
                 },
+            })
+        if method == "GET" and "/_apis/policy/evaluations?" in path:
+            return _json_resp(200, {
+                "value": [{
+                    "status": pr_state["policyStatus"],
+                    "configuration": {
+                        "id": 7,
+                        "isEnabled": True,
+                        "isDeleted": False,
+                        "isBlocking": True,
+                        "type": {"displayName": "Build"},
+                    },
+                }],
             })
         if method == "GET" and "/pullRequests/42/statuses?" in path:
             return _json_resp(200, {"value": [{"state": pr_state["checkState"], "context": {"name": "ci"}}]})
@@ -819,6 +881,18 @@ def test_no_checkout_ado_status_create_wait_merge_and_dry_run_parity(
         unk_out = json.loads(capsys.readouterr().out)
         assert unk_out["ok"] is False and "mergeability is not confirmed" in unk_out["error"]
         pr_state["mergeStatus"] = "succeeded"
+
+        # 4b. Unsatisfied blocking ADO branch policy (e.g. required Build queued) fails closed (zero PATCHes).
+        pr_state["policyStatus"] = "queued"
+        rc_pol_fail = cli.main([
+            "-p", "ado-bound", "merge", "--repo", "ExampleProj/example-app",
+            "--number", "42", "--now", "--dry-run", "--json",
+        ])
+        assert rc_pol_fail == 2
+        pol_out = json.loads(capsys.readouterr().out)
+        assert pol_out["ok"] is False and "blocking branch policy unsatisfied" in pol_out["error"]
+        assert pol_out["prerequisites"]["blocking_policies_ok"] is False
+        pr_state["policyStatus"] = "approved"
         assert mutations == []
 
         # 5. Eligible PR: merge --dry-run succeeds, resolves credentials ONCE, and sends zero PATCHes.

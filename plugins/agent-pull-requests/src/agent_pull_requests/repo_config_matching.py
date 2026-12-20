@@ -234,33 +234,30 @@ def load_control_plane_related_pr(
         matching_projects.append((name, meta))
     if not matching_projects:
         return {}
-    if len(matching_projects) == 1:
-        cp_project = matching_projects[0][0]
-    else:
-        checkout_resolved = checkout.resolve()
-        checkout_git_common = _git_common_dir(checkout_resolved)
-        path_matched: list[str] = []
-        for name, meta in matching_projects:
-            proj_dir = rc._project_config_dir(name, home=home, worktrees_home=worktrees_home, mode=mode)
-            proj_cfg = rc._load_project_config(proj_dir) if proj_dir is not None else {}
-            machine_repo = rc._repo_override_block(proj_cfg, repo=checkout_slug, project_name=name)
-            anchor: Path | None = None
-            for raw_anchor in (machine_repo.get("anchor"), proj_cfg.get("anchor")):
-                if isinstance(raw_anchor, str) and raw_anchor.strip():
-                    anchor = Path(raw_anchor.strip()).expanduser()
-                    break
-            if anchor is None:
-                anchor = rc._platform_anchor_from_meta(meta, platform=platform)
-            if anchor is not None and anchor.is_dir():
-                anchor_resolved = anchor.resolve()
-                if checkout_resolved == anchor_resolved:
-                    path_matched.append(name)
-                    continue
-                if checkout_git_common is not None and _git_common_dir(anchor_resolved) == checkout_git_common:
-                    path_matched.append(name)
-        if len(path_matched) != 1:
-            return {}
-        cp_project = path_matched[0]
+    checkout_resolved = checkout.resolve()
+    checkout_git_common = _git_common_dir(checkout_resolved)
+    path_matched: list[str] = []
+    for name, meta in matching_projects:
+        proj_dir = rc._project_config_dir(name, home=home, worktrees_home=worktrees_home, mode=mode)
+        proj_cfg = rc._load_project_config(proj_dir) if proj_dir is not None else {}
+        machine_repo = rc._repo_override_block(proj_cfg, repo=checkout_slug, project_name=name)
+        anchor: Path | None = None
+        for raw_anchor in (machine_repo.get("anchor"), proj_cfg.get("anchor")):
+            if isinstance(raw_anchor, str) and raw_anchor.strip():
+                anchor = Path(raw_anchor.strip()).expanduser()
+                break
+        if anchor is None:
+            anchor = rc._platform_anchor_from_meta(meta, platform=platform)
+        if anchor is not None and anchor.is_dir():
+            anchor_resolved = anchor.resolve()
+            if checkout_resolved == anchor_resolved:
+                path_matched.append(name)
+                continue
+            if checkout_git_common is not None and _git_common_dir(anchor_resolved) == checkout_git_common:
+                path_matched.append(name)
+    if len(path_matched) != 1:
+        return {}
+    cp_project = path_matched[0]
     merged = _load_related_pr_from_root(checkout, load_yaml=rc._load_yaml)
     proj_dir = rc._project_config_dir(cp_project, home=home, worktrees_home=worktrees_home, mode=mode)
     proj_cfg = rc._load_project_config(proj_dir) if proj_dir is not None else {}

@@ -667,8 +667,11 @@ def resolve_repo_config(
     raw_repo = (repo or "").strip()
     project_proto: Protocol | None = None
     project_norm_api = ""
-    if not raw_repo and project:
-        raw_repo, raw_proj_proto, project_norm_api = _resolve_project_binding(
+    proj_slug = ""
+    raw_proj_proto: str | None = None
+    proj_api = ""
+    if project:
+        proj_slug, raw_proj_proto, proj_api = _resolve_project_binding(
             project,
             home=resolved_home,
             worktrees_home=wt_home,
@@ -677,7 +680,8 @@ def resolve_repo_config(
             platform=platform,
             related_pr_map=related_pr_map,
         )
-        project_proto = normalize_protocol(raw_proj_proto)
+    if not raw_repo and project:
+        raw_repo = proj_slug
         if not raw_repo:
             raise ValueError(
                 f"cannot resolve repository for project {project!r}; "
@@ -694,6 +698,9 @@ def resolve_repo_config(
         raise ValueError(
             f"cannot resolve repository slug ({effective_repo!r}); pass --repo owner/name"
         )
+    if project and proj_slug and proj_slug.casefold() == effective_repo.casefold():
+        project_proto = normalize_protocol(raw_proj_proto)
+        project_norm_api = proj_api
 
     checkout_norm_api = _validate_api_base(checkout_api) if checkout_api else ""
     checkout_matches_target = bool(
