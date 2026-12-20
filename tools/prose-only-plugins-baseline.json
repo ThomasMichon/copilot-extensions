@@ -36,12 +36,6 @@
   "plugins/agent-worktrees/scripts/_runtime_admission/libs/zdd/src": "src",
   "plugins/agent-worktrees/scripts/_runtime_admission/worktree-manager/src": "src",
   "plugins/agent-worktrees/src": "src",
-  "plugins/customizing-copilot/libs/dropin-registry/pyproject.toml": "pyproject",
-  "plugins/customizing-copilot/libs/dropin-registry/src": "src",
   "plugins/customizing-copilot/libs/plugin-activation/pyproject.toml": "pyproject",
-  "plugins/customizing-copilot/libs/plugin-activation/src": "src",
-  "plugins/customizing-copilot/libs/plugin-resolve/pyproject.toml": "pyproject",
-  "plugins/customizing-copilot/libs/plugin-resolve/src": "src",
-  "plugins/customizing-copilot/libs/single-instance-lease/pyproject.toml": "pyproject",
-  "plugins/customizing-copilot/libs/single-instance-lease/src": "src"
+  "plugins/customizing-copilot/libs/plugin-activation/src": "src"
 }

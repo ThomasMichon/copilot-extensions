@@ -675,9 +675,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     t_sync.set_defaults(func=_cmd_tenants_sync)
 
+    from agent_logger.analytics_cli import register_analytics
     from agent_logger.cli_convergence import augment_logger_parser
     from agent_logger.usage_cli import register_usage
 
+    register_analytics(sub)
     register_usage(sub)
     augment_logger_parser(sub)
     return parser

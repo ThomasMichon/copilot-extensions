@@ -430,6 +430,10 @@ def run_sync(
                 if reclaimed:
                     print(f"session-sync: reconciled {reclaimed} hub session(s)")
 
+        from agent_logger.sync.analytics_hook import run_post_push_analytics
+
+        run_post_push_analytics(cfg, target, source, machine, include, verbose=verbose)
+
         notify = cfg.sync_notify
         if notify["url"]:
             sent = post_notify(
