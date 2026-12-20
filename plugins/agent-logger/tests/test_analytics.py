@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -26,7 +27,7 @@ from agent_logger.config import load_config
 from agent_logger.sync.engine import run_sync
 
 
-def _write_jsonl(path: Path, events: list[dict]) -> None:
+def _write_jsonl(path: Path, events: list[dict[str, Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8") as fh:
         for ev in events:
@@ -36,10 +37,10 @@ def _write_jsonl(path: Path, events: list[dict]) -> None:
 def _make_session(
     state_root: Path,
     session_id: str,
-    events: list[dict],
+    events: list[dict[str, Any]],
     *,
     workspace: dict[str, str] | None = None,
-    origin: dict | None = None,
+    origin: dict[str, Any] | None = None,
 ) -> Path:
     sdir = state_root / session_id
     sdir.mkdir(parents=True, exist_ok=True)
@@ -85,7 +86,7 @@ def _rich_events(
     tool_tokens: int = 18000,
     avail_tools: int = 48,
     first_input: int = 60000,
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     return [
         {
             "type": "session.start",

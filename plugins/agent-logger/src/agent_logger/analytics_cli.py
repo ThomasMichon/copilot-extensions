@@ -6,8 +6,9 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
-from agent_logger.analytics import analyze_session, load_rate_card
+from agent_logger.analytics import RateCard, analyze_session, load_rate_card
 from agent_logger.analytics_daily import (
     build_report,
     compile_daily_analytics,
@@ -17,7 +18,7 @@ from agent_logger.config import load_config
 from agent_logger.segmenter.collate import resolve_session_dir
 
 
-def _load_optional_rate_card(path_str: str | None):
+def _load_optional_rate_card(path_str: str | None) -> RateCard | None:
     if not path_str:
         return None
     return load_rate_card(Path(path_str).expanduser())
@@ -109,7 +110,7 @@ def _cmd_analytics_report(args: argparse.Namespace) -> int:
     return 0
 
 
-def register_analytics(subparsers: argparse._SubParsersAction) -> None:
+def register_analytics(subparsers: argparse._SubParsersAction[Any]) -> None:
     """Register ``agent-logger analytics {session,daily,report}``."""
     p_analytics = subparsers.add_parser(
         "analytics",

@@ -136,7 +136,10 @@ def _load_cache(cache_path: Path, *, tz_name: str) -> dict[str, dict[str, Any]]:
         or not isinstance(data.get("entries"), dict)
     ):
         return {}
-    return data["entries"]
+    entries = data.get("entries")
+    if not isinstance(entries, dict):
+        return {}
+    return {str(k): v for k, v in entries.items() if isinstance(v, dict)}
 
 
 def _save_cache(

@@ -16,7 +16,7 @@ import math
 import re
 import statistics
 from collections import Counter, defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -692,7 +692,7 @@ def _iter_events_lines(
         base_opener = live_segment_opener(ref.path)
 
         @contextmanager
-        def _bounded_opener(name: str):
+        def _bounded_opener(name: str) -> Iterator[Iterable[str] | None]:
             if name != HEAD_SEGMENT:
                 seg_path = ref.path / name
                 try:
