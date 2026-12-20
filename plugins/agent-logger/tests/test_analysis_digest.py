@@ -379,12 +379,14 @@ def test_analysis_profile_turn_stream_and_sidecar_complete_coverage(tmp_path: Pa
     assert analytics["tools"]["powershell"] == {
         "calls": 2,
         "failures": 2,
+        "measured_duration_calls": 2,
         "total_duration_ms": 1250,  # 450 + 800
         "max_duration_ms": 800,
     }
     assert analytics["tools"]["edit"] == {
         "calls": 3,
         "failures": 2,
+        "measured_duration_calls": 3,
         "total_duration_ms": 255,  # 55 + 120 + 80
         "max_duration_ms": 120,
     }
@@ -726,7 +728,10 @@ def test_collate_cli_and_nas_analysis_profile_do_not_clobber_log(
 
 def test_secret_redaction_in_analysis_args_error_and_sidecar(tmp_path: Path) -> None:
     fake_tok = "ghp_" + "A" * 36
+    boundary_tok = "ghp_" + "B" * 36
     fake_pw = "supersecret99"
+    # Place boundary_tok across the 200-char command truncation boundary.
+    padded_cmd = "x" * 185 + boundary_tok + " tail"
     events = [
         {"type": "user.message", "timestamp": _ts("00:01:00"), "data": {"content": "run"}},
         {
@@ -738,6 +743,11 @@ def test_secret_redaction_in_analysis_args_error_and_sidecar(tmp_path: Path) -> 
                         "name": "powershell",
                         "toolCallId": "c1",
                         "arguments": {"command": f"curl -H {fake_tok} --data password={fake_pw}"},
+                    },
+                    {
+                        "name": "powershell",
+                        "toolCallId": "c2",
+                        "arguments": {"command": padded_cmd},
                     },
                 ],
             },
@@ -752,14 +762,20 @@ def test_secret_redaction_in_analysis_args_error_and_sidecar(tmp_path: Path) -> 
                 "error": {"message": f"bad token {fake_tok}"},
             },
         },
+        {
+            "type": "tool.execution_complete",
+            "timestamp": _ts("00:01:03"),
+            "data": {"toolCallId": "c2", "success": False, "result": "failed"},
+        },
     ]
     session_dir = _write_session(tmp_path / "sess", events)
     out = tmp_path / "out"
     digest.build_session_digest(session_dir, out, profile="analysis")
     sidecar_text = (out / "00-analytics.json").read_text(encoding="utf-8")
     turns_text = (out / "01-turns.md").read_text(encoding="utf-8")
-    assert fake_tok not in sidecar_text and fake_pw not in sidecar_text
-    assert fake_tok not in turns_text and fake_pw not in turns_text
+    for leak in (fake_tok, fake_pw, boundary_tok, "ghp_BBBB"):
+        assert leak not in sidecar_text
+        assert leak not in turns_text
 
 
 def test_parallel_tool_completion_order_matches_markdown_and_sidecar(tmp_path: Path) -> None:
@@ -886,16 +902,66 @@ def test_bounded_analytics_retention_and_parse_events_analysis_meta(tmp_path: Pa
     assert res.analytics["truncation"]["omitted"]["turns"] == 2
     assert res.analytics["truncation"]["omitted"]["failed_tools"] == 2
 
-    # parse_events(profile="analysis") -> write_segments preserves pre-turn turn=0 markers and wall_ms.
+    # parse_events(profile="analysis") -> write_segments & format_digest preserve
+    # pre-turn turn=0 markers and wall_ms even without explicit meta_source.
     parsed = collate.parse_events(session_dir, None, 200, profile="analysis")
     assert "analysis_meta" in parsed
+    ws = digest.read_workspace(session_dir)
     out_from_parsed = tmp_path / "from_parsed"
-    digest.write_segments(
-        digest.read_workspace(session_dir), parsed["session_start"], [], parsed["turns"], [],
-        None, out_from_parsed, 80_000, 200, profile="analysis", meta_source=parsed,
-    )
+    digest.write_segments(ws, parsed["session_start"], [], parsed["turns"], [], None, out_from_parsed, 80_000, 200, profile="analysis")
     sidecar = json.loads((out_from_parsed / "00-analytics.json").read_text(encoding="utf-8"))
     assert sidecar["summary"]["instruction_updates"] == 1
     assert sidecar["instruction_updates"][0]["turn"] == 0
-    assert sidecar["summary"]["wall_ms"] == 240_000  # 00:00:00 -> 00:04:00
+    assert sidecar["summary"]["wall_ms"] == 240_000
+    rendered = digest.format_digest(ws, parsed["session_start"], [], parsed["turns"], [], None, 100_000, profile="analysis")
+    assert "- **Instruction updates:** 1" in rendered
+
+
+def test_cross_turn_usage_dedup_subagent_counts_tool_coverage_and_anon_compaction(tmp_path: Path) -> None:
+    events = [
+        # Pre-turn anonymous compaction start paired with Turn 1 anonymous complete
+        {"type": "session.compaction_start", "timestamp": _ts("00:00:05"), "data": {}},
+        {"type": "user.message", "timestamp": _ts("00:01:00"), "data": {"content": "t1"}},
+        {"type": "session.compaction_complete", "timestamp": _ts("00:01:01"), "data": {"success": True}},
+        {
+            "type": "assistant.message", "timestamp": _ts("00:01:02"),
+            "data": {"toolRequests": [
+                {"name": "view", "toolCallId": "v1", "arguments": {"path": "/a"}},
+                {"name": "view", "toolCallId": "v2", "arguments": {"path": "/b"}},
+            ]},
+        },
+        {"type": "tool.execution_complete", "timestamp": _ts("00:01:03"), "data": {"toolCallId": "v1", "success": True, "durationMs": 100, "result": "ok"}},
+        {"type": "tool.execution_complete", "timestamp": _ts("00:01:04"), "data": {"toolCallId": "v2", "success": True, "result": "ok"}},
+        {"type": "assistant.usage", "timestamp": _ts("00:01:05"), "data": {"apiCallId": "cross-1", "model": "m1", "inputTokens": 100}},
+        {"type": "subagent.started", "timestamp": _ts("00:01:06"), "data": {"toolCallId": "sa-1", "agentName": "explore"}},
+        {"type": "subagent.completed", "timestamp": _ts("00:01:07"), "data": {"toolCallId": "sa-1", "agentName": "explore"}},
+        {"type": "subagent.started", "timestamp": _ts("00:01:08"), "data": {"toolCallId": "sa-2", "agentName": "explore"}},
+        {"type": "subagent.completed", "timestamp": _ts("00:01:09"), "data": {"toolCallId": "sa-2", "agentName": "explore"}},
+        # Turn 2: delayed complementary usage for cross-1 + second call with only cacheReadTokens (unpaired)
+        {"type": "user.message", "timestamp": _ts("00:02:00"), "data": {"content": "t2"}},
+        {"type": "session.usage_record", "timestamp": _ts("00:02:01"), "data": {"usage": {"apiCallId": "cross-1", "duration": 400, "copilotUsage": {"totalNanoAiu": 777}}}},
+        {"type": "assistant.usage", "timestamp": _ts("00:02:02"), "data": {"apiCallId": "call-2", "model": "m1", "cacheReadTokens": 50}},
+    ]
+    session_dir = _write_session(tmp_path / "sess", events)
+    out = tmp_path / "out"
+    res = digest.build_session_digest(session_dir, out, profile="analysis", max_analytics_items=1)
+    assert res.analytics is not None
+    s = res.analytics["summary"]
+    # Pre-turn anonymous start paired with Turn 1 anonymous complete -> 1 completed, 0 pending
+    assert (s["compactions"], s["compactions_completed"], s["compactions_pending"]) == (1, 1, 0)
+    # Cross-turn duplicate call-1 merged (2 total calls, not 3), Turn 2 has only call-2 (1 call)
+    assert s["api_calls"] == 2 and s["api_ms"] == 400 and s["nano_aiu"] == 777
+    assert res.analytics["models"]["m1"]["nano_aiu"] == 777
+    # Unpaired inputTokens (call 1) + cacheReadTokens (call 2) must leave cache_hit_ratio None
+    assert s["cache_hit_ratio"] is None
+    # Mixed timed/untimed tools report partial coverage in JSON and Markdown
+    assert s["measured_tool_duration_calls"] == 1 and res.analytics["tools"]["view"]["measured_duration_calls"] == 1
+    assert "Total tool duration:** 100ms (partial 1/2)" in (out / "00-context.md").read_text(encoding="utf-8")
+    # Subagent lineage count is independent of detail retention (both segmented cap=1 and stdout max_items=0)
+    assert s["subagent_count"] == 2
+    assert res.analytics["truncation"]["omitted"]["subagents"] == 1
+    stdout_md = digest.render_session_digest(session_dir, profile="analysis")
+    assert "- **Subagents:** 2" in stdout_md
+    assert "Total tool duration:** 100ms (partial 1/2)" in stdout_md
+
 

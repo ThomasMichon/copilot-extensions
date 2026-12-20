@@ -100,15 +100,10 @@ def read_checkpoints(session_dir: Path) -> list[dict[str, str]]:
         return []
     results = []
     for f in sorted(cp_dir.iterdir()):
-        if f.name == "index.md" or not f.suffix == ".md":
+        if f.name == "index.md" or f.suffix != ".md":
             continue
-        try:
-            results.append({
-                "filename": f.name,
-                "content": f.read_text(encoding="utf-8"),
-            })
-        except Exception:
-            pass
+        with contextlib.suppress(Exception):
+            results.append({"filename": f.name, "content": f.read_text(encoding="utf-8")})
     return results
 
 
@@ -117,12 +112,11 @@ def read_rewind_index(session_dir: Path) -> list[dict[str, Any]]:
     idx_file = session_dir / "rewind-snapshots" / "index.json"
     if not idx_file.exists():
         return []
-    try:
+    with contextlib.suppress(Exception):
         data = json.loads(idx_file.read_text(encoding="utf-8"))
         snapshots: list[dict[str, Any]] = data.get("snapshots", [])
         return snapshots
-    except Exception:
-        return []
+    return []
 
 
 # ---------------------------------------------------------------------------
@@ -130,40 +124,30 @@ def read_rewind_index(session_dir: Path) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 def format_metadata(
-    workspace: dict[str, str],
-    session_start: dict[str, Any],
-    cutoff_time: str | None,
-    since_time: str | None = None,
-    *,
+    workspace: dict[str, str], session_start: dict[str, Any],
+    cutoff_time: str | None, since_time: str | None = None, *,
     profile: str = DEFAULT_PROFILE,
 ) -> list[str]:
     """Render the metadata block as lines."""
     validate_profile(profile)
-    parts: list[str] = []
     sid = session_start.get("session_id") or workspace.get("id", "unknown")
-    parts.append("# Session Digest\n")
-    parts.append("## Metadata\n")
-    parts.append(f"- **Session ID:** `{sid}`")
+    parts = ["# Session Digest\n", "## Metadata\n", f"- **Session ID:** `{sid}`"]
     if profile != DEFAULT_PROFILE:
         parts.append(f"- **Profile:** {profile}")
-    _start = fmt_ts(session_start.get("start_time") or workspace.get("created_at"))
-    parts.append(f"- **Session start:** {_start}")
+    parts.append(f"- **Session start:** {fmt_ts(session_start.get('start_time') or workspace.get('created_at'))}")
     if since_time:
         parts.append(f"- **Digest since:** {fmt_ts(since_time)}")
     if cutoff_time:
         parts.append(f"- **Digest cutoff:** {fmt_ts(cutoff_time)}")
-    _branch = session_start.get("branch") or workspace.get("branch", "unknown")
-    parts.append(f"- **Branch:** {_branch}")
-    _cwd = session_start.get("cwd") or workspace.get("cwd", "unknown")
-    parts.append(f"- **Working dir:** {_cwd}")
-    head = session_start.get("head_commit", "")
-    if head:
+    parts.extend((
+        f"- **Branch:** {session_start.get('branch') or workspace.get('branch', 'unknown')}",
+        f"- **Working dir:** {session_start.get('cwd') or workspace.get('cwd', 'unknown')}",
+    ))
+    if head := session_start.get("head_commit", ""):
         parts.append(f"- **Head commit:** `{head[:12]}`")
-    summary = workspace.get("summary", "")
-    if summary:
+    if summary := workspace.get("summary", ""):
         parts.append(f"- **Auto-summary:** {summary}")
-    cli_ver = session_start.get("version", "")
-    if cli_ver:
+    if cli_ver := session_start.get("version", ""):
         parts.append(f"- **CLI version:** {cli_ver}")
     parts.append("")
     return parts
@@ -173,14 +157,13 @@ def format_checkpoints(checkpoints: list[dict[str, str]]) -> list[str]:
     """Render checkpoints as lines."""
     if not checkpoints:
         return []
-    parts: list[str] = []
-    parts.append("## Checkpoints (pre-compaction summaries)\n")
-    parts.append("These are curated summaries written by the CLI before context")
-    parts.append("compaction. They capture work done up to that point.\n")
+    parts = [
+        "## Checkpoints (pre-compaction summaries)\n",
+        "These are curated summaries written by the CLI before context",
+        "compaction. They capture work done up to that point.\n",
+    ]
     for i, cp in enumerate(checkpoints, 1):
-        parts.append(f"### Checkpoint {i}: {cp['filename']}\n")
-        parts.append(cp["content"])
-        parts.append("")
+        parts.extend((f"### Checkpoint {i}: {cp['filename']}\n", cp["content"], ""))
     return parts
 
 
@@ -196,9 +179,7 @@ class TurnStats:
         tool_calls = turn.get("tool_calls", [])
         self.turns += 1
         self.tool_calls += len(tool_calls)
-        self.failed_tool_calls += sum(
-            1 for tc in tool_calls if tc.get("success") is False
-        )
+        self.failed_tool_calls += sum(1 for tc in tool_calls if tc.get("success") is False)
 
     @classmethod
     def of(cls, turns: Iterable[dict[str, Any]]) -> TurnStats:
@@ -235,17 +216,18 @@ class AnalysisCollector:
         self._retry_streaks: list[dict[str, Any]] = []
         self._active_streak: dict[str, Any] | None = None
         self._subagents: dict[str, dict[str, Any]] = {}
+        self._seen_subagent_ids: set[str] = set()
         self._skills: list[dict[str, Any]] = []
         self._instruction_updates: list[dict[str, Any]] = []
         self._compactions: list[dict[str, Any]] = []
         self._context_clears: list[dict[str, Any]] = []
         self._omitted: dict[str, int] = {}
         self._subagent_seq = self._turn_total = self._total_tool_calls = self._failed_tool_calls = 0
-        self._streak_count = self._max_streak = self._subagent_total = 0
-        self._skill_total = self._instruction_total = self._clear_total = 0
+        self._measured_tool_calls = self._streak_count = self._max_streak = self._subagent_total = 0
+        self._skill_total = self._instruction_total = self._clear_total = self._compaction_seq = 0
         self._compaction_done_ids: set[str] = set()
         self._compaction_pending_ids: set[str] = set()
-        self._compaction_done_anon = self._compaction_pending_anon = 0
+        self._compaction_anon_events: list[tuple[int, int, bool]] = []
         self._tool_duration_ms: int | None = None
         self._first_turn_ts = self._last_turn_ts = ""
 
@@ -267,19 +249,43 @@ class AnalysisCollector:
                 self._models_order.append(model)
             _merge_usage_bucket(self._by_model.setdefault(model, _empty_usage_bucket()), bucket)
 
+    def _apply_late_usage_deltas(self, deltas: Iterable[dict[str, Any]] | None) -> None:
+        for delta in deltas or ():
+            buckets = [self._totals]
+            model = delta.get("model")
+            if model:
+                if model not in self._models_order:
+                    self._models_order.append(model)
+                buckets.append(self._by_model.setdefault(model, _empty_usage_bucket()))
+            for bucket in buckets:
+                bucket["conflicts"] += delta.get("_conflicts", 0)
+                for field in _USAGE_SUM_FIELDS:
+                    val = delta.get(field)
+                    if val is not None:
+                        bucket[field] = (bucket[field] or 0) + val
+                        bucket["measured_calls"][field] += 1
+
     def _record_subagent(self, entry: dict[str, Any], turn_index: int) -> None:
-        tc_id = entry.get("tool_call_id") or ""
-        if not tc_id:
+        raw_id = entry.get("tool_call_id") or ""
+        if raw_id:
+            tc_id = raw_id
+            is_new_lineage = tc_id not in self._seen_subagent_ids
+            if is_new_lineage:
+                self._seen_subagent_ids.add(tc_id)
+                self._subagent_total += 1
+        else:
             self._subagent_seq += 1
             tc_id = f"subagent-{self._subagent_seq}"
+            is_new_lineage = True
+            self._subagent_total += 1
         rec = self._subagents.get(tc_id)
         if rec is None:
-            self._subagent_total += 1
             if len(self._subagents) >= self._max_items:
-                self._omitted["subagents"] = self._omitted.get("subagents", 0) + 1
+                if is_new_lineage:
+                    self._omitted["subagents"] = self._omitted.get("subagents", 0) + 1
                 return
             rec = {
-                "tool_call_id": entry.get("tool_call_id") or "", "parent_tool_call_id": entry.get("parent_tool_call_id"),
+                "tool_call_id": raw_id, "parent_tool_call_id": entry.get("parent_tool_call_id"),
                 "agent_name": entry.get("agent_name") or "", "agent_display_name": entry.get("agent_display_name") or "",
                 "agent_type": entry.get("agent_type") or "", "model": entry.get("model"),
                 "execution_mode": entry.get("execution_mode"), "started_turn": None, "completed_turn": None,
@@ -330,18 +336,16 @@ class AnalysisCollector:
             is_start = mtype.endswith("_start")
             body["event"] = "start" if is_start else "complete"
             aid = body.get("attempt_id")
-            if is_start:
-                if aid:
+            if aid:
+                if is_start:
                     if aid not in self._compaction_done_ids:
                         self._compaction_pending_ids.add(aid)
                 else:
-                    self._compaction_pending_anon += 1
-            elif aid:
-                self._compaction_pending_ids.discard(aid)
-                self._compaction_done_ids.add(aid)
+                    self._compaction_pending_ids.discard(aid)
+                    self._compaction_done_ids.add(aid)
             else:
-                self._compaction_pending_anon = max(0, self._compaction_pending_anon - 1)
-                self._compaction_done_anon += 1
+                self._compaction_seq += 1
+                self._compaction_anon_events.append((turn_index, self._compaction_seq, is_start))
             self._append_bounded("compactions", self._compactions, body)
         elif mtype == "session.context_cleared":
             self._clear_total += 1
@@ -363,9 +367,11 @@ class AnalysisCollector:
         markers: Iterable[dict[str, Any]] | None = None,
         subagents: Iterable[dict[str, Any]] | None = None,
         usage: dict[str, Any] | None = None,
+        late_usage_adjustments: Iterable[dict[str, Any]] | None = None,
     ) -> None:
-        """Record events that occurred before Turn 1 (turn index 0)."""
+        """Record events that occurred before Turn 1 (turn index 0) and late usage deltas."""
         self._record_usage(usage)
+        self._apply_late_usage_deltas(late_usage_adjustments)
         for sub in subagents or ():
             self._record_subagent(sub, 0)
         for marker in markers or ():
@@ -382,18 +388,14 @@ class AnalysisCollector:
                 self._segments[-1]["end_turn"] = index
                 self._segments[-1]["turns"] += 1
             else:
-                self._segments.append({
-                    "file": segment_name, "start_turn": index, "end_turn": index, "turns": 1,
-                })
+                self._segments.append({"file": segment_name, "start_turn": index, "end_turn": index, "turns": 1})
 
         usage = turn.get("usage")
         self._record_usage(usage)
 
         turn_tool_dur: int | None = None
-        turn_failed = turn_max_streak = 0
+        turn_measured_tools = turn_failed = turn_max_streak = 0
         tool_calls = turn.get("tool_calls", [])
-        # Process completed tool calls in execution-completion order so streak
-        # analytics always match TurnStream's Markdown retry/recovery badges.
         ordered_tools = sorted(
             enumerate(tool_calls),
             key=lambda pair: (pair[1].get("completion_seq") is None, pair[1].get("completion_seq") or 0, pair[0]),
@@ -402,15 +404,18 @@ class AnalysisCollector:
             self._total_tool_calls += 1
             tname = tc.get("tool") or ""
             tstat = self._tools.setdefault(
-                tname, {"calls": 0, "failures": 0, "total_duration_ms": None, "max_duration_ms": None},
+                tname, {"calls": 0, "failures": 0, "measured_duration_calls": 0, "total_duration_ms": None, "max_duration_ms": None},
             )
             tstat["calls"] += 1
             dur = tc.get("duration_ms")
             if dur is not None:
+                tstat["measured_duration_calls"] += 1
                 tstat["total_duration_ms"] = (tstat["total_duration_ms"] or 0) + dur
                 tstat["max_duration_ms"] = dur if tstat["max_duration_ms"] is None else max(tstat["max_duration_ms"], dur)
                 self._tool_duration_ms = (self._tool_duration_ms or 0) + dur
+                self._measured_tool_calls += 1
                 turn_tool_dur = (turn_tool_dur or 0) + dur
+                turn_measured_tools += 1
 
             success = tc.get("success")
             if success is False:
@@ -462,6 +467,7 @@ class AnalysisCollector:
             "measured_calls": dict(usage["measured_calls"]) if usage else {f: 0 for f in _USAGE_SUM_FIELDS},
             "usage_conflicts": usage["conflicts"] if usage else 0,
             "tool_calls": len(tool_calls), "failed_tool_calls": turn_failed,
+            "measured_tool_duration_calls": turn_measured_tools,
             "tool_duration_ms": turn_tool_dur, "max_retry_streak": turn_max_streak,
             "subagents": len(subagents), "markers": marker_types,
         }
@@ -477,19 +483,28 @@ class AnalysisCollector:
     ) -> dict[str, Any]:
         self._flush_streak(recovered=False)
         start_time = session_start.get("start_time") or workspace.get("created_at") or ""
+        api_calls = self._totals["api_calls"]
         in_tok, cache_read = self._totals["input_tokens"], self._totals["cache_read_tokens"]
         measured = self._totals["measured_calls"]
         cache_hit_ratio = (
             round(cache_read / max(in_tok, cache_read), 4)
-            if (in_tok and in_tok > 0 and cache_read is not None and measured["cache_read_tokens"] == measured["input_tokens"])
+            if (api_calls > 0 and measured["input_tokens"] == api_calls and measured["cache_read_tokens"] == api_calls and in_tok and in_tok > 0 and cache_read is not None)
             else None
         )
         wall_start = first_timestamp or self._first_turn_ts or (start_time or None)
         wall_end = last_timestamp or self._last_turn_ts
         wall_ms = _duration_ms(wall_start, wall_end) if (wall_start and wall_end) else None
 
-        comp_done = len(self._compaction_done_ids) + self._compaction_done_anon
-        comp_pend = len(self._compaction_pending_ids) + self._compaction_pending_anon
+        # Pair anonymous compaction starts/completes in chronological turn order.
+        anon_done = anon_pend = 0
+        for _, _, is_start in sorted(self._compaction_anon_events):
+            if is_start:
+                anon_pend += 1
+            else:
+                anon_pend = max(0, anon_pend - 1)
+                anon_done += 1
+        comp_done = len(self._compaction_done_ids) + anon_done
+        comp_pend = len(self._compaction_pending_ids) + anon_pend
         subagents_out = [
             {**rec, "duration_ms": _duration_ms(rec["started_at"], rec["completed_at"])}
             if rec["duration_ms"] is None and rec["started_at"] and rec["completed_at"]
@@ -497,39 +512,28 @@ class AnalysisCollector:
             for rec in self._subagents.values()
         ]
         return {
-            "schema": ANALYTICS_SCHEMA, "schema_version": ANALYTICS_SCHEMA_VERSION,
-            "profile": "analysis",
+            "schema": ANALYTICS_SCHEMA, "schema_version": ANALYTICS_SCHEMA_VERSION, "profile": "analysis",
             "session_id": session_start.get("session_id") or workspace.get("id", "unknown"),
             "start_time": start_time, "since": since_time, "cutoff": cutoff_time,
             "branch": session_start.get("branch") or workspace.get("branch", "unknown"),
             "cwd": session_start.get("cwd") or workspace.get("cwd", "unknown"),
             "cli_version": session_start.get("version", ""),
-            "truncation": {
-                "max_items": self._max_items,
-                "truncated": bool(self._omitted),
-                "omitted": dict(self._omitted),
-            },
+            "truncation": {"max_items": self._max_items, "truncated": bool(self._omitted), "omitted": dict(self._omitted)},
             "summary": {
-                "turns": self._turn_total, "api_calls": self._totals["api_calls"],
-                "models": list(self._models_order),
+                "turns": self._turn_total, "api_calls": api_calls, "models": list(self._models_order),
                 **{f: self._totals[f] for f in _USAGE_SUM_FIELDS},
-                "measured_calls": dict(measured),
-                "usage_conflicts": self._totals["conflicts"],
+                "measured_calls": dict(measured), "usage_conflicts": self._totals["conflicts"],
                 "cache_hit_ratio": cache_hit_ratio, "wall_ms": wall_ms,
-                "tool_calls": self._total_tool_calls,
-                "failed_tool_calls": self._failed_tool_calls,
-                "tool_duration_ms": self._tool_duration_ms,
+                "tool_calls": self._total_tool_calls, "failed_tool_calls": self._failed_tool_calls,
+                "measured_tool_duration_calls": self._measured_tool_calls, "tool_duration_ms": self._tool_duration_ms,
                 "retry_streak_count": self._streak_count, "max_retry_streak": self._max_streak,
                 "subagent_count": self._subagent_total, "skill_invocations": self._skill_total,
-                "instruction_updates": self._instruction_total,
-                "compactions": comp_done + comp_pend,
+                "instruction_updates": self._instruction_total, "compactions": comp_done + comp_pend,
                 "compactions_completed": comp_done, "compactions_pending": comp_pend,
-                "context_clears": self._clear_total,
-                "checkpoints": len(checkpoints), "rewind_snapshots": len(snapshots),
+                "context_clears": self._clear_total, "checkpoints": len(checkpoints), "rewind_snapshots": len(snapshots),
             },
-            "models": dict(self._by_model), "segments": list(self._segments),
-            "turns": list(self._turns), "tools": dict(self._tools),
-            "failed_tools": list(self._failed_tools), "retry_streaks": list(self._retry_streaks),
+            "models": dict(self._by_model), "segments": list(self._segments), "turns": list(self._turns),
+            "tools": dict(self._tools), "failed_tools": list(self._failed_tools), "retry_streaks": list(self._retry_streaks),
             "subagents": subagents_out,
             "skills": sorted(self._skills, key=lambda e: e["turn"]),
             "instruction_updates": sorted(self._instruction_updates, key=lambda e: e["turn"]),
@@ -562,15 +566,14 @@ def format_turn_stats(
                 for lbl, k in _TOKEN_LABELS
                 if s.get(k) is not None and (lbl in ("in", "out") or s[k] > 0 or mc.get(k, 0) > 0)
             ]
-            tok_s = f" ({', '.join(tok)})" if tok else ""
-            parts.append(f"- **API calls:** {calls}{tok_s}")
-        for label, key, suffix in (
-            ("Total API time", "api_ms", "ms"), ("Total nano AIU", "nano_aiu", ""),
-        ):
+            parts.append(f"- **API calls:** {calls}" + (f" ({', '.join(tok)})" if tok else ""))
+        for label, key, suffix in (("Total API time", "api_ms", "ms"), ("Total nano AIU", "nano_aiu", "")):
             if s.get(key) is not None:
                 parts.append(f"- **{label}:** {_fmt_measured(s[key], mc.get(key, calls), calls, suffix)}")
         if s.get("tool_duration_ms") is not None:
-            parts.append(f"- **Total tool duration:** {s['tool_duration_ms']:,}ms")
+            t_total = s.get("tool_calls") or stats.tool_calls
+            t_meas = s.get("measured_tool_duration_calls", t_total)
+            parts.append(f"- **Total tool duration:** {_fmt_measured(s['tool_duration_ms'], t_meas, t_total, 'ms')}")
         if s.get("retry_streak_count"):
             parts.append(f"- **Retry streaks:** {s['retry_streak_count']} (max={s['max_retry_streak']})")
         for label, key in (
@@ -724,8 +727,9 @@ def _apply_stream_meta(collector: AnalysisCollector, source: Any | None) -> tupl
     else:
         getter = lambda k: getattr(source, k, None)  # noqa: E731
     pre_m, pre_s, pre_u = getter("pre_turn_markers"), getter("pre_turn_subagents"), getter("pre_turn_usage")
-    if pre_m or pre_s or pre_u:
-        collector.add_pre_turn(pre_m, pre_s, pre_u)
+    late_u = getter("late_usage_adjustments")
+    if pre_m or pre_s or pre_u or late_u:
+        collector.add_pre_turn(pre_m, pre_s, pre_u, late_u)
     return getter("first_timestamp"), getter("last_timestamp")
 
 

@@ -147,6 +147,31 @@ _USAGE_SUM_FIELDS = (
 )
 
 _MAX_INFLIGHT_TOOL_STARTS = 4096
+_MAX_SEEN_API_CALLS = 10_000
+
+
+def _redact_value(value: Any) -> Any:
+    """Recursively redact strings inside tool arguments before summarization/truncation."""
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, dict):
+        return {k: _redact_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_value(v) for v in value]
+    return value
+
+
+class _AnalysisTurns(list):  # type: ignore[type-arg]
+    """``list`` of analysis turns carrying pre-turn metadata and timestamp bounds."""
+
+    def __init__(self, turns: list[dict[str, Any]], meta: dict[str, Any]) -> None:
+        super().__init__(turns)
+        self.pre_turn_markers = meta["pre_turn_markers"]
+        self.pre_turn_subagents = meta["pre_turn_subagents"]
+        self.pre_turn_usage = meta["pre_turn_usage"]
+        self.late_usage_adjustments = meta["late_usage_adjustments"]
+        self.first_timestamp = meta["first_timestamp"]
+        self.last_timestamp = meta["last_timestamp"]
 
 
 def _empty_usage_bucket() -> dict[str, Any]:
@@ -185,8 +210,9 @@ def _merge_usage_bucket(dest: dict[str, Any], src: dict[str, Any]) -> None:
             dest_measured[field] += src.get("api_calls", 1)
 
 
-def _merge_call_observation(existing: dict[str, Any], incoming: dict[str, Any]) -> None:
-    """Merge complementary observations for the same ``apiCallId``, counting conflicts."""
+def _merge_call_observation(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
+    """Merge complementary observations for the same ``apiCallId``, returning the applied delta."""
+    delta: dict[str, Any] = {"model": existing.get("model"), "_conflicts": 0}
     for key in ("model", "parent_tool_call_id", "agent_id", *_USAGE_SUM_FIELDS):
         new_val = incoming.get(key)
         if new_val is None:
@@ -194,23 +220,42 @@ def _merge_call_observation(existing: dict[str, Any], incoming: dict[str, Any]) 
         old_val = existing.get(key)
         if old_val is None:
             existing[key] = new_val
+            delta[key] = new_val
         elif old_val != new_val:
             existing["_conflicts"] = existing.get("_conflicts", 0) + 1
+            delta["_conflicts"] += 1
+    if delta["model"] is None:
+        delta["model"] = existing.get("model")
+    return delta
+
+
+def _has_usage_delta(delta: dict[str, Any]) -> bool:
+    return bool(delta.get("_conflicts")) or any(delta.get(f) is not None for f in _USAGE_SUM_FIELDS)
 
 
 def _record_call_observation(
     calls: list[dict[str, Any]],
-    by_id: dict[str, dict[str, Any]],
+    active_by_id: dict[str, dict[str, Any]],
+    session_by_id: dict[str, dict[str, Any]],
+    late_adjustments: list[dict[str, Any]],
     rec: dict[str, Any],
 ) -> None:
     api_call_id = rec.get("api_call_id")
-    if api_call_id and api_call_id in by_id:
-        _merge_call_observation(by_id[api_call_id], rec)
+    if api_call_id and api_call_id in active_by_id:
+        _merge_call_observation(active_by_id[api_call_id], rec)
+        return
+    if api_call_id and api_call_id in session_by_id:
+        delta = _merge_call_observation(session_by_id[api_call_id], rec)
+        if _has_usage_delta(delta):
+            late_adjustments.append(delta)
         return
     entry = dict(rec)
     calls.append(entry)
     if api_call_id:
-        by_id[api_call_id] = entry
+        if len(session_by_id) >= _MAX_SEEN_API_CALLS:
+            session_by_id.pop(next(iter(session_by_id)))
+        active_by_id[api_call_id] = entry
+        session_by_id[api_call_id] = entry
 
 
 def _build_usage_from_calls(calls: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -419,6 +464,7 @@ class TurnStream:
         self.pre_turn_markers: list[dict[str, Any]] = []
         self.pre_turn_subagents: list[dict[str, Any]] = []
         self.pre_turn_usage: dict[str, Any] | None = None
+        self.late_usage_adjustments: list[dict[str, Any]] = []
         self.first_timestamp: str | None = None
         self.last_timestamp: str | None = None
         self.turn_count = 0
@@ -428,6 +474,7 @@ class TurnStream:
         self.pre_turn_markers.clear()
         self.pre_turn_subagents.clear()
         self.pre_turn_usage = None
+        self.late_usage_adjustments.clear()
         self.first_timestamp = None
         self.last_timestamp = None
         self.turn_count = 0
@@ -458,6 +505,7 @@ class TurnStream:
         analysis = self.profile == "analysis"
         current_turn: dict[str, Any] | None = None
         tool_starts: dict[str, str] = {}
+        session_usage_by_id: dict[str, dict[str, Any]] = {}
         pre_usage_calls: list[dict[str, Any]] = []
         pre_usage_by_id: dict[str, dict[str, Any]] = {}
         turn_usage_calls: list[dict[str, Any]] = []
@@ -554,8 +602,9 @@ class TurnStream:
                         continue
                     args = tr.get("arguments", {})
                     tool_call_id = tr.get("toolCallId", "")
-                    # Summarize args — keep small ones, truncate large; redact in analysis mode
-                    args_summary = _summarize_tool_args(tool_name, args)
+                    # Summarize args — redact raw args before truncation in analysis mode
+                    raw_args = _redact_value(args) if analysis else args
+                    args_summary = _summarize_tool_args(tool_name, raw_args)
                     if analysis:
                         args_summary = redact(args_summary)
                     tc: dict[str, Any] = {
@@ -624,9 +673,15 @@ class TurnStream:
                 rec = _extract_usage_record(evt_type, data)
                 if rec is not None:
                     if current_turn is not None:
-                        _record_call_observation(turn_usage_calls, turn_usage_by_id, rec)
+                        _record_call_observation(
+                            turn_usage_calls, turn_usage_by_id,
+                            session_usage_by_id, self.late_usage_adjustments, rec,
+                        )
                     else:
-                        _record_call_observation(pre_usage_calls, pre_usage_by_id, rec)
+                        _record_call_observation(
+                            pre_usage_calls, pre_usage_by_id,
+                            session_usage_by_id, self.late_usage_adjustments, rec,
+                        )
 
             elif analysis and evt_type in _SUBAGENT_EVENT_TYPES:
                 entry = _extract_subagent_event(evt_type, data, timestamp)
@@ -655,6 +710,7 @@ class TurnStream:
             "pre_turn_markers": list(self.pre_turn_markers),
             "pre_turn_subagents": list(self.pre_turn_subagents),
             "pre_turn_usage": self.pre_turn_usage,
+            "late_usage_adjustments": list(self.late_usage_adjustments),
             "first_timestamp": self.first_timestamp,
             "last_timestamp": self.last_timestamp,
         }
@@ -671,18 +727,23 @@ def parse_events(
     """Parse events.jsonl into structured sections.
 
     Returns a dict with keys ``session_start`` and ``turns`` (and
-    ``analysis_meta`` when ``profile="analysis"`` so downstream renderers retain
-    pre-turn markers, usage, and timestamp bounds).
+    ``analysis_meta`` when ``profile="analysis"``; ``turns`` also carries the
+    metadata attributes so existing ``parse_events`` -> ``write_segments`` /
+    ``format_digest`` callers preserve pre-turn markers and bounds automatically).
     """
     stream = TurnStream(session_dir, cutoff, max_tool_output, since=since, profile=profile)
     turns = list(stream)
-    result: dict[str, Any] = {
+    if profile == "analysis":
+        meta = stream.analysis_meta()
+        return {
+            "session_start": stream.session_start,
+            "turns": _AnalysisTurns(turns, meta),
+            "analysis_meta": meta,
+        }
+    return {
         "session_start": stream.session_start,
         "turns": turns,
     }
-    if profile == "analysis":
-        result["analysis_meta"] = stream.analysis_meta()
-    return result
 
 
 def _summarize_tool_args(tool_name: str, args: dict[str, Any]) -> str:
