@@ -1,9 +1,11 @@
 """Verify that each Manager installer bundle can load its full-setup helper."""
+import ast
 import json
-from pathlib import Path
+import os
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -86,3 +88,135 @@ assert Path(sys.modules['installer_dependency_config'].__file__).samefile(runtim
         [sys.executable, "-I", "-B", "-c", probe], cwd=tmp_path, check=True, timeout=30,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
+
+
+def _knowledge_composition_group() -> tuple[Path, list[str]]:
+    groups = json.loads((ROOT / "worktree-manager/packaged-assets.json").read_bytes())["groups"]
+    group, = (
+        g for g in groups
+        if g["payloadDir"] == "scripts/runtime-source-tools/knowledge_composition"
+    )
+    canonical = ROOT / str(group["canonicalDir"])
+    files = [str(name) for name in group["files"]]
+    return canonical, files
+
+
+def test_packaged_knowledge_composition_sibling_imports_are_self_contained() -> None:
+    """Every sibling import inside packaged knowledge_composition assets must be packaged."""
+    canonical, files = _knowledge_composition_group()
+    packaged = set(files)
+    allowed_external = set(sys.stdlib_module_names) | {"plugin_resolve"}
+    missing: list[str] = []
+    disallowed: list[str] = []
+
+    for filename in files:
+        if not filename.endswith(".py"):
+            continue
+        source = canonical / filename
+        tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                if node.level > 0:
+                    targets = (
+                        [node.module.split(".")[0]]
+                        if node.module
+                        else [alias.name for alias in node.names]
+                    )
+                    for target in targets:
+                        if f"{target}.py" not in packaged:
+                            missing.append(f"{filename}:{node.lineno} -> {target}.py")
+                elif node.module:
+                    top = node.module.split(".")[0]
+                    if top not in allowed_external:
+                        disallowed.append(f"{filename}:{node.lineno} -> {node.module}")
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    if top not in allowed_external:
+                        disallowed.append(f"{filename}:{node.lineno} -> {alias.name}")
+
+    assert missing == [], f"Unpackaged sibling imports in knowledge_composition: {missing}"
+    assert disallowed == [], (
+        f"Unpackaged/disallowed external imports in knowledge_composition: {disallowed}"
+    )
+
+
+def test_packaged_knowledge_composition_executes_isolated_with_ledger(tmp_path: Path) -> None:
+    """Staged knowledge_composition assets run _compose_locked without agent_worktrees installed."""
+    canonical, files = _knowledge_composition_group()
+    pkg = tmp_path / "pkg" / "knowledge_composition"
+    pkg.mkdir(parents=True)
+    (tmp_path / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    for name in files:
+        shutil.copyfile(canonical / name, pkg / name)
+
+    fake_home = tmp_path / "home"
+    harness = tmp_path / "harness"
+    knowledge = tmp_path / "knowledge"
+    (harness / ".github" / "copilot").mkdir(parents=True)
+    (knowledge / ".github" / "copilot").mkdir(parents=True)
+    (harness / ".github" / "copilot" / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"agent-bridge@copilot-extensions": True}}),
+        encoding="utf-8",
+    )
+    # Include a different copilot-extensions directory marketplace in knowledge so composition
+    # would collide unless promoted_footprint_ledger.is_ledger_owned_marketplace recognizes
+    # the harness entry as ledger-owned.
+    knowledge_mp = {"source": {"source": "directory", "path": str(tmp_path / "knowledge-mp")}}
+    (knowledge / ".github" / "copilot" / "settings.json").write_text(
+        json.dumps({
+            "extraKnownMarketplaces": {"copilot-extensions": knowledge_mp},
+            "enabledPlugins": {"agent-dispatch@copilot-extensions": True},
+        }),
+        encoding="utf-8",
+    )
+    settings_local = harness / ".github" / "copilot" / "settings.local.json"
+    promoted_entry = {"source": {"source": "directory", "path": str(tmp_path / "marketplace")}}
+    settings_local.write_text(
+        json.dumps({"extraKnownMarketplaces": {"copilot-extensions": promoted_entry}}),
+        encoding="utf-8",
+    )
+    ledger_file = (
+        fake_home / ".copilot-extensions" / "agent-worktrees" / "promoted-footprint-overlays.json"
+    )
+    ledger_file.parent.mkdir(parents=True)
+    key = str(settings_local.resolve())
+    if sys.platform == "win32":
+        key = key.lower()
+    ledger_file.write_text(
+        json.dumps({
+            "schema": "copilot-extensions.promoted-footprint-overlays",
+            "version": 1,
+            "entries": {
+                key: {"marketplace": "copilot-extensions", "value": promoted_entry},
+            },
+        }),
+        encoding="utf-8",
+    )
+
+    plugin_resolve_src = ROOT / "libs" / "plugin-resolve" / "src"
+    probe = f"""
+import json, sys
+from pathlib import Path
+sys.path.insert(0, {str(plugin_resolve_src)!r})
+sys.path.insert(0, {str(tmp_path)!r})
+from pkg.knowledge_composition import knowledge_overlay
+knowledge_overlay._compose_locked(Path({str(harness)!r}), Path({str(knowledge)!r}))
+doc = json.loads(Path({str(settings_local)!r}).read_text(encoding="utf-8"))
+assert doc["enabledPlugins"]["agent-dispatch@copilot-extensions"] is True
+assert doc["extraKnownMarketplaces"]["copilot-extensions"] == {promoted_entry!r}
+"""
+    env = {**os.environ, "HOME": str(fake_home), "USERPROFILE": str(fake_home)}
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", probe],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    assert result.returncode == 0, result.stderr[-1500:]
+

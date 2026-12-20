@@ -48,38 +48,37 @@ from . import config as cfg
 from . import git_ops, permissions, tracking
 from . import knowledge_overlay as overlay
 from . import knowledge_plugins as kp
+from . import promoted_footprint_ledger as _ledger
 from ._promoted_overlay_discovery import (
     collect_managed_checkouts as _collect_managed_checkouts_impl,
     is_healable_footprint_marketplace_entry as _is_healable_footprint_marketplace_entry,
     list_live_git_worktrees as _list_live_git_worktrees_impl,
     resolve_local_pair_worktree as _resolve_local_pair_worktree,
 )
+from .promoted_footprint_ledger import (
+    LEDGER_FILE_NAME as LEDGER_FILE_NAME,
+    LEDGER_SCHEMA as LEDGER_SCHEMA,
+    LEDGER_VERSION as LEDGER_VERSION,
+    PromotedFootprintOverlayError as PromotedFootprintOverlayError,
+    _check_ordinary_file as _check_ordinary_file,
+    _load_ledger_unlocked as _load_ledger_unlocked,
+    _normalize_key as _normalize_key,
+)
 
-LEDGER_FILE_NAME = "promoted-footprint-overlays.json"
-LEDGER_SCHEMA = "copilot-extensions.promoted-footprint-overlays"
-LEDGER_VERSION = 1
 _SETTINGS_REL = Path(".github") / "copilot" / "settings.local.json"
 _GIT_EXCLUDE_RULE = "/.github/copilot/settings.local.json"
 _UNSET = object()
 
 
-class PromotedFootprintOverlayError(RuntimeError):
-    """Raised when a promoted-footprint settings overlay cannot be safely managed."""
-
-
 def default_suite_root() -> Path:
     """Return the default suite state root (strictly outside ``~/.copilot``)."""
-    return Path.home() / ".copilot-extensions"
+    return _ledger.default_suite_root()
 
 
 def ledger_path(suite_root: Path | None = None) -> Path:
-    """Return the external ownership ledger path under ``~/.copilot-extensions/agent-worktrees``."""
+    """Return the ownership ledger path under ``~/.copilot-extensions/agent-worktrees``."""
     base = default_suite_root() if suite_root is None else Path(suite_root)
-    return base / "agent-worktrees" / LEDGER_FILE_NAME
-
-
-def _normalize_key(path: Path) -> str:
-    return os.path.normcase(os.path.normpath(str(path.resolve())))
+    return _ledger.ledger_path(base)
 
 
 def _check_ordinary_checkout_settings(checkout: Path, settings_path: Path) -> None:
@@ -106,47 +105,6 @@ def _check_ordinary_checkout_settings(checkout: Path, settings_path: Path) -> No
             raise PromotedFootprintOverlayError(
                 f"Settings path is not a regular file: {candidate}"
             )
-
-
-def _check_ordinary_file(path: Path) -> None:
-    for candidate in reversed((path, *path.parents)):
-        try:
-            info = candidate.lstat()
-        except FileNotFoundError:
-            continue
-        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-            raise PromotedFootprintOverlayError(
-                f"Refusing linked overlay ledger path: {candidate}"
-            )
-
-
-def _load_ledger_unlocked(path: Path) -> dict[str, dict[str, Any]]:
-    _check_ordinary_file(path)
-    if not path.is_file():
-        return {}
-    try:
-        parsed = json.loads(
-            path.read_text(encoding="utf-8"),
-            object_pairs_hook=overlay.unique_json_object,
-        )
-    except (OSError, ValueError) as exc:
-        raise PromotedFootprintOverlayError(
-            f"Cannot read promoted-footprint overlay ledger {path}: {exc}"
-        ) from exc
-    if (
-        not isinstance(parsed, dict)
-        or parsed.get("schema") != LEDGER_SCHEMA
-        or parsed.get("version") != LEDGER_VERSION
-        or not isinstance(parsed.get("entries"), dict)
-    ):
-        raise PromotedFootprintOverlayError(
-            f"Unsupported promoted-footprint overlay ledger format: {path}"
-        )
-    entries: dict[str, dict[str, Any]] = {}
-    for key, value in parsed["entries"].items():
-        if isinstance(key, str) and isinstance(value, dict):
-            entries[key] = dict(value)
-    return entries
 
 
 def _write_ledger_unlocked(path: Path, entries: dict[str, dict[str, Any]]) -> None:
@@ -191,6 +149,10 @@ def _write_ledger_unlocked(path: Path, entries: dict[str, dict[str, Any]]) -> No
                 pass
 
 
+def _default_ledger_lock(path: Path) -> tracking._RecordLock:
+    return tracking._RecordLock(path, timeout=10.0, require_sidecar=True)
+
+
 def is_ledger_owned_marketplace(
     settings_local_path: Path,
     marketplace: str,
@@ -199,20 +161,13 @@ def is_ledger_owned_marketplace(
     suite_root: Path | None = None,
 ) -> bool:
     """True when ``settings_local_path``'s ``marketplace`` entry matches our ledger record."""
-    if marketplace != PROMOTED_MARKETPLACE_NAME or current_value is None:
-        return False
-    path = ledger_path(suite_root)
-    try:
-        if not path.is_file():
-            return False
-        with tracking._RecordLock(path, timeout=10.0, require_sidecar=True):
-            entries = _load_ledger_unlocked(path)
-    except (OSError, TimeoutError, PromotedFootprintOverlayError):
-        return False
-    record = entries.get(_normalize_key(settings_local_path))
-    if not isinstance(record, dict) or record.get("marketplace") != marketplace:
-        return False
-    return overlay.same_json_value(current_value, record.get("value"))
+    return _ledger.is_ledger_owned_marketplace(
+        settings_local_path,
+        marketplace,
+        current_value,
+        suite_root=suite_root,
+        lock_factory=_default_ledger_lock,
+    )
 
 
 def _assert_untracked(checkout: Path) -> bool:
