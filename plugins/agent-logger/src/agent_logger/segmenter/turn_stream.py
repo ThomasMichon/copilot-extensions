@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_logger.journal_chain import iter_session_history
-from agent_logger.secret_patterns import REDACTION_MARKER, is_sensitive_key, redact
+from agent_logger.secret_patterns import REDACTION_MARKER, is_sensitive_key, redact, redact_sync_text
 
 DEFAULT_PROFILE = "log"
 VALID_PROFILES = ("log", "analysis")
@@ -151,10 +151,16 @@ _MAX_SEEN_API_CALLS = 10_000
 _MAX_LATE_TURN_DELTAS = 1_000
 
 
+def _redact_analysis_text(text: str) -> str:
+    """Redact both log patterns and quoted/JSON credential shapes for analysis output."""
+    synced, _ = redact_sync_text(text)
+    return redact(synced)
+
+
 def _redact_value(value: Any) -> Any:
     """Recursively redact secret strings and sensitive object keys before serialization."""
     if isinstance(value, str):
-        return redact(value)
+        return _redact_analysis_text(value)
     if isinstance(value, dict):
         return {
             k: (REDACTION_MARKER if isinstance(k, str) and is_sensitive_key(k) else _redact_value(v))
@@ -386,7 +392,7 @@ def _extract_tool_error(data: dict[str, Any], max_len: int) -> str | None:
     text = text.strip()
     if not text:
         return None
-    return truncate(redact(text), max_len)
+    return truncate(_redact_analysis_text(text), max_len)
 
 
 def _extract_subagent_event(
@@ -693,7 +699,7 @@ class TurnStream:
                     raw_args = _redact_value(args) if analysis else args
                     args_summary = _summarize_tool_args(tool_name, raw_args)
                     if analysis:
-                        args_summary = redact(args_summary)
+                        args_summary = _redact_analysis_text(args_summary)
                     tc: dict[str, Any] = {
                         "id": tool_call_id,
                         "tool": tool_name,

@@ -768,6 +768,11 @@ def test_secret_redaction_in_analysis_args_error_and_sidecar(tmp_path: Path) -> 
                         "toolCallId": "c3",
                         "arguments": {"nested": {"password": "synthetic-password-987", "access_token": "synthetic-tok-321"}},
                     },
+                    {
+                        "name": "powershell",
+                        "toolCallId": "c4",
+                        "arguments": {"command": "call-api"},
+                    },
                 ],
             },
         },
@@ -796,6 +801,16 @@ def test_secret_redaction_in_analysis_args_error_and_sidecar(tmp_path: Path) -> 
                 "error": {"password": "synthetic-password-99", "detail": {"api_key": "synthetic-key-42"}},
             },
         },
+        {
+            "type": "tool.execution_complete",
+            "timestamp": _ts("00:01:05"),
+            "data": {
+                "toolCallId": "c4",
+                "success": False,
+                "result": "",
+                "error": {"message": '{"password": "synthetic-json-err-987"}'},
+            },
+        },
     ]
     session_dir = _write_session(tmp_path / "sess", events)
     out = tmp_path / "out"
@@ -806,6 +821,7 @@ def test_secret_redaction_in_analysis_args_error_and_sidecar(tmp_path: Path) -> 
         fake_tok, fake_pw, boundary_tok, "ghp_BBBB",
         "synthetic-password-987", "synthetic-tok-321",
         "synthetic-password-99", "synthetic-key-42",
+        "synthetic-json-err-987",
     ):
         assert leak not in sidecar_text
         assert leak not in turns_text

@@ -18,11 +18,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, TextIO
 
-from agent_logger.secret_patterns import redact
 from agent_logger.segmenter.turn_stream import (
     DEFAULT_PROFILE, TurnStream, _USAGE_SUM_FIELDS, _duration_ms,
     _empty_usage_bucket, _format_marker_line, _format_subagent_line,
-    _merge_usage_bucket, truncate, validate_profile,
+    _merge_usage_bucket, _redact_analysis_text, truncate, validate_profile,
 )
 
 _TOKEN_LABELS = (
@@ -481,9 +480,9 @@ class AnalysisCollector:
                 err_preview = tc.get("error") or tc.get("result") or ""
                 failed_entry: dict[str, Any] = {
                     "turn": origin, "id": tc.get("id", ""), "tool": tname,
-                    "args": truncate(redact(str(tc.get("args", ""))), 160),
+                    "args": truncate(_redact_analysis_text(str(tc.get("args", ""))), 160),
                     "duration_ms": dur, "retry_streak": streak_len,
-                    "error": truncate(redact(str(err_preview)), 200) if err_preview else None,
+                    "error": truncate(_redact_analysis_text(str(err_preview)), 200) if err_preview else None,
                 }
                 if is_late:
                     failed_entry["completed_turn"] = index
