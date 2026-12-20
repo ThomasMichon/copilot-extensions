@@ -410,7 +410,11 @@ def emit_status_formatted(
     print(render_fn(status))
 
 
-def build_mutation_dry_run(args: argparse.Namespace) -> DryRunPlan:
+def build_mutation_dry_run(
+    args: argparse.Namespace,
+    *,
+    extra_step_fields: Mapping[str, object] | None = None,
+) -> DryRunPlan:
     cmd = str(getattr(args, "command", "") or "")
     repo = str(getattr(args, "repo", "") or "")
     num = getattr(args, "number", None)
@@ -441,6 +445,8 @@ def build_mutation_dry_run(args: argparse.Namespace) -> DryRunPlan:
     key = getattr(args, "key", None)
     if isinstance(key, str) and key.strip():
         step["idempotency_key"] = key.strip()
+    if extra_step_fields:
+        step.update(extra_step_fields)
     return DryRunPlan(
         action=f"agent-pull-requests {cmd}",
         tier=tier,

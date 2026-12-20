@@ -133,6 +133,11 @@ class GitHubProtocolDriver:
     def _token(self, config: ResolvedRepoConfig, token: ResolvedToken | None) -> ResolvedToken:
         return token if token is not None else resolve_driver_token(config)
 
+    def resolve_token(
+        self, config: ResolvedRepoConfig, *, token: ResolvedToken | None = None,
+    ) -> ResolvedToken:
+        return self._token(config, token)
+
     def _graphql(
         self,
         query: str,
@@ -286,6 +291,7 @@ class GitHubProtocolDriver:
                 else ""
             ),
             "mergeable": str(pr.get("mergeable") or ""),
+            "mergeStateStatus": str(pr.get("mergeStateStatus") or ""),
             "reviewDecision": str(pr.get("reviewDecision") or ""),
             "headRefName": str(pr.get("headRefName") or ""),
             "baseRefName": str(pr.get("baseRefName") or ""),

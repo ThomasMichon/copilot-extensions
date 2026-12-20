@@ -597,19 +597,17 @@ def test_same_slug_across_forges_disambiguates_by_checkout_or_protocol_and_refus
     assert by_proto_from_gt.reviewer == "gh-bot"
 
     # Explicit --project targeting the matching repo disambiguates cleanly, while
-    # -p gt-app targeting an unrelated foreign repo must NOT inherit gt-app's Gitea policy.
+    # -p gt-app targeting an unrelated foreign repo fails closed instead of silently dropping -p.
     by_proj = resolve_repo_config(
         "org/shared", project="gt-app", home=home, worktrees_home=wt_home, cwd=tmp_path,
     )
     assert by_proj.protocol == "gitea"
     assert by_proj.reviewer == "gt-bot"
 
-    foreign_with_proj = resolve_repo_config(
-        "foreign/other", project="gt-app", home=home, worktrees_home=wt_home, cwd=tmp_path,
-    )
-    assert foreign_with_proj.protocol == "github"
-    assert foreign_with_proj.api_base == ""
-    assert foreign_with_proj.reviewer == ""
+    with pytest.raises(ValueError, match="does not match explicit project"):
+        resolve_repo_config(
+            "foreign/other", project="gt-app", home=home, worktrees_home=wt_home, cwd=tmp_path,
+        )
 
     # Explicit --protocol also disambiguates cleanly from unrelated cwd.
     by_proto = resolve_repo_config(
