@@ -420,20 +420,7 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
     repo = config.default_repo
     tracking_path = cfg.tracking_dir()
 
-    records = tracking.list_records(tracking_path)
-    if not records:
-        print("No tracked sessions.")
-        return 0
-
-    # Exclude system, archived, unconcluded dispatch, and absent finalized paired tombstones.
-    companion_dirs: dict[str, Path] = {}
-    records = [
-        r for r in records
-        if r.kind not in tracking.MANAGED_KINDS
-        and r.status != "archived"
-        and r.dispatch_attempt is None
-        and not paired_cleanup_bulk.is_retired_paired_tombstone(r, companion_dirs)
-    ]
+    records = paired_cleanup_bulk.list_unpaired_cleanup_records(tracking_path)
     if not records:
         print("No tracked sessions.")
         return 0
