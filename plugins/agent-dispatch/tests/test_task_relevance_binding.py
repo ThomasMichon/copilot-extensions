@@ -245,6 +245,10 @@ print('migrated')
 def test_independent_initializers_can_both_migrate_the_same_legacy_column(tmp_path: Path) -> None:
     path = tmp_path / "queue.db"
     with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE tasks (id TEXT PRIMARY KEY, repo TEXT, source TEXT, origin_ref TEXT, "
+            "evaluator_ref TEXT, kind TEXT, hold_reason TEXT, status TEXT)"
+        )
         for table in ("task_events", "acquisition_receipts", "execution_send_custody"):
             conn.execute(f"CREATE TABLE {table} (id INTEGER, task_id TEXT)")
         conn.execute(

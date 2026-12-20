@@ -30,6 +30,7 @@ def relevance_contract(control_token: ControlTokenLike) -> dict[str, Any]:
         "protocol": RELEVANCE_PROTOCOL, "supported_versions": [1],
         "registration_scopes": [RELEVANCE_SCOPE, RELEVANCE_EFFECTIVE_SCOPE],
         "bounded_batches": True,
+        "source_candidate_pages": True,
         "periodic_evaluation": True,
         "control_authority_configured": as_control_authority(control_token).configured,
         "owner_closeout": {
