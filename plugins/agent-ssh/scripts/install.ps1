@@ -483,6 +483,7 @@ raise SystemExit(1)
 # checkout has no `$PluginDir\libs\<lib>` copy for any of them.
 function Resolve-SshManager { return (Resolve-VendoredLib -LibName 'ssh-manager') }
 function Resolve-AgentProcutil { return (Resolve-VendoredLib -LibName 'agent-procutil') }
+function Resolve-DropinRegistry { return (Resolve-VendoredLib -LibName 'dropin-registry') }
 function Resolve-VenueCopilot { return (Resolve-VendoredLib -LibName 'venue-copilot') }
 function Resolve-Zdd { return (Resolve-VendoredLib -LibName 'zdd') }
 function Resolve-RemoteLoginShell { return (Resolve-VendoredLib -LibName 'remote-login-shell') }
@@ -875,7 +876,7 @@ function Materialize-SnapshotLibs {
     param([Parameter(Mandatory)][string]$SnapshotDir)
     $libsDir = Join-Path $SnapshotDir 'libs'
     if (-not (Test-Path $libsDir)) { New-Item -ItemType Directory -Path $libsDir -Force | Out-Null }
-    foreach ($lib in @('agent-procutil', 'ssh-manager', 'venue-copilot', 'zdd', 'remote-login-shell', 'fleet-contracts', 'machine-transport', 'plugin-resolve', 'update-driver', 'single-instance-lease', 'configuration-layers', 'cli-core', 'killswitch')) {
+    foreach ($lib in @('agent-procutil', 'dropin-registry', 'ssh-manager', 'venue-copilot', 'zdd', 'remote-login-shell', 'fleet-contracts', 'machine-transport', 'plugin-resolve', 'update-driver', 'single-instance-lease', 'configuration-layers', 'cli-core', 'killswitch')) {
         $source = Resolve-VendoredLib -LibName $lib
         if (-not $source) { throw "Cannot locate required snapshot library: $lib" }
         $destination = Join-Path $libsDir $lib
@@ -895,7 +896,7 @@ function Materialize-SnapshotLibs {
         $text = [regex]::Replace($text, '(?ms)(^\[tool\.uv\.sources\][ \t]*\r?\n)(.*?)(?=^\[|\z)', {
             param($table)
             $body = $table.Groups[2].Value
-            foreach ($lib in @('agent-procutil', 'ssh-manager', 'venue-copilot', 'zdd', 'remote-login-shell', 'fleet-contracts', 'machine-transport', 'plugin-resolve', 'update-driver', 'single-instance-lease', 'configuration-layers', 'cli-core', 'killswitch')) {
+            foreach ($lib in @('agent-procutil', 'dropin-registry', 'ssh-manager', 'venue-copilot', 'zdd', 'remote-login-shell', 'fleet-contracts', 'machine-transport', 'plugin-resolve', 'update-driver', 'single-instance-lease', 'configuration-layers', 'cli-core', 'killswitch')) {
                 $pattern = '(?m)^(?![ \t]*#)([^\r\n]*?)path\s*=\s*"\.\./\.\./libs/' + [regex]::Escape($lib) + '"([^\r\n]*)(\r?)$'
                 $body = [regex]::Replace($body, $pattern, {
                     param($entry)
@@ -1411,9 +1412,14 @@ if (-not $machineTransportDir) {
     Write-Fail 'Cannot locate machine-transport library'
     exit 1
 }
+$dropinRegistryDir = Resolve-DropinRegistry
+if (-not $dropinRegistryDir) {
+    Write-Fail 'Cannot locate dropin-registry library'
+    exit 1
+}
 $vendoredDependencies = @(
     $agentProcutilDir,
-    (Join-Path $PluginDir 'libs\dropin-registry'),
+    $dropinRegistryDir,
     $sshManagerDir,
     $venueCopilotDir,
     $zddDir,
