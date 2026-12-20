@@ -206,6 +206,84 @@ def lookup_related_pr(related_pr_map: dict[str, dict[str, Any]], name: str) -> d
     return {}
 
 
+def resolve_project_binding(
+    project: str,
+    *,
+    home: Path,
+    worktrees_home: Path,
+    mode: str,
+    gitea_hosts: frozenset[str],
+    platform: str,
+    related_pr_map: dict[str, dict[str, Any]],
+) -> tuple[str, str | None, str]:
+    """Resolve ``(repo_slug, protocol, api_base)`` for an explicit ``--project`` registration."""
+    from . import repo_config as rc
+
+    proj_cf = project.casefold()
+    proj_dir = rc._project_config_dir(project, home=home, worktrees_home=worktrees_home, mode=mode)
+    proj_cfg = rc._load_project_config(proj_dir) if proj_dir is not None else {}
+    machine_repo = rc._repo_override_block(proj_cfg, repo="", project_name=project)
+    rel_pr = lookup_related_pr(related_pr_map, project)
+
+    matched_meta: dict[str, Any] = {}
+    for name, meta in rc._iter_registered_repos(worktrees_home):
+        if name.casefold() == proj_cf:
+            matched_meta = meta
+            break
+
+    raw_meta_pr = matched_meta.get("pr")
+    meta_pr: dict[str, Any] = raw_meta_pr if isinstance(raw_meta_pr, dict) else {}
+    raw_repo_pr = machine_repo.get("pr")
+    repo_pr: dict[str, Any] = raw_repo_pr if isinstance(raw_repo_pr, dict) else {}
+    raw_proj_pr = proj_cfg.get("pr")
+    proj_pr: dict[str, Any] = raw_proj_pr if isinstance(raw_proj_pr, dict) else {}
+
+    remote = str(
+        machine_repo.get("remote")
+        or matched_meta.get("remote")
+        or matched_meta.get("url")
+        or matched_meta.get("origin")
+        or ""
+    )
+    if not remote and matched_meta:
+        anchor = rc._platform_anchor_from_meta(matched_meta, platform=platform)
+        if anchor is not None and anchor.is_dir():
+            remote = rc._read_git_origin_url(anchor)
+    remote_slug, remote_proto, remote_api = rc.parse_remote_slug_and_protocol(
+        remote, gitea_hosts=gitea_hosts,
+    )
+
+    resolved_slug = ""
+    for pr_block in (repo_pr, proj_pr, rel_pr, meta_pr):
+        explicit = str(pr_block.get("repository") or "").strip()
+        if explicit:
+            resolved_slug = explicit
+            break
+    if not resolved_slug:
+        resolved_slug = remote_slug or ""
+
+    resolved_proto = (
+        rc.normalize_protocol(repo_pr.get("provider"))
+        or rc.normalize_protocol(proj_pr.get("provider"))
+        or rc.normalize_protocol(rel_pr.get("provider"))
+        or rc.normalize_protocol(meta_pr.get("provider"))
+        or remote_proto
+    )
+    raw_api = str(
+        repo_pr.get("api_base")
+        or proj_pr.get("api_base")
+        or rel_pr.get("api_base")
+        or meta_pr.get("api_base")
+        or remote_api
+        or ""
+    ).strip()
+    try:
+        resolved_api = rc._validate_api_base(raw_api) if raw_api else ""
+    except ValueError:
+        resolved_api = ""
+    return resolved_slug, resolved_proto, resolved_api
+
+
 def resolve_repo_slug_for_project(
     project: str,
     *,
@@ -216,42 +294,16 @@ def resolve_repo_slug_for_project(
     platform: str,
     related_pr_map: dict[str, dict[str, Any]],
 ) -> str:
-    """Resolve the canonical repository slug for an explicit ``--project`` registration."""
-    from . import repo_config as rc
-
-    proj_cf = project.casefold()
-    proj_dir = rc._project_config_dir(project, home=home, worktrees_home=worktrees_home, mode=mode)
-    proj_cfg = rc._load_project_config(proj_dir) if proj_dir is not None else {}
-    machine_repo = rc._repo_override_block(proj_cfg, repo="", project_name=project)
-    rel_pr = lookup_related_pr(related_pr_map, project)
-    for pr_block in (machine_repo.get("pr"), proj_cfg.get("pr"), rel_pr):
-        if isinstance(pr_block, dict):
-            explicit = str(pr_block.get("repository") or "").strip()
-            if explicit:
-                return explicit
-    for name, meta in rc._iter_registered_repos(worktrees_home):
-        if name.casefold() != proj_cf:
-            continue
-        meta_pr = meta.get("pr")
-        if isinstance(meta_pr, dict):
-            explicit = str(meta_pr.get("repository") or "").strip()
-            if explicit:
-                return explicit
-        remote = str(
-            machine_repo.get("remote")
-            or meta.get("remote")
-            or meta.get("url")
-            or meta.get("origin")
-            or ""
-        )
-        if not remote:
-            anchor = rc._platform_anchor_from_meta(meta, platform=platform)
-            if anchor is not None and anchor.is_dir():
-                remote = rc._read_git_origin_url(anchor)
-        slug, _, _ = rc.parse_remote_slug_and_protocol(remote, gitea_hosts=gitea_hosts)
-        if slug:
-            return slug
-    return ""
+    slug, _, _ = resolve_project_binding(
+        project,
+        home=home,
+        worktrees_home=worktrees_home,
+        mode=mode,
+        gitea_hosts=gitea_hosts,
+        platform=platform,
+        related_pr_map=related_pr_map,
+    )
+    return slug
 
 
 @dataclass(frozen=True)

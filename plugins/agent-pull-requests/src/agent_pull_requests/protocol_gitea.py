@@ -130,11 +130,10 @@ class GiteaProtocolDriver:
     def _token(self, config: ResolvedRepoConfig, token: ResolvedToken | None) -> ResolvedToken:
         return token if token is not None else resolve_driver_token(config)
 
-    def verify_credentials(
+    def resolve_token(
         self, config: ResolvedRepoConfig, *, token: ResolvedToken | None = None,
-    ) -> dict[str, str]:
-        resolved = self._token(config, token)
-        return {"auth_kind": resolved.auth_kind, "account": resolved.account}
+    ) -> ResolvedToken:
+        return self._token(config, token)
 
     def _request_with_headers(
         self,

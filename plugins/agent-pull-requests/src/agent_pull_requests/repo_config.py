@@ -46,7 +46,7 @@ from .repo_config_matching import (
     normalize_ado_three_part_repo as _normalize_ado_three_part_repo_impl,
 )
 from .repo_config_matching import (
-    resolve_repo_slug_for_project as _resolve_repo_slug_for_project,
+    resolve_project_binding as _resolve_project_binding,
 )
 
 Protocol = Literal["github", "gitea", "azure-devops"]
@@ -665,8 +665,10 @@ def resolve_repo_config(
     explicit_api = _validate_api_base(api_base) if api_base else ""
 
     raw_repo = (repo or "").strip()
+    project_proto: Protocol | None = None
+    project_norm_api = ""
     if not raw_repo and project:
-        raw_repo = _resolve_repo_slug_for_project(
+        raw_repo, raw_proj_proto, project_norm_api = _resolve_project_binding(
             project,
             home=resolved_home,
             worktrees_home=wt_home,
@@ -675,6 +677,7 @@ def resolve_repo_config(
             platform=platform,
             related_pr_map=related_pr_map,
         )
+        project_proto = normalize_protocol(raw_proj_proto)
         if not raw_repo:
             raise ValueError(
                 f"cannot resolve repository for project {project!r}; "
@@ -698,16 +701,24 @@ def resolve_repo_config(
         and checkout_slug
         and checkout_slug.casefold() == effective_repo.casefold()
         and (explicit_proto is None or checkout_proto is None or checkout_proto == explicit_proto)
+        and (project_proto is None or checkout_proto is None or checkout_proto == project_proto)
         and (
             not explicit_api
             or not checkout_norm_api
             or _api_bases_match(explicit_proto or checkout_proto, checkout_norm_api, explicit_api)
         )
+        and (
+            not project_norm_api
+            or not checkout_norm_api
+            or _api_bases_match(project_proto or checkout_proto, checkout_norm_api, project_norm_api)
+        )
     )
-    expected_proto = explicit_proto or (
+    expected_proto = explicit_proto or project_proto or (
         checkout_proto if checkout_matches_target else None
     )
-    expected_api = explicit_api or (checkout_norm_api if checkout_matches_target else "")
+    expected_api = explicit_api or project_norm_api or (
+        checkout_norm_api if checkout_matches_target else ""
+    )
     matched = _match_registered_repo(
         effective_repo,
         home=resolved_home,

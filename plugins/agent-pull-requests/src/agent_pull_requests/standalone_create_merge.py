@@ -27,12 +27,12 @@ from .protocol_drivers import get_protocol_driver, resolve_driver_and_config
 from .protocol_github import github_endpoints
 from .repo_config import (
     ResolvedRepoConfig,
-    _api_bases_match,
     _find_git_root,
     _git_output,
     _read_git_origin_url,
     parse_remote_slug_and_protocol,
 )
+from .repo_config_matching import api_bases_match as _api_bases_match
 from .standalone_cli import (
     emit_error,
     resolve_cwd,

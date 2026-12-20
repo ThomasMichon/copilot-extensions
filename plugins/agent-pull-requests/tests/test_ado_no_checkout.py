@@ -257,7 +257,8 @@ def test_ambiguous_ado_registrations_fail_closed_and_explicit_project_resolves_m
     assert cfg.source == "registry"
     assert cfg.api_base == "https://dev.azure.com/contoso"
 
-    # 3. Explicit -p without --repo resolves canonical slug from registry (no local checkout needed).
+    # 3. Explicit -p without --repo resolves canonical slug from registry (no local checkout needed),
+    #    and ignores a CWD checkout sharing the same Project/repo slug in a different ADO org.
     cfg_proj_only = resolve_repo_config(
         None,
         project="app-primary",
@@ -268,6 +269,25 @@ def test_ambiguous_ado_registrations_fail_closed_and_explicit_project_resolves_m
     assert cfg_proj_only.repo == "ExampleProj/example-app"
     assert cfg_proj_only.protocol == "azure-devops"
     assert cfg_proj_only.source == "registry"
+
+    git_bin = shutil.which("git") or "git"
+    other_org_wt = tmp_path / "same-slug-other-org"
+    other_org_wt.mkdir()
+    subprocess.run([git_bin, "init", "-b", "main"], cwd=other_org_wt, check=True, capture_output=True)  # noqa: S603
+    subprocess.run(  # noqa: S603
+        [git_bin, "remote", "add", "origin", "https://dev.azure.com/other-org/ExampleProj/_git/example-app"],
+        cwd=other_org_wt, check=True, capture_output=True,
+    )
+    cfg_from_other_org = resolve_repo_config(
+        None,
+        project="app-primary",
+        cwd=other_org_wt,
+        home=home,
+        worktrees_home=wt_home,
+    )
+    assert cfg_from_other_org.project == "app-primary"
+    assert cfg_from_other_org.api_base == "https://dev.azure.com/contoso"
+    assert cfg_from_other_org.source == "registry"
 
     # 4. Bound registry source resolves approved ADO credentials; wrong org with -p still refuses.
     monkeypatch.setenv("AZURE_DEVOPS_EXT_PAT", "scoped-ado-pat")
@@ -735,12 +755,22 @@ def test_no_checkout_ado_status_create_wait_merge_and_dry_run_parity(
         pr_state["mergeStatus"] = "succeeded"
         assert mutations == []
 
-        # 5. Eligible PR: merge --dry-run succeeds and reports verified prerequisites with zero PATCHes.
+        # 5. Eligible PR: merge --dry-run succeeds, resolves credentials ONCE, and sends zero PATCHes.
+        token_resolutions = 0
+        orig_resolve_token = real_ado.resolve_token
+
+        def _counting_resolve_token(cfg: ResolvedRepoConfig, *, token: Any = None) -> Any:
+            nonlocal token_resolutions
+            token_resolutions += 1
+            return orig_resolve_token(cfg, token=token)
+
+        monkeypatch.setattr(real_ado, "resolve_token", _counting_resolve_token)
         rc_merge_dry = cli.main([
             "-p", "ado-bound", "merge", "--repo", "ExampleProj/example-app",
             "--number", "42", "--now", "--dry-run", "--json",
         ])
         assert rc_merge_dry == 0
+        assert token_resolutions == 1
         merge_plan = json.loads(capsys.readouterr().out)
         assert merge_plan["ok"] is True and merge_plan["dry_run"] is True
         m_prereq = merge_plan["steps"][0]["prerequisites"]
@@ -750,6 +780,17 @@ def test_no_checkout_ado_status_create_wait_merge_and_dry_run_parity(
         assert m_prereq["checks_state"] == "success"
         assert m_prereq["head_sha"] == head_sha
         assert mutations == []
+
+        token_resolutions = 0
+        rc_create_once = cli.main([
+            "-p", "ado-bound", "create", "--repo", "ExampleProj/example-app",
+            "--head", "feature/demo", "--title", "Add change", "--body", "## Summary\nDone",
+            "--dry-run", "--json",
+        ])
+        assert rc_create_once == 0
+        assert token_resolutions == 1
+        capsys.readouterr()
+        monkeypatch.setattr(real_ado, "resolve_token", orig_resolve_token)
 
         # 5b. Running `-p ado-bound status --number 42` from inside an unrelated tracked worktree
         #     with its own active GitHub PR must target ado-bound, NOT the CWD worktree's PR!

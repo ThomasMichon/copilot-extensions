@@ -9,9 +9,20 @@ from collections.abc import Callable
 from typing import Any
 
 from .cli_convergence import build_mutation_dry_run
-from .protocol_base import ProtocolError
+from .protocol_base import ProtocolError, ResolvedToken
 from .repo_config import ResolvedRepoConfig
 from .standalone_cli import emit_error
+
+
+def _resolve_driver_token_once(
+    driver: Any, config: ResolvedRepoConfig,
+) -> ResolvedToken | None:
+    resolver = getattr(driver, "resolve_token", None)
+    if callable(resolver):
+        resolved = resolver(config)
+        if isinstance(resolved, ResolvedToken):
+            return resolved
+    return None
 
 
 def find_reusable_open_pr(
@@ -21,23 +32,34 @@ def find_reusable_open_pr(
     head: str,
     base: str,
     config: ResolvedRepoConfig,
+    token: ResolvedToken | None = None,
     raise_on_list_error: bool = False,
 ) -> dict[str, Any] | None:
     """Return an existing same-repository open PR matching ``(head, base)``, if any."""
     try:
-        open_pulls = driver.list_pulls(repo, state="open", limit=100, config=config)
+        open_pulls = (
+            driver.list_pulls(repo, state="open", limit=100, config=config, token=token)
+            if token is not None
+            else driver.list_pulls(repo, state="open", limit=100, config=config)
+        )
     except Exception:
         if raise_on_list_error:
             raise
         return None
     for item in open_pulls:
+        if not isinstance(item, dict):
+            continue
         item_head = str(item.get("headRefName") or item.get("head_branch") or "")
         item_base = str(item.get("baseRefName") or item.get("base_branch") or "")
         item_num = int(item.get("number") or 0)
         if item_num <= 0 or item_head != head or (base and item_base and item_base != base):
             continue
         try:
-            cand_status: dict[str, Any] | None = driver.get_status(repo, item_num, config=config)
+            cand_status: dict[str, Any] | None = (
+                driver.get_status(repo, item_num, config=config, token=token)
+                if token is not None
+                else driver.get_status(repo, item_num, config=config)
+            )
         except (ProtocolError, RuntimeError, ValueError, OSError):
             cand_status = None
         if cand_status is None:
@@ -47,7 +69,7 @@ def find_reusable_open_pr(
             cand_head_repo and cand_head_repo.casefold() != repo.casefold()
         ):
             continue
-        return item
+        return dict(item)
     return None
 
 
@@ -139,15 +161,15 @@ def execute_create_dry_run(
             "required_body_sections_ok": None,
         }
     else:
-        cred_info: dict[str, str] = {}
-        verifier = getattr(driver, "verify_credentials", None)
-        if callable(verifier):
-            cred_info = verifier(config)
+        resolved_tok = _resolve_driver_token_once(driver, config)
         existing_pr: dict[str, Any] | None = None
         if not getattr(args, "new", False):
             existing_pr = find_reusable_open_pr(
-                driver, repo, head=head, base=base, config=config, raise_on_list_error=True,
+                driver, repo, head=head, base=base, config=config,
+                token=resolved_tok, raise_on_list_error=True,
             )
+        elif resolved_tok is not None:
+            driver.list_pulls(repo, state="open", limit=1, config=config, token=resolved_tok)
         else:
             driver.list_pulls(repo, state="open", limit=1, config=config)
         if existing_pr is None:
@@ -165,8 +187,8 @@ def execute_create_dry_run(
         }
         if existing_pr is not None and int(existing_pr.get("number") or 0) > 0:
             prerequisites["existing_pr_number"] = int(existing_pr["number"])
-        if cred_info.get("auth_kind"):
-            prerequisites["auth_kind"] = cred_info["auth_kind"]
+        if resolved_tok is not None and resolved_tok.auth_kind:
+            prerequisites["auth_kind"] = resolved_tok.auth_kind
     args.repo = repo
     args.head = head
     args.base = base
@@ -201,7 +223,12 @@ def execute_merge_dry_run(
             f"Gitea repository {repo!r} does not support native --auto merge without a "
             "configured pr.automerge_label"
         )
-    pr_status = driver.get_status(repo, number, config=config)
+    resolved_tok = _resolve_driver_token_once(driver, config)
+    pr_status = (
+        driver.get_status(repo, number, config=config, token=resolved_tok)
+        if resolved_tok is not None
+        else driver.get_status(repo, number, config=config)
+    )
     immediate_merge = not eff_auto and not eff_label
     consent_mode = bool(eff_auto or eff_label or explicit_consent)
     eligible, ineligible_reason, head_sha = check_eligibility(
@@ -210,7 +237,11 @@ def execute_merge_dry_run(
         immediate_merge=immediate_merge,
         consent_mode=consent_mode,
     )
-    checks_payload = driver.get_checks(repo, number, config=config)
+    checks_payload = (
+        driver.get_checks(repo, number, config=config, token=resolved_tok)
+        if resolved_tok is not None
+        else driver.get_checks(repo, number, config=config)
+    )
     checks_state = str(
         checks_payload.get("state") or checks_payload.get("checks_state") or ""
     ).lower()

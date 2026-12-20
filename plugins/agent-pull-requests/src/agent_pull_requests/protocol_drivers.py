@@ -27,7 +27,6 @@ from .repo_config import (
     Perspective,
     Protocol,
     ResolvedRepoConfig,
-    _api_bases_match,
     _home_dir,
     _iter_registered_repos,
     _resolve_worktrees_root,
@@ -35,6 +34,7 @@ from .repo_config import (
     parse_remote_slug_and_protocol,
     resolve_repo_config,
 )
+from .repo_config_matching import api_bases_match as _api_bases_match
 from .watch_contract import PRSnapshot
 
 _DRIVERS: dict[Protocol, PRProtocolDriver] = {
