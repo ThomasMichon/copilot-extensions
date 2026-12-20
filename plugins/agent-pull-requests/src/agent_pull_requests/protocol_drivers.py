@@ -151,11 +151,13 @@ def _resolve_matching_registered_binding(
         if proj_key in seen_projects:
             continue
         remote = meta.get("remote")
-        if not isinstance(remote, str) or not remote.strip():
-            continue
-        slug, _, _ = parse_remote_slug_and_protocol(remote)
-        if not slug or slug.casefold() != repo.casefold():
-            continue
+        if isinstance(remote, str) and remote.strip():
+            slug, _, _ = parse_remote_slug_and_protocol(remote)
+            if slug and slug.casefold() != repo.casefold():
+                meta_pr = meta.get("pr")
+                explicit_repo = str(meta_pr.get("repository") or "").strip() if isinstance(meta_pr, dict) else ""
+                if not explicit_repo or explicit_repo.casefold() != repo.casefold():
+                    continue
         try:
             # Resolve independently of any ambient checkout (cwd) so a daemon started
             # inside forge A's worktree cannot filter out forge B's registered project.
@@ -168,8 +170,10 @@ def _resolve_matching_registered_binding(
             )
         except ValueError:
             continue
-        if resolved.protocol == protocol and _api_bases_match(
-            protocol, _normalize_api_base(resolved.api_base), norm_api,
+        if (
+            resolved.project.casefold() == proj_key
+            and resolved.protocol == protocol
+            and _api_bases_match(protocol, _normalize_api_base(resolved.api_base), norm_api)
         ):
             resolved_key = (resolved.project or proj_name).casefold()
             if resolved_key not in seen_projects:

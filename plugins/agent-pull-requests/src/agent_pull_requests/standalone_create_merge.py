@@ -533,7 +533,7 @@ def run_create(
             head = str(explicit_head).strip()
             if not head:
                 raise ValueError("--head must be a non-empty branch name")
-            if ":" not in head and head == base:
+            if ":" not in head and head.removeprefix("refs/heads/") == base.removeprefix("refs/heads/"):
                 raise ValueError(f"refusing to open a pull request from base branch {base!r} to itself")
             raw_title = str(getattr(args, "title", None) or "").strip()
             if not raw_title:
@@ -595,7 +595,10 @@ def run_create(
         ledger = IdempotencyLedger() if raw_key else None
         if is_dry:
             if ledger is not None:
-                ledger.lookup(scope, raw_key, fp)
+                replayed = ledger.lookup(scope, raw_key, fp)
+                if replayed is not None:
+                    print(json.dumps({"ok": True, "dry_run": True, "replayed": True, "result": replayed}, indent=2, sort_keys=True))
+                    return 0
             if explicit_head is None:
                 git_push_branch(
                     head, cwd=cwd, dry_run=True, expected_head=source_head_sha or None,
@@ -872,7 +875,10 @@ def run_merge(
         ledger = IdempotencyLedger() if raw_key else None
         if is_dry:
             if ledger is not None:
-                ledger.lookup(scope, raw_key, fp)
+                replayed = ledger.lookup(scope, raw_key, fp)
+                if replayed is not None:
+                    print(json.dumps({"ok": True, "dry_run": True, "replayed": True, "result": replayed}, indent=2, sort_keys=True))
+                    return 0
             return execute_merge_dry_run(
                 args, driver=driver, repo=repo, number=number, config=config,
                 eff_auto=eff_auto, eff_label=eff_label, explicit_consent=explicit_consent,

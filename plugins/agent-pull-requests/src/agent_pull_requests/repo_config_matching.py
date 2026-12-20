@@ -25,7 +25,8 @@ def api_bases_match(protocol: str | None, left: str, right: str) -> bool:
         from .protocol_github import github_endpoints
 
         try:
-            return github_endpoints(left)[0].casefold() == github_endpoints(right)[0].casefold()
+            # github_endpoints already normalizes scheme/host case while preserving case-sensitive paths.
+            return github_endpoints(left)[0] == github_endpoints(right)[0]
         except ValueError:
             return False
     if protocol is not None and left and right:
@@ -403,13 +404,15 @@ def resolve_project_binding(
     from . import repo_config as rc
 
     proj_cf = project.casefold()
+    canonical_name = project
     matched_meta: dict[str, Any] = {}
     for name, meta in rc._iter_registered_repos(worktrees_home):
         if name.casefold() == proj_cf:
+            canonical_name = name
             matched_meta = meta
             break
     ident = _resolve_entry_identity(
-        project,
+        canonical_name,
         matched_meta,
         repo="",
         home=home,
@@ -422,7 +425,7 @@ def resolve_project_binding(
     prelim_slug = ident.explicit_repo or (ident.remote_slug or "")
     if prelim_slug:
         ident = _resolve_entry_identity(
-            project,
+            canonical_name,
             matched_meta,
             repo=prelim_slug,
             home=home,

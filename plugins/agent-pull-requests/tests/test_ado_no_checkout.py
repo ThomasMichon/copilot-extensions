@@ -1124,14 +1124,15 @@ def test_dry_run_no_open_skips_provider_auth_gitea_no_label_and_github_unknown_m
     exp_out = json.loads(capsys.readouterr().out)
     assert exp_out["ok"] is False and "checks are still pending" in exp_out["error"]
 
-    # 6. Checkout-free create --head main --base main --dry-run fails closed with zero mutations.
-    rc_same_branch = cli.main([
-        "create", "--repo", "octo/demo", "--head", "main", "--base", "main",
-        "--title", "Self PR", "--dry-run", "--json",
-    ])
-    assert rc_same_branch == 2
-    same_out = json.loads(capsys.readouterr().out)
-    assert same_out["ok"] is False and "base branch 'main' to itself" in same_out["error"]
+    # 6. Checkout-free create --head main / refs/heads/main --base main --dry-run fails closed.
+    for same_head in ("main", "refs/heads/main"):
+        rc_same_branch = cli.main([
+            "create", "--repo", "octo/demo", "--head", same_head, "--base", "main",
+            "--title", "Self PR", "--dry-run", "--json",
+        ])
+        assert rc_same_branch == 2
+        same_out = json.loads(capsys.readouterr().out)
+        assert same_out["ok"] is False and "base branch 'main' to itself" in same_out["error"]
 
     # 7. Local create --branch dev --no-open --dry-run validates protected_branches fail-closed.
     (home / ".local-ado").mkdir(exist_ok=True)
@@ -1510,5 +1511,29 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
     )
     assert cfg_ghe_alias.protocol == "github"
     assert cfg_ghe_alias.token_env == "GHE_SCOPED_PAT"
+
+    # 12. Case-sensitive GHE REST paths do not falsely match across distinct paths.
+    from agent_pull_requests.repo_config_matching import api_bases_match
+
+    assert api_bases_match("github", "https://ghe.example.test/TenantA", "https://ghe.example.test/tenanta") is False
+    assert api_bases_match("github", "https://ghe.example.test", "https://ghe.example.test/api/v3") is True
+
+    # 13. Daemon bound polling catches ambiguity across PR-metadata-only ADO registrations (no remote).
+    (wt_home / "config.yaml").write_text("{}\n", encoding="utf-8")
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "meta-a": {"pr": {"provider": "azure-devops", "repository": "MetaProj/meta-app", "api_base": "https://dev.azure.com/contoso"}},
+                "meta-b": {"pr": {"provider": "azure-devops", "repository": "MetaProj/meta-app", "api_base": "https://contoso.visualstudio.com"}},
+            },
+        }),
+        encoding="utf-8",
+    )
+    protocol_drivers.clear_binding_caches()
+    with pytest.raises(ProtocolError, match="ambiguous repository"):
+        protocol_drivers._config_for_binding(
+            "MetaProj/meta-app", "azure-devops", "https://dev.azure.com/contoso",
+            cwd=empty_cwd, home=home, worktrees_home=wt_home,
+        )
 
 
