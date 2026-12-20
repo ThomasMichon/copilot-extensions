@@ -13,11 +13,13 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from agent_procutil.owned_process import OwnedCleanupError
 import yaml
 
 from . import config as cfg, finalize_landing, finalize_ref, git_ops
 from . import pr_authority, pr_creation_state as state, pr_publication_state
 from . import pr_publish, providers, tracking
+from .git_repository_environment import repository_identity_scope
 
 CONTRACT = "agent-worktrees.pr-creation-reconciliation.v1"
 _RECOVERY_KEYS = frozenset({
@@ -117,6 +119,7 @@ def _clean_head(cwd: str) -> str:
     return sha
 
 
+@repository_identity_scope()
 def _verify_clean_and_landed(record: tracking.WorktreeRecord, config: cfg.Config) -> tuple[str, str]:
     cwd = record.worktree_path
     head_sha = _clean_head(cwd)
@@ -229,6 +232,32 @@ def _settle(
         return _result(base, current, already=False)
 
 
+def _dry_run_result(
+    base: dict[str, Any],
+    pr: tracking.PRRecord,
+    *,
+    already: bool,
+    head_sha: str = "",
+    upstream_ref: str = "",
+) -> dict[str, Any]:
+    return {
+        **base,
+        "success": True,
+        "dry_run": True,
+        "would_reconcile": not already,
+        "already_reconciled": already,
+        "state": pr.state,
+        "proposed_state": "abandoned",
+        "pr_id": pr.pr_id,
+        "pr_revision": pr.pr_revision,
+        "head_sha": head_sha or pr.creation.get("recovery_head", ""),
+        "upstream_ref": upstream_ref or pr.creation.get("recovery_upstream", ""),
+        "publication_outcome": "unknown",
+        "provider_closed": False,
+        "claim_released": False,
+    }
+
+
 def reconcile_creation(
     worktree_id: str,
     config: cfg.Config,
@@ -237,12 +266,15 @@ def reconcile_creation(
     expected_revision: int | None,
     reason: str,
     confirm: bool,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """Locally retire one ambiguous publishing reservation preserving unknown outcome."""
     base: dict[str, Any] = {"success": False, "worktree_id": worktree_id, "contract": CONTRACT}
     if not (reason or "").strip() or "\0" in (reason or ""):
         return {**base, "error": "pr-reconcile-creation: --reason is required."}
-    if not confirm:
+    if dry_run and confirm:
+        return {**base, "error": "pr-reconcile-creation: --dry-run cannot be combined with --confirm."}
+    if not confirm and not dry_run:
         return {**base, "error": _RECONCILE_WARNING, "needs_confirm": True}
     if (
         not creation_id
@@ -257,7 +289,9 @@ def reconcile_creation(
         }
     path = cfg.tracking_dir(config.repo_name) / f"{worktree_id}.yaml"
     try:
-        with pr_authority.guard(), pr_publish.metadata_lock(worktree_id, project=config.repo_name):
+        with repository_identity_scope(), pr_authority.guard(), pr_publish.metadata_lock(
+            worktree_id, project=config.repo_name,
+        ):
             record = tracking.load_record(path)
             if record.worktree_id != worktree_id or record.repo != config.repo_name:
                 raise ValueError("Owning worktree identity differs from the selected project.")
@@ -274,6 +308,8 @@ def reconcile_creation(
                     raise ValueError(
                         "Reconciliation receipt differs from this confirmation; reload its status."
                     )
+                if dry_run:
+                    return _dry_run_result(base, pr, already=True)
                 return _result(base, pr, already=True)
             if pr.pr_revision != expected_revision:
                 raise ValueError("Creation revision changed; obtain confirmation for its current revision.")
@@ -288,12 +324,23 @@ def reconcile_creation(
                 )
             head_sha, upstream_ref = _verify_clean_and_landed(record, config)
             _verify_remote_and_provider(record, pr, config)
+            if dry_run:
+                return _dry_run_result(
+                    base, pr, already=False, head_sha=head_sha, upstream_ref=upstream_ref,
+                )
             with pr_publish.publish_lock(record.worktree_path):
                 if pr_publish.push_identity(pr.creation["remote"], cwd=record.worktree_path) != pr.creation["identity"]:
                     raise ValueError("Creation destination changed during observation; reconciliation refused.")
                 if _clean_head(record.worktree_path) != head_sha:
                     raise ValueError("Worktree source changed during observation; reconciliation refused.")
                 return _settle(base, path, record, pr, expected_revision, reason, head_sha, upstream_ref)
+    except OwnedCleanupError:
+        raise
+    except subprocess.TimeoutExpired as exc:
+        return {
+            **base,
+            "error": f"Local creation reconciliation refused: subprocess timed out after {exc.timeout}s",
+        }
     except (OSError, ValueError, TimeoutError, yaml.YAMLError, providers.ProviderError, git_ops.GitError) as exc:
         detail = exc.stderr if isinstance(exc, git_ops.GitError) else str(exc)
         return {**base, "error": f"Local creation reconciliation refused: {detail}"}

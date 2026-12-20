@@ -106,6 +106,7 @@ def add_parsers(sub: Any) -> None:
     p.add_argument("--expected-revision", type=int, default=None, help="Exact creation revision being confirmed")
     p.add_argument("--reason", default=None, required=True, help="Why this stale reservation is being retired locally")
     p.add_argument("--confirm", action="store_true", help="Proceed only after explicit operator approval")
+    p.add_argument("--dry-run", action="store_true", help="Validate eligibility and preview retirement without modifying the ledger")
     p.add_argument("--json", action="store_true", help="JSON output mode")
     p.add_argument("--config", default=None)
 
@@ -355,9 +356,16 @@ def cmd_pr_reconcile_creation(args: argparse.Namespace) -> int:
         expected_revision=getattr(args, "expected_revision", None),
         reason=getattr(args, "reason", None) or "",
         confirm=getattr(args, "confirm", False),
+        dry_run=getattr(args, "dry_run", False),
     )
     if use_json:
         output._json_output(result)
+    elif result.get("dry_run") and result.get("success"):
+        action = "would retire" if result.get("would_reconcile") else "is already retired"
+        output.ok(
+            f"Dry run: local PR creation {result['pr_id']} {action} (proposed state: abandoned, "
+            "publication outcome: unknown); ledger was not modified."
+        )
     elif result.get("creation_reconciled"):
         output.ok(
             f"Local PR creation {result['pr_id']} retired (publication outcome remains unknown); "

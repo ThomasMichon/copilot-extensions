@@ -46,6 +46,11 @@ Ordinary finalization recognizes a retired receipt as **not merged**, while
 still running all clean-tree, content-landing, live-PR, and claim gates.
 
 ```text
+# Preview eligibility without mutating the ledger:
+agent-worktrees pr-reconcile-creation <worktree-id> --creation <pr-id> --expected-revision <revision> --reason "<reason>" --dry-run --json
+agent-pull-requests reconcile-creation --worktree <worktree-id> --creation <pr-id> --expected-revision <revision> --reason "<reason>" --dry-run --json
+
+# Apply after explicit operator approval:
 agent-worktrees pr-reconcile-creation <worktree-id> --creation <pr-id> --expected-revision <revision> --reason "<reason>" --confirm --json
 agent-pull-requests reconcile-creation --worktree <worktree-id> --creation <pr-id> --expected-revision <revision> --reason "<reason>" --confirm --json
 ```

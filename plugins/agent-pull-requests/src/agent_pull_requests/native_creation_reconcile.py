@@ -4,7 +4,10 @@ from __future__ import annotations
 from collections.abc import Callable
 import json
 import subprocess
+import time
 from typing import Any
+
+from agent_procutil.owned_process import OwnedCleanupError
 
 from . import native_author
 from .native_command import run_command
@@ -25,6 +28,11 @@ def add_parser(subparsers: Any, handler: Any) -> None:
     parser.add_argument("--expected-revision", required=True, type=int)
     parser.add_argument("--reason", required=True)
     parser.add_argument("--confirm", action="store_true", help="requires actual operator approval")
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="validate eligibility and preview retirement without modifying the ledger",
+    )
     parser.add_argument("--worktrees-command", default=None, type=validate_selector)
     parser.add_argument(
         "--claimant-dir",
@@ -68,18 +76,29 @@ def _discovery(body: Any, args: Any) -> None:
         )
 
 
-def _confirmed(body: Any, args: Any) -> bool:
-    return (
+def _confirmed(body: Any, args: Any, *, dry_run: bool = False) -> bool:
+    if not (
         isinstance(body, dict) and not body.get("error")
         and body.get("contract") == CONTRACT
         and body.get("worktree_id") == args.worktree and body.get("pr_id") == args.creation
-        and body.get("success") is True and body.get("state") == "abandoned"
+        and body.get("success") is True
         and type(body.get("pr_revision")) is int
-        and body["pr_revision"] > args.expected_revision
-        and body.get("creation_reconciled") is True
         and type(body.get("already_reconciled")) is bool
         and body.get("publication_outcome") == "unknown"
         and body.get("provider_closed") is False and body.get("claim_released") is False
+    ):
+        return False
+    if dry_run:
+        return (
+            body.get("dry_run") is True
+            and body.get("creation_reconciled") is not True
+            and type(body.get("would_reconcile")) is bool
+            and body.get("proposed_state") == "abandoned"
+        )
+    return (
+        body.get("state") == "abandoned"
+        and body["pr_revision"] > args.expected_revision
+        and body.get("creation_reconciled") is True
     )
 
 
@@ -100,6 +119,7 @@ def run(
 ) -> tuple[int, dict[str, Any]]:
     """Admission precedes discovery; after dispatch an invalid result stays unknown."""
     dispatched, body = False, None
+    dry_run = bool(getattr(args, "dry_run", False))
     try:
         if any(
             not value.strip() or value != value.strip() or value.startswith("-") or "\0" in value
@@ -108,9 +128,12 @@ def run(
             raise ValueError("Reconciliation requires exact worktree/creation IDs and a nonnegative integer revision")
         if not args.reason.strip() or "\0" in args.reason:
             raise ValueError("Reconciliation requires a nonblank --reason")
-        if not args.confirm:
+        if dry_run and args.confirm:
+            raise ValueError("Reconciliation cannot combine --dry-run with --confirm")
+        if not args.confirm and not dry_run:
             raise ValueError(
-                "Reconciliation requires actual operator approval and explicit --confirm. "
+                "Reconciliation requires actual operator approval and explicit --confirm "
+                "(or --dry-run to preview without mutating the ledger). "
                 "Verify no provider PR exists and worktree source has landed before retiring locally."
             )
         run_kwargs = native_author.claimant_run_kwargs(args)
@@ -128,21 +151,37 @@ def run(
             raise ValueError(_stderr(response, "Worktrees reconciliation discovery failed"))
         _discovery(body, args)
         body = None
-        dispatched = True
+        dispatched = not dry_run
+        mode_flag = "--dry-run" if dry_run else "--confirm"
         response = run_command([
             *prefix, "pr-reconcile-creation", args.worktree, f"--creation={args.creation}",
             f"--expected-revision={args.expected_revision}", f"--reason={args.reason}",
-            "--confirm", "--json",
+            mode_flag, "--json",
         ], timeout=90.0, **run_kwargs)
         body = _decode(response)
-        if response.returncode or not _confirmed(body, args):
+        if response.returncode or not _confirmed(body, args, dry_run=dry_run):
             raise ValueError(_stderr(response, "Worktrees reconciliation result is unconfirmed"))
         assert isinstance(body, dict)
         frontend = body.get("frontend")
         body["frontend"] = {
-            **(frontend if isinstance(frontend, dict) else {}), "reconciliation_status": "confirmed",
+            **(frontend if isinstance(frontend, dict) else {}),
+            "reconciliation_status": "dry-run" if dry_run else "confirmed",
         }
         return 0, body
+    except OwnedCleanupError as cleanup_error:
+        try:
+            cleanup_error.retry_cleanup(deadline=time.monotonic() + 5.0)
+        except Exception as retry_exc:
+            raise cleanup_error from retry_exc
+        status = "unknown" if dispatched else "not-attempted"
+        detail = (
+            f"{cleanup_error}; delayed cleanup settled, reconciliation outcome is unknown. "
+            "Inspect this original owner/attempt before retrying with the original revision and reason; "
+            "no retry or fallback was attempted"
+            if dispatched
+            else f"{cleanup_error}; delayed cleanup settled before dispatch"
+        )
+        return _failure(args, detail, status, body)
     except (ValueError, TypeError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         status = "unknown" if dispatched else "not-attempted"
         detail = (

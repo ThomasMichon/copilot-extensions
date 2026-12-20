@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -364,3 +365,64 @@ def test_refuses_source_movement_during_observation(
     res = run_reconcile(publishing_reservation)
     assert not res["success"]
     assert "changed during observation" in res["error"]
+
+
+def test_dry_run_previews_without_mutating_ledger(
+    publishing_reservation: _Fixture, capfd: pytest.CaptureFixture[str],
+) -> None:
+    config, wid, wt, _remote, path, record, _provider = publishing_reservation
+    assert record.pr is not None
+    before = path.read_bytes()
+    capfd.readouterr()
+    args = cli.build_parser().parse_args([
+        "pr-reconcile-creation", wid,
+        "--creation", record.pr.pr_id,
+        "--expected-revision", str(record.pr.pr_revision),
+        "--reason", "Preview stale retirement",
+        "--dry-run", "--json",
+    ])
+    from agent_worktrees.pr_state_cli import cmd_pr_reconcile_creation
+    assert cmd_pr_reconcile_creation(args) == 0
+    payload = json.loads(capfd.readouterr().out)
+    assert payload["success"] is True
+    assert payload["dry_run"] is True
+    assert payload["would_reconcile"] is True
+    assert payload["proposed_state"] == "abandoned"
+    assert payload["publication_outcome"] == "unknown"
+    assert "creation_reconciled" not in payload
+    assert path.read_bytes() == before
+
+    # --dry-run and --confirm cannot be combined.
+    both = run_reconcile(publishing_reservation, confirm=True, dry_run=True)
+    assert not both["success"]
+    assert path.read_bytes() == before
+
+    # --dry-run still runs real eligibility/source validation (e.g., dirty checkout refuses).
+    (Path(wt) / "dirty.txt").write_text("wip\n", encoding="utf-8")
+    dirty_preview = run_reconcile(publishing_reservation, confirm=False, dry_run=True)
+    assert not dirty_preview["success"]
+    assert "uncommitted or untracked" in dirty_preview["error"]
+
+
+def test_landing_check_ignores_inherited_git_dir_and_work_tree(
+    publishing_reservation: _Fixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    other = tmp_path / "unrelated-repo"
+    other.mkdir()
+    git_ops.git("init", cwd=str(other))
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(other))
+    res = run_reconcile(publishing_reservation, confirm=False, dry_run=True)
+    assert res["success"] is True and res["would_reconcile"] is True
+
+
+def test_subprocess_timeout_returns_structured_refusal(
+    publishing_reservation: _Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def slow_git(*args: Any, **kwargs: Any) -> Any:
+        raise subprocess.TimeoutExpired(["git", "status"], 30.0)
+
+    monkeypatch.setattr(reconcile, "_git", slow_git)
+    res = run_reconcile(publishing_reservation)
+    assert res["success"] is False
+    assert "timed out" in res["error"]

@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from agent_procutil.owned_process import OwnedCleanupError
 import pytest
 
 from agent_pull_requests import __main__ as cli, native_creation_reconcile as native
@@ -132,3 +133,65 @@ def test_post_dispatch_error_reports_unknown_without_retry(
     payload = json.loads(capsys.readouterr().out)
     assert payload["frontend"]["reconciliation_status"] == "unknown"
     assert len(calls) == 2
+
+
+def test_dry_run_forwards_without_confirm_and_rejects_combined_flags(
+    command: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    dry_payload = {
+        "contract": native.CONTRACT,
+        "worktree_id": WORKTREE,
+        "pr_id": CREATION,
+        "pr_revision": 2,
+        "success": True,
+        "dry_run": True,
+        "would_reconcile": True,
+        "already_reconciled": False,
+        "state": "creating",
+        "proposed_state": "abandoned",
+        "publication_outcome": "unknown",
+        "provider_closed": False,
+        "claim_released": False,
+    }
+    calls = stub(monkeypatch, discovery(), dry_payload)
+    assert cli.main(arguments(command, "--dry-run")) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["frontend"]["reconciliation_status"] == "dry-run"
+    assert payload["dry_run"] is True and payload["would_reconcile"] is True
+    assert "--dry-run" in calls[1] and "--confirm" not in calls[1]
+
+    # Combining --dry-run and --confirm refuses before discovery.
+    calls2 = stub(monkeypatch, discovery(), dry_payload)
+    assert cli.main(arguments(command, "--dry-run", "--confirm")) == 1
+    assert json.loads(capsys.readouterr().out)["frontend"]["reconciliation_status"] == "not-attempted"
+    assert not calls2
+
+
+def test_owned_cleanup_error_retries_and_propagates_exact_exception_if_unsettled(
+    command: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    retried: list[float] = []
+
+    class _FakeCleanupError(OwnedCleanupError):
+        def __init__(self, *, succeed: bool) -> None:
+            Exception.__init__(self, "child cleanup pending")
+            self._succeed = succeed
+
+        def retry_cleanup(self, *, deadline: float | None = None, **_kwargs: Any) -> None:
+            retried.append(deadline if deadline is not None else -1.0)
+            if not self._succeed:
+                raise RuntimeError("still running")
+
+    unsettled = _FakeCleanupError(succeed=False)
+    stub(monkeypatch, discovery(), unsettled)
+    with pytest.raises(OwnedCleanupError) as exc_info:
+        cli.main(arguments(command, "--confirm"))
+    assert exc_info.value is unsettled
+    assert len(retried) == 1 and retried[0] > 0.0
+
+    settled = _FakeCleanupError(succeed=True)
+    stub(monkeypatch, discovery(), settled)
+    assert cli.main(arguments(command, "--confirm")) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["frontend"]["reconciliation_status"] == "unknown"
+    assert "delayed cleanup settled" in payload["error"]
