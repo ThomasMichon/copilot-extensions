@@ -87,6 +87,15 @@ DEFAULTS: dict[str, Any] = {
         # source sets its own name to run in parallel.
         "lock_name": "session-sync.lock",
         "usage_capture": True,
+        # Optional post-push daily analytics compilation. Off by default; when
+        # enabled, session-sync updates this machine's daily token/guidance
+        # dataset after a successful push (best-effort, never fails the push).
+        "analytics": {
+            "enabled": False,
+            "out": None,
+            "rate_card": None,
+            "timezone": None,
+        },
         # Target-independent post-push notify. After any successful push the
         # engine fires a best-effort HTTP POST to `url` (JSON body
         # {"machine": <machine>}; `{machine}` in the url is also substituted),
@@ -765,6 +774,20 @@ class Config(ProcessLogArchiveConfig, SyncProtectionConfig, SyncPolicyConfig):
         ``.copilot-extensions/agent-logger/config.yaml``, on top of whatever
         repo_allowlist/repo_denylist otherwise decide. Off by default."""
         return bool(self._data.get("sync", {}).get("require_repo_opt_in", False))
+
+    @property
+    def sync_analytics(self) -> dict[str, Any]:
+        """Resolved ``sync.analytics`` post-push daily analytics hook config."""
+        raw = dict(self._data.get("sync", {}).get("analytics", {}) or {})
+        out_raw = raw.get("out")
+        rate_raw = raw.get("rate_card")
+        tz_raw = raw.get("timezone")
+        return {
+            "enabled": bool(raw.get("enabled", False)),
+            "out": Path(str(out_raw)).expanduser() if out_raw else None,
+            "rate_card": Path(str(rate_raw)).expanduser() if rate_raw else None,
+            "timezone": str(tz_raw).strip() if tz_raw else None,
+        }
 
     @property
     def sync_notify(self) -> dict[str, Any]:
