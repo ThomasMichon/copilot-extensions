@@ -44,6 +44,7 @@ from .standalone_cli import (
 from .standalone_subscriptions import (
     WatchRequest,
     enroll_for_author_lifecycle,
+    notify_master_refresh_hint,
     resolve_state_root,
     retire_for_pr,
 )
@@ -743,6 +744,7 @@ def run_create(
             sub_res = enroll_for_author_lifecycle(
                 repo, pr_number, config=config, watch_request=watch_request, state_root=root,
             )
+            notify_master_refresh_hint(repo, pr_number, config=config, state_root=root)
             sub_obj = sub_res.get("subscription") if isinstance(sub_res, dict) else None
             if isinstance(sub_obj, dict):
                 result["subscription_id"] = sub_obj.get("subscription_id")
@@ -855,6 +857,7 @@ def run_merge(
                     enroll_for_author_lifecycle(
                         repo, num, config=config, watch_request=watch_request, state_root=root,
                     )
+                notify_master_refresh_hint(repo, num, config=config, state_root=root)
             out = {
                 "repo": repo,
                 "apply": not is_dry,
@@ -974,6 +977,7 @@ def run_merge(
             sub_obj = sub_res.get("subscription") if isinstance(sub_res, dict) else None
             if isinstance(sub_obj, dict):
                 result["subscription_id"] = sub_obj.get("subscription_id")
+        notify_master_refresh_hint(repo, number, config=config, state_root=root)
 
         if ledger is not None:
             ledger.complete(scope, raw_key, token, result)

@@ -97,6 +97,20 @@ def add_parsers(sub: Any) -> None:
     p.add_argument("--config", default=None)
 
     p = sub.add_parser(
+        "pr-reconcile-creation",
+        help="Locally retire one explicitly approved stale creating/publishing PR reservation "
+        "preserving its unknown publication outcome (never closes a provider PR or fabricates a merge).",
+    )
+    p.add_argument("worktree_id", nargs="?", default=None)
+    p.add_argument("--creation", required=True, help="Immutable PR creation ID to reconcile")
+    p.add_argument("--expected-revision", type=int, default=None, help="Exact creation revision being confirmed")
+    p.add_argument("--reason", default=None, required=True, help="Why this stale reservation is being retired locally")
+    p.add_argument("--confirm", action="store_true", help="Proceed only after explicit operator approval")
+    p.add_argument("--dry-run", action="store_true", help="Validate eligibility and preview retirement without modifying the ledger")
+    p.add_argument("--json", action="store_true", help="JSON output mode")
+    p.add_argument("--config", default=None)
+
+    p = sub.add_parser(
         "pr-status",
         help="[Deprecated: use agent-pull-requests status] Show tracked PR metadata + live verdict/conflict/merge state "
         "(reconciles against the provider; recommends pull-forward when "
@@ -316,6 +330,51 @@ def cmd_pr_abandon(args: argparse.Namespace) -> int:
         print(result.get("error", ""), file=sys.stderr)
     else:
         output.err(result.get("error", "pr-abandon failed."))
+    return 0 if result.get("success") else 1
+
+
+def cmd_pr_reconcile_creation(args: argparse.Namespace) -> int:
+    """Locally retire one ambiguous stale publishing reservation."""
+    from . import pr_creation_reconcile
+
+    use_json = getattr(args, "json", False)
+    try:
+        config = cfg.load_config(Path(args.config) if args.config else None)
+    except Exception as e:
+        if use_json:
+            return output._json_error(str(e))
+        raise
+    worktree_id = worktree_identity._infer_worktree_id(args.worktree_id, config)
+    if not worktree_id:
+        msg = "Could not determine worktree ID. Pass it explicitly or run from inside a worktree."
+        return output._json_error(msg) if use_json else _err_exit(msg)
+    worktree_id = worktree_identity._resolve_worktree_id(worktree_id, project=config.repo_name)
+    result = pr_creation_reconcile.reconcile_creation(
+        worktree_id,
+        config,
+        creation_id=getattr(args, "creation", None) or "",
+        expected_revision=getattr(args, "expected_revision", None),
+        reason=getattr(args, "reason", None) or "",
+        confirm=getattr(args, "confirm", False),
+        dry_run=getattr(args, "dry_run", False),
+    )
+    if use_json:
+        output._json_output(result)
+    elif result.get("dry_run") and result.get("success"):
+        action = "would retire" if result.get("would_reconcile") else "is already retired"
+        output.ok(
+            f"Dry run: local PR creation {result['pr_id']} {action} (proposed state: abandoned, "
+            "publication outcome: unknown); ledger was not modified."
+        )
+    elif result.get("creation_reconciled"):
+        output.ok(
+            f"Local PR creation {result['pr_id']} retired (publication outcome remains unknown); "
+            "no provider PR was closed and ordinary finalization gates are unchanged."
+        )
+    elif result.get("needs_confirm"):
+        print(result.get("error", ""), file=sys.stderr)
+    else:
+        output.err(result.get("error", "pr-reconcile-creation failed."))
     return 0 if result.get("success") else 1
 
 

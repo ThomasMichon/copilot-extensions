@@ -39,6 +39,10 @@ start Python or perform executable discovery. Missing-resident behavior remains
 in the separate cold transport controls.
 The existing native lane explicitly selects the complete command-entry transport
 matrix too, rather than only the process-free original-guard control.
+Detailed [native tool-hook diagnostics](../../plugins/agent-worktrees/docs/native-tool-hook-diagnostics.md)
+cover launch evidence, phase-free controls, buffered/retained clocks and their
+limits. These optional observations do not qualify historical causes, observer
+overhead, lifetime or composed latency.
 Registered post-tool work-count controls require one original membership
 validation per event on both engines in legacy and selected-cell contexts.
 Direct prepared-read helper calls retain their own admission check.
@@ -56,6 +60,12 @@ Large valid warnings and oversized non-BMP or HTML-sensitive reasons require
 explicit truncation without losing a confirmed decision. Both native engines
 consume the bounded large response through their original 500 ms transport,
 including Windows PowerShell 5's HTML-sensitive client reserialization.
+
+The source-only Job-owner and full-portfolio profiles retain the original
+native selectors and deadlines. Their sampling, privacy, retention and cleanup
+contracts are in
+[Owned runner and full-portfolio observation](../../plugins/agent-worktrees/docs/native-tool-hook-diagnostics.md#owned-runner-and-full-portfolio-observation).
+Instrumented results remain nonacceptance, including nonreproductions.
 
 The focused Worktrees credential-isolation regression is
 `tests/test_git_credential_isolation.py`, selected through the canonical
@@ -86,7 +96,10 @@ original scripts without these probes. Probe overhead is included in diagnostic
 timings; passing observations are nonreproduction, not an explanation or fix
 for an earlier timeout. Production scripts, retries and deadlines are unchanged.
 
-The same file's `-k registered_policy_timeout_observation` selection invokes
+Focused sender, receiver and original-child observations are documented in
+[Focused original sender observation](../../plugins/agent-worktrees/docs/native-tool-hook-diagnostics.md#focused-original-sender-observation).
+
+The membership-tail file's `-k registered_policy_timeout_observation` selection invokes
 the unchanged `cross-modes` cell composition on both engines. Only that test
 module's subprocess namespace is adapted. If its original ten-second entry
 times out, the adapter reports fixed shell-build/policy-start/policy-complete

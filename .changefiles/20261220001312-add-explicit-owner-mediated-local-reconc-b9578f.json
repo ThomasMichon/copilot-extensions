@@ -1,0 +1,9 @@
+{
+  "comment": "Add explicit owner-mediated local reconciliation (pr-reconcile-creation) for stale creating/publishing PR reservations preserving unknown publication outcome",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

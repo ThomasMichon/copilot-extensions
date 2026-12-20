@@ -53,9 +53,14 @@ from agent_logger.config import load_config
 from agent_logger.secret_patterns import SECRET_PATTERNS as SECRET_PATTERNS
 from agent_logger.secret_patterns import redact as redact
 from agent_logger.segmenter.digest import (  # noqa: F401 -- re-exported
+    ANALYTICS_SCHEMA as ANALYTICS_SCHEMA,
+    ANALYTICS_SCHEMA_VERSION as ANALYTICS_SCHEMA_VERSION,
     DEFAULT_MAX_TOOL_OUTPUT as DEFAULT_MAX_TOOL_OUTPUT,
     DEFAULT_MAX_TOTAL as DEFAULT_MAX_TOTAL,
     DEFAULT_SEGMENT_SIZE as DEFAULT_SEGMENT_SIZE,
+    DIGEST_ANALYTICS_FILE as DIGEST_ANALYTICS_FILE,
+    DIGEST_CONTEXT_FILE as DIGEST_CONTEXT_FILE,
+    AnalysisCollector as AnalysisCollector,
     TurnStats as TurnStats,
     build_session_digest as build_session_digest,
     clear_digest_dir as clear_digest_dir,
@@ -73,12 +78,15 @@ from agent_logger.segmenter.digest import (  # noqa: F401 -- re-exported
 )
 from agent_logger.segmenter.platform import detect_machine
 from agent_logger.segmenter.turn_stream import (  # noqa: F401 -- re-exported
+    DEFAULT_PROFILE as DEFAULT_PROFILE,
     SKIP_EVENT_TYPES as SKIP_EVENT_TYPES,
     SKIP_TOOL_NAMES as SKIP_TOOL_NAMES,
+    VALID_PROFILES as VALID_PROFILES,
     TurnStream as TurnStream,
     parse_events as parse_events,
     strip_system_tags as strip_system_tags,
     truncate as truncate,
+    validate_profile as validate_profile,
 )
 
 # Pre-extraction private names, kept for existing importers.
@@ -297,11 +305,14 @@ def write_manifest(
     nas_root: Path,
     since: str | None = None,
     cutoff: str | None = None,
+    *,
+    profile: str = DEFAULT_PROFILE,
 ) -> Path:
     """Write manifest.yaml to the digest directory.
 
     Returns the path to the written manifest.
     """
+    validate_profile(profile)
     created_at = session_start.get("start_time") or workspace.get("created_at", "")
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     branch = session_start.get("branch") or workspace.get("branch", "")
@@ -320,8 +331,10 @@ def write_manifest(
         f"cutoff: {_yaml_escape(cutoff or '')}",
         f"checkpoint_count: {len(checkpoints)}",
         f"turn_count: {turn_count}",
-        "segments:",
     ]
+    if profile != DEFAULT_PROFILE:
+        lines.append(f"profile: {_yaml_escape(profile)}")
+    lines.append("segments:")
     for seg in segments:
         lines.append(f'  - "{seg}"')
 
@@ -333,7 +346,7 @@ def write_manifest(
             prev_created = prev.get("created_at", "")
             # Check NAS for existing full digest
             prev_nas_dir = nas_root / machine / prev_id
-            has_full = _has_full_digest(prev_nas_dir)
+            has_full = _has_full_digest(prev_nas_dir, profile=profile)
             lines.append(f"  - id: {_yaml_escape(prev_id)}")
             lines.append(f"    machine: {_yaml_escape(prev_machine)}")
             lines.append(f"    created_at: {_yaml_escape(prev_created)}")
@@ -351,34 +364,43 @@ def _sanitize_ts(ts: str) -> str:
     return ts.replace(":", "-")
 
 
-def _digest_dir_name(since: str | None, cutoff: str | None) -> str:
-    """Derive the digest subdirectory name from the time window.
+def _digest_dir_name(
+    since: str | None,
+    cutoff: str | None,
+    profile: str = DEFAULT_PROFILE,
+) -> str:
+    """Derive the digest subdirectory name from the time window and profile.
 
     Returns 'full' when no --since is given (even if cutoff is set, the
     digest starts from session start), or 'since-{ts}' / 'since-{ts}__until-{ts}'
-    for windowed digests.
+    for windowed digests. Non-default profiles append ``--{profile}`` so they
+    never overwrite a canonical log digest.
     """
+    validate_profile(profile)
     if not since:
-        return "full"
-    parts = [f"since-{_sanitize_ts(since)}"]
-    if cutoff:
-        parts.append(f"until-{_sanitize_ts(cutoff)}")
-    return "__".join(parts)
+        base = "full"
+    else:
+        parts = [f"since-{_sanitize_ts(since)}"]
+        if cutoff:
+            parts.append(f"until-{_sanitize_ts(cutoff)}")
+        base = "__".join(parts)
+    if profile != DEFAULT_PROFILE:
+        return f"{base}--{profile}"
+    return base
 
 
-def _has_full_digest(session_dir: Path) -> bool:
-    """Check if a session directory contains a full digest.
+def _has_full_digest(session_dir: Path, profile: str = DEFAULT_PROFILE) -> bool:
+    """Check if a session directory contains a full digest for ``profile``.
 
-    Supports both the new layout (full/ subdir) and legacy flat layout
-    (manifest.yaml at the session root).
+    Supports both the new layout (``full/`` or ``full--<profile>/`` subdir)
+    and legacy flat layout (``manifest.yaml`` at the session root for ``log``).
     """
-    # New layout
-    full_dir = session_dir / "full"
+    validate_profile(profile)
+    full_name = _digest_dir_name(None, None, profile=profile)
+    full_dir = session_dir / full_name
     if full_dir.is_dir() and (full_dir / "manifest.yaml").exists():
         return True
-    # Legacy flat layout
-    if (session_dir / "manifest.yaml").exists():
-        # Check it's not an index.yaml-only dir — legacy has segments too
+    if profile == DEFAULT_PROFILE and (session_dir / "manifest.yaml").exists():
         return any(f.name.endswith("-turns.md") for f in session_dir.iterdir() if f.is_file())
     return False
 
@@ -426,7 +448,12 @@ def _write_index(session_persist_dir: Path, session_id: str) -> Path:
             if ":" in line and not line.startswith(" "):
                 k, v = line.split(":", 1)
                 meta[k.strip()] = v.strip().strip('"')
-        is_full = sub.name == "full"
+        manifest_full = meta.get("is_full_session")
+        is_full = (
+            manifest_full == "true"
+            if manifest_full in ("true", "false")
+            else sub.name == "full"
+        )
         entries.append({
             "dir": sub.name,
             "since": meta.get("since", ""),
@@ -462,17 +489,21 @@ def write_to_nas(
     backfill: bool = True,
     backfill_count: int = DEFAULT_BACKFILL_COUNT,
     since: str | None = None,
+    *,
+    profile: str = DEFAULT_PROFILE,
 ) -> tuple[Path, Path]:
     """Write a session digest (segments + manifest) to the persistent store.
 
     Digests are stored in subdirectories keyed by time window:
-      {machine}/{session-id}/full/          — no --since
-      {machine}/{session-id}/since-{ts}/    — windowed digest
+      {machine}/{session-id}/full/             — no --since (profile='log')
+      {machine}/{session-id}/full--analysis/   — no --since (profile='analysis')
+      {machine}/{session-id}/since-{ts}/       — windowed digest
 
     Returns (session_dir, digest_dir).
     """
+    validate_profile(profile)
     nas_session_dir = nas_root / machine / session_id
-    digest_name = _digest_dir_name(since, cutoff)
+    digest_name = _digest_dir_name(since, cutoff, profile=profile)
     nas_digest_dir = nas_session_dir / digest_name
     nas_digest_dir.mkdir(parents=True, exist_ok=True)
 
@@ -492,16 +523,17 @@ def write_to_nas(
         max_tool_output=max_tool_output,
         clean=False,
         stream_factory=TurnStream,
+        profile=profile,
     )
 
     # Find previous sessions (auto-scoped to same worktree/repo)
     previous = find_previous_sessions(session_dir, count=backfill_count)
 
-    # Backfill previous sessions that lack full digests
+    # Backfill previous sessions that lack full digests for this profile
     if backfill:
         for prev in previous:
             prev_nas_dir = nas_root / machine / prev["id"]
-            if _has_full_digest(prev_nas_dir):
+            if _has_full_digest(prev_nas_dir, profile=profile):
                 continue
             print(f"Backfilling session {prev['id'][:8]}...", file=sys.stderr)
             try:
@@ -514,6 +546,7 @@ def write_to_nas(
                     max_tool_output=max_tool_output,
                     segment_size=segment_size,
                     backfill=False,
+                    profile=profile,
                 )
             except Exception as e:
                 print(f"Warning: backfill failed for {prev['id'][:8]}: {e}", file=sys.stderr)
@@ -532,6 +565,7 @@ def write_to_nas(
         nas_root=nas_root,
         since=since,
         cutoff=cutoff,
+        profile=profile,
     )
 
     # Update session-level index.yaml
@@ -544,7 +578,7 @@ def write_to_nas(
 # Main
 # ---------------------------------------------------------------------------
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
         prog="collate-session",
         description="Collate Copilot CLI session artifacts into a structured digest.",
@@ -586,6 +620,16 @@ def main() -> None:
         default=DEFAULT_SEGMENT_SIZE,
         help=f"Max chars per transcript segment (default: {DEFAULT_SEGMENT_SIZE})",
     )
+    parser.add_argument(
+        "--profile",
+        choices=VALID_PROFILES,
+        default=DEFAULT_PROFILE,
+        help=(
+            "Digest profile: 'log' (default, compact prose) or 'analysis' "
+            "(per-turn usage, tool timing/failures/retry streaks, subagent/skill/"
+            "compaction markers, and 00-analytics.json sidecar in segmented mode)"
+        ),
+    )
     # NAS output options
     parser.add_argument(
         "--nas",
@@ -607,7 +651,7 @@ def main() -> None:
         action="store_true",
         help="Skip backfilling previous sessions that lack digests",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     try:
         session_dir = resolve_session_dir(args.session)
@@ -638,6 +682,7 @@ def main() -> None:
                 segment_size=args.segment_size,
                 backfill=not args.no_backfill,
                 since=args.since,
+                profile=args.profile,
             )
             nas_ok = True
             print(f"Digest written to: {nas_digest_dir}")
@@ -658,6 +703,7 @@ def main() -> None:
             segment_size=args.segment_size,
             max_tool_output=args.max_tool_output,
             stream_factory=TurnStream,
+            profile=args.profile,
         ).files
         print(f"Wrote {len(files)} segment(s) to {out_dir.resolve()}:")
         for filename in files:
@@ -679,6 +725,7 @@ def main() -> None:
             max_tool_output=args.max_tool_output,
             max_total=args.max_total,
             stream_factory=TurnStream,
+            profile=args.profile,
         )
         print(digest)
 

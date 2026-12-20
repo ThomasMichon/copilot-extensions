@@ -11,7 +11,6 @@ silently bypassing it.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -26,7 +25,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 from agent_procutil import no_window_kwargs
 
@@ -42,8 +40,14 @@ from .master_cold_recovery import (
     DEFAULT_COLD_RETRY_DELAYS, fetch_with_cold_recovery, has_fresh_single_pr_facts,
 )
 from .master_harness import (
-    HARNESS_ENV, HarnessDeclaration, format_credential_diagnostic, harness_subprocess_cwd,
-    harness_subprocess_env, merge_harness_config, parse_harnesses, select_harness,
+    HARNESS_ENV, HarnessDeclaration,
+    build_review_observation as _review_observation,
+    derive_review_decision as _derive_review_decision,
+    format_credential_diagnostic, harness_subprocess_cwd,
+    harness_subprocess_env, merge_harness_config, parse_harnesses,
+    provider_identity_matches as _provider_matches,
+    render_master_pr_url as _pr_url,
+    select_harness,
     validate_abs_path as _validate_abs_path,
     validate_credential_command as _validate_credential_command,
     validate_master_config_bounds as _validate_master_config_bounds,
@@ -52,6 +56,7 @@ from .master_harness import (
 )
 from .refresh_hints import REFRESH_HINT_PROTOCOL, validate_refresh_hint_number
 from .repository_contract import PROTOCOL as REPOSITORY_PROTOCOL
+from .repository_contract import validate_repo_slug
 from .watch_contract import PRSnapshot
 
 SCHEMA = "agent-pull-requests.master-federation/v1"
@@ -195,50 +200,6 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
         self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str,
     ) -> None:
         raise MasterUnavailableError("master_redirect_refused", f"HTTP {code}")
-
-
-_AUTHORITATIVE_DECISIONS = frozenset({"APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED"})
-
-
-def _derive_review_decision(facts: dict[str, Any]) -> str:
-    """Preserve only an authoritative upstream aggregate decision; never synthesize one."""
-    decision = facts.get("review_decision")
-    if isinstance(decision, str) and decision in _AUTHORITATIVE_DECISIONS:
-        return decision
-    return ""
-
-
-def _pr_url(identity: dict[str, Any], repo: str, number: int) -> str:
-    provider = str(identity.get("provider") or "")
-    endpoint = str(identity.get("endpoint") or "").rstrip("/")
-    if provider == "github":
-        return f"https://github.com/{repo}/pull/{number}"
-    if provider == "gitea" and endpoint:
-        return f"{endpoint}/{repo}/pulls/{number}"
-    return f"{endpoint}/{repo}/pull/{number}" if endpoint else f"{repo}#{number}"
-
-
-def _review_observation(facts: dict[str, Any]) -> dict[str, Any] | None:
-    """Carry authoritative review-change fingerprints without fabricating reviewDecision."""
-    if facts.get("reviews_complete") is not True:
-        return None
-    reviews = facts.get("reviews")
-    if not isinstance(reviews, list):
-        return None
-    canonical = json.dumps(reviews, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-    return {"fingerprints": {"approvals": digest}}
-
-
-def _provider_matches(identity: dict[str, Any], expected_provider: str | None) -> bool:
-    if expected_provider is None:
-        return True
-    if str(identity.get("provider") or "").casefold() != expected_provider.casefold():
-        return False
-    if expected_provider.casefold() == "github":
-        host = (urlsplit(str(identity.get("endpoint") or "")).hostname or "").casefold()
-        return host in ("github.com", "api.github.com")
-    return True
 
 
 def _build_snapshot_and_status(
@@ -623,8 +584,8 @@ class MasterClient:
             raise MasterUnavailableError("master_response_invalid", "JSON object required")
         return parsed
 
-    def list_repositories(self) -> dict[str, Any]:
-        payload = self._exchange("GET", "/v1/repositories")
+    def list_repositories(self, *, deadline_override: float | None = None) -> dict[str, Any]:
+        payload = self._exchange("GET", "/v1/repositories", deadline_override=deadline_override)
         repos = payload.get("repositories")
         if (
             payload.get("protocol") != REPOSITORY_PROTOCOL
@@ -644,8 +605,10 @@ class MasterClient:
                 not isinstance(target, str)
                 or not _TARGET_RE.fullmatch(target)
                 or not isinstance(identity, dict)
-                or not isinstance(identity.get("repo"), str)
-                or not _REPO_RE.fullmatch(identity["repo"])
+                or not validate_repo_slug(
+                    identity.get("repo"),
+                    provider=identity.get("provider") if isinstance(identity.get("provider"), str) else None,
+                )
             ):
                 raise MasterUnavailableError("master_response_invalid", "invalid repository entry")
         self._namespace = payload["namespace"]
@@ -657,9 +620,11 @@ class MasterClient:
     def health(self) -> dict[str, Any]:
         return self.list_repositories()
 
-    def capabilities(self, target: str) -> dict[str, Any]:
+    def capabilities(self, target: str, *, deadline_override: float | None = None) -> dict[str, Any]:
         slug = _validate_target_slug(target)
-        payload = self._exchange("GET", f"/v1/repositories/{slug}/capabilities")
+        payload = self._exchange(
+            "GET", f"/v1/repositories/{slug}/capabilities", deadline_override=deadline_override,
+        )
         identity = payload.get("identity")
         if (
             payload.get("protocol") != REPOSITORY_PROTOCOL
@@ -669,8 +634,10 @@ class MasterClient:
             or not isinstance(payload.get("repository_key"), str)
             or not payload["repository_key"]
             or not isinstance(identity, dict)
-            or not isinstance(identity.get("repo"), str)
-            or not _REPO_RE.fullmatch(identity["repo"])
+            or not validate_repo_slug(
+                identity.get("repo"),
+                provider=identity.get("provider") if isinstance(identity.get("provider"), str) else None,
+            )
         ):
             raise MasterUnavailableError(
                 "master_response_invalid", f"invalid capabilities for {slug!r}",
@@ -701,11 +668,11 @@ class MasterClient:
         )
         return payload
 
-    def _binding(self, target: str) -> _TargetBinding:
+    def _binding(self, target: str, *, deadline_override: float | None = None) -> _TargetBinding:
         slug = _validate_target_slug(target)
         existing = self._bindings.get(slug)
         if existing is None:
-            self.capabilities(slug)
+            self.capabilities(slug, deadline_override=deadline_override)
             existing = self._bindings[slug]
         return existing
 
@@ -739,8 +706,8 @@ class MasterClient:
             )
         return dict(response["result"])
 
-    def _refresh_discovery(self) -> dict[str, str]:
-        info = self.list_repositories()
+    def _refresh_discovery(self, *, deadline_override: float | None = None) -> dict[str, str]:
+        info = self.list_repositories(deadline_override=deadline_override)
         discovered: dict[str, str] = {}
         ambiguous: set[str] = set()
         for item in info["repositories"]:
@@ -759,10 +726,10 @@ class MasterClient:
         self._bindings.clear()
         return discovered
 
-    def resolve_target(self, repo: str) -> str | None:
+    def resolve_target(self, repo: str, *, deadline_override: float | None = None) -> str | None:
         scoped = self._client_for_repo(repo)
         if scoped is not self:
-            return scoped.resolve_target(repo)
+            return scoped.resolve_target(repo, deadline_override=deadline_override)
         key = repo.casefold()
         if key in self.config.targets:
             return self.config.targets[key]
@@ -775,7 +742,7 @@ class MasterClient:
             or now - self._discovered_at >= self.config.discovery_ttl_seconds
         )
         if stale:
-            self._refresh_discovery()
+            self._refresh_discovery(deadline_override=deadline_override)
         if key in self._ambiguous_repos:
             raise MasterUnavailableError(
                 "master_target_ambiguous",

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import hashlib
 import os
 from pathlib import Path
+import re
 import stat
 import time
 from typing import TYPE_CHECKING, Any, cast
@@ -64,7 +66,39 @@ ADO_V3_CAPABILITIES: dict[str, Any] = {
 }
 
 
-def validate_population_filter(raw: object, repo: str) -> Expression:
+_PULLS_VIEW_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+MAX_PULLS_VIEWS = 16
+
+
+def validate_pulls_views(raw: object) -> tuple[str, ...]:
+    """Validate explicit ADO ``/_pulls`` view IDs for ``prs-list-data-provider``."""
+    if not isinstance(raw, (list, tuple)) or not 1 <= len(raw) <= MAX_PULLS_VIEWS:
+        raise ValueError("pulls_views must be a non-empty bounded list of view IDs")
+    seen: set[str] = set()
+    cleaned: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not _PULLS_VIEW_ID_RE.fullmatch(item) or item in seen:
+            raise ValueError(f"invalid or duplicate pulls_views entry: {item!r}")
+        seen.add(item)
+        cleaned.append(item)
+    return tuple(cleaned)
+
+
+def default_repo_filter(repo: str) -> Expression:
+    """Repo-scoped residual filter used when ``pulls_views`` supplies the bounded ADO query."""
+    return Expression.parse({"protocol": FILTER_PROTOCOL, "where": {"repo": [repo]}})
+
+
+def effective_filter_revision(expression: Expression, pulls_views: tuple[str, ...] = ()) -> str:
+    if not pulls_views:
+        return expression.revision
+    material = f"{expression.revision}|pulls_views:{','.join(pulls_views)}"
+    return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
+
+def validate_population_filter(
+    raw: object, repo: str, *, allow_unbounded_cover: bool = False,
+) -> Expression:
     """Validate an ADO v2-acquisition filter and reject unfiltered ``[None]`` covers."""
     try:
         expression = raw if isinstance(raw, Expression) else Expression.parse(raw)
@@ -72,17 +106,21 @@ def validate_population_filter(raw: object, repo: str) -> Expression:
         cover = plan_query_cover(expression, ADO_V3_ACQUISITION)
     except (FilterError, ValueError, TypeError) as exc:
         raise ValueError(f"invalid population_filter: {exc}") from None
-    if not cover or any(branch is None for branch in cover):
+    if not allow_unbounded_cover and (not cover or any(branch is None for branch in cover)):
         raise ValueError(
             "population_filter requires a bounded ADO query cover; unfiltered repository scan [None] is forbidden"
         )
     return expression
 
 
-def load_population_filter(raw: object, repo: str) -> Expression:
+def load_population_filter(
+    raw: object, repo: str, *, allow_unbounded_cover: bool = False,
+) -> Expression:
     """Load an inline filter dict/Expression or a bounded regular JSON filter file."""
     if isinstance(raw, (Expression, dict)):
-        return validate_population_filter(raw, repo)
+        return validate_population_filter(
+            raw, repo, allow_unbounded_cover=allow_unbounded_cover,
+        )
     if not isinstance(raw, str) or not raw.strip() or "\0" in raw:
         raise ValueError("population_filter must be an inline filter object or absolute JSON file path")
     path = Path(raw)
@@ -104,7 +142,9 @@ def load_population_filter(raw: object, repo: str) -> Expression:
         parsed = json_object(path.read_bytes())
     except (OSError, UnicodeError, ValueError, RecursionError):
         raise ValueError("population_filter file does not contain a valid JSON object") from None
-    return validate_population_filter(parsed, repo)
+    return validate_population_filter(
+        parsed, repo, allow_unbounded_cover=allow_unbounded_cover,
+    )
 
 
 def _qualify_explicit_snapshot(binding: NativeObservationBinding, *, checkpoint: Checkpoint) -> None:
@@ -194,14 +234,18 @@ def qualify(
         or not isinstance(expression, Expression)
     ):
         raise ValueError("ADO population_filter observation not selected")
+    pulls_views = tuple(getattr(binding, "pulls_views", ()) or ())
     cache_key: tuple[object, ...] | None = None
     now_mono = time.monotonic()
     if cache is not None and ttl_seconds > 0:
-        cache_key = _qualify_cache_key(binding, expression)
+        cache_key = (*_qualify_cache_key(binding, expression), pulls_views)
         cached = cache.get(cache_key)
         if cached is not None and now_mono < cached[0]:
             return cached[1]
-    support = filtered_native.qualify(binding, checkpoint=checkpoint, native_groups=True)
+    support = filtered_native.qualify(
+        binding, checkpoint=checkpoint, native_groups=True,
+        require_pulls_views=bool(pulls_views),
+    )
     try:
         expression.require(support, {identity.repo})
         cover = plan_query_cover(expression, support["acquisition"])
@@ -209,7 +253,7 @@ def qualify(
         raise RepositoryNativeUnsupported(
             "selected native ADO population contract cannot execute configured population_filter"
         ) from None
-    if not cover or any(branch is None for branch in cover):
+    if not pulls_views and (not cover or any(branch is None for branch in cover)):
         raise RepositoryNativeUnsupported(
             "configured population_filter resolved to an unfiltered scan [None]"
         )
@@ -237,6 +281,8 @@ def inventory(
     """Run rotated v3 ADO population and map confirmed matches into a repository inventory."""
     identity = cast(RepositoryIdentity, binding.repository_identity)
     expression = cast(Expression, binding.population_filter)
+    pulls_views = tuple(getattr(binding, "pulls_views", ()) or ())
+    filter_rev = effective_filter_revision(expression, pulls_views)
 
     def check() -> None:
         owner.store.check_current(expires_at, checkpoint)
@@ -248,10 +294,10 @@ def inventory(
             "numbers": [],
             "pages": 0,
             "error": "provider_retry_after_cooldown",
-            "filter_revision": expression.revision,
+            "filter_revision": filter_rev,
         }
     deadline = time.monotonic() + max(0, expires_at - owner.store.clock())
-    cursor_key = (binding.account, expression.revision)
+    cursor_key = (binding.account, filter_rev)
     offset = owner._population_query_cursors.get(cursor_key, 0)
 
     def captured() -> None:
@@ -263,7 +309,7 @@ def inventory(
     cached_support: Document | None = None
     qualify_cache = getattr(owner, "_population_qualify_cache", None)
     if isinstance(qualify_cache, dict):
-        cached_entry = qualify_cache.get(_qualify_cache_key(binding, expression))
+        cached_entry = qualify_cache.get((*_qualify_cache_key(binding, expression), pulls_views))
         if cached_entry is not None and time.monotonic() < cached_entry[0]:
             cached_support = cached_entry[1]
 
@@ -285,6 +331,7 @@ def inventory(
                 on_retry_after=note_cooldown,
                 native_groups=True,
                 qualified_support=cached_support,
+                allow_extended_pages=True,
             )
         else:
             scan = filtered_native.population(
@@ -299,6 +346,7 @@ def inventory(
                 owner_checkpoint=check,
                 on_retry_after=note_cooldown,
                 native_groups=True,
+                allow_extended_pages=True,
             )
     except RepositoryNativeUnsupported:
         raise
@@ -309,7 +357,7 @@ def inventory(
             "numbers": [],
             "pages": 0,
             "error": "population_unavailable",
-            "filter_revision": expression.revision,
+            "filter_revision": filter_rev,
         }
 
     outcome = str(scan.get("outcome") or "unavailable")
@@ -319,7 +367,7 @@ def inventory(
             "numbers": [],
             "pages": 0,
             "error": "population_invalid_outcome",
-            "filter_revision": expression.revision,
+            "filter_revision": filter_rev,
         }
     error = str(scan.get("error") or "")
     pages = scan.get("pages")
@@ -331,7 +379,7 @@ def inventory(
             "numbers": [],
             "pages": pages,
             "error": error or "population_unavailable",
-            "filter_revision": expression.revision,
+            "filter_revision": filter_rev,
         }
 
     raw_pulls = scan.get("pulls")
@@ -341,7 +389,7 @@ def inventory(
             "numbers": [],
             "pages": 0,
             "error": "population_invalid_pulls",
-            "filter_revision": expression.revision,
+            "filter_revision": filter_rev,
         }
     matched: list[int] = []
     seen: set[int] = set()
@@ -372,7 +420,7 @@ def inventory(
         "numbers": matched,
         "pages": pages,
         "error": error if outcome != "complete" else "",
-        "filter_revision": expression.revision,
+        "filter_revision": filter_rev,
     }
 
 
@@ -514,7 +562,7 @@ def drain_pending_reconciliations(
             return False, reads_used, drained_keys, result
         for name in totals:
             totals[name] += result[name]
-        reads_used += len(completed_keys)
+        reads_used += max(len(completed_keys), result["observed"] + result["unavailable"])
 
         before_set = set(pending_keys)
         pending_keys = _current_pending()
@@ -553,8 +601,9 @@ def publish_or_drain_inventory(
     authority: Authority = {"expires_at": expires_at, "checkpoint": checkpoint}
 
     def _publish() -> None:
-        while len(prepared) > budget:
-            chunk = list(prepared)[:budget]
+        chunk_limit = max(1, budget)
+        while len(prepared) > chunk_limit:
+            chunk = list(prepared)[:chunk_limit]
             batch = {key: prepared[key] for key in chunk}
             batch_ancestry = {
                 key: prepared_ancestry[key] for key in chunk if key in prepared_ancestry

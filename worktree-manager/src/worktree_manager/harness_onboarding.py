@@ -175,6 +175,25 @@ def compose_checkout(harness: Path, companion: Path, *, enabled: bool = True) ->
             overlay.retire_composed_locked(output)
 
 
+def _resolve_activation_policy(
+    app: str, root: Path, project: str, anchor: Path, companion: Path | None, target: str,
+) -> str:
+    result = subprocess.run(
+        [sys.executable, "-I", "-B", "-m", "worktree_manager.onboarding_policy", app,
+         str(root), project, str(anchor), str(companion or ""), target],
+        executable=sys.executable, check=False, capture_output=True, text=True, timeout=30,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if result.returncode:
+        detail = (result.stderr or result.stdout or "").strip()
+        suffix = f": {detail[-1000:]}" if detail else ""
+        raise ValueError(
+            f"{app} activation policy could not be resolved "
+            f"(exit {result.returncode}){suffix}"
+        )
+    return result.stdout.strip()
+
+
 def target_machines(anchor: Path, project_config: Path) -> tuple[str, ...]:
     tables = []
     for path in (anchor / "machines.yaml", anchor / ".agent-worktrees/machines.yaml"):
@@ -399,15 +418,9 @@ def main(argv: list[str] | None = None) -> int:
             def activation(app: str) -> str:
                 if (project, app) in roles:
                     return roles[project, app]
-                result = subprocess.run(
-                    [sys.executable, "-I", "-B", "-m", "worktree_manager.onboarding_policy", app,
-                     str(root), project, str(anchor), str(companion or ""), target],
-                    executable=sys.executable, check=False, capture_output=True, text=True, timeout=30,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                roles[project, app] = _resolve_activation_policy(
+                    app, root, project, anchor, companion, target,
                 )
-                if result.returncode:
-                    raise ValueError(f"{app} activation policy could not be resolved")
-                roles[project, app] = result.stdout.strip()
                 return roles[project, app]
             return registered_suite.HarnessPolicy(gate, machines, fleet_config=fleet if fleet and fleet.exists() else None,
                                                   fleet_target=target if fleet and fleet.exists() else None, activation=activation)

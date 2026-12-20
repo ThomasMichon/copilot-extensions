@@ -38,8 +38,8 @@ from .session_liveness import session_liveness
 from .status_monitor_reap_stale import current_runtime_python
 
 DEFAULT_STAGGER_SECONDS = 2.0
-DEFAULT_LAUNCH_TIMEOUT_SECONDS = 90.0
-DEFAULT_EMBODY_WAIT_SESSION_SECONDS = 30.0
+DEFAULT_LAUNCH_TIMEOUT_SECONDS = 150.0 if sys.platform == "win32" else 90.0
+DEFAULT_EMBODY_WAIT_SESSION_SECONDS = 90.0 if sys.platform == "win32" else 30.0
 DEFAULT_AUTH_CHECK_TIMEOUT_SECONDS = 5.0
 _TERMINAL_STATUSES = frozenset({"complete", "completed", "finalized", "orphaned", "archived"})
 _COPILOT_TOKEN_ENV_VARS = ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN")

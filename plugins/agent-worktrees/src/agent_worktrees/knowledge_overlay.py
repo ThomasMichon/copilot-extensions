@@ -470,12 +470,12 @@ def _compose_locked(
             for name, definition in legacy_settings.marketplaces.items()
             if _is_local_marketplace(definition)
         }
-    from . import promoted_footprint_overlay
+    from . import promoted_footprint_ledger
 
     ledger_owned_marketplaces = {
         name
         for name, value in marketplaces.items()
-        if promoted_footprint_overlay.is_ledger_owned_marketplace(output_path, name, value)
+        if promoted_footprint_ledger.is_ledger_owned_marketplace(output_path, name, value)
     }
     proven_legacy_names = (
         _legacy_local_marketplaces(

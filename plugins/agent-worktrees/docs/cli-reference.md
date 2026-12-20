@@ -957,7 +957,9 @@ readers ignore additional fields. No prior fields or forms are retired.
 | `state` | `live` only with positive native-to-target-mux binding; otherwise `starting` (unregistered or old/incompatible head), `unknown`, `dry-run`, `not-started`, or `launch-failed` |
 | `session_id`, `session_verified`, `session_reason` | Observed registered native head, positive confirmation and reason. Fresh launches do not report an incompatible older head as their new session. `resume_session` separately identifies a selected conversation, not proof it booted |
 | `native_process` | Confirmed binding's mux/pane identity, pane/Copilot PIDs and process birth identities; `null` without confirmation |
-| `session_wait` | `not-requested`, `confirmed`, `timeout`, or `exited` for a confirmed nonzero launch exit |
+| `session_wait` | `not-requested`, `confirmed`, `startup-in-progress` (exact cold-launch pane and launched process positively live at deadline), `timeout`, or `exited` for a confirmed launch exit before confirmation |
+| `startup_in_progress`, `pane_observation` | Present when a bounded wait reaches its deadline without confirmation: whether positive exact-pane startup was verified, plus the sampled `(session_name, pane_id, window_pane, pane_pid, pane_start_time, status, launch_active)` evidence |
+| `diagnostic_command`, `inspect_commands` | Present when a bounded wait reaches its deadline without confirmation: exact read-only inspection commands targeting the launched pane (e.g. `psmux capture-pane -p -t wt-<worktree-id>:<window>.<pane> -S -15` and `agent-worktrees head-session --worktree-id <worktree-id> --json`) |
 | `exit_code`, `launch_log_path` | Present on `exited`: the observed native exit code and activity log path |
 
 Default behavior does not sleep: it performs one target-local observation.
@@ -974,7 +976,10 @@ historical sessions or write a separate launch journal. Anchor receipts remain
 owner.
 
 `--wait-session-timeout <finite-nonnegative-seconds>` opts into repeated
-target-local registration/liveness checks up to an observation deadline.
+target-local registration/liveness checks up to an observation deadline
+(90s is recommended for Windows cold starts with plugin loading; explicit caller
+deadlines are always honored). Periodic single-line progress updates are written
+to stderr during long waits without altering the single JSON receipt on stdout.
 Zero retains one observation. For a compatible live candidate, an incomplete
 process/mux observation is retried at most once per two seconds, not on every
 registration poll. A known head replacement is not accepted. The deadline
@@ -983,10 +988,26 @@ time or how long an already-running identity probe takes to return.
 This option cannot be combined with native restart, even when zero.
 `--verify-timeout` remains mux-only.
 
-Requested native confirmation that times out returns exit 3 and `ok: false`
-without killing, relaunching or replaying a seed. It retains target identity,
-legacy launch fields and observed uncertainty. A launch or seed may already have
-occurred: inspect that target and its existing receipts before any retry.
+When a cold worktree launch reaches the observation deadline without native
+confirmation, `embody` checks the exact `(session, new_pane)` pane, its OS
+process liveness, and positive ongoing launch activity (a live Copilot root
+process or a live non-console-helper descendant under the wrapper pane). If that
+exact pane is unambiguously live with ongoing launch activity (and no correlated
+`pane_exited` event — zero or nonzero — exists), `embody` returns exit 0
+with `ok: true`, `state: "starting"`, `session_verified: false`,
+`session_wait: "startup-in-progress"`, `startup_in_progress: true`,
+`pane_observation`, and read-only `diagnostic_command` / `inspect_commands`
+targeting the exact `session:window.pane` without claiming native registration
+or staged prompt delivery. If the wrapper pane is merely idling post-exit
+(`wrapper-idle`), or the pane is absent, dead, exited, ambiguous, unrelated or
+unavailable — or if the state is `unknown` (such as a binding mismatch or dead
+head) — `embody` returns exit 3, `ok: false` and `session_wait: "timeout"` with
+the same read-only diagnostic commands, without killing, relaunching or
+replaying a seed. A correlated zero exit observed at the deadline returns
+`state: "launch-failed"`, `session_wait: "exited"`, `exit_code: 0`, and exit 3. It retains target
+identity, legacy launch fields and observed uncertainty. A launch or seed may
+already have occurred: inspect that target and its existing receipts before any
+retry.
 An exact nonzero exit observed during this wait instead returns `exited` and
 the native code in JSON. The CLI returns that code in the range 1–255, or 4
 if the recorded code is outside the portable process exit range.

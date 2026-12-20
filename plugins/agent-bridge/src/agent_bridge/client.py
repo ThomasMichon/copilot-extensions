@@ -1389,7 +1389,7 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         reply_to: str | None = None,
         wait: bool = False,
         wait_timeout: float = 120.0,
-        qualified_peer: bool = False,
+        qualified_peer: bool = False, reply_to_auto: bool = False,
     ) -> dict[str, Any]:
         """Deliver to a represented remote session through the carrier."""
         if wait:
@@ -1430,9 +1430,9 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
                 "idempotency_key": idempotency_key,
                 "timeout": timeout,
                 "reply_to": reply_to,
-                "wait": wait,
-                "wait_timeout": wait_timeout if wait else 120.0,
+                "wait": wait, "wait_timeout": wait_timeout if wait else 120.0,
                 **({"qualified_peer": True} if qualified_peer else {}),
+                **({"reply_to_auto": True} if reply_to_auto else {}),
             },
             request_timeout=REMOTE_CARRIER_STARTUP_TIMEOUT + timeout + 15.0,
         ) or {}

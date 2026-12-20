@@ -34,6 +34,8 @@ _Entry = TypeVar("_Entry", bound=Callable[..., object])
 
 class _NativeReadSelection(TypedDict, total=False):
     native_read_concurrency: int
+    native_read_burst_limit: int
+    native_read_pacing_seconds: float
 
 
 class _StaleRemindersSelection(TypedDict, total=False):
@@ -233,10 +235,13 @@ async def _serve(config: ServiceConfig, scope: LaunchScope, stop: asyncio.Event)
         active_review_core()
         report_options["response_limit"] = max(report_options.get("response_limit", 0), RESPONSE_BYTES)
     if isinstance(config, LocalHostConfig):
-        native_options: _NativeReadSelection = (
-            {"native_read_concurrency": config.native_read_concurrency}
-            if config.native_read_concurrency is not None else {}
-        )
+        native_options: _NativeReadSelection = {}
+        if config.native_read_concurrency is not None:
+            native_options["native_read_concurrency"] = config.native_read_concurrency
+        if config.native_read_burst_limit is not None:
+            native_options["native_read_burst_limit"] = config.native_read_burst_limit
+        if config.native_read_pacing_seconds is not None:
+            native_options["native_read_pacing_seconds"] = config.native_read_pacing_seconds
         stale_options: _StaleRemindersSelection = (
             {"stale_reminders": config.repositories.stale_reminders_map}
             if config.repositories.stale_reminders else {}
@@ -282,6 +287,43 @@ async def _serve(config: ServiceConfig, scope: LaunchScope, stop: asyncio.Event)
                 })
             await asyncio.sleep(1)
 
+    master_server: Any = None
+    master_thread: threading.Thread | None = None
+    if isinstance(config, LocalHostConfig) and config.http_master is not None:
+        from .http_master import HttpMasterServer, LocalSocketReader
+        from .local_client import LocalClient
+
+        if hasattr(os, "getuid"):
+            serving_uid = os.getuid()
+            peer_principals = {uid: principal for uid, principal in config.repositories.peers}
+            serving_principal = peer_principals.get(serving_uid)
+            if serving_principal is None:
+                raise ValueError(
+                    f"http_master serving uid {serving_uid} is not an admitted local repository peer"
+                )
+            principal_targets = {
+                b.target for b in config.repositories.bindings if b.principal == serving_principal
+            }
+            missing_targets = [t for t in config.http_master.targets if t not in principal_targets]
+            if missing_targets:
+                raise ValueError(
+                    f"http_master serving principal {serving_principal!r} lacks binding(s) for: "
+                    f"{', '.join(missing_targets)}"
+                )
+        master_cfg = config.http_master.build(namespace=config.namespace)
+        sock_path = config.repositories.socket_path
+        ns = config.namespace
+        master_server = HttpMasterServer(
+            master_cfg,
+            lambda target: LocalSocketReader(LocalClient(sock_path, ns, target)),
+        )
+        master_thread = threading.Thread(
+            target=master_server.serve_forever,
+            name="agent-pull-requests-http-master",
+            daemon=True,
+        )
+        master_thread.start()
+
     observer = asyncio.create_task(observe())
     owner = asyncio.create_task(service.run(stop, drain_timeout=config.drain_timeout))
     try:
@@ -292,14 +334,24 @@ async def _serve(config: ServiceConfig, scope: LaunchScope, stop: asyncio.Event)
     finally:
         scope.stopping.set()
         stop.set()
+        master_settled = True
 
         async def settle() -> None:
+            nonlocal master_settled
             try:
-                await asyncio.gather(owner, return_exceptions=True)
-                await UnsettledService(service, config.drain_timeout).settle()
+                if master_server is not None:
+                    master_settled = bool(await asyncio.to_thread(master_server.close))
+                if master_thread is not None:
+                    await asyncio.to_thread(master_thread.join, 5.0)
             finally:
-                observer.cancel()
-                await asyncio.gather(observer, return_exceptions=True)
+                try:
+                    await asyncio.gather(owner, return_exceptions=True)
+                    await UnsettledService(service, config.drain_timeout).settle()
+                finally:
+                    observer.cancel()
+                    await asyncio.gather(observer, return_exceptions=True)
 
         # Task completion can be a bounded-drain failure, not writer settlement.
         await _join_settlement(asyncio.create_task(settle()))
+        if not master_settled:
+            raise RuntimeError("http_master failed to settle cleanly before shutdown timeout")

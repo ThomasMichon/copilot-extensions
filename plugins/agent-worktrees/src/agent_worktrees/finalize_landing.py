@@ -14,18 +14,166 @@ Split out of ``finalize.py`` (module-size guard).
 
 from __future__ import annotations
 
-from . import git_ops
-from .finalize_ref import Landing, creation_point, landing, report_history_snapshot
+from typing import Any, cast
+
+from . import git_fetch, git_ops, output, tracking_session_registry
+from .finalize_ref import (
+    Landing,
+    creation_point,
+    landing,
+    report_history_snapshot,
+    symbolic_base_aliases,
+)
 
 
-def remote_ref(repo, branch: str) -> str:
+def resolve_finalize_fetch(
+    repo: Any,
+    record: Any,
+    *,
+    pr_mode: bool,
+    worktree_path: str,
+    anchor: str,
+    wt_exists: bool,
+    upstream: str,
+) -> tuple[str | None, dict[str, str], bool]:
+    """Fetch remote refs for finalize, falling back to verified ``FETCH_HEAD`` on ref locks.
+
+    Returns ``(effective_upstream, upstream_overrides, used_fetch_head)``.
+    On failure, emits a structured diagnostic via :func:`output.err` and returns
+    ``(None, {}, False)`` so ``finalize`` never crashes with an unhandled
+    ``GitError`` traceback (#16932).
+    """
+    fallback_cwd = worktree_path if wt_exists else anchor
+    fetched = git_fetch.fetch_upstream_or_fetch_head(
+        repo.remote,
+        repo.default_branch,
+        fetch_cwd=anchor,
+        fallback_cwd=fallback_cwd,
+        upstream=upstream,
+        operation="finalize",
+    )
+    if fetched.error:
+        output.err(fetched.error)
+        return None, {}, False
+    if not fetched.used_fetch_head:
+        if record and record.repo:
+            tracking_session_registry.record_repo_fetch_confirmed(record.repo)
+        return upstream, {}, False
+
+    output.warn(fetched.warning)
+    overrides = {remote_ref(repo, repo.default_branch): fetched.upstream_ref}
+    if pr_mode and record is not None:
+        other_ref = pr_base(record, repo)
+        if other_ref:
+            prefix = f"refs/remotes/{repo.remote}/"
+            other_branch = other_ref.removeprefix(prefix)
+            try:
+                overrides[other_ref] = git_fetch.fetch_branch_head_sha(
+                    repo.remote, other_branch, cwd=fallback_cwd,
+                )
+            except git_ops.GitError as exc:
+                # Never abort default-branch containment when a non-default PR base
+                # (e.g. a deleted release/feature base branch) cannot be fetched,
+                # and never fall back to the stale local tracking ref: map it to ""
+                # so landing checks only consult verified bases.
+                overrides[other_ref] = ""
+                output.warn(
+                    f"finalize: could not fetch non-default PR base '{repo.remote}/{other_branch}' "
+                    f"during ref-lock fallback ({exc}); verifying against verified "
+                    f"'{repo.remote}/{repo.default_branch}' only."
+                )
+        strategy = (getattr(getattr(repo, "pr", None), "strategy", "") or "keep-alive").strip().lower()
+        feature_branch = (getattr(getattr(record, "pr", None), "branch", "") or "").strip()
+        if strategy == "detach" and feature_branch:
+            detach_key = f"detach:{remote_ref(repo, feature_branch)}"
+            try:
+                overrides[detach_key] = git_fetch.fetch_branch_head_sha(
+                    repo.remote, feature_branch, cwd=fallback_cwd,
+                )
+            except git_ops.GitError:
+                overrides[detach_key] = ""
+    return fetched.upstream_ref, overrides, True
+
+
+def detach_feature_ready(
+    remote: str,
+    feature: str,
+    content_ref: str | None,
+    *,
+    cwd: str,
+    upstream_overrides: dict[str, str] | None = None,
+) -> tuple[bool, str | None] | None:
+    """Detach-mode early-ok check against the remote PR feature branch.
+
+    Returns ``(ok, err)`` when a decision is made, or ``None`` when the remote
+    feature branch is absent (caller falls through to its standard not-upstream
+    guidance). When *upstream_overrides* is active (ref-lock fallback), never
+    consults the unrefreshed ``origin/<feature>`` tracking ref: verifies both
+    the live *content_ref* and any local *feature* snapshot branch against the
+    invocation-owned fetched SHA, or fails closed.
+    """
+    if not feature or not git_ops.remote_branch_exists(remote, feature, cwd=cwd):
+        return None
+    if upstream_overrides:
+        verified_remote = upstream_overrides.get(f"detach:refs/remotes/{remote}/{feature}", "")
+        if not verified_remote:
+            return False, (
+                f"Cannot verify remote feature branch '{remote}/{feature}' during "
+                f"ref-lock fallback -- refusing detach-mode finalize. Resolve the "
+                f"stale lock and retry."
+            )
+        refs_to_check = [
+            ref for ref in dict.fromkeys((content_ref or "", feature))
+            if ref and git_ops.ref_exists(ref, cwd=cwd)
+        ]
+        if not refs_to_check:
+            return False, (
+                f"Cannot resolve local content ref for '{feature}' during "
+                f"ref-lock fallback -- refusing detach-mode finalize."
+            )
+        for local_ref in refs_to_check:
+            ahead = git_ops.git(
+                "rev-list", "--count", "--end-of-options", f"{verified_remote}..{local_ref}", "--",
+                cwd=cwd, check=False,
+            )
+            count = ahead.stdout.strip()
+            if ahead.returncode != 0 or not count.isascii() or not count.isdigit():
+                return False, (
+                    f"Could not compare '{local_ref}' against verified remote head "
+                    f"for '{remote}/{feature}' -- refusing detach-mode finalize."
+                )
+            if count != "0":
+                return False, (
+                    f"Feature branch '{feature}' (ref '{local_ref}') has unpushed commits. Run "
+                    f"'agent-worktrees push-changes' to update the PR branch, "
+                    f"then finalize."
+                )
+        return True, None
+
+    local = git_ops.git("rev-parse", feature, cwd=cwd, check=False)
+    remote_tracking = git_ops.git("rev-parse", f"{remote}/{feature}", cwd=cwd, check=False)
+    if local.returncode == 0 and remote_tracking.returncode == 0:
+        ahead = git_ops.git(
+            "rev-list", "--count", f"{remote}/{feature}..{feature}",
+            cwd=cwd, check=False,
+        )
+        if ahead.returncode == 0 and ahead.stdout.strip() not in ("", "0"):
+            return False, (
+                f"Feature branch '{feature}' has unpushed commits. Run "
+                f"'agent-worktrees push-changes' to update the PR branch, "
+                f"then finalize."
+            )
+    return True, None
+
+
+def remote_ref(repo: Any, branch: str) -> str:
     """*branch* on the repo's remote, fully qualified: an abbreviated ``origin/dev``
     resolves to a same-named local branch or tag first, which can hold unpublished
     commits."""
     return f"refs/remotes/{repo.remote}/{branch}"
 
 
-def tracks_pr(record, repo) -> bool:
+def tracks_pr(record: Any, repo: Any) -> bool:
     """Whether ``finalize`` decides this worktree through its tracked PR: PRs are
     enabled and a PR is tracked by its head branch **or** its number. A PR recorded
     without its branch (``set-pr`` with only ``--url``/``--number``, for work pushed
@@ -37,15 +185,16 @@ def tracks_pr(record, repo) -> bool:
                 and ((getattr(pr, "branch", "") or "").strip() or getattr(pr, "number", None)))
 
 
-def pr_base(record, repo) -> str:
+def pr_base(record: Any, repo: Any) -> str:
     """The PR's base on the remote (:func:`remote_ref`) when the tracked PR targets
     a branch other than the configured default one (read from the provider); ""
     otherwise or unknown."""
-    from . import finalize_open_pr_gate as fopg, pr_creation_state
-    if pr_creation_state.cancelled(getattr(record, "pr", None)):
+    from . import finalize_open_pr_gate as fopg, pr_creation_reconcile, pr_creation_state
+    pr = getattr(record, "pr", None)
+    if pr is None or pr_creation_state.cancelled(pr) or pr_creation_reconcile.retired(pr):
         return ""
     try:
-        base = fopg.pr_base_ref(getattr(record, "pr", None), repo)
+        base = fopg.pr_base_ref(pr, repo)
     except Exception:
         return ""
     return remote_ref(repo, base) if base and base != repo.default_branch else ""
@@ -56,7 +205,8 @@ def describe(evidence: list[Landing]) -> str:
 
 
 def pr_content_landed(
-    record, repo, content_ref: str | None, *, cwd: str,
+    record: Any, repo: Any, content_ref: str | None, *, cwd: str,
+    upstream_overrides: dict[str, str] | None = None,
 ) -> tuple[bool | None, str | None, list[Landing]]:
     """Steps (1) and (2) of ``finalize._pr_finalize_precondition`` on every base
     the PR's work may have landed on.
@@ -74,17 +224,30 @@ def pr_content_landed(
     most once per call."""
     from . import finalize_open_pr_gate as fopg
     with fopg.one_read_per_pr():
-        return _pr_content_landed(record, repo, content_ref, cwd=cwd)
+        return _pr_content_landed(
+            record, repo, content_ref, cwd=cwd, upstream_overrides=upstream_overrides,
+        )
 
 
 def _pr_content_landed(
-    record, repo, content_ref: str | None, *, cwd: str,
+    record: Any, repo: Any, content_ref: str | None, *, cwd: str,
     checked: dict[str, Landing] | None = None,
     existing_bases: set[str] | None = None,
+    upstream_overrides: dict[str, str] | None = None,
 ) -> tuple[bool | None, str | None, list[Landing]]:
     """Use base availability from this read-only report, or probe it fresh."""
     from . import finalize_open_pr_gate as fopg
     evidence: list[Landing] = []
+    overrides = upstream_overrides or {}
+
+    def resolve_base(symbolic_ref: str) -> str:
+        if not symbolic_ref:
+            return ""
+        # When ref-lock fallback overrides are active, only bases with a verified
+        # fetched SHA may be consulted; never fall back to an unfetched symbolic
+        # tracking ref (e.g. a PR base whose lookup failed during fetch and later
+        # recovered). Symbolic identities remain bound via symbolic_base_aliases.
+        return overrides.get(symbolic_ref, "") if overrides else symbolic_ref
 
     def fast(upstream: str) -> bool:
         if content_ref is None or not upstream:
@@ -108,29 +271,43 @@ def _pr_content_landed(
         return result.landed and fopg.upstream_match_is_trustworthy(
             record, content_ref, upstream, cwd=cwd, repo=repo)
 
-    default = remote_ref(repo, repo.default_branch)
-    if fast(default):
-        return True, None, evidence
-    other = pr_base(record, repo)
-    if fast(other):
-        return True, None, evidence
-    if fopg.pr_merge_status(record, repo) is not True:
-        return None, None, evidence
-    bases = [
-        b for b in (default, other)
-        if b and (b in existing_bases if existing_bases is not None
-                  else git_ops.ref_exists(b, cwd=cwd))
-    ] or [default]
-    # Every validated base at once: a commit on any of them is published, so branches
-    # pulled forward onto different bases (one PR onto main, another onto dev) all pass.
-    if not fopg.merged_content_exceeds(record, content_ref, tuple(bases), cwd=cwd, repo=repo):
-        return True, None, evidence
-    message = fopg.merged_pr_block_message(record, content_ref, tuple(bases), cwd=cwd)
-    detail = describe(evidence)
-    return False, f"{message}\n{detail}" if detail else message, evidence
+    base_aliases = {
+        ref: sha for ref, sha in overrides.items()
+        if ref.startswith("refs/remotes/") and sha
+    }
+    with symbolic_base_aliases(base_aliases):
+        default_ref = remote_ref(repo, repo.default_branch)
+        default = resolve_base(default_ref)
+        if fast(default):
+            return True, None, evidence
+        # Keep the provider base lookup lazy so default-branch landing stays Git-only.
+        other_ref = pr_base(record, repo)
+        other = resolve_base(other_ref)
+        if fast(other):
+            return True, None, evidence
+        if fopg.pr_merge_status(record, repo) is not True:
+            return None, None, evidence
+        bases = [
+            b for b in (default, other)
+            if b and (b in existing_bases if existing_bases is not None
+                      else git_ops.ref_exists(b, cwd=cwd))
+        ] or ([default] if default else [])
+        if not bases:
+            message = fopg.merged_pr_block_message(record, content_ref, (), cwd=cwd)
+            detail = describe(evidence)
+            return False, f"{message}\n{detail}" if detail else message, evidence
+        # Every validated base at once: a commit on any of them is published, so branches
+        # pulled forward onto different bases (one PR onto main, another onto dev) all pass.
+        if not fopg.merged_content_exceeds(
+            record, content_ref, cast(Any, tuple(bases)), cwd=cwd, repo=repo,
+        ):
+            return True, None, evidence
+        message = fopg.merged_pr_block_message(record, content_ref, tuple(bases), cwd=cwd)
+        detail = describe(evidence)
+        return False, f"{message}\n{detail}" if detail else message, evidence
 
 
-def explain(record, repo, worktree_path: str, anchor: str) -> dict:
+def explain(record: Any, repo: Any, worktree_path: str, anchor: str) -> dict[str, Any]:
     """Read-only: what ``finalize`` would test to decide whether this PR-mode
     worktree's work landed, and every check's verdict -- nothing is fetched,
     finalized or recorded."""
@@ -139,7 +316,7 @@ def explain(record, repo, worktree_path: str, anchor: str) -> dict:
         return _explain(record, repo, worktree_path, anchor)
 
 
-def _explain(record, repo, worktree_path: str, anchor: str) -> dict:
+def _explain(record: Any, repo: Any, worktree_path: str, anchor: str) -> dict[str, Any]:
     from pathlib import Path
 
     from . import finalize_open_pr_gate as fopg

@@ -41,6 +41,7 @@ from .repo_config import (
     normalize_perspective,
     normalize_protocol,
 )
+from .repository_contract import validate_repo_slug
 from .watch_contract import PRSnapshot
 
 SCHEMA = "agent-pull-requests.dynamic-subscriptions/v1"
@@ -72,10 +73,15 @@ _VALID_STATES = frozenset({
 })
 
 
-def _validate_repo(raw: object) -> str:
-    if not isinstance(raw, str) or not _REPO_RE.fullmatch(raw.strip()):
+def _validate_repo(
+    raw: object, *, protocol: str | None = None, allow_ado_spaces: bool = False,
+) -> str:
+    if not isinstance(raw, str):
         raise ValueError(f"invalid repository slug: {raw!r}")
-    return raw.strip()
+    stripped = raw.strip()
+    if not validate_repo_slug(stripped, provider=protocol, allow_ado_spaces=allow_ado_spaces):
+        raise ValueError(f"invalid repository slug: {raw!r}")
+    return stripped
 
 
 def _validate_scope(raw: object) -> Scope:
@@ -243,7 +249,10 @@ class DynamicSubscription:
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> DynamicSubscription:
         scope = _validate_scope(raw.get("scope"))
-        repo = _validate_repo(raw.get("repo"))
+        protocol = normalize_protocol(raw.get("protocol"))
+        if protocol is None:
+            raise ValueError(f"invalid protocol: {raw.get('protocol')!r}")
+        repo = _validate_repo(raw.get("repo"), protocol=protocol)
         raw_num = raw.get("number")
         number: int | None
         if raw_num is None:
@@ -256,9 +265,6 @@ class DynamicSubscription:
             raise ValueError("pr-scoped subscription requires a positive PR number")
         if scope == "repo" and number is not None:
             raise ValueError("repo-scoped subscription cannot specify a PR number")
-        protocol = normalize_protocol(raw.get("protocol"))
-        if protocol is None:
-            raise ValueError(f"invalid protocol: {raw.get('protocol')!r}")
         perspective = normalize_perspective(raw.get("perspective"))
         if perspective is None:
             raise ValueError(f"invalid perspective: {raw.get('perspective')!r}")
@@ -597,10 +603,10 @@ class DynamicSubscriptionStore:
     ) -> dict[str, Any]:
         """Idempotently enroll or refresh a dynamic subscription."""
         validated_scope = _validate_scope(scope)
-        validated_repo = _validate_repo(repo)
         validated_proto = normalize_protocol(protocol)
         if validated_proto is None:
             raise ValueError(f"unsupported protocol: {protocol!r}")
+        validated_repo = _validate_repo(repo, protocol=validated_proto)
         validated_persp = normalize_perspective(perspective)
         if validated_persp is None:
             raise ValueError(f"unsupported perspective: {perspective!r}")

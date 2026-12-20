@@ -5,6 +5,7 @@ build-backend = "setuptools.build_meta"
 [tool.uv]
 cache-keys = [
     { file = "pyproject.toml" },
+    { file = "setup.py" },
     { file = "src/agent_procutil/**/*.ps1" },
     { file = "src/agent_procutil/**/*.py" },
     { file = "src/agent_procutil/**/*.pyz" },

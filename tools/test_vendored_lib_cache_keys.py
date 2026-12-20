@@ -64,6 +64,8 @@ def test_vendored_lib_declares_source_cache_keys(pyproject: Path) -> None:
     assert not any(key.startswith("src/**") or key.endswith("/*") for key in keys), keys
     patterns = [_glob_regex(key) for key in keys]
     tracked = _tracked_sources(pyproject.parent)
+    if (pyproject.parent / "setup.py").is_file():
+        tracked.append("setup.py")
     assert tracked
     uncovered = [path for path in tracked if not any(p.match(path) for p in patterns)]
     assert not uncovered, f"{pyproject}: cache-keys miss tracked sources {uncovered}"

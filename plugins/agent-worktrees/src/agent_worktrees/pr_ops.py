@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, TypeVar, cast
 
 from . import claim_history, config as cfg
-from . import git_ops, hooks, obligations, output, pr_authority, pr_creation_state, pr_publication_checks, pr_publication_state, pr_publish, publication_deadline, push_diagnostics, tracking
+from . import git_fetch, git_ops, hooks, obligations, output, pr_authority, pr_creation_state, pr_publication_checks, pr_publication_state, pr_publish, publication_deadline, push_diagnostics, tracking
 from .config import Config, SourceAttribution
 from .pr_patch_ids import (
     _commit_patch_ids as _commit_patch_ids,
@@ -709,15 +709,24 @@ def create_pr(
             "before create-pr."
         )}
 
-    # Best-effort fetch so the rebase targets current upstream.
+    # Fetch so rebase/squash targets verified current upstream; never silently
+    # rebase/squash onto a stale remote-tracking ref (#16932).
+    upstream_ref = upstream
     if git_ops.has_remote(remote, cwd=worktree_path):
-        try:
-            git_ops.fetch(remote, cwd=worktree_path)
-        except git_ops.GitError:
-            pass
-        else:
-            if record and record.repo:
-                tracking.record_repo_fetch_confirmed(record.repo)  # type: ignore[attr-defined]
+        fetched = git_fetch.fetch_upstream_or_fetch_head(
+            remote, repo.default_branch,
+            fetch_cwd=worktree_path, upstream=upstream, operation="create-pr",
+        )
+        if fetched.error:
+            err_result: dict[str, Any] = {**base, "error": fetched.error}
+            if fetched.ref_lock is not None:
+                err_result["ref_lock"] = fetched.ref_lock.to_dict()
+            return err_result
+        upstream_ref = fetched.upstream_ref
+        if fetched.warning:
+            base.setdefault("warnings", []).append(fetched.warning)
+        elif record and record.repo:
+            tracking.record_repo_fetch_confirmed(record.repo)  # type: ignore[attr-defined]
 
     head_branch = git_ops._get_current_branch_safe(worktree_path)
     publish_remote, fork_owner, fork_head_repo, fork_head_identity = pr_publish.update_remote(
@@ -760,7 +769,7 @@ def create_pr(
         pr_publication_labels.validate_scope(prcfg, active if reusing or provisional_retry else None)
     except ValueError as exc:
         return {**base, "error": str(exc)}
-    ahead = git_ops.get_commits_ahead(wt_branch, upstream, cwd=worktree_path)
+    ahead = git_ops.get_commits_ahead(wt_branch, upstream_ref, cwd=worktree_path)
     if reusing and not ahead and git_ops.local_branch_exists(
         feature_branch, cwd=worktree_path
     ):
@@ -838,27 +847,27 @@ def create_pr(
             (target_pr.base_sha if target_pr is not None else "")
             or (active.base_sha if active is not None else "")
         )
-        if not base_sha and git_ops.ref_exists(upstream, cwd=worktree_path):
+        if not base_sha and git_ops.ref_exists(upstream_ref, cwd=worktree_path):
             base_sha = git_ops.git(
-                "merge-base", upstream, "HEAD", cwd=worktree_path, check=False
+                "merge-base", upstream_ref, "HEAD", cwd=worktree_path, check=False
             ).stdout.strip()
-    elif git_ops.ref_exists(upstream, cwd=worktree_path):
+    elif git_ops.ref_exists(upstream_ref, cwd=worktree_path):
         # Fresh PR publish: rebase first so git can drop already-merged commits
         # by patch-id (#546) before any squash happens.
-        if not git_ops.rebase(upstream, cwd=worktree_path):
+        if not git_ops.rebase(upstream_ref, cwd=worktree_path):
             _rollback(worktree_path, wt_branch, orig_sha)
             return {**base, "error": (
                 f"Rebase onto {upstream} hit genuine conflicts between the "
                 f"worktree's new commits and {upstream} (commits already merged "
                 f"upstream are dropped automatically). The rebase was aborted "
                 f"and '{wt_branch}' was left unchanged -- there is nothing to "
-                f"resolve in place. Rebase manually (git rebase {upstream}), fix "
+                f"resolve in place. Rebase manually (git rebase {upstream_ref}), fix "
                 f"the conflicts, then re-run create-pr."
             )}
         rebased_onto_upstream = True
-        base_sha = _rev(upstream, cwd=worktree_path)
+        base_sha = _rev(upstream_ref, cwd=worktree_path)
         # The rebase may have dropped already-merged commits, so refresh `ahead`.
-        ahead = git_ops.get_commits_ahead(wt_branch, upstream, cwd=worktree_path)
+        ahead = git_ops.get_commits_ahead(wt_branch, upstream_ref, cwd=worktree_path)
         if not ahead:
             _rollback(worktree_path, wt_branch, orig_sha)
             return {**base, "error": (
@@ -874,7 +883,7 @@ def create_pr(
     if not reusing and surviving_commits > 1:
         squash_backup = _rev("HEAD", cwd=worktree_path)
         squashed, squash_reason = git_ops.squash_branch(
-            upstream, squash_msg, cwd=worktree_path
+            upstream_ref, squash_msg, cwd=worktree_path
         )
         if not squashed:
             _rollback(worktree_path, wt_branch, orig_sha)
@@ -2178,9 +2187,11 @@ def pr_status(worktree_id: str, *, all_prs: bool = False,
             _reconcile_active_pr(record, config)
         except pr_authority.PublicationAuthorityBusy as exc:
             reconciliation = exc.status_result()
+    from . import pr_creation_reconcile
     active = record.active_pr()
     result = {**base, "has_pr": active is not None, "pr_count": len(record.prs),
-              "creation_cancellation_contract": pr_creation_state.CONTRACT}
+              "creation_cancellation_contract": pr_creation_state.CONTRACT,
+              "creation_reconciliation_contract": pr_creation_reconcile.CONTRACT}
     if active is not None:
         result.update(_pr_to_dict(active))
         rec = _pull_forward_recommendation(record, active, config, live=live)

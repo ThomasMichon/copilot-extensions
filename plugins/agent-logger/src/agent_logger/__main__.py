@@ -478,10 +478,20 @@ def _cmd_config_migrate(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_source_start(args: argparse.Namespace) -> int:
+    """New-footprint application start callback."""
+    from agent_logger.application_start import cmd_source_start
+
+    return cmd_source_start(args)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-logger", description=__doc__)
     parser.add_argument("-V", "--version", action="store_true", help="print version and exit")
     sub = parser.add_subparsers(dest="command")
+
+    p_source_start = sub.add_parser("__source-start", help=argparse.SUPPRESS)
+    p_source_start.set_defaults(func=_cmd_source_start)
 
     p_version = sub.add_parser("version", help="print version")
     p_version.set_defaults(func=_cmd_version)
@@ -665,9 +675,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     t_sync.set_defaults(func=_cmd_tenants_sync)
 
+    from agent_logger.analytics_cli import register_analytics
     from agent_logger.cli_convergence import augment_logger_parser
     from agent_logger.usage_cli import register_usage
 
+    register_analytics(sub)
     register_usage(sub)
     augment_logger_parser(sub)
     return parser

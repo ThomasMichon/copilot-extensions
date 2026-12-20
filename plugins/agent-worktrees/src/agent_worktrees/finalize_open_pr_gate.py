@@ -447,8 +447,8 @@ def _pr_entry_merge_status(pr: Any, repo: Any) -> bool | None:
     unmerged would let a tree-only upstream match certify and prune a
     record whose merge boundary genuinely can't be checked.
     """
-    from . import pr_creation_state
-    if pr_creation_state.cancelled(pr):
+    from . import pr_creation_reconcile, pr_creation_state
+    if pr_creation_state.cancelled(pr) or pr_creation_reconcile.retired(pr):
         return False
     head_sha = (getattr(pr, "head_sha", "") or "").strip()
     if getattr(pr, "state", "") == "merged" and head_sha:
