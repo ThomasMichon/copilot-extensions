@@ -965,3 +965,33 @@ def test_cross_turn_usage_dedup_subagent_counts_tool_coverage_and_anon_compactio
     assert "Total tool duration:** 100ms (partial 1/2)" in stdout_md
 
 
+def test_pre_turn_complementary_usage_late_model_and_dedup_eviction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = [
+        # Pre-turn call completed with duration in Turn 1 (must not double-count!)
+        {"type": "assistant.usage", "timestamp": _ts("00:00:05"), "data": {"apiCallId": "pre-1", "model": "m-pre", "inputTokens": 50}},
+        {"type": "user.message", "timestamp": _ts("00:01:00"), "data": {"content": "t1"}},
+        {"type": "session.usage_record", "timestamp": _ts("00:01:01"), "data": {"usage": {"apiCallId": "pre-1", "duration": 400}}},
+        # Turn 1 call without model, later enriched with model + duration in Turn 2
+        {"type": "assistant.usage", "timestamp": _ts("00:01:02"), "data": {"apiCallId": "c-late", "inputTokens": 500}},
+        {"type": "user.message", "timestamp": _ts("00:02:00"), "data": {"content": "t2"}},
+        {"type": "session.usage_record", "timestamp": _ts("00:02:01"), "data": {"usage": {"apiCallId": "c-late", "model": "m-late", "duration": 300}}},
+    ]
+    session_dir = _write_session(tmp_path / "sess", events)
+    res = digest.build_session_digest(session_dir, tmp_path / "out", profile="analysis")
+    assert res.analytics is not None
+    s = res.analytics["summary"]
+    assert s["api_calls"] == 2 and s["api_ms"] == 700 and s["measured_calls"]["api_ms"] == 2
+    assert res.analytics["models"]["m-pre"]["api_ms"] == 400
+    assert res.analytics["models"]["m-late"]["api_calls"] == 1
+    assert res.analytics["models"]["m-late"]["input_tokens"] == 500
+    assert res.analytics["models"]["m-late"]["api_ms"] == 300
+    assert res.analytics["truncation"]["incomplete_accounting"] == {}
+
+    monkeypatch.setattr(turn_stream, "_MAX_SEEN_API_CALLS", 1)
+    evict_res = digest.build_session_digest(session_dir, tmp_path / "evict", profile="analysis")
+    assert evict_res.analytics is not None
+    assert evict_res.analytics["truncation"]["truncated"] is True
+    assert evict_res.analytics["truncation"]["incomplete_accounting"]["usage_dedup_evictions"] >= 1
+

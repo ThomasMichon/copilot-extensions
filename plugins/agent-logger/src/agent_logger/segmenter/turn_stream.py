@@ -169,7 +169,9 @@ class _AnalysisTurns(list):  # type: ignore[type-arg]
         self.pre_turn_markers = meta["pre_turn_markers"]
         self.pre_turn_subagents = meta["pre_turn_subagents"]
         self.pre_turn_usage = meta["pre_turn_usage"]
-        self.late_usage_adjustments = meta["late_usage_adjustments"]
+        self.late_usage_delta = meta["late_usage_delta"]
+        self.late_model_deltas = meta["late_model_deltas"]
+        self.usage_dedup_evictions = meta["usage_dedup_evictions"]
         self.first_timestamp = meta["first_timestamp"]
         self.last_timestamp = meta["last_timestamp"]
 
@@ -210,8 +212,21 @@ def _merge_usage_bucket(dest: dict[str, Any], src: dict[str, Any]) -> None:
             dest_measured[field] += src.get("api_calls", 1)
 
 
+def _apply_delta_to_bucket(bucket: dict[str, Any], delta: dict[str, Any], *, add_call: bool = False) -> None:
+    if add_call:
+        bucket["api_calls"] += 1
+    bucket["conflicts"] += delta.get("_conflicts", 0)
+    measured = bucket["measured_calls"]
+    for field in _USAGE_SUM_FIELDS:
+        val = delta.get(field)
+        if val is not None:
+            bucket[field] = (bucket[field] or 0) + val
+            measured[field] += 1
+
+
 def _merge_call_observation(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
     """Merge complementary observations for the same ``apiCallId``, returning the applied delta."""
+    had_model = existing.get("model") is not None
     delta: dict[str, Any] = {"model": existing.get("model"), "_conflicts": 0}
     for key in ("model", "parent_tool_call_id", "agent_id", *_USAGE_SUM_FIELDS):
         new_val = incoming.get(key)
@@ -224,38 +239,67 @@ def _merge_call_observation(existing: dict[str, Any], incoming: dict[str, Any]) 
         elif old_val != new_val:
             existing["_conflicts"] = existing.get("_conflicts", 0) + 1
             delta["_conflicts"] += 1
-    if delta["model"] is None:
-        delta["model"] = existing.get("model")
+    if not had_model and existing.get("model") is not None:
+        delta["model"] = existing["model"]
+        delta["_model_assigned_record"] = dict(existing)
     return delta
 
 
-def _has_usage_delta(delta: dict[str, Any]) -> bool:
-    return bool(delta.get("_conflicts")) or any(delta.get(f) is not None for f in _USAGE_SUM_FIELDS)
+def _fold_late_delta(
+    late_total: dict[str, Any],
+    late_by_model: dict[str, dict[str, Any]],
+    delta: dict[str, Any],
+) -> None:
+    """Fold a cross-turn complementary usage delta into O(models) bounded buckets."""
+    has_field_delta = bool(delta.get("_conflicts")) or any(
+        delta.get(f) is not None for f in _USAGE_SUM_FIELDS
+    )
+    if has_field_delta:
+        _apply_delta_to_bucket(late_total, delta, add_call=False)
+    model = delta.get("model")
+    if not model:
+        return
+    assigned_rec = delta.get("_model_assigned_record")
+    if assigned_rec is not None:
+        _add_to_usage_bucket(late_by_model.setdefault(model, _empty_usage_bucket()), assigned_rec)
+    elif has_field_delta:
+        _apply_delta_to_bucket(late_by_model.setdefault(model, _empty_usage_bucket()), delta, add_call=False)
 
 
 def _record_call_observation(
     calls: list[dict[str, Any]],
     active_by_id: dict[str, dict[str, Any]],
+    pre_by_id: dict[str, dict[str, Any]],
     session_by_id: dict[str, dict[str, Any]],
-    late_adjustments: list[dict[str, Any]],
+    late_total: dict[str, Any],
+    late_by_model: dict[str, dict[str, Any]],
     rec: dict[str, Any],
-) -> None:
+    *,
+    max_seen_ids: int | None = None,
+) -> bool:
+    """Record one usage observation; return True if an older ID was evicted."""
+    limit = _MAX_SEEN_API_CALLS if max_seen_ids is None else max_seen_ids
     api_call_id = rec.get("api_call_id")
     if api_call_id and api_call_id in active_by_id:
         _merge_call_observation(active_by_id[api_call_id], rec)
-        return
+        return False
+    if api_call_id and api_call_id in pre_by_id:
+        _merge_call_observation(pre_by_id[api_call_id], rec)
+        return False
     if api_call_id and api_call_id in session_by_id:
         delta = _merge_call_observation(session_by_id[api_call_id], rec)
-        if _has_usage_delta(delta):
-            late_adjustments.append(delta)
-        return
+        _fold_late_delta(late_total, late_by_model, delta)
+        return False
     entry = dict(rec)
     calls.append(entry)
+    evicted = False
     if api_call_id:
-        if len(session_by_id) >= _MAX_SEEN_API_CALLS:
+        if len(session_by_id) >= limit:
             session_by_id.pop(next(iter(session_by_id)))
+            evicted = True
         active_by_id[api_call_id] = entry
         session_by_id[api_call_id] = entry
+    return evicted
 
 
 def _build_usage_from_calls(calls: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -464,7 +508,9 @@ class TurnStream:
         self.pre_turn_markers: list[dict[str, Any]] = []
         self.pre_turn_subagents: list[dict[str, Any]] = []
         self.pre_turn_usage: dict[str, Any] | None = None
-        self.late_usage_adjustments: list[dict[str, Any]] = []
+        self.late_usage_delta: dict[str, Any] = _empty_usage_bucket()
+        self.late_model_deltas: dict[str, dict[str, Any]] = {}
+        self.usage_dedup_evictions = 0
         self.first_timestamp: str | None = None
         self.last_timestamp: str | None = None
         self.turn_count = 0
@@ -474,7 +520,9 @@ class TurnStream:
         self.pre_turn_markers.clear()
         self.pre_turn_subagents.clear()
         self.pre_turn_usage = None
-        self.late_usage_adjustments.clear()
+        self.late_usage_delta = _empty_usage_bucket()
+        self.late_model_deltas.clear()
+        self.usage_dedup_evictions = 0
         self.first_timestamp = None
         self.last_timestamp = None
         self.turn_count = 0
@@ -673,15 +721,19 @@ class TurnStream:
                 rec = _extract_usage_record(evt_type, data)
                 if rec is not None:
                     if current_turn is not None:
-                        _record_call_observation(
-                            turn_usage_calls, turn_usage_by_id,
-                            session_usage_by_id, self.late_usage_adjustments, rec,
+                        evicted = _record_call_observation(
+                            turn_usage_calls, turn_usage_by_id, pre_usage_by_id,
+                            session_usage_by_id, self.late_usage_delta,
+                            self.late_model_deltas, rec,
                         )
                     else:
-                        _record_call_observation(
-                            pre_usage_calls, pre_usage_by_id,
-                            session_usage_by_id, self.late_usage_adjustments, rec,
+                        evicted = _record_call_observation(
+                            pre_usage_calls, pre_usage_by_id, pre_usage_by_id,
+                            session_usage_by_id, self.late_usage_delta,
+                            self.late_model_deltas, rec,
                         )
+                    if evicted:
+                        self.usage_dedup_evictions += 1
 
             elif analysis and evt_type in _SUBAGENT_EVENT_TYPES:
                 entry = _extract_subagent_event(evt_type, data, timestamp)
@@ -710,7 +762,9 @@ class TurnStream:
             "pre_turn_markers": list(self.pre_turn_markers),
             "pre_turn_subagents": list(self.pre_turn_subagents),
             "pre_turn_usage": self.pre_turn_usage,
-            "late_usage_adjustments": list(self.late_usage_adjustments),
+            "late_usage_delta": dict(self.late_usage_delta),
+            "late_model_deltas": {k: dict(v) for k, v in self.late_model_deltas.items()},
+            "usage_dedup_evictions": self.usage_dedup_evictions,
             "first_timestamp": self.first_timestamp,
             "last_timestamp": self.last_timestamp,
         }

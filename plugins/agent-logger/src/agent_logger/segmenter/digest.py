@@ -1,25 +1,10 @@
 """Session digest engine -- turn a session's ``events.jsonl`` into Markdown.
 
-This is the reusable core shared by every consumer that needs a readable
-rendering of one Copilot session: ``collate-session`` (the digest fed to the
-``session-log-writer`` charter), ``ramp-up-session`` (the takeover brief fed to
-the ``session-rampup`` charter), and any future summarizing charter. The
-engine owns only the mechanical conversion -- reading session artifacts,
-streaming turns, and rendering/segmenting Markdown. What a summarizing agent
-does with the result (a session log, a takeover briefing, ...) is its own
-charter layered on top; store placement and manifests stay with the caller.
-
-Public surface:
-
-- :func:`build_session_digest` -- collate a session into a segmented digest
-  directory (``00-context.md`` + ``NN-turns.md``) and return a
-  :class:`SessionDigest` describing it, optionally observing each turn so a
-  charter can keep its own view (a tail, counts) without a second pass.
-- :func:`render_session_digest` -- the same digest as one bounded string.
-- Readers (:func:`read_workspace`, :func:`read_checkpoints`,
-  :func:`read_rewind_index`) and section renderers (:func:`format_metadata`,
-  :func:`format_checkpoints`, :func:`format_turn_stats`, :func:`format_turn`)
-  so a charter can compose its own document from the same building blocks.
+Shared by ``collate-session``, ``ramp-up-session``, and analysis charters.
+Public surface: :func:`build_session_digest`, :func:`render_session_digest`,
+readers (:func:`read_workspace`, :func:`read_checkpoints`, :func:`read_rewind_index`),
+section renderers (:func:`format_metadata`, :func:`format_checkpoints`,
+:func:`format_turn_stats`, :func:`format_turn`), and :class:`AnalysisCollector`.
 """
 
 from __future__ import annotations
@@ -35,35 +20,22 @@ from typing import Any, TextIO
 
 from agent_logger.secret_patterns import redact
 from agent_logger.segmenter.turn_stream import (
-    DEFAULT_PROFILE,
-    TurnStream,
-    _USAGE_SUM_FIELDS,
-    _duration_ms,
-    _empty_usage_bucket,
-    _merge_usage_bucket,
-    truncate,
-    validate_profile,
+    DEFAULT_PROFILE, TurnStream, _USAGE_SUM_FIELDS, _duration_ms,
+    _empty_usage_bucket, _merge_usage_bucket, truncate, validate_profile,
 )
-
-# ---------------------------------------------------------------------------
-# Defaults
-# ---------------------------------------------------------------------------
 
 DEFAULT_MAX_TOOL_OUTPUT = 600      # chars per tool result body
 DEFAULT_MAX_TOTAL = 120_000        # overall output budget (~30k tokens)
 DEFAULT_SEGMENT_SIZE = 80_000      # ~20k tokens per segment file
 DEFAULT_MAX_ANALYTICS_ITEMS = 1_000
 DEFAULT_MAX_STREAK_IDS = 32
+DEFAULT_MAX_IDENTITY_CACHE = 4_096
 
 DIGEST_CONTEXT_FILE = "00-context.md"
 DIGEST_ANALYTICS_FILE = "00-analytics.json"
 ANALYTICS_SCHEMA = "agent-logger.analysis-digest"
 ANALYTICS_SCHEMA_VERSION = 1
 
-
-# ---------------------------------------------------------------------------
-# Formatting helpers
-# ---------------------------------------------------------------------------
 
 def fmt_ts(iso: str | None) -> str:
     """Format an ISO timestamp to a readable form."""
@@ -75,10 +47,6 @@ def fmt_ts(iso: str | None) -> str:
     except Exception:
         return iso
 
-
-# ---------------------------------------------------------------------------
-# Readers
-# ---------------------------------------------------------------------------
 
 def read_workspace(session_dir: Path) -> dict[str, str]:
     """Parse workspace.yaml (simple key: value format)."""
@@ -118,10 +86,6 @@ def read_rewind_index(session_dir: Path) -> list[dict[str, Any]]:
         return snapshots
     return []
 
-
-# ---------------------------------------------------------------------------
-# Output formatters
-# ---------------------------------------------------------------------------
 
 def format_metadata(
     workspace: dict[str, str], session_start: dict[str, Any],
@@ -204,8 +168,12 @@ def _fmt_measured(val: int, measured: int, total: int, suffix: str = "") -> str:
 class AnalysisCollector:
     """Bounded streaming accumulator for the ``00-analytics.json`` sidecar."""
 
-    def __init__(self, *, max_items: int = DEFAULT_MAX_ANALYTICS_ITEMS) -> None:
+    def __init__(
+        self, *, max_items: int = DEFAULT_MAX_ANALYTICS_ITEMS,
+        max_identity_cache: int = DEFAULT_MAX_IDENTITY_CACHE,
+    ) -> None:
         self._max_items = max(0, max_items)
+        self._max_ids = max(1, max_identity_cache)
         self._totals = _empty_usage_bucket()
         self._models_order: list[str] = []
         self._by_model: dict[str, dict[str, Any]] = {}
@@ -216,20 +184,30 @@ class AnalysisCollector:
         self._retry_streaks: list[dict[str, Any]] = []
         self._active_streak: dict[str, Any] | None = None
         self._subagents: dict[str, dict[str, Any]] = {}
-        self._seen_subagent_ids: set[str] = set()
+        self._seen_subagent_ids: dict[str, None] = {}
         self._skills: list[dict[str, Any]] = []
         self._instruction_updates: list[dict[str, Any]] = []
         self._compactions: list[dict[str, Any]] = []
         self._context_clears: list[dict[str, Any]] = []
         self._omitted: dict[str, int] = {}
+        self._incomplete: dict[str, int] = {}
         self._subagent_seq = self._turn_total = self._total_tool_calls = self._failed_tool_calls = 0
         self._measured_tool_calls = self._streak_count = self._max_streak = self._subagent_total = 0
-        self._skill_total = self._instruction_total = self._clear_total = self._compaction_seq = 0
-        self._compaction_done_ids: set[str] = set()
-        self._compaction_pending_ids: set[str] = set()
-        self._compaction_anon_events: list[tuple[int, int, bool]] = []
+        self._skill_total = self._instruction_total = self._clear_total = 0
+        self._compaction_done_ids: dict[str, None] = {}
+        self._compaction_pending_ids: dict[str, None] = {}
+        self._compaction_done_total = self._compaction_pending_total = 0
+        self._compaction_anon_done = self._compaction_anon_pending = 0
         self._tool_duration_ms: int | None = None
         self._first_turn_ts = self._last_turn_ts = ""
+
+    def _add_bounded_id(self, cache: dict[str, None], key: str, eviction_key: str) -> None:
+        if key in cache:
+            return
+        if len(cache) >= self._max_ids:
+            cache.pop(next(iter(cache)))
+            self._incomplete[eviction_key] = self._incomplete.get(eviction_key, 0) + 1
+        cache[key] = None
 
     def _append_bounded(self, section: str, target: list[dict[str, Any]], item: dict[str, Any]) -> None:
         if len(target) < self._max_items:
@@ -249,21 +227,18 @@ class AnalysisCollector:
                 self._models_order.append(model)
             _merge_usage_bucket(self._by_model.setdefault(model, _empty_usage_bucket()), bucket)
 
-    def _apply_late_usage_deltas(self, deltas: Iterable[dict[str, Any]] | None) -> None:
-        for delta in deltas or ():
-            buckets = [self._totals]
-            model = delta.get("model")
-            if model:
-                if model not in self._models_order:
-                    self._models_order.append(model)
-                buckets.append(self._by_model.setdefault(model, _empty_usage_bucket()))
-            for bucket in buckets:
-                bucket["conflicts"] += delta.get("_conflicts", 0)
-                for field in _USAGE_SUM_FIELDS:
-                    val = delta.get(field)
-                    if val is not None:
-                        bucket[field] = (bucket[field] or 0) + val
-                        bucket["measured_calls"][field] += 1
+    def _apply_late_usage(
+        self, late_total: dict[str, Any] | None, late_by_model: dict[str, dict[str, Any]] | None,
+        dedup_evictions: int = 0,
+    ) -> None:
+        if late_total:
+            _merge_usage_bucket(self._totals, late_total)
+        for model, bucket in (late_by_model or {}).items():
+            if model not in self._models_order:
+                self._models_order.append(model)
+            _merge_usage_bucket(self._by_model.setdefault(model, _empty_usage_bucket()), bucket)
+        if dedup_evictions:
+            self._incomplete["usage_dedup_evictions"] = self._incomplete.get("usage_dedup_evictions", 0) + dedup_evictions
 
     def _record_subagent(self, entry: dict[str, Any], turn_index: int) -> None:
         raw_id = entry.get("tool_call_id") or ""
@@ -271,7 +246,7 @@ class AnalysisCollector:
             tc_id = raw_id
             is_new_lineage = tc_id not in self._seen_subagent_ids
             if is_new_lineage:
-                self._seen_subagent_ids.add(tc_id)
+                self._add_bounded_id(self._seen_subagent_ids, tc_id, "subagent_id_evictions")
                 self._subagent_total += 1
         else:
             self._subagent_seq += 1
@@ -338,14 +313,21 @@ class AnalysisCollector:
             aid = body.get("attempt_id")
             if aid:
                 if is_start:
-                    if aid not in self._compaction_done_ids:
-                        self._compaction_pending_ids.add(aid)
+                    if aid not in self._compaction_done_ids and aid not in self._compaction_pending_ids:
+                        self._add_bounded_id(self._compaction_pending_ids, aid, "compaction_id_evictions")
+                        self._compaction_pending_total += 1
                 else:
-                    self._compaction_pending_ids.discard(aid)
-                    self._compaction_done_ids.add(aid)
+                    if aid in self._compaction_pending_ids:
+                        del self._compaction_pending_ids[aid]
+                        self._compaction_pending_total = max(0, self._compaction_pending_total - 1)
+                    if aid not in self._compaction_done_ids:
+                        self._add_bounded_id(self._compaction_done_ids, aid, "compaction_id_evictions")
+                        self._compaction_done_total += 1
+            elif is_start:
+                self._compaction_anon_pending += 1
             else:
-                self._compaction_seq += 1
-                self._compaction_anon_events.append((turn_index, self._compaction_seq, is_start))
+                self._compaction_anon_pending = max(0, self._compaction_anon_pending - 1)
+                self._compaction_anon_done += 1
             self._append_bounded("compactions", self._compactions, body)
         elif mtype == "session.context_cleared":
             self._clear_total += 1
@@ -362,20 +344,24 @@ class AnalysisCollector:
             streak["recovered"] = recovered
             self._append_bounded("retry_streaks", self._retry_streaks, streak)
 
-    def add_pre_turn(
-        self,
-        markers: Iterable[dict[str, Any]] | None = None,
-        subagents: Iterable[dict[str, Any]] | None = None,
-        usage: dict[str, Any] | None = None,
-        late_usage_adjustments: Iterable[dict[str, Any]] | None = None,
+    def add_pre_turn_events(
+        self, markers: Iterable[dict[str, Any]] | None = None, subagents: Iterable[dict[str, Any]] | None = None,
     ) -> None:
-        """Record events that occurred before Turn 1 (turn index 0) and late usage deltas."""
-        self._record_usage(usage)
-        self._apply_late_usage_deltas(late_usage_adjustments)
+        """Record pre-turn markers and subagents (turn 0) in chronological order."""
         for sub in subagents or ():
             self._record_subagent(sub, 0)
         for marker in markers or ():
             self._record_marker(marker, 0)
+
+    def add_pre_turn(
+        self, markers: Iterable[dict[str, Any]] | None = None, subagents: Iterable[dict[str, Any]] | None = None,
+        usage: dict[str, Any] | None = None, late_usage_delta: dict[str, Any] | None = None,
+        late_model_deltas: dict[str, dict[str, Any]] | None = None, usage_dedup_evictions: int = 0,
+    ) -> None:
+        """Record pre-turn events/usage and any bounded cross-turn usage deltas."""
+        self.add_pre_turn_events(markers, subagents)
+        self._record_usage(usage)
+        self._apply_late_usage(late_usage_delta, late_model_deltas, usage_dedup_evictions)
 
     def add_turn(self, turn: dict[str, Any], index: int, *, segment_name: str | None = None) -> None:
         self._turn_total += 1
@@ -495,16 +481,8 @@ class AnalysisCollector:
         wall_end = last_timestamp or self._last_turn_ts
         wall_ms = _duration_ms(wall_start, wall_end) if (wall_start and wall_end) else None
 
-        # Pair anonymous compaction starts/completes in chronological turn order.
-        anon_done = anon_pend = 0
-        for _, _, is_start in sorted(self._compaction_anon_events):
-            if is_start:
-                anon_pend += 1
-            else:
-                anon_pend = max(0, anon_pend - 1)
-                anon_done += 1
-        comp_done = len(self._compaction_done_ids) + anon_done
-        comp_pend = len(self._compaction_pending_ids) + anon_pend
+        comp_done = self._compaction_done_total + self._compaction_anon_done
+        comp_pend = self._compaction_pending_total + self._compaction_anon_pending
         subagents_out = [
             {**rec, "duration_ms": _duration_ms(rec["started_at"], rec["completed_at"])}
             if rec["duration_ms"] is None and rec["started_at"] and rec["completed_at"]
@@ -518,7 +496,12 @@ class AnalysisCollector:
             "branch": session_start.get("branch") or workspace.get("branch", "unknown"),
             "cwd": session_start.get("cwd") or workspace.get("cwd", "unknown"),
             "cli_version": session_start.get("version", ""),
-            "truncation": {"max_items": self._max_items, "truncated": bool(self._omitted), "omitted": dict(self._omitted)},
+            "truncation": {
+                "max_items": self._max_items,
+                "truncated": bool(self._omitted) or bool(self._incomplete),
+                "omitted": dict(self._omitted),
+                "incomplete_accounting": dict(self._incomplete),
+            },
             "summary": {
                 "turns": self._turn_total, "api_calls": api_calls, "models": list(self._models_order),
                 **{f: self._totals[f] for f in _USAGE_SUM_FIELDS},
@@ -718,27 +701,45 @@ def format_turn(turn: dict[str, Any], index: int, *, profile: str = DEFAULT_PROF
     return "\n".join(parts)
 
 
-def _apply_stream_meta(collector: AnalysisCollector, source: Any | None) -> tuple[str | None, str | None]:
+def _meta_getter(source: Any | None) -> Callable[[str], Any] | None:
     if source is None:
-        return None, None
+        return None
     if isinstance(source, dict):
         meta = source["analysis_meta"] if isinstance(source.get("analysis_meta"), dict) else source
-        getter = meta.get
-    else:
-        getter = lambda k: getattr(source, k, None)  # noqa: E731
-    pre_m, pre_s, pre_u = getter("pre_turn_markers"), getter("pre_turn_subagents"), getter("pre_turn_usage")
-    late_u = getter("late_usage_adjustments")
-    if pre_m or pre_s or pre_u or late_u:
-        collector.add_pre_turn(pre_m, pre_s, pre_u, late_u)
+        return meta.get
+    return lambda k: getattr(source, k, None)
+
+
+def _apply_pre_turn_once(collector: AnalysisCollector, source: Any | None, applied: bool) -> bool:
+    if applied:
+        return True
+    getter = _meta_getter(source)
+    if getter is not None:
+        collector.add_pre_turn_events(getter("pre_turn_markers"), getter("pre_turn_subagents"))
+    return True
+
+
+def _apply_stream_meta(
+    collector: AnalysisCollector, source: Any | None, *, pre_events_applied: bool = False,
+) -> tuple[str | None, str | None]:
+    getter = _meta_getter(source)
+    if getter is None:
+        return None, None
+    pre_m = None if pre_events_applied else getter("pre_turn_markers")
+    pre_s = None if pre_events_applied else getter("pre_turn_subagents")
+    pre_u, late_d, late_m = getter("pre_turn_usage"), getter("late_usage_delta"), getter("late_model_deltas")
+    evictions = int(getter("usage_dedup_evictions") or 0)
+    if pre_m or pre_s or pre_u or late_d or late_m or evictions:
+        collector.add_pre_turn(pre_m, pre_s, pre_u, late_d, late_m, evictions)
     return getter("first_timestamp"), getter("last_timestamp")
 
 
 def _finalize_analytics(
     collector: AnalysisCollector, workspace: dict[str, str], session_start: dict[str, Any],
     checkpoints: list[dict[str, str]], snapshots: list[dict[str, Any]],
-    cutoff_time: str | None, since_time: str | None, source: Any | None,
+    cutoff_time: str | None, since_time: str | None, source: Any | None, *, pre_events_applied: bool = False,
 ) -> dict[str, Any]:
-    first_ts, last_ts = _apply_stream_meta(collector, source)
+    first_ts, last_ts = _apply_stream_meta(collector, source, pre_events_applied=pre_events_applied)
     return collector.build(
         workspace, session_start, checkpoints, snapshots, cutoff_time, since_time,
         first_timestamp=first_ts, last_timestamp=last_ts,
@@ -755,13 +756,15 @@ def format_digest(
     """Render the full digest as a single string (stdout mode)."""
     validate_profile(profile)
     stats = TurnStats()
-    # Stdout mode only needs aggregate counters for Session Stats, not detail lists.
     collector = AnalysisCollector(max_items=0) if profile == "analysis" else None
+    source = meta_source if meta_source is not None else turns
+    pre_applied = False
     turn_texts: list[str] = []
     turn_chars = 0
     for i, turn in enumerate(turns, 1):
         stats.add(turn)
         if collector is not None:
+            pre_applied = _apply_pre_turn_once(collector, source, pre_applied)
             collector.add_turn(turn, i)
         if max_total < 0 or turn_chars <= max_total:
             text = format_turn(turn, i, profile=profile)
@@ -772,16 +775,13 @@ def format_digest(
     analytics_data = (
         _finalize_analytics(
             collector, workspace, session_start, checkpoints, snapshots,
-            cutoff_time, since_time, meta_source if meta_source is not None else turns,
+            cutoff_time, since_time, source, pre_events_applied=pre_applied,
         )
-        if collector is not None
-        else None
+        if collector is not None else None
     )
-
     parts = [
         *format_metadata(workspace, session_start, cutoff_time, since_time, profile=profile),
-        *format_checkpoints(checkpoints),
-        "## Conversation Transcript\n",
+        *format_checkpoints(checkpoints), "## Conversation Transcript\n",
     ]
     if checkpoints:
         parts.extend((
@@ -792,11 +792,8 @@ def format_digest(
     parts.extend(turn_texts)
     if not truncated_early:
         parts.extend(format_turn_stats(stats, checkpoints, snapshots, profile=profile, analytics=analytics_data))
-
     output = "\n".join(parts)
-    if len(output) > max_total:
-        output = output[:max_total] + f"\n\n... [digest truncated at {max_total} chars]"
-    return output
+    return output[:max_total] + f"\n\n... [digest truncated at {max_total} chars]" if len(output) > max_total else output
 
 
 def write_segments(
@@ -815,11 +812,12 @@ def write_segments(
     output_dir.mkdir(parents=True, exist_ok=True)
     stats = TurnStats()
     collector = AnalysisCollector(max_items=max_analytics_items) if analysis else None
+    source = meta_source if meta_source is not None else turns
+    pre_applied = False
     segment_names: list[str] = []
     seg_fh: TextIO | None = None
     seg_chars = 0
-    ctx_file = output_dir / DIGEST_CONTEXT_FILE
-    analytics_file = output_dir / DIGEST_ANALYTICS_FILE
+    ctx_file, analytics_file = output_dir / DIGEST_CONTEXT_FILE, output_dir / DIGEST_ANALYTICS_FILE
 
     try:
         for i, turn in enumerate(turns, 1):
@@ -841,6 +839,7 @@ def write_segments(
             seg_fh.write(turn_text)
             seg_chars += turn_len
             if collector is not None:
+                pre_applied = _apply_pre_turn_once(collector, source, pre_applied)
                 collector.add_turn(turn, i, segment_name=segment_names[-1])
 
         if seg_fh is not None:
@@ -851,7 +850,7 @@ def write_segments(
         if collector is not None:
             analytics_data = _finalize_analytics(
                 collector, workspace, session_start, checkpoints, snapshots,
-                cutoff_time, since_time, meta_source if meta_source is not None else turns,
+                cutoff_time, since_time, source, pre_events_applied=pre_applied,
             )
             with open(analytics_file, "w", encoding="utf-8") as afh:
                 json.dump(analytics_data, afh, indent=2, ensure_ascii=False)
