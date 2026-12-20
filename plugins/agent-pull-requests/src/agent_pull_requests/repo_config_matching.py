@@ -135,6 +135,78 @@ def merge_pr_section(
     return merged
 
 
+def layer_pr_sections(
+    *,
+    global_cfg: dict[str, Any],
+    matched: MatchedRegistration,
+    inrepo_cfg: dict[str, Any],
+    inrepo_src: str,
+    project_cfg: dict[str, Any],
+    machine_repo: dict[str, Any],
+    inferred_proto: str | None,
+    inferred_api: str,
+    gitea_hosts: frozenset[str],
+) -> tuple[dict[str, Any], str]:
+    """Layer PR config sections in canonical precedence while isolating credentials per binding."""
+    from . import repo_config as rc
+
+    merged_pr: dict[str, Any] = {}
+    source = "inferred"
+    if isinstance(global_cfg.get("pr"), dict):
+        merged_pr = rc._merge_pr_section(merged_pr, global_cfg["pr"])
+        source = "global"
+        if merged_pr.get("token_command") or merged_pr.get("token_env"):
+            g_proto = rc.normalize_protocol(merged_pr.get("provider")) or "github"
+            g_api_raw = str(merged_pr.get("api_base") or "").strip()
+            g_api = rc._validate_api_base(g_api_raw) if g_api_raw else (
+                "https://github.com" if g_proto == "github" else ""
+            )
+            remote_proto_mismatch = inferred_proto is not None and inferred_proto != g_proto
+            remote_api_mismatch = bool(inferred_api) and (
+                not g_api or not api_bases_match(inferred_proto or g_proto, g_api, inferred_api)
+            )
+            if remote_proto_mismatch or remote_api_mismatch:
+                merged_pr.pop("token_command", None)
+                merged_pr.pop("token_env", None)
+
+    def _base_defaults() -> tuple[str | None, str]:
+        return ("github", "") if source == "global" else (inferred_proto, inferred_api)
+
+    if isinstance(matched.registry_pr, dict):
+        reg_layer = dict(matched.registry_pr)
+        if (reg_layer.get("token_command") or reg_layer.get("token_env")) and matched.registry_remote:
+            _, reg_r_proto, reg_r_api = rc.parse_remote_slug_and_protocol(
+                matched.registry_remote, gitea_hosts=gitea_hosts,
+            )
+            eff_r_proto = rc.normalize_protocol(reg_layer.get("provider")) or reg_r_proto
+            eff_r_api_raw = str(reg_layer.get("api_base") or "").strip() or reg_r_api
+            eff_r_api = rc._validate_api_base(eff_r_api_raw) if eff_r_api_raw else ""
+            if (inferred_proto is not None and eff_r_proto is not None and inferred_proto != eff_r_proto) or (
+                bool(inferred_api) and bool(eff_r_api)
+                and not api_bases_match(inferred_proto or eff_r_proto, eff_r_api, inferred_api)
+            ):
+                reg_layer.pop("token_command", None)
+                reg_layer.pop("token_env", None)
+        d_proto, d_api = _base_defaults()
+        merged_pr = rc._merge_pr_section(merged_pr, reg_layer, base_default_proto=d_proto, base_default_api=d_api)
+        source = "registry"
+
+    for layer_obj, next_source in (
+        (inrepo_cfg.get("pr"), inrepo_src or "inrepo"),
+        (matched.related_pr, "related"),
+        (project_cfg.get("pr"), "project"),
+        (machine_repo.get("pr"), "project"),
+    ):
+        if isinstance(layer_obj, dict):
+            d_proto, d_api = _base_defaults()
+            merged_pr = rc._merge_pr_section(merged_pr, layer_obj, base_default_proto=d_proto, base_default_api=d_api)
+            source = next_source
+
+    if source == "inferred" and matched.project and (inferred_proto is not None or bool(inferred_api)):
+        source = "registry"
+    return merged_pr, source
+
+
 def _load_related_pr_from_root(
     root: Path, *, load_yaml: Callable[[Path], dict[str, Any]],
 ) -> dict[str, dict[str, Any]]:
@@ -298,6 +370,7 @@ def lookup_related_pr(related_pr_map: dict[str, dict[str, Any]], name: str) -> d
 class _EntryIdentity:
     anchor: Path | None
     remote: str
+    registry_remote: str
     explicit_repo: str
     remote_slug: str | None
     entry_proto: str | None
@@ -334,13 +407,8 @@ def _resolve_entry_identity(
     if anchor is None and meta:
         anchor = rc._platform_anchor_from_meta(meta, platform=platform)
 
-    remote = str(
-        machine_repo.get("remote")
-        or meta.get("remote")
-        or meta.get("url")
-        or meta.get("origin")
-        or ""
-    )
+    registry_remote = str(meta.get("remote") or meta.get("url") or meta.get("origin") or "")
+    remote = str(machine_repo.get("remote") or registry_remote)
     if not remote and anchor is not None and anchor.is_dir():
         remote = rc._read_git_origin_url(anchor)
     remote_slug, remote_proto, remote_api = rc.parse_remote_slug_and_protocol(
@@ -380,6 +448,7 @@ def _resolve_entry_identity(
     return _EntryIdentity(
         anchor=anchor,
         remote=remote,
+        registry_remote=registry_remote,
         explicit_repo=explicit_repo,
         remote_slug=remote_slug,
         entry_proto=entry_proto,
@@ -466,6 +535,7 @@ class MatchedRegistration:
     project: str = ""
     anchor: Path | None = None
     remote: str = ""
+    registry_remote: str = ""
     default_branch: str = ""
     registry_pr: dict[str, Any] | None = None
     related_pr: dict[str, Any] | None = None
@@ -554,6 +624,7 @@ def match_registered_repo(
             project=name,
             anchor=ident.anchor,
             remote=ident.remote,
+            registry_remote=ident.registry_remote,
             default_branch=ident.default_branch,
             registry_pr=ident.meta_pr or None,
             related_pr=ident.rel_pr or None,

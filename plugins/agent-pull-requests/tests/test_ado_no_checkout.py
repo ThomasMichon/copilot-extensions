@@ -1601,4 +1601,35 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
     assert cfg_prefixed.api_base == "https://git.example.test/gitea"
     assert cfg_prefixed.token_env == "PREFIX_GT_PAT"
 
+    # 15. Remote-only machine override changing ADO org clears registry pr.token_env.
+    (wt_home / "config.yaml").write_text("{}\n", encoding="utf-8")
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "remote-shift": {
+                    "remote": "https://dev.azure.com/org-old/ShiftProj/_git/shift-app",
+                    "pr": {"token_env": "OLD_ORG_PAT"},
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    (home / ".remote-shift").mkdir(exist_ok=True)
+    (home / ".remote-shift" / "config.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "remote-shift": {
+                    "remote": "https://dev.azure.com/org-new/ShiftProj/_git/shift-app",
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    cfg_shifted = resolve_repo_config(
+        "ShiftProj/shift-app", project="remote-shift", cwd=empty_cwd, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_shifted.api_base == "https://dev.azure.com/org-new"
+    assert cfg_shifted.token_env == ""
+    assert cfg_shifted.token_command == ""
+
 

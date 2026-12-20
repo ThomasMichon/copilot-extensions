@@ -34,6 +34,9 @@ from .repo_config_matching import (
     api_bases_match as _api_bases_match,
 )
 from .repo_config_matching import (
+    layer_pr_sections as _layer_pr_sections,
+)
+from .repo_config_matching import (
     load_control_plane_related_pr as _load_control_plane_related_pr,
 )
 from .repo_config_matching import (
@@ -796,68 +799,17 @@ def resolve_repo_config(
         remote_for_inference, gitea_hosts=gitea_hosts,
     )
 
-    # Layer PR sections: global defaults < registry pr < in-repo config < control-plane related pr < project config < repos.<name>.pr.
-    merged_pr: dict[str, Any] = {}
-    source = "inferred"
-    if isinstance(global_cfg.get("pr"), dict):
-        merged_pr = _merge_pr_section(merged_pr, global_cfg["pr"])
-        source = "global"
-        # Global credentials belong to global's own provider/endpoint (defaulting to public GitHub),
-        # never to a different target repository's remote-inferred provider or endpoint.
-        if merged_pr.get("token_command") or merged_pr.get("token_env"):
-            g_proto = normalize_protocol(merged_pr.get("provider")) or "github"
-            g_api_raw = str(merged_pr.get("api_base") or "").strip()
-            g_api = _validate_api_base(g_api_raw) if g_api_raw else (
-                "https://github.com" if g_proto == "github" else ""
-            )
-            remote_proto_mismatch = inferred_proto is not None and inferred_proto != g_proto
-            remote_api_mismatch = bool(inferred_api) and (
-                not g_api or not _api_bases_match(inferred_proto or g_proto, g_api, inferred_api)
-            )
-            if remote_proto_mismatch or remote_api_mismatch:
-                merged_pr.pop("token_command", None)
-                merged_pr.pop("token_env", None)
-
-    def _layer_base_defaults() -> tuple[str | None, str]:
-        if source == "global":
-            return "github", ""
-        return inferred_proto, inferred_api
-
-    if isinstance(matched.registry_pr, dict):
-        d_proto, d_api = _layer_base_defaults()
-        merged_pr = _merge_pr_section(
-            merged_pr, matched.registry_pr, base_default_proto=d_proto, base_default_api=d_api,
-        )
-        source = "registry"
-    if isinstance(inrepo_cfg.get("pr"), dict):
-        d_proto, d_api = _layer_base_defaults()
-        merged_pr = _merge_pr_section(
-            merged_pr, inrepo_cfg["pr"], base_default_proto=d_proto, base_default_api=d_api,
-        )
-        source = inrepo_src or "inrepo"
-    if isinstance(matched.related_pr, dict):
-        d_proto, d_api = _layer_base_defaults()
-        merged_pr = _merge_pr_section(
-            merged_pr, matched.related_pr, base_default_proto=d_proto, base_default_api=d_api,
-        )
-        source = "related"
-    if isinstance(project_cfg.get("pr"), dict):
-        d_proto, d_api = _layer_base_defaults()
-        merged_pr = _merge_pr_section(
-            merged_pr, project_cfg["pr"], base_default_proto=d_proto, base_default_api=d_api,
-        )
-        source = "project"
-    if isinstance(machine_repo.get("pr"), dict):
-        d_proto, d_api = _layer_base_defaults()
-        merged_pr = _merge_pr_section(
-            merged_pr, machine_repo["pr"], base_default_proto=d_proto, base_default_api=d_api,
-        )
-        source = "project"
-
-    # A registered metadata-only entry (repos.yaml/projects.yaml) with a matching remote
-    # is an explicit approved repository binding, not an untrusted inferred endpoint.
-    if source == "inferred" and matched_project and (inferred_proto is not None or bool(inferred_api)):
-        source = "registry"
+    merged_pr, source = _layer_pr_sections(
+        global_cfg=global_cfg,
+        matched=matched,
+        inrepo_cfg=inrepo_cfg,
+        inrepo_src=inrepo_src,
+        project_cfg=project_cfg,
+        machine_repo=machine_repo,
+        inferred_proto=inferred_proto,
+        inferred_api=inferred_api,
+        gitea_hosts=gitea_hosts,
+    )
 
     concrete_protocol = (
         explicit_proto
