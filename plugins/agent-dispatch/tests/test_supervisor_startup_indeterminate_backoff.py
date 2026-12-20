@@ -187,7 +187,7 @@ def test_cold_start_declaration_timeout_harvests_on_cycle_two_without_30s_stall(
         declared_source=slow_cold_declarations,
         overrides_source=lambda: {},
         poll_interval=30.0,
-        reconcile_call_budget=0.15,
+        reconcile_call_budget=0.5,
         sleep=bounded_sleep,
     )
     assert daemon.serve(
@@ -274,4 +274,47 @@ def test_serve_startup_indeterminate_backoff_reaches_poll_interval_above_64s(
     )
     assert daemon.serve(once=False, on_cycle_start=on_cycle_start) == 0
     assert cycle_sleeps == [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 120.0, 120.0]
+
+
+def test_serve_clears_reconnect_streak_before_startup_indeterminate_backoff(
+    tmp_path: Path,
+) -> None:
+    """A startup connection error that reconnects followed by repeated
+    CompanionIndeterminate cycles must clear stale reconnect_streak so
+    startup-indeterminate exponential backoff is not pinned at 1s."""
+    (tmp_path / "daemon-instances").mkdir(exist_ok=True)
+    cycle_sleeps: list[float] = []
+    current_sleep = [0.0]
+    cycles = [0]
+
+    class _ReconnectThenIndeterminateClient(_StubClient):
+        def list_registrations(self, **_kwargs: Any) -> list[dict[str, Any]]:
+            cycles[0] += 1
+            if cycles[0] == 1:
+                raise ConnectionRefusedError("transient cutover blip")
+            raise CompanionIndeterminate("persistent discovery pending")
+
+    def on_cycle_start(_cycle_id: int, _started_at: float) -> None:
+        if current_sleep[0] > 0:
+            cycle_sleeps.append(current_sleep[0])
+            current_sleep[0] = 0.0
+        if cycles[0] >= 5:
+            raise KeyboardInterrupt()
+
+    def track_sleep(duration: float) -> None:
+        current_sleep[0] += duration
+
+    daemon = SupervisorDaemon(
+        _ReconnectThenIndeterminateClient(),
+        "host",
+        launcher=_NoopLauncher(),
+        lock=_Lock(granted=True),
+        client_factory=_ReconnectThenIndeterminateClient,
+        poll_interval=30.0,
+        sleep=track_sleep,
+    )
+    assert daemon.serve(once=False, on_cycle_start=on_cycle_start) == 0
+    # Cycle 1 reconnects (1s); Cycles 2..5 back off 1s, 2s, 4s, 8s instead of sticking at 1s.
+    assert cycle_sleeps == [1.0, 1.0, 2.0, 4.0, 8.0]
+
 

@@ -2093,6 +2093,7 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                         except Exception as failure_error:
                             log.error("supervisor cycle failure status could not be published (%s)", type(failure_error).__name__)
                     if isinstance(exc, CompanionIndeterminate):
+                        reconnect_streak = 0
                         if completed_cycles == 0:
                             startup_indeterminate_streak += 1
                         log.warning("supervisor reconcile cycle is indeterminate")
