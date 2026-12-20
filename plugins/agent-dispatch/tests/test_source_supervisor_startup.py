@@ -5,7 +5,7 @@ import os
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, NoReturn
+from typing import Any, NoReturn, cast
 
 import pytest
 from agent_dispatch.source_start import prepare_scheduled_launchers as prepare_owner_launchers
@@ -733,7 +733,7 @@ def test_successor_handoff_refreshes_changed_coordinator_config_identity(
     with install_paths.temporary_environment(expected_env):
         expected_id = source_start.config_identity(config.load_config(), base_dir=tmp_path)
 
-    daemon, *_ = _incumbent(tmp_path, monkeypatch)
+    daemon, *_ = cast(Any, _incumbent)(tmp_path, monkeypatch)
     captured_spawn: dict[str, Any] = {}
 
     def fake_spawn(_py: Any, _argv: Any, **kwargs: Any) -> Any:
@@ -755,7 +755,9 @@ def test_successor_handoff_refreshes_changed_coordinator_config_identity(
 def test_live_profile_handoff_applies_non_cli_supervisor_env_edit(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    from agent_dispatch import install_paths, source_start, supervisor_profile, supervisor_source
+    from agent_dispatch import (
+        install_paths, source_start, supervisor_lane_status, supervisor_profile, supervisor_source,
+    )
     from tests.test_supervisor_source import VERSION, _incumbent
 
     _sources(monkeypatch, declarations=[object()])
@@ -777,7 +779,7 @@ def test_live_profile_handoff_applies_non_cli_supervisor_env_edit(
     )
     monkeypatch.setattr(os, "environ", dict(incumbent_env))
 
-    daemon, *_ = _incumbent(tmp_path, monkeypatch)
+    daemon, *_ = cast(Any, _incumbent)(tmp_path, monkeypatch)
     daemon.machine = initial_plan.machine
     daemon.env = initial_plan.env
     daemon._self_update_stale_target = lambda _r, _v: None
@@ -815,7 +817,7 @@ def test_live_profile_handoff_applies_non_cli_supervisor_env_edit(
     child_env = captured_spawn["env"]
     assert child_env["AGENT_DISPATCH_CORE_V2"] == "1"
     assert "AGENT_DISPATCH_EXTRA_FLAG" not in child_env
-    assert captured_spawn["profile_binding"][supervisor_profile.GENERATION_ENV] == binding.next_generation
+    assert captured_spawn["profile_binding"][supervisor_lane_status.GENERATION_ENV] == binding.next_generation
 
 
 def test_coordinator_config_identity_preserves_inherited_host_and_ignores_profile_pool_flag(
