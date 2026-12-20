@@ -142,7 +142,7 @@ def pr_content_landed(
     branch doesn't already hold the work, and each tracked PR is read from it at
     most once per call."""
     from . import finalize_open_pr_gate as fopg
-    with fopg.one_read_per_pr(), symbolic_base_aliases(upstream_overrides or {}):
+    with fopg.one_read_per_pr():
         return _pr_content_landed(
             record, repo, content_ref, cwd=cwd, upstream_overrides=upstream_overrides,
         )
@@ -158,6 +158,15 @@ def _pr_content_landed(
     from . import finalize_open_pr_gate as fopg
     evidence: list[Landing] = []
     overrides = upstream_overrides or {}
+
+    def resolve_base(symbolic_ref: str) -> str:
+        if not symbolic_ref:
+            return ""
+        # When ref-lock fallback overrides are active, only bases with a verified
+        # fetched SHA may be consulted; never fall back to an unfetched symbolic
+        # tracking ref (e.g. a PR base whose lookup failed during fetch and later
+        # recovered). Symbolic identities remain bound via symbolic_base_aliases.
+        return overrides.get(symbolic_ref, "") if overrides else symbolic_ref
 
     def fast(upstream: str) -> bool:
         if content_ref is None or not upstream:
@@ -181,30 +190,35 @@ def _pr_content_landed(
         return result.landed and fopg.upstream_match_is_trustworthy(
             record, content_ref, upstream, cwd=cwd, repo=repo)
 
-    default_ref = remote_ref(repo, repo.default_branch)
-    default = overrides.get(default_ref, default_ref)
-    if fast(default):
-        return True, None, evidence
-    other_ref = pr_base(record, repo)
-    other = overrides.get(other_ref, other_ref) if other_ref else ""
-    if fast(other):
-        return True, None, evidence
-    if fopg.pr_merge_status(record, repo) is not True:
-        return None, None, evidence
-    bases = [
-        b for b in (default, other)
-        if b and (b in existing_bases if existing_bases is not None
-                  else git_ops.ref_exists(b, cwd=cwd))
-    ] or [default]
-    # Every validated base at once: a commit on any of them is published, so branches
-    # pulled forward onto different bases (one PR onto main, another onto dev) all pass.
-    if not fopg.merged_content_exceeds(
-        record, content_ref, cast(Any, tuple(bases)), cwd=cwd, repo=repo,
-    ):
-        return True, None, evidence
-    message = fopg.merged_pr_block_message(record, content_ref, tuple(bases), cwd=cwd)
-    detail = describe(evidence)
-    return False, f"{message}\n{detail}" if detail else message, evidence
+    with symbolic_base_aliases(overrides):
+        default_ref = remote_ref(repo, repo.default_branch)
+        default = resolve_base(default_ref)
+        if fast(default):
+            return True, None, evidence
+        other_ref = pr_base(record, repo)
+        other = resolve_base(other_ref)
+        if fast(other):
+            return True, None, evidence
+        if fopg.pr_merge_status(record, repo) is not True:
+            return None, None, evidence
+        bases = [
+            b for b in (default, other)
+            if b and (b in existing_bases if existing_bases is not None
+                      else git_ops.ref_exists(b, cwd=cwd))
+        ] or ([default] if default else [])
+        if not bases:
+            message = fopg.merged_pr_block_message(record, content_ref, (), cwd=cwd)
+            detail = describe(evidence)
+            return False, f"{message}\n{detail}" if detail else message, evidence
+        # Every validated base at once: a commit on any of them is published, so branches
+        # pulled forward onto different bases (one PR onto main, another onto dev) all pass.
+        if not fopg.merged_content_exceeds(
+            record, content_ref, cast(Any, tuple(bases)), cwd=cwd, repo=repo,
+        ):
+            return True, None, evidence
+        message = fopg.merged_pr_block_message(record, content_ref, tuple(bases), cwd=cwd)
+        detail = describe(evidence)
+        return False, f"{message}\n{detail}" if detail else message, evidence
 
 
 def explain(record: Any, repo: Any, worktree_path: str, anchor: str) -> dict[str, Any]:

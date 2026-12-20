@@ -538,15 +538,54 @@ class TestFinalizeStaleRefLock(PRWorkflowSetup):
         assert finalize.validate_and_finalize(wid, config) is False
         assert tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml").status != "finalized"
 
-    def test_finalize_preserves_cross_base_reset_evidence_during_lock_fallback(
+    def test_finalize_excludes_unmapped_base_when_provider_lookup_recovers_after_fetch(
         self, published_pr_repo: _PRRepoFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         config, wid, wt_path, remote_dir = published_pr_repo
         anchor = Path(config.default_repo.anchor)
+        _push_upstream_commits(
+            remote_dir, tmp_path / "advance-master", "master",
+            [("unrelated.txt", "unrelated\n", "unrelated master commit")],
+        )
+        rec = tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml")
+        assert rec.pr is not None
+        rec.pr.state = "merged"
+        # Add an extra commit that exists ONLY on a stale local tracking ref for a non-default base.
+        (wt_path / "recovered-stale.txt").write_text("unmerged\n", encoding="utf-8")
+        _git("add", "recovered-stale.txt", cwd=wt_path)
+        _git("commit", "-q", "-m", "only on stale recovered base", cwd=wt_path)
+        stale_sha = _git("rev-parse", "HEAD", cwd=wt_path)
+        _git("update-ref", "refs/remotes/origin/late-base", stale_sha, cwd=anchor)
+        tracking.save_record(rec)
+
+        _create_stale_ref_lock(anchor, "origin", "master", age_seconds=300)
+
+        # Simulate pr_base failing during resolve_finalize_fetch (returns "") and later
+        # succeeding during _pr_content_landed (returns refs/remotes/origin/late-base).
+        calls = {"n": 0}
+
+        def flaky_pr_base(_r: object, repo: cfg.RepoConfig) -> str:
+            calls["n"] += 1
+            return "" if calls["n"] == 1 else finalize_landing.remote_ref(repo, "late-base")
+
+        monkeypatch.setattr(finalize_landing, "pr_base", flaky_pr_base)
+        monkeypatch.setattr(finalize, "_has_live_session", lambda _rec: True)
+
+        assert finalize.validate_and_finalize(wid, config) is False
+        assert calls["n"] >= 2
+        assert tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml").status != "finalized"
+
+    def test_finalize_preserves_cross_base_reset_evidence_during_lock_fallback(
+        self, published_pr_repo: _PRRepoFixture, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from agent_worktrees import finalize_ref
+
+        config, wid, wt_path, remote_dir = published_pr_repo
+        anchor = Path(config.default_repo.anchor)
         feature = "feature/add-feature-aaaa"
-        # Set up a second branch 'dev' on origin, create worktree branch from origin/dev,
-        # merge PR into dev, reset worktree onto a published origin/master tip, then rewrite
-        # origin/master so that old published tip is only proven via refs/remotes/origin/master's reflog.
+        # Set up a second branch 'dev' on origin, record old_master_tip in origin/master's
+        # reflog, then advance + rewrite origin/master so old_master_tip is NOT a current
+        # tip of any remote tracking ref and is only proven via refs/remotes/origin/master's reflog.
         _git("push", "-q", "origin", "master:refs/heads/dev", cwd=anchor)
         _git("fetch", "-q", "origin", cwd=anchor)
         old_master_tip = _push_upstream_commits(
@@ -556,18 +595,27 @@ class TestFinalizeStaleRefLock(PRWorkflowSetup):
         _git("fetch", "-q", "origin", cwd=anchor)
         assert _git("rev-parse", "refs/remotes/origin/master", cwd=anchor) == old_master_tip
 
-        _squash_merge_remote_only(remote_dir, tmp_path / "merge-dev", feature, "dev")
-        # Rewrite origin/master history so old_master_tip is no longer an ancestor of new origin/master.
+        # Rewrite origin/master once and fetch so old_master_tip exists ONLY in origin/master's reflog.
         rewriter = tmp_path / "rewriter"
         _git("clone", "-q", str(remote_dir), str(rewriter), cwd=tmp_path)
         _git("config", "user.name", "Rewriter", cwd=rewriter)
         _git("config", "user.email", "rewriter@example.com", cwd=rewriter)
         _git("checkout", "-q", "master", cwd=rewriter)
         _git("reset", "--hard", "HEAD~1", cwd=rewriter)
-        (rewriter / "rewritten.txt").write_text("rewritten master\n", encoding="utf-8")
-        _git("add", "rewritten.txt", cwd=rewriter)
-        _git("commit", "-q", "-m", "rewritten master history", cwd=rewriter)
+        (rewriter / "rewritten1.txt").write_text("rewritten master 1\n", encoding="utf-8")
+        _git("add", "rewritten1.txt", cwd=rewriter)
+        _git("commit", "-q", "-m", "rewritten master history 1", cwd=rewriter)
         _git("push", "-q", "--force", "origin", "master", cwd=rewriter)
+        _git("fetch", "-q", "origin", cwd=anchor)
+        assert _git("rev-parse", "refs/remotes/origin/master", cwd=anchor) != old_master_tip
+
+        # Advance origin/master once more after the stale lock will be placed.
+        _squash_merge_remote_only(remote_dir, tmp_path / "merge-dev", feature, "dev")
+        (rewriter / "rewritten2.txt").write_text("rewritten master 2\n", encoding="utf-8")
+        _git("add", "rewritten2.txt", cwd=rewriter)
+        _git("commit", "-q", "-m", "rewritten master history 2", cwd=rewriter)
+        _git("push", "-q", "origin", "master", cwd=rewriter)
+        latest_master_tip = _git("rev-parse", "HEAD", cwd=rewriter)
 
         # Recreate the worktree branch from origin/dev, then reset it to the previously published origin/master tip.
         wt_branch = f"worktree/{wid}"
@@ -575,6 +623,15 @@ class TestFinalizeStaleRefLock(PRWorkflowSetup):
         _git("branch", "-D", wt_branch, cwd=wt_path)
         _git("checkout", "-q", "-b", wt_branch, "origin/dev", cwd=wt_path)
         _git("reset", "--hard", old_master_tip, cwd=wt_path)
+
+        # Confirm the bare SHA alone loses cross-base reset evidence while symbolic_base_aliases restores it.
+        assert finalize_ref.creation_point(
+            wt_branch, str(wt_path), published_bases=(latest_master_tip,),
+        ) != old_master_tip
+        with finalize_ref.symbolic_base_aliases({"refs/remotes/origin/master": latest_master_tip}):
+            assert finalize_ref.creation_point(
+                wt_branch, str(wt_path), published_bases=(latest_master_tip,),
+            ) == old_master_tip
 
         rec = tracking.load_record(cfg.tracking_dir() / f"{wid}.yaml")
         assert rec.pr is not None
