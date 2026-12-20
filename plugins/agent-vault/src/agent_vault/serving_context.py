@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
+import sys
 from xml.etree import ElementTree
 
 from . import config
@@ -22,6 +23,9 @@ class ServingContextError(RuntimeError):
 
 
 def _windows_interactive() -> bool:
+    if sys.platform != "win32":
+        raise OSError("Windows desktop inspection is not available")
+
     import ctypes as ct
     from ctypes import wintypes as wt
 
@@ -63,7 +67,7 @@ def _windows_interactive() -> bool:
     return bool(interactive.value and station_name.value.casefold() == "winsta0")
 
 
-def _unix_directory(path: Path, label: str, *, shared_socket_parent: bool = False) -> None:
+def _unix_directory(path: Path, label: str, uid: int, *, shared_socket_parent: bool = False) -> None:
     try:
         path = Path(os.path.abspath(path))
         if path.resolve() != path:
@@ -75,7 +79,7 @@ def _unix_directory(path: Path, label: str, *, shared_socket_parent: bool = Fals
             except FileNotFoundError:
                 path = path.parent
         if stat.S_ISDIR(info.st_mode):
-            if info.st_uid == os.geteuid() and not info.st_mode & 0o022:
+            if info.st_uid == uid and not info.st_mode & 0o022:
                 return
             if shared_socket_parent and info.st_uid == 0 and info.st_mode & stat.S_ISVTX:
                 return
@@ -87,19 +91,22 @@ def _unix_directory(path: Path, label: str, *, shared_socket_parent: bool = Fals
 
 
 def _unix_owner() -> None:
-    if os.getuid() != os.geteuid():
+    if sys.platform == "win32":
+        raise ServingContextError("context_mismatch", "Unix Vault ownership cannot be checked on Windows")
+    uid = os.geteuid()
+    if os.getuid() != uid:
         raise ServingContextError("context_mismatch", "Unix Vault requires matching real and effective users")
-    _unix_directory(config.home_dir(), "runtime root")
-    _unix_directory(config.run_dir(), "rendezvous directory")
+    _unix_directory(config.home_dir(), "runtime root", uid)
+    _unix_directory(config.run_dir(), "rendezvous directory", uid)
     socket = Path(config.SOCKET_PATH)
-    _unix_directory(socket.absolute().parent, "socket parent", shared_socket_parent=True)
+    _unix_directory(socket.absolute().parent, "socket parent", uid, shared_socket_parent=True)
     try:
         info = socket.lstat()
     except FileNotFoundError:
         return
     except OSError:
         raise ServingContextError("context_mismatch", "Unix Vault socket ownership could not be verified") from None
-    if not (stat.S_ISSOCK(info.st_mode) and info.st_uid == os.geteuid()):
+    if not (stat.S_ISSOCK(info.st_mode) and info.st_uid == uid):
         raise ServingContextError("context_mismatch", "Unix Vault socket belongs to another owner or is not a socket")
 
 

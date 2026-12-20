@@ -134,23 +134,22 @@ def command(args: Any, entries: list[tuple[str, str]], operation: str) -> int:
         return _failure("selected service is unavailable; no local cache fallback was attempted")
 
     if operation == "status":
+        owner_check = serving if isinstance(serving, dict) else {"state": "unverified"}
+        cache_health = protection if isinstance(protection, dict) else {"primary": "unverified"}
         payload = {
             "owner": "selected-service", "configured_target_count": len(entries),
             "present": present, "missing": missing,
             "state": "inspected" if entries else "no-targets",
-            "serving_context": serving if isinstance(serving, dict) else {"state": "unverified"},
-            "cache_protection": protection if isinstance(protection, dict) else {"primary": "unverified"},
+            "serving_context": owner_check, "cache_protection": cache_health,
         }
         if getattr(args, "json", False):
             print(json.dumps(payload, indent=2, sort_keys=True))
         else:
             print(f"owner: selected-service\nconfigured targets: {len(entries)}")
             print(f"protected present: {present}/{len(entries)}")
-            context = payload["serving_context"]
-            health = payload["cache_protection"]
-            print(f"serving context: {context.get('context', 'unverified')}")
-            print(f"primary protected cache: {health.get('primary', 'unverified')}")
-            print(f"machine replica: {health.get('replica', 'unverified')}")
+            print(f"serving context: {owner_check.get('context', 'unverified')}")
+            print(f"primary protected cache: {cache_health.get('primary', 'unverified')}")
+            print(f"machine replica: {cache_health.get('replica', 'unverified')}")
         return 0
     if operation == "verify":
         if getattr(args, "json", False):

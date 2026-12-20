@@ -2,6 +2,7 @@
 
 import asyncio
 from pathlib import Path
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -11,7 +12,7 @@ from agent_vault import cache, config, launch, service, service_generation, serv
 
 
 @pytest.fixture
-def paths(monkeypatch, tmp_path):
+def paths(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     root = tmp_path / "vault"
     monkeypatch.setenv(config.HOME_ENV, str(root))
     monkeypatch.setenv(config.RUN_DIR_ENV, str(root / "run"))
@@ -20,7 +21,7 @@ def paths(monkeypatch, tmp_path):
     return root
 
 
-def test_noninteractive_windows_never_reads_or_serves_cache(monkeypatch):
+def test_noninteractive_windows_never_reads_or_serves_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config, "IS_WINDOWS", True)
     monkeypatch.setattr(serving_context, "_windows_interactive", lambda: False)
     monkeypatch.setattr(serving_context, "cache_enabled_state", lambda: True)
@@ -32,7 +33,9 @@ def test_noninteractive_windows_never_reads_or_serves_cache(monkeypatch):
     assert caught.value.code == "context_mismatch"
 
 
-def test_primary_refusal_does_not_replace_cache_or_use_replica(paths, monkeypatch):
+def test_primary_refusal_does_not_replace_cache_or_use_replica(
+    paths: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_vault import cache_machine
 
     monkeypatch.setattr(config, "IS_WINDOWS", True)
@@ -51,7 +54,9 @@ def test_primary_refusal_does_not_replace_cache_or_use_replica(paths, monkeypatc
     assert list(directory.iterdir()) == [primary]
 
 
-def test_updater_hands_off_to_task_without_spawning_in_s4u(paths, monkeypatch):
+def test_updater_hands_off_to_task_without_spawning_in_s4u(
+    paths: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(config, "IS_WINDOWS", True)
     monkeypatch.setattr(service, "IS_WINDOWS", True)
     monkeypatch.setattr(serving_context, "_windows_interactive", lambda: False)
@@ -66,9 +71,9 @@ def test_updater_hands_off_to_task_without_spawning_in_s4u(paths, monkeypatch):
         }},
     ])
     monkeypatch.setattr(service_generation, "endpoint_health", lambda _: next(observed))
-    invocations = []
+    invocations: list[list[str]] = []
 
-    def run(argv, **kwargs):
+    def run(argv: list[str], **_kwargs: object) -> SimpleNamespace:
         invocations.append(argv)
         return SimpleNamespace(
             returncode=0, stdout=b"<Task><Principals><Principal>"
@@ -76,7 +81,7 @@ def test_updater_hands_off_to_task_without_spawning_in_s4u(paths, monkeypatch):
             b"</Principal></Principals></Task>",
         )
 
-    monkeypatch.setattr(serving_context.subprocess, "run", run)
+    monkeypatch.setattr(subprocess, "run", run)
     assert service_generation.ensure_selected(timeout=1)
     assert invocations == [
         ["schtasks.exe", "/Query", "/TN", "AgentVault", "/XML"],
@@ -84,25 +89,27 @@ def test_updater_hands_off_to_task_without_spawning_in_s4u(paths, monkeypatch):
     ]
 
 
-def test_stale_s4u_task_is_never_triggered(monkeypatch):
+def test_stale_s4u_task_is_never_triggered(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(config, "IS_WINDOWS", True)
     monkeypatch.setattr(serving_context, "_windows_interactive", lambda: False)
     monkeypatch.setattr(serving_context, "cache_enabled_state", lambda: True)
 
-    def run(argv, **kwargs):
+    def run(argv: list[str], **_kwargs: object) -> SimpleNamespace:
         assert argv[1] == "/Query"
         return SimpleNamespace(
             returncode=0, stdout=b"<Task><Principals><Principal><LogonType>S4U</LogonType>"
             b"</Principal></Principals></Task>",
         )
 
-    monkeypatch.setattr(serving_context.subprocess, "run", run)
+    monkeypatch.setattr(subprocess, "run", run)
     with pytest.raises(serving_context.ServingContextError, match="no enabled, limited interactive"):
         launch.request_interactive_owner()
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix filesystem and UID checks")
-def test_unix_refuses_redirected_runtime_and_foreign_endpoint(paths, monkeypatch):
+def test_unix_refuses_redirected_runtime_and_foreign_endpoint(
+    paths: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(config, "IS_WINDOWS", False)
     monkeypatch.setattr(serving_context, "cache_enabled_state", lambda: False)
     paths.mkdir(mode=0o700)

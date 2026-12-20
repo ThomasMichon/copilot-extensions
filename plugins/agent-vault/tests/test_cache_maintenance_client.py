@@ -58,12 +58,13 @@ def native_transport(
     ("cache_write_failed", "could not verify its protected cache write"),
 ])
 def test_population_renders_fixed_service_failure(
-    selected, monkeypatch, capsys, code, detail,
-):
+    selected: SelectedFixture, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    code: str, detail: str,
+) -> None:
     repository = configure(selected, monkeypatch)
     monkeypatch.setattr(config, "IS_WINDOWS", False)
 
-    def respond(request):
+    def respond(request: dict[str, Any]) -> dict[str, Any]:
         if request["action"] == "ping":
             return {"ok": True, "accepting_work": True, "cache_maintenance": cache_maintenance.describe()}
         return {"ok": False, "code": code, "error": "fixture-private-diagnostic"}
@@ -75,11 +76,13 @@ def test_population_renders_fixed_service_failure(
     assert "fixture-private-diagnostic" not in error
 
 
-def test_status_checks_the_selected_primary_even_without_entries(selected, monkeypatch, capsys):
+def test_status_checks_the_selected_primary_even_without_entries(
+    selected: SelectedFixture, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     repository = configure(selected, monkeypatch, entries=False)
     monkeypatch.setattr(config, "IS_WINDOWS", True)
 
-    def respond(request):
+    def respond(request: dict[str, Any]) -> dict[str, Any]:
         assert request["action"] == "ping" and request["inspect_cache_protection"] is True
         return {
             "ok": True, "accepting_work": True, "cache_maintenance": cache_maintenance.describe(),

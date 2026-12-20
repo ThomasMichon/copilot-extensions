@@ -107,6 +107,7 @@ class VaultService:
     _generation: ServiceGeneration
     _federated_relay: RelayRuntime | None
     _instance_registry_root: Path
+    _serving_context: dict[str, str]
 
     def __init__(self) -> None:
         backend_factory: Callable[[], KeePassXCBackend] = KeePassXCBackend
