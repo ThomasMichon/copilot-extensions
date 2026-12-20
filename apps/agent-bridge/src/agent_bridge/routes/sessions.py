@@ -252,13 +252,17 @@ async def _sse_event_stream(  # noqa: ANN001
     reaps a session someone is watching. The decrement is in a ``finally``.
     """
     cursor = start
+    # Direct calls may pass FastAPI's Query default; only a real string names a continuity.
+    expected_continuity_id = expected_continuity_id if isinstance(expected_continuity_id, str) else None
+    # A read-only stream naming a continuity is fenced too, but keeps id-less status frames.
+    check_continuity = signal_gaps or expected_continuity_id is not None
     continuity_id = (
         getattr(session.event_log, "continuity_id", None)
-        if signal_gaps
+        if check_continuity
         else None
     )
     if (
-        signal_gaps
+        check_continuity
         and expected_continuity_id is not None
         and expected_continuity_id != continuity_id
     ):
@@ -343,10 +347,10 @@ async def _sse_event_stream(  # noqa: ANN001
                 events = wait_result
                 current_continuity_id = (
                     getattr(session.event_log, "continuity_id", None)
-                    if signal_gaps
+                    if check_continuity
                     else None
                 )
-            if signal_gaps and current_continuity_id != continuity_id:
+            if check_continuity and current_continuity_id != continuity_id:
                 if continuity_id is None and cursor == 0 and events:
                     continuity_id = current_continuity_id
                 else:
@@ -358,7 +362,7 @@ async def _sse_event_stream(  # noqa: ANN001
                     )
                     return
             if events:
-                if signal_gaps and events[0].id != cursor + 1:
+                if check_continuity and events[0].id != cursor + 1:
                     yield _control_sse(
                         "replay_gap",
                         "the authoritative event stream is not contiguous",
@@ -368,7 +372,7 @@ async def _sse_event_stream(  # noqa: ANN001
                     )
                     return
                 for evt in events:
-                    if signal_gaps:
+                    if check_continuity:
                         current_continuity_id = getattr(
                             session.event_log, "continuity_id", None
                         )
@@ -394,7 +398,7 @@ async def _sse_event_stream(  # noqa: ANN001
                         "data": evt.data,
                         "timestamp": evt.timestamp,
                     }
-                    if signal_gaps:
+                    if check_continuity:
                         event_payload["continuity_id"] = continuity_id
                     data = json.dumps(event_payload)
                     yield f"id: {evt.id}\nevent: {evt.event}\ndata: {data}\n\n"
@@ -1268,23 +1272,24 @@ async def get_events(
 
 @router.get("/{session_id}/events/range")
 async def get_events_range(
-    session_id: str, request: Request, start: int = 0, end: int | None = None
+    session_id: str, request: Request, start: int = 0, end: int | None = None,
+    limit: int | None = Query(default=None, ge=1, le=MAX_PAGE_LIMIT),
+    max_bytes: int | None = Query(default=None, ge=1),
 ) -> Any:
     """Random-access historical read of events by id range (inclusive).
 
-    Returns events with ``start <= id <= end``. Does NOT touch any
-    delivery cursor -- this is the only way to re-read already-consumed
-    content without disturbing the live resume point.
+    Returns ``start <= id <= end``, bounded by ``limit``/``max_bytes`` (then ``has_more``).
+    Touches no delivery cursor: re-reads consumed content without moving the resume point.
     """
     mgr: SessionManager = request.app.state.session_manager
     session = mgr.get_session(session_id)
     if not session:
         raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
-    rows = mgr.db.get_events_range(session.session_id, start, end)
-    return {
-        "session_id": session.session_id,
-        "events": _rows_to_events(rows),
-    }
+    rows, more = mgr.db.get_events_range_bounded(
+        session.session_id, start, end, limit=limit, max_bytes=max_bytes
+    )
+    page = {"session_id": session.session_id, "events": _rows_to_events(rows)}
+    return {**page, "has_more": True} if more else page
 
 
 @router.get("/{session_id}/cursor", response_model=CursorInfo)

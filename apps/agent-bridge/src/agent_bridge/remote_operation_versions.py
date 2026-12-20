@@ -12,6 +12,25 @@ REMOTE_COPILOT_ARGS_MIN_VERSION = 3
 REMOTE_PEER_REPLY_MIN_VERSION = 4
 REMOTE_RECEIPT_REPLY_MIN_VERSION = 5
 _REMOTE_OPERATION_VERSIONS = {1, 2, 3, 4, REMOTE_OPERATION_VERSION}
+REMOTE_ACP_INTERACTIVE_OPERATIONS = frozenset({
+    "session.status.readonly",
+    "session.cursor.read",
+    "session.events.page",
+    "session.events.range",
+    "session.events.readonly",
+    "session.queue.list",
+    "session.attention.current",
+    "session.turns.submit",
+    "session.interrupt",
+    "session.queue.remove",
+    "session.queue.clear",
+    "session.ask_user",
+    "session.permission",
+})
+_V2_OPERATIONS = frozenset({
+    "live_session.send", "session.native_prompt", "live_session.exact_prompt",
+    "session.create", "session.end", "session.stop",
+}) | REMOTE_ACP_INTERACTIVE_OPERATIONS
 
 
 def validate_carrier_request(
@@ -27,10 +46,7 @@ def validate_carrier_request(
             426, "unsupported_version", "remote operation version is not supported",
             details={"supported_version": REMOTE_OPERATION_VERSION, "requested_version": version},
         )
-    if version == 1 and operation in {
-        "live_session.send", "session.native_prompt", "live_session.exact_prompt",
-        "session.create", "session.end", "session.stop",
-    }:
+    if version == 1 and operation in _V2_OPERATIONS:
         raise RemoteBridgeError(
             426, "unsupported_version", "remote operation requires protocol version 2",
             details={"supported_version": REMOTE_OPERATION_VERSION, "requested_version": version},
@@ -59,9 +75,6 @@ def request_operation_version(payload: dict[str, Any]) -> int:
         return REMOTE_PEER_REPLY_MIN_VERSION
     if payload.get("copilot_args") is not None:
         return REMOTE_COPILOT_ARGS_MIN_VERSION
-    if operation in {
-        "live_session.send", "session.native_prompt", "live_session.exact_prompt",
-        "session.create", "session.end", "session.stop",
-    }:
+    if operation in _V2_OPERATIONS:
         return 2
     return 1
