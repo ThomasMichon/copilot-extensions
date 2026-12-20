@@ -619,13 +619,17 @@ def supervisor_plan(
         raise ValueError("Source supervisor interval must be finite and positive")
     if args.once or args.no_single_instance or args.source_candidate is not None:
         raise ValueError("Source supervisor startup requires its resident admitted role")
-    legacy_reader = cast(Callable[..., DeclarationRead], read_legacy_declarations)
-    declarations = legacy_reader(enabled=args.legacy_env) if args.no_declared else modern_declarations()
-    if not declarations.complete:
-        raise RuntimeError("supervisor declaration source is unconfirmed")
-    if not declarations.declarations and mode != "serve":
-        return None
-    machine, env = registration_scope(args)
+    from .install_paths import capture_supervisor_environment, temporary_environment
+
+    plan_env = capture_supervisor_environment(root, profile_values=environment) if primary_content is not None else None
+    with temporary_environment(plan_env):
+        legacy_reader = cast(Callable[..., DeclarationRead], read_legacy_declarations)
+        declarations = legacy_reader(enabled=args.legacy_env) if args.no_declared else modern_declarations()
+        if not declarations.complete:
+            raise RuntimeError("supervisor declaration source is unconfirmed")
+        if not declarations.declarations and mode != "serve":
+            return None
+        machine, env = registration_scope(args)
     if remote_dispatch.is_peer_machine(machine):
         raise RuntimeError("Source startup cannot take a foreign supervisor scope")
     scope = supervisor_lease_scope(machine, env)
@@ -651,6 +655,7 @@ def ensure_supervisor(
     root: Path, *, plan: object = _UNPLANNED, pending_on_timeout: bool = False,
     base_environment: dict[str, str] | None = None,
     service_environment: dict[str, str] | None = None,
+    coordinator_identity: str | None = None,
 ) -> dict[str, Any]:
     """Reconcile only captured, local supervisor intent through the existing owner."""
     from .companion import process_start_token
@@ -688,6 +693,7 @@ def ensure_supervisor(
                     capture_supervisor_environment(
                         root, profile_values=plan.profile_environments.get(profile),
                         profile_name=profile.name, base=env_base, service_env=service_environment,
+                        coordinator_identity=coordinator_identity,
                     )
                     if base_environment is not None or profile in plan.profile_environments else None
                 )
@@ -926,8 +932,10 @@ exit $LASTEXITCODE
 
 
 def command(args: argparse.Namespace) -> int:
+    from .config import load_config
     from .install_paths import (
-        capture_service_environment, capture_supervisor_environment, temporary_environment,
+        capture_service_environment, capture_supervisor_environment,
+        coordinator_config_identity, resolve_plan_supervisor_environment, temporary_environment,
     )
     from .installation_policy import windows_policy
 
@@ -942,7 +950,8 @@ def command(args: argparse.Namespace) -> int:
     supervise = policy["start_supervisor"] and not deferred
     previous = dict(os.environ)
     captured = capture_service_environment(root)
-    base_supervisor_env = capture_supervisor_environment(root, base=previous, service_env=captured)
+    coord_id = coordinator_config_identity(root, load_config_fn=load_config, config_identity_fn=config_identity, base=previous)
+    base_supervisor_env = capture_supervisor_environment(root, base=previous, service_env=captured, coordinator_identity=coord_id)
     plan: SupervisorStartupPlan | ClassicStartupPlan | None = None
     supervisor_env = base_supervisor_env
     if supervise:
@@ -953,24 +962,11 @@ def command(args: argparse.Namespace) -> int:
                 _reconciled, shared_activation = reconcile_stale_dropins_with_activation()
             except OSError:
                 pass
-            plan_kwargs: dict[str, Any] = (
-                {"activation_report": shared_activation} if shared_activation is not None else {}
+            plan_kwargs: dict[str, Any] = {"activation_report": shared_activation} if shared_activation is not None else {}
+            plan = supervisor_plan(root, **plan_kwargs) if policy["primary_start_supervisor"] else supervisor_plan(root, profiles_only=True, **plan_kwargs)
+            supervisor_env = resolve_plan_supervisor_environment(
+                root, plan, base=previous, service_env=captured, coordinator_identity=coord_id, default_env=base_supervisor_env,
             )
-            plan = (
-                supervisor_plan(root, **plan_kwargs)
-                if policy["primary_start_supervisor"]
-                else supervisor_plan(root, profiles_only=True, **plan_kwargs)
-            )
-            if isinstance(plan, SupervisorStartupPlan):
-                supervisor_env = capture_supervisor_environment(
-                    root, profile_values=plan.profile_values, base=previous, service_env=captured,
-                )
-            elif isinstance(plan, ClassicStartupPlan):
-                for profile, _, _ in plan.profiles:
-                    capture_supervisor_environment(
-                        root, profile_values=plan.profile_environments.get(profile),
-                        profile_name=profile.name, base=previous, service_env=captured,
-                    )
     result = 0
     if policy["start_coordinator"]:
         from .coordinator_cli import _cmd_cutover
@@ -983,11 +979,10 @@ def command(args: argparse.Namespace) -> int:
         return result
     if supervise:
         with temporary_environment(supervisor_env):
+            ensure_kwargs: dict[str, Any] = {"plan": plan, "pending_on_timeout": True}
             if isinstance(plan, ClassicStartupPlan):
-                ensure_supervisor(
-                    root, plan=plan, pending_on_timeout=True,
-                    base_environment=previous, service_environment=captured,
+                ensure_kwargs.update(
+                    base_environment=previous, service_environment=captured, coordinator_identity=coord_id,
                 )
-            else:
-                ensure_supervisor(root, plan=plan, pending_on_timeout=True)
+            ensure_supervisor(root, **ensure_kwargs)
     return 0

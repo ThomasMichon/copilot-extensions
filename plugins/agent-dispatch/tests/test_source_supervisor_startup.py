@@ -644,29 +644,56 @@ def test_disabled_primary_classic_profiles_use_own_env(
     assert seen == [("child.env", "1", "svc-tok")]
 
 
-def test_coordinator_config_identity_ignores_supervisor_only_pool_flag(
+def test_supervisor_plan_resolves_nondefault_env_from_supervisor_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_dispatch import source_start
+
+    _sources(monkeypatch, declarations=[object()])
+    monkeypatch.delenv("AGENT_DISPATCH_ENV", raising=False)
+    (tmp_path / "supervisor.env").write_text(
+        "AGENT_DISPATCH_SUPERVISE_MODE=serve\nAGENT_DISPATCH_ENV=staging\n", encoding="utf-8",
+    )
+    plan = source_start.supervisor_plan(tmp_path)
+    assert isinstance(plan, source_start.SupervisorStartupPlan)
+    assert plan.env == "staging"
+
+
+def test_coordinator_config_identity_preserves_inherited_host_and_ignores_profile_pool_flag(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     from agent_dispatch import config, install_paths, source_start
 
-    monkeypatch.setenv("AGENT_DISPATCH_POOL_PUBLICATION", "1")
-    monkeypatch.delenv("AGENT_DISPATCH_SHARED_URL", raising=False)
-    (tmp_path / "supervisor.env").write_text("AGENT_DISPATCH_POOL_PUBLICATION=1\n", encoding="utf-8")
+    monkeypatch.setenv("AGENT_DISPATCH_HOST", "127.0.0.2")
+    monkeypatch.delenv("AGENT_DISPATCH_POOL_PUBLICATION", raising=False)
+    monkeypatch.delenv(install_paths.COORDINATOR_CONFIG_IDENTITY_ENV, raising=False)
     (tmp_path / "service.env").write_text(
         "AGENT_DISPATCH_SHARED_URL=https://hub.example/agent-dispatch\n", encoding="utf-8",
     )
-    identity = install_paths.coordinator_config_identity(
-        tmp_path, load_config_fn=config.load_config, config_identity_fn=source_start.config_identity,
+    base = dict(os.environ)
+    coord_id = install_paths.coordinator_config_identity(
+        tmp_path, load_config_fn=config.load_config, config_identity_fn=source_start.config_identity, base=base,
     )
     expected = source_start.config_identity(
         config.Config(
-            host=config.DEFAULT_HOST,
+            host="127.0.0.2",
             port=config.DEFAULT_PORT,
             db_path=str(tmp_path / "tasks.db"),
             pool_publication_enabled=False,
         ),
         base_dir=tmp_path,
     )
-    assert identity == expected
-    assert os.environ.get("AGENT_DISPATCH_POOL_PUBLICATION") == "1"
-    assert "AGENT_DISPATCH_SHARED_URL" not in os.environ
+    assert coord_id == expected
+
+    # Named master profile setting AGENT_DISPATCH_POOL_PUBLICATION=1 and repeating HOST still preserves coord_id.
+    child_env = install_paths.capture_supervisor_environment(
+        tmp_path,
+        profile_values={"AGENT_DISPATCH_HOST": "127.0.0.2", "AGENT_DISPATCH_POOL_PUBLICATION": "1"},
+        profile_name="master.env",
+        base=base,
+        coordinator_identity=coord_id,
+    )
+    with install_paths.temporary_environment(child_env):
+        assert install_paths.coordinator_config_identity(
+            tmp_path, load_config_fn=config.load_config, config_identity_fn=source_start.config_identity,
+        ) == expected

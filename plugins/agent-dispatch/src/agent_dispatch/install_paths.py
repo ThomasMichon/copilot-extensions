@@ -259,6 +259,7 @@ def capture_service_environment(root: Path) -> dict[str, str]:
 
 
 _COORDINATOR_SHARED_KEYS = ("AGENT_DISPATCH_TOKEN", "AGENT_DISPATCH_DB")
+COORDINATOR_CONFIG_IDENTITY_ENV = "_AGENT_DISPATCH_COORDINATOR_CONFIG_IDENTITY"
 
 
 def _set_env_key(env: dict[str, str], key: str, value: str) -> None:
@@ -303,6 +304,7 @@ def capture_supervisor_environment(
     profile_name: str = "supervisor.env",
     base: dict[str, str] | None = None,
     service_env: dict[str, str] | None = None,
+    coordinator_identity: str | None = None,
 ) -> dict[str, str]:
     """Build supervisor env from clean base + shared client pins + captured profile values."""
     original = dict(os.environ if base is None else base)
@@ -316,6 +318,8 @@ def capture_supervisor_environment(
     if profile_values is not None:
         for k, value in profile_values.items():
             _set_env_key(effective, k, _expand_service_env_value(value, effective))
+    if coordinator_identity:
+        _set_env_key(effective, COORDINATOR_CONFIG_IDENTITY_ENV, coordinator_identity)
     return _validate_captured_root_pins(original, effective, root, source_name=profile_name)
 
 
@@ -324,32 +328,40 @@ def coordinator_config_identity(
     *,
     load_config_fn: Callable[[], Any],
     config_identity_fn: Callable[..., str],
+    base: dict[str, str] | None = None,
 ) -> str:
-    """Compute coordinator config identity from ``service.env`` without supervisor-only leakage."""
-    from .registrar_discovery import _parse_env_file
-
-    previous = dict(os.environ)
-    clean_base = dict(previous)
-    primary = root / "supervisor.env"
-    service = root / "service.env"
-    if primary.is_file():
-        sup_keys = {k.upper() if os.name == "nt" else k for k in _parse_env_file(primary, strict=False)}
-        svc_keys = (
-            {k.upper() if os.name == "nt" else k for k in _parse_env_file(service, strict=False)}
-            if service.is_file() else set()
-        )
-        for key in sup_keys - svc_keys:
-            if os.name == "nt":
-                for existing in [name for name in clean_base if name.upper() == key]:
-                    del clean_base[existing]
-            else:
-                clean_base.pop(key, None)
-    captured = coordinator_service_environment(clean_base, root, strict=True)
-    captured = _validate_captured_root_pins(clean_base, captured, root, source_name="service.env")
-    try:
-        os.environ.clear()
-        os.environ.update(captured)
+    """Return the pre-profile coordinator config identity without supervisor leakage."""
+    if base is None:
+        carried = _get_env_key(dict(os.environ), COORDINATOR_CONFIG_IDENTITY_ENV)
+        if carried:
+            return carried
+    source = dict(os.environ if base is None else base)
+    captured = coordinator_service_environment(source, root, strict=True)
+    captured = _validate_captured_root_pins(source, captured, root, source_name="service.env")
+    with temporary_environment(captured):
         return str(config_identity_fn(load_config_fn(), base_dir=root))
-    finally:
-        os.environ.clear()
-        os.environ.update(previous)
+
+
+def resolve_plan_supervisor_environment(
+    root: Path,
+    plan: Any,
+    *,
+    base: dict[str, str],
+    service_env: dict[str, str],
+    coordinator_identity: str,
+    default_env: dict[str, str],
+) -> dict[str, str]:
+    """Validate and build the captured supervisor environment for a startup plan."""
+    if hasattr(plan, "profile_values"):
+        return capture_supervisor_environment(
+            root, profile_values=plan.profile_values, base=base,
+            service_env=service_env, coordinator_identity=coordinator_identity,
+        )
+    if hasattr(plan, "profile_environments"):
+        for profile, _, _ in plan.profiles:
+            capture_supervisor_environment(
+                root, profile_values=plan.profile_environments.get(profile),
+                profile_name=profile.name, base=base,
+                service_env=service_env, coordinator_identity=coordinator_identity,
+            )
+    return default_env
