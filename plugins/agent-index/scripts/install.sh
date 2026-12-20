@@ -1560,50 +1560,30 @@ _ensure_runtime() {
     fi
 
 
-    # zdd (zero-downtime cutover primitives: routing table + orchestrator).
-    local zdd_dir
-    if zdd_dir="$(_resolve_zdd)"; then
-        if [[ "$have_uv" -eq 1 ]]; then
-            _uv_pip_install --python "$VENV_PYTHON" "$zdd_dir" --reinstall-package agent-zdd --refresh-package agent-zdd --quiet
-        else
-            "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" "$zdd_dir" >/dev/null
-        fi || {
-            _fail "zdd install failed"
-            exit 1
-        }
-    elif _zdd_installed; then
-        _skip "zdd already installed in venv (marketplace layout)"
-    else
+    # Required vendored sources. uv resolves every one of them through
+    # [tool.uv.sources] in the single package install below (each lib's
+    # [tool.uv] cache-keys rebuilds it when its source changes); only the
+    # non-uv fallback preinstalls them one by one.
+    local zdd_dir procutil_dir dropin_dir lib_dir
+    zdd_dir="$(_resolve_zdd)" || zdd_dir=""
+    if [[ -z "$zdd_dir" ]] && ! _zdd_installed; then
         _fail "Cannot locate zdd library. Reinstall the agent-index plugin from the marketplace (copilot plugin install agent-index@copilot-extensions), then rerun this installer."
         exit 1
     fi
-
-    # agent-procutil is a `uv`-editable canonical reference in a dev
-    # checkout (vendor-pointer-generalization effort: no local copy at
-    # all) and not on PyPI -- pre-install it the same way as zdd above, so
-    # the non-uv (bare-pip) fallback below can still resolve it.
-    local procutil_dir
-    if procutil_dir="$(_resolve_vendored_lib agent-procutil)"; then
-        if [[ "$have_uv" -eq 1 ]]; then
-            _uv_pip_install --python "$VENV_PYTHON" "$procutil_dir" --reinstall-package agent-procutil --refresh-package agent-procutil --quiet
-        else
-            "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" "$procutil_dir" >/dev/null
-        fi || {
-            _fail "agent-procutil install failed"
-            exit 1
-        }
-    fi
-
-    local dropin_dir
     if ! dropin_dir="$(_resolve_vendored_lib dropin-registry)"; then
         _fail 'Cannot locate dropin-registry dependency source'
         exit 1
     fi
-    if [[ "$have_uv" -eq 1 ]]; then
-        _uv_pip_install --python "$VENV_PYTHON" "$dropin_dir" --quiet
-    else
-        "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" "$dropin_dir"
-    fi || { _fail 'dropin-registry install failed'; exit 1; }
+    if [[ "$have_uv" -ne 1 ]]; then
+        procutil_dir="$(_resolve_vendored_lib agent-procutil)" || procutil_dir=""
+        for lib_dir in "$zdd_dir" "$procutil_dir" "$dropin_dir"; do
+            [[ -n "$lib_dir" ]] || continue
+            "$VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$VENV_PYTHON" "$lib_dir" >/dev/null || {
+                _fail "Vendored library install failed: $lib_dir"
+                exit 1
+            }
+        done
+    fi
 
     _pip_install() {
         # Both roles retain a light primary CLI. A host's service dependencies
@@ -1822,27 +1802,14 @@ _install_engine() {
     mkdir -p "$ENGINE_HOME"
     _new_index_venv "$ENGINE_VENV" "$ENGINE_VENV_PYTHON" || return 1
 
-    # zdd is a declared dependency of agent-index but is not on PyPI -- install it
-    # from the vendored lib first so pip can satisfy the requirement.
-    local zdd_dir
-    if zdd_dir="$(_resolve_zdd)"; then
-        if [[ "$have_uv" -eq 1 ]]; then
-            _uv_pip_install --python "$ENGINE_VENV_PYTHON" "$zdd_dir" --reinstall-package agent-zdd --refresh-package agent-zdd --quiet >/dev/null 2>&1 || { _warn 'Engine zdd install failed'; return 1; }
-        else
-            "$ENGINE_VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$ENGINE_VENV_PYTHON" "$zdd_dir" >/dev/null 2>&1 || { _warn 'Engine zdd install failed'; return 1; }
-        fi
-    fi
-
-    # Local libraries remain source-attributable; external dependencies resolve
-    # through the same configured-feed seasoning policy.
-    local rc=0
-    local procutil_dir
-    if procutil_dir="$(_resolve_vendored_lib agent-procutil)"; then
-        if [[ "$have_uv" -eq 1 ]]; then
-            _uv_pip_install --python "$ENGINE_VENV_PYTHON" "$procutil_dir" --reinstall-package agent-procutil --refresh-package agent-procutil --quiet >/dev/null 2>&1 || rc=$?
-        else
-            "$ENGINE_VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$ENGINE_VENV_PYTHON" "$procutil_dir" >/dev/null 2>&1 || rc=$?
-        fi
+    # uv resolves the vendored libs through [tool.uv.sources] in the single
+    # engine transaction below; only the non-uv fallback preinstalls them.
+    local rc=0 lib_dir
+    if [[ "$have_uv" -ne 1 ]]; then
+        for lib_dir in "$(_resolve_zdd)" "$(_resolve_vendored_lib agent-procutil)"; do
+            [[ -n "$lib_dir" && "$rc" -eq 0 ]] || continue
+            "$ENGINE_VENV_PYTHON" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$ENGINE_VENV_PYTHON" "$lib_dir" >/dev/null 2>&1 || rc=$?
+        done
     fi
 
     # agent-index-engine (plugins/agent-index/server/) -- a SEPARATE, independently
@@ -1857,12 +1824,9 @@ _install_engine() {
     if [[ "$rc" -ne 0 ]]; then
         :
     elif [[ "$have_uv" -eq 1 ]]; then
-        _uv_pip_install --python "$ENGINE_VENV_PYTHON" "$PLUGIN_DIR" || rc=$?
-        if [[ "$rc" -eq 0 ]]; then
-            local uv_args=(--python "$ENGINE_VENV_PYTHON" "$PLUGIN_DIR" "$PLUGIN_DIR/server")
-            [[ "$upgrade" -eq 1 ]] && uv_args+=(--upgrade)
-            _uv_pip_install "${uv_args[@]}" || rc=$?
-        fi
+        local uv_args=(--python "$ENGINE_VENV_PYTHON" "$PLUGIN_DIR" "$PLUGIN_DIR/server")
+        [[ "$upgrade" -eq 1 ]] && uv_args+=(--upgrade)
+        _uv_pip_install "${uv_args[@]}" || rc=$?
         if [[ "$rc" -eq 0 && -n "$torch_idx" ]]; then
             _step "Resolving CUDA torch and dependencies from the configured CUDA wheel index"
             _uv_pip_install --python "$ENGINE_VENV_PYTHON" --index-url "$torch_idx"  --reinstall-package torch torch || rc=$?

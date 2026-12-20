@@ -3,11 +3,15 @@ requires = ["setuptools>=83.0.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "src/agent_logger/**/*.py" },
+]
 exclude-newer = "7 days"
 
 [project]
 name = "agent-logger"
-version = "0.9.0-dev1"
+version = "0.9.1-dev1"
 description = "Reusable Copilot CLI session logging -- segmenter, log writer, local/rescue session-sync, and orchestrator"
 readme = "README.md"
 license = "MIT"

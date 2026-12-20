@@ -27,7 +27,7 @@ def install_section(seed: Seed, shell: str, *, construction_only: bool = False) 
     source = (seed.scripts / ("init.sh" if shell == "bash" else "init.ps1")).read_text()
     if shell == "bash":
         section = source.split("_step 'agent-mcp init'\n", 1)[1]
-        end = "# -- 2b. Preinstall" if construction_only else "_git_info()"
+        end = "_assert_source_runtime || exit 1\n\n# -- 3. Install" if construction_only else "_git_info()"
         section = section.split(end, 1)[0]
         return section + ("fi\n" if construction_only else "")
     section = source.split("Write-Step 'agent-mcp init'\n", 1)[1]

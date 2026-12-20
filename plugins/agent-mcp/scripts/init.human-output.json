@@ -2,7 +2,7 @@
   "version": 1,
   "encoding": "utf-8",
   "entrypoint": "init.ps1",
-  "entrypoint_sha256": "046a36186304efdec2100940e128a1275b1be77f5cbf2bbfc99ae8e3b810d86e",
+  "entrypoint_sha256": "7d80a7d3d19887f09c656f86b126a9d3e0c9a6b81fccf55b14d447d8c2c977e7",
   "initializer": "installer-human-output.ps1",
   "initializer_sha256": "dec20240d84b19aed644d4c879950b96e5f0f171ccbd579904bc2a54b4c6c015"
 }

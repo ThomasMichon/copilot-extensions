@@ -3,11 +3,22 @@ requires = ["setuptools>=83.0.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "readiness-isolation.json" },
+    { file = "setup.py" },
+    { file = "_standalone_runtime_build.py" },
+    { file = "scripts/standalone_build.py" },
+    { file = "scripts/runtime_profile.py" },
+    { file = "scripts/versioned_runtime*.py" },
+    { file = "src/agent_containers/**/*.json" },
+    { file = "src/agent_containers/**/*.py" },
+]
 exclude-newer = "7 days"
 
 [project]
 name = "agent-containers"
-version = "0.5.56-dev1"
+version = "0.5.57-dev1"
 description = "Local Docker dev-container fleet management, lease broker, and agent-bridge container: namespace resolver"
 readme = "README.md"
 license = "MIT"

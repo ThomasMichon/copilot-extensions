@@ -3,11 +3,20 @@ requires = ["setuptools>=84.2.1"]
 build-backend = "setuptools.build_meta"
 
 [tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "readiness-isolation.json" },
+    { file = "src/agent_dispatch/**/*.exe" },
+    { file = "src/agent_dispatch/**/*.json" },
+    { file = "src/agent_dispatch/**/*.md" },
+    { file = "src/agent_dispatch/**/*.ps1" },
+    { file = "src/agent_dispatch/**/*.py" },
+]
 exclude-newer = "7 days"
 
 [project]
 name = "agent-dispatch"
-version = "0.29.25-dev1"
+version = "0.29.26-dev1"
 description = "Portable agent task-queue + per-host coordinator: a single-writer SQLite work queue so agents coordinate without push latency or an account per agent."
 readme = "README.md"
 license = "MIT"
