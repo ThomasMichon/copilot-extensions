@@ -49,6 +49,9 @@ def git_world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     if shutil.which("git") is None:
         pytest.skip("git is unavailable")
     world = _make_world(tmp_path, monkeypatch, stub_git=False)
+    # The proof keeps the caller's Git config scopes, so isolate them from this host's config.
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     shutil.rmtree(world.catalog / ".git")
     _git(world.catalog, "init", "-q")
     _git(world.catalog, "remote", "add", "origin", f"https://github.com/{REPO}.git")
@@ -73,6 +76,58 @@ def test_tracked_file_deleted_from_checkout_and_payload_refuses_skip(git_world: 
     for root in (git_world.source, git_world.installed):
         (root / "hooks" / "session-start.json").unlink()
     assert _read(git_world) is None and not _current(git_world, catalog)
+
+
+@pytest.mark.parametrize("scope", ["global-file", "environment"])
+def test_rewritten_fetch_url_refuses_skip(
+    git_world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str,
+) -> None:
+    assert _read(git_world) is not None
+    if scope == "global-file":
+        mirror = tmp_path / "mirror.gitconfig"
+        _rewrite(mirror, '[url "https://mirror.invalid/"]\n\tinsteadOf = https://github.com/\n')
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(mirror))
+    else:
+        monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+        monkeypatch.setenv("GIT_CONFIG_KEY_0", "url.https://mirror.invalid/.insteadOf")
+        monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://github.com/")
+    # The stored origin is unchanged, but the refresh actually fetches from the mirror.
+    assert _read(git_world) is None
+
+
+def _count_git(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    spawns: list[object] = []
+    real = subprocess.run
+
+    def counting(*args: Any, **kwargs: Any) -> Any:
+        spawns.append(args[0])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(update_payload_proof, "subprocess", SimpleNamespace(run=counting))
+    return spawns
+
+
+def test_one_git_proof_serves_every_payload_check(git_world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    _install(git_world)
+    spawns = _count_git(monkeypatch)
+    catalog = _read(git_world)
+    assert catalog is not None and len(spawns) <= 5
+    spawns.clear()
+    assert _current(git_world, catalog) and _current(git_world, catalog) and spawns == []
+    # A later same-content edit in both trees changes the snapshot evidence; still no Git process.
+    for root in (git_world.source, git_world.installed):
+        hook = root / "hooks" / "session-start.json"
+        _rewrite(hook, '{"hooks": [2]}\n')
+        os.utime(hook, ns=(hook.stat().st_atime_ns, hook.stat().st_mtime_ns + 10**9))
+    assert not _current(git_world, catalog) and spawns == []
+
+
+def test_index_flag_set_after_the_proof_refuses_skip(git_world: World) -> None:
+    _install(git_world)
+    catalog = _read(git_world)
+    assert catalog is not None and _current(git_world, catalog)
+    _git(git_world.catalog, "update-index", "--assume-unchanged", "plugins/agent-mcp/hooks/session-start.json")
+    assert not _current(git_world, catalog)
 
 
 def test_git_is_never_resolved_from_the_checkout_directory(git_world: World, monkeypatch: pytest.MonkeyPatch) -> None:

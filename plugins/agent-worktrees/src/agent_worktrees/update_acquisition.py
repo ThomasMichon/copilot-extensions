@@ -23,6 +23,7 @@ from .update_payload_proof import (  # re-exported proof seams patched by tests
     _payload_trees_match as _payload_trees_match,
     _unlinked_inventory_paths as _unlinked_inventory_paths,
 )
+from .update_payload_proof import _StatFingerprint, _checkout_fingerprints, _snapshot_source_tree
 
 _T = TypeVar("_T")
 
@@ -216,6 +217,7 @@ class _CatalogPlugin:
     version: str
     source_dir: Path
     rel_path: str
+    file_fingerprints: Mapping[str, _StatFingerprint | None] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -231,6 +233,7 @@ class RefreshedCatalog:
     raw_origin: str
     head: str
     plugins: Mapping[str, _CatalogPlugin]
+    checkout_fingerprints: tuple[_StatFingerprint | None, ...] = ()
 
 
 def _json(root: Path, path: Path, *, jsonc: bool) -> dict[str, Any]:
@@ -366,15 +369,22 @@ def read_refreshed_catalog(marketplace: str, *, cwd: Path | None, deadline: floa
             if (plugin := _catalog_plugin(catalog, plugin_root, name, entry)) is not None:
                 plugins[name] = plugin
         manifest_rel = manifest.relative_to(catalog).as_posix()
-        # Git must prove the checkout is clean at that commit (a deleted tracked file leaves HEAD alone).
+        # Stat evidence taken before one Git proof (a deleted tracked file leaves HEAD alone) and
+        # rechecked after it lets every later payload check reuse that proof with no Git process.
+        checkout = _checkout_fingerprints(catalog, manifest)
+        for name, plugin in list(plugins.items()):
+            if (snapshot := _snapshot_source_tree(plugin.source_dir, limit, clock=monotonic)) is None:
+                return None
+            plugins[name] = dataclasses.replace(plugin, file_fingerprints=snapshot)
         if not _checkout_matches_commit(
             catalog, head, [manifest_rel, *(plugin.rel_path for plugin in plugins.values())],
             deadline=limit, environment=environment, clock=monotonic, origin=raw_origin,
-        ):
+        ) or _catalog_head(catalog) != head or _checkout_fingerprints(catalog, manifest) != checkout:
             return None
         return RefreshedCatalog(
             marketplace=marketplace, home=home, cache=cache, catalog_root=catalog.resolve(strict=True),
             manifest_rel=manifest_rel, origin=origin, raw_origin=raw_origin, head=head, plugins=plugins,
+            checkout_fingerprints=checkout,
         )
     except Exception:
         return None
@@ -556,17 +566,21 @@ def _current_in_catalog(name: str, marketplace: str, cwd: Path | None, catalog: 
         manifest = _json(installed, manifest_path, jsonc=False)
         if manifest.get("name") != name or manifest.get("version") != expected.version:
             return False
-        if _catalog_head(catalog.catalog_root) != catalog.head:
+        def unchanged() -> bool:  # the cache still holds what the refresh's one Git proof saw
+            return _catalog_head(catalog.catalog_root) == catalog.head and (
+                not catalog.checkout_fingerprints or catalog.checkout_fingerprints == _checkout_fingerprints(
+                    catalog.catalog_root, catalog.catalog_root / catalog.manifest_rel,
+                )
+            )
+
+        if not unchanged():
             return False  # another refresh moved the shared cache since this snapshot
         _require_unlinked_path(catalog.catalog_root, expected.source_dir)
-        # Recheck the commit after the walk: a concurrent refresh may have moved the cache mid-compare.
+        snapshot = {} if expected.file_fingerprints is None else {"expected_source": expected.file_fingerprints}
+        # Recheck after the walk: a concurrent refresh may have moved the cache mid-compare.
         return (
-            _payload_trees_match(expected.source_dir, installed, deadline, clock=monotonic) and monotonic() < deadline
-            and _catalog_head(catalog.catalog_root) == catalog.head
-            and _checkout_matches_commit(  # a mid-walk deletion or edit in the checkout
-                catalog.catalog_root, catalog.head, [catalog.manifest_rel, expected.rel_path],
-                deadline=deadline, environment=environment, clock=monotonic, origin=catalog.raw_origin,
-            )
+            _payload_trees_match(expected.source_dir, installed, deadline, clock=monotonic, **snapshot)
+            and monotonic() < deadline and unchanged()
         )
     except Exception:
         return False

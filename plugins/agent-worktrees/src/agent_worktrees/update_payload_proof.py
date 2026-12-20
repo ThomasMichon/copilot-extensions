@@ -18,6 +18,7 @@ from time import monotonic
 from typing import Any
 
 _COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_StatFingerprint = tuple[int, int, int, int, int]  # (st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)
 _CHUNK = 64 * 1024
 _GIT_TIMEOUT_S = 30.0
 
@@ -179,15 +180,68 @@ def _files_match(
                 return True
 
 
-def _payload_trees_match(
-    source: Path, installed: Path, deadline: float = math.inf, *, clock: Callable[[], float] = monotonic,
-) -> bool:
-    """Whether two unlinked trees hold exactly the same names, types and bytes before ``deadline``."""
+def _fingerprint(info: os.stat_result) -> _StatFingerprint:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _checkout_fingerprints(catalog: Path, manifest: Path) -> tuple[_StatFingerprint | None, ...]:
+    """Stat evidence for the Git index, Git config and catalog manifest; any change voids a Git proof."""
+    from plugin_resolve.inventory import _require_unlinked_path
     from plugin_resolve.marketplace import _is_reparse
 
-    pending = [(source, installed)]
+    prints: list[_StatFingerprint | None] = []
+    for path in (catalog / ".git" / "index", catalog / ".git" / "config", manifest):
+        if not os.path.lexists(path):
+            prints.append(None)
+            continue
+        _require_unlinked_path(catalog, path)
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or _is_reparse(info):
+            raise ValueError("checkout evidence requires a regular file")
+        prints.append(_fingerprint(info))
+    return tuple(prints)
+
+
+def _snapshot_source_tree(
+    source: Path, deadline: float, *, clock: Callable[[], float] = monotonic,
+) -> dict[str, _StatFingerprint | None] | None:
+    """Stat evidence for every entry of an unlinked source tree (directories as ``rel/``), else None."""
+    from plugin_resolve.marketplace import _is_reparse
+
+    snapshot: dict[str, _StatFingerprint | None] = {}
+    pending = [(source, "")]
     while pending:
-        left_dir, right_dir = pending.pop()
+        directory, prefix = pending.pop()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                info = entry.stat(follow_symlinks=False)
+                if clock() >= deadline or entry.name == ".git" or stat.S_ISLNK(info.st_mode) or _is_reparse(info):
+                    return None
+                rel = prefix + entry.name
+                if stat.S_ISDIR(info.st_mode):
+                    snapshot[rel + "/"] = None
+                    pending.append((Path(entry.path), rel + "/"))
+                elif stat.S_ISREG(info.st_mode):
+                    snapshot[rel] = _fingerprint(info)
+                else:
+                    return None
+    return snapshot
+
+
+def _payload_trees_match(
+    source: Path, installed: Path, deadline: float = math.inf, *, clock: Callable[[], float] = monotonic,
+    expected_source: Mapping[str, _StatFingerprint | None] | None = None,
+) -> bool:
+    """Whether two unlinked trees hold exactly the same names, types and bytes before ``deadline``.
+
+    With ``expected_source``, the source tree must also be exactly that earlier stat snapshot.
+    """
+    from plugin_resolve.marketplace import _is_reparse
+
+    seen = 0
+    pending = [(source, installed, "")]
+    while pending:
+        left_dir, right_dir, prefix = pending.pop()
         left: dict[str, os.DirEntry[str]] = {}
         with os.scandir(left_dir) as entries:
             for entry in entries:
@@ -207,14 +261,21 @@ def _payload_trees_match(
             right_info = right[name].stat(follow_symlinks=False)
             if clock() >= deadline or any(stat.S_ISLNK(info.st_mode) or _is_reparse(info) for info in (left_info, right_info)):
                 return False
+            if expected_source is not None:
+                key = prefix + name + ("/" if stat.S_ISDIR(left_info.st_mode) else "")
+                if key not in expected_source or expected_source[key] != (
+                    None if stat.S_ISDIR(left_info.st_mode) else _fingerprint(left_info)
+                ):
+                    return False  # the source changed since Git proved it clean
+                seen += 1
             if stat.S_ISDIR(left_info.st_mode) and stat.S_ISDIR(right_info.st_mode):
-                pending.append((Path(left_entry.path), Path(right[name].path)))
+                pending.append((Path(left_entry.path), Path(right[name].path), prefix + name + "/"))
             elif not (
                 stat.S_ISREG(left_info.st_mode) and stat.S_ISREG(right_info.st_mode)
                 and _files_match(Path(left_entry.path), Path(right[name].path), left_info, right_info, deadline, clock)
             ):
                 return False
-    return True
+    return expected_source is None or seen == len(expected_source)
 
 
 def _git_executable(environment: Mapping[str, str]) -> str | None:
@@ -241,8 +302,12 @@ def _checkout_matches_commit(
     any effective origin other than ``origin``.
     """
     from agent_procutil import no_window_kwargs
+    from plugin_resolve.execution import GIT_REPOSITORY_SELECTORS
 
-    env = {key: value for key, value in environment.items() if not key.startswith("GIT_")}
+    if any(key.upper() == "GIT_CONFIG" and value for key, value in environment.items()):
+        return False  # a legacy whole-config override is never a proof scope
+    # Keep the refresh's own config overrides (GIT_CONFIG_*); only repository selectors are dropped.
+    env = {key: value for key, value in environment.items() if key.upper() not in GIT_REPOSITORY_SELECTORS}
     env.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_REPLACE_OBJECTS="1", NoDefaultCurrentDirectoryInExePath="1")
     executable = _git_executable(env)
     if executable is None:
@@ -260,14 +325,15 @@ def _checkout_matches_commit(
         )
         return result.stdout.rstrip("\r\n") if result.returncode == 0 else None
 
-    top = git("rev-parse", "--show-toplevel")
-    if top is None or Path(top).resolve(strict=True) != catalog.resolve(strict=True):
+    rev = git("rev-parse", "--show-toplevel", "--verify", "HEAD^{commit}")
+    lines = rev.splitlines() if rev is not None else []
+    if len(lines) != 2 or Path(lines[0]).resolve(strict=True) != catalog.resolve(strict=True) or lines[1] != head:
         return False
-    if git("rev-parse", "--verify", "HEAD^{commit}") != head:
-        return False
-    if origin is not None:  # one effective origin across every config scope, includes too
+    if origin is not None:  # one stored origin across every config scope, and the same URL after insteadOf
         effective = git("config", "--get-all", "--null", "remote.origin.url")
         if effective is None or not effective.endswith("\0") or effective[:-1].split("\0") != [origin]:
+            return False
+        if git("remote", "get-url", "--all", "origin") != origin:
             return False
     status = git(
         "status", "--porcelain", "-z", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none",
