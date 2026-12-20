@@ -8,6 +8,7 @@ import shutil
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -20,9 +21,11 @@ from agent_worktrees import pr_ops, pr_publish, providers, tracking
 
 pytestmark = pytest.mark.contract("agent_worktrees.pr_publish.publication_state")
 
+_Fixture = tuple[cfg.Config, str, Path, Path, Path, tracking.WorktreeRecord, Any]
+
 
 @pytest.fixture
-def publishing_reservation(pr_repo, monkeypatch):
+def publishing_reservation(pr_repo: tuple[cfg.Config, str, Path, Path], monkeypatch: pytest.MonkeyPatch) -> _Fixture:
     config, wid, wt, remote = pr_repo
     host_platform = "windows" if os.name == "nt" else "linux"
     config = replace(config, platform=host_platform, repos={
@@ -42,7 +45,7 @@ def publishing_reservation(pr_repo, monkeypatch):
     monkeypatch.setattr(git_ops, "remote_slug", lambda *a, **k: "example/repo")
     snapshot = pr_publish._remote_snapshot
 
-    def synthetic_destination(remote_name, *, cwd):
+    def synthetic_destination(remote_name: str, *, cwd: str) -> Any:
         fetch, urls, _destination = snapshot(remote_name, cwd=cwd)
         return fetch, urls, pr_publish.PushTarget(
             remote_name, "example/repo", "github.com/example/repo",
@@ -67,6 +70,7 @@ def publishing_reservation(pr_repo, monkeypatch):
 
     path = cfg.tracking_dir() / f"{wid}.yaml"
     record = tracking.load_record(path)
+    assert record.pr is not None
     assert state.reserved(record.pr, record)
     record.pr.creation = {**record.pr.creation, "phase": "publishing"}
     record.pr.pr_revision += 1
@@ -83,9 +87,10 @@ def publishing_reservation(pr_repo, monkeypatch):
     return config, wid, wt, remote, path, record, provider
 
 
-def run_reconcile(publishing_reservation, **overrides):
+def run_reconcile(publishing_reservation: _Fixture, **overrides: Any) -> dict[str, Any]:
     config, wid, _wt, _remote, _path, record, _provider = publishing_reservation
-    options = dict(
+    assert record.pr is not None
+    options: dict[str, Any] = dict(
         creation_id=record.pr.pr_id,
         expected_revision=record.pr.pr_revision,
         reason="Source landed via follow-up PR; no provider PR exists for stale publishing attempt",
@@ -95,8 +100,11 @@ def run_reconcile(publishing_reservation, **overrides):
     return reconcile.reconcile_creation(wid, config, **options)
 
 
-def test_deadlock_before_reconciliation_and_unblocked_after(publishing_reservation, monkeypatch, capfd):
+def test_deadlock_before_reconciliation_and_unblocked_after(
+    publishing_reservation: _Fixture, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
     config, wid, wt, _remote, path, record, _provider = publishing_reservation
+    assert record.pr is not None
     # Never-started cancellation refuses publishing attempts, and finalize refuses live creating PR.
     cancelled = pr_creation_cancel.cancel_creation(
         wid, config,
@@ -151,7 +159,9 @@ def test_deadlock_before_reconciliation_and_unblocked_after(publishing_reservati
 
 
 @pytest.mark.parametrize("gate", ["none", "dirty", "child", "other-pr"])
-def test_ordinary_finalization_keeps_all_other_gates(publishing_reservation, gate, git_only_mux):
+def test_ordinary_finalization_keeps_all_other_gates(
+    publishing_reservation: _Fixture, gate: str, git_only_mux: None,
+) -> None:
     config, wid, wt, _remote, path, _record, _provider = publishing_reservation
     assert run_reconcile(publishing_reservation)["success"]
     record = tracking.load_record(path)
@@ -174,8 +184,9 @@ def test_ordinary_finalization_keeps_all_other_gates(publishing_reservation, gat
         assert tracking.load_record(path).status == "active"
 
 
-def test_two_stale_reservations_reconcile_independently(publishing_reservation):
+def test_two_stale_reservations_reconcile_independently(publishing_reservation: _Fixture) -> None:
     config, wid, _wt, _remote, path, record, _provider = publishing_reservation
+    assert record.pr is not None
     second = replace(
         record.pr, pr_id="second-stale-attempt", branch="pr/second-stale",
         pr_revision=2,
@@ -195,7 +206,8 @@ def test_two_stale_reservations_reconcile_independently(publishing_reservation):
     mid = tracking.load_record(path)
     assert reconcile.retired(mid.prs[0])
     assert mid.has_live_pr()
-    assert mid.active_pr().pr_id == "second-stale-attempt"
+    active_mid = mid.active_pr()
+    assert active_mid is not None and active_mid.pr_id == "second-stale-attempt"
 
     second_res = reconcile.reconcile_creation(
         wid, config,
@@ -208,7 +220,7 @@ def test_two_stale_reservations_reconcile_independently(publishing_reservation):
     assert not done.has_live_pr()
 
 
-def test_idempotent_repeat_and_mismatched_confirmation_refusal(publishing_reservation):
+def test_idempotent_repeat_and_mismatched_confirmation_refusal(publishing_reservation: _Fixture) -> None:
     first = run_reconcile(publishing_reservation)
     assert first["success"], first
     path = publishing_reservation[4]
@@ -221,18 +233,22 @@ def test_idempotent_repeat_and_mismatched_confirmation_refusal(publishing_reserv
 
 
 @pytest.mark.parametrize("confirm,reason", [(False, "Stale attempt"), (False, ""), (True, "   ")])
-def test_unconfirmed_or_blank_reason_performs_no_io(monkeypatch, confirm, reason):
+def test_unconfirmed_or_blank_reason_performs_no_io(
+    monkeypatch: pytest.MonkeyPatch, confirm: bool, reason: str,
+) -> None:
     monkeypatch.setattr(tracking, "load_record", lambda *a: pytest.fail("record read"))
     monkeypatch.setattr(providers, "get_provider", lambda *a: pytest.fail("provider read"))
     result = reconcile.reconcile_creation(
-        "example", SimpleNamespace(), creation_id="attempt", expected_revision=2,
+        "example", cast(cfg.Config, SimpleNamespace()), creation_id="attempt", expected_revision=2,
         reason=reason, confirm=confirm,
     )
     assert not result["success"]
     assert result.get("needs_confirm", False) == bool(reason.strip() and not confirm)
 
 
-def test_refuses_when_provider_finds_existing_pr(publishing_reservation, monkeypatch):
+def test_refuses_when_provider_finds_existing_pr(
+    publishing_reservation: _Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     provider = SimpleNamespace(
         authority_endpoint=lambda *a: "github.com",
         find_pull_by_head=lambda *a, **k: SimpleNamespace(number=42, state="open"),
@@ -244,8 +260,10 @@ def test_refuses_when_provider_finds_existing_pr(publishing_reservation, monkeyp
     assert "PR #42" in res["error"]
 
 
-def test_refuses_on_provider_error_or_unconfirmed_absence(publishing_reservation, monkeypatch):
-    def boom(*a, **k):
+def test_refuses_on_provider_error_or_unconfirmed_absence(
+    publishing_reservation: _Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def boom(*a: Any, **k: Any) -> Any:
         raise providers.ProviderError("rate limited")
 
     monkeypatch.setattr(providers, "get_provider", lambda *a: SimpleNamespace(
@@ -263,7 +281,7 @@ def test_refuses_on_provider_error_or_unconfirmed_absence(publishing_reservation
     assert not run_reconcile(publishing_reservation)["success"]
 
 
-def test_refuses_when_source_dirty_or_unlanded(publishing_reservation):
+def test_refuses_when_source_dirty_or_unlanded(publishing_reservation: _Fixture) -> None:
     _config, _wid, wt, _remote, _path, _record, _provider = publishing_reservation
     dirty_file = Path(wt) / "uncommitted.txt"
     dirty_file.write_text("wip\n", encoding="utf-8")
@@ -278,8 +296,9 @@ def test_refuses_when_source_dirty_or_unlanded(publishing_reservation):
     assert "not yet landed" in unlanded_res["error"]
 
 
-def test_refuses_when_remote_or_local_pr_branch_exists(publishing_reservation):
+def test_refuses_when_remote_or_local_pr_branch_exists(publishing_reservation: _Fixture) -> None:
     _config, _wid, wt, _remote, _path, record, _provider = publishing_reservation
+    assert record.pr is not None
     git_ops.git("branch", record.pr.branch, cwd=str(wt))
     local_res = run_reconcile(publishing_reservation)
     assert not local_res["success"]
@@ -292,8 +311,9 @@ def test_refuses_when_remote_or_local_pr_branch_exists(publishing_reservation):
     assert "remote PR head still exists" in remote_res["error"]
 
 
-def test_refuses_reserved_prepared_or_owner_mismatched_attempts(publishing_reservation):
+def test_refuses_reserved_prepared_or_owner_mismatched_attempts(publishing_reservation: _Fixture) -> None:
     _config, _wid, _wt, _remote, path, record, _provider = publishing_reservation
+    assert record.pr is not None
     # Reserved attempts belong to cancel-creation.
     record.pr.creation = {**record.pr.creation, "phase": "reserved"}
     tracking.save_record(record)
@@ -320,11 +340,13 @@ def test_refuses_reserved_prepared_or_owner_mismatched_attempts(publishing_reser
     assert not run_reconcile(publishing_reservation)["success"]
 
 
-def test_refuses_source_movement_during_observation(publishing_reservation, monkeypatch):
+def test_refuses_source_movement_during_observation(
+    publishing_reservation: _Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _config, _wid, wt, _remote, _path, _record, _provider = publishing_reservation
     moved = False
 
-    def move_head(*a, **k):
+    def move_head(*a: Any, **k: Any) -> bool:
         nonlocal moved
         if not moved:
             moved = True

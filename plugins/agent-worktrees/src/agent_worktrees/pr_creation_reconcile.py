@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import getpass
 import os
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -44,7 +45,7 @@ def _is_hex_sha(value: str) -> bool:
     return len(value) in (40, 64) and all(c in "0123456789abcdef" for c in value)
 
 
-def _git(cwd: str, *args: str, check: bool = True):
+def _git(cwd: str, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return git_ops.git(
         "--no-optional-locks", "--no-replace-objects", "-c", "core.fsmonitor=false",
         *args, cwd=cwd, check=check, isolated_repository=True,
@@ -110,7 +111,7 @@ def _clean_head(cwd: str) -> str:
     if status.stdout.strip():
         raise ValueError("Worktree has uncommitted or untracked changes; reconciliation refused.")
     head = _git(cwd, "rev-parse", "--verify", "HEAD", check=False)
-    sha = head.stdout.strip().lower()
+    sha = str(head.stdout).strip().lower()
     if head.returncode != 0 or not _is_hex_sha(sha):
         raise ValueError("Cannot read worktree HEAD commit; reconciliation refused.")
     return sha
@@ -201,7 +202,8 @@ def _settle(
         fresh = tracking.load_record(path)
         current = pr_publish._publication_pr(fresh, pr)
         if (
-            state.owner(fresh) != state.owner(record)
+            current is None
+            or state.owner(fresh) != state.owner(record)
             or not pr_publication_state.matches(current, pr)
             or current.pr_revision != expected_revision
             or not _legacy_publishing(current, fresh)
