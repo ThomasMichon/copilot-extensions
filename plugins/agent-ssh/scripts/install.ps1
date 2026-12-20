@@ -483,6 +483,7 @@ raise SystemExit(1)
 # checkout has no `$PluginDir\libs\<lib>` copy for any of them.
 function Resolve-SshManager { return (Resolve-VendoredLib -LibName 'ssh-manager') }
 function Resolve-AgentProcutil { return (Resolve-VendoredLib -LibName 'agent-procutil') }
+function Resolve-DropinRegistry { return (Resolve-VendoredLib -LibName 'dropin-registry') }
 function Resolve-VenueCopilot { return (Resolve-VendoredLib -LibName 'venue-copilot') }
 function Resolve-Zdd { return (Resolve-VendoredLib -LibName 'zdd') }
 function Resolve-RemoteLoginShell { return (Resolve-VendoredLib -LibName 'remote-login-shell') }
@@ -1411,9 +1412,14 @@ if (-not $machineTransportDir) {
     Write-Fail 'Cannot locate machine-transport library'
     exit 1
 }
+$dropinRegistryDir = Resolve-DropinRegistry
+if (-not $dropinRegistryDir) {
+    Write-Fail 'Cannot locate dropin-registry library'
+    exit 1
+}
 $vendoredDependencies = @(
     $agentProcutilDir,
-    (Join-Path $PluginDir 'libs\dropin-registry'),
+    $dropinRegistryDir,
     $sshManagerDir,
     $venueCopilotDir,
     $zddDir,
