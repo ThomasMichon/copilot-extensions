@@ -1,0 +1,9 @@
+{
+  "comment": "Distinguish live exact-pane cold startup past the embody observation deadline from launch failure and include read-only diagnostic commands",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
