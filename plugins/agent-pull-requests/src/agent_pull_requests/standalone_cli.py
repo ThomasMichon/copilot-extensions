@@ -76,24 +76,18 @@ def resolve_cwd(args: argparse.Namespace) -> Path:
 def emit_error(
     message: str, *, json_mode: bool, repo: str | None = None,
     number: int | None = None, exc: BaseException | None = None,
-    dry_run: bool = False, prerequisites: dict[str, Any] | None = None,
 ) -> None:
     from . import consumer_telemetry, rotating_logs
 
     active_exc = exc if exc is not None else sys.exc_info()[1]
     consumer_telemetry.note_failure_reason(message, exc=active_exc)
     rotating_logs.note_cli_detail(message)
-    if json_mode or dry_run:
+    if json_mode:
         payload: dict[str, object] = {"error": message}
-        if dry_run:
-            payload["ok"] = False
-            payload["dry_run"] = True
         if repo:
             payload["repo"] = repo
         if number is not None:
             payload["number"] = number
-        if prerequisites is not None:
-            payload["prerequisites"] = prerequisites
         if active_exc is not None and hasattr(active_exc, "retryable"):
             payload["retryable"] = bool(getattr(active_exc, "retryable", False))
             if hasattr(active_exc, "refresh_hint_sent"):
@@ -124,11 +118,9 @@ def resolve_target(
     if require_number:
         if resolved_number is not None and (type(resolved_number) is not int or resolved_number < 1):
             raise ValueError("--number must be positive")
-        # When --number and explicit --project are supplied without --repo, resolve the
-        # project's own registered repo directly rather than hijacking CWD's active PR.
-        if resolved_repo is None and resolved_number is not None and project:
-            pass
-        elif resolved_repo is None or resolved_number is None:
+        if (resolved_repo is None or resolved_number is None) and not (
+            resolved_repo is None and resolved_number is not None and project
+        ):
             active = resolve_active_tracked_pr(cwd, project=project)
             if active is None:
                 raise ValueError(

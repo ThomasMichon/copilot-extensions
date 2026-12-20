@@ -11,13 +11,11 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from .cli_convergence import (
-    build_mutation_dry_run,
     convergence_enabled,
     record_created_pr_artifact,
     sanitize_outbound_mentions,
@@ -41,6 +39,14 @@ from .standalone_cli import (
     resolve_pr_target,
     resolve_project,
     resolve_target,
+)
+from .standalone_dry_run import (
+    emit_create_or_merge_error,
+    execute_create_dry_run,
+    execute_merge_dry_run,
+)
+from .standalone_dry_run import (
+    validate_required_body_sections as _validate_required_body_sections,
 )
 from .standalone_subscriptions import (
     WatchRequest,
@@ -83,25 +89,6 @@ def read_text_input(
     if getattr(args, "allow_mentions", False):
         return text
     return sanitize_outbound_mentions(text)
-
-
-def _validate_required_body_sections(body: str, required_sections: tuple[str, ...]) -> None:
-    """Validate that every configured required PR body section has non-empty content."""
-    if not required_sections:
-        return
-    missing: list[str] = []
-    for section in required_sections:
-        pattern = re.compile(
-            rf"(?im)^\s*#{{1,6}}\s+{re.escape(section)}\s*$\n(.*?)(?=^\s*#{{1,6}}\s+|\Z)",
-            re.DOTALL,
-        )
-        match = pattern.search(body)
-        if match is None or not match.group(1).strip():
-            missing.append(section)
-    if missing:
-        raise ValueError(
-            f"PR body is missing required non-empty section(s): {', '.join(missing)}"
-        )
 
 
 def _effective_push_urls(git_root: Path, remote: str = "origin") -> list[str]:
@@ -606,41 +593,10 @@ def run_create(
         if is_dry:
             if ledger is not None:
                 ledger.lookup(scope, raw_key, fp)
-            if not getattr(args, "no_open", False):
-                _validate_required_body_sections(eff_body, config.required_body_sections)
-            cred_info: dict[str, str] = {}
-            verifier = getattr(driver, "verify_credentials", None)
-            if callable(verifier):
-                cred_info = verifier(config)
-            # Perform a read-only authenticated target check so expired/unauthorized tokens
-            # or nonexistent repos fail closed instead of reporting ok: true.
-            driver.list_pulls(repo, state="open", limit=1, config=config)
-            prerequisites: dict[str, object] = {
-                "protocol": config.protocol,
-                "api_base": config.api_base,
-                "config_source": config.source,
-                "project": config.project,
-                "checkout_required": explicit_head is None,
-                "credentials_verified": True,
-                "target_reachable": True,
-                "required_body_sections_ok": True,
-            }
-            if cred_info.get("auth_kind"):
-                prerequisites["auth_kind"] = cred_info["auth_kind"]
-            args.repo = repo
-            args.head = head
-            args.base = base
-            args.title = eff_title
-            plan = build_mutation_dry_run(
-                args,
-                extra_step_fields={
-                    "protocol": config.protocol,
-                    "api_base": config.api_base,
-                    "prerequisites": prerequisites,
-                },
+            return execute_create_dry_run(
+                args, driver=driver, repo=repo, head=head, base=base, eff_title=eff_title,
+                eff_body=eff_body, explicit_head=explicit_head, config=config,
             )
-            print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
-            return 0
 
         # Resolve idempotency BEFORE pushing local commits so replays never re-push
         # and conflicting key reuse fails before publishing any commit.
@@ -809,12 +765,8 @@ def run_create(
         if ledger is not None:
             ledger.complete(scope, raw_key, token, {**result, "created": True})
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
-        emit_error(
-            str(exc),
-            json_mode=json_mode or is_dry,
-            repo=getattr(args, "repo", None),
-            exc=exc,
-            dry_run=is_dry,
+        emit_create_or_merge_error(
+            str(exc), json_mode=json_mode, is_dry=is_dry, repo=getattr(args, "repo", None), exc=exc,
         )
         return 2 if isinstance(exc, ValueError) else 1
 
@@ -934,76 +886,11 @@ def run_merge(
         if is_dry:
             if ledger is not None:
                 ledger.lookup(scope, raw_key, fp)
-            pr_status = driver.get_status(repo, number, config=config)
-            immediate_merge = not eff_auto and not eff_label
-            consent_mode = bool(eff_auto or eff_label or explicit_consent)
-            eligible, ineligible_reason, head_sha = _check_merge_eligibility(
-                pr_status,
-                config=config,
-                immediate_merge=immediate_merge,
-                consent_mode=consent_mode,
+            return execute_merge_dry_run(
+                args, driver=driver, repo=repo, number=number, config=config,
+                eff_auto=eff_auto, eff_label=eff_label, explicit_consent=explicit_consent,
+                check_eligibility=_check_merge_eligibility,
             )
-            checks_payload = driver.get_checks(repo, number, config=config)
-            checks_state = str(
-                checks_payload.get("state") or checks_payload.get("checks_state") or ""
-            ).lower()
-            mergeable = str(pr_status.get("mergeable") or "")
-            if eligible and immediate_merge:
-                if not mergeable.strip():
-                    eligible = False
-                    ineligible_reason = "pull request mergeability is unknown or still computing"
-                elif checks_state in {"failure", "error"}:
-                    eligible = False
-                    ineligible_reason = f"checks are failing ({checks_state})"
-                elif checks_state in {"pending", "in_progress", "queued"}:
-                    eligible = False
-                    ineligible_reason = f"checks are still pending ({checks_state})"
-            merge_mode = (
-                "consent"
-                if (eff_label or explicit_consent)
-                else ("auto" if eff_auto else "now")
-            )
-            prerequisites: dict[str, object] = {
-                "protocol": config.protocol,
-                "api_base": config.api_base,
-                "config_source": config.source,
-                "project": config.project,
-                "checkout_required": False,
-                "credentials_verified": True,
-                "mode": merge_mode,
-                "state": str(pr_status.get("state") or ""),
-                "is_draft": bool(pr_status.get("isDraft", False)),
-                "mergeable": mergeable,
-                "review_decision": str(pr_status.get("reviewDecision") or ""),
-                "checks_state": checks_state,
-                "head_sha": head_sha,
-                "eligible": eligible,
-            }
-            if not eligible:
-                prerequisites["reason"] = ineligible_reason
-                emit_error(
-                    f"cannot merge {repo}#{number}: {ineligible_reason}",
-                    json_mode=True,
-                    repo=repo,
-                    number=number,
-                    dry_run=True,
-                    prerequisites=prerequisites,
-                )
-                return 2
-            args.repo = repo
-            args.number = number
-            plan = build_mutation_dry_run(
-                args,
-                extra_step_fields={
-                    "protocol": config.protocol,
-                    "api_base": config.api_base,
-                    "mode": merge_mode,
-                    "head_sha": head_sha,
-                    "prerequisites": prerequisites,
-                },
-            )
-            print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
-            return 0
 
         # Resolve keyed replay / reconciliation BEFORE live eligibility checks so
         # retrying a completed or remotely-merged key returns its stored success.
@@ -1084,13 +971,9 @@ def run_merge(
         if ledger is not None:
             ledger.complete(scope, raw_key, token, result)
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
-        emit_error(
-            str(exc),
-            json_mode=json_mode or is_dry,
-            repo=getattr(args, "repo", None),
-            number=getattr(args, "number", None),
-            exc=exc,
-            dry_run=is_dry,
+        emit_create_or_merge_error(
+            str(exc), json_mode=json_mode, is_dry=is_dry,
+            repo=getattr(args, "repo", None), number=getattr(args, "number", None), exc=exc,
         )
         return 2 if isinstance(exc, ValueError) else 1
 
