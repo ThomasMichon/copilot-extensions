@@ -17,6 +17,7 @@ Flow:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.client
 import os
 import re
@@ -36,15 +37,25 @@ from .gateway_vault_available import NORMAL_FETCH_CONTRACT
 from .machine_identity import PROFILE as MACHINE_PROFILE
 from .machine_identity import machine_headers, make_machine_proof
 from .planning import PlanError, canonical, decode
+from .vault_token_cache import (
+    CACHE_DIR_ENV as _CACHE_DIR_ENV,
+    FORGE_CREDENTIAL_SCHEMA,
+    FORGE_CREDENTIAL_VERSION,
+    cache_key_lock as _cache_key_lock,
+    configured_cache_dir as _configured_cache_dir,
+    open_verified_cache_dir as _open_verified_cache_dir,
+    read_cached_credential as _read_cached_credential,
+    write_cached_credential as _write_cached_credential,
+)
 
 GITHUB_API_BASE = "https://api.github.com"
 
-FORGE_CREDENTIAL_SCHEMA = "fleet-manager.forge-credential"
-FORGE_CREDENTIAL_VERSION = 1
 DEFAULT_VAULT_PREFIX = "/api/v1/vault"
 DEFAULT_TIMEOUT_SECONDS = 15.0
 MAX_TIMEOUT_SECONDS = 60.0
 DEFAULT_TOKEN_TTL_SECONDS = 300
+DEFAULT_RETRY_503_ATTEMPTS = 2
+_RETRY_503_DELAYS = (0.2, 0.5)
 _MAX_RESPONSE_BYTES = 65536
 _PREFIX_RE = re.compile(r"^/[A-Za-z0-9._~/-]{1,255}\Z")
 _PRINTABLE_TOKEN_RE = re.compile(r"^[\x21-\x7e]{1,2048}\Z")
@@ -162,6 +173,7 @@ def _https_exchange(
     body: bytes,
     *,
     ca_file: Path | None,
+    ca_data: str | None = None,
     connect_host: str | None,
     connect_port: int | None,
     timeout: float,
@@ -170,10 +182,10 @@ def _https_exchange(
     assert parsed.hostname is not None
     port = parsed.port if parsed.port is not None else 443
     ca_str: str | None = None
-    if ca_file is not None:
+    if ca_data is None and ca_file is not None:
         _read_ordinary_file(ca_file, label="gateway CA", limit=1024 * 1024)
         ca_str = str(ca_file)
-    context = ssl.create_default_context(cafile=ca_str)
+    context = ssl.create_default_context(cafile=ca_str, cadata=ca_data)
     context.minimum_version = ssl.TLSVersion.TLSv1_2
     conn = _LoopbackSNIHTTPSConnection(
         parsed.hostname,
@@ -199,14 +211,13 @@ def _https_exchange(
         conn.close()
 
 
-def _load_p256_jwk(key_file: Path) -> Any:
+def _load_p256_jwk_bytes(key_bytes: bytes) -> Any:
     try:
         from cryptography.hazmat.primitives import serialization
         from cryptography.hazmat.primitives.asymmetric import ec
         from joserfc.jwk import ECKey
     except ImportError as exc:
         raise PlanError("vault-token-fetch requires the auth/service-gateway extra") from exc
-    key_bytes = _read_ordinary_file(key_file, label="machine proof key", require_owner_private=True)
     try:
         loaded = serialization.load_pem_private_key(key_bytes, password=None)
     except (ValueError, TypeError):
@@ -216,6 +227,11 @@ def _load_p256_jwk(key_file: Path) -> Any:
     ):
         raise PlanError("machine proof key must be an EC P-256 private key")
     return ECKey.import_key(loaded)
+
+
+def _load_p256_jwk(key_file: Path) -> Any:
+    key_bytes = _read_ordinary_file(key_file, label="machine proof key", require_owner_private=True)
+    return _load_p256_jwk_bytes(key_bytes)
 
 
 @dataclass(frozen=True)
@@ -254,6 +270,8 @@ class VaultTokenFetchRequest:
     connect_port: int | None = None
     timeout: float = DEFAULT_TIMEOUT_SECONDS
     allow_unattested_ttl_seconds: int | None = None
+    cache_dir: Path | None = None
+    retry_503_attempts: int = DEFAULT_RETRY_503_ATTEMPTS
 
 
 def _read_capability_file(path: Path) -> str:
@@ -272,8 +290,15 @@ def fetch_vault_forge_credential(
     *,
     exchange: ExchangeFn | None = None,
     now_fn: Callable[[], int] | None = None,
+    sleep_fn: Callable[[float], None] | None = None,
 ) -> dict[str, Any]:
-    """Acquire one short-lived forge credential via Gateway ``POST <prefix>/token-fetch``."""
+    """Acquire one short-lived forge credential via Gateway ``POST <prefix>/token-fetch``.
+
+    When ``request.cache_dir`` is set, reuses valid cached credentials across
+    invocations (keyed by every scope field plus capability and key digests)
+    with a cross-process single-flight lock so concurrent consumers do not
+    stampede the Gateway or vault relay.
+    """
     gateway_origin = _validate_https_origin(request.origin)
     prefix = _validate_prefix(request.prefix)
     principal = _validate_token_str(request.principal, "principal", max_len=128)
@@ -292,6 +317,8 @@ def fetch_vault_forge_credential(
         1 <= request.allow_unattested_ttl_seconds <= DEFAULT_TOKEN_TTL_SECONDS
     ):
         raise PlanError("allow_unattested_ttl_seconds must be within 1..300")
+    if type(request.retry_503_attempts) is not int or not (0 <= request.retry_503_attempts <= 5):
+        raise PlanError("retry_503_attempts must be an integer in 0..5")
     if request.connect_host is not None and request.connect_host not in (
         "127.0.0.1",
         "localhost",
@@ -343,44 +370,6 @@ def fetch_vault_forge_credential(
     except GatewayError as exc:
         raise PlanError(f"invalid forge scope: {exc}") from None
 
-    jwk_key = _load_p256_jwk(request.key_file)
-
-    def _do_exchange(
-        orig: str, method: str, path: str, hdrs: Mapping[str, str], body: bytes
-    ) -> tuple[int, bytes]:
-        if exchange is not None:
-            return exchange(orig, method, path, hdrs, body)
-        return _https_exchange(
-            orig,
-            method,
-            path,
-            hdrs,
-            body,
-            ca_file=request.ca_file,
-            connect_host=request.connect_host,
-            connect_port=request.connect_port,
-            timeout=request.timeout,
-        )
-
-    ch_status, ch_raw = _do_exchange(
-        gateway_origin,
-        "GET",
-        "/_fleet/machine-challenge",
-        {"Accept": "application/json"},
-        b"",
-    )
-    if ch_status != 200:
-        raise PlanError(f"gateway machine-challenge failed with HTTP {ch_status}")
-    challenge = decode(ch_raw)
-    if not isinstance(challenge, dict):
-        raise PlanError("gateway machine-challenge response must be a JSON object")
-    profile = challenge.get("profile")
-    if profile is not None and profile != MACHINE_PROFILE:
-        raise PlanError("unsupported gateway machine-challenge profile")
-    nonce = challenge.get("nonce")
-    if not isinstance(nonce, str) or not _NONCE_RE.fullmatch(nonce):
-        raise PlanError("gateway machine-challenge returned invalid nonce")
-
     if request.action == "get-azure-token":
         if not request.azure_resource or not request.azure_tenant:
             raise PlanError("get-azure-token requires --azure-resource and --azure-tenant")
@@ -394,116 +383,253 @@ def fetch_vault_forge_credential(
         expected_azure_resource = None
         expected_azure_tenant = None
 
-    if use_gateway_binding:
-        assert binding_name is not None
-        payload_dict: dict[str, Any] = {
-            "fetch_contract": NORMAL_FETCH_CONTRACT,
-            "binding": binding_name,
-            "sources": sources_map,
-        }
-    else:
-        assert source_name is not None and direct_capability is not None
-        payload_dict = {
-            "source": source_name,
-            "account": account,
-            "recipient": recipient,
-            "host": host,
-            "action": request.action,
-            "capability": direct_capability,
-            "fetch_contract": NORMAL_FETCH_CONTRACT,
-            "installationId": installation_id,
-        }
-    payload = canonical(payload_dict)
-
-    target_path = f"{prefix}/token-fetch"
-    now = int(time.time()) if now_fn is None else int(now_fn())
-    proof = make_machine_proof(
-        jwk_key,
-        principal=principal,
-        audience=gateway_origin,
-        kind="caller",
-        resource=resource,
-        method="POST",
-        target_uri=gateway_origin + target_path,
-        nonce=nonce,
-        body=payload,
-        now=now,
+    scope_dict = scope.to_dict()
+    deadline = time.monotonic() + request.timeout
+    key_raw = _read_ordinary_file(
+        request.key_file, label="machine proof key", require_owner_private=True
     )
-    headers = {
-        **machine_headers(principal, proof),
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "X-Agent-Index-Installation-Id": installation_id,
-    }
+    ca_digest: str | None = None
+    ca_pem: str | None = None
+    if request.ca_file is not None:
+        ca_raw = _read_ordinary_file(request.ca_file, label="gateway CA", limit=1024 * 1024)
+        ca_digest = hashlib.sha256(ca_raw).hexdigest()
+        try:
+            ca_pem = ca_raw.decode("ascii")
+        except UnicodeError:
+            raise PlanError("gateway CA bundle must be ASCII PEM") from None
 
-    fetch_status, fetch_raw = _do_exchange(
-        gateway_origin,
-        "POST",
-        target_path,
-        headers,
-        payload,
-    )
-    if fetch_status != 200:
-        raise PlanError(f"gateway vault token-fetch failed with HTTP {fetch_status}")
-    doc = decode(fetch_raw)
-    if not isinstance(doc, dict):
-        raise PlanError("gateway vault token-fetch returned non-object payload")
+    def _fetch_live() -> dict[str, Any]:
+        jwk_key = _load_p256_jwk_bytes(key_raw)
 
-    # Strictly validate returned contract and identity bindings against request.
-    if doc.get("fetch_contract") != NORMAL_FETCH_CONTRACT:
-        raise PlanError("gateway vault token-fetch response fetch_contract mismatch")
-    if doc.get("acquisition") != "normal-fetch":
-        raise PlanError("gateway vault token-fetch response acquisition mismatch")
-    if doc.get("account") != account or doc.get("host") != host:
-        raise PlanError("gateway vault token-fetch response account/host mismatch")
-    if use_gateway_binding:
-        if doc.get("state") != "fetched" or doc.get("binding") != binding_name:
-            raise PlanError("gateway vault token-fetch response state/binding mismatch")
-    else:
-        if (
-            doc.get("source") != source_name
-            or doc.get("recipient") != recipient
-            or doc.get("action") != request.action
-            or doc.get("installationId") != installation_id
-        ):
-            raise PlanError("gateway vault token-fetch response source/recipient/action mismatch")
-    if request.action == "get-azure-token":
-        if doc.get("resource") != expected_azure_resource:
-            raise PlanError("gateway vault token-fetch Azure resource mismatch")
-        if doc.get("tenant") != expected_azure_tenant:
-            raise PlanError("gateway vault token-fetch Azure tenant mismatch")
-
-    token = doc.get("token")
-    if not isinstance(token, str) or not 0 < len(token) <= 16384 or any(
-        not 33 <= ord(ch) < 127 for ch in token
-    ):
-        raise PlanError("gateway vault token-fetch response missing valid token")
-
-    now_after = int(time.time()) if now_fn is None else int(now_fn())
-    raw_exp = doc.get("token_expires_at") if "token_expires_at" in doc else doc.get("expires_at")
-    if request.action == "get-azure-token":
-        if type(raw_exp) is not int or not (now_after < raw_exp < 10**12):
-            raise PlanError("gateway vault token-fetch returned missing or expired Azure expiry")
-        expires_at = raw_exp
-    elif raw_exp is None:
-        if request.allow_unattested_ttl_seconds is None:
-            raise PlanError(
-                "gateway vault token-fetch returned no expiry "
-                "(pass --allow-unattested-ttl-seconds to opt into bounded fallback)"
+        def _do_exchange(
+            orig: str, method: str, path: str, hdrs: Mapping[str, str], body: bytes
+        ) -> tuple[int, bytes]:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise PlanError("gateway vault token-fetch timed out")
+            if exchange is not None:
+                return exchange(orig, method, path, hdrs, body)
+            return _https_exchange(
+                orig,
+                method,
+                path,
+                hdrs,
+                body,
+                ca_file=None,
+                ca_data=ca_pem,
+                connect_host=request.connect_host,
+                connect_port=request.connect_port,
+                timeout=min(request.timeout, remaining),
             )
-        expires_at = now_after + request.allow_unattested_ttl_seconds
-    else:
-        if type(raw_exp) is not int or not (now_after < raw_exp < 10**12):
-            raise PlanError("gateway vault token-fetch returned invalid or expired token expiry")
-        expires_at = raw_exp
 
-    return {
-        "schema": FORGE_CREDENTIAL_SCHEMA,
-        "version": FORGE_CREDENTIAL_VERSION,
-        "token": token,
-        "expires_at": expires_at,
-        "forge": scope.to_dict(),
-    }
+        if use_gateway_binding:
+            assert binding_name is not None
+            payload_dict: dict[str, Any] = {
+                "fetch_contract": NORMAL_FETCH_CONTRACT,
+                "binding": binding_name,
+                "sources": sources_map,
+            }
+        else:
+            assert source_name is not None and direct_capability is not None
+            payload_dict = {
+                "source": source_name,
+                "account": account,
+                "recipient": recipient,
+                "host": host,
+                "action": request.action,
+                "capability": direct_capability,
+                "fetch_contract": NORMAL_FETCH_CONTRACT,
+                "installationId": installation_id,
+            }
+        payload = canonical(payload_dict)
+        target_path = f"{prefix}/token-fetch"
+        sleeper = time.sleep if sleep_fn is None else sleep_fn
+
+        fetch_status = 0
+        fetch_raw = b""
+        for attempt in range(request.retry_503_attempts + 1):
+            ch_status, ch_raw = _do_exchange(
+                gateway_origin,
+                "GET",
+                "/_fleet/machine-challenge",
+                {"Accept": "application/json"},
+                b"",
+            )
+            if ch_status != 200:
+                raise PlanError(f"gateway machine-challenge failed with HTTP {ch_status}")
+            challenge = decode(ch_raw)
+            if not isinstance(challenge, dict):
+                raise PlanError("gateway machine-challenge response must be a JSON object")
+            profile = challenge.get("profile")
+            if profile is not None and profile != MACHINE_PROFILE:
+                raise PlanError("unsupported gateway machine-challenge profile")
+            nonce = challenge.get("nonce")
+            if not isinstance(nonce, str) or not _NONCE_RE.fullmatch(nonce):
+                raise PlanError("gateway machine-challenge returned invalid nonce")
+
+            now = int(time.time()) if now_fn is None else int(now_fn())
+            proof = make_machine_proof(
+                jwk_key,
+                principal=principal,
+                audience=gateway_origin,
+                kind="caller",
+                resource=resource,
+                method="POST",
+                target_uri=gateway_origin + target_path,
+                nonce=nonce,
+                body=payload,
+                now=now,
+            )
+            headers = {
+                **machine_headers(principal, proof),
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "X-Agent-Index-Installation-Id": installation_id,
+            }
+
+            fetch_status, fetch_raw = _do_exchange(
+                gateway_origin,
+                "POST",
+                target_path,
+                headers,
+                payload,
+            )
+            if fetch_status == 503 and attempt < request.retry_503_attempts:
+                remaining = deadline - time.monotonic()
+                delay = _RETRY_503_DELAYS[min(attempt, len(_RETRY_503_DELAYS) - 1)]
+                if remaining > delay:
+                    sleeper(delay)
+                    continue
+            break
+
+        if fetch_status != 200:
+            raise PlanError(f"gateway vault token-fetch failed with HTTP {fetch_status}")
+        if time.monotonic() > deadline:
+            raise PlanError("gateway vault token-fetch timed out")
+        doc = decode(fetch_raw)
+        if not isinstance(doc, dict):
+            raise PlanError("gateway vault token-fetch returned non-object payload")
+
+        # Strictly validate returned contract and identity bindings against request.
+        if doc.get("fetch_contract") != NORMAL_FETCH_CONTRACT:
+            raise PlanError("gateway vault token-fetch response fetch_contract mismatch")
+        if doc.get("acquisition") != "normal-fetch":
+            raise PlanError("gateway vault token-fetch response acquisition mismatch")
+        if doc.get("account") != account or doc.get("host") != host:
+            raise PlanError("gateway vault token-fetch response account/host mismatch")
+        if use_gateway_binding:
+            if doc.get("state") != "fetched" or doc.get("binding") != binding_name:
+                raise PlanError("gateway vault token-fetch response state/binding mismatch")
+        else:
+            if (
+                doc.get("source") != source_name
+                or doc.get("recipient") != recipient
+                or doc.get("action") != request.action
+                or doc.get("installationId") != installation_id
+            ):
+                raise PlanError("gateway vault token-fetch response source/recipient/action mismatch")
+        if request.action == "get-azure-token":
+            if doc.get("resource") != expected_azure_resource:
+                raise PlanError("gateway vault token-fetch Azure resource mismatch")
+            if doc.get("tenant") != expected_azure_tenant:
+                raise PlanError("gateway vault token-fetch Azure tenant mismatch")
+
+        token = doc.get("token")
+        if not isinstance(token, str) or not 0 < len(token) <= 16384 or any(
+            not 33 <= ord(ch) < 127 for ch in token
+        ):
+            raise PlanError("gateway vault token-fetch response missing valid token")
+
+        now_after = int(time.time()) if now_fn is None else int(now_fn())
+        raw_exp = doc.get("token_expires_at") if "token_expires_at" in doc else doc.get("expires_at")
+        if request.action == "get-azure-token":
+            if type(raw_exp) is not int or not (now_after < raw_exp < 10**12):
+                raise PlanError("gateway vault token-fetch returned missing or expired Azure expiry")
+            expires_at = raw_exp
+        elif raw_exp is None:
+            if request.allow_unattested_ttl_seconds is None:
+                raise PlanError(
+                    "gateway vault token-fetch returned no expiry "
+                    "(pass --allow-unattested-ttl-seconds to opt into bounded fallback)"
+                )
+            expires_at = now_after + request.allow_unattested_ttl_seconds
+        else:
+            if type(raw_exp) is not int or not (now_after < raw_exp < 10**12):
+                raise PlanError("gateway vault token-fetch returned invalid or expired token expiry")
+            expires_at = raw_exp
+
+        return {
+            "schema": FORGE_CREDENTIAL_SCHEMA,
+            "version": FORGE_CREDENTIAL_VERSION,
+            "token": token,
+            "expires_at": expires_at,
+            "forge": scope_dict,
+        }
+
+    if request.cache_dir is None:
+        return _fetch_live()
+
+    dir_fd = _open_verified_cache_dir(request.cache_dir)
+    try:
+        key_digest = hashlib.sha256(key_raw).hexdigest()
+        if use_gateway_binding:
+            cap_digest: Any = {
+                ctrl: hashlib.sha256(cap.encode("ascii")).hexdigest()
+                for ctrl, cap in sorted(sources_map.items())
+            }
+        else:
+            assert direct_capability is not None
+            cap_digest = hashlib.sha256(direct_capability.encode("ascii")).hexdigest()
+        cache_key = hashlib.sha256(
+            canonical(
+                {
+                    "origin": gateway_origin,
+                    "prefix": prefix,
+                    "principal": principal,
+                    "resource": resource,
+                    "recipient": recipient,
+                    "installation_id": installation_id,
+                    "binding": binding_name,
+                    "source": source_name,
+                    "account": account,
+                    "host": host,
+                    "action": request.action,
+                    "forge": scope_dict,
+                    "azure_resource": expected_azure_resource,
+                    "azure_tenant": expected_azure_tenant,
+                    "allow_unattested_ttl_seconds": request.allow_unattested_ttl_seconds,
+                    "ca_sha256": ca_digest,
+                    "connect_host": request.connect_host,
+                    "connect_port": request.connect_port,
+                    "key_sha256": key_digest,
+                    "cap_sha256": cap_digest,
+                }
+            )
+        ).hexdigest()
+        cache_name = f"{cache_key}.json"
+        now_check = int(time.time()) if now_fn is None else int(now_fn())
+        cached = _read_cached_credential(
+            request.cache_dir, dir_fd, cache_name, expected_forge=scope_dict, now=now_check,
+        )
+        if cached is not None:
+            return cached
+
+        with _cache_key_lock(request.cache_dir, dir_fd, cache_key, deadline=deadline):
+            now_locked = int(time.time()) if now_fn is None else int(now_fn())
+            cached = _read_cached_credential(
+                request.cache_dir, dir_fd, cache_name, expected_forge=scope_dict, now=now_locked,
+            )
+            if cached is not None:
+                return cached
+            cred = _fetch_live()
+            minted_at = int(time.time()) if now_fn is None else int(now_fn())
+            _write_cached_credential(
+                request.cache_dir, dir_fd, cache_name, cred, minted_at=minted_at,
+            )
+            return cred
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
 
 
 def format_forge_credential_json(credential: Mapping[str, Any]) -> str:
@@ -547,6 +673,19 @@ def register_vault_token_fetch_cli(commands: Any) -> None:
     vtf_cmd.add_argument("--connect-port", type=int)
     vtf_cmd.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT_SECONDS)
     vtf_cmd.add_argument("--allow-unattested-ttl-seconds", type=int)
+    vtf_cmd.add_argument(
+        "--cache-dir",
+        type=Path,
+        help=(
+            "Explicit owner-private runtime/tmpfs directory for cross-invocation token reuse "
+            f"(also configurable via {_CACHE_DIR_ENV})"
+        ),
+    )
+    vtf_cmd.add_argument(
+        "--no-cache",
+        action="store_true",
+        help="Disable consumer-side token caching and force a fresh Gateway fetch",
+    )
 
 
 def run_vault_token_fetch_cli(args: argparse.Namespace) -> int:
@@ -562,6 +701,11 @@ def run_vault_token_fetch_cli(args: argparse.Namespace) -> int:
                 if not sep or not ctrl or not raw_p:
                     raise PlanError("--controller-capability must use controller=path")
                 ctrl_caps[ctrl] = Path(raw_p)
+        resolved_cache_dir: Path | None = (
+            None
+            if getattr(args, "no_cache", False)
+            else (args.cache_dir if args.cache_dir is not None else _configured_cache_dir())
+        )
         cred = fetch_vault_forge_credential(
             VaultTokenFetchRequest(
                 origin=args.origin,
@@ -590,6 +734,7 @@ def run_vault_token_fetch_cli(args: argparse.Namespace) -> int:
                 connect_port=args.connect_port,
                 timeout=args.timeout,
                 allow_unattested_ttl_seconds=args.allow_unattested_ttl_seconds,
+                cache_dir=resolved_cache_dir,
             )
         )
         print(format_forge_credential_json(cred))

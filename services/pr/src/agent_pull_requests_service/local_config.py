@@ -227,6 +227,8 @@ class _ActivitySelection(TypedDict, total=False):
 
 class _CoreSelection(TypedDict, total=False):
     native_read_concurrency: int
+    native_read_burst_limit: int
+    native_read_pacing_seconds: float
     github_snapshot_batches: bool
     stale_pending_cooldown_seconds: int
     stale_reminders_storage: bool
@@ -235,6 +237,8 @@ class _CoreSelection(TypedDict, total=False):
 def core(
     *, filtered: bool = False, filtered_groups: bool = False, reviewer_actions: bool = False,
     native_read_concurrency: int | None = None,
+    native_read_burst_limit: int | None = None,
+    native_read_pacing_seconds: float | None = None,
     github_snapshot_batches: bool = False,
     stale_pending_cooldown_seconds: int | None = None,
     stale_reminders_storage: bool = False,
@@ -244,6 +248,17 @@ def core(
         type(native_read_concurrency) is not int or not 1 <= native_read_concurrency <= 4
     ):
         raise ValueError("native_read_concurrency must be an integer from 1 to 4")
+    if native_read_burst_limit is not None and (
+        type(native_read_burst_limit) is not int or not 1 <= native_read_burst_limit <= 32
+    ):
+        raise ValueError("native_read_burst_limit must be an integer from 1 to 32")
+    if native_read_pacing_seconds is not None and (
+        isinstance(native_read_pacing_seconds, bool)
+        or not isinstance(native_read_pacing_seconds, (int, float))
+        or not math.isfinite(float(native_read_pacing_seconds))
+        or not 0.0 <= float(native_read_pacing_seconds) <= 10.0
+    ):
+        raise ValueError("native_read_pacing_seconds must be a finite number from 0 to 10")
     if stale_pending_cooldown_seconds is not None and (
         type(stale_pending_cooldown_seconds) is not int
         or not 60 <= stale_pending_cooldown_seconds <= 86_400
@@ -254,7 +269,10 @@ def core(
         if type(filtered_groups) is not bool or (filtered_groups and not filtered):
             raise ValueError
         if type(github_snapshot_batches) is not bool or type(stale_reminders_storage) is not bool or (
-            filtered and (reviewer_actions or github_snapshot_batches or stale_reminders_storage)
+            filtered and (
+                reviewer_actions or github_snapshot_batches or stale_reminders_storage
+                or native_read_burst_limit is not None or native_read_pacing_seconds is not None
+            )
         ):
             raise ValueError
         if stale_reminders_storage and not reviewer_actions:
@@ -281,14 +299,25 @@ def core(
             from agent_pull_requests.watch_replay_store import ReplayStore
             if "repository_filtered_groups" not in inspect.signature(ReplayStore).parameters:
                 raise ValueError
-        if native_read_concurrency is not None:
+        if (
+            native_read_concurrency is not None
+            or native_read_burst_limit is not None
+            or native_read_pacing_seconds is not None
+        ):
             from agent_pull_requests.watch_observer import ReplayObserver
-            for factory in (WatchService, ReplayObserver):
-                parameter = inspect.signature(factory).parameters.get("native_read_concurrency")
-                if parameter is None or parameter.kind not in {
-                    inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY,
-                }:
-                    raise ValueError
+            for name, supplied in (
+                ("native_read_concurrency", native_read_concurrency is not None),
+                ("native_read_burst_limit", native_read_burst_limit is not None),
+                ("native_read_pacing_seconds", native_read_pacing_seconds is not None),
+            ):
+                if not supplied:
+                    continue
+                for factory in (WatchService, ReplayObserver):
+                    parameter = inspect.signature(factory).parameters.get(name)
+                    if parameter is None or parameter.kind not in {
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY,
+                    }:
+                        raise ValueError
         if reviewer_actions:
             from agent_pull_requests.repository_subscriptions import contract as reviewer_contract
             capability = reviewer_contract(reviewer_actions=True).get("reviewer_actions")
@@ -342,6 +371,8 @@ class LocalHostConfig:
     reviewer_actions: bool = False
     stale_reminders_storage: bool = False
     native_read_concurrency: int | None = None
+    native_read_burst_limit: int | None = None
+    native_read_pacing_seconds: float | None = None
     github_snapshot_batches: bool = False
     stale_pending_cooldown_seconds: int | None = None
     http_master: HttpMasterHostConfig | None = None
@@ -363,6 +394,10 @@ class LocalHostConfig:
         options: _CoreSelection = {}
         if self.native_read_concurrency is not None:
             options["native_read_concurrency"] = self.native_read_concurrency
+        if self.native_read_burst_limit is not None:
+            options["native_read_burst_limit"] = self.native_read_burst_limit
+        if self.native_read_pacing_seconds is not None:
+            options["native_read_pacing_seconds"] = self.native_read_pacing_seconds
         if self.stale_reminders_storage:
             options["stale_reminders_storage"] = True
         if self.github_snapshot_batches:
@@ -422,7 +457,8 @@ class LocalHostConfig:
             "schema", "version", "profile", "root", "namespace", "repository_cache",
         }, {"interval", "operation_seconds", "drain_timeout", "reviewer_actions",
             "stale_reminders_storage",
-            "native_read_concurrency", "github_snapshot_batches",
+            "native_read_concurrency", "native_read_burst_limit", "native_read_pacing_seconds",
+            "github_snapshot_batches",
             "stale_pending_cooldown_seconds", "http_master"})
         filtered_v1 = (value["version"], value["profile"]) == (3, "repository-filtered/v1")
         filtered_v2 = (value["version"], value["profile"]) == (4, "repository-filtered/v2")
@@ -447,6 +483,24 @@ class LocalHostConfig:
             type(concurrency) is not int or not 1 <= concurrency <= 4
         ):
             raise ValueError("native_read_concurrency must be an integer from 1 to 4")
+        burst_limit = value.get("native_read_burst_limit")
+        if "native_read_burst_limit" in value and (
+            type(burst_limit) is not int or not 1 <= burst_limit <= 32
+        ):
+            raise ValueError("native_read_burst_limit must be an integer from 1 to 32")
+        pacing_raw = value.get("native_read_pacing_seconds")
+        pacing: float | None = None
+        if "native_read_pacing_seconds" in value:
+            if (
+                isinstance(pacing_raw, bool)
+                or not isinstance(pacing_raw, (int, float))
+                or not math.isfinite(float(pacing_raw))
+                or not 0.0 <= float(pacing_raw) <= 10.0
+            ):
+                raise ValueError("native_read_pacing_seconds must be a finite number from 0 to 10")
+            pacing = float(pacing_raw)
+        if filtered and (burst_limit is not None or pacing is not None):
+            raise ValueError("native_read_burst_limit and native_read_pacing_seconds require repository-local/v1")
         stale_cooldown = value.get("stale_pending_cooldown_seconds")
         if "stale_pending_cooldown_seconds" in value and (
             type(stale_cooldown) is not int or not 60 <= stale_cooldown <= 86_400 or not batches
@@ -458,6 +512,10 @@ class LocalHostConfig:
         options: _CoreSelection = {}
         if concurrency is not None:
             options["native_read_concurrency"] = concurrency
+        if burst_limit is not None:
+            options["native_read_burst_limit"] = burst_limit
+        if pacing is not None:
+            options["native_read_pacing_seconds"] = pacing
         if stale_storage:
             options["stale_reminders_storage"] = True
         if batches:
@@ -492,6 +550,8 @@ class LocalHostConfig:
             reviewer_actions=reviewer_actions,
             stale_reminders_storage=stale_storage,
             native_read_concurrency=concurrency,
+            native_read_burst_limit=burst_limit,
+            native_read_pacing_seconds=pacing,
             github_snapshot_batches=batches,
             stale_pending_cooldown_seconds=stale_cooldown,
             http_master=http_master,

@@ -22,9 +22,14 @@ MESSAGE_TARGET_SQL = (
 
 import json
 import logging
+from collections.abc import Callable
 from typing import Any, cast
 
 from .db_core import LIVE_SESSION_STALE_SECONDS, local_pid_alive
+from .ordinary_resume_gates import (
+    clear_orphaned_ordinary_resume_gate,
+    release_satisfied_ordinary_resume_gate,
+)
 from .owner_membership_signal import commit
 
 log = logging.getLogger("agent-bridge")
@@ -245,6 +250,8 @@ def register_live_session_atomic(
     process_started_at: float | None,
     clear_targeting_metadata: bool = False,
     local_machine: str | None = None,
+    expected_head_session_id: str | None = None,
+    head_lookup: Callable[[str], str | None] | None = None,
 ) -> str:
     """Upsert a registration, claim a pending CLI-mode reservation and fold in a
     same-process predecessor in **one** write transaction, so a concurrent
@@ -497,6 +504,12 @@ def register_live_session_atomic(
                         if is_local_eff
                         else None
                     )
+                    if eff_wt is not None:
+                        clear_orphaned_ordinary_resume_gate(
+                            conn, eff_wt, cur_sid, now,
+                            expected_head_session_id=expected_head_session_id,
+                            head_lookup=head_lookup,
+                        )
                     cur = conn.execute(
                         _REGISTER_SQL,
                         (cur_sid, cur_sid, machine, cwd, persisted_canon, worktree_id, repo, branch, pid,
@@ -527,14 +540,15 @@ def register_live_session_atomic(
                             "WHERE session_id=?", (cur_sid,),
                         )
                     predecessor: str | None = None
-                    if worktree_id is not None:
+                    claim_wt = eff_wt if not clear_targeting_metadata else None
+                    if claim_wt is not None:
                         # Bookkeeping, never an admission gate: claim a pending CLI-mode
-                        # reservation (its trusted venue too), then fold in a same-process
-                        # predecessor (a resume may rename mid-rejoin).
+                        # reservation (its trusted venue too) for either an explicit or
+                        # retained worktree, before settling any satisfied resume gate.
                         if conn.execute(
                             "UPDATE cli_mode_reservations SET claimed_by_session_id=? "
                             "WHERE worktree_id=? AND claimed_by_session_id IS NULL AND expires_at > ?",
-                            (cur_sid, worktree_id, now),
+                            (cur_sid, claim_wt, now),
                         ).rowcount == 1:
                             membership_changed = True
                             conn.execute(
@@ -542,12 +556,15 @@ def register_live_session_atomic(
                                 "(SELECT venue FROM cli_mode_reservations "
                                 " WHERE worktree_id=? AND claimed_by_session_id=?), venue) "
                                 "WHERE session_id=?",
-                                (worktree_id, cur_sid, cur_sid),
+                                (claim_wt, cur_sid, cur_sid),
                             )
+                    if worktree_id is not None:
                         predecessor = _fold_in_predecessor(
                             conn, worktree_id, cur_sid, now=now, existing_conversation=existing is not None,
                         )
                         membership_changed = membership_changed or predecessor is not None
+                    if claim_wt is not None:
+                        release_satisfied_ordinary_resume_gate(conn, claim_wt, cur_sid, now)
                     sync_cli_placement_assignment_in_tx(conn, cur_sid, retired_session_id=predecessor)
                     commit(conn, membership=membership_changed)
                     return "live"

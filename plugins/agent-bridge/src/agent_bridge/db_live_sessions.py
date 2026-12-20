@@ -56,11 +56,10 @@ class _LiveSessionsMixin(LiveControlsMixin):
         pid: int | None,
         role: str | None,
         now: float,
-        driven_by: str | None = None,
-        venue: str | None = None,
-        process_started_at: float | None = None,
-        clear_targeting_metadata: bool = False,
-        local_machine: str | None = None,
+        driven_by: str | None = None, venue: str | None = None,
+        process_started_at: float | None = None, clear_targeting_metadata: bool = False,
+        local_machine: str | None = None, expected_head_session_id: str | None = None,
+        head_lookup: Any = None,
     ) -> str:
         """Insert or refresh a live interactive-session registration (upsert).
 
@@ -101,8 +100,8 @@ class _LiveSessionsMixin(LiveControlsMixin):
             self, session_id, machine=machine, cwd=cwd, worktree_id=worktree_id,
             repo=repo, branch=branch, pid=pid, role=role, now=now, driven_by=driven_by,
             venue=venue, process_started_at=process_started_at,
-            clear_targeting_metadata=clear_targeting_metadata,
-            local_machine=local_machine,
+            clear_targeting_metadata=clear_targeting_metadata, local_machine=local_machine,
+            expected_head_session_id=expected_head_session_id, head_lookup=head_lookup,
         )
         if status == "live":
             row = self.get_live_session(session_id)
