@@ -348,7 +348,7 @@ def compile_daily_analytics(
         session_filter=session_filter,
     )
     scanned_machines = {source_key for source_key, _ in sources}
-    if machine:
+    if machine and not errors:
         scanned_machines.add(machine)
 
     scanned_docs: list[dict[str, Any]] = []

@@ -54,6 +54,8 @@ def _hub_ref_admitted(ref: sessions.SessionRef, cfg: Any) -> bool:
         if v and str(v).strip()
     ]
     if not candidates:
+        if require_opt_in:
+            return False
         return not fail_closed
     tokens: set[str] = set()
     for cand in candidates:
