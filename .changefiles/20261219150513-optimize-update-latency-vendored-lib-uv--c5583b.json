@@ -1,5 +1,5 @@
 {
-  "comment": "Optimize update latency: vendored-lib uv cache-keys and single-transaction installs, bounded parallel leaf runtime reconciliation, and refreshed-catalog payload version-skip",
+  "comment": "Optimize update latency (Tier 1A): guarded uv cache-keys for vendored libs and root plugins, and single-transaction batched installer uv calls",
   "changes": [
     {
       "plugin": "agent-bridge",

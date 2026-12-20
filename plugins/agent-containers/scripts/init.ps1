@@ -1061,26 +1061,11 @@ $pathDirs = $env:PATH -split ';'
 if ($pathDirs -contains $LocalBin) {
     Write-Ok "PATH: $LocalBin is on PATH"
 } else {
-    # Leaf runtimes may install concurrently; serialize the User PATH
-    # read-modify-write so neither update drops the other's entry.
-    $pathMutex = [Threading.Mutex]::new($false, 'Local\copilot-extensions-user-path-update')
-    $pathLocked = $false
-    try {
-        try {
-            $pathLocked = $pathMutex.WaitOne([TimeSpan]::FromSeconds(60))
-        } catch [Threading.AbandonedMutexException] {
-            $pathLocked = $true
-        }
-        if (-not $pathLocked) { throw 'Timed out waiting to update the User PATH' }
-        $currentUserPath = Get-CopilotPersistentEnvironmentVariable -Name 'PATH' -Target 'User'
-        if (-not ($currentUserPath -split ';' | Where-Object { $_ -eq $LocalBin })) {
-            Set-CopilotPersistentEnvironmentVariable -Name 'PATH' -Value "$LocalBin;$currentUserPath" -Target 'User'
-            $env:PATH = "$LocalBin;$env:PATH"
-            Write-Ok "PATH: Added $LocalBin to User PATH"
-        }
-    } finally {
-        if ($pathLocked) { $pathMutex.ReleaseMutex() }
-        $pathMutex.Dispose()
+    $currentUserPath = Get-CopilotPersistentEnvironmentVariable -Name 'PATH' -Target 'User'
+    if (-not ($currentUserPath -split ';' | Where-Object { $_ -eq $LocalBin })) {
+        Set-CopilotPersistentEnvironmentVariable -Name 'PATH' -Value "$LocalBin;$currentUserPath" -Target 'User'
+        $env:PATH = "$LocalBin;$env:PATH"
+        Write-Ok "PATH: Added $LocalBin to User PATH"
     }
 }
 

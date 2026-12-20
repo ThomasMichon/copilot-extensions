@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -73,11 +74,25 @@ _EMBEDDED_SUFFIXES = {".py", ".ps1", ".sh", ".cmd", ".conf", ".pyz", ".json", ".
 
 
 def _packaged_destinations(plugin: Path) -> list[str]:
-    manifest = plugin / "packaged-assets.json"
-    if not manifest.is_file():
-        return []
-    groups = json.loads(manifest.read_text(encoding="utf-8"))["groups"]
-    return [f"{group['payloadDir']}/{name}" for group in groups for name in group["files"]]
+    """Paths materialized into the plugin by packaged-assets.json and launch-wrapper-assets.json."""
+    destinations: list[str] = []
+    packaged, wrappers = plugin / "packaged-assets.json", plugin / "launch-wrapper-assets.json"
+    if packaged.is_file():
+        groups = json.loads(packaged.read_text(encoding="utf-8"))["groups"]
+        destinations += [f"{group['payloadDir']}/{name}" for group in groups for name in group["files"]]
+    if wrappers.is_file():
+        document = json.loads(wrappers.read_text(encoding="utf-8"))
+        if "payloadDir" in document:
+            destinations += [f"{document['payloadDir']}/{name}" for name in document["files"]]
+    return destinations
+
+
+def _package_data(data: dict[str, Any]) -> list[str]:
+    """Declared [tool.setuptools.package-data] patterns as src/-relative paths."""
+    declared = data["tool"].get("setuptools", {}).get("package-data", {})
+    return [
+        f"src/{package.replace('.', '/')}/{pattern}" for package, patterns in declared.items() for pattern in patterns
+    ]
 
 
 def _setup_inputs(plugin: Path, candidates: list[str]) -> list[str]:
@@ -90,7 +105,16 @@ def _setup_inputs(plugin: Path, candidates: list[str]) -> list[str]:
     required = ["setup.py", build["HELPER_NAME"], *(f"scripts/{name}" for name in re.findall(r'scripts / "([^"]+)"', text))]
     if "canonical = scripts if" in text:  # the plugin's own scripts/ supplies the helper and runtime resources
         required += ["scripts/standalone_build.py", *(f"scripts/{name}" for name in build["RUNTIME_RESOURCES"])]
+    if 'parent / "libs" / "versioned-runtime"' in text:  # a checkout's canonical helper and runtime resources
+        canonical = "../../libs/versioned-runtime"
+        required.append(f"{canonical}/standalone_build.py")
+        if "runtime_resources={}" not in text:
+            required += [f"{canonical}/{name}" for name in build["RUNTIME_RESOURCES"]]
     for package in re.findall(r'application_resources"\]\(project, "(\w+)"\)', text):
+        required += [
+            f"{source}/{name}"
+            for _, source, names in build["APPLICATION_SOURCE_FALLBACKS"].get(package, ()) for name in names
+        ]
         embedded = [_glob_regex(pattern) for pattern in build["APPLICATION_RESOURCES"][package]]
         metadata = [_glob_regex(pattern) for pattern in build["APPLICATION_METADATA_RESOURCES"].get(package, ())]
         required += [
@@ -118,7 +142,8 @@ def test_plugin_root_declares_source_and_data_cache_keys(pyproject: Path) -> Non
     plugin = pyproject.parent
     destinations = _packaged_destinations(plugin)
     required = (
-        _tracked_sources(plugin) + data_files + [path for path in destinations if path.startswith("src/")]
+        _tracked_sources(plugin) + data_files + _package_data(data)
+        + [path for path in destinations if path.startswith("src/")]
         + _setup_inputs(plugin, _tracked(plugin) + destinations)
     )
     uncovered = [path for path in required if not any(p.match(path) for p in patterns)]
@@ -139,7 +164,7 @@ def _write_lib(root: Path, name: str, value: str, *, cache_keys: bool) -> None:
     if cache_keys:
         pyproject += (
             f'\n[tool.uv]\ncache-keys = [{{ file = "pyproject.toml" }}, {{ file = "src/{name}/**/*.py" }}, '
-            '{ file = "scripts/**/*.sh" }]\n'
+            '{ file = "scripts/**/*.sh" }, { file = "../shared/*.py" }]\n'
         )
     (root / name / "pyproject.toml").write_text(pyproject, encoding="utf-8")
 
@@ -201,3 +226,9 @@ def test_edit_without_version_bump_rebuilds_only_cache_keyed_lib(tmp_path: Path)
     output, _ = install("d")
     assert "Built cklib" in output, output
     assert (tmp_path / "d" / "share" / "cklib" / "helper.sh").read_text(encoding="utf-8").strip() == "echo v3"
+
+    # So does a cross-directory input (like a checkout's ../../libs build helper), absent until now.
+    (tmp_path / "shared").mkdir()
+    (tmp_path / "shared" / "standalone_build.py").write_text("HELPER = 1\n", encoding="utf-8")
+    output, _ = install("e")
+    assert "Built cklib" in output, output

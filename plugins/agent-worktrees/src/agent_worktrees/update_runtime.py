@@ -26,10 +26,7 @@ from .update_gate import (  # noqa: F401 - re-exported for callers and tests
     MachineDetectionError,
     _machine_gate_blocks,
 )
-from .update_acquisition import _accepts_keyword as _accepts_keyword, catalog_skip_options
-from .update_installer_process import (  # leaf helpers re-exported for callers and tests
-    _DEFAULT_MAX_PARALLEL_LEAF_WORKERS as _DEFAULT_MAX_PARALLEL_LEAF_WORKERS, run_planned_steps,
-    _is_parallel_leaf_step as _is_parallel_leaf_step, _max_parallel_leaf_workers as _max_parallel_leaf_workers,
+from .update_installer_process import (
     _installer_timeout,  # noqa: F401 - planning seam
     _run_human_installer,
     installer_deadline_status,  # noqa: F401 - planning seam
@@ -119,12 +116,10 @@ def _uninstall_one_plugin_payload(*args: Any, **kwargs: Any) -> str:
     return update_cli._uninstall_one_plugin_payload(*args, **kwargs)
 
 
-def _update_one_plugin_payload(name: str, marketplace: str, *, cwd: Path | None = None,
-                               catalog_versions: Mapping[str, str] | None = None) -> str:
+def _update_one_plugin_payload(*args: Any, **kwargs: Any) -> str:
     from . import update_cli
 
-    options: dict[str, Any] = {} if catalog_versions is None else {"catalog_versions": catalog_versions}
-    return update_cli._update_one_plugin_payload(name, marketplace, cwd=cwd, **options)
+    return update_cli._update_one_plugin_payload(*args, **kwargs)
 
 
 def _project_update_context() -> Path | None:
@@ -187,7 +182,6 @@ def _update_registered_plugins(
     targets: dict[str, _RegisteredPluginTarget] | None = None,
     *,
     allow_project_fallback: bool = True,
-    pre_refreshed_contexts: Mapping[Path | None, bool] | None = None, allow_version_skip: bool = True,
 ) -> bool:
     """Acquire required payloads first; stop before advisory work on failure."""
     targets = dict(
@@ -207,7 +201,6 @@ def _update_registered_plugins(
     ) as effective_contexts:
         return _update_registered_plugins_with_contexts(
             targets, effective_contexts, allow_project_fallback=allow_project_fallback,
-            pre_refreshed_contexts=pre_refreshed_contexts or {}, allow_version_skip=allow_version_skip,
         )
 
 
@@ -216,7 +209,6 @@ def _update_registered_plugins_with_contexts(
     effective_contexts: Mapping[Path | None, Path | None],
     *,
     allow_project_fallback: bool,
-    pre_refreshed_contexts: Mapping[Path | None, bool] | None = None, allow_version_skip: bool = True,
 ) -> bool:
     from . import reconcile
 
@@ -234,9 +226,6 @@ def _update_registered_plugins_with_contexts(
         if context in refreshed_contexts:
             continue
         refreshed_contexts.add(context)
-        if pre_refreshed_contexts and context in pre_refreshed_contexts:  # the caller already refreshed it
-            browse_contexts.extend([context] if pre_refreshed_contexts[context] else [])
-            continue
         _auth.prepare_marketplace(context, required=context in required_contexts)
         update_events.enter("payload_refresh")
         if refresh_marketplace(reconcile.MARKETPLACE, cwd=context):
@@ -298,12 +287,10 @@ def _update_registered_plugins_with_contexts(
 
     results: list[tuple[str, str, _RegisteredPluginTarget]] = []
     payloads_ok = True
-    skip_options = catalog_skip_options(update_one_plugin_payload, browse_contexts, allow=allow_version_skip)
     for name in sorted(targets, key=lambda name: (not targets[name].required, name)):
         target = targets[name]
-        context = _effective_context(target)
         status = update_one_plugin_payload(
-            name, reconcile.MARKETPLACE, cwd=context, **skip_options(context, target.context),
+            name, reconcile.MARKETPLACE, cwd=_effective_context(target),
         )
         results.append((name, status, target))
         if target.required and not status.startswith("OK"):
@@ -341,8 +328,7 @@ def _update_registered_plugins_with_contexts(
                 output.warn(f"{name}: {status} (inactive retired inventory advisory)")
     for name, status, target in (*results, *purge_results):
         update_events.record("payload_refresh", f"{name}@{reconcile.MARKETPLACE}", status,
-                             required=target.required,
-                             changed=False if status == "OK (current)" else None)
+                             required=target.required)
     purges_ok = all(
         status.startswith("OK") or not target.required for _, status, target in purge_results
     )
@@ -515,8 +501,24 @@ def _reconcile_registered_runtimes(
         return True
 
     if plan is not None:
-        return run_planned_steps(plan, _execute_runtime_step, is_leaf=_is_parallel_leaf_step,
-                                 max_workers=_max_parallel_leaf_workers())
+        planned_results: list[str] = []
+        for step in plan:
+            started = time.monotonic()
+            status = _execute_runtime_step(step)
+            update_events.record(
+                step.phase, f"{step.name}@copilot-extensions", status,
+                changed=status.startswith("OK"), started=started,
+            )
+            planned_results.append(status)
+            if status not in ("SKIPPED (current)", "payload-only"):
+                report = output.ok if status.startswith("OK") else (
+                    output.info if status.startswith("SKIPPED") else output.warn
+                )
+                report(f"{step.name}: {status}")
+        return all(
+            status.startswith(("OK", "SKIPPED")) or status == "payload-only"
+            for status in planned_results
+        )
 
     targets = (
         _core_helper("_registered_plugin_targets", _registered_plugin_targets)()
@@ -605,8 +607,8 @@ def _reconcile_one_runtime_status(
     ))
 
 
-def _execute_runtime_step(step: update_runtime_plan.RuntimeUpdateStep, **options: Any) -> str:
-    status = _execute_runtime_installer_step(step, **options)
+def _execute_runtime_step(step: update_runtime_plan.RuntimeUpdateStep) -> str:
+    status = _execute_runtime_installer_step(step)
     if step.name != "agent-ssh" or not step.required or not (
         status.startswith("OK") or status == "SKIPPED (current)"
     ):
@@ -674,14 +676,12 @@ def _is_application_footprint_step(step: update_runtime_plan.RuntimeUpdateStep) 
         return False
 
 
-def _execute_runtime_installer_step(step: update_runtime_plan.RuntimeUpdateStep, *, suppress_header: bool = False,
-                                    capture_log: list[str] | None = None) -> str:
+def _execute_runtime_installer_step(step: update_runtime_plan.RuntimeUpdateStep) -> str:
     from . import reconcile
 
     if step.status:
         return step.status
-    if not suppress_header:
-        output.header(f"Updating Runtime: {step.name}")
+    output.header(f"Updating Runtime: {step.name}")
     receipt = functools.partial(
         reconcile.runtime_deployed_version, step.name, root=step.runtime_root,
     )
@@ -765,7 +765,7 @@ def _execute_runtime_installer_step(step: update_runtime_plan.RuntimeUpdateStep,
         _run_human_installer, label=step.name, receipt_owned=True,
         cwd=step.artifact, env=step.environment, deadline_s=step.deadline_s,
         target_version=step.target_version,
-        receipt=receipt, capture_log=capture_log,
+        receipt=receipt,
         **cast(_DiagnosticOptions, {"diagnostics": True} if step.name == "agent-worktrees" else {}),
     )
     status = execute(step.argv)
