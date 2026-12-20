@@ -24,7 +24,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from .planning import MAX_BYTES, PlanError, canonical, decode, identifier, integer
 from .suite_release import (
@@ -49,6 +49,7 @@ DEFAULT_SERVICE_MAP: tuple[tuple[str, str], ...] = (
 )
 
 _MAX_RELEASES_LIST_BYTES = 16 * 1024 * 1024
+_MAX_RELEASES_PAGES = 5
 _SYSTEMD_INTERVAL_RE = re.compile(r"^[1-9][0-9]{0,5}(?:s|m|h|d)\Z")
 _SECRET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,62}\Z")
 _REL_SERVICE_REF_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\Z")
@@ -561,6 +562,27 @@ def _load_cached_verified_release(
         return None
 
 
+def _releases_page_url(releases_url: str, page: int) -> str | None:
+    parsed = urlsplit(releases_url)
+    params = parse_qsl(parsed.query, keep_blank_values=True)
+    if any(k == "page" for k, _ in params):
+        return None
+    params.append(("page", str(page)))
+    return urlunsplit(
+        (parsed.scheme, parsed.netloc, parsed.path, urlencode(params), parsed.fragment)
+    )
+
+
+def _releases_per_page(releases_url: str) -> int | None:
+    parsed = urlsplit(releases_url)
+    for k, v in parse_qsl(parsed.query, keep_blank_values=True):
+        if k == "per_page" and v.isdigit():
+            val = int(v)
+            if val > 0:
+                return val
+    return None
+
+
 def _fetch_verified_release(
     *,
     releases_url: str,
@@ -568,8 +590,9 @@ def _fetch_verified_release(
     previous_etag: str | None,
     trusted_public_keys: Mapping[str, str],
     http_get: HttpGetFn,
+    max_pages: int = _MAX_RELEASES_PAGES,
 ) -> tuple[str, VerifiedSuiteRelease | None, dict[str, Any] | None, dict[str, Any] | None, str | None, str | None]:
-    status, body, new_etag = http_get(releases_url, previous_etag)
+    status, body, page1_etag = http_get(releases_url, previous_etag)
     if status == 304:
         return "not_modified", None, None, None, previous_etag, None
     if status != 200:
@@ -579,10 +602,33 @@ def _fetch_verified_release(
     except (UnicodeError, json.JSONDecodeError):
         raise PlanError("release listing response is not valid JSON") from None
     selection = select_latest_suite_release(
-        releases_obj, tag_prefix=tag_prefix, etag=new_etag
+        releases_obj, tag_prefix=tag_prefix, etag=page1_etag
     )
+    per_page = _releases_per_page(releases_url)
+    page = 1
+    while (
+        selection is None
+        and page < max_pages
+        and isinstance(releases_obj, list)
+        and len(releases_obj) > 0
+        and (per_page is None or len(releases_obj) >= per_page)
+    ):
+        page += 1
+        next_url = _releases_page_url(releases_url, page)
+        if next_url is None:
+            break
+        next_status, next_body, _ = http_get(next_url, None)
+        if next_status != 200:
+            raise PlanError(f"release listing page {page} returned unexpected HTTP {next_status}")
+        try:
+            releases_obj = json.loads(next_body.decode("utf-8"))
+        except (UnicodeError, json.JSONDecodeError):
+            raise PlanError(f"release listing page {page} response is not valid JSON") from None
+        selection = select_latest_suite_release(
+            releases_obj, tag_prefix=tag_prefix, etag=page1_etag
+        )
     if selection is None:
-        return "no_release", None, None, None, new_etag, None
+        return "no_release", None, None, None, page1_etag, None
 
     rel_status, rel_bytes, _ = http_get(selection.release_asset_url, None)
     if rel_status != 200 or len(rel_bytes) > MAX_BYTES:
