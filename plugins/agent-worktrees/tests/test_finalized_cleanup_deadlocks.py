@@ -1576,6 +1576,66 @@ def test_fast_cleanup_scan_indexes_nonempty_dehydration_catalog_once_per_parent(
     assert catalog_calls == [harness_root]
 
 
+def test_fast_cleanup_scan_handles_comment_before_continuation_and_multiline_quoted_ignored_field(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A comment line between pair_role: and its indented value, and a multiline
+    quoted scalar on an ignored field containing 'status: archived', must both
+    fall back to the full YAML loader instead of silently omitting valid records."""
+    harness_tdir = tmp_path / "repos" / "harness-repo" / "worktrees"
+    knowledge_tdir = tmp_path / "repos" / "knowledge-repo" / "worktrees"
+    harness_root = tmp_path / "checkouts" / "harness"
+    for directory in (harness_tdir, knowledge_tdir, harness_root):
+        directory.mkdir(parents=True)
+
+    # 1. Comment-only line between pair_role: and indented value.
+    (harness_root / "wt-comment-cont").mkdir()
+    (harness_tdir / "wt-comment-cont.yaml").write_text(
+        "worktree_id: wt-comment-cont\n"
+        "branch: worktree/wt-comment-cont\n"
+        f"worktree_path: {harness_root / 'wt-comment-cont'}\n"
+        "repo: harness-repo\n"
+        "started_at: '2026-10-01T10:00:00'\n"
+        "last_resumed_at: '2026-10-01T10:00:00'\n"
+        "resume_count: 0\n"
+        "status: finalized\n"
+        "pair_id: p-comment\n"
+        "pair_role:\n"
+        "# comment between key and value\n"
+        "  harness\n"
+        "pair_kind: worktree\n"
+        "pair_ref: host/knowledge-repo/wt-comment-cont-k\n",
+        encoding="utf-8",
+    )
+
+    # 2. Multiline single-quoted scalar on an ignored field whose continuation looks like status: archived.
+    (harness_root / "wt-multi-quote").mkdir()
+    (harness_tdir / "wt-multi-quote.yaml").write_text(
+        "worktree_id: wt-multi-quote\n"
+        "branch: worktree/wt-multi-quote\n"
+        f"worktree_path: {harness_root / 'wt-multi-quote'}\n"
+        "repo: harness-repo\n"
+        "started_at: '2026-10-01T10:00:00'\n"
+        "last_resumed_at: '2026-10-01T10:00:00'\n"
+        "resume_count: 0\n"
+        "summary: 'notes\n"
+        "status: archived\n"
+        "end: notes'\n"
+        "status: active\n"
+        "pair_id: p-multi\n"
+        "pair_role: harness\n"
+        "pair_kind: worktree\n"
+        "pair_ref: host/knowledge-repo/wt-multi-quote-k\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr("agent_worktrees.config.project_dir", lambda name: tmp_path / "repos" / name)
+    expected = ["wt-comment-cont", "wt-multi-quote"]
+    assert [r.worktree_id for r in paired_cleanup_bulk.list_unpaired_cleanup_records(harness_tdir)] == expected
+    assert [r.worktree_id for r in paired_cleanup_bulk.list_paired_cleanup_candidates(harness_tdir)] == expected
+
+
+
 
 
 

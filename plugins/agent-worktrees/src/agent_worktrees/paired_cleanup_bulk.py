@@ -47,9 +47,68 @@ def _norm(name: str) -> str:
 def _has_indented_continuation(lines: list[str], idx: int) -> bool:
     next_idx = idx + 1
     total = len(lines)
-    while next_idx < total and not lines[next_idx].strip():
-        next_idx += 1
-    return next_idx < total and lines[next_idx][:1] in {" ", "\t"}
+    while next_idx < total:
+        stripped = lines[next_idx].strip()
+        if not stripped or stripped.startswith("#"):
+            next_idx += 1
+            continue
+        return lines[next_idx][:1] in {" ", "\t"}
+    return False
+
+
+def _is_closed_single_line_value(val: str) -> bool:
+    """True only when *val* is a self-contained single-line YAML value that cannot
+    consume subsequent column-0 lines (rejects multiline quotes, flow collections,
+    block scalars, and tags/anchors)."""
+    if not val or val in {"{}", "[]"}:
+        return True
+    first = val[0]
+    if first in {"|", ">", "{", "[", "!", "&", "*"}:
+        return False
+    if first == '"':
+        escaped = False
+        for pos in range(1, len(val)):
+            ch = val[pos]
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                tail = val[pos + 1 :].strip()
+                return not tail or tail.startswith("#")
+        return False
+    if first == "'":
+        pos = 1
+        end = len(val)
+        while pos < end:
+            if val[pos] == "'":
+                if pos + 1 < end and val[pos + 1] == "'":
+                    pos += 2
+                    continue
+                tail = val[pos + 1 :].strip()
+                return not tail or tail.startswith("#")
+            pos += 1
+        return False
+    return True
+
+
+def _indented_line_safe(line: str) -> bool:
+    """Reject multiline quotes/flow/block values inside indented blocks."""
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return True
+    if stripped.startswith("- "):
+        stripped = stripped[2:].lstrip()
+        if not stripped:
+            return True
+    elif stripped == "-":
+        return True
+    if stripped[0] in {"'", '"', "{", "[", "|", ">"}:
+        return _is_closed_single_line_value(stripped)
+    colon = stripped.find(":")
+    if colon > 0 and (colon + 1 == len(stripped) or stripped[colon + 1] in {" ", "\t"}):
+        return _is_closed_single_line_value(stripped[colon + 1 :].strip())
+    return True
 
 
 def _fast_header(path: Path, stat_result: os.stat_result | None = None) -> dict[str, str] | None:
@@ -95,8 +154,8 @@ def _fast_header(path: Path, stat_result: os.stat_result | None = None) -> dict[
         if not line or not line.strip() or line.lstrip().startswith("#"):
             continue
         if line[0] in {" ", "\t"}:
-            if not saw_first_content:
-                # Indented top-level mapping: fall back to full YAML loader.
+            if not saw_first_content or not _indented_line_safe(line):
+                # Indented top-level mapping or multiline construct: fall back.
                 return None
             continue
         saw_first_content = True
@@ -107,11 +166,14 @@ def _fast_header(path: Path, stat_result: os.stat_result | None = None) -> dict[
         if not _PLAIN_KEY_RE.fullmatch(key):
             # Quoted or complex top-level key: fall back to full YAML loader.
             return None
+        val = line[colon + 1 :].strip()
+        if not _is_closed_single_line_value(val):
+            # Multiline quoted/block/flow value (even on an ignored field): fall back.
+            return None
         if key not in _FAST_HEADER_KEYS:
             continue
         if key in fields:
             return None
-        val = line[colon + 1 :].strip()
         indented_next = _has_indented_continuation(lines, idx)
         if key in _FALLBACK_IF_PRESENT_KEYS:
             if val in {"null", "~", "None", "{}", "[]"} and not indented_next:
