@@ -239,6 +239,30 @@ def first_cycle_pending(payload: dict[str, Any]) -> bool:
     )
 
 
+def matches_requested_profile(
+    status: dict[str, Any],
+    expected_binding: dict[str, str] | None,
+    expected_settings: dict[str, Any],
+    pid: int,
+    read_prepared_for_pid: Callable[[], dict[str, Any] | None],
+) -> bool:
+    """True when an observed lock-holding owner matches the requested profile/plan."""
+    if expected_binding is None:
+        return True
+    status_binding = status.get("profile_binding")
+    if status_binding is not None:
+        return bool(status_binding == expected_binding)
+    prepared = read_prepared_for_pid()
+    if prepared is None:
+        return False
+    generation = prepared.get("generation")
+    return bool(
+        isinstance(generation, dict)
+        and generation.get("pid") == pid
+        and prepared.get("settings") == expected_settings
+    )
+
+
 def write_cycle_failure(
     scope: str, expected_cycle_id: int, *, start_token: str | None = None,
 ) -> None:

@@ -399,3 +399,248 @@ def test_ensure_supervisor_bounds_prepared_rediscovery_during_readiness_polling(
     # 200 status ticks at 0.1s must trigger only a small bounded number of prepared scans
     # (1 initial + <=4 periodic at 5s intervals + 1 fresh validation on readiness acceptance).
     assert len(prepared_scans) <= 8
+
+
+def test_ensure_supervisor_grants_bounded_settle_grace_after_late_predecessor_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a predecessor holds the lock until t=54s and the new supervisor's cycle 1
+    fails transiently before cycle 4 succeeds at t=70.5s, ensure_supervisor must grant
+    the bounded post-acquisition settle grace instead of aborting mid-retry at t=60s."""
+    from agent_dispatch import __version__, companion, config, single_instance, source_start
+    from agent_dispatch import supervisor_source, supervisor_status_io
+
+    plan = _configured_plan(monkeypatch, tmp_path)
+    settings: dict[str, Any] = {"fixture": "settings"}
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    monkeypatch.setattr(config, "run_dir", lambda: tmp_path / "control")
+    monkeypatch.setattr(single_instance, "is_locked", lambda _: True)
+    monkeypatch.setattr(
+        supervisor_source, "read_prepared",
+        lambda _root, *_a, **_k: {"generation": {"pid": 701}, "settings": settings},
+    )
+    clock = [0.0]
+    monkeypatch.setattr(
+        single_instance, "read_holder_pid",
+        lambda _lock: 701 if clock[0] >= 54.0 else 700,
+    )
+    monkeypatch.setattr(
+        companion, "process_start_token",
+        lambda pid: "new-birth" if pid == 701 else "old-birth",
+    )
+    monkeypatch.setattr(
+        source_start, "time",
+        SimpleNamespace(
+            monotonic=lambda: clock[0],
+            sleep=lambda duration: clock.__setitem__(0, round(clock[0] + duration, 6)),
+        ),
+    )
+
+    def read_status(_path: Path) -> tuple[dict[str, Any], None]:
+        if clock[0] < 54.0:
+            return {
+                "generation": {"pid": 700, "start_token": "old-birth"},
+                "runtime_version": "0.1.0-old",
+                "cycle_state": "completed",
+            }, None
+        if clock[0] < 70.5:
+            return {
+                "generation": {"pid": 701, "start_token": "new-birth"},
+                "runtime_version": __version__,
+                "cycle_id": 2,
+                "cycle_started_at": 58.0,
+                "updated_at": None,
+                "cycle_state": "running",
+                "first_cycle_failed": True,
+            }, None
+        return {
+            "generation": {"pid": 701, "start_token": "new-birth"},
+            "runtime_version": __version__,
+            "cycle_id": 4,
+            "cycle_started_at": 70.0,
+            "updated_at": 70.5,
+            "cycle_state": "completed",
+            "first_cycle_failed": False,
+            "completed_cycle": {
+                "generation": {"pid": 701, "start_token": "new-birth"},
+                "runtime_version": __version__,
+                "cycle_id": 4,
+                "started_at": 70.0,
+                "completed_at": 70.5,
+            },
+        }, None
+
+    monkeypatch.setattr(supervisor_status_io, "read_status", read_status)
+    assert source_start.ensure_supervisor(tmp_path, plan=plan, pending_on_timeout=True) == {
+        "status": "ready", "pid": 701,
+    }
+    assert 70.5 <= clock[0] < 84.0
+
+
+def test_ensure_supervisor_fails_closed_after_post_handoff_settle_grace_expires(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Post-acquisition settle grace is one-time and strictly bounded: a permanently
+    failing new owner after a late handoff fails closed once the 30s grace expires."""
+    from agent_dispatch import __version__, companion, config, single_instance, source_start
+    from agent_dispatch import supervisor_source, supervisor_status_io
+
+    plan = _configured_plan(monkeypatch, tmp_path)
+    settings: dict[str, Any] = {"fixture": "settings"}
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    monkeypatch.setattr(config, "run_dir", lambda: tmp_path / "control")
+    monkeypatch.setattr(single_instance, "is_locked", lambda _: True)
+    monkeypatch.setattr(
+        supervisor_source, "read_prepared",
+        lambda _root, *_a, **_k: {"generation": {"pid": 701}, "settings": settings},
+    )
+    clock = [0.0]
+    monkeypatch.setattr(
+        single_instance, "read_holder_pid",
+        lambda _lock: 701 if clock[0] >= 54.0 else 700,
+    )
+    monkeypatch.setattr(
+        companion, "process_start_token",
+        lambda pid: "new-birth" if pid == 701 else "old-birth",
+    )
+    monkeypatch.setattr(
+        source_start, "time",
+        SimpleNamespace(
+            monotonic=lambda: clock[0],
+            sleep=lambda duration: clock.__setitem__(0, round(clock[0] + duration, 6)),
+        ),
+    )
+
+    def read_status(_path: Path) -> tuple[dict[str, Any], None]:
+        if clock[0] < 54.0:
+            return {
+                "generation": {"pid": 700, "start_token": "old-birth"},
+                "runtime_version": "0.1.0-old",
+                "cycle_state": "completed",
+            }, None
+        return {
+            "generation": {"pid": 701, "start_token": "new-birth"},
+            "runtime_version": __version__,
+            "cycle_id": 1,
+            "cycle_started_at": 54.0,
+            "updated_at": None,
+            "cycle_state": "failed",
+            "first_cycle_failed": True,
+        }, None
+
+    monkeypatch.setattr(supervisor_status_io, "read_status", read_status)
+    with pytest.raises(RuntimeError, match="first cycle failed before readiness was confirmed"):
+        source_start.ensure_supervisor(tmp_path, plan=plan, pending_on_timeout=True)
+    assert clock[0] == pytest.approx(84.0)
+
+
+def test_ensure_supervisor_preserves_settle_grace_across_same_version_profile_handoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """During a same-version primary-profile handoff, the predecessor on the old
+    profile must neither consume the settle grace nor trigger per-tick prepared
+    scans; the requested successor gets the 30s grace once it acquires the lock."""
+    import hashlib
+    from agent_dispatch import __version__, companion, config, single_instance, source_start
+    from agent_dispatch import supervisor_source, supervisor_status_io
+
+    base_plan = _configured_plan(monkeypatch, tmp_path)
+    profile = tmp_path / "custom-supervisor.env"
+    profile_bytes = b"AGENT_DISPATCH_SUPERVISE_MODE=serve\n"
+    profile.write_bytes(profile_bytes)
+    profile_gen = hashlib.sha256(profile_bytes).hexdigest()
+
+    plan = source_start.SupervisorStartupPlan(
+        base_plan.root, base_plan.args, base_plan.machine, base_plan.env,
+        base_plan.scope, base_plan.argv, profile, profile_gen, {},
+    )
+    settings: dict[str, Any] = {"fixture": "settings"}
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    monkeypatch.setattr(config, "run_dir", lambda: tmp_path / "control")
+    monkeypatch.setattr(single_instance, "is_locked", lambda _: True)
+
+    from agent_dispatch.supervisor_profile import MasterProfile
+
+    new_binding = MasterProfile(
+        profile, profile_gen, list(plan.argv), source_primary=True, profile_values={},
+    ).preparation()
+    old_binding = {**new_binding, "generation": "0" * 64}
+
+    prepared_scans: list[tuple[float, int | None]] = []
+
+    def counting_read_prepared(
+        _root: Path, *_a: Any, pid: int | None = None, **_k: Any,
+    ) -> dict[str, Any] | None:
+        prepared_scans.append((clock[0], pid))
+        if pid == 700:
+            return None
+        return {"generation": {"pid": 702}, "settings": settings, "profile_binding": new_binding}
+
+    monkeypatch.setattr(supervisor_source, "read_prepared", counting_read_prepared)
+    clock = [0.0]
+    monkeypatch.setattr(
+        single_instance, "read_holder_pid",
+        lambda _lock: 702 if clock[0] >= 54.0 else 700,
+    )
+    monkeypatch.setattr(
+        companion, "process_start_token",
+        lambda pid: "new-birth" if pid == 702 else "old-birth",
+    )
+    monkeypatch.setattr(
+        source_start, "time",
+        SimpleNamespace(
+            monotonic=lambda: clock[0],
+            sleep=lambda duration: clock.__setitem__(0, round(clock[0] + duration, 6)),
+        ),
+    )
+
+    def read_status(_path: Path) -> tuple[dict[str, Any], None]:
+        if clock[0] < 54.0:
+            return {
+                "generation": {"pid": 700, "start_token": "old-birth"},
+                "runtime_version": __version__,
+                "profile_binding": old_binding,
+                "cycle_id": 1,
+                "cycle_started_at": 1.0,
+                "updated_at": None,
+                "cycle_state": "running",
+                "first_cycle_failed": False,
+            }, None
+        if clock[0] < 70.5:
+            return {
+                "generation": {"pid": 702, "start_token": "new-birth"},
+                "runtime_version": __version__,
+                "profile_binding": new_binding,
+                "cycle_id": 2,
+                "cycle_started_at": 58.0,
+                "updated_at": None,
+                "cycle_state": "running",
+                "first_cycle_failed": True,
+            }, None
+        return {
+            "generation": {"pid": 702, "start_token": "new-birth"},
+            "runtime_version": __version__,
+            "profile_binding": new_binding,
+            "cycle_id": 4,
+            "cycle_started_at": 70.0,
+            "updated_at": 70.5,
+            "cycle_state": "completed",
+            "first_cycle_failed": False,
+            "completed_cycle": {
+                "generation": {"pid": 702, "start_token": "new-birth"},
+                "runtime_version": __version__,
+                "cycle_id": 4,
+                "started_at": 70.0,
+                "completed_at": 70.5,
+            },
+        }, None
+
+    monkeypatch.setattr(supervisor_status_io, "read_status", read_status)
+    assert source_start.ensure_supervisor(tmp_path, plan=plan, pending_on_timeout=True) == {
+        "status": "ready", "pid": 702,
+    }
+    assert 70.5 <= clock[0] < 84.0
+    # 700+ ticks must not trigger per-tick read_prepared scans (initial + final acceptance only).
+    assert len(prepared_scans) <= 3
+
+
