@@ -211,3 +211,57 @@ def test_native_cache_enabled_fails_closed_on_malformed_value_and_stat_error(
     assert cache_mod.cache_enabled_state() is None
     assert service_cache_mod.invalidate_entry(dummy_persistent, "db.kdbx", "entry", None) is False
     assert service_cache_store_mod.revoke_records(dummy_persistent, service_cache_store_mod.PREFIX) is False
+
+
+def test_unavailable_config_blocks_warmed_read_and_inner_invalidate_and_disabled_revokes_existing_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import threading
+
+    monkeypatch.delenv(cache_mod.CACHE_ENABLE_ENV, raising=False)
+    monkeypatch.delenv(cache_mod.CACHE_DIR_ENV, raising=False)
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"cache_enabled": True}), encoding="utf-8")
+    monkeypatch.setenv("AGENT_VAULT_CONFIG", str(cfg))
+    monkeypatch.setattr(config_mod, "_NATIVE_CACHE_ENABLED_SNAPSHOT", None)
+
+    kpdb = str(tmp_path / "vault.kdbx")
+    persistent = cache_mod.PersistentCache(base_dir=tmp_path / "cache")
+    store = service_cache_store_mod.ServiceCacheStore(persistent, kpdb, "Aperture")
+    assert store.put("Aperture/Secret", "password", "v1", 1, canonical=True) == 1
+    assert store.record("Aperture/Secret", "password", canonical=True) is not None
+
+    # 1. Warmed memory read must raise ServiceCacheUnavailable (never return stale value)
+    #    when native config is unavailable.
+    cfg.write_text("{broken-json", encoding="utf-8")
+    monkeypatch.setattr(config_mod, "_NATIVE_CACHE_ENABLED_SNAPSHOT", None)
+    fake_service = cast(
+        Any,
+        SimpleNamespace(
+            _credential_lock=threading.Lock(),
+            _request_ctx=SimpleNamespace(cache_warning=None, group="Aperture"),
+            cache={(kpdb, "Aperture/Secret", "password"): "stale-warm"},
+            _credential_generations={},
+        ),
+    )
+    with pytest.raises(service_cache_mod.ServiceCacheUnavailable):
+        service_cache_mod.read(fake_service, persistent, kpdb, "Aperture/Secret", "password", "Aperture", False)
+
+    # 2. Inner ServiceCacheStore.invalidate() also fails closed if config becomes unavailable
+    #    after an earlier check.
+    assert store.invalidate("Aperture/Secret", "password", canonical=True) is False
+
+    # 3. Explicitly disabling cache_enabled still revokes existing persisted records so
+    #    re-enabling later cannot resurrect removed/locked credentials.
+    cfg.write_text(json.dumps({"cache_enabled": False, "step": 1}), encoding="utf-8")
+    assert cache_mod.cache_enabled_state() is False
+    assert service_cache_mod.invalidate_entry(persistent, kpdb, "Aperture/Secret", "Aperture", "password") is True
+    cfg.write_text(json.dumps({"cache_enabled": True, "step": 2}), encoding="utf-8")
+    assert store.record("Aperture/Secret", "password", canonical=True) is None
+
+    # Same for bulk lock revocation across disable -> lock -> re-enable.
+    assert store.put("Aperture/Secret2", "password", "v2", 2, canonical=True) == 2
+    cfg.write_text(json.dumps({"cache_enabled": False, "step": 3}), encoding="utf-8")
+    assert service_cache_store_mod.revoke_records(persistent, service_cache_store_mod.PREFIX) is True
+    cfg.write_text(json.dumps({"cache_enabled": True, "step": 4}), encoding="utf-8")
+    assert store.record("Aperture/Secret2", "password", canonical=True) is None

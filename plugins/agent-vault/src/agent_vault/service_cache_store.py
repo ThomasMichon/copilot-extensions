@@ -47,8 +47,14 @@ def _records(store: dict[str, Any]) -> dict[str, Any]:
     return records
 
 
-def _available(persistent: PersistentCache) -> None:
-    if not persistent.enabled:
+def _has_persisted_cache(persistent: PersistentCache) -> bool:
+    cache_file = getattr(persistent, "_cache_file", None)
+    return isinstance(cache_file, Path) and cache_file.exists()
+
+
+def _available(persistent: PersistentCache, *, allow_disabled: bool = False) -> None:
+    ok = persistent._crypto_available() if allow_disabled else persistent.enabled
+    if not ok:
         raise CacheProtectionError("Configured cache protection is unavailable")
 
 
@@ -237,14 +243,17 @@ class ServiceCacheStore:
         self, entry: str, field: str | None = None, *, legacy: bool = False,
         canonical: bool = False,
     ) -> bool:
-        if not cache_enabled():
+        state = cache_enabled_state()
+        if state is None:
+            return False
+        if state is False and not _has_persisted_cache(self.persistent):
             return True
         try:
             entry = config.normalize_entry(entry, "" if canonical else self.group)
             field = canonical_field(field) if field is not None else None
             with service_cache_epochs.guard(self.persistent):
                 service_cache_epochs.revoke(self.persistent._root_dir, self.database, entry, field)
-                _available(self.persistent)
+                _available(self.persistent, allow_disabled=(state is False))
                 store = self.persistent._read_store(readonly=True, strict=True)
                 records = _records(store)
                 changed = self._discard(records, entry, field)
@@ -278,14 +287,14 @@ class ServiceCacheStore:
 
 def revoke_records(persistent: PersistentCache, prefix: str) -> bool:
     state = cache_enabled_state()
-    if state is False:
-        return True
     if state is None:
         return False
+    if state is False and not _has_persisted_cache(persistent):
+        return True
     try:
         with service_cache_epochs.guard(persistent):
             service_cache_epochs.revoke(persistent._root_dir, None if prefix == PREFIX else prefix)
-            _available(persistent)
+            _available(persistent, allow_disabled=(state is False))
             store = persistent._read_store(readonly=True, strict=True)
             records = _records(store)
             for key in list(records):

@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Callable, Iterator
+from pathlib import Path
 import time
 from typing import TYPE_CHECKING, Any, cast
 
 from . import config
-from .cache import PersistentCache, cache_enabled, cache_enabled_state, get_cache as _raw_get_cache
+from .cache import PersistentCache, cache_enabled_state, get_cache as _raw_get_cache
 from .credential_fields import canonical_field
 from .service_cache_store import (
     PREFIX as PREFIX, RevocationChanged, ServiceCacheStore, binding_for as binding_for,
@@ -69,7 +70,10 @@ def custody(
 @contextlib.contextmanager
 def backend_custody(persistent: PersistentCache, kpdb: str | None) -> Iterator[None]:
     with contextlib.ExitStack() as stack:
-        if cache_enabled() and kpdb:
+        state = cache_enabled_state()
+        if state is None and kpdb:
+            raise ServiceCacheUnavailable(UNAVAILABLE)
+        if state is True and kpdb:
             try:
                 stack.enter_context(service_cache_epochs.backend_guard(persistent, database_binding(kpdb)))
             except (OSError, RuntimeError, ValueError, ImportError) as exc:
@@ -90,7 +94,10 @@ def read(
         entry = config.normalize_entry(entry, group)
         field = canonical_field(field)
         key = (kpdb, entry, field)
-        selected = ServiceCacheStore(persistent, kpdb, group) if kpdb and cache_enabled() else None
+        state = cache_enabled_state()
+        if state is None and kpdb:
+            raise ServiceCacheUnavailable(UNAVAILABLE)
+        selected = ServiceCacheStore(persistent, kpdb, group) if kpdb and state is True else None
         service._request_ctx.cache_warning = None
         binding = binding_for(kpdb, selected.group, entry, field) if selected is not None else ""
         if selected is not None:
@@ -162,10 +169,11 @@ def invalidate_entry(
     field: str | None = None, *, legacy: bool = True,
 ) -> bool:
     state = cache_enabled_state()
-    if state is False:
-        return True
     if state is None:
         return False
+    cache_file = getattr(persistent, "_cache_file", None)
+    if state is False and not (isinstance(cache_file, Path) and cache_file.exists()):
+        return True
     return ServiceCacheStore(persistent, kpdb, group).invalidate(
         entry, field, legacy=legacy, canonical=True,
     )
