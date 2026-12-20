@@ -12,7 +12,8 @@ import pytest
 from agent_worktrees import __main__ as main_mod
 from agent_worktrees import config as cfg
 from agent_worktrees import (
-    embody_completion, launch_seed_clear, launch_seed_state as state, output, tracking,
+    embody_completion, launch_seed_clear, launch_seed_state as state,
+    locks, output, status_monitor_runtime, tracking, tracking_write,
 )
 
 
@@ -38,9 +39,7 @@ def _make_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wt_id: str = "
     )
     monkeypatch.setattr(cfg, "tracking_dir", lambda *a, **k: tracking_dir)
     monkeypatch.setattr(cfg, "project_name", lambda *a, **k: "demo")
-    monkeypatch.setattr(
-        state.status_monitor_runtime, "_status_monitor_enabled", lambda: False,
-    )
+    monkeypatch.setattr(status_monitor_runtime, "_status_monitor_enabled", lambda: False)
     return tracking.create_new_record(
         wt_id, f"worktree/{wt_id}", str(checkout), "demo", "test", "windows", tracking_dir,
     ).yaml_path
@@ -158,3 +157,82 @@ def test_launch_seed_clear_guards_unclaimed_seed_unless_opted_in_and_cli_parses(
     cleared: dict[str, Any] = json.loads(buf.getvalue())
     assert cleared["ok"] is True and cleared["cleared"] is True and cleared["handoff_id"] is None
     assert state.peek(path) is None
+
+
+def test_launch_seed_clear_dry_run_is_read_only_and_creates_no_lock_sidecar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = _make_record(tmp_path, monkeypatch, wt_id="wt-preview")
+    staged = state.stage(path, kind="new", text="stale preview seed")
+    assert staged is not None
+    receipt = state.take(path, seed_id=staged.seed_id, kind="new")
+    handoff_id = str(receipt["seed"]["handoff_id"])
+    lock_sidecar = path.with_suffix(".yaml.lock")
+    lock_sidecar.unlink(missing_ok=True)
+
+    parser = main_mod.build_parser()
+    parsed = parser.parse_args([
+        "launch-seed-clear", "--worktree-id", "wt-preview", "-n", "--json",
+    ])
+    assert parsed.dry_run is True
+    with output.capture_json_output() as buf:
+        rc = launch_seed_clear.clear_launch_seed(parsed)
+    assert rc == 0
+    preview: dict[str, Any] = json.loads(buf.getvalue())
+    assert preview == {
+        "version": 1,
+        "ok": True,
+        "dry_run": True,
+        "worktree_id": "wt-preview",
+        "would_clear": True,
+        "seed_id": staged.seed_id,
+        "kind": "new",
+        "handoff_id": handoff_id,
+    }
+    assert state.state_path(path).is_file()
+    assert not lock_sidecar.exists()
+
+
+def test_launch_seed_clear_refuses_concurrent_replacement_under_lock_and_legacy_v5_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = _make_record(tmp_path, monkeypatch, wt_id="wt-race")
+    old = state.stage(path, kind="new", text="old seed")
+    assert old is not None
+    state.take(path, seed_id=old.seed_id, kind="new")
+
+    real_remove = state.remove
+
+    def replace_before_remove(yaml_path: Path, **kwargs: Any) -> dict[str, Any]:
+        # Simulate another writer replacing the seed between peek() and locked remove().
+        real_remove(yaml_path, remove_record=False)
+        state.stage(yaml_path, kind="new", text="concurrent fresh unclaimed seed")
+        return real_remove(yaml_path, **kwargs)
+
+    monkeypatch.setattr(state, "remove", replace_before_remove)
+    with output.capture_json_output() as buf:
+        rc = launch_seed_clear.clear_launch_seed(argparse.Namespace(
+            worktree_id="wt-race", handoff_id=None, include_unclaimed=False, dry_run=False, json=True,
+        ))
+    assert rc == 3
+    err: dict[str, Any] = json.loads(buf.getvalue())
+    assert "no unconfirmed handoff_id" in err["error"]
+    surviving = state.peek(path)
+    assert surviving is not None and surviving.text == "concurrent fresh unclaimed seed"
+
+    # Guarded v6 removal must never dial an unaware v5 resident daemon.
+    monkeypatch.setattr(state, "remove", real_remove)
+    v5_monitor = {
+        "tracking_write_endpoint": "127.0.0.1:49152",
+        "tracking_write_token": "fixture-token",
+        "tracking_write_verbs": ["launch_seed_remove"],
+        "tracking_write_verb_versions": {"launch_seed_remove": 5},
+    }
+    monkeypatch.setattr(locks, "read_lock", lambda *a: v5_monitor)
+    monkeypatch.setattr(
+        tracking_write, "_send_tracking_write_request",
+        lambda *a, **k: pytest.fail("guarded v6 remove reached an unaware v5 daemon"),
+    )
+    with pytest.raises(ValueError, match="requires verb version 6"):
+        state.remove(path, remove_record=False, require_handoff=True)
+

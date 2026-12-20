@@ -29,6 +29,10 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
         "--include-unclaimed", action="store_true",
         help="Also allow clearing a staged seed that has no handoff_id yet",
     )
+    p.add_argument(
+        "-n", "--dry-run", action="store_true",
+        help="Read-only preview without modifying launch-seed state or creating lock sidecars",
+    )
     p.add_argument("--json", action="store_true", help="JSON output")
 
 
@@ -37,6 +41,7 @@ def clear_launch_seed(args: argparse.Namespace) -> int:
     as_json = bool(getattr(args, "json", False))
     expected_handoff_id: str | None = getattr(args, "handoff_id", None)
     include_unclaimed = bool(getattr(args, "include_unclaimed", False))
+    dry_run = bool(getattr(args, "dry_run", False))
     try:
         wt_id = worktree_identity._resolve_worktree_id(str(args.worktree_id))
         yaml_path = cfg.tracking_dir() / f"{wt_id}.yaml"
@@ -45,7 +50,7 @@ def clear_launch_seed(args: argparse.Namespace) -> int:
     if not yaml_path.is_file():
         return _emit_error(f"Worktree not found: {wt_id}", as_json=as_json, exit_code=1)
     try:
-        current = launch_seed_state.peek(yaml_path)
+        current = launch_seed_state.peek(yaml_path, read_only=dry_run)
     except (OSError, ValueError) as exc:
         return _emit_error(
             f"Could not inspect launch-seed state for {wt_id}: {exc}",
@@ -60,7 +65,7 @@ def clear_launch_seed(args: argparse.Namespace) -> int:
         payload = {
             "ok": True,
             "worktree_id": wt_id,
-            "cleared": False,
+            **({"dry_run": True, "would_clear": False} if dry_run else {"cleared": False}),
             "reason": "no-pending-seed",
         }
         if as_json:
@@ -80,8 +85,32 @@ def clear_launch_seed(args: argparse.Namespace) -> int:
             f"--handoff-id ({expected_handoff_id!r}) for {wt_id}.",
             as_json=as_json, exit_code=3,
         )
+    if dry_run:
+        preview = {
+            "ok": True,
+            "dry_run": True,
+            "worktree_id": wt_id,
+            "would_clear": True,
+            "seed_id": current.seed_id,
+            "kind": current.kind,
+            "handoff_id": current.handoff_id,
+        }
+        if as_json:
+            output._json_output(preview)
+        else:
+            print(
+                f"[dry-run] Would clear launch-seed state for {wt_id} "
+                f"(seed_id={current.seed_id}, kind={current.kind}, handoff_id={current.handoff_id})."
+            )
+        return 0
     try:
-        launch_seed_state.remove(yaml_path, remove_record=False)
+        removed = launch_seed_state.remove(
+            yaml_path,
+            remove_record=False,
+            expected_seed_id=current.seed_id,
+            expected_handoff_id=expected_handoff_id if expected_handoff_id is not None else current.handoff_id,
+            require_handoff=not include_unclaimed,
+        )
     except (
         ValueError, OSError, TimeoutError,
         tracking_write.AmbiguousWriteOutcome, tracking_write.ResidentRecoveryHeld,
@@ -93,16 +122,16 @@ def clear_launch_seed(args: argparse.Namespace) -> int:
     result = {
         "ok": True,
         "worktree_id": wt_id,
-        "cleared": True,
-        "seed_id": current.seed_id,
-        "kind": current.kind,
-        "handoff_id": current.handoff_id,
+        "cleared": bool(removed.get("removed")),
+        "seed_id": removed.get("seed_id", current.seed_id),
+        "kind": removed.get("kind", current.kind),
+        "handoff_id": removed.get("handoff_id", current.handoff_id),
     }
     if as_json:
         output._json_output(result)
     else:
         print(
             f"Cleared launch-seed state for {wt_id} "
-            f"(seed_id={current.seed_id}, kind={current.kind}, handoff_id={current.handoff_id})."
+            f"(seed_id={result['seed_id']}, kind={result['kind']}, handoff_id={result['handoff_id']})."
         )
     return 0
