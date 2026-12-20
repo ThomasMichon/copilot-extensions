@@ -167,7 +167,7 @@ def test_launch_seed_clear_dry_run_is_read_only_and_creates_no_lock_sidecar(
     assert staged is not None
     receipt = state.take(path, seed_id=staged.seed_id, kind="new")
     handoff_id = str(receipt["seed"]["handoff_id"])
-    lock_sidecar = path.with_suffix(".yaml.lock")
+    lock_sidecar = path.with_suffix(".lock")
     lock_sidecar.unlink(missing_ok=True)
 
     parser = main_mod.build_parser()
@@ -193,7 +193,7 @@ def test_launch_seed_clear_dry_run_is_read_only_and_creates_no_lock_sidecar(
     assert not lock_sidecar.exists()
 
 
-def test_launch_seed_clear_refuses_concurrent_replacement_under_lock_and_legacy_v5_daemon(
+def test_launch_seed_clear_refuses_concurrent_replacement_over_real_daemon_and_legacy_daemon(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     path = _make_record(tmp_path, monkeypatch, wt_id="wt-race")
@@ -201,38 +201,95 @@ def test_launch_seed_clear_refuses_concurrent_replacement_under_lock_and_legacy_
     assert old is not None
     state.take(path, seed_id=old.seed_id, kind="new")
 
-    real_remove = state.remove
+    server = tracking_write.start_server(tracking_write.compute)
+    server.start()
+    endpoint = tracking_write.rendezvous_fields(server)
+    monkeypatch.setattr(locks, "read_lock", lambda *a: endpoint)
+    monkeypatch.setattr(tracking_write, "run_direct", lambda *a, **k: pytest.fail("daemon required"))
+    try:
+        assert endpoint["tracking_write_verb_versions"]["launch_seed_remove"] == 5
+        assert "launch_seed_clear" in endpoint["tracking_write_verbs"]
 
-    def replace_before_remove(yaml_path: Path, **kwargs: Any) -> dict[str, Any]:
-        # Simulate another writer replacing the seed between peek() and locked remove().
-        real_remove(yaml_path, remove_record=False)
-        state.stage(yaml_path, kind="new", text="concurrent fresh unclaimed seed")
-        return real_remove(yaml_path, **kwargs)
+        real_clear = state.clear
 
-    monkeypatch.setattr(state, "remove", replace_before_remove)
-    with output.capture_json_output() as buf:
-        rc = launch_seed_clear.clear_launch_seed(argparse.Namespace(
-            worktree_id="wt-race", handoff_id=None, include_unclaimed=False, dry_run=False, json=True,
-        ))
-    assert rc == 3
-    err: dict[str, Any] = json.loads(buf.getvalue())
-    assert "no unconfirmed handoff_id" in err["error"]
-    surviving = state.peek(path)
-    assert surviving is not None and surviving.text == "concurrent fresh unclaimed seed"
+        def replace_before_clear(yaml_path: Path, **kwargs: Any) -> dict[str, Any]:
+            # Simulate another writer replacing the seed between peek() and locked daemon clear().
+            state.remove(yaml_path, remove_record=False)
+            state.stage(yaml_path, kind="new", text="concurrent fresh unclaimed seed")
+            return real_clear(yaml_path, **kwargs)
 
-    # Guarded v6 removal must never dial an unaware v5 resident daemon.
-    monkeypatch.setattr(state, "remove", real_remove)
-    v5_monitor = {
+        monkeypatch.setattr(state, "clear", replace_before_clear)
+        with output.capture_json_output() as buf:
+            rc = launch_seed_clear.clear_launch_seed(argparse.Namespace(
+                worktree_id="wt-race", handoff_id=None, include_unclaimed=False, dry_run=False, json=True,
+            ))
+        assert rc == 3
+        err: dict[str, Any] = json.loads(buf.getvalue())
+        assert "no unconfirmed handoff_id" in err["error"]
+        surviving = state.peek(path)
+        assert surviving is not None and surviving.text == "concurrent fresh unclaimed seed"
+    finally:
+        server.close()
+
+    # Guarded clear must never dial an older live daemon that lacks launch_seed_clear.
+    monkeypatch.setattr(state, "clear", real_clear)
+    legacy_monitor = {
         "tracking_write_endpoint": "127.0.0.1:49152",
         "tracking_write_token": "fixture-token",
         "tracking_write_verbs": ["launch_seed_remove"],
         "tracking_write_verb_versions": {"launch_seed_remove": 5},
     }
-    monkeypatch.setattr(locks, "read_lock", lambda *a: v5_monitor)
+    monkeypatch.setattr(locks, "read_lock", lambda *a: legacy_monitor)
     monkeypatch.setattr(
         tracking_write, "_send_tracking_write_request",
-        lambda *a, **k: pytest.fail("guarded v6 remove reached an unaware v5 daemon"),
+        lambda *a, **k: pytest.fail("launch_seed_clear reached an incompatible legacy daemon"),
     )
-    with pytest.raises(ValueError, match="requires verb version 6"):
-        state.remove(path, remove_record=False, require_handoff=True)
+    with pytest.raises(ValueError, match="launch_seed_clear requires verb version 1"):
+        state.clear(path, require_handoff=True)
+
+
+def test_unseeded_embody_completion_skips_claim_while_new_launch_holds_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from agent_worktrees import launch_admission, profile_assignment
+
+    path = _make_record(tmp_path, monkeypatch, wt_id="wt-admit")
+    staged = state.stage(path, kind="new", text="retained stale seed")
+    assert staged is not None
+    state.take(path, seed_id=staged.seed_id, kind="new")
+    record = tracking.load_record(path)
+    assert state.creation_text(path, record) is None
+
+    # Hold launch admission as the newly spawned admission-only launcher does while
+    # Copilot is starting; complete_launch must succeed (exit 0) without failing on claim.
+    with launch_admission.guard(path), output.capture_json_output() as buf:
+        rc = embody_completion.complete_launch(
+            argparse.Namespace(fresh=True, verify_timeout=0.0, seed_ready_timeout=1.0),
+            wt_id="wt-admit",
+            work_dir=record.worktree_path,
+            record=record,
+            acquisition=None,
+            deferred={},
+            explicit_seed=False,
+            seed=None,
+            prepared_context=None,
+            resume_target=None,
+            driver=None,
+            selection=profile_assignment.LaunchProfileSelection(profile=None),
+            result={"ok": True, "created": True, "session": "wt-wt-admit", "new_pane": "%1"},
+            cfg=cfg,
+            sessions=SimpleNamespace(mux_session_name=lambda wid: f"wt-{wid}"),
+            output=output,
+            launch_seed_state=state,
+            tracking_write=tracking_write,
+            profile_assignment=profile_assignment,
+            clock=SimpleNamespace(),
+            native_seed_id=None,
+        )
+    assert rc == 0
+    payload: dict[str, Any] = json.loads(buf.getvalue())
+    assert payload["ok"] is True and payload["created"] is True and payload["seeded"] is False
+    retained = state.peek(path, read_only=True)
+    assert retained is not None and retained.seed_id == staged.seed_id and retained.handoff_id is not None
 

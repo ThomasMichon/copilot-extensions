@@ -104,9 +104,8 @@ def clear_launch_seed(args: argparse.Namespace) -> int:
             )
         return 0
     try:
-        removed = launch_seed_state.remove(
+        cleared = launch_seed_state.clear(
             yaml_path,
-            remove_record=False,
             expected_seed_id=current.seed_id,
             expected_handoff_id=expected_handoff_id if expected_handoff_id is not None else current.handoff_id,
             require_handoff=not include_unclaimed,
@@ -122,10 +121,10 @@ def clear_launch_seed(args: argparse.Namespace) -> int:
     result = {
         "ok": True,
         "worktree_id": wt_id,
-        "cleared": bool(removed.get("removed")),
-        "seed_id": removed.get("seed_id", current.seed_id),
-        "kind": removed.get("kind", current.kind),
-        "handoff_id": removed.get("handoff_id", current.handoff_id),
+        "cleared": bool(cleared.get("cleared")),
+        "seed_id": cleared.get("seed_id", current.seed_id),
+        "kind": cleared.get("kind", current.kind),
+        "handoff_id": cleared.get("handoff_id", current.handoff_id),
     }
     if as_json:
         output._json_output(result)
