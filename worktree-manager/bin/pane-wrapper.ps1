@@ -435,16 +435,34 @@ function Add-AwNativePromptArguments {
         }
     }
     $start = 0
-    for ($i = 1; $i -lt $result.Count; $i++) {
-        $fileName = [IO.Path]::GetFileName($result[$i])
-        if (
-            [string]::Equals($result[$i - 1], '-File', [StringComparison]::OrdinalIgnoreCase) -and
-            [string]::Equals($fileName, 'launch-command.ps1', [StringComparison]::OrdinalIgnoreCase)
-        ) {
-            $delim = $i + 1
-            if ($delim -lt $result.Count -and $result[$delim] -ceq '--recovery') { $delim++ }
-            if ($delim -lt $result.Count -and $result[$delim] -ceq '--') { $start = $delim + 1 }
+    while ($start -lt $result.Count) {
+        $hostStem = [IO.Path]::GetFileNameWithoutExtension($result[$start])
+        if (-not (
+            [string]::Equals($hostStem, 'pwsh', [StringComparison]::OrdinalIgnoreCase) -or
+            [string]::Equals($hostStem, 'powershell', [StringComparison]::OrdinalIgnoreCase)
+        )) { break }
+        $fileIdx = -1
+        for ($j = $start + 1; $j -lt ($result.Count - 1); $j++) {
+            if ([string]::Equals($result[$j], '-File', [StringComparison]::OrdinalIgnoreCase)) {
+                $fileIdx = $j + 1
+                break
+            }
+            if (
+                [string]::Equals($result[$j], '-Command', [StringComparison]::OrdinalIgnoreCase) -or
+                [string]::Equals($result[$j], '-c', [StringComparison]::OrdinalIgnoreCase)
+            ) { break }
         }
+        if (
+            $fileIdx -lt 0 -or
+            -not [string]::Equals([IO.Path]::GetFileName($result[$fileIdx]), 'launch-command.ps1', [StringComparison]::OrdinalIgnoreCase)
+        ) { break }
+        $next = $fileIdx + 1
+        if ($next -lt $result.Count -and $result[$next] -ceq '--recovery') { $next++ }
+        if ($next -lt $result.Count -and $result[$next] -ceq '--') {
+            $start = $next + 1
+            continue
+        }
+        break
     }
     if (
         $start -lt $result.Count -and

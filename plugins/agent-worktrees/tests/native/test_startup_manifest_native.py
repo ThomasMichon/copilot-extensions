@@ -151,6 +151,44 @@ def test_pane_appended_prompt_merges_into_real_default_setup_native_envelope(
     assert not result.stderr
 
 
+def test_pane_appended_prompt_inserts_before_literal_terminator_for_nested_launch_command_copilot(
+    startup: StartupFixture,
+) -> None:
+    record, runtime, prepared = startup
+    copilot = runtime.with_name("copilot.ps1")
+    copilot.write_text(
+        "[Console]::WriteLine((ConvertTo-Json -Depth 4 -Compress -InputObject @($args)))\n"
+        "exit 8\n",
+        encoding="utf-8",
+    )
+    pwsh = _pwsh()
+    wrapper = prepared.directory / "launch-command.ps1"
+    manifest = prepared.directory / "nested-copilot.json"
+    manifest.write_text(
+        json.dumps({
+            "version": 1,
+            "wrapper": str(wrapper),
+            "argv": [
+                "--", pwsh, "-NoProfile", "-NoLogo", "-File", str(wrapper),
+                "--", str(copilot), "--allow-all", "--", "tail",
+            ],
+        }),
+        encoding="utf-8",
+    )
+    prompt = "two words; 'quote' $literal"
+    result = run(
+        [pwsh, "-NoProfile", "-NoLogo", "-File", str(wrapper),
+         "--startup-manifest", str(manifest), "--interactive", prompt],
+        record, runtime,
+    )
+    assert result.returncode == 8, result.stdout + result.stderr
+    assert json.loads(result.stdout.splitlines()[-1]) == [
+        "--allow-all", "--interactive", prompt, "--", "tail",
+    ]
+    assert not manifest.exists()
+    assert not result.stderr
+
+
 def test_non_inert_inner_host_options_keep_original_spawn_semantics(startup: StartupFixture) -> None:
     record, runtime, prepared = startup
     prepared.wrapper.write_text(

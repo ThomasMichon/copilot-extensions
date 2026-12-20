@@ -174,6 +174,35 @@ if ($args.Count -ge 1 -and $args[0] -eq '--startup-manifest') {
                 $start = 0
                 if ($unpacked.Count -gt $start -and $unpacked[$start] -ceq '--recovery') { $start++ }
                 if ($unpacked.Count -gt $start -and $unpacked[$start] -ceq '--') { $start++ }
+                while ($start -lt $unpacked.Count) {
+                    $hostStem = [IO.Path]::GetFileNameWithoutExtension($unpacked[$start])
+                    if (-not (
+                        [string]::Equals($hostStem, 'pwsh', [StringComparison]::OrdinalIgnoreCase) -or
+                        [string]::Equals($hostStem, 'powershell', [StringComparison]::OrdinalIgnoreCase)
+                    )) { break }
+                    $fileIdx = -1
+                    for ($j = $start + 1; $j -lt ($unpacked.Count - 1); $j++) {
+                        if ([string]::Equals($unpacked[$j], '-File', [StringComparison]::OrdinalIgnoreCase)) {
+                            $fileIdx = $j + 1
+                            break
+                        }
+                        if (
+                            [string]::Equals($unpacked[$j], '-Command', [StringComparison]::OrdinalIgnoreCase) -or
+                            [string]::Equals($unpacked[$j], '-c', [StringComparison]::OrdinalIgnoreCase)
+                        ) { break }
+                    }
+                    if (
+                        $fileIdx -lt 0 -or
+                        -not [string]::Equals([IO.Path]::GetFileName($unpacked[$fileIdx]), 'launch-command.ps1', [StringComparison]::OrdinalIgnoreCase)
+                    ) { break }
+                    $next = $fileIdx + 1
+                    if ($next -lt $unpacked.Count -and $unpacked[$next] -ceq '--recovery') { $next++ }
+                    if ($next -lt $unpacked.Count -and $unpacked[$next] -ceq '--') {
+                        $start = $next + 1
+                        continue
+                    }
+                    break
+                }
                 if (
                     $start -lt $unpacked.Count -and
                     [string]::Equals([IO.Path]::GetFileNameWithoutExtension($unpacked[$start]), 'copilot', [StringComparison]::OrdinalIgnoreCase)
