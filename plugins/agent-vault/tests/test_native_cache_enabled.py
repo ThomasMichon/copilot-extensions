@@ -45,3 +45,38 @@ def test_cache_enabled_validation_is_native_only_strict_bool() -> None:
 
     with pytest.raises(RuntimeError, match="only allowed in native global"):
         config_mod._validate_config_data({"cache_enabled": True}, "repo", allow_native_only=False)
+
+
+def test_native_cache_enabled_reuses_stat_snapshot_and_observes_updates(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.delenv(cache_mod.CACHE_ENABLE_ENV, raising=False)
+    monkeypatch.delenv(cache_mod.CACHE_DIR_ENV, raising=False)
+    cfg = tmp_path / "config.json"
+    cfg.write_text(json.dumps({"cache_enabled": True}), encoding="utf-8")
+    monkeypatch.setenv("AGENT_VAULT_CONFIG", str(cfg))
+    monkeypatch.setattr(config_mod, "_NATIVE_CACHE_ENABLED_SNAPSHOT", None)
+
+    reads = 0
+    real_load = config_mod.load_global_config
+
+    def counted_load(*, strict: bool = False) -> dict[str, object]:
+        nonlocal reads
+        reads += 1
+        return real_load(strict=strict)
+
+    monkeypatch.setattr(config_mod, "load_global_config", counted_load)
+
+    for _ in range(5):
+        assert cache_mod.cache_enabled() is True
+    assert reads == 1
+
+    # Updating the file invalidates the stat snapshot and is observed immediately.
+    cfg.write_text(json.dumps({"cache_enabled": False, "note": "updated"}), encoding="utf-8")
+    assert cache_mod.cache_enabled() is False
+    assert reads == 2
+
+    # Removing the file resets to disabled without rereading.
+    cfg.unlink()
+    assert cache_mod.cache_enabled() is False
+    assert reads == 2

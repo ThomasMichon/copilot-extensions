@@ -251,9 +251,28 @@ def load_global_config(*, strict: bool = False) -> dict[str, Any]:
     return data
 
 
+_NATIVE_CACHE_ENABLED_SNAPSHOT: tuple[Path, tuple[int, int] | None, bool] | None = None
+
+
 def native_cache_enabled() -> bool:
-    """Return True when native global configuration enables the persistent cache."""
-    return load_global_config().get("cache_enabled") is True
+    """Return True when native global configuration enables the persistent cache.
+
+    Reuses a path + stat-keyed snapshot so repeated checks avoid re-reading and
+    re-parsing ``config.json`` unless the file changes, appears, or disappears.
+    """
+    global _NATIVE_CACHE_ENABLED_SNAPSHOT
+    path = _global_config_path()
+    try:
+        st = path.stat()
+        sig: tuple[int, int] | None = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        sig = None
+    cached = _NATIVE_CACHE_ENABLED_SNAPSHOT
+    if cached is not None and cached[0] == path and cached[1] == sig:
+        return cached[2]
+    enabled = (load_global_config().get("cache_enabled") is True) if sig is not None else False
+    _NATIVE_CACHE_ENABLED_SNAPSHOT = (path, sig, enabled)
+    return enabled
 
 
 def save_global_config(data: dict[str, Any]) -> None:

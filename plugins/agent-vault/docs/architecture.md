@@ -212,7 +212,7 @@ in `config.py`; the service retains its compatibility alias.
 
 ## Persistent cache and KEK storage
 
-The persistent cache (`src/agent_vault/cache.py`) is off unless `AGENT_VAULT_CACHE` is truthy or `AGENT_VAULT_CACHE_DIR` is set. When enabled and its encryption backend is available, `agent-vault get` checks the encrypted file cache before contacting the daemon, unless `--refresh` is used. `--cache-only` never contacts the service. Cache commands are `cache-populate`, `cache-status`, `cache-clear`, and `cache-verify` (which exits `2` when required entries are missing).
+The persistent cache (`src/agent_vault/cache.py`) is off unless `AGENT_VAULT_CACHE` is truthy, `AGENT_VAULT_CACHE_DIR` is set, or the native global `config.json` sets `"cache_enabled": true` (an explicit `AGENT_VAULT_CACHE` env var still takes precedence, including `0`/`false` to disable; repository `.agent-vault.json` cannot enable on-disk caching). When enabled and its encryption backend is available, `agent-vault get` checks the encrypted file cache before contacting the daemon, unless `--refresh` is used. `--cache-only` never contacts the service. Cache commands are `cache-populate`, `cache-status`, `cache-clear`, and `cache-verify` (which exits `2` when required entries are missing).
 
 The cache file lives under the configured cache dir, defaulting to a `cache` directory beside the global config. Its Fernet key is wrapped with `src/agent_vault/kek.py`: DPAPI per-user on Windows, `0600` raw wrapping on POSIX. This is a convenience layer for locked unattended reads, not a substitute for host security and disk encryption.
 
