@@ -728,6 +728,8 @@ def resolve_repo_config(
         project_norm_api = proj_api
 
     checkout_norm_api = _validate_api_base(checkout_api) if checkout_api else ""
+    checkout_eff_api = checkout_norm_api or ("https://github.com" if checkout_proto == "github" else "")
+    project_eff_api = project_norm_api or ("https://github.com" if project_proto == "github" else "")
     checkout_matches_target = bool(
         checkout is not None
         and (not project or project_matches_repo)
@@ -737,20 +739,20 @@ def resolve_repo_config(
         and (project_proto is None or checkout_proto is None or checkout_proto == project_proto)
         and (
             not explicit_api
-            or not checkout_norm_api
-            or _api_bases_match(explicit_proto or checkout_proto, checkout_norm_api, explicit_api)
+            or not checkout_eff_api
+            or _api_bases_match(explicit_proto or checkout_proto, checkout_eff_api, explicit_api)
         )
         and (
-            not project_norm_api
-            or not checkout_norm_api
-            or _api_bases_match(project_proto or checkout_proto, checkout_norm_api, project_norm_api)
+            not project_eff_api
+            or not checkout_eff_api
+            or _api_bases_match(project_proto or checkout_proto, checkout_eff_api, project_eff_api)
         )
     )
     expected_proto = explicit_proto or project_proto or (
         checkout_proto if checkout_matches_target else None
     )
-    expected_api = explicit_api or project_norm_api or (
-        checkout_norm_api if checkout_matches_target else ""
+    expected_api = explicit_api or project_eff_api or (
+        checkout_eff_api if checkout_matches_target else ""
     )
     matched = _match_registered_repo(
         effective_repo,
@@ -797,6 +799,10 @@ def resolve_repo_config(
         _load_inrepo_config(inrepo_root, default_branch=hint_branch)
         if inrepo_root is not None else ({}, "")
     )
+    inrepo_remote = (
+        _read_git_origin_url(inrepo_root)
+        if inrepo_root is not None and inrepo_root.is_dir() else ""
+    )
 
     remote_for_inference = matched_remote or (
         checkout_remote if checkout_matches_target else ""
@@ -815,6 +821,7 @@ def resolve_repo_config(
         inferred_proto=inferred_proto,
         inferred_api=inferred_api,
         gitea_hosts=gitea_hosts,
+        inrepo_remote=inrepo_remote,
     )
 
     concrete_protocol = (

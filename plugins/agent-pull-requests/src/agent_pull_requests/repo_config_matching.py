@@ -17,15 +17,22 @@ _RELATED_CANDIDATES = (
 _ADO_ORG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 
 
+def _github_default_api(protocol: str | None, api_base: str) -> str:
+    """Normalize an implicit public GitHub endpoint to ``https://github.com`` for comparisons."""
+    if api_base:
+        return api_base
+    return "https://github.com" if protocol == "github" else ""
+
+
 def api_bases_match(protocol: str | None, left: str, right: str) -> bool:
     """Compare normalized API base URLs with provider-aware equivalence (GitHub/GHE & ADO org aliases)."""
     if left == right:
         return True
-    if protocol == "github" and left and right:
+    if protocol == "github":
         from .protocol_github import github_endpoints
 
         try:
-            # github_endpoints already normalizes scheme/host case while preserving case-sensitive paths.
+            # github_endpoints treats empty as https://api.github.com and preserves case-sensitive paths.
             return github_endpoints(left)[0] == github_endpoints(right)[0]
         except ValueError:
             return False
@@ -139,6 +146,23 @@ def merge_pr_section(
     return merged
 
 
+def _layer_endpoint(
+    pr_dict: dict[str, Any],
+    layer_r_proto: str | None,
+    layer_r_api: str,
+    *,
+    normalize_protocol: Callable[[object], Any],
+    validate_api_base: Callable[[str], str],
+) -> tuple[str | None, str]:
+    proto = normalize_protocol(pr_dict.get("provider")) or layer_r_proto
+    raw_api = str(pr_dict.get("api_base") or "").strip() or layer_r_api
+    try:
+        api = _effective_endpoint(proto, raw_api, validate_api_base)
+    except ValueError:
+        api = ""
+    return proto, api
+
+
 def layer_pr_sections(
     *,
     global_cfg: dict[str, Any],
@@ -150,12 +174,16 @@ def layer_pr_sections(
     inferred_proto: str | None,
     inferred_api: str,
     gitea_hosts: frozenset[str],
+    inrepo_remote: str = "",
 ) -> tuple[dict[str, Any], str]:
     """Layer PR config sections in canonical precedence while isolating credentials per binding."""
     from . import repo_config as rc
 
     merged_pr: dict[str, Any] = {}
     source = "inferred"
+    cred_proto: str | None = None
+    cred_api = ""
+
     if isinstance(global_cfg.get("pr"), dict):
         merged_pr = rc._merge_pr_section(merged_pr, global_cfg["pr"])
         source = "global"
@@ -179,53 +207,87 @@ def layer_pr_sections(
                 merged_pr.pop("api_base", None)
             elif remote_api_mismatch and matched.project:
                 merged_pr.pop("api_base", None)
+        if merged_pr.get("token_command") or merged_pr.get("token_env"):
+            cred_proto, cred_api = g_proto, g_api
 
-    def _base_defaults() -> tuple[str | None, str]:
-        return ("github", "") if source == "global" else (inferred_proto, inferred_api)
-
-    if isinstance(matched.registry_pr, dict):
-        reg_layer = dict(matched.registry_pr)
-        remote_overridden = bool(
-            matched.remote and matched.registry_remote and matched.remote != matched.registry_remote
-        )
-        has_explicit_reg_api = bool(str(reg_layer.get("api_base") or "").strip())
-        if (
-            (reg_layer.get("token_command") or reg_layer.get("token_env"))
-            and remote_overridden
-            and not has_explicit_reg_api
-        ):
-            _, reg_r_proto, reg_r_api = rc.parse_remote_slug_and_protocol(
-                matched.registry_remote, gitea_hosts=gitea_hosts,
-            )
-            eff_r_proto = rc.normalize_protocol(reg_layer.get("provider")) or reg_r_proto
-            eff_r_api = _effective_endpoint(eff_r_proto, reg_r_api, rc._validate_api_base)
-            eff_new_api = _effective_endpoint(inferred_proto or eff_r_proto, inferred_api, rc._validate_api_base)
-            if (inferred_proto is not None and eff_r_proto is not None and inferred_proto != eff_r_proto) or (
-                (bool(eff_new_api) or bool(eff_r_api))
-                and not api_bases_match(inferred_proto or eff_r_proto, eff_r_api, eff_new_api)
-            ):
-                reg_layer.pop("token_command", None)
-                reg_layer.pop("token_env", None)
-        d_proto, d_api = _base_defaults()
+    def _apply_layer(
+        layer_obj: object,
+        next_source: str,
+        layer_r_proto: str | None,
+        layer_r_api: str,
+    ) -> None:
+        nonlocal merged_pr, source, cred_proto, cred_api
+        if not isinstance(layer_obj, dict):
+            return
+        has_existing_creds = bool(merged_pr.get("token_command") or merged_pr.get("token_env"))
+        if has_existing_creds:
+            d_proto, d_api = cred_proto, cred_api
+        elif source == "global":
+            d_proto, d_api = "github", ""
+        else:
+            d_proto, d_api = layer_r_proto, layer_r_api
         merged_pr = rc._merge_pr_section(
-            merged_pr, reg_layer, base_default_proto=d_proto, base_default_api=d_api,
-            overlay_default_proto=inferred_proto, overlay_default_api=inferred_api,
+            merged_pr,
+            layer_obj,
+            base_default_proto=d_proto,
+            base_default_api=d_api,
+            overlay_default_proto=layer_r_proto,
+            overlay_default_api=layer_r_api,
         )
-        source = "registry"
-
-    for layer_obj, next_source in (
-        (inrepo_cfg.get("pr"), inrepo_src or "inrepo"),
-        (matched.related_pr, "related"),
-        (project_cfg.get("pr"), "project"),
-        (machine_repo.get("pr"), "project"),
-    ):
-        if isinstance(layer_obj, dict):
-            d_proto, d_api = _base_defaults()
-            merged_pr = rc._merge_pr_section(
-                merged_pr, layer_obj, base_default_proto=d_proto, base_default_api=d_api,
-                overlay_default_proto=inferred_proto, overlay_default_api=inferred_api,
+        source = next_source
+        if layer_obj.get("token_command") or layer_obj.get("token_env"):
+            cred_proto, cred_api = _layer_endpoint(
+                merged_pr,
+                layer_r_proto,
+                layer_r_api,
+                normalize_protocol=rc.normalize_protocol,
+                validate_api_base=rc._validate_api_base,
             )
-            source = next_source
+        elif not (merged_pr.get("token_command") or merged_pr.get("token_env")):
+            cred_proto, cred_api = None, ""
+
+    reg_remote = matched.registry_remote
+    eff_inrepo_remote = inrepo_remote or reg_remote
+    eff_proj_remote = matched.project_remote or reg_remote or eff_inrepo_remote
+
+    _, reg_r_proto, reg_r_api = rc.parse_remote_slug_and_protocol(reg_remote, gitea_hosts=gitea_hosts)
+    _, inrepo_r_proto, inrepo_r_api = rc.parse_remote_slug_and_protocol(
+        eff_inrepo_remote, gitea_hosts=gitea_hosts,
+    )
+    _, proj_r_proto, proj_r_api = rc.parse_remote_slug_and_protocol(
+        eff_proj_remote, gitea_hosts=gitea_hosts,
+    )
+
+    for layer_obj, next_source, lr_proto, lr_api in (
+        (matched.registry_pr, "registry", reg_r_proto, reg_r_api),
+        (inrepo_cfg.get("pr"), inrepo_src or "inrepo", inrepo_r_proto, inrepo_r_api),
+        (matched.related_pr, "related", reg_r_proto or inrepo_r_proto, reg_r_api or inrepo_r_api),
+        (project_cfg.get("pr"), "project", proj_r_proto, proj_r_api),
+    ):
+        _apply_layer(layer_obj, next_source, lr_proto, lr_api)
+
+    # Clear lower-layer credentials if a higher remote/anchor override changed the effective endpoint
+    # (even when the overriding repos.<name> block defines only ``remote``/``anchor`` and no ``pr``).
+    if merged_pr.get("token_command") or merged_pr.get("token_env"):
+        final_proto = rc.normalize_protocol(merged_pr.get("provider")) or inferred_proto or cred_proto
+        explicit_merged_api = str(merged_pr.get("api_base") or "").strip()
+        final_api_raw = explicit_merged_api or inferred_api
+        try:
+            final_api = _effective_endpoint(final_proto, final_api_raw, rc._validate_api_base)
+        except ValueError:
+            final_api = ""
+        proto_shifted = (
+            cred_proto is not None and final_proto is not None and cred_proto != final_proto
+        )
+        api_shifted = (bool(cred_api) or bool(final_api)) and not api_bases_match(
+            final_proto or cred_proto, cred_api, final_api,
+        )
+        if proto_shifted or api_shifted:
+            merged_pr.pop("token_command", None)
+            merged_pr.pop("token_env", None)
+            cred_proto, cred_api = None, ""
+
+    _apply_layer(machine_repo.get("pr"), "project", inferred_proto, inferred_api)
 
     if source == "inferred" and matched.project and (inferred_proto is not None or bool(inferred_api)):
         source = "registry"
@@ -346,8 +408,10 @@ def load_control_plane_related_pr(
             continue
         if checkout_proto is not None and ident.entry_proto is not None and ident.entry_proto != checkout_proto:
             continue
-        if norm_checkout_api and ident.entry_api and not api_bases_match(
-            ident.entry_proto or checkout_proto, ident.entry_api, norm_checkout_api,
+        eff_checkout_api = _github_default_api(checkout_proto, norm_checkout_api)
+        eff_entry_api = _github_default_api(ident.entry_proto, ident.entry_api)
+        if eff_checkout_api and eff_entry_api and not api_bases_match(
+            ident.entry_proto or checkout_proto, eff_entry_api, eff_checkout_api,
         ):
             continue
         if ident.anchor is not None and ident.anchor.is_dir():
@@ -393,6 +457,7 @@ class _EntryIdentity:
     anchor: Path | None
     remote: str
     registry_remote: str
+    project_remote: str
     explicit_repo: str
     remote_slug: str | None
     entry_proto: str | None
@@ -421,16 +486,31 @@ def _resolve_entry_identity(
     proj_cfg = rc._load_project_config(proj_dir) if proj_dir is not None else {}
     machine_repo = rc._repo_override_block(proj_cfg, repo=repo, project_name=name)
 
-    anchor: Path | None = None
-    for raw_anchor in (machine_repo.get("anchor"), proj_cfg.get("anchor")):
-        if isinstance(raw_anchor, str) and raw_anchor.strip():
-            anchor = Path(raw_anchor.strip()).expanduser()
-            break
-    if anchor is None and meta:
-        anchor = rc._platform_anchor_from_meta(meta, platform=platform)
+    meta_anchor = rc._platform_anchor_from_meta(meta, platform=platform) if meta else None
+    raw_proj_anchor = proj_cfg.get("anchor")
+    proj_anchor = (
+        Path(raw_proj_anchor.strip()).expanduser()
+        if isinstance(raw_proj_anchor, str) and raw_proj_anchor.strip()
+        else None
+    )
+    raw_repo_anchor = machine_repo.get("anchor")
+    repo_anchor = (
+        Path(raw_repo_anchor.strip()).expanduser()
+        if isinstance(raw_repo_anchor, str) and raw_repo_anchor.strip()
+        else None
+    )
+    anchor = repo_anchor or proj_anchor or meta_anchor
 
-    registry_remote = str(meta.get("remote") or meta.get("url") or meta.get("origin") or "")
-    remote = str(machine_repo.get("remote") or registry_remote)
+    raw_registry_remote = str(meta.get("remote") or meta.get("url") or meta.get("origin") or "")
+    registry_remote = raw_registry_remote or (
+        rc._read_git_origin_url(meta_anchor) if meta_anchor is not None and meta_anchor.is_dir() else ""
+    )
+    project_remote = (
+        raw_registry_remote
+        or (rc._read_git_origin_url(proj_anchor) if proj_anchor is not None and proj_anchor.is_dir() else "")
+        or registry_remote
+    )
+    remote = str(machine_repo.get("remote") or raw_registry_remote)
     if not remote and anchor is not None and anchor.is_dir():
         remote = rc._read_git_origin_url(anchor)
     remote_slug, remote_proto, remote_api = rc.parse_remote_slug_and_protocol(
@@ -471,6 +551,7 @@ def _resolve_entry_identity(
         anchor=anchor,
         remote=remote,
         registry_remote=registry_remote,
+        project_remote=project_remote,
         explicit_repo=explicit_repo,
         remote_slug=remote_slug,
         entry_proto=entry_proto,
@@ -558,6 +639,7 @@ class MatchedRegistration:
     anchor: Path | None = None
     remote: str = ""
     registry_remote: str = ""
+    project_remote: str = ""
     default_branch: str = ""
     registry_pr: dict[str, Any] | None = None
     related_pr: dict[str, Any] | None = None
@@ -620,10 +702,11 @@ def match_registered_repo(
             and ident.entry_proto != expected_protocol
         )
         eff_cmp_proto = ident.entry_proto or expected_protocol
+        eff_entry_api = _github_default_api(ident.entry_proto, ident.entry_api)
         api_matches = (
             not norm_expected_api
-            or not ident.entry_api
-            or api_bases_match(eff_cmp_proto, ident.entry_api, norm_expected_api)
+            or not eff_entry_api
+            or api_bases_match(eff_cmp_proto, eff_entry_api, norm_expected_api)
         )
         if proto_conflicts or not api_matches:
             if is_explicit_project:
@@ -635,11 +718,11 @@ def match_registered_repo(
             (expected_protocol is not None and ident.entry_proto == expected_protocol)
             and (
                 not norm_expected_api
-                or (ident.entry_api and api_bases_match(eff_cmp_proto, ident.entry_api, norm_expected_api))
+                or (eff_entry_api and api_bases_match(eff_cmp_proto, eff_entry_api, norm_expected_api))
             )
         ):
             score = 4
-        elif norm_expected_api and ident.entry_api and api_bases_match(eff_cmp_proto, ident.entry_api, norm_expected_api):
+        elif norm_expected_api and eff_entry_api and api_bases_match(eff_cmp_proto, eff_entry_api, norm_expected_api):
             score = 4
         else:
             score = 3
@@ -649,6 +732,7 @@ def match_registered_repo(
             anchor=ident.anchor,
             remote=ident.remote,
             registry_remote=ident.registry_remote,
+            project_remote=ident.project_remote,
             default_branch=ident.default_branch,
             registry_pr=ident.meta_pr or None,
             related_pr=ident.rel_pr or None,
@@ -687,16 +771,19 @@ def match_registered_repo(
             rel_map=rel_map,
         )
         eff_cmp_proto = ident.entry_proto or expected_protocol
+        eff_entry_api = _github_default_api(ident.entry_proto, ident.entry_api)
         if (
             ((ident.explicit_repo and ident.explicit_repo.casefold() == target_cf)
              or (ident.remote_slug and ident.remote_slug.casefold() == target_cf))
             and (expected_protocol is None or ident.entry_proto is None or ident.entry_proto == expected_protocol)
-            and (not norm_expected_api or not ident.entry_api or api_bases_match(eff_cmp_proto, ident.entry_api, norm_expected_api))
+            and (not norm_expected_api or not eff_entry_api or api_bases_match(eff_cmp_proto, eff_entry_api, norm_expected_api))
         ):
             return MatchedRegistration(
                 project=project,
                 anchor=ident.anchor,
                 remote=ident.remote,
+                registry_remote=ident.registry_remote,
+                project_remote=ident.project_remote,
                 related_pr=ident.rel_pr or None,
             )
     return MatchedRegistration()

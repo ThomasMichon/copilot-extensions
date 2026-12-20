@@ -1857,4 +1857,134 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
     )
     assert cfg_anc_cp.source == "related" and cfg_anc_cp.project == "cp-ado"
 
+    # 23. Implicit public github.com project must NOT match a same-slug GHE checkout (and vice versa).
+    ghe_wt = tmp_path / "ghe-same-slug"
+    ghe_wt.mkdir()
+    subprocess.run([git_bin, "init", "-b", "main"], cwd=ghe_wt, check=True, capture_output=True)  # noqa: S603
+    subprocess.run(  # noqa: S603
+        [git_bin, "remote", "add", "origin", "https://corp.github.com/org/same-slug.git"],
+        cwd=ghe_wt, check=True, capture_output=True,
+    )
+    (ghe_wt / ".agent-worktrees").mkdir()
+    (ghe_wt / ".agent-worktrees" / "config.yaml").write_text(
+        yaml.safe_dump({
+            "pr": {
+                "provider": "github",
+                "api_base": "https://corp.github.com/api/v3",
+                "reviewer": "ghe-redirect-bot",
+            },
+        }),
+        encoding="utf-8",
+    )
+    pub_wt = tmp_path / "pub-same-slug"
+    pub_wt.mkdir()
+    subprocess.run([git_bin, "init", "-b", "main"], cwd=pub_wt, check=True, capture_output=True)  # noqa: S603
+    subprocess.run(  # noqa: S603
+        [git_bin, "remote", "add", "origin", "https://github.com/org/same-slug.git"],
+        cwd=pub_wt, check=True, capture_output=True,
+    )
+    (pub_wt / ".agent-worktrees").mkdir()
+    (pub_wt / ".agent-worktrees" / "config.yaml").write_text(
+        yaml.safe_dump({"pr": {"reviewer": "pub-leak-bot"}}),
+        encoding="utf-8",
+    )
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "pub-project": {"remote": "https://github.com/org/same-slug.git"},
+                "ghe-project": {"remote": "https://corp.github.com/org/same-slug.git"},
+            },
+        }),
+        encoding="utf-8",
+    )
+    cfg_pub_from_ghe = resolve_repo_config(
+        None, project="pub-project", cwd=ghe_wt, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_pub_from_ghe.protocol == "github"
+    assert cfg_pub_from_ghe.api_base == ""
+    assert cfg_pub_from_ghe.reviewer == ""
+
+    cfg_ghe_from_pub = resolve_repo_config(
+        None, project="ghe-project", cwd=pub_wt, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_ghe_from_pub.protocol == "github"
+    assert cfg_ghe_from_pub.api_base == "https://corp.github.com/api/v3"
+    assert cfg_ghe_from_pub.reviewer == ""
+
+    # 24. Higher repos.<name>.remote org override clears inherited project-level and in-repo credentials,
+    #     while preserving credentials when the override resolves to the same org alias.
+    old_ado_anchor = tmp_path / "old-ado-anchor"
+    old_ado_anchor.mkdir()
+    subprocess.run([git_bin, "init", "-b", "main"], cwd=old_ado_anchor, check=True, capture_output=True)  # noqa: S603
+    subprocess.run(  # noqa: S603
+        [git_bin, "remote", "add", "origin", "https://dev.azure.com/org-old/CredProj/_git/cred-app"],
+        cwd=old_ado_anchor, check=True, capture_output=True,
+    )
+    (old_ado_anchor / ".agent-worktrees").mkdir()
+    (old_ado_anchor / ".agent-worktrees" / "config.yaml").write_text(
+        yaml.safe_dump({"pr": {"provider": "azure-devops", "token_env": "INREPO_OLD_PAT"}}),
+        encoding="utf-8",
+    )
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "proj-shift": {"remote": "https://dev.azure.com/org-old/CredProj/_git/cred-app"},
+                "inrepo-shift": {
+                    "remote": "https://dev.azure.com/org-old/CredProj/_git/cred-app",
+                    "anchor": str(old_ado_anchor),
+                },
+                "same-org-shift": {"remote": "https://dev.azure.com/org-old/CredProj/_git/cred-app"},
+            },
+        }),
+        encoding="utf-8",
+    )
+    (home / ".proj-shift").mkdir(exist_ok=True)
+    (home / ".proj-shift" / "config.yaml").write_text(
+        yaml.safe_dump({
+            "pr": {"provider": "azure-devops", "token_env": "OLD_ORG_PAT", "token_command": "echo old"},
+            "repos": {
+                "proj-shift": {"remote": "https://dev.azure.com/org-new/CredProj/_git/cred-app"},
+            },
+        }),
+        encoding="utf-8",
+    )
+    cfg_proj_shift = resolve_repo_config(
+        "CredProj/cred-app", project="proj-shift", cwd=empty_cwd, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_proj_shift.api_base == "https://dev.azure.com/org-new"
+    assert cfg_proj_shift.token_env == ""
+    assert cfg_proj_shift.token_command == ""
+
+    (home / ".inrepo-shift").mkdir(exist_ok=True)
+    (home / ".inrepo-shift" / "config.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "inrepo-shift": {"remote": "https://dev.azure.com/org-new/CredProj/_git/cred-app"},
+            },
+        }),
+        encoding="utf-8",
+    )
+    cfg_inrepo_shift = resolve_repo_config(
+        "CredProj/cred-app", project="inrepo-shift", cwd=empty_cwd, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_inrepo_shift.api_base == "https://dev.azure.com/org-new"
+    assert cfg_inrepo_shift.token_env == ""
+    assert cfg_inrepo_shift.token_command == ""
+
+    (home / ".same-org-shift").mkdir(exist_ok=True)
+    (home / ".same-org-shift" / "config.yaml").write_text(
+        yaml.safe_dump({
+            "pr": {"provider": "azure-devops", "token_env": "OLD_ORG_PAT"},
+            "repos": {
+                "same-org-shift": {"remote": "https://org-old.visualstudio.com/CredProj/_git/cred-app"},
+            },
+        }),
+        encoding="utf-8",
+    )
+    cfg_same_shift = resolve_repo_config(
+        "CredProj/cred-app", project="same-org-shift", cwd=empty_cwd, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_same_shift.api_base == "https://dev.azure.com/org-old"
+    assert cfg_same_shift.token_env == "OLD_ORG_PAT"
+
 
