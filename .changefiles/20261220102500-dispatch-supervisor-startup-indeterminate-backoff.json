@@ -1,0 +1,9 @@
+{
+  "comment": "Retry pre-readiness CompanionIndeterminate supervisor cycles with bounded exponential backoff instead of sleeping the full poll interval",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}
