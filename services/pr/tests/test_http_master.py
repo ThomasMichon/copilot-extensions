@@ -7,6 +7,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -700,13 +701,14 @@ def test_integrated_http_master_lifecycle_in_local_host_config(tmp_path: Path) -
                 headers={"Authorization": "Bearer integrated-master-secret"},
             )
             with urllib.request.urlopen(req, timeout=2) as resp:
-                doc = json.loads(resp.read().decode("utf-8"))
+                raw_doc = json.loads(resp.read().decode("utf-8"))
+            assert isinstance(raw_doc, dict)
             with pytest.raises(urllib.error.HTTPError) as unauth:
                 urllib.request.urlopen(
                     f"http://127.0.0.1:{port}/v1/repositories", timeout=2,
                 )
             assert unauth.value.code == 403
-            return doc
+            return raw_doc
 
         try:
             deadline = time.monotonic() + 10.0
