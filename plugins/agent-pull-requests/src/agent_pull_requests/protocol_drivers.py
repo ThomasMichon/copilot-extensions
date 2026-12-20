@@ -167,8 +167,13 @@ def _resolve_matching_registered_binding(
                 continue
             if explicit_repo:
                 continue
-            # Only inspect project config when neither remote nor meta.pr.repository was declared.
-            from .repo_config import _load_project_config, _project_config_dir
+            from .repo_config import (
+                _current_platform,
+                _load_project_config,
+                _platform_anchor_from_meta,
+                _project_config_dir,
+                _read_git_origin_url,
+            )
 
             eff_home = _home_dir(home)
             wt_root, wt_mode = _resolve_worktrees_root(eff_home, worktrees_home)
@@ -176,8 +181,17 @@ def _resolve_matching_registered_binding(
             pcfg = _load_project_config(pdir) if pdir is not None else {}
             p_pr = pcfg.get("pr") if isinstance(pcfg.get("pr"), dict) else {}
             p_repo = str(p_pr.get("repository") or "").strip() if isinstance(p_pr, dict) else ""
-            if not p_repo or p_repo.casefold() != repo_cf:
-                continue
+            if p_repo.casefold() != repo_cf:
+                raw_anc = pcfg.get("anchor")
+                anc = (
+                    Path(raw_anc.strip()).expanduser()
+                    if isinstance(raw_anc, str) and raw_anc.strip()
+                    else _platform_anchor_from_meta(meta, platform=_current_platform())
+                )
+                anc_remote = _read_git_origin_url(anc) if anc is not None and anc.is_dir() else ""
+                anc_slug, _, _ = parse_remote_slug_and_protocol(anc_remote)
+                if not anc_slug or anc_slug.casefold() != repo_cf:
+                    continue
         try:
             # Resolve independently of any ambient checkout (cwd) so a daemon started
             # inside forge A's worktree cannot filter out forge B's registered project.

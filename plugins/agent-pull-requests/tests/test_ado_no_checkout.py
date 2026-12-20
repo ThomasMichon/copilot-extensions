@@ -1672,4 +1672,22 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
     assert cfg_exp_org.api_base == "https://dev.azure.com/org-api"
     assert cfg_exp_org.token_env == "EXPLICIT_API_PAT"
 
+    # 18. Daemon ambiguity check includes anchor-only registrations (origin only in anchor .git/config).
+    (wt_home / "config.yaml").write_text("{}\n", encoding="utf-8")
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "anc-remote": {"remote": "https://dev.azure.com/contoso/AnchorProj/_git/anchor-app"},
+                "anc-path": {"anchor": str(cfg_anchor)},
+            },
+        }),
+        encoding="utf-8",
+    )
+    protocol_drivers.clear_binding_caches()
+    with pytest.raises(ProtocolError, match="ambiguous repository"):
+        protocol_drivers._config_for_binding(
+            "AnchorProj/anchor-app", "azure-devops", "https://dev.azure.com/contoso",
+            cwd=empty_cwd, home=home, worktrees_home=wt_home,
+        )
+
 
