@@ -189,9 +189,9 @@ def pr_base(record: Any, repo: Any) -> str:
     """The PR's base on the remote (:func:`remote_ref`) when the tracked PR targets
     a branch other than the configured default one (read from the provider); ""
     otherwise or unknown."""
-    from . import finalize_open_pr_gate as fopg, pr_creation_state
+    from . import finalize_open_pr_gate as fopg, pr_creation_reconcile, pr_creation_state
     pr = getattr(record, "pr", None)
-    if pr is None or pr_creation_state.cancelled(pr):
+    if pr is None or pr_creation_state.cancelled(pr) or pr_creation_reconcile.retired(pr):
         return ""
     try:
         base = fopg.pr_base_ref(pr, repo)

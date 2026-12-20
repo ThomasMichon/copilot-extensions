@@ -218,13 +218,14 @@ def git(
     from .update_auth_context import repository_environment, run_acquisition
     env = repository_environment(env)
     env = env_scrub.scrub_python_runtime_env({**env, "GIT_TERMINAL_PROMPT": "0"})
-    cmd = [resolve_git(env=env, cwd=cwd), *prefix, *args]
+    cmd = [resolve_git(env=env, cwd=cwd), *git_acquisition_budget.git_prefix(args), *prefix, *args]
 
     def execute() -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
         timeout = git_acquisition_budget.remaining_timeout(requested_timeout)
         from agent_procutil import no_window_kwargs
         return _execute_git(
-            cmd, cwd=cwd, env=env, capture=capture, timeout=timeout, kill_tree=kill_tree,
+            cmd, cwd=cwd, env=env, capture=capture, timeout=timeout,
+            kill_tree=git_acquisition_budget.effective_kill_tree(kill_tree, capture=capture, timeout=timeout),
             input_data=input_data, observation_deadline=observation_deadline,
             run=cast(_ProcessRunner, subprocess.run),
             bounded_run=cast(_ProcessRunner, push_timeout.run_bounded),
