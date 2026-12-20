@@ -620,3 +620,155 @@ def test_lock_waits_are_clamped_to_shared_deadline(
     contended = run_reconcile(publishing_reservation, confirm=False, dry_run=True)
     assert contended["success"] is False
     assert "metadata lock busy" in contended["error"]
+
+
+def test_allows_already_tracked_terminal_sibling_pr_and_refuses_untracked_or_mismatched(
+    publishing_reservation: _Fixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees.providers.github import GitHubProvider
+
+    _config, _wid, _wt, _remote, path, record, _provider = publishing_reservation
+    assert record.pr is not None
+    # Add an already-merged sibling PR on the exact same head branch (reused branch name).
+    merged_sibling = tracking.PRRecord(
+        pr_id="prior-merged-sibling",
+        state="merged",
+        branch=record.pr.branch,
+        repo=record.pr.repo,
+        provider=record.pr.provider,
+        number=4071,
+        url="https://github.com/example/repo/pull/4071",
+        head_sha="a" * 40,
+        opened_at="2026-11-03T23:13:19",
+        closed_at="2026-11-03T23:19:31",
+    )
+    record.prs.insert(0, merged_sibling)
+    tracking.save_record(record)
+
+    gh_rows: list[dict[str, Any]] = [
+        {
+            "number": 4071,
+            "state": "closed",
+            "merged_at": "2026-11-04T07:17:00Z",
+            "url": "https://github.com/example/repo/pull/4071",
+            "base": {"repo": {"full_name": "example/repo"}},
+            "head": {"ref": record.pr.branch},
+        },
+    ]
+
+    list_state = ["MERGED"]
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "list" in cmd:
+            return subprocess.CompletedProcess(
+                cmd, 0,
+                json.dumps([{
+                    "number": 4071, "url": "https://github.com/example/repo/pull/4071",
+                    "state": list_state[0], "headRefOid": "a" * 40, "baseRefName": "master",
+                }]),
+                "",
+            )
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(gh_rows), "")
+
+    monkeypatch.setattr(providers, "get_provider", lambda *a: GitHubProvider())
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    # Preview and confirmed reconciliation succeed when only the tracked merged sibling exists.
+    preview = run_reconcile(publishing_reservation, confirm=False, dry_run=True)
+    assert preview["success"] is True and preview["would_reconcile"] is True
+
+    # Adding an untracked PR alongside the known merged sibling must refuse.
+    gh_rows.append({
+        "number": 4099, "state": "closed", "merged_at": None,
+        "base": {"repo": {"full_name": "example/repo"}}, "head": {"ref": record.pr.branch},
+    })
+    assert run_reconcile(publishing_reservation, confirm=False, dry_run=True)["success"] is False
+
+    # Mismatched terminal state (closed without merged_at when tracked as merged) must refuse.
+    gh_rows[:] = [{
+        "number": 4071, "state": "closed", "merged_at": None,
+        "base": {"repo": {"full_name": "example/repo"}}, "head": {"ref": record.pr.branch},
+    }]
+    assert run_reconcile(publishing_reservation, confirm=False, dry_run=True)["success"] is False
+
+    # Closed sibling with omitted merged_at key must reach confirm_only_known_terminal and refuse.
+    record.prs[0].state = "closed"
+    tracking.save_record(record)
+    list_state[0] = "CLOSED"
+    gh_rows[:] = [{
+        "number": 4071, "state": "closed",
+        "base": {"repo": {"full_name": "example/repo"}}, "head": {"ref": record.pr.branch},
+    }]
+    missing_key_res = run_reconcile(publishing_reservation, confirm=False, dry_run=True)
+    assert missing_key_res["success"] is False
+    assert "absence is not confirmed" in missing_key_res["error"]
+
+    # Explicit merged_at=None for the closed sibling succeeds.
+    gh_rows[:] = [{
+        "number": 4071, "state": "closed", "merged_at": None,
+        "base": {"repo": {"full_name": "example/repo"}}, "head": {"ref": record.pr.branch},
+    }]
+    assert run_reconcile(publishing_reservation, confirm=False, dry_run=True)["success"] is True
+
+    # Cross-host sibling URL (different provider host) must never exempt a PR on this host.
+    record.prs[0].state = "merged"
+    record.prs[0].url = "https://ghe.internal.example/example/repo/pull/4071"
+    tracking.save_record(record)
+    list_state[0] = "MERGED"
+    gh_rows[:] = [{
+        "number": 4071, "state": "closed", "merged_at": "2026-11-04T07:17:00Z",
+        "base": {"repo": {"full_name": "example/repo"}}, "head": {"ref": record.pr.branch},
+    }]
+    assert run_reconcile(publishing_reservation, confirm=False, dry_run=True)["success"] is False
+
+    # Restoring exact same-host merged sibling allows confirmed retirement while preserving #4071.
+    record.prs[0].url = "https://github.com/example/repo/pull/4071"
+    tracking.save_record(record)
+    confirmed = run_reconcile(publishing_reservation, confirm=True, dry_run=False)
+    assert confirmed["success"] is True and confirmed["creation_reconciled"] is True
+    fresh = tracking.load_record(path)
+    assert fresh.prs[0].number == 4071 and fresh.prs[0].state == "merged"
+    assert reconcile.retired(fresh.prs[1])
+
+
+def test_confirm_only_known_terminal_page_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_worktrees.providers import github_head_absence
+    from agent_worktrees.providers.github import GitHubProvider
+
+    seen_argvs: list[list[str]] = []
+    payload: list[dict[str, Any]] = []
+
+    def fake_run_cli(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_argvs.append(args)
+        return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
+
+    monkeypatch.setattr(github_head_absence, "run_cli", fake_run_cli)
+    provider = GitHubProvider()
+    branch = "pr/reused-head"
+
+    def make_rows(count: int) -> tuple[list[dict[str, Any]], dict[int, str]]:
+        rows = [
+            {
+                "number": idx,
+                "state": "closed",
+                "merged_at": "2026-11-04T07:17:00Z",
+                "base": {"repo": {"full_name": "example/repo"}},
+                "head": {"ref": branch},
+            }
+            for idx in range(1, count + 1)
+        ]
+        return rows, {idx: "merged" for idx in range(1, count + 1)}
+
+    rows_99, known_99 = make_rows(99)
+    payload[:] = rows_99
+    assert github_head_absence.confirm_only_known_terminal(
+        provider, "example/repo", branch, known_terminal=known_99,
+    ) is True
+    assert "per_page=100" in seen_argvs[-1]
+
+    rows_100, known_100 = make_rows(100)
+    payload[:] = rows_100
+    assert github_head_absence.confirm_only_known_terminal(
+        provider, "example/repo", branch, known_terminal=known_100,
+    ) is False
+    assert "per_page=100" in seen_argvs[-1]
