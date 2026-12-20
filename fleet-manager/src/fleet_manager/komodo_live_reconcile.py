@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from .planning import MAX_BYTES, PlanError, canonical, decode, identifier, integer
+from .planning import MAX_BYTES, PlanError, canonical, decode
 from .suite_release import (
     VerifiedSuiteRelease,
     load_trusted_public_keys,
@@ -871,132 +871,8 @@ def reconcile_komodo_live(
         }
 
 
-@dataclass(frozen=True)
-class ReconcileTimerSpec:
-    """Declarative specification for rootless systemd user reconciliation timer units."""
-
-    fleet_manager_bin: str
-    pubkeys_path: str
-    state_path: str
-    history_path: str
-    komodo_url: str = DEFAULT_KOMODO_URL
-    releases_url: str = DEFAULT_RELEASES_URL
-    tag_prefix: str = "suite-oci-"
-    on_boot_sec: str = "2m"
-    on_unit_active_sec: str = "5m"
-    randomized_delay_sec: str = "15s"
-    admin_username_secret: str = DEFAULT_ADMIN_USERNAME_SECRET
-    admin_password_secret: str = DEFAULT_ADMIN_PASSWORD_SECRET
-    service_map: tuple[tuple[str, str], ...] = DEFAULT_SERVICE_MAP
-    unit_name: str = "fleet-reconcile"
-
-
-def render_reconcile_timer_units(spec: ReconcileTimerSpec) -> dict[str, str]:
-    """Deterministically render ``<unit>.service`` and ``<unit>.timer`` systemd user units."""
-    identifier(spec.unit_name, "reconcile timer unit_name")
-    fm_bin = _validate_abs_posix(spec.fleet_manager_bin, "fleet_manager_bin")
-    pubkeys = _validate_abs_posix(spec.pubkeys_path, "pubkeys_path")
-    state = _validate_abs_posix(spec.state_path, "state_path")
-    history = _validate_abs_posix(spec.history_path, "history_path")
-    komodo_url = _validate_komodo_url(spec.komodo_url)
-    releases_url = _validate_https_url(spec.releases_url, "releases_url")
-    if not _TAG_PREFIX_RE.fullmatch(spec.tag_prefix):
-        raise PlanError("tag_prefix must be a bounded identifier prefix")
-    on_boot = _validate_systemd_interval(spec.on_boot_sec, "on_boot_sec")
-    on_active = _validate_systemd_interval(spec.on_unit_active_sec, "on_unit_active_sec")
-    rand_delay = _validate_systemd_interval(spec.randomized_delay_sec, "randomized_delay_sec")
-    for secret_label, secret_name in (
-        ("admin_username_secret", spec.admin_username_secret),
-        ("admin_password_secret", spec.admin_password_secret),
-    ):
-        if not _SECRET_NAME_RE.fullmatch(secret_name):
-            raise PlanError(f"{secret_label} must be a bounded Podman secret name")
-
-    exec_parts = [
-        fm_bin,
-        "komodo-reconcile",
-        "--pubkeys",
-        pubkeys,
-        "--state-file",
-        state,
-        "--history-file",
-        history,
-        "--komodo-url",
-        komodo_url,
-        "--releases-url",
-        releases_url,
-        "--tag-prefix",
-        spec.tag_prefix,
-        "--admin-username-secret",
-        spec.admin_username_secret,
-        "--admin-password-secret",
-        spec.admin_password_secret,
-    ]
-    for svc_ref, dep_name in spec.service_map:
-        if not _REL_SERVICE_REF_RE.fullmatch(svc_ref) or not _DEPLOYMENT_NAME_RE.fullmatch(dep_name):
-            raise PlanError("invalid service_map entry in ReconcileTimerSpec")
-        exec_parts.extend(["--service-map", f"{svc_ref}={dep_name}"])
-
-    service_unit = "\n".join(
-        [
-            "# Managed by fleet-manager render-reconcile-timer; do not edit by hand.",
-            "[Unit]",
-            "Description=Fail-closed signed OCI suite release reconciler for Komodo Core",
-            "After=network-online.target komodo-core.service",
-            "Wants=komodo-core.service",
-            "",
-            "[Service]",
-            "Type=oneshot",
-            "ExecStart=" + " ".join(_systemd_escape_arg(part) for part in exec_parts),
-            "",
-        ]
-    )
-    timer_unit = "\n".join(
-        [
-            "# Managed by fleet-manager render-reconcile-timer; do not edit by hand.",
-            "[Unit]",
-            f"Description=Bounded {on_active} Komodo fleet reconciliation timer",
-            "",
-            "[Timer]",
-            f"OnBootSec={on_boot}",
-            f"OnUnitActiveSec={on_active}",
-            f"RandomizedDelaySec={rand_delay}",
-            "Persistent=true",
-            "",
-            "[Install]",
-            "WantedBy=timers.target",
-            "",
-        ]
-    )
-    return {
-        f"{spec.unit_name}.service": service_unit,
-        f"{spec.unit_name}.timer": timer_unit,
-    }
-
-
-def write_reconcile_timer_units(
-    spec: ReconcileTimerSpec,
-    output_dir: Path,
-) -> dict[str, Any]:
-    """Render and atomically write reconcile systemd user units into ``output_dir``."""
-    units = render_reconcile_timer_units(spec)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    written: dict[str, str] = {}
-    for filename, content in sorted(units.items()):
-        target = output_dir / filename
-        tmp = target.with_name(f".{filename}.{os.getpid()}.tmp")
-        try:
-            tmp.write_text(content, encoding="utf-8")
-            os.replace(tmp, target)
-        except OSError:
-            tmp.unlink(missing_ok=True)
-            raise PlanError(f"failed to write systemd unit {filename}") from None
-        written[filename] = str(target)
-    integer(len(written), "written unit count", minimum=2, maximum=2)
-    return {
-        "schema": "fleet-manager.reconcile-timer-units",
-        "version": 1,
-        "unit_name": spec.unit_name,
-        "output_dir": str(output_dir),
-        "units": written,
-    }
+from .komodo_reconcile_timer import (  # noqa: F401
+    ReconcileTimerSpec,
+    render_reconcile_timer_units,
+    write_reconcile_timer_units,
+)

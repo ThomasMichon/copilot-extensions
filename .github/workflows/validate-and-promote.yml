@@ -1740,19 +1740,9 @@ jobs:
               text=True, check=True, timeout=60,
           )
           PY
-  dispatch-suite-oci-release:
-    name: Dispatch signed Suite OCI release publication when OCI paths changed
-    needs:
-      - merge-promotion
-    if: needs.merge-promotion.outputs.merge_sha != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    continue-on-error: true
-    permissions:
-      contents: read
-      actions: write
-    steps:
       - name: Dispatch publish-suite-oci.yml on main with skip_if_unchanged=true
+        if: always()
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           MERGE_SHA: ${{ needs.merge-promotion.outputs.merge_sha }}
