@@ -62,7 +62,7 @@
     {
       "name": "agent-logger",
       "description": "Reusable Copilot CLI session logging - segment sessions into digestible chunks, write Markdown session logs, sync local or validated provider-rescued sessions to a configurable target, and optionally run a scheduled orchestrator that crunches a backlog into committed logs",
-      "version": "0.8.51-dev1",
+      "version": "0.9.0-dev1",
       "source": "plugins/agent-logger"
     },
     {
@@ -86,7 +86,7 @@
     {
       "name": "customizing-copilot",
       "description": "Customize, diagnose, and extend the Copilot CLI - authoring skills, defining sub-agents, registering MCP servers, installing plugins, building an agent control-harness, reviewing customizations, diagnosing startup hangs, hoisting plugin agents around a delegation limitation, componentizing oversized modules, orchestrating multi-file componentization campaigns, authoring <repo>-harness plugins, and A/B-evaluating guidance changes - with the per-skill folder conventions and Agent Skills best practices; ships fourteen focused skills",
-      "version": "0.2.101-dev1",
+      "version": "0.2.102-dev1",
       "source": "plugins/customizing-copilot"
     },
     {
