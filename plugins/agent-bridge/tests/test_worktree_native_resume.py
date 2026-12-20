@@ -1813,6 +1813,10 @@ async def test_id_only_heartbeat_settles_ordinary_resume_cli_gate_via_retained_w
     store = AcquisitionStore(boundary.db)
     delivery = "ordinary-resume:wt-example:native-original:cli"
     store.gate_workspace("wt-example", delivery, "cli", None, "native-original", delivery)
+    venue_json = json.dumps({"kind": "mux", "target": "example", "mux_session_name": "wt-example"})
+    boundary.db.create_cli_mode_reservation(
+        "wt-example", now=time.time(), ttl_seconds=300, venue=venue_json,
+    )
 
     app = FastAPI()
     app.state.db = boundary.db
@@ -1822,7 +1826,12 @@ async def test_id_only_heartbeat_settles_ordinary_resume_cli_gate_via_retained_w
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://fixture",
     ) as api:
-        # Fresh ID-only heartbeat omits worktree_id but retains eff_wt == "wt-example".
+        # Fresh ID-only heartbeat omits worktree_id, claims the retained worktree's
+        # reservation (inheriting cli_mode and venue), and settles the gate cleanly.
         resp = await api.post("/api/v1/live-sessions", json={"session_id": "native-original"})
         assert resp.status_code == 200
+        body = resp.json()
+        assert body["cli_mode"] is True
+        assert body["venue"]["mux_session_name"] == "wt-example"
         assert not boundary.db.execute_read("SELECT * FROM acquisition_launch_gates")
+        assert boundary.db.get_cli_mode_reservation("wt-example") is None

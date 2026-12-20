@@ -60,15 +60,18 @@ def verify_local_reply_to(
     so keyed retries keep the exact original wire payload even if local
     registration freshness changes between attempts.
     """
+    from .remote_errors import RemoteBridgeError
+
     db = getattr(state, "db", None)
-    if (
-        idempotency_key
+    keyed = (
+        bool(idempotency_key)
         and host is not None
         and target is not None
         and db is not None
         and hasattr(db, "execute_read")
         and hasattr(db, "execute_write")
-    ):
+    )
+    if keyed and db is not None:
         db.execute_write(
             "CREATE TABLE IF NOT EXISTS remote_reply_to_decisions ("
             "host TEXT NOT NULL, target TEXT NOT NULL, idempotency_key TEXT NOT NULL, "
@@ -80,27 +83,37 @@ def verify_local_reply_to(
             "FROM remote_reply_to_decisions WHERE host=? AND target=? AND idempotency_key=?",
             (host, target, idempotency_key),
         )
-        if prior and prior[0]["original_reply_to"] == reply_to:
+        if prior:
+            if prior[0]["original_reply_to"] != reply_to:
+                raise RemoteBridgeError(
+                    409,
+                    "idempotency_conflict",
+                    "idempotency_key was already used with a different reply_to",
+                )
             return prior[0]["effective_reply_to"], prior[0]["omitted_reason"]
-    else:
-        prior = None
 
     effective, omitted_reason = _evaluate_local_reply_to(state, reply_to, now=now)
 
-    if (
-        idempotency_key
-        and host is not None
-        and target is not None
-        and db is not None
-        and hasattr(db, "execute_write")
-        and (not prior or prior[0]["original_reply_to"] == reply_to)
-    ):
+    if keyed and db is not None:
         db.execute_write(
             "INSERT OR IGNORE INTO remote_reply_to_decisions "
             "(host, target, idempotency_key, original_reply_to, effective_reply_to, "
             "omitted_reason, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
             (host, target, idempotency_key, reply_to, effective, omitted_reason, now),
         )
+        winner = db.execute_read(
+            "SELECT original_reply_to, effective_reply_to, omitted_reason "
+            "FROM remote_reply_to_decisions WHERE host=? AND target=? AND idempotency_key=?",
+            (host, target, idempotency_key),
+        )
+        if winner:
+            if winner[0]["original_reply_to"] != reply_to:
+                raise RemoteBridgeError(
+                    409,
+                    "idempotency_conflict",
+                    "idempotency_key was already used with a different reply_to",
+                )
+            return winner[0]["effective_reply_to"], winner[0]["omitted_reason"]
     return effective, omitted_reason
 
 
@@ -131,7 +144,7 @@ def _evaluate_local_reply_to(
         row = resolve_registration(state, reply_to, now=now, qualified_peer=True)
     except BridgeSelectionError as exc:
         if exc.status == 503:
-            return reply_to, None
+            return None, "local_reply_to_unverified"
         return None, "local_reply_to_unregistered"
     except ValueError:
         return None, "local_reply_to_unregistered"

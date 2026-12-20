@@ -540,14 +540,15 @@ def register_live_session_atomic(
                             "WHERE session_id=?", (cur_sid,),
                         )
                     predecessor: str | None = None
-                    if worktree_id is not None:
+                    claim_wt = eff_wt if not clear_targeting_metadata else None
+                    if claim_wt is not None:
                         # Bookkeeping, never an admission gate: claim a pending CLI-mode
-                        # reservation (its trusted venue too), then fold in a same-process
-                        # predecessor (a resume may rename mid-rejoin).
+                        # reservation (its trusted venue too) for either an explicit or
+                        # retained worktree, before settling any satisfied resume gate.
                         if conn.execute(
                             "UPDATE cli_mode_reservations SET claimed_by_session_id=? "
                             "WHERE worktree_id=? AND claimed_by_session_id IS NULL AND expires_at > ?",
-                            (cur_sid, worktree_id, now),
+                            (cur_sid, claim_wt, now),
                         ).rowcount == 1:
                             membership_changed = True
                             conn.execute(
@@ -555,14 +556,15 @@ def register_live_session_atomic(
                                 "(SELECT venue FROM cli_mode_reservations "
                                 " WHERE worktree_id=? AND claimed_by_session_id=?), venue) "
                                 "WHERE session_id=?",
-                                (worktree_id, cur_sid, cur_sid),
+                                (claim_wt, cur_sid, cur_sid),
                             )
+                    if worktree_id is not None:
                         predecessor = _fold_in_predecessor(
                             conn, worktree_id, cur_sid, now=now, existing_conversation=existing is not None,
                         )
                         membership_changed = membership_changed or predecessor is not None
-                    if eff_wt is not None and not clear_targeting_metadata:
-                        release_satisfied_ordinary_resume_gate(conn, eff_wt, cur_sid, now)
+                    if claim_wt is not None:
+                        release_satisfied_ordinary_resume_gate(conn, claim_wt, cur_sid, now)
                     sync_cli_placement_assignment_in_tx(conn, cur_sid, retired_session_id=predecessor)
                     commit(conn, membership=membership_changed)
                     return "live"

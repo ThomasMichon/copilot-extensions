@@ -350,14 +350,18 @@ async def remote_send_live_message(
     body: RemoteLiveMessageRequest,
     request: Request,
 ) -> dict[str, Any]:
-    verified_reply_to, omitted_reason = verify_local_reply_to(
-        request.app.state,
-        body.reply_to,
-        now=time.time(),
-        host=host,
-        target=target,
-        idempotency_key=body.idempotency_key,
-    )
+    try:
+        verified_reply_to, omitted_reason = await asyncio.to_thread(
+            verify_local_reply_to,
+            request.app.state,
+            body.reply_to,
+            now=time.time(),
+            host=host,
+            target=target,
+            idempotency_key=body.idempotency_key,
+        )
+    except RemoteBridgeError as exc:
+        _raise(exc)
     if omitted_reason is not None:
         log.warning(
             "Omitting unverified local reply_to %s on remote send to %s (%s)",

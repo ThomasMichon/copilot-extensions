@@ -727,7 +727,9 @@ def test_keyed_remote_retry_preserves_reply_to_decision_across_freshness_transit
     try:
         _register(hosting, "recipient", "host-b", worktree="wt-b")
         source_app, source_client = _bridge(source)
-        source_app.state.resolver = SimpleNamespace(_local_machine=SimpleNamespace(key="host-a"))
+        source_app.state.resolver = SimpleNamespace(
+            _local_machine=SimpleNamespace(key="host-a"), agents={},
+        )
         _hosting_app, hosting_client = _bridge(hosting)
         _route_through_versioned_carrier(source_app, hosting_client, 5)
         monkeypatch.setattr(cli, "_get_client", lambda: source_client)
@@ -771,6 +773,37 @@ def test_keyed_remote_retry_preserves_reply_to_decision_across_freshness_transit
         retry2 = json.loads(capsys.readouterr().out)
         assert retry2["message_id"] == second["message_id"]
         assert retry2["duplicate"] is True
+
+        # Transition 3: reusing the same idempotency_key with a DIFFERENT unregistered
+        # local reply_to must be rejected (HTTP 409 idempotency_conflict), not treated
+        # as a duplicate after both normalize to None.
+        args_conflict = argparse.Namespace(
+            target="live:host-b:project-a:wt-b",
+            prompt="keyed transition 1",
+            reply_to="live:host-a:project-a:wt-other-unregistered",
+            idempotency_key="key-unreg-to-reg",
+            no_wait=True,
+            json=True,
+        )
+        with pytest.raises(BridgeClientError) as conflict:
+            cli._cmd_send(args_conflict)
+        assert conflict.value.status == 409
+        assert isinstance(conflict.value.detail, dict)
+        assert conflict.value.detail["code"] == "idempotency_conflict"
+
+        # Unread owner cache (503 owner_source_unavailable) must omit local reply_to
+        # rather than forwarding an unverified address.
+        from agent_bridge.live_peer_address import verify_local_reply_to
+
+        source_app.state.worktree_discovery_cache = SimpleNamespace(
+            _refresh=SimpleNamespace(initialized=False),
+            get_all=lambda: {},
+        )
+        eff, reason = verify_local_reply_to(
+            source_app.state, "live:host-a:project-a:wt-never-seen", now=time.time(),
+        )
+        assert eff is None
+        assert reason == "local_reply_to_unverified"
     finally:
         source.close()
         hosting.close()
