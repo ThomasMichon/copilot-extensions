@@ -1753,4 +1753,34 @@ def test_github_to_ghe_isolation_project_anchor_dedup_and_cleared_api_base_match
             cwd=empty_cwd, home=home, worktrees_home=wt_home,
         )
 
+    # 21. Global ADO endpoint + token_env survives a project api_base="" reset when the remote is the same org.
+    (wt_home / "config.yaml").write_text(
+        yaml.safe_dump({
+            "pr": {
+                "provider": "azure-devops",
+                "api_base": "https://dev.azure.com/contoso",
+                "token_env": "GLOBAL_CONTOSO_PAT",
+            },
+        }),
+        encoding="utf-8",
+    )
+    (wt_home / "repos.yaml").write_text(
+        yaml.safe_dump({
+            "repos": {
+                "same-org-reset": {"remote": "https://contoso.visualstudio.com/SameProj/_git/same-app"},
+            },
+        }),
+        encoding="utf-8",
+    )
+    (home / ".same-org-reset").mkdir(exist_ok=True)
+    (home / ".same-org-reset" / "config.yaml").write_text(
+        yaml.safe_dump({"pr": {"api_base": ""}}),
+        encoding="utf-8",
+    )
+    cfg_same_org = resolve_repo_config(
+        "SameProj/same-app", project="same-org-reset", cwd=empty_cwd, home=home, worktrees_home=wt_home,
+    )
+    assert cfg_same_org.api_base == "https://dev.azure.com/contoso"
+    assert cfg_same_org.token_env == "GLOBAL_CONTOSO_PAT"
+
 

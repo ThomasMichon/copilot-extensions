@@ -91,6 +91,8 @@ def merge_pr_section(
     validate_api_base: Callable[[str], str],
     base_default_proto: str | None = None,
     base_default_api: str = "",
+    overlay_default_proto: str | None = None,
+    overlay_default_api: str | None = None,
 ) -> dict[str, Any]:
     """Merge PR config layers while clearing inherited credentials on provider/endpoint changes."""
     merged = dict(base)
@@ -100,9 +102,11 @@ def merge_pr_section(
         or base_default_proto
         or ("github" if has_base_creds else None)
     )
+    eff_over_default_proto = overlay_default_proto if overlay_default_proto is not None else base_default_proto
+    eff_over_default_api = overlay_default_api if overlay_default_api is not None else base_default_api
     over_has_proto = "provider" in overlay and overlay["provider"] is not None
     over_proto = normalize_protocol(overlay["provider"]) if over_has_proto else None
-    effective_over_proto = over_proto or ((base_default_proto or "github") if over_has_proto else None)
+    effective_over_proto = over_proto or ((eff_over_default_proto or "github") if over_has_proto else None)
     proto_changed = (
         over_has_proto
         and base_proto is not None
@@ -112,7 +116,7 @@ def merge_pr_section(
     base_api_raw = str(base.get("api_base") or "").strip() or base_default_api.strip()
     over_has_api = "api_base" in overlay and overlay["api_base"] is not None
     over_api_raw = str(overlay["api_base"]).strip() if over_has_api else ""
-    effective_over_api = over_api_raw or (base_default_api.strip() if over_has_api else "")
+    effective_over_api = over_api_raw or (eff_over_default_api.strip() if over_has_api else "")
     api_changed = False
     if over_has_api:
         cmp_base_proto = base_proto or ("github" if ("token_command" in base or "token_env" in base or base_api_raw) else None)
@@ -203,7 +207,10 @@ def layer_pr_sections(
                 reg_layer.pop("token_command", None)
                 reg_layer.pop("token_env", None)
         d_proto, d_api = _base_defaults()
-        merged_pr = rc._merge_pr_section(merged_pr, reg_layer, base_default_proto=d_proto, base_default_api=d_api)
+        merged_pr = rc._merge_pr_section(
+            merged_pr, reg_layer, base_default_proto=d_proto, base_default_api=d_api,
+            overlay_default_proto=inferred_proto, overlay_default_api=inferred_api,
+        )
         source = "registry"
 
     for layer_obj, next_source in (
@@ -214,7 +221,10 @@ def layer_pr_sections(
     ):
         if isinstance(layer_obj, dict):
             d_proto, d_api = _base_defaults()
-            merged_pr = rc._merge_pr_section(merged_pr, layer_obj, base_default_proto=d_proto, base_default_api=d_api)
+            merged_pr = rc._merge_pr_section(
+                merged_pr, layer_obj, base_default_proto=d_proto, base_default_api=d_api,
+                overlay_default_proto=inferred_proto, overlay_default_api=inferred_api,
+            )
             source = next_source
 
     if source == "inferred" and matched.project and (inferred_proto is not None or bool(inferred_api)):

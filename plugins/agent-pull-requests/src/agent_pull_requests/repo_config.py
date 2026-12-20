@@ -557,6 +557,8 @@ def _merge_pr_section(
     *,
     base_default_proto: str | None = None,
     base_default_api: str = "",
+    overlay_default_proto: str | None = None,
+    overlay_default_api: str | None = None,
 ) -> dict[str, Any]:
     return _merge_pr_section_impl(
         base,
@@ -565,6 +567,8 @@ def _merge_pr_section(
         validate_api_base=_validate_api_base,
         base_default_proto=base_default_proto,
         base_default_api=base_default_api,
+        overlay_default_proto=overlay_default_proto,
+        overlay_default_api=overlay_default_api,
     )
 
 
