@@ -22,6 +22,8 @@ import urllib.request
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime
+import math
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -437,18 +439,44 @@ class ReleaseSelection:
     etag: str | None
 
 
+def _parse_release_timestamp(value: object) -> float | None:
+    """Parse an ISO-8601 GitHub release timestamp with explicit timezone to UTC epoch seconds."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    raw = value.strip()
+    if raw.endswith(("Z", "z")):
+        raw = raw[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    ts = parsed.timestamp()
+    return ts if math.isfinite(ts) and ts > 0.0 else None
+
+
 def select_latest_suite_release(
     releases: object,
     *,
     tag_prefix: str = "suite-oci-",
     etag: str | None = None,
 ) -> ReleaseSelection | None:
-    """Select the newest published non-draft suite release containing release + lock assets."""
+    """Select the newest published non-draft suite release containing release + lock assets.
+
+    GitHub's ``/releases`` listing can order same-day tags lexicographically by
+    tag name rather than by ``published_at`` (for example ``...-fe...`` before a
+    later ``...-52...`` release), so candidates are ranked by parsed
+    ``published_at`` (falling back to ``created_at``, then release ``id``, then
+    list order when timestamps are absent).
+    """
     if not _TAG_PREFIX_RE.fullmatch(tag_prefix):
         raise PlanError("tag_prefix must be a bounded identifier prefix")
     if not isinstance(releases, list):
         raise PlanError("GitHub releases payload must be a JSON list")
-    for item in releases:
+    best_rank: tuple[int, float, int, int] | None = None
+    best_candidate: tuple[str, str, str] | None = None
+    for idx, item in enumerate(releases):
         if not isinstance(item, dict) or item.get("draft"):
             continue
         tag_name = item.get("tag_name")
@@ -465,18 +493,30 @@ def select_latest_suite_release(
             url = asset.get("browser_download_url")
             if isinstance(name, str) and isinstance(url, str):
                 assets[name] = url
-        if "suite-release.json" in assets and "suite-release.lock.json" in assets:
-            return ReleaseSelection(
-                tag_name=tag_name,
-                release_asset_url=_validate_https_url(
-                    assets["suite-release.json"], "suite-release.json asset URL"
-                ),
-                lock_asset_url=_validate_https_url(
-                    assets["suite-release.lock.json"], "suite-release.lock.json asset URL"
-                ),
-                etag=etag,
+        if "suite-release.json" not in assets or "suite-release.lock.json" not in assets:
+            continue
+        ts = _parse_release_timestamp(item.get("published_at"))
+        if ts is None:
+            ts = _parse_release_timestamp(item.get("created_at"))
+        raw_id = item.get("id")
+        rel_id = raw_id if type(raw_id) is int and raw_id > 0 else 0
+        rank = (1 if ts is not None else 0, ts if ts is not None else 0.0, rel_id, -idx)
+        if best_rank is None or rank > best_rank:
+            best_rank = rank
+            best_candidate = (
+                tag_name,
+                assets["suite-release.json"],
+                assets["suite-release.lock.json"],
             )
-    return None
+    if best_candidate is None:
+        return None
+    best_tag, rel_url, lock_url = best_candidate
+    return ReleaseSelection(
+        tag_name=best_tag,
+        release_asset_url=_validate_https_url(rel_url, "suite-release.json asset URL"),
+        lock_asset_url=_validate_https_url(lock_url, "suite-release.lock.json asset URL"),
+        etag=etag,
+    )
 
 
 def _load_state(path: Path) -> dict[str, Any]:

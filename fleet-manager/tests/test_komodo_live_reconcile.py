@@ -665,3 +665,51 @@ def test_default_releases_url_and_byte_limit_fit_busy_release_feeds(tmp_path: Pa
     assert res2["status"] == "up_to_date"
     assert seen_calls[0] == (DEFAULT_RELEASES_URL, None)
     assert any("page=2" in url for url, _ in seen_calls)
+
+
+def test_select_latest_suite_release_prefers_newest_published_at_over_tag_order() -> None:
+    from fleet_manager.komodo_live_reconcile import select_latest_suite_release
+
+    def _entry(tag: str, published_at: str | None, rel_id: int) -> dict[str, Any]:
+        doc: dict[str, Any] = {
+            "id": rel_id,
+            "tag_name": tag,
+            "draft": False,
+            "assets": [
+                {"name": "suite-release.json", "browser_download_url": f"https://example.invalid/{tag}/rel.json"},
+                {"name": "suite-release.lock.json", "browser_download_url": f"https://example.invalid/{tag}/lock.json"},
+            ],
+        }
+        if published_at is not None:
+            doc["published_at"] = published_at
+        return doc
+
+    # GitHub returns same-day tags sorted lexicographically (fe... before 52...)
+    # even though 52... was published nearly 3 hours later.
+    releases = [
+        _entry("suite-oci-v2026.12.20-fe9d523032", "2026-12-20T10:09:53Z", 100),
+        _entry("suite-oci-v2026.12.20-beb76f6e1b", "2026-12-20T12:38:02Z", 102),
+        _entry("suite-oci-v2026.12.20-52549700a4", "2026-12-20T13:00:39Z", 103),
+    ]
+    selected = select_latest_suite_release(releases, tag_prefix="suite-oci-", etag='"e1"')
+    assert selected is not None
+    assert selected.tag_name == "suite-oci-v2026.12.20-52549700a4"
+    assert selected.etag == '"e1"'
+
+    # Same-second tie breaks deterministically by higher GitHub release id.
+    tied = [
+        _entry("suite-oci-v2026.12.20-ffff111111", "2026-12-20T13:00:39Z", 200),
+        _entry("suite-oci-v2026.12.20-0000222222", "2026-12-20T13:00:39Z", 205),
+    ]
+    tied_sel = select_latest_suite_release(tied)
+    assert tied_sel is not None
+    assert tied_sel.tag_name == "suite-oci-v2026.12.20-0000222222"
+
+    # Naive/malformed timestamps never outrank a valid timezone-aware published_at.
+    mixed = [
+        _entry("suite-oci-v2026.12.20-ffff999999", "2026-12-20T23:59:59", 999),
+        _entry("suite-oci-v2026.12.20-1111000000", "2026-12-20T13:00:39Z", 101),
+    ]
+    mixed_sel = select_latest_suite_release(mixed)
+    assert mixed_sel is not None
+    assert mixed_sel.tag_name == "suite-oci-v2026.12.20-1111000000"
