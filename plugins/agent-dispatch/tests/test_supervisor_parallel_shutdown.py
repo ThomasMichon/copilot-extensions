@@ -88,15 +88,19 @@ def test_shutdown_terminates_non_companion_units_in_parallel_with_shared_deadlin
             return -15
 
     rids = ["u1", "u2", "u3", "u4"]
+    stuck_rids = {"u2", "u3", "u4"}
+    procs: dict[str, DelayedProc] = {}
     daemon = SupervisorDaemon(_NoopClient(), "fixture-machine")
     for rid in rids:
         reg = _reg(rid)
+        proc = DelayedProc(rid, stuck=(rid in stuck_rids))
+        procs[rid] = proc
         daemon._units[rid] = ManagedUnit(
             registration_id=rid,
             kind=RegistrationKind.SUPERVISED_LANE,
             fingerprint=_spec_fingerprint(reg),
             registration=reg,
-            proc=DelayedProc(rid, stuck=(rid == "u2")),
+            proc=proc,
         )
 
     daemon._source_handoff = {"phase": "withdrawing"}
@@ -106,10 +110,13 @@ def test_shutdown_terminates_non_companion_units_in_parallel_with_shared_deadlin
 
     first_wait = next(i for i, entry in enumerate(events) if entry.startswith("wait:"))
     assert events[:first_wait] == [f"term:{rid}" for rid in rids]
-    # Shared 0.25s deadline caps total wait well below serial 4 * 0.25s = 1.0s.
-    assert elapsed < 0.65
-    # Fail-closed under source_withdrawing: stuck u2 stays in _units, exited ones clear.
-    assert set(daemon._units) == {"u2"}
+    # Shared 0.25s deadline caps total wait well below per-unit 3 * 0.25s + 0.05s = 0.80s,
+    # and subsequent stuck units only receive the exhausted remainder.
+    assert elapsed < 0.55
+    assert procs["u3"].wait_timeouts and (procs["u3"].wait_timeouts[0] or 0.0) < 0.05
+    assert procs["u4"].wait_timeouts and (procs["u4"].wait_timeouts[0] or 0.0) < 0.05
+    # Fail-closed under source_withdrawing: stuck units stay in _units, exited u1 clears.
+    assert set(daemon._units) == stuck_rids
 
 
 def test_shutdown_stops_companion_units_in_parallel_and_preserves_fail_closed() -> None:
