@@ -1486,3 +1486,166 @@ def test_reclaim_preserves_new_essential_segment_arriving_during_removal(
     assert (live / "events.2.jsonl").is_file()
     assert "brand-new rotated segment" in (live / "events.2.jsonl").read_text(encoding="utf-8")
 
+
+def test_standalone_run_compact_captures_usage_evidence_and_requires_completeness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+
+    cfg, src, _dest = _make_cfg(
+        tmp_path, codec="zip", redact=False, files="essential", usage_capture=True,
+    )
+    monkeypatch.setattr(compact_mod, "tracked_worktree_paths", lambda: set())
+
+    cold = _write_rotated_session(
+        src / "session-state",
+        "standalone-acct",
+        updated=NOW - timedelta(days=50),
+        cwd="C:/repo/gone",
+        evidence_only=True,
+    )
+    (cold / "usage-evidence.json").unlink()
+
+    # 1. Incomplete accounting (missing session-store.db) -> skips compaction, keeps live dir.
+    incomplete_res = compact_mod.run_compact(cfg)
+    assert incomplete_res.compacted == 0
+    assert cold.is_dir()
+    assert not sessions.is_archived("standalone-acct", cfg.compact_archive_root, "zip")
+
+    # 2. Complete accounting in session-store.db -> captures usage-evidence.json before archival.
+    db_path = src / "session-store.db"
+    with sqlite3.connect(db_path) as db:
+        db.execute(
+            "CREATE TABLE assistant_usage_events ("
+            "session_id TEXT, created_at TEXT, model TEXT, input_tokens INTEGER, "
+            "output_tokens INTEGER, token_details_json TEXT)"
+        )
+        db.execute(
+            "INSERT INTO assistant_usage_events VALUES (?, ?, ?, ?, ?, ?)",
+            ("standalone-acct", "2026-02-01T10:00:05Z", "model-alpha", 6400, 320, None),
+        )
+        db.commit()
+
+    complete_res = compact_mod.run_compact(cfg)
+    assert complete_res.compacted == 1
+    assert not cold.exists()
+    arc = cfg.compact_archive_root / "standalone-acct.zip"
+    assert arc.is_file()
+    assert "usage-evidence.json" in _archive_members(arc)
+    ref = sessions.SessionRef("standalone-acct", "archive", arc, cfg.compact_archive_root)
+    summary = analyze_session(ref)
+    assert summary is not None
+    assert summary["accounting_source"] == "usage-evidence"
+    assert summary["usage"]["totals"]["input_tokens_total"] == 6400
+
+
+def test_nonessential_cleanup_does_not_descend_directory_junction_or_symlink(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+    from agent_logger.sync import protected_archive_reclaim
+
+    outside = tmp_path / "outside-target"
+    outside.mkdir()
+    victim = outside / "keep-me.txt"
+    victim.write_text("must not be deleted", encoding="utf-8")
+
+    tree = tmp_path / "verified-tree"
+    (tree / "files").mkdir(parents=True)
+    (tree / "files" / "junk.txt").write_text("disposable", encoding="utf-8")
+    link_dir = tree / "files" / "redirected"
+
+    if os.name == "nt":
+        proc = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link_dir), str(outside)],
+            capture_output=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            pytest.skip("directory junction creation unavailable")
+    else:
+        link_dir.symlink_to(outside, target_is_directory=True)
+
+    assert protected_archive_reclaim._remove_nonessential_tree(tree)
+    assert not tree.exists()
+    # Target outside the session MUST remain completely untouched!
+    assert victim.is_file()
+    assert victim.read_text(encoding="utf-8") == "must not be deleted"
+
+
+def test_restore_staged_preserves_unrestored_members_on_recreated_dest_or_rename_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_logger.sync import protected_archive_reclaim
+
+    # 1. Destination file recreated -> staged copy must stay preserved in staged_root.
+    staged = tmp_path / "staged.s1.tmp"
+    verified = tmp_path / "verified.s1.tmp"
+    staged.mkdir()
+    verified.mkdir()
+    (staged / "events.jsonl").write_text('{"important": "staged"}\n', encoding="utf-8")
+    (verified / "events.jsonl").write_text('{"recreated": true}\n', encoding="utf-8")
+
+    protected_archive_reclaim._restore_staged_essential_members(staged, verified, ["events.jsonl"])
+    assert (staged / "events.jsonl").is_file()
+    assert '"staged"' in (staged / "events.jsonl").read_text(encoding="utf-8")
+
+    # 2. Rename failure -> staged copy must stay preserved in staged_root.
+    staged2 = tmp_path / "staged.s2.tmp"
+    verified2 = tmp_path / "verified.s2.tmp"
+    staged2.mkdir()
+    verified2.mkdir()
+    (staged2 / "events.1.jsonl").write_text('{"important": "seg1"}\n', encoding="utf-8")
+    monkeypatch.setattr(os, "rename", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("denied")))
+    protected_archive_reclaim._restore_staged_essential_members(
+        staged2, verified2, ["events.1.jsonl"],
+    )
+    assert (staged2 / "events.1.jsonl").is_file()
+    assert '"seg1"' in (staged2 / "events.1.jsonl").read_text(encoding="utf-8")
+
+
+def test_commit_point_open_handle_append_is_detected_and_recovered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, _src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
+    hub_machine = dest / "box"
+    hub_state = hub_machine / "session-state"
+    hub_archived = hub_machine / "archived"
+    live = _write_rotated_session(
+        hub_state, "commit-append", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    seg1_original = (live / "events.1.jsonl").read_bytes()
+    protected_archive.archive_protected_session(
+        live, hub_archived, codec="zip", protection=cfg.sync_protection,
+    )
+
+    real_unlink = os.unlink
+    injected = False
+
+    def _append_at_commit_unlink(path: str | os.PathLike[str]) -> None:
+        nonlocal injected
+        p = Path(str(path))
+        if not injected and p.name == "events.jsonl" and p.parent.name.startswith("staged."):
+            injected = True
+            with open(path, "ab") as open_handle:
+                open_handle.write(b'{"type":"user.message","data":{"content":"commit-point append"}}\n')
+                open_handle.flush()
+                if os.name == "nt":
+                    # On Windows, holding the open handle across unlink rejects deletion.
+                    real_unlink(path)
+                    return
+            real_unlink(path)
+            return
+        real_unlink(path)
+
+    monkeypatch.setattr(os, "unlink", _append_at_commit_unlink)
+    target = LocalTarget({"path": str(dest)})
+    target.protection = cfg.sync_protection
+    assert target.reconcile_hub("box") == 0
+    monkeypatch.setattr(os, "unlink", real_unlink)
+
+    assert injected
+    assert live.is_dir()
+    assert (live / "events.1.jsonl").read_bytes() == seg1_original
+    assert "commit-point append" in (live / "events.jsonl").read_text(encoding="utf-8")
+

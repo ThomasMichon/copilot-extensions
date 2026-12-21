@@ -529,6 +529,21 @@ def run_compact(
                 file=sys.stderr,
             )
             return result
+        if protection.enabled:
+            from agent_logger.usage_capture import capture_for_sync
+
+            accounting_complete, accounting_failed = capture_for_sync(
+                cfg, {ref.id for ref in selected}, verbose=verbose,
+            )
+            if not accounting_complete:
+                msg = (
+                    "accounting capture incomplete; skipping protected compaction "
+                    "to preserve session-store usage evidence"
+                )
+                print(f"session-sync compact: {msg}", file=sys.stderr)
+                if accounting_failed:
+                    result.failed.append(msg)
+                return result
         _compact_selected(
             cfg,
             selected,

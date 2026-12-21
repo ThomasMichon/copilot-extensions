@@ -9,10 +9,10 @@ event appends or review-annotation updates are never lost.
 from __future__ import annotations
 
 import os
-import shutil
 import stat
 from contextlib import ExitStack
 from pathlib import Path
+from typing import BinaryIO
 
 from agent_logger import sessions
 from agent_logger.sync import protection as _protection
@@ -22,7 +22,11 @@ from agent_logger.sync.protected_archive_receipts import (
     _stat_revision,
     has_unresolved_live_projection,
 )
-from agent_logger.sync.provenance import existing_real_directory
+from agent_logger.sync.provenance import (
+    existing_real_directory,
+    is_link_or_reparse,
+    open_regular_no_follow,
+)
 from agent_logger.sync.targets import filesystem as _fs
 from agent_logger.sync.worktree_state_preservation import require_disposable_tree
 
@@ -95,42 +99,111 @@ def _has_any_essential_member(directory: Path) -> bool:
         return True
 
 
+def _rmdir_empty_tree(root: Path) -> bool:
+    """Remove only empty directories under *root* without deleting any file."""
+    if not os.path.lexists(_fs._windows_extended_path(root)):
+        return True
+    dirs: list[Path] = []
+    pending: list[Path] = [root]
+    while pending:
+        current = pending.pop()
+        try:
+            mode = _fs._lstat(current).st_mode
+        except OSError:
+            return False
+        if is_link_or_reparse(current, mode) or not stat.S_ISDIR(mode):
+            return False
+        dirs.append(current)
+        try:
+            with os.scandir(_fs._windows_extended_path(current)) as entries:
+                for entry in entries:
+                    child = current / entry.name
+                    try:
+                        child_mode = _fs._lstat(child).st_mode
+                    except OSError:
+                        return False
+                    if not is_link_or_reparse(child, child_mode) and stat.S_ISDIR(child_mode):
+                        pending.append(child)
+        except OSError:
+            return False
+    for directory in reversed(dirs):
+        try:
+            os.rmdir(_fs._windows_extended_path(directory))
+        except OSError:
+            return False
+    return not os.path.lexists(_fs._windows_extended_path(root))
+
+
 def _remove_nonessential_tree(root: Path) -> bool:
     """Remove only non-essential files and empty directories under *root*.
 
-    Never unlinks an essential member (even if one arrives concurrently during
-    cleanup) and removes directories only with ``os.rmdir``, so any newly
-    arrived essential file keeps its directory non-empty and survives intact.
+    Uses link/reparse-aware ``os.scandir`` traversal so Windows directory
+    junctions and symlinks are never descended (only the link entry itself is
+    removed). Never unlinks an essential member, and removes directories only
+    with ``os.rmdir`` so any newly arrived essential file survives intact.
     """
-    if not root.exists():
+    if not os.path.lexists(_fs._windows_extended_path(root)):
         return True
-    root_io = Path(_fs._windows_extended_path(root))
-    for dirpath, dirnames, filenames in os.walk(
-        str(root_io), topdown=False, followlinks=False,
-    ):
-        current = Path(dirpath)
-        rel_dir = current.relative_to(root_io)
-        for name in filenames:
-            rel = (rel_dir / name).as_posix() if rel_dir != Path(".") else name
+    try:
+        root_mode = _fs._lstat(root).st_mode
+    except OSError:
+        return False
+    if is_link_or_reparse(root, root_mode) or not stat.S_ISDIR(root_mode):
+        return False
+
+    dirs: list[Path] = []
+    pending: list[tuple[Path, str]] = [(root, "")]
+    while pending:
+        current, prefix = pending.pop()
+        dirs.append(current)
+        try:
+            with os.scandir(_fs._windows_extended_path(current)) as entries:
+                names = [entry.name for entry in entries]
+        except OSError:
+            return False
+        for name in names:
+            rel = f"{prefix}/{name}" if prefix else name
+            child = current / name
+            try:
+                child_mode = _fs._lstat(child).st_mode
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return False
+            if is_link_or_reparse(child, child_mode):
+                # Never descend into symlinks or Windows directory junctions;
+                # remove only the reparse entry itself.
+                child_io = _fs._windows_extended_path(child)
+                if stat.S_ISDIR(child_mode) and os.name == "nt":
+                    try:
+                        os.rmdir(child_io)
+                    except OSError:
+                        pass
+                else:
+                    try:
+                        os.unlink(child_io)
+                    except OSError:
+                        pass
+                continue
+            if stat.S_ISDIR(child_mode):
+                if _protection.is_essential_member(rel):
+                    return False
+                pending.append((child, rel))
+                continue
             if _protection.is_essential_member(rel):
                 return False
             try:
-                os.unlink(str(current / name))
-            except OSError:
-                pass
-        for name in dirnames:
-            child = current / name
-            try:
-                os.rmdir(str(child))
+                os.unlink(_fs._windows_extended_path(child))
             except OSError:
                 pass
     if _has_any_essential_member(root):
         return False
-    try:
-        os.rmdir(_fs._windows_extended_path(root))
-    except OSError:
-        return False
-    return not root.exists()
+    for directory in reversed(dirs):
+        try:
+            os.rmdir(_fs._windows_extended_path(directory))
+        except OSError:
+            return False
+    return not os.path.lexists(_fs._windows_extended_path(root))
 
 
 def sweep_reclaim_quarantine(reclaim_root: Path) -> None:
@@ -216,7 +289,12 @@ def _prepare_removable_and_track_snapshot(
 def _restore_staged_essential_members(
     staged_root: Path, verified_path: Path, moved: list[str],
 ) -> None:
-    """Move every previously staged essential member back into *verified_path*."""
+    """Move every staged essential member back into *verified_path*, preserving failures.
+
+    Never deletes unrestored files: if a destination was recreated or a rename
+    fails, the staged file remains intact inside *staged_root* for recovery,
+    and only empty directories are pruned.
+    """
     for member in reversed(moved):
         src = staged_root / member
         dst = verified_path / member
@@ -231,7 +309,155 @@ def _restore_staged_essential_members(
                 )
             except OSError:
                 pass
-    shutil.rmtree(staged_root, ignore_errors=True)
+    _rmdir_empty_tree(staged_root)
+
+
+def _rematerialize_from_fd(stream: BinaryIO, dst: Path) -> None:
+    """Rewrite a still-open inode's full bytes back to *dst* (including late appends)."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    stream.seek(0)
+    tmp = dst.with_name(f".{dst.name}.{_fs.short_unique_id()}.recover.tmp")
+    with open(_fs._windows_extended_path(tmp), "xb") as out:
+        while chunk := stream.read(1024 * 1024):
+            out.write(chunk)
+        out.flush()
+        os.fsync(out.fileno())
+    os.rename(_fs._windows_extended_path(tmp), _fs._windows_extended_path(dst))
+
+
+def _commit_staged_essential_members(
+    staged_root: Path,
+    verified_path: Path,
+    verified: SourceSnapshot,
+    moved: list[str],
+) -> tuple[bool, bool]:
+    """Unlink staged essential members with open-inode recovery on POSIX.
+
+    On POSIX, opens every staged member read-only BEFORE unlinking any of
+    them, unlinks each while keeping all descriptors open, and re-checks
+    ``os.fstat`` on every descriptor after all unlinks. If an open writer
+    appended to any inode across the commit point, every unlinked member
+    (including the late append) is rematerialized from its still-open
+    descriptor and restored back to *verified_path*.
+    """
+    if os.name == "nt":
+        backup_root = staged_root.with_name(f"{staged_root.name}.bak")
+        backup_root.mkdir(parents=True, exist_ok=True)
+        backed_up: list[str] = []
+        try:
+            for member in moved:
+                target = staged_root / member
+                try:
+                    info = _fs._lstat(target)
+                except OSError:
+                    _restore_staged_essential_members(staged_root, verified_path, moved)
+                    return False, True
+                if _stat_identity(info) != verified[member][:4]:
+                    _restore_staged_essential_members(staged_root, verified_path, moved)
+                    return False, True
+                bak = backup_root / member
+                bak.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.link(_fs._windows_extended_path(target), _fs._windows_extended_path(bak))
+                except OSError:
+                    _restore_staged_essential_members(staged_root, verified_path, moved)
+                    return False, True
+                backed_up.append(member)
+
+            unlinked: list[str] = []
+            mutated_nt = False
+            for member in moved:
+                target = staged_root / member
+                try:
+                    info = _fs._lstat(target)
+                except OSError:
+                    mutated_nt = True
+                    break
+                if _stat_identity(info) != verified[member][:4]:
+                    mutated_nt = True
+                    break
+                try:
+                    os.unlink(_fs._windows_extended_path(target))
+                except OSError:
+                    mutated_nt = True
+                    break
+                unlinked.append(member)
+
+            if mutated_nt:
+                for member in unlinked:
+                    bak = backup_root / member
+                    target = staged_root / member
+                    if os.path.lexists(_fs._windows_extended_path(bak)) and not os.path.lexists(
+                        _fs._windows_extended_path(target)
+                    ):
+                        try:
+                            os.rename(
+                                _fs._windows_extended_path(bak),
+                                _fs._windows_extended_path(target),
+                            )
+                        except OSError:
+                            pass
+                _restore_staged_essential_members(staged_root, verified_path, moved)
+                return False, True
+        finally:
+            for member in backed_up:
+                bak = backup_root / member
+                if os.path.lexists(_fs._windows_extended_path(bak)):
+                    try:
+                        os.unlink(_fs._windows_extended_path(bak))
+                    except OSError:
+                        pass
+            _rmdir_empty_tree(backup_root)
+        return _rmdir_empty_tree(staged_root), False
+
+    with ExitStack() as stack:
+        opened: dict[str, tuple[BinaryIO, tuple[int, int, int, int, int]]] = {}
+        for member in moved:
+            target = staged_root / member
+            try:
+                stream = stack.enter_context(open_regular_no_follow(target))
+                before = os.fstat(stream.fileno())
+            except OSError:
+                _restore_staged_essential_members(staged_root, verified_path, moved)
+                return False, True
+            if not stat.S_ISREG(before.st_mode) or _stat_identity(before) != verified[member][:4]:
+                _restore_staged_essential_members(staged_root, verified_path, moved)
+                return False, True
+            opened[member] = (stream, _stat_revision(before))
+
+        unlinked_posix: list[str] = []
+        mutated = False
+        for member in moved:
+            target = staged_root / member
+            try:
+                os.unlink(_fs._windows_extended_path(target))
+            except OSError:
+                mutated = True
+                break
+            unlinked_posix.append(member)
+
+        if not mutated:
+            for member, (stream, before_rev) in opened.items():
+                try:
+                    after_rev = _stat_revision(os.fstat(stream.fileno()))
+                except OSError:
+                    mutated = True
+                    break
+                if after_rev != before_rev:
+                    mutated = True
+                    break
+
+        if mutated:
+            for member in unlinked_posix:
+                stream, _ = opened[member]
+                try:
+                    _rematerialize_from_fd(stream, staged_root / member)
+                except OSError:
+                    pass
+            _restore_staged_essential_members(staged_root, verified_path, moved)
+            return False, True
+
+    return _rmdir_empty_tree(staged_root), False
 
 
 def _stage_and_commit_essential_removal(
@@ -313,8 +539,7 @@ def _stage_and_commit_essential_removal(
 
     # Commit point: all expected essential members are isolated and verified,
     # and zero essential members remain in verified_path.
-    shutil.rmtree(staged_root, ignore_errors=True)
-    return not staged_root.exists(), False
+    return _commit_staged_essential_members(staged_root, verified_path, verified, moved)
 
 
 def reclaim_session_if_unchanged(
