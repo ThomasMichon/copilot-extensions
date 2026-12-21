@@ -3,4 +3,4 @@ description: 'Interpret comment-only reviews under target policy'
 alwaysApply: true
 ---
 
-[owner: copilot-extensions-maintainer] Target review rules win. A current-head COMMENTED review with no open or previously missed issues ends the review loop, even with an advisory "Needs a closer look". Pass the remaining gates and merge; do not request another review.
+[owner: copilot-extensions-maintainer] Commented-verdict review fallback: target review rules win. A current-head COMMENTED review with no open or previously missed issues ends the review loop, even with an advisory "Needs a closer look". Pass remaining gates and merge; do not chase another review.
