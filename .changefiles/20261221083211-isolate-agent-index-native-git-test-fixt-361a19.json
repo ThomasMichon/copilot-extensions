@@ -1,0 +1,9 @@
+{
+  "comment": "Isolate agent-index native Git test fixtures from inherited Git configuration and repository overrides.",
+  "changes": [
+    {
+      "plugin": "agent-index",
+      "type": "patch"
+    }
+  ]
+}
