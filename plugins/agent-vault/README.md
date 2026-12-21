@@ -6,6 +6,10 @@
 existing service's Controller-channel source slice and its remaining native
 distribution/adoption gates. Local-only setup remains independent.
 
+[Central cached-read source slice](docs/central-read.md) describes the
+default-off scoped broker and local protected outage backup. It does not
+add an installed endpoint or activation option.
+
 Enabling this plugin exposes its guidance and commands, not its runtime.
 Automatic bootstrap, install/update participation and ordinary command
 provisioning require `"enabled": true` in the owning configuration. Without
