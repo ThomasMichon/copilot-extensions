@@ -66,9 +66,19 @@ def test_falls_back_to_direct_kill_when_group_unavailable(
     def _boom(_pid: int) -> int:
         raise OSError("no pgid")
 
+    win_calls: list[int] = []
     monkeypatch.setattr(os, "getpgid", _boom, raising=False)
+    monkeypatch.setattr(
+        _worktree_exec_cleanup,
+        "kill_windows_process_tree",
+        win_calls.append,
+    )
     proc = _FakeProc(pid=4321)
     worktrees._kill_process_tree(cast(asyncio.subprocess.Process, proc))
+    if sys.platform == "win32":
+        assert win_calls == [4321]
+    else:
+        assert win_calls == []
     assert proc.killed is True
 
 
