@@ -1870,6 +1870,7 @@ class FilesystemTarget(Target):
                 excluded_measurement_complete=detritus.measurement_complete,
                 deferred_sessions=_deferred_session_ids(locked_paths),
                 index_deferred=_index_deferred(locked_paths),
+                deferred_files=tuple(str(path) for path in locked_paths),
             )
 
     def _record_process_log_health(
@@ -1969,6 +1970,7 @@ class FilesystemTarget(Target):
 
     def record_pass_outcome(
         self, machine: str, pass_outcome: dict[str, Any], accounting: dict[str, Any],
+        *, session_deferrals: tuple[str, ...] | None = None, prior_session_streak: int | None = None,
     ) -> dict[str, Any]:
         try:
             with self._machine_publication(machine, readonly=True) as root:
@@ -1977,7 +1979,10 @@ class FilesystemTarget(Target):
             return dict(pass_outcome)
         if machine_root is None:
             return dict(pass_outcome)
-        return write_pass_outcome_meta(machine_root, pass_outcome, accounting)
+        return write_pass_outcome_meta(
+            machine_root, pass_outcome, accounting,
+            session_deferrals=session_deferrals, prior_session_streak=prior_session_streak,
+        )
 
     def heartbeat(self, machine: str) -> None:
         """Re-stamp destination health metadata, no transfer -- see

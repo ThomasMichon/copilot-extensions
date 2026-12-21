@@ -19,6 +19,7 @@ from typing import Any
 from agent_logger.sync.health import (
     MAX_DEFERRED_FILE_SAMPLES,
     MAX_DEFERRED_PATH_CHARS,
+    _aggregate_health,
     merge_health,
     migrate_legacy_health,
     validate_recorded_health,
@@ -148,13 +149,19 @@ def write_pass_outcome_meta(
     dest: Path,
     pass_outcome: dict[str, Any],
     accounting: dict[str, Any],
+    *,
+    session_deferrals: tuple[str, ...] | None = None,
+    prior_session_streak: int | None = None,
 ) -> dict[str, Any]:
     """Record distinct transfer and usage-accounting pass outcomes into ``sync-meta.json``.
 
     Preserves ``last_sync_utc`` and ``sync_legs`` from the last completed
     transfer while recording the latest pass's separate transfer and
-    accounting results. A missing or malformed ``sync-meta.json`` is left
-    untouched rather than overwritten.
+    accounting results. When a multi-batch full reconciliation deferred files
+    in an earlier batch and a later clean batch overwrote ``session-state``
+    leg status, *session_deferrals* restores the aggregated partial state.
+    A missing or malformed ``sync-meta.json`` is left untouched rather than
+    overwritten.
     """
     from agent_logger.sync.pass_outcome import derive_pass_status, validate_pass_outcome
 
@@ -163,15 +170,37 @@ def write_pass_outcome_meta(
         if previous is None:
             return dict(pass_outcome)
         if "sync_legs" in previous:
-            validate_recorded_health(previous)
+            legs = validate_recorded_health(previous)
             aggregate_transfer = str(previous["status"])
         else:
             migrated = dict(previous)
             migrate_legacy_health(migrated)
+            legs = migrated["sync_legs"]
             aggregate_transfer = str(migrated["status"])
     except OSError as exc:
         log.warning("cannot update pass outcome metadata at %s: %s", dest, exc)
         return dict(pass_outcome)
+
+    metadata = dict(previous)
+    if session_deferrals:
+        ss_leg = dict(legs["session-state"])
+        if ss_leg["status"] != "partial" or ss_leg["deferred_file_count"] < len(session_deferrals):
+            base_streak = (
+                prior_session_streak
+                if prior_session_streak is not None
+                else ss_leg.get("consecutive_partial_count", 0)
+            )
+            ss_leg["status"] = "partial"
+            ss_leg["consecutive_partial_count"] = min(base_streak, 999_999) + 1
+            ss_leg["deferred_file_count"] = len(session_deferrals)
+            ss_leg["deferred_files"] = [
+                str(path)[:MAX_DEFERRED_PATH_CHARS]
+                for path in session_deferrals[:MAX_DEFERRED_FILE_SAMPLES]
+            ]
+            legs["session-state"] = ss_leg
+            metadata["sync_legs"] = legs
+            metadata.update(_aggregate_health(legs))
+            aggregate_transfer = str(metadata["status"])
 
     resolved = dict(pass_outcome)
     if resolved.get("transfer_status") == "unchanged":
@@ -185,7 +214,6 @@ def write_pass_outcome_meta(
         worktree_state_failed=bool(resolved.get("worktree_state_failed", False)),
         exit_code=int(resolved.get("exit_code", 0)),
     )
-    metadata = dict(previous)
     metadata["pass_outcome"] = resolved
     metadata["accounting"] = dict(accounting)
     try:

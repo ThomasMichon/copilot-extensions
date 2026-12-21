@@ -177,7 +177,12 @@ def validate_pass_outcome(
         raise OSError("inconsistent accounting budget count")
     if acc["failure_count"] != (acc["budget_exceeded_count"] + acc["other_failure_count"]):
         raise OSError("inconsistent accounting failure count")
-    if acc["gap_count"] < acc["missing_transcript_count"]:
+    min_gaps = (
+        acc["missing_transcript_count"]
+        + int(acc["missing_store"])
+        + int(acc["missing_source"])
+    )
+    if acc["gap_count"] < min_gaps:
         raise OSError("inconsistent accounting gap count")
     if (accounting_status == "failed") != (acc["failure_count"] > 0):
         raise OSError("inconsistent accounting failed status")
@@ -208,6 +213,34 @@ def transfer_status_for_push(result: Any) -> str:
     return "ok"
 
 
+def prior_session_partial_streak(target: Target, machine: str) -> int:
+    """Return the recorded ``session-state`` partial streak before a transfer pass."""
+    status = target.sync_status(machine)
+    if not status.supported or status.error or not isinstance(status.metadata, dict):
+        return 0
+    legs = status.metadata.get("sync_legs")
+    if isinstance(legs, dict) and isinstance(legs.get("session-state"), dict):
+        val = legs["session-state"].get("consecutive_partial_count")
+        if type(val) is int and val >= 0:
+            return val
+    legacy = status.metadata.get("consecutive_partial_count")
+    if type(legacy) is int and legacy >= 0:
+        return legacy
+    return 0
+
+
+def session_deferrals_for_push(result: Any) -> tuple[str, ...] | None:
+    """Return deferred session-transfer paths when *result* had deferrals, else ``None``."""
+    if not result.ok:
+        return None
+    if result.deferred_files:
+        return tuple(dict.fromkeys(str(path) for path in result.deferred_files))
+    fallback = [f"session-state/{sid}" for sid in result.deferred_sessions]
+    if result.index_deferred:
+        fallback.append("session-store.db")
+    return tuple(dict.fromkeys(fallback)) if fallback else None
+
+
 def format_pass_summary(
     pass_outcome: dict[str, Any], accounting: SyncAccountingOutcome,
 ) -> str:
@@ -224,7 +257,7 @@ def format_pass_summary(
     return "session-sync: summary " + " ".join(parts)
 
 
-def record_and_print_pass_summary(
+def persist_pass_outcome(
     target: Target,
     machine: str,
     *,
@@ -234,8 +267,10 @@ def record_and_print_pass_summary(
     worktree_state_failed: bool,
     exit_code: int,
     transfer_detail: str | None = None,
+    session_deferrals: tuple[str, ...] | None = None,
+    prior_session_streak: int | None = None,
 ) -> dict[str, Any]:
-    """Persist ``pass_outcome``/``accounting`` to target metadata and print summary."""
+    """Persist ``pass_outcome``/``accounting`` to target metadata and return resolved outcome."""
     outcome = build_pass_outcome(
         transfer_status=transfer_status,
         accounting_status=accounting.status,
@@ -245,7 +280,13 @@ def record_and_print_pass_summary(
         transfer_detail=transfer_detail,
     )
     accounting_meta = accounting.to_metadata()
-    resolved = target.record_pass_outcome(machine, outcome, accounting_meta)
+    resolved = target.record_pass_outcome(
+        machine,
+        outcome,
+        accounting_meta,
+        session_deferrals=session_deferrals,
+        prior_session_streak=prior_session_streak,
+    )
     if resolved.get("transfer_status") == "unchanged":
         resolved = build_pass_outcome(
             transfer_status="ok",
@@ -256,8 +297,44 @@ def record_and_print_pass_summary(
             transfer_detail=transfer_detail,
             recorded_utc=resolved.get("recorded_utc"),
         )
+    return resolved
+
+
+def print_pass_summary(
+    resolved: dict[str, Any], accounting: SyncAccountingOutcome, exit_code: int,
+) -> None:
+    """Emit the single-line pass closeout summary."""
     stream = sys.stderr if exit_code != 0 else sys.stdout
     print(format_pass_summary(resolved, accounting), file=stream)
+
+
+def record_and_print_pass_summary(
+    target: Target,
+    machine: str,
+    *,
+    transfer_status: str,
+    accounting: SyncAccountingOutcome,
+    process_logs_failed: bool,
+    worktree_state_failed: bool,
+    exit_code: int,
+    transfer_detail: str | None = None,
+    session_deferrals: tuple[str, ...] | None = None,
+    prior_session_streak: int | None = None,
+) -> dict[str, Any]:
+    """Persist ``pass_outcome``/``accounting`` to target metadata and print summary."""
+    resolved = persist_pass_outcome(
+        target,
+        machine,
+        transfer_status=transfer_status,
+        accounting=accounting,
+        process_logs_failed=process_logs_failed,
+        worktree_state_failed=worktree_state_failed,
+        exit_code=exit_code,
+        transfer_detail=transfer_detail,
+        session_deferrals=session_deferrals,
+        prior_session_streak=prior_session_streak,
+    )
+    print_pass_summary(resolved, accounting, exit_code)
     return resolved
 
 

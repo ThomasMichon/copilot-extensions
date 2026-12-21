@@ -206,6 +206,9 @@ def _push_incremental(
     total_excluded_files = 0
     total_excluded_bytes = 0
     excluded_roots: list[str] = []
+    deferred_sessions: list[str] = []
+    deferred_files: list[str] = []
+    index_deferred = False
     measurement_complete = True
     batch_count = 0
     # An unfiltered reconciliation with zero session dirs still needs one
@@ -227,6 +230,9 @@ def _push_incremental(
         total_excluded_files += result.excluded_file_count
         total_excluded_bytes += result.excluded_byte_count
         excluded_roots.extend(result.excluded_roots)
+        deferred_sessions.extend(result.deferred_sessions)
+        deferred_files.extend(result.deferred_files)
+        index_deferred = index_deferred or result.index_deferred
         measurement_complete = measurement_complete and result.excluded_measurement_complete
         _record_push_result(tracker, snapshot, result, unfiltered, index_snapshot)
         pp.add(result)
@@ -249,13 +255,11 @@ def _push_incremental(
         if all_ids else "full reconciliation: nothing to push"
     )
     return pp.finish(PushResult(
-        ok=True,
-        detail=detail,
-        file_count=total_files,
-        excluded_file_count=total_excluded_files,
-        excluded_byte_count=total_excluded_bytes,
-        excluded_roots=tuple(excluded_roots),
-        excluded_measurement_complete=measurement_complete,
+        ok=True, detail=detail, file_count=total_files,
+        excluded_file_count=total_excluded_files, excluded_byte_count=total_excluded_bytes,
+        excluded_roots=tuple(excluded_roots), excluded_measurement_complete=measurement_complete,
+        deferred_sessions=tuple(dict.fromkeys(deferred_sessions)),
+        index_deferred=index_deferred, deferred_files=tuple(dict.fromkeys(deferred_files)),
     ))
 
 
@@ -359,6 +363,7 @@ def run_sync(
             if cres.failed:
                 print(f"session-sync: {len(cres.failed)} compaction failure(s): {'; '.join(cres.failed)}", file=sys.stderr)
 
+        prior_streak = _po.prior_session_partial_streak(target, machine)
         result = timed_call(
             "session-transfer", _push_incremental, cfg, target, source, machine, include, force_full=full, verbose=verbose
         )
@@ -428,6 +433,14 @@ def run_sync(
 
         run_post_push_analytics(cfg, target, source, machine, include, verbose=verbose)
 
+        exit_code = 1 if (process_logs_failed or accounting_failed or worktree_state_failed) else 0
+        resolved_outcome = _po.persist_pass_outcome(
+            target, machine, transfer_status=transfer_status, accounting=accounting,
+            process_logs_failed=bool(process_logs_failed),
+            worktree_state_failed=bool(worktree_state_failed), exit_code=exit_code,
+            session_deferrals=_po.session_deferrals_for_push(result),
+            prior_session_streak=prior_streak,
+        )
         notify = cfg.sync_notify
         if notify["url"]:
             sent = post_notify(
@@ -435,12 +448,7 @@ def run_sync(
             )
             if verbose:
                 print(f"session-sync: notify {'sent' if sent else 'failed (ignored)'}")
-        exit_code = 1 if (process_logs_failed or accounting_failed or worktree_state_failed) else 0
-        _po.record_and_print_pass_summary(
-            target, machine, transfer_status=transfer_status, accounting=accounting,
-            process_logs_failed=bool(process_logs_failed),
-            worktree_state_failed=bool(worktree_state_failed), exit_code=exit_code,
-        )
+        _po.print_pass_summary(resolved_outcome, accounting, exit_code)
         return exit_code
     return 0
 

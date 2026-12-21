@@ -539,3 +539,165 @@ def test_fleet_health_handles_unhashable_pass_outcome_status_fields(
     assert by_machine["corrupt-box"]["health"] == "unhealthy"
     assert by_machine["corrupt-box"]["reason"] == "invalid_pass_outcome"
 
+
+def test_full_reconciliation_preserves_earlier_batch_deferral_when_final_batch_is_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_logger.sync.targets import filesystem
+
+    data = _cfg(tmp_path).as_dict()
+    data["sync"]["change_tracking"] = {"enabled": True, "batch_size": 1}
+    cfg = Config(data, tmp_path / "home")
+    _write_session(cfg.sync_source, "s1")
+    _write_session(cfg.sync_source, "s2")
+    _write_store(cfg.sync_source, {"s1": 1, "s2": 1})
+
+    real_copy = filesystem._copy_replace
+    deferred_once = False
+
+    def _lock_first_batch(src: Path, dst: Path) -> None:
+        nonlocal deferred_once
+        if not deferred_once and src.name == "events.jsonl" and src.parent.name == "s1":
+            deferred_once = True
+            raise filesystem._LockedSourceFile("simulated locked file in batch 1")
+        real_copy(src, dst)
+
+    monkeypatch.setattr(filesystem, "_copy_replace", _lock_first_batch)
+    assert engine.run_sync(cfg, full=True) == 0
+    assert deferred_once
+    out = capsys.readouterr().out
+    assert "session-sync: summary pass=partial transfer=partial accounting=ok" in out
+
+    recorded = meta.read_sync_meta(tmp_path / "dest" / "synthetic")
+    assert recorded is not None
+    assert recorded["status"] == "partial"
+    assert recorded["sync_legs"]["session-state"]["status"] == "partial"
+    assert recorded["sync_legs"]["session-state"]["deferred_file_count"] == 1
+    assert any("s1" in p for p in recorded["sync_legs"]["session-state"]["deferred_files"])
+    assert recorded["pass_outcome"]["status"] == "partial"
+    assert recorded["pass_outcome"]["transfer_status"] == "partial"
+
+    assert engine.do_health(
+        cfg, fleet=False, machines=[], max_age_hours=12, partial_threshold=3, json_output=False,
+    ) == 0
+    assert "synthetic: degraded (transient_partial)" in capsys.readouterr().out
+
+
+def test_post_notify_observes_persisted_pass_outcome_before_callback_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    data = _cfg(tmp_path).as_dict()
+    data["sync"]["notify"] = {"url": "https://example.test/hook", "timeout": 1}
+    cfg = Config(data, tmp_path / "home")
+    _write_session(cfg.sync_source, "s-over")
+    _write_store(cfg.sync_source, {"s-over": 20001})
+
+    observed: dict[str, Any] = {}
+
+    def _inspect_on_notify(
+        url: str, machine: str, **_kwargs: Any,
+    ) -> bool:
+        recorded = meta.read_sync_meta(tmp_path / "dest" / machine)
+        observed["meta"] = recorded
+        observed["health"] = classify_sync_health(
+            machine,
+            SyncStatus(supported=True, metadata=recorded),
+            max_age_hours=12,
+            partial_threshold=3,
+        )
+        return True
+
+    monkeypatch.setattr(engine, "post_notify", _inspect_on_notify)
+    assert engine.run_sync(cfg) == 1
+    _ = capsys.readouterr()
+    assert observed["meta"] is not None
+    assert observed["meta"]["pass_outcome"]["status"] == "failed"
+    assert observed["meta"]["pass_outcome"]["transfer_status"] == "ok"
+    assert observed["meta"]["accounting"]["status"] == "failed"
+    assert observed["health"].health == "unhealthy"
+    assert observed["health"].reason == "accounting_failed"
+
+
+def test_validation_rejects_partial_transfer_status_with_clean_leg_metadata(
+    tmp_path: Path,
+) -> None:
+    meta.write_sync_meta(tmp_path, "machine", "local", "ok", 2)
+    tampered = meta.read_sync_meta(tmp_path)
+    assert tampered is not None
+    tampered["pass_outcome"] = {
+        "status": "partial",
+        "exit_code": 0,
+        "recorded_utc": "2026-01-01T00:00:00Z",
+        "transfer_status": "partial",
+        "accounting_status": "ok",
+        "process_logs_failed": False,
+        "worktree_state_failed": False,
+    }
+    tampered["accounting"] = {
+        "status": "ok",
+        "complete": True,
+        "updated_sessions": 2,
+        "deferred_count": 0,
+        "missing_transcript_count": 0,
+        "missing_store": False,
+        "missing_source": False,
+        "row_budget_exceeded_count": 0,
+        "time_budget_exceeded_count": 0,
+        "budget_exceeded_count": 0,
+        "failure_count": 0,
+        "other_failure_count": 0,
+        "gap_count": 0,
+        "rebuilt_count": 0,
+    }
+    classified = classify_sync_health(
+        "machine",
+        SyncStatus(supported=True, metadata=tampered),
+        max_age_hours=12,
+        partial_threshold=3,
+    )
+    assert classified.health == "unhealthy"
+    assert classified.reason == "invalid_pass_outcome"
+
+
+@pytest.mark.parametrize("flag", ["missing_store", "missing_source"])
+def test_validation_rejects_missing_store_or_missing_source_with_zero_gaps(
+    tmp_path: Path, flag: str,
+) -> None:
+    meta.write_sync_meta(tmp_path, "machine", "local", "ok", 2)
+    tampered = meta.read_sync_meta(tmp_path)
+    assert tampered is not None
+    tampered["pass_outcome"] = {
+        "status": "ok",
+        "exit_code": 0,
+        "recorded_utc": "2026-01-01T00:00:00Z",
+        "transfer_status": "ok",
+        "accounting_status": "ok",
+        "process_logs_failed": False,
+        "worktree_state_failed": False,
+    }
+    tampered["accounting"] = {
+        "status": "ok",
+        "complete": True,
+        "updated_sessions": 0,
+        "deferred_count": 0,
+        "missing_transcript_count": 0,
+        "missing_store": flag == "missing_store",
+        "missing_source": flag == "missing_source",
+        "row_budget_exceeded_count": 0,
+        "time_budget_exceeded_count": 0,
+        "budget_exceeded_count": 0,
+        "failure_count": 0,
+        "other_failure_count": 0,
+        "gap_count": 0,
+        "rebuilt_count": 0,
+    }
+    classified = classify_sync_health(
+        "machine",
+        SyncStatus(supported=True, metadata=tampered),
+        max_age_hours=12,
+        partial_threshold=3,
+    )
+    assert classified.health == "unhealthy"
+    assert classified.reason == "invalid_pass_outcome"
+
+

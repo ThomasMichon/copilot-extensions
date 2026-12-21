@@ -266,8 +266,8 @@ def classify_sync_health(
     if (
         pass_outcome is not None
         and legs is not None
-        and pass_outcome["transfer_status"] == "ok"
-        and metadata.get("status") != "ok"
+        and pass_outcome["transfer_status"] in {"ok", "partial"}
+        and pass_outcome["transfer_status"] != metadata.get("status")
     ):
         return SyncHealth(
             machine,

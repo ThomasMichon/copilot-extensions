@@ -542,7 +542,13 @@ class Target(ABC):
         return SyncStatus(supported=False)
 
     def record_pass_outcome(
-        self, machine: str, pass_outcome: dict[str, Any], accounting: dict[str, Any],
+        self,
+        machine: str,
+        pass_outcome: dict[str, Any],
+        accounting: dict[str, Any],
+        *,
+        session_deferrals: tuple[str, ...] | None = None,
+        prior_session_streak: int | None = None,
     ) -> dict[str, Any]:
         """Persist separate transfer and usage-accounting pass outcomes (best-effort)."""
         return dict(pass_outcome)
