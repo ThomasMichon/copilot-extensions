@@ -161,7 +161,7 @@ def _resolve_worktree_owner(
     if resolver is None:
         return None
     try:
-        resolved = resolver(target, local_only=True)
+        resolved = resolver(target, local_only=True, all_projects=True)
     except BridgeClientError as exc:
         if exc.status in (404, 503):
             return None

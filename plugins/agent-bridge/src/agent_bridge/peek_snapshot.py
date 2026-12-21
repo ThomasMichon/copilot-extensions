@@ -316,6 +316,7 @@ def presence(evs, last_line_bad, complete=True):
     mode = None
     pending = {}
     pending_asks = set()
+    ask_call_ids = set()
     pending_inputs = set()
     last = None
     busy = False
@@ -336,9 +337,14 @@ def presence(evs, last_line_bad, complete=True):
             request_id = d.get("requestId")
             if t == "tool.execution_start" and d.get("toolName") == "ask_user":
                 pending_asks.add(call_id or e.get("id"))
-            elif t == "tool.execution_complete" and call_id and call_id in pending_asks:
-                pending_asks.remove(call_id)
-                # A late answer clears the request without restarting a settled turn.
+                if call_id:
+                    ask_call_ids.add(call_id)
+            elif t == "tool.execution_complete" and call_id and (
+                call_id in pending_asks or call_id in ask_call_ids
+            ):
+                pending_asks.discard(call_id)
+                ask_call_ids.discard(call_id)
+                # A late answer or post-cancellation completion must not restart a settled/shut-down turn.
                 if not busy and last is not None and last.get("type") in SETTLED + ("session.shutdown",):
                     continue
             elif t in INPUT_REQUESTED:

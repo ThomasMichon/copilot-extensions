@@ -738,6 +738,20 @@ def test_root_cancellation_and_idle_clear_pending_input_for_later_turns(
     p = _presence(tmp_path / "root", _TURN + [ask, req, cleared, *next_turn])
     assert p["state"] == "busy"
 
+    late_complete = _ev("tool.execution_complete", 9, toolCallId="call-1")
+    after_shutdown = _presence(
+        tmp_path / "shutdown",
+        _TURN + [ask, req, cleared, _ev("session.shutdown", 7, shutdownType="routine"), late_complete],
+    )
+    assert after_shutdown["state"] == "absent"
+
+    after_autopilot_end = _presence(
+        tmp_path / "autopilot",
+        _TURN + [ask, req, cleared, _ev("session.mode_changed", 7, newMode="autopilot"),
+                 _ev("assistant.turn_end", 8), late_complete],
+    )
+    assert after_autopilot_end["state"] == "idle"
+
 
 def test_live_registry_lookup_errors_fail_closed_while_404_means_absent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
@@ -843,11 +857,19 @@ def test_worktree_selector_prefers_current_owner_over_ended_bridge_session(
         "worktree_id": "wt-mixed",
         "status": "idle",
     }
+    def strict_resolve_bridge(
+        handle: str, *, local_only: bool = False, project: str | None = None, all_projects: bool = False,
+    ) -> dict[str, Any]:
+        if project is None and not all_projects:
+            raise ValueError("pass project=... or all_projects=True")
+        assert local_only is True and all_projects is True and handle == "wt-mixed"
+        return {"bridge": {"registered_session_id": _ACP, "session_id": _ACP}}
+
     _set_client(
         monkeypatch,
         list_sessions=lambda: [second_active, ended],
         list_live_sessions=lambda: [current],
-        resolve_bridge=lambda handle, **_kw: {"bridge": {"registered_session_id": _ACP, "session_id": _ACP}},
+        resolve_bridge=strict_resolve_bridge,
     )
     _run_cli("presence", "wt-mixed", "--json")
     assert json.loads(capsys.readouterr().out)["session_id"] == _ACP
