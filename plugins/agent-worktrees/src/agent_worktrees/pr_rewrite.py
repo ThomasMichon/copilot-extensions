@@ -209,6 +209,7 @@ def push_changes(worktree_id: str, config: Config, record: tracking.WorktreeReco
             if recovery_reason is not None:
                 if pr.number is None:
                     raise ValueError("Recovery requires a numbered existing PR.")
+                assert remote_tip is not None
                 waived = pr_authority.assert_exclusive(
                     config, fresh, pr, recovery=True, destination_identity=identity,
                 )
@@ -231,6 +232,7 @@ def push_changes(worktree_id: str, config: Config, record: tracking.WorktreeReco
                     print(json.dumps(preview, sort_keys=True, indent=2))
                 return True
             if approved is not None:
+                assert remote_tip is not None
                 git_dir = Path(git_ops.git(
                     "rev-parse", "--absolute-git-dir", cwd=cwd, isolated_repository=True,
                 ).stdout.strip())

@@ -250,6 +250,8 @@ without a lease. All pre-push hooks and bounded process-tree timeouts still appl
 After a successful push, a short locked refresh preserves remote-tracking refs
 only if the named remote still matches the captured destination; a remote
 repoint never credits the old push to the new repository.
+For unleased force pushes, transport and tracking refresh use the same source
+commit ID, resolved before the push if the source is symbolic.
 Captured nonblank URLs and local-path identities retain their exact whitespace.
 Quoted temporary configuration preserves logical remote names containing `=`
 for forwarded hook lookups. The post-push probe

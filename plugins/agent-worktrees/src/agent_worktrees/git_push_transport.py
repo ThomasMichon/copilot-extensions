@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import logging
+import re
 import tempfile
 import shlex
 import uuid
@@ -93,6 +94,20 @@ def push(
     force: bool = False,
     timeout: float | None = push_timeout.DEFAULT_PUSH_TIMEOUT,
 ) -> git_ops.PushResult:
+    if force:
+        source, separator, target = branch.rpartition(":")
+        if separator and source and not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", source):
+            resolved = git_ops.git(
+                "--no-replace-objects", "rev-parse", "--verify", f"{source}^{{commit}}",
+                cwd=cwd, check=False, isolated_repository=True,
+            )
+            resolved_sha = resolved.stdout.strip()
+            if resolved.returncode != 0 or not resolved_sha:
+                return git_ops.PushResult(
+                    ok=False,
+                    stderr=resolved.stderr or f"Cannot resolve push source: {source}",
+                )
+            branch = f"{resolved_sha}:{target}"
     extra = (["--force"] if force else
              [f"--force-with-lease={branch.rsplit(':', 1)[-1]}:{force_with_lease_expect}"]
              if force_with_lease_expect is not None else
