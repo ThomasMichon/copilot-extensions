@@ -307,7 +307,7 @@ def _windows_replace_file(source: Path, target: Path) -> int:
 
 def _replace_lock_file(source: Path, target: Path) -> None:
     """Atomically replace ``target`` with ``source``, tolerating Windows reader contention."""
-    if os.name != "nt":
+    if platform.system() != "Windows":
         os.replace(str(source), str(target))
         return
     import ctypes
@@ -326,9 +326,7 @@ def _replace_lock_file(source: Path, target: Path) -> None:
                 if err in (2, 3):
                     raise
                 raise cast(OSError, getattr(ctypes, "WinError")(err)) from exc
-            if err in (2, 3):
-                continue
-            if err not in _WINDOWS_RETRY_WINERRORS:
+            if err not in _WINDOWS_RETRY_WINERRORS and err not in (2, 3):
                 raise cast(OSError, getattr(ctypes, "WinError")(err)) from exc
             time.sleep(_WINDOWS_REPLACE_DELAY_S)
 
@@ -378,7 +376,7 @@ def read_lock(path: Path | str) -> dict[str, Any] | None:
     """Parse a lock file's JSON payload, or None when absent/torn/unreadable."""
     p = Path(path)
     try:
-        if os.name == "nt":
+        if platform.system() == "Windows":
             from zdd.routing_persistence import open_reader
 
             with open_reader(p) as handle:
