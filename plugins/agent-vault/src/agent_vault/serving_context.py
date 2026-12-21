@@ -11,6 +11,8 @@ import subprocess
 import sys
 from xml.etree import ElementTree
 
+from agent_procutil import no_window_kwargs
+
 from . import config
 from .cache import cache_enabled_state, get_cache
 from .cache_protection import inspect
@@ -170,6 +172,7 @@ def use_interactive_task(error: ServingContextError) -> bool:
     try:
         query = subprocess.run(
             ["schtasks.exe", "/Query", "/TN", task, "/XML"], capture_output=True, timeout=10,
+            **no_window_kwargs(),
         )
         if query.returncode != 0 or len(query.stdout) > 65536:
             raise ValueError
@@ -194,6 +197,7 @@ def use_interactive_task(error: ServingContextError) -> bool:
     try:
         result = subprocess.run(
             ["schtasks.exe", "/Run", "/TN", task], capture_output=True, timeout=10,
+            **no_window_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         result = None

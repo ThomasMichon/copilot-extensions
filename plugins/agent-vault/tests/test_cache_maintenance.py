@@ -272,6 +272,24 @@ def test_unsettled_service_revocation_blocks_maintenance_of_a_retained_record(
     assert persistent._cache_file.read_bytes() == before
 
 
+def test_population_reports_a_refused_write_over_a_readable_stale_record(
+    cached_service: ServiceFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vault, persistent, _kpdb, _clock = cached_service
+    assert maintain(vault, operation="populate")["ok"]
+    before = persistent._cache_file.read_bytes()
+    monkeypatch.setattr(vault.cli, "get_entry", lambda *_a: "fixture-new-value")
+    monkeypatch.setattr(persistent, "_write_store_unlocked", lambda _store: False)
+
+    failed = maintain(vault, operation="populate")
+    assert failed == {
+        "ok": False, "code": "cache_write_failed",
+        "error": "selected service could not verify its protected cache write",
+    }
+    assert maintain(vault)["code"] == "cache_unavailable"
+    assert persistent._cache_file.read_bytes() == before
+
+
 def test_service_maintenance_preserves_root_namesakes_and_standard_field_aliases(
     cached_service: ServiceFixture, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

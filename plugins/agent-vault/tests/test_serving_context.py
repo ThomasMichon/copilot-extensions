@@ -65,6 +65,7 @@ def test_headless_updater_requests_successor_while_predecessor_is_running(
     monkeypatch.setattr(service_generation, "selected", lambda: True)
     monkeypatch.setattr(launch, "spawn_service", lambda *args: pytest.fail("spawned from updater"))
     monkeypatch.delenv(config.TASK_NAME_ENV, raising=False)
+    monkeypatch.setattr(serving_context, "no_window_kwargs", lambda: {"creationflags": 0x08000000})
     health = {
         "ok": True, "pid": 2, "generation_protocol": service_generation.PROTOCOL,
         "accepting_work": True, "runtime_generation": service_generation.PROCESS_GENERATION,
@@ -78,8 +79,9 @@ def test_headless_updater_requests_successor_while_predecessor_is_running(
     monkeypatch.setattr(service_generation, "endpoint_health", lambda _: resident)
     invocations: list[list[str]] = []
 
-    def run(argv: list[str], **_kwargs: object) -> SimpleNamespace:
+    def run(argv: list[str], **kwargs: object) -> SimpleNamespace:
         nonlocal resident
+        assert kwargs == {"capture_output": True, "timeout": 10, "creationflags": 0x08000000}
         invocations.append(argv)
         if argv[1] == "/Run":
             resident = health

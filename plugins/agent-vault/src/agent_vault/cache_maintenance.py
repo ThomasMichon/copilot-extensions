@@ -122,7 +122,7 @@ def handle(
                 context.cache_write_report = prior_report
             if value is None:
                 return _failure("entry_missing" if vault.cli.has_password(kpdb) else "needs_unlock")
-            if report.stage is not None:
+            if report.stage is not None or getattr(context, "cache_warning", None) == service_cache.WRITE_FAILED:
                 return _failure("cache_write_failed", report.stage)
         service_cache.require_binding(vault, service_cache.binding_for(
             kpdb, selected.group, config.normalize_entry(entry, selected.group), field,

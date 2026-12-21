@@ -18,13 +18,20 @@ from agent_vault.service_connections import VaultConnections
 
 if TYPE_CHECKING:
     from test_cache_targets import selected as selected, write
-    from test_service_cache import cached_service as cached_service
+    from test_service_cache import VERIFIED_OWNER, cached_service as cached_service
 else:
     from .test_cache_targets import selected as selected, write
-    from .test_service_cache import cached_service as cached_service
+    from .test_service_cache import VERIFIED_OWNER, cached_service as cached_service
 
 SelectedFixture = tuple[Path, Path, extensions.ExtensionRegistry]
 ServiceFixture = tuple[service.VaultService, cache.PersistentCache, str, list[float]]
+
+
+def qualified_ping() -> dict[str, Any]:
+    return {
+        "ok": True, "accepting_work": True, "cache_maintenance": cache_maintenance.describe(),
+        "serving_context": VERIFIED_OWNER.copy(),
+    }
 
 
 def configure(
@@ -66,7 +73,7 @@ def test_population_renders_fixed_service_failure(
 
     def respond(request: dict[str, Any]) -> dict[str, Any]:
         if request["action"] == "ping":
-            return {"ok": True, "accepting_work": True, "cache_maintenance": cache_maintenance.describe()}
+            return qualified_ping()
         return {"ok": False, "code": code, "error": "fixture-private-diagnostic"}
 
     native_transport(monkeypatch, respond)
@@ -85,10 +92,7 @@ def test_status_checks_the_selected_primary_even_without_entries(
     def respond(request: dict[str, Any]) -> dict[str, Any]:
         assert request["action"] == "ping" and request["inspect_cache_protection"] is True
         return {
-            "ok": True, "accepting_work": True, "cache_maintenance": cache_maintenance.describe(),
-            "serving_context": {
-                "state": "verified", "context": "windows-interactive", "primary_at_start": "readable",
-            },
+            **qualified_ping(),
             "cache_protection": {"primary": "unreadable", "replica": "unavailable"},
         }
 
@@ -103,6 +107,7 @@ def test_real_cli_and_json_transport_use_service_records_after_password_expiry(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], caller_database: bool,
 ) -> None:
     repository = configure(selected, monkeypatch)
+    monkeypatch.setattr(config, "IS_WINDOWS", True)
     vault, _persistent, kpdb, clock = cached_service
     monkeypatch.setattr(vault.cli, "get_entry", lambda _db, entry, field: entry + ":" + field)
     context_reads: list[bool] = []
@@ -177,7 +182,7 @@ def test_qualified_extension_failure_never_replays_on_another_route(
     ) -> dict[str, Any] | None:
         calls.append(request["action"])
         if request["action"] == "ping":
-            return {"ok": True, "accepting_work": True, "cache_maintenance": cache_maintenance.describe()}
+            return qualified_ping()
         if failure == "lost-reply":
             raise TimeoutError("fixture-private-reply-diagnostic")
         return None
@@ -266,7 +271,7 @@ def test_qualification_exception_diagnostics_do_not_escape_the_real_command(
     def available(request: dict[str, Any], *_arguments: object) -> dict[str, Any]:
         calls.append("available:" + request["action"])
         if request["action"] == "ping":
-            return {"ok": True, "accepting_work": True, "cache_maintenance": cache_maintenance.describe()}
+            return qualified_ping()
         return {
             "ok": True, "contract": cache_maintenance.CONTRACT, "version": 1,
             "owner": "selected-service", "present": True,
@@ -289,7 +294,7 @@ def test_qualification_exception_diagnostics_do_not_escape_the_real_command(
 
 
 @pytest.mark.parametrize("failure", [
-    "old-provider", "boolean-version", "wrong-owner", "unavailable",
+    "old-provider", "unverified-owner", "boolean-version", "wrong-owner", "unavailable",
     "rollback", "malformed-result", "needs-unlock",
 ])
 def test_unsupported_or_failed_provider_never_uses_local_cache_or_replays(
@@ -297,21 +302,25 @@ def test_unsupported_or_failed_provider_never_uses_local_cache_or_replays(
     capsys: pytest.CaptureFixture[str], failure: str,
 ) -> None:
     repository = configure(selected, monkeypatch)
+    monkeypatch.setattr(config, "IS_WINDOWS", True)
     calls: list[str] = []
 
     def send(request: dict[str, Any]) -> dict[str, Any] | None:
         calls.append(request["action"])
         if request["action"] == "ping":
-            descriptor = cache_maintenance.describe()
+            response = qualified_ping()
+            descriptor = response["cache_maintenance"]
             if failure == "old-provider":
-                return {"ok": True, "accepting_work": True}
+                response.pop("cache_maintenance")
+            if failure == "unverified-owner":
+                response.pop("serving_context")
             if failure == "boolean-version":
                 descriptor["version"] = True
             if failure == "wrong-owner":
                 descriptor["owner"] = "other"
             if failure == "unavailable":
                 return None
-            return {"ok": True, "accepting_work": True, "cache_maintenance": descriptor}
+            return response
         if failure == "malformed-result":
             return {"ok": True, "present": "yes", "error": "fixture-private-diagnostic"}
         return {
@@ -322,7 +331,7 @@ def test_unsupported_or_failed_provider_never_uses_local_cache_or_replays(
     native_transport(monkeypatch, send)
     assert cli.main(["--configuration-root", str(repository), "cache-populate"]) == 1
     assert calls == (
-        ["ping"] if failure in ("old-provider", "boolean-version", "wrong-owner", "unavailable")
+        ["ping"] if failure in ("old-provider", "unverified-owner", "boolean-version", "wrong-owner", "unavailable")
         else ["ping", "cache-maintenance"]
     )
     output = capsys.readouterr()
@@ -337,7 +346,7 @@ def test_missing_records_keep_verification_exit_status_without_local_access(
 
     def send(request: dict[str, Any]) -> dict[str, Any]:
         if request["action"] == "ping":
-            return {"ok": True, "accepting_work": True, "cache_maintenance": cache_maintenance.describe()}
+            return qualified_ping()
         return {
             "ok": True, "contract": cache_maintenance.CONTRACT, "version": 1,
             "owner": "selected-service", "present": request["entry"].startswith("/"),
@@ -359,7 +368,7 @@ def test_policy_without_targets_neither_warms_nor_claims_protected_readiness(
 
     def send(request: dict[str, Any]) -> dict[str, Any]:
         calls.append(request["action"])
-        return {"ok": True, "accepting_work": True, "cache_maintenance": cache_maintenance.describe()}
+        return qualified_ping()
 
     native_transport(monkeypatch, send)
     assert cli.main(["--configuration-root", str(repository), "cache-status", "--json"]) == 0
