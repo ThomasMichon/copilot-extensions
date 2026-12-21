@@ -168,6 +168,55 @@ _MISSED_COUNT = re.compile(
     re.IGNORECASE,
 )
 _BLOCK_TAGS = frozenset({"br", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "p"})
+_LITERAL_TAGS = frozenset({"code", "pre", "script", "style", "textarea", "xmp"})
+_FENCE_OPEN = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
+
+
+def _strip_markdown_code(body: str) -> str:
+    """Remove Markdown fenced blocks and inline code spans before HTML/marker parsing."""
+    lines: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    for line in body.splitlines(keepends=True):
+        if fence_char:
+            if re.match(rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*\r?\n?$", line):
+                fence_char = ""
+                fence_len = 0
+            lines.append("\n")
+            continue
+        if match := _FENCE_OPEN.match(line):
+            marker = match.group(1)
+            # CommonMark: info strings for backtick fences cannot contain backticks.
+            if marker[0] == "`" and "`" in line[match.end():]:
+                lines.append(line)
+            else:
+                fence_char = marker[0]
+                fence_len = len(marker)
+                lines.append("\n")
+            continue
+        lines.append(line)
+    text = "".join(lines)
+    out: list[str] = []
+    i = 0
+    length = len(text)
+    while i < length:
+        if text[i] != "`":
+            out.append(text[i])
+            i += 1
+            continue
+        run_end = i
+        while run_end < length and text[run_end] == "`":
+            run_end += 1
+        ticks = run_end - i
+        close = re.search(rf"(?<!`)`{{{ticks}}}(?!`)", text[run_end:])
+        if close is None:
+            out.append(text[i:run_end])
+            i = run_end
+        else:
+            span = text[run_end:run_end + close.start()]
+            out.append("\n" * span.count("\n") or " ")
+            i = run_end + close.end()
+    return "".join(out)
 
 
 def _clean_marker(text: str) -> str:
@@ -176,17 +225,25 @@ def _clean_marker(text: str) -> str:
 
 
 class _ReviewSummary(HTMLParser):
-    """Keep top-level review lines and count headings, not issue or PR descriptions."""
+    """Keep top-level review lines and count headings, not code examples or descriptions."""
 
     def __init__(self) -> None:
         super().__init__()
         self.text: list[list[str]] = [[]]
         self.headings: list[str] = []
         self._depth = 0
+        self._literal_stack: list[str] = []
         self._summary: list[str] | None = None
         self._has_summary = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in _LITERAL_TAGS:
+            if not self._depth and not self._literal_stack:
+                self.text[-1].append("\n")
+            self._literal_stack.append(tag)
+            return
+        if self._literal_stack:
+            return
         if tag == "details":
             if not self._depth:
                 self._has_summary = False
@@ -198,6 +255,14 @@ class _ReviewSummary(HTMLParser):
             self.text[-1].append("\n")
 
     def handle_endtag(self, tag: str) -> None:
+        if self._literal_stack:
+            if tag in self._literal_stack:
+                while self._literal_stack:
+                    if self._literal_stack.pop() == tag:
+                        break
+                if not self._depth and not self._literal_stack:
+                    self.text[-1].append("\n")
+            return
         if tag == "summary" and self._depth == 1 and self._summary is not None:
             heading = _clean_marker(" ".join(self._summary))
             if _OPEN_COUNT.fullmatch(heading) or _MISSED_COUNT.fullmatch(heading):
@@ -212,6 +277,8 @@ class _ReviewSummary(HTMLParser):
             self.text[-1].append("\n")
 
     def handle_data(self, data: str) -> None:
+        if self._literal_stack:
+            return
         if not self._depth:
             self.text[-1].append(data)
         elif self._depth == 1 and self._summary is not None:
@@ -220,12 +287,13 @@ class _ReviewSummary(HTMLParser):
 
 def _finding_signals(body: str) -> tuple[set[int], set[int]]:
     summary = _ReviewSummary()
-    summary.feed(body or "")
+    summary.feed(_strip_markdown_code(body or ""))
     summary.close()
     candidates = [
         _clean_marker(line)
         for part in summary.text
         for line in "".join(part).splitlines()
+        if not line.startswith(("    ", "\t"))
     ] + summary.headings
     opened: set[int] = set()
     missed: set[int] = set()

@@ -68,6 +68,44 @@ def test_top_level_narrative_prose_cannot_spoof_or_conflict_with_counts() -> Non
     assert pr_bar.finding_counts(_overview(f"{prose}\n\n{NO_OPEN}")) == (0, 0)
 
 
+@pytest.mark.parametrize("example", [
+    "```markdown\n**No open issues** 🎉\n```",
+    "~~~\nNo open issues\n~~~",
+    "    No open issues",
+    "`No open issues`",
+    "<pre><code>No open issues</code></pre>",
+    "<code>**No open issues**</code>",
+])
+def test_code_examples_cannot_spoof_clean_review(example: str) -> None:
+    body = _overview(f"Example output:\n\n{example}")
+    assert pr_bar.finding_counts(body) is None
+    result = pr_rounds.evaluate(_snapshot(body))
+    assert result.verdict == "unknown" and pr_rounds.EXIT[result.verdict] == 12
+
+
+@pytest.mark.parametrize("example", [
+    "Avoid matching `<details>` in inline code.",
+    "```html\n<details open>\n```\n",
+    "<code><details></code>",
+    "<pre><code><details><summary>No open issues</summary></code></pre>",
+])
+def test_code_example_details_tags_do_not_hide_real_counts(example: str) -> None:
+    body = _overview(f"{example}\n\n{_details('2 open issues')}")
+    assert pr_bar.finding_counts(body) == (2, 0)
+    result = pr_rounds.evaluate(_snapshot(body))
+    assert (result.verdict, result.trend) == ("continue", [2])
+
+
+def test_no_effective_reviews_returns_unknown_exit_12() -> None:
+    verdict, reason = pr_rounds.guard([])
+    assert verdict == "unknown" and pr_rounds.EXIT[verdict] == 12
+    assert "no effective reviews" in reason
+    snap = pr_bar.Snapshot(repo="example/widgets", number=1, head="h1", reviews=[])
+    result = pr_rounds.evaluate(snap)
+    assert result.verdict == "unknown" and result.round == 0
+    assert pr_rounds.EXIT[result.verdict] == 12
+
+
 @pytest.mark.parametrize("content", [
     f"{NO_OPEN}\n{_details('1 open issue')}",
     f"{_details('1 open issue')}\n{_details('2 open issues')}",
