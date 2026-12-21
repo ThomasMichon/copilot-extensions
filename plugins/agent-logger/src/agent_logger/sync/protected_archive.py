@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import hashlib
 import os
-import shutil
 import stat
 import tempfile
 from pathlib import Path
@@ -26,7 +25,6 @@ from agent_logger import sessions
 from agent_logger.session_codecs import ArchiveMemberDigest
 from agent_logger.sessions import SessionRef
 from agent_logger.sync import protection as _protection
-from agent_logger.sync.lock import sync_lock
 from agent_logger.sync.protected_archive_receipts import (
     ARCHIVE_FORMAT_ERRORS,
     ProtectedArchiveError as ProtectedArchiveError,
@@ -39,6 +37,11 @@ from agent_logger.sync.protected_archive_receipts import (
     verified_protected_archive_digests as verified_protected_archive_digests,
     verify_protected_archive as verify_protected_archive,
     write_archive_receipt as write_archive_receipt,
+)
+from agent_logger.sync.protected_archive_reclaim import (
+    RECLAIM_QUARANTINE_DIR as _RECLAIM_QUARANTINE_DIR,
+    reclaim_session_if_unchanged as _reclaim_session_if_unchanged,
+    sweep_reclaim_quarantine as _sweep_reclaim_quarantine,
 )
 from agent_logger.sync.provenance import (
     existing_real_directory,
@@ -55,9 +58,6 @@ from agent_logger.sync.worktree_state_preservation import (
 )
 
 _COPY_CHUNK = 1024 * 1024
-_RECLAIM_QUARANTINE_DIR = ".session-sync-reclaim"
-_QUARANTINE_HOLD_PREFIX = "hold."
-_QUARANTINE_VERIFIED_PREFIX = "verified."
 _ESSENTIAL_SUBDIRS = frozenset(
     member.split("/", 1)[0]
     for member in _protection.ESSENTIAL_SESSION_FILES
@@ -478,211 +478,6 @@ def archive_protected_session(
         session_dir, store, codec=codec, protection=protection,
     )
     return ref
-
-
-def _prepare_removable_and_track_snapshot(
-    session_dir: Path, expected: SourceSnapshot,
-) -> SourceSnapshot | None:
-    """Clear read-only bits before deletion while detecting any live mutation."""
-    require_disposable_tree(session_dir)
-    if not verify_essential_snapshot(session_dir, expected):
-        return None
-    updated = dict(expected)
-
-    def _clear_readonly(path: Path, rel_member: str | None) -> bool:
-        if path.is_symlink():
-            return True
-        try:
-            before = _fs._lstat(path)
-        except OSError:
-            return rel_member is None
-        add = stat.S_IWUSR | stat.S_IRUSR | (stat.S_IXUSR if stat.S_ISDIR(before.st_mode) else 0)
-        if (before.st_mode | add) == before.st_mode:
-            return True
-        if rel_member is not None and _stat_identity(before) != updated[rel_member][:4]:
-            return False
-        try:
-            os.chmod(_fs._windows_extended_path(path), before.st_mode | add)
-        except OSError:
-            pass
-        if rel_member is not None:
-            try:
-                after = _fs._lstat(path)
-            except OSError:
-                return False
-            if _stat_identity(after) != updated[rel_member][:4]:
-                return False
-            updated[rel_member] = _stat_revision(after)
-        return True
-
-    if not _clear_readonly(session_dir, None):
-        return None
-    for path in session_dir.rglob("*"):
-        rel = path.relative_to(session_dir).as_posix()
-        rel_member = rel if rel in updated else None
-        if not _clear_readonly(path, rel_member):
-            return None
-    return updated if verify_essential_snapshot(session_dir, updated) else None
-
-
-def _has_active_session_lock(session_dir: Path) -> bool:
-    """Whether *session_dir* contains an active CLI ``inuse.*`` marker."""
-    try:
-        with os.scandir(_fs._windows_extended_path(session_dir)) as entries:
-            for entry in entries:
-                if entry.name.casefold().startswith("inuse."):
-                    return True
-    except OSError:
-        return True
-    return False
-
-
-def _try_acquire_annotation_lock(session_dir: Path) -> bool:
-    """Probe the non-blocking review-annotation lock to detect active writers."""
-    lock_path = session_dir / f"{sessions.REVIEW_ANNOTATIONS_MEMBER}.lock"
-    if not os.path.lexists(_fs._windows_extended_path(lock_path)):
-        return True
-    try:
-        with sync_lock(lock_path, timeout=0) as acquired:
-            return acquired
-    except OSError:
-        return False
-
-
-def _restore_quarantine(quarantine: Path, session_dir: Path) -> None:
-    """Move a quarantined session back to *session_dir* if no replacement appeared."""
-    if not os.path.lexists(_fs._windows_extended_path(session_dir)):
-        try:
-            os.rename(
-                _fs._windows_extended_path(quarantine),
-                _fs._windows_extended_path(session_dir),
-            )
-        except OSError:
-            pass
-
-
-def _sweep_reclaim_quarantine(reclaim_root: Path) -> None:
-    """Retry deletion ONLY of ``verified.*`` quarantine leftovers.
-
-    Unverified ``hold.*`` trees (left by an interruption or a failed rollback
-    when a concurrent writer recreated the live path) are retained for recovery
-    and never deleted by this sweep.
-    """
-    if not os.path.lexists(_fs._windows_extended_path(reclaim_root)):
-        return
-    try:
-        real_root = existing_real_directory(reclaim_root)
-    except OSError:
-        return
-    if real_root is None:
-        return
-    try:
-        with os.scandir(_fs._windows_extended_path(real_root)) as entries:
-            names = [entry.name for entry in entries]
-    except OSError:
-        return
-    for name in names:
-        if not name.startswith(_QUARANTINE_VERIFIED_PREFIX):
-            continue
-        shutil.rmtree(real_root / name, ignore_errors=True)
-    try:
-        real_root.rmdir()
-    except OSError:
-        pass
-
-
-def _reclaim_session_if_unchanged(
-    session_dir: Path,
-    expected: SourceSnapshot,
-    *,
-    machine_root: Path | None = None,
-    session_id: str | None = None,
-    protection: _protection.ProtectionSettings | None = None,
-) -> bool | None:
-    """Isolate *session_dir* via two-phase quarantine rename, verify, then remove.
-
-    1. Verify disposable-tree guard and absence of active CLI/annotation locks.
-    2. Atomically rename ``session_dir`` to ``hold.<id>.<nonce>.tmp`` inside a
-       sibling ``.session-sync-reclaim`` directory outside ``session-state/``.
-       While named ``hold.*``, the tree is never deleted by future sweeps.
-    3. Revalidate locks, live receipt, and essential snapshot on ``hold.*``. On
-       any mismatch, restore ``hold.* -> session_dir`` (or retain ``hold.*`` for
-       recovery if a writer already recreated ``session_dir``) and return ``None``.
-    4. Atomically promote ``hold.* -> verified.*`` only after every check passes,
-       then delete ``verified.*`` (restoring intact trees on ``rmtree`` failure;
-       partial ``verified.*`` residue is safely swept on subsequent passes).
-    """
-    if not session_dir.exists():
-        return True
-    try:
-        require_disposable_tree(session_dir)
-    except OSError:
-        return False
-    if _has_active_session_lock(session_dir) or not _try_acquire_annotation_lock(session_dir):
-        return None
-    if not verify_essential_snapshot(session_dir, expected):
-        return None
-
-    quarantine_parent = session_dir.parent.parent
-    try:
-        reclaim_root = _fs._ensure_relative_directory(
-            quarantine_parent, Path(_RECLAIM_QUARANTINE_DIR),
-        )
-    except OSError:
-        return False
-    _sweep_reclaim_quarantine(reclaim_root)
-    reclaim_root.mkdir(exist_ok=True)
-    nonce = _fs.short_unique_id()
-    hold_path = reclaim_root / f"{_QUARANTINE_HOLD_PREFIX}{session_dir.name}.{nonce}.tmp"
-    verified_path = reclaim_root / f"{_QUARANTINE_VERIFIED_PREFIX}{session_dir.name}.{nonce}.tmp"
-    try:
-        os.rename(
-            _fs._windows_extended_path(session_dir),
-            _fs._windows_extended_path(hold_path),
-        )
-    except OSError:
-        return None
-
-    try:
-        if _has_active_session_lock(hold_path) or not _try_acquire_annotation_lock(hold_path):
-            _restore_quarantine(hold_path, session_dir)
-            return None
-        verified = _prepare_removable_and_track_snapshot(hold_path, expected)
-        if verified is None:
-            _restore_quarantine(hold_path, session_dir)
-            return None
-        if (
-            machine_root is not None
-            and session_id is not None
-            and protection is not None
-            and has_unresolved_live_projection(
-                machine_root, session_id, protection, session_dir=hold_path,
-            )
-        ):
-            _restore_quarantine(hold_path, session_dir)
-            return None
-        if not verify_essential_snapshot(hold_path, verified):
-            _restore_quarantine(hold_path, session_dir)
-            return None
-        os.rename(
-            _fs._windows_extended_path(hold_path),
-            _fs._windows_extended_path(verified_path),
-        )
-    except BaseException:
-        if os.path.lexists(_fs._windows_extended_path(hold_path)):
-            _restore_quarantine(hold_path, session_dir)
-        raise
-
-    shutil.rmtree(verified_path, ignore_errors=True)
-    if verified_path.exists():
-        if verify_essential_snapshot(verified_path, verified):
-            _restore_quarantine(verified_path, session_dir)
-        return False
-    try:
-        reclaim_root.rmdir()
-    except OSError:
-        pass
-    return True
 
 
 def archive_and_reclaim_protected_session(

@@ -985,6 +985,8 @@ def test_append_during_disposal_preparation_aborts_local_and_hub_reclamation(
     settings = cfg.sync_protection
 
     # 1. Local reclamation: append during pre-delete require_disposable_tree walk.
+    from agent_logger.sync import protected_archive_reclaim
+
     local_sess = _write_rotated_session(
         src / "session-state", "disposal-local", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
     )
@@ -992,18 +994,15 @@ def test_append_during_disposal_preparation_aborts_local_and_hub_reclamation(
         require_disposable_tree as real_disposable,
     )
 
-    local_calls = 0
-
     def _append_on_local_disposal(path: Path) -> None:
-        nonlocal local_calls
         real_disposable(path)
         if path == local_sess:
-            local_calls += 1
-            if local_calls == 2:  # 1st call is archival admission; 2nd is pre-delete prep
-                with (local_sess / "events.jsonl").open("ab") as fh:
-                    fh.write(b'{"type":"user.message","data":{"content":"late local"}}\n')
+            with (local_sess / "events.jsonl").open("ab") as fh:
+                fh.write(b'{"type":"user.message","data":{"content":"late local"}}\n')
 
-    monkeypatch.setattr(protected_archive, "require_disposable_tree", _append_on_local_disposal)
+    monkeypatch.setattr(
+        protected_archive_reclaim, "require_disposable_tree", _append_on_local_disposal,
+    )
     with pytest.raises(protected_archive.ProtectedArchiveError, match="changed before reclamation"):
         compact_mod.compact_session(
             sessions.SessionRef("disposal-local", "live", local_sess),
@@ -1016,7 +1015,7 @@ def test_append_during_disposal_preparation_aborts_local_and_hub_reclamation(
     assert "late local" in (local_sess / "events.jsonl").read_text(encoding="utf-8")
 
     # 2. Hub reconciliation: append during pre-delete disposal walk retains live dir and receipt.
-    monkeypatch.setattr(protected_archive, "require_disposable_tree", real_disposable)
+    monkeypatch.setattr(protected_archive_reclaim, "require_disposable_tree", real_disposable)
     hub_machine = dest / "box"
     hub_live = _write_rotated_session(
         hub_machine / "session-state", "disposal-hub", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
@@ -1031,7 +1030,9 @@ def test_append_during_disposal_preparation_aborts_local_and_hub_reclamation(
             with (hub_live / "events.jsonl").open("ab") as fh:
                 fh.write(b'{"type":"user.message","data":{"content":"late hub"}}\n')
 
-    monkeypatch.setattr(protected_archive, "require_disposable_tree", _append_on_hub_disposal)
+    monkeypatch.setattr(
+        protected_archive_reclaim, "require_disposable_tree", _append_on_hub_disposal,
+    )
     target = LocalTarget({"path": str(dest)})
     target.protection = settings
     assert target.reconcile_hub("box") == 0
@@ -1279,17 +1280,20 @@ def test_failed_rmtree_restores_session_and_never_exposes_quarantine_id(
     monkeypatch.setattr(_shutil, "rmtree", lambda *_a, **_kw: None)
     target = LocalTarget({"path": str(dest)})
     target.protection = cfg.sync_protection
-    # Simulated deletion failure: returns 0, restores original session dir,
-    # and never exposes a `.reclaim-*` directory under session-state/.
+    # Simulated rmtree failure after verified essential removal: returns 0,
+    # never exposes a quarantine ID under session-state/, and retains only
+    # non-essential residue under .session-sync-reclaim/verified.* for sweep.
     assert target.reconcile_hub("box") == 0
-    assert live.is_dir()
-    assert [ref.id for ref in sessions.iter_session_refs(hub_state)] == ["rmtree-fail"]
+    assert list(sessions.iter_session_refs(hub_state)) == []
+    reclaim_root = dest / "box" / ".session-sync-reclaim"
+    verified_dirs = [p for p in reclaim_root.iterdir() if p.name.startswith("verified.")]
+    assert len(verified_dirs) == 1
+    assert not (verified_dirs[0] / "events.jsonl").exists()
 
-    # Subsequent retry with working rmtree succeeds cleanly.
+    # Subsequent pass with working rmtree sweeps the verified non-essential residue.
     monkeypatch.setattr(_shutil, "rmtree", real_rmtree)
-    assert target.reconcile_hub("box") == 1
-    assert not live.exists()
-    assert not (dest / "box" / ".session-sync-reclaim").exists()
+    assert target.reconcile_hub("box") == 0
+    assert not reclaim_root.exists()
 
 
 def test_quarantine_sweep_retains_unverified_hold_when_live_path_recreated(
@@ -1344,4 +1348,53 @@ def test_quarantine_sweep_retains_unverified_hold_when_live_path_recreated(
     assert hold_entries[0].is_dir()
     assert "unarchived hold event" in (hold_entries[0] / "events.jsonl").read_text(encoding="utf-8")
     assert '"recreated":true' in (live / "events.jsonl").read_text(encoding="utf-8")
+
+
+def test_reclaim_detects_open_handle_append_during_hold_to_verified_rename(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, _src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
+    hub_machine = dest / "box"
+    hub_state = hub_machine / "session-state"
+    hub_archived = hub_machine / "archived"
+    live = _write_rotated_session(
+        hub_state, "open-writer", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    protected_archive.archive_protected_session(
+        live, hub_archived, codec="zip", protection=cfg.sync_protection,
+    )
+
+    real_rename = os.rename
+    appended = False
+
+    def _append_during_second_rename(
+        src_p: str | os.PathLike[str], dst_p: str | os.PathLike[str],
+    ) -> None:
+        nonlocal appended
+        src_name = Path(str(src_p)).name
+        dst_name = Path(str(dst_p)).name
+        if not appended and src_name.startswith("hold.") and dst_name.startswith("verified."):
+            appended = True
+            # Open handle to hold.*/events.jsonl appends concurrently across the
+            # hold -> verified rename; post-rename check must catch it, demote,
+            # and restore live without deleting the new event.
+            real_rename(src_p, dst_p)
+            with (Path(str(dst_p)) / "events.jsonl").open("ab") as open_handle:
+                open_handle.write(b'{"type":"user.message","data":{"content":"open-handle append"}}\n')
+                open_handle.flush()
+            return
+        real_rename(src_p, dst_p)
+
+    monkeypatch.setattr(os, "rename", _append_during_second_rename)
+    target = LocalTarget({"path": str(dest)})
+    target.protection = cfg.sync_protection
+    assert target.reconcile_hub("box") == 0
+    monkeypatch.setattr(os, "rename", real_rename)
+
+    assert appended
+    assert live.is_dir()
+    assert "open-handle append" in (live / "events.jsonl").read_text(encoding="utf-8")
+    reclaim_root = hub_machine / ".session-sync-reclaim"
+    if reclaim_root.exists():
+        assert not [p for p in reclaim_root.iterdir() if p.name.startswith("verified.")]
 
