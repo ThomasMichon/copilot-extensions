@@ -80,12 +80,22 @@ def load_file(path: Path) -> dict[str, Any]:
     text = path.read_text(encoding="utf-8")
     try:
         import yaml
-        value = yaml.safe_load(text)
     except ModuleNotFoundError:
         value = json.loads(text)
+    else:
+        try:
+            value = yaml.safe_load(text)
+        except yaml.YAMLError as exc:
+            raise ValueError(f"Invalid SSH profile source YAML: {path}") from exc
     if not isinstance(value, dict):
         raise ValueError("Expected a mapping in profile inputs")
     return value
+
+
+def load_regular_source(path: Path) -> dict[str, Any]:
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise ValueError(f"SSH profile source must be a regular file: {path}")
+    return load_file(path)
 
 
 def is_valid_transport(value: str) -> bool:
@@ -572,10 +582,31 @@ def _include_line(config_d: Path | None = None) -> str:
     return f'Include "{text}/*"'
 
 
+def _validate_refresh_include(existing: str, include_line: str) -> None:
+    if not existing.strip():
+        return
+    for line in existing.splitlines():
+        if line.strip() == include_line:
+            return
+        if re.match(r"\s*(?:Host|Match)(?:\s|=|$)", line, re.IGNORECASE):
+            break
+    raise ValueError("Adopt the global managed Include separately before refreshing a nonempty SSH config")
+
+
+def validate_refresh_root(ssh_config: Path | None, config_d: Path | None) -> None:
+    target = _root_config_target(ssh_config or (_ssh_dir() / "config"))
+    try:
+        existing = target.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        existing = ""
+    _validate_refresh_include(existing, _include_line(config_d))
+
+
 def ensure_root_include(
     ssh_config: Path | None = None,
     *,
     config_d: Path | None = None,
+    refresh_existing: bool = False,
 ) -> bool:
     ssh_config = ssh_config or (_ssh_dir() / "config")
     include_line = _include_line(config_d)
@@ -589,6 +620,8 @@ def ensure_root_include(
                 f"SSH config target changed while waiting for the write lock: {ssh_config}"
             )
         existing = target.read_text(encoding="utf-8") if target.exists() else ""
+        if refresh_existing:
+            _validate_refresh_include(existing, include_line)
         if any(line.strip() == include_line for line in existing.splitlines()):
             return False
         content = f"{include_line}\n\n{existing}".rstrip() + "\n"
@@ -613,6 +646,24 @@ def ensure_root_include(
         return True
 
 
+def _validate_refresh_owner(
+    path: Path, transport: str, registry: Path, module: str, proposed: set[str],
+) -> None:
+    from .fragment_registry import FragmentMetadata, _parse_structure
+
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode) or _is_reparse(info):
+        raise ValueError("Cannot refresh a non-regular managed fragment")
+    owner, aliases, metadata = _parse_structure(path, path.read_text(encoding="utf-8"))
+    if owner != transport or metadata != FragmentMetadata(transport, str(registry), module):
+        raise ValueError("Cannot refresh a fragment owned by another source or module")
+    if not {alias.casefold() for alias in aliases}.issubset(proposed):
+        raise ValueError("Refresh would remove managed aliases; retain them or retire them separately")
+
+
 def validate_publication_predecessor(
     cfg: dict[str, Any],
     module: dict[str, Any],
@@ -622,6 +673,7 @@ def validate_publication_predecessor(
     module_path: Path | str | None = None,
     target: str | None = None,
     previous_registry: Path | None = None,
+    refresh_existing: bool = False,
 ) -> None:
     """Validate ownership, predecessor, and sibling-route invariants read-only."""
     from .fragment_registry import publication_predecessor
@@ -632,6 +684,12 @@ def validate_publication_predecessor(
         if target_frag is not None
         else None
     )
+    if refresh_existing and target_frag is not None:
+        if registry_path is None or module_path is None:
+            raise ValueError("Refresh requires attributable profile sources")
+        _validate_refresh_owner(
+            target_frag, module["module"], registry_path, str(module_path), proposed,
+        )
     if target is None:
         return
     if (
@@ -696,6 +754,27 @@ def inspect_dry_run_target_fragment(
     return canonical / fragment_name(module_name)
 
 
+def _replace_fragment(path: Path, rendered: str, aliases: tuple[str, ...]) -> None:
+    fd, temporary = tempfile.mkstemp(
+        dir=str(path.parent.parent),
+        prefix=".agent-ssh-fragment-",  # marketplace-isolation: allow shared-config-lock
+        suffix=".tmp",
+    )
+    tmp = Path(temporary)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            stream.write(rendered)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _chmod(tmp, 0o600)
+        syntax_error = openssh_syntax_error(tmp, aliases)
+        if syntax_error:
+            raise ValueError(f"OpenSSH rejected the managed fragment: {syntax_error}")
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def write_fragment(
     cfg: dict[str, Any],
     module: dict[str, Any],
@@ -705,10 +784,13 @@ def write_fragment(
     module_path: Path | str | None = None,
     target: str | None = None,
     previous_registry: Path | None = None,
+    refresh_existing: bool = False,
 ) -> Path:
     if previous_registry is not None and target is None:
         raise ValueError("A predecessor registry requires a targeted publication")
     validate_profile_inputs(cfg, module, require_transport_match=True)
+    if refresh_existing:
+        validate_refresh_root(ssh_config, config_d)
     config_d = config_d or (_ssh_dir() / "config.d")
     config_d.mkdir(mode=0o700, parents=True, exist_ok=True)
     canonical_config_d = _regular_config_directory(config_d)
@@ -726,38 +808,32 @@ def write_fragment(
             module_path=module_path,
             target=target,
             previous_registry=previous_registry,
+            refresh_existing=refresh_existing,
         )
-        fd, temporary = tempfile.mkstemp(
-            dir=str(canonical_config_d.parent),
-            prefix=".agent-ssh-fragment-",  # marketplace-isolation: allow shared-config-lock
-            suffix=".tmp",
+        rendered = render_fragment(
+            cfg, module, registry_path=registry_path, module_path=module_path,
         )
-        tmp = Path(temporary)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
-                stream.write(
-                    render_fragment(
-                        cfg,
-                        module,
-                        registry_path=registry_path,
-                        module_path=module_path,
-                    )
-                )
-                stream.flush()
-                os.fsync(stream.fileno())
-            _chmod(tmp, 0o600)
-            syntax_error = openssh_syntax_error(tmp, profile_aliases(cfg))
-            if syntax_error:
-                raise ValueError(
-                    f"OpenSSH rejected the managed fragment: {syntax_error}"
-                )
-            os.replace(tmp, target_frag)
-        finally:
+        if refresh_existing:
+            if (
+                registry_path is None
+                or module_path is None
+                or load_regular_source(registry_path) != cfg
+                or load_regular_source(resolve_module_source(module_path)) != module
+            ):
+                raise ValueError("Direct refresh source changed during preparation")
             try:
-                tmp.unlink()
+                unchanged = target_frag.read_bytes() == rendered.encode("utf-8")
             except FileNotFoundError:
-                pass
-    ensure_root_include(ssh_config, config_d=config_d)
+                unchanged = False
+        else:
+            unchanged = False
+        if unchanged:
+            syntax_error = openssh_syntax_error(target_frag, profile_aliases(cfg))
+            if syntax_error:
+                raise ValueError(f"OpenSSH rejected the managed fragment: {syntax_error}")
+        else:
+            _replace_fragment(target_frag, rendered, profile_aliases(cfg))
+    ensure_root_include(ssh_config, config_d=config_d, refresh_existing=refresh_existing)
     return frag
 
 
