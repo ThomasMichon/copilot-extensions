@@ -173,6 +173,11 @@ def prepare_local_snapshot(
         return Path(result["snapshot"])
 
 
+def _emit_progress(message: str) -> None:
+    """Write a flushed real-work progress marker to stderr without touching stdout."""
+    print(f"[prepare] {message}", file=sys.stderr, flush=True)
+
+
 def prepare_local_snapshots(
     local_folder: Path, output: Path, uv: Path, deadline: float, *,
     components: tuple[str, ...],
@@ -200,7 +205,8 @@ def prepare_local_snapshots(
             resolved_pairs.append((requested, resolved_component, component_extras))
         output.mkdir(parents=True, exist_ok=False)
         snapshots: dict[str, Path] = {}
-        for requested, resolved_component, component_extras in resolved_pairs:
+        for index, (requested, resolved_component, component_extras) in enumerate(resolved_pairs, start=1):
+            _emit_progress(f"({index}/{len(resolved_pairs)}) {requested}")
             profile_dir = output / "profiles" / requested
             profile_dir.parent.mkdir(parents=True, exist_ok=True)
             result = profiles.prepare_registry_lock(
@@ -208,6 +214,7 @@ def prepare_local_snapshots(
                 prepare_profile=True, component=resolved_component, extras=component_extras,
             )
             snapshots[requested] = Path(result["snapshot"])
+            _emit_progress(f"({index}/{len(resolved_pairs)}) {requested}: ready")
         return snapshots
 
 
@@ -242,7 +249,7 @@ def prepare_local(
         output.mkdir(parents=True, exist_ok=False)
         snapshots: dict[str, str] = {}
         for index, (name, component_extras) in enumerate(resolved_pairs, start=1):
-            print(f"[prepare] ({index}/{len(resolved_pairs)}) {name}", file=sys.stderr, flush=True)
+            _emit_progress(f"({index}/{len(resolved_pairs)}) {name}")
             profile_dir = output / name / "profile" if len(resolved_pairs) > 1 else output / "profile"
             profile_dir.parent.mkdir(parents=True, exist_ok=True)
             result = profiles.prepare_registry_lock(
@@ -250,6 +257,8 @@ def prepare_local(
                 prepare_profile=True, component=name, extras=component_extras,
             )
             snapshots[name] = str(result["snapshot"])
+            _emit_progress(f"({index}/{len(resolved_pairs)}) {name}: ready")
+        _emit_progress(f"exporting footprint ({len(resolved_pairs)} application(s))")
         return application_footprint.export_prepared(
             snapshots, output, published_applications=published_applications, deadline=deadline,
         )
@@ -320,6 +329,7 @@ def prepare_snapshot(checkout: Path, commit: str, repository: str, output: Path,
         "runner": runner,
         "verify_subject": partial(verify_attestation_subject, runner=runner),
     } if runner is not None else {}
+    _emit_progress(f"{component}: discovering release")
     discovered = discovery.discover_promoted_source(
         release, repository=repository, repo=checkout, main_commit=commit, deadline=deadline,
         **access,
@@ -336,10 +346,12 @@ def prepare_snapshot(checkout: Path, commit: str, repository: str, output: Path,
     standalone = "component" in entry
     key = ("standalone:" if standalone else "") + component
     inputs = output / "inputs"
+    _emit_progress(f"{component}: composing source closure")
     record = source.compose(checkout, commit, None, inputs, projects=(key,),
                             closed_wheel_source=True, deadline=deadline)
     inputs = Path(source.native_retained_path(inputs))
     tree = inputs / "source"
+    _emit_progress(f"{component}: verifying release artifact")
     binding = discovery.read_selected_source_artifact(
         release, index=index, assets=assets, repository=repository, component=("standalone-" if standalone else "") + component,
         version=entry["version"], candidate_root=tree,
@@ -365,6 +377,7 @@ def prepare_snapshot(checkout: Path, commit: str, repository: str, output: Path,
         "wheels": pool.relative_to(inputs).as_posix(), "artifact": manifest,
     }
     (inputs / source.MANIFEST).write_text(json.dumps(record), encoding="utf-8")
+    _emit_progress(f"{component}: resolving native dependencies")
     result = profiles.prepare_registry_lock(inputs, output / "profile", uv=str(uv), deadline=deadline,
                                            prepare_profile=True, component=component, extras=extras)
     return Path(result["snapshot"])
@@ -414,6 +427,7 @@ def prepare(checkout: Path, commit: str, repository: str, output: Path, uv: Path
     import application_footprint
 
     snapshot = prepare_snapshot(checkout, commit, repository, output, uv, deadline, component="worktree-manager")
+    _emit_progress("exporting footprint (worktree-manager)")
     return application_footprint.export({"worktree-manager": snapshot}, output / "footprint", deadline=deadline)
 
 
@@ -590,11 +604,13 @@ def main(argv: list[str] | None = None) -> int:
             output.mkdir()
             snapshots = {}
             for index, name in enumerate(components, start=1):
-                print(f"[prepare] ({index}/{len(components)}) {name}", file=sys.stderr, flush=True)
+                _emit_progress(f"({index}/{len(components)}) {name}")
                 snapshots[name] = str(prepare_snapshot(
                     checkout, args.commit, args.repository, output / name, Path(uv),
                     deadline, component=name, extras=extras.get(name, ()),
                 ))
+                _emit_progress(f"({index}/{len(components)}) {name}: ready")
+        _emit_progress(f"exporting footprint ({len(components)} application(s))")
         print(application_footprint.export_prepared(
             snapshots, output, published_applications=args.published_applications, deadline=deadline,
         ))

@@ -716,3 +716,110 @@ def test_constant_target_lease_allows_concurrent_readers_and_blocks_exclusive_wr
         assert exclusive_root == folder
 
 
+def test_prepare_paths_emit_real_stderr_progress_without_polluting_stdout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Multi-app preparation paths emit per-component start/ready/export progress
+    to stderr while keeping stdout strictly machine-readable."""
+    import application_footprint
+    import local_install_profile as profiles
+
+    commit = "9" * 40
+    folder, gen = _make_local_promoted_folder(tmp_path / "local-prog", commit=commit)
+
+    def fake_prepare_lock(
+        snapshot: Path, out: Path, *, uv: str, deadline: float,
+        prepare_profile: bool = False, component: str = "worktree-manager",
+        extras: tuple[str, ...] = (),
+    ) -> dict[str, Any]:
+        del snapshot, uv, deadline, prepare_profile, component, extras
+        snap = out / "snapshot"
+        snap.mkdir(parents=True)
+        return {"snapshot": str(snap)}
+
+    monkeypatch.setattr(profiles, "prepare_registry_lock", fake_prepare_lock)
+    monkeypatch.setattr(
+        application_footprint, "export_prepared",
+        lambda snapshots, out, *, published_applications, deadline: out / "footprint",
+    )
+
+    rc = release.main([
+        "--local-promoted-footprint", str(folder),
+        "--commit", commit,
+        "--output", str(tmp_path / "out-local"),
+        "--uv", str(tmp_path / "uv"),
+        "--component", "worktree-manager",
+        "--component", "agent-worktrees",
+    ])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert captured.out.strip() == str(tmp_path / "out-local" / "footprint")
+    assert "[prepare] (1/2) worktree-manager" in captured.err
+    assert "[prepare] (1/2) worktree-manager: ready" in captured.err
+    assert "[prepare] (2/2) agent-worktrees" in captured.err
+    assert "[prepare] (2/2) agent-worktrees: ready" in captured.err
+    assert "[prepare] exporting footprint (2 application(s))" in captured.err
+
+    # Also verify --snapshots JSON stdout remains pure JSON while stderr emits progress.
+    rc_snaps = release.main([
+        "--local-promoted-footprint", str(folder),
+        "--commit", commit,
+        "--output", str(tmp_path / "out-snaps"),
+        "--uv", str(tmp_path / "uv"),
+        "--snapshots",
+        "--component", "worktree-manager",
+        "--component", "agent-worktrees",
+    ])
+    assert rc_snaps == 0
+    captured_snaps = capsys.readouterr()
+    parsed = json.loads(captured_snaps.out)
+    assert set(parsed) == {"worktree-manager", "agent-worktrees"}
+    assert "[prepare] (1/2) worktree-manager" in captured_snaps.err
+    assert "[prepare] (2/2) agent-worktrees: ready" in captured_snaps.err
+    assert gen.is_dir()
+
+
+def test_observe_profile_progress_stops_at_first_missing_milestone(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When a sequential profile worker stalls on one component, each scan probes
+    only the next missing milestone instead of scanning unstarted components."""
+    import source_preparation_process as spp
+
+    profiles_root = tmp_path / "profiles"
+    (profiles_root / "app-0").mkdir(parents=True)
+    components = tuple(f"app-{i}" for i in range(16))
+
+    probed: list[Path] = []
+    orig_is_dir = Path.is_dir
+    orig_is_file = Path.is_file
+
+    def counting_is_dir(self: Path) -> bool:
+        probed.append(self)
+        return orig_is_dir(self)
+
+    def counting_is_file(self: Path) -> bool:
+        probed.append(self)
+        return orig_is_file(self)
+
+    monkeypatch.setattr(Path, "is_dir", counting_is_dir)
+    monkeypatch.setattr(Path, "is_file", counting_is_file)
+
+    with spp.observe_profile_progress(
+        profiles_root, components, enabled=True, poll_interval=None,
+    ) as scan:
+        for _ in range(5):
+            scan()
+
+    err = capsys.readouterr().err
+    assert "[prepare] (1/16) app-0" in err
+    assert "lock resolved" not in err
+    # Tick 1 probes app-0 (True) + app-0/pylock.toml (False); ticks 2..5 probe only app-0/pylock.toml.
+    assert probed == [
+        profiles_root / "app-0",
+        *(profiles_root / "app-0" / "pylock.toml" for _ in range(5)),
+    ]
