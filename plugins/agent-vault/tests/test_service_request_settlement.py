@@ -2,10 +2,12 @@
 
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 
 import pytest
+from agent_procutil import no_window_flags
 
 
 HARNESS = r"""
@@ -346,14 +348,16 @@ with api.daemon_test_lifecycle(owner="vault-direct-settlement", registry_root=re
         ),
     ],
 )
-def test_direct_server_retains_native_request_until_settled(tmp_path, mode, transport):
+def test_direct_server_retains_native_request_until_settled(
+    tmp_path: Path, mode: str, transport: str,
+) -> None:
     result = subprocess.run(
         [sys.executable, "-B", "-c", HARNESS, str(tmp_path / "vault"), mode, transport],
         env=dict(os.environ),
         capture_output=True,
         text=True,
         timeout=25,
-        **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+        creationflags=no_window_flags(),
     )
     assert result.returncode == 0, result.stdout + result.stderr
     summary = json.loads(result.stdout.splitlines()[-1])
