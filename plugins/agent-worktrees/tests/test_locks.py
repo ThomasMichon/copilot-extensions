@@ -254,6 +254,7 @@ def test_write_lock_windows_falls_back_to_replace_file_on_contention(
         return 0
 
     monkeypatch.setattr(platform, "system", lambda: "Windows")
+    monkeypatch.setattr(locks, "process_start_time", lambda _pid: "12345")
     monkeypatch.setattr(os, "replace", fail_os_replace)
     monkeypatch.setattr(locks, "_windows_replace_file", fake_windows_replace)
 
@@ -280,6 +281,7 @@ def test_write_lock_windows_retries_transient_sharing_violation(
         real_replace(src, dst)
 
     monkeypatch.setattr(platform, "system", lambda: "Windows")
+    monkeypatch.setattr(locks, "process_start_time", lambda _pid: "12345")
     monkeypatch.setattr(os, "replace", flaky_replace)
     monkeypatch.setattr(locks, "_windows_replace_file", lambda _s, _t: 32)
     monkeypatch.setattr(time, "sleep", sleeps.append)
@@ -307,6 +309,7 @@ def test_write_lock_windows_backs_off_when_replace_file_reports_missing_target(
         real_replace(src, dst)
 
     monkeypatch.setattr(platform, "system", lambda: "Windows")
+    monkeypatch.setattr(locks, "process_start_time", lambda _pid: "12345")
     monkeypatch.setattr(os, "replace", flaky_first_publish)
     monkeypatch.setattr(locks, "_windows_replace_file", lambda _s, _t: 2)
     monkeypatch.setattr(time, "sleep", sleeps.append)
@@ -329,6 +332,7 @@ def test_write_lock_windows_cleans_up_temp_when_retries_exhausted(
         raise _win_sharing_error(32)
 
     monkeypatch.setattr(platform, "system", lambda: "Windows")
+    monkeypatch.setattr(locks, "process_start_time", lambda _pid: "12345")
     monkeypatch.setattr(locks, "_WINDOWS_REPLACE_ATTEMPTS", 3)
     monkeypatch.setattr(os, "replace", always_contended)
     monkeypatch.setattr(locks, "_windows_replace_file", lambda _s, _t: 32)
@@ -352,6 +356,7 @@ def test_write_lock_windows_does_not_retry_non_sharing_error(
         raise err
 
     monkeypatch.setattr(platform, "system", lambda: "Windows")
+    monkeypatch.setattr(locks, "process_start_time", lambda _pid: "12345")
     monkeypatch.setattr(os, "replace", fail_other)
     monkeypatch.setattr(
         locks,
