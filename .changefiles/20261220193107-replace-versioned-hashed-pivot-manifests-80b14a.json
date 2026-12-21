@@ -1,0 +1,9 @@
+{
+  "comment": "Replace versioned/hashed pivot manifests with single unversioned registration bridge, retire hashed filenames, and fix legacy v2 precedence",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

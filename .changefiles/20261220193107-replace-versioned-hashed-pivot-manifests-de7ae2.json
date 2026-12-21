@@ -1,0 +1,9 @@
+{
+  "comment": "Replace versioned/hashed pivot manifests with single unversioned registration bridge, retire hashed filenames, and apply combine_task_categories in current_request_registrations for Tasks form requests",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
