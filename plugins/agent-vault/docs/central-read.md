@@ -26,10 +26,12 @@ consumer can opt a machine in through a repository or a request.
 The transport seam assumes that the owner enforces the exact HTTPS origin,
 private ingress, TLS verification, request and response size bounds, no
 redirects or proxy overrides, and a finite time budget. Raw HTTP framing
-and serialization are not part of this slice. Only a documented
-temporary-unavailable reply from the trusted endpoint or an allowlisted
-connection-availability failure before any response is eligible for
-backup. Untyped HTTP errors, partial replies, TLS failures, bad versions,
+and serialization are not part of this slice. A temporary-unavailable
+reply must confirm current offline permission, identity, generation,
+policy, and the same identity expiry as the backup. A separately
+allowlisted connection-availability failure before any response can use
+an existing lease but cannot attest to a grant change. Untyped HTTP
+errors, partial replies, TLS failures, bad versions,
 wrong scope, replays, and older revisions in the observing owner do not
 permit backup.
 
@@ -39,9 +41,10 @@ fallback copy. A successful audited online read
 can create a backup only if both the server grant and local enrollment
 permit it. The deadline is bounded by the service record and identity
 expiry, the server lease, and the local maximum since the online read. A
-correlated reply tolerates two seconds of broker clock skew; broker
-deadlines are checked against the fast edge of that bound so skew never
-extends availability.
+correlated reply uses the broker's fractional timestamp to bound skew
+against the entire request interval. The local safety budget is two
+seconds; broker deadlines are checked at the fast edge of that bound
+so rounding and transit do not extend availability.
 Neither fallback nor reconnect attempts renew it. Definitive denial or an
 authoritative miss replaces the replica with a fence; a failed fence
 blocks offline issuance for that owner without blocking authorized

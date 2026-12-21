@@ -14,6 +14,7 @@ from .central_read_protocol import (
     Audit,
     AuditEvent,
     Lease,
+    OutageAdmission,
     Outcome,
     ReadRequest,
     Reply,
@@ -92,7 +93,10 @@ class CentralReadBroker:
             elif request.binding != self._binding.name or request.binding != grant.binding:
                 reply = Reply(request, Outcome.BINDING_DENIED)
             else:
-                reply = self._read(request, grant)
+                try:
+                    reply = self._read(request, grant)
+                except TemporarilyUnavailable:
+                    reply = self._outage(request, grant, identity)
         except Exception:
             reply = Reply(request, Outcome.REFUSED)
         installation = (
@@ -105,23 +109,19 @@ class CentralReadBroker:
 
     def _read(self, request: ReadRequest, grant: Grant) -> Reply:
         binding = self._binding
-        try:
-            record = binding.cache.record(
-                binding.entry,
-                binding.field_name,
-                max_age_seconds=binding.cache_max_age,
-            )
-        except TemporarilyUnavailable:
-            return Reply(request, Outcome.UNAVAILABLE)
+        record = binding.cache.record(
+            binding.entry,
+            binding.field_name,
+            max_age_seconds=binding.cache_max_age,
+        )
         if record is None:
             return Reply(request, Outcome.NO_VALUE)
         now = self._wall()
         expires = math.floor(record["cached_at_epoch"] + binding.cache_max_age)
         if now >= min(expires, grant.expires_at):
             return Reply(request, Outcome.NO_VALUE)
-        issued = math.floor(now)
         offline = (
-            min(issued + binding.offline_seconds, expires, grant.expires_at)
+            min(math.floor(now) + binding.offline_seconds, expires, grant.expires_at)
             if binding.offline_seconds and grant.offline_allowed is True
             else None
         )
@@ -130,10 +130,28 @@ class CentralReadBroker:
             grant.generation,
             self._epoch,
             record["generation"],
-            issued,
+            now,
             grant.expires_at,
             expires,
             offline,
         )
         reply = Reply(request, Outcome.OK, lease, record["value"])
+        return Reply.parse(reply.wire(), request) or Reply(request, Outcome.REFUSED)
+
+    def _outage(self, request: ReadRequest, grant: Grant, identity: str) -> Reply:
+        if (
+            grant.offline_allowed is not True
+            or not self._binding.offline_seconds
+            or self._authenticate(identity) != grant
+        ):
+            return Reply(request, Outcome.REFUSED)
+        admission = OutageAdmission(
+            grant.installation,
+            grant.generation,
+            self._epoch,
+            grant.expires_at,
+            self._wall(),
+            offline_allowed=True,
+        )
+        reply = Reply(request, Outcome.UNAVAILABLE, admission=admission)
         return Reply.parse(reply.wire(), request) or Reply(request, Outcome.REFUSED)

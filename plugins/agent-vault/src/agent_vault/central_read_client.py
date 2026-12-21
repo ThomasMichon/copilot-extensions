@@ -20,6 +20,7 @@ from .central_read_protocol import (
     Audit,
     AuditEvent,
     Lease,
+    OutageAdmission,
     Outcome,
     ReadRequest,
     Reply,
@@ -59,6 +60,13 @@ class Enrollment:
     @property
     def cache_scope(self) -> str:
         return f"{self.origin}/{self.installation}/{self.binding}"
+
+    def matches(self, evidence: Lease | OutageAdmission) -> bool:
+        return (evidence.installation, evidence.generation, evidence.policy_epoch) == (
+            self.installation,
+            self.generation,
+            self.policy_epoch,
+        )
 
 
 @dataclass(frozen=True)
@@ -156,21 +164,28 @@ class CentralReadClient:
         if reply is None:
             return self._refuse(scope, request)
         if reply.outcome is Outcome.UNAVAILABLE:
+            admission = reply.admission
+            if (
+                admission is None
+                or not scope.matches(admission)
+                or (
+                    self._witness is not None
+                    and admission.identity_expires_at != self._witness.lease.identity_expires_at
+                )
+                or self._validated_time(start, admission.issued_at, admission.identity_expires_at)
+                is None
+            ):
+                return self._refuse(scope, request)
             return self._outage(scope, request)
         if reply.outcome is not Outcome.OK:
             return self._refuse(scope, request, reply.outcome)
 
         lease = reply.lease
-        now = self._wall_time()
-        if (
-            lease is None
-            or now is None
-            or not math.floor(start - _MAX_CLOCK_SKEW) <= lease.issued_at <= now + _MAX_CLOCK_SKEW
-            or now + _MAX_CLOCK_SKEW >= min(lease.expires_at, lease.identity_expires_at)
-            or (lease.installation, lease.generation, lease.policy_epoch)
-            != (scope.installation, scope.generation, scope.policy_epoch)
-            or lease.revision < self._revision
-        ):
+        if lease is None or not scope.matches(lease) or lease.revision < self._revision:
+            return self._refuse(scope, request)
+        expires = min(lease.expires_at, lease.identity_expires_at)
+        now = self._validated_time(start, lease.issued_at, expires)
+        if now is None:
             return self._refuse(scope, request)
         self._revision = lease.revision
         self._witness = None
@@ -178,12 +193,20 @@ class CentralReadClient:
             return ReadResult(Outcome.REFUSED)
         self._remember(scope, reply, lease, now)
         delivered = self._wall_time()
-        if delivered is None or delivered + _MAX_CLOCK_SKEW >= min(
-            lease.expires_at,
-            lease.identity_expires_at,
-        ):
+        if delivered is None or delivered + _MAX_CLOCK_SKEW >= expires:
             return self._refuse(scope, request)
         return ReadResult(Outcome.OK, reply.value)
+
+    def _validated_time(self, start: float, issued: float, expires: int) -> float | None:
+        now = self._wall_time()
+        # Bound skew against both ends of the interval; transit cannot hide a fast broker.
+        if (
+            now is None
+            or not now - _MAX_CLOCK_SKEW <= issued <= start + _MAX_CLOCK_SKEW
+            or now + _MAX_CLOCK_SKEW >= expires
+        ):
+            return None
+        return now
 
     def _remember(self, scope: Enrollment, reply: Reply, lease: Lease, now: float) -> None:
         if (

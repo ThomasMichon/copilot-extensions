@@ -23,6 +23,10 @@ def number(value: object) -> bool:
     return type(value) is int and 0 < value <= 2**63 - 1
 
 
+def timestamp(value: object) -> bool:
+    return isinstance(value, (int, float)) and type(value) is not bool and 0 < value <= 2**53 - 1
+
+
 def valid_value(value: object) -> bool:
     if not isinstance(value, str) or not 0 < len(value) <= _MAX_VALUE_BYTES:
         return False
@@ -72,7 +76,7 @@ class Lease:
     generation: int
     policy_epoch: int
     revision: int
-    issued_at: int
+    issued_at: float
     identity_expires_at: int
     expires_at: int
     offline_until: int | None
@@ -86,7 +90,10 @@ class Lease:
             return None
         if not identifier(body["installation"]):
             return None
-        if not all(number(body[name]) for name in body.keys() - {"installation", "offline_until"}):
+        if not timestamp(body["issued_at"]) or not all(
+            number(body[name])
+            for name in body.keys() - {"installation", "issued_at", "offline_until"}
+        ):
             return None
         expires = min(body["expires_at"], body["identity_expires_at"])
         if not body["issued_at"] < expires:
@@ -102,16 +109,48 @@ class Lease:
 
 
 @dataclass(frozen=True)
+class OutageAdmission:
+    installation: str
+    generation: int
+    policy_epoch: int
+    identity_expires_at: int
+    issued_at: float
+    offline_allowed: bool
+
+    def wire(self) -> dict[str, object]:
+        return vars(self).copy()
+
+    @classmethod
+    def parse(cls, body: object) -> OutageAdmission | None:
+        if not isinstance(body, dict) or body.keys() != cls.__dataclass_fields__.keys():
+            return None
+        if (
+            not identifier(body["installation"])
+            or body["offline_allowed"] is not True
+            or not all(
+                number(body[key]) for key in ("generation", "policy_epoch", "identity_expires_at")
+            )
+            or not timestamp(body["issued_at"])
+            or body["issued_at"] >= body["identity_expires_at"]
+        ):
+            return None
+        return cls(**body)
+
+
+@dataclass(frozen=True)
 class Reply:
     request: ReadRequest
     outcome: Outcome
     lease: Lease | None = None
     value: str | None = field(default=None, repr=False)
+    admission: OutageAdmission | None = None
 
     def wire(self) -> dict[str, object]:
         body = {**self.request.wire(), "outcome": self.outcome.value}
         if self.lease is not None:
             body.update(lease=self.lease.wire(), value=self.value)
+        if self.admission is not None:
+            body["admission"] = self.admission.wire()
         return body
 
     @classmethod
@@ -133,6 +172,11 @@ class Reply:
                 return None
             lease = Lease.parse(body["lease"])
             return cls(request, outcome, lease, body["value"]) if lease is not None else None
+        if outcome is Outcome.UNAVAILABLE:
+            if body.keys() != expected | {"admission"}:
+                return None
+            admission = OutageAdmission.parse(body["admission"])
+            return cls(request, outcome, admission=admission) if admission is not None else None
         if outcome in {Outcome.LOCAL, Outcome.OFFLINE} or body.keys() != expected:
             return None
         return cls(request, outcome)

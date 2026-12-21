@@ -45,6 +45,7 @@ class Fixture:
     enrollment: Enrollment
     wall: float = 1000.0
     broker_offset: float = 0.0
+    policy_epoch: int = 3
     elapsed: float = 100.0
     failure: Exception | None = None
     audit_allowed: bool = True
@@ -61,7 +62,7 @@ class Fixture:
     def broker(self) -> CentralReadBroker:
         return CentralReadBroker(
             binding=Binding("canary", self.central, "fixture", 30, 20),
-            policy_epoch=3,
+            policy_epoch=self.policy_epoch,
             authenticate=self.authenticate,
             audit=self.audit,
             wall=self.broker_wall,
@@ -250,7 +251,7 @@ def test_shorter_identity_or_service_expiry_wins(rig: Fixture, cutoff: str) -> N
     assert client.read("canary").outcome is Outcome.UNAVAILABLE
 
 
-@pytest.mark.parametrize("offset", [-1.0, 1.0])
+@pytest.mark.parametrize("offset", [-1.75, 1.75])
 def test_correlated_read_accepts_bounded_skew_but_shrinks_offline_lease(
     rig: Fixture,
     offset: float,
@@ -262,16 +263,27 @@ def test_correlated_read_accepts_bounded_skew_but_shrinks_offline_lease(
     client = rig.client()
     assert client.read("canary").outcome is Outcome.OK
     rig.failure = TemporarilyUnavailable()
-    rig.wall = 1004.0
+    rig.wall = 1004.999
     assert client.read("canary").outcome is Outcome.OFFLINE
     rig.wall = 1005.0
     assert client.read("canary").outcome is Outcome.UNAVAILABLE
 
 
-def test_excess_clock_skew_never_uses_existing_backup(rig: Fixture) -> None:
+@pytest.mark.parametrize("transit", [0.0, 0.75])
+def test_excess_fractional_skew_never_uses_existing_backup(
+    rig: Fixture,
+    transit: float,
+) -> None:
+    rig.wall = 1000.1
     client = rig.client()
     assert client.read("canary").outcome is Outcome.OK
-    rig.broker_offset = 3.0
+    rig.broker_offset = 2.5
+
+    def arrive(reply: dict[str, object]) -> object:
+        rig.wall += transit
+        return reply
+
+    rig.inspect_reply = arrive
     assert client.read("canary").outcome is Outcome.REFUSED
     rig.failure = TemporarilyUnavailable()
     assert client.read("canary").outcome is Outcome.UNAVAILABLE
@@ -364,6 +376,40 @@ def test_authenticated_temporary_unavailability_allows_backup(
     monkeypatch.setattr(rig.central, "record", temporarily_unavailable)
     assert client.read("canary").outcome is Outcome.OFFLINE
     assert [event.outcome for event in rig.events[-2:]] == [Outcome.UNAVAILABLE, Outcome.OFFLINE]
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["offline_disabled", "installation", "generation", "policy", "shorter_expiry", "race"],
+)
+def test_authenticated_outage_requires_current_matching_offline_grant(
+    rig: Fixture,
+    change: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = rig.client()
+    assert client.read("canary").outcome is Outcome.OK
+    grant = rig.grant
+    assert grant is not None
+    if change == "policy":
+        rig.policy_epoch += 1
+    elif change != "race":
+        rig.grant = {
+            "offline_disabled": replace(grant, offline_allowed=False),
+            "installation": replace(grant, installation="other"),
+            "generation": replace(grant, generation=3),
+            "shorter_expiry": replace(grant, expires_at=1005),
+        }[change]
+
+    def temporarily_unavailable(*_args: object, **_kwargs: object) -> None:
+        if change == "race":
+            rig.grant = replace(grant, offline_allowed=False)
+        raise TemporarilyUnavailable()
+
+    monkeypatch.setattr(rig.central, "record", temporarily_unavailable)
+    assert client.read("canary").outcome is Outcome.REFUSED
+    rig.failure = TemporarilyUnavailable()
+    assert client.read("canary").outcome is Outcome.UNAVAILABLE
 
 
 def test_owner_restart_and_replaced_local_generation_have_no_offline_witness(rig: Fixture) -> None:
