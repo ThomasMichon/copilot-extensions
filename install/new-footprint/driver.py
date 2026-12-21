@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import queue
+import selectors
 import shutil
 import signal
 import subprocess
@@ -71,27 +72,69 @@ def _write_stream(stream: TextIO, chunk: bytes) -> None:
         pass
 
 
-class _BoundedStreamForwarder:
-    """Forward chunks to a host stream on a daemon thread without blocking callers.
+def _stream_fd(stream: TextIO) -> int | None:
+    if not hasattr(stream, "fileno"):
+        return None
+    try:
+        fd = stream.fileno()
+    except (OSError, io.UnsupportedOperation, ValueError):
+        return None
+    return fd if isinstance(fd, int) and fd >= 0 else None
 
-    If stdout/stderr is redirected to an unread pipe whose OS buffer fills up,
-    the writer thread blocks on the OS write while callers remain strictly
-    bounded and never deadlock waiting for the stream's internal lock.
+
+class _BoundedStreamForwarder:
+    """Forward chunks to a host stream without holding Python's BufferedWriter lock.
+
+    When the target stream has a real OS file descriptor, writes go directly to
+    ``os.write(fd, ...)`` (gated by cancellable ``selectors`` readiness on POSIX)
+    so Python's buffered stdout/stderr lock is never held across a blocking pipe
+    write and interpreter shutdown exits cleanly even if the pipe is unread.
     """
 
     def __init__(self, stream: TextIO) -> None:
         self._stream = stream
+        self._fd = _stream_fd(stream)
+        if self._fd is not None:
+            try:
+                stream.flush()
+            except (OSError, ValueError):
+                pass
         self._queue: queue.Queue[bytes | None] = queue.Queue(maxsize=_FORWARDER_QUEUE_LIMIT)
+        self._stop = threading.Event()
         self._closed = False
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
+
+    def _write_raw_fd(self, fd: int, chunk: bytes) -> None:
+        view = memoryview(chunk)
+        written = 0
+        while written < len(view) and not self._stop.is_set():
+            if sys.platform != "win32":
+                try:
+                    with selectors.DefaultSelector() as selector:
+                        selector.register(fd, selectors.EVENT_WRITE)
+                        ready = selector.select(timeout=0.1)
+                except (OSError, ValueError):
+                    return
+                if not ready:
+                    continue
+            try:
+                step = os.write(fd, view[written:])
+            except OSError:
+                return
+            if step <= 0:
+                return
+            written += step
 
     def _run(self) -> None:
         while True:
             item = self._queue.get()
             if item is None:
                 return
-            _write_stream(self._stream, item)
+            if self._fd is not None:
+                self._write_raw_fd(self._fd, item)
+            else:
+                _write_stream(self._stream, item)
 
     def enqueue(self, chunk: bytes) -> None:
         if not chunk or self._closed:
@@ -120,6 +163,9 @@ class _BoundedStreamForwarder:
                 except queue.Empty:
                     break
         self._thread.join(timeout=timeout)
+        if self._thread.is_alive():
+            self._stop.set()
+            self._thread.join(timeout=0.25)
 
 
 def _load_agent_procutil() -> Any:

@@ -568,7 +568,7 @@ def install(
                     application.root, application.version,
                     require_installed=False, timeout=remaining(),
                 ))
-        stream_lock = threading.Lock()
+        live_fds = _live_output_fds()
         for staging in ((True,) if stage else (True, False)):
             def prepare(application: Application) -> Callable[[], subprocess.CompletedProcess[str]]:
                 remaining()
@@ -599,18 +599,6 @@ def install(
                 if not staging:
                     environment.update((activation or {}).get(application.name, {}))
 
-                def relay_output(stream_name: str, chunk: bytes) -> None:
-                    if not chunk:
-                        return
-                    text = chunk.decode("utf-8", errors="replace")
-                    target_stream = sys.stderr if stream_name == "stderr" else sys.stdout
-                    with stream_lock:
-                        try:
-                            target_stream.write(text)
-                            target_stream.flush()
-                        except (OSError, ValueError):
-                            pass
-
                 def invoke() -> subprocess.CompletedProcess[str]:
                     return cast(subprocess.CompletedProcess[str], process.run_owned(
                         command, cwd=child_cwd,
@@ -618,12 +606,29 @@ def install(
                         construction_fd=descriptors[application.name], runtime_root=application.root,
                         runtime_version=application.version, runtime_path=Path(runtime.__file__),
                         allow_breakaway=not staging,
-                        on_output=relay_output,
+                        output_fds=live_fds or None,
                     ))
 
                 return invoke
 
-            run_phase(applications, "stage" if staging else "activate", prepare, stream_output=True)
+            run_phase(
+                applications, "stage" if staging else "activate", prepare,
+                stream_output=bool(live_fds),
+            )
+
+
+def _live_output_fds() -> dict[str, int]:
+    """Return real OS stdout/stderr descriptors for live ByteRelay forwarding."""
+    fds: dict[str, int] = {}
+    for name, stream in (("stdout", sys.stdout), ("stderr", sys.stderr)):
+        try:
+            stream.flush()
+            fd = stream.fileno()
+        except (AttributeError, OSError, ValueError):
+            continue
+        if isinstance(fd, int) and fd >= 0:
+            fds[name] = fd
+    return fds
 
 
 def _ensure_utf8_streams() -> None:

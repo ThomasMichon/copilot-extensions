@@ -434,3 +434,49 @@ def test_startup_time_worker_before_immediate_failure_is_terminated(
     assert worker_pid_file.is_file()
     worker_pid = int(worker_pid_file.read_text(encoding="ascii").strip())
     assert _wait_pid_dead(worker_pid, timeout=5.0), f"startup worker {worker_pid} escaped containment"
+
+
+def test_subprocess_driver_exits_124_cleanly_with_unread_full_stderr_pipe() -> None:
+    """When a real driver subprocess has its stderr redirected to an unread full
+    OS pipe, interpreter shutdown must not deadlock on Python's BufferedWriter
+    lock and must exit cleanly with status 124."""
+    driver_dir = str(Path(driver.__file__).resolve().parent)
+    runner_script = (
+        "import sys\n"
+        f"sys.path.insert(0, {driver_dir!r})\n"
+        "import driver\n"
+        "flood = (\n"
+        "    'import sys, time\\n'\n"
+        "    'chunk = \"E\" * 16384 + \"\\\\n\"\\n'\n"
+        "    'for _ in range(40):\\n'\n"
+        "    '    sys.stderr.write(chunk)\\n'\n"
+        "    '    sys.stderr.flush()\\n'\n"
+        "    'time.sleep(60)\\n'\n"
+        ")\n"
+        "try:\n"
+        "    driver.run(sys.executable, '-I', '-B', '-c', flood,\n"
+        "               stage='onboarding', idle_timeout=5.0, wall_timeout=0.6, poll_interval=0.05)\n"
+        "except driver.BootstrapStageTimeout:\n"
+        "    raise SystemExit(124)\n"
+    )
+    started = time.monotonic()
+    proc = subprocess.Popen(
+        [sys.executable, "-I", "-B", "-c", runner_script],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    try:
+        # Deliberately NEVER read proc.stdout or proc.stderr while waiting for exit.
+        rc = proc.wait(timeout=6.0)
+        elapsed = time.monotonic() - started
+        assert rc == 124
+        assert elapsed < 5.5
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()

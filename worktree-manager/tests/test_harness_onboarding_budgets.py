@@ -341,3 +341,63 @@ def test_nested_application_footprints_streams_live_progress_past_driver_idle_ti
     assert elapsed >= 2.2
     for i in range(1, 7):
         assert f"install-progress-{i}" in captured
+
+
+def test_run_owned_output_fds_relays_live_progress_before_setup_completion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Passing live output_fds to installer_engine_process.run_owned() (the path
+    used by application_footprints.install()) streams child progress BEFORE the
+    setup process exits, keeping driver.py's idle watchdog alive past idle_timeout."""
+    import importlib.util
+    import io
+
+    kit = Path(__file__).resolve().parents[2]
+    driver_path = kit / "install" / "new-footprint" / "driver.py"
+    spec = importlib.util.spec_from_file_location("_bootstrap_driver_live_test", driver_path)
+    assert spec is not None and spec.loader is not None
+    bootstrap_driver = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bootstrap_driver)
+
+    installer_engine_dir = str(kit / "libs" / "installer-engine")
+    child_script = (
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        f"sys.path.insert(0, {installer_engine_dir!r})\n"
+        "import agent_procutil\n"
+        "import installer_engine_process as iep\n"
+        "from worktree_manager.application_footprints import _live_output_fds\n"
+        "live_fds = _live_output_fds()\n"
+        "assert 'stdout' in live_fds\n"
+        "setup_code = (\n"
+        "    'import time\\n'\n"
+        "    'for i in range(1, 6):\\n'\n"
+        "    '    print(f\"setup-live-{i}\", flush=True)\\n'\n"
+        "    '    time.sleep(0.45)\\n'\n"
+        ")\n"
+        "res = iep.run_owned(\n"
+        "    [sys.executable, '-I', '-B', '-c', setup_code],\n"
+        "    cwd=Path(sys.argv[1]), env=dict(), timeout=15.0, deadline=time.monotonic() + 15.0,\n"
+        "    procutil=agent_procutil, construction_fd=None, output_fds=live_fds,\n"
+        ")\n"
+        "raise SystemExit(res.returncode)\n"
+    )
+    out_stream = io.StringIO()
+    err_stream = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out_stream)
+    monkeypatch.setattr(sys, "stderr", err_stream)
+
+    started = time.monotonic()
+    bootstrap_driver.run(
+        sys.executable, "-I", "-B", "-c", child_script, str(tmp_path),
+        stage="onboarding",
+        idle_timeout=1.4,
+        wall_timeout=15.0,
+        poll_interval=0.05,
+    )
+    elapsed = time.monotonic() - started
+    captured = out_stream.getvalue()
+    assert elapsed >= 2.0
+    for i in range(1, 6):
+        assert f"setup-live-{i}" in captured
