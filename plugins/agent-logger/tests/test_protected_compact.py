@@ -1114,3 +1114,148 @@ def test_push_archives_fails_closed_when_source_replaced_after_validation(
     assert not (dest / "box" / "archived" / "swap-src.zip").exists()
     assert not (dest / "box" / "archived" / protection.RECEIPT_DIR / "swap-src.json").exists()
 
+
+def test_reclaim_rolls_back_quarantine_on_post_snapshot_write_and_active_annotation_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_logger.sync.lock import sync_lock
+
+    cfg, src, _dest = _make_cfg(tmp_path, codec="zip", redact=True)
+    settings = cfg.sync_protection
+
+    # 1. Event appended AFTER the pre-rename snapshot check, right as quarantine rename runs.
+    sess_write = _write_rotated_session(
+        src / "session-state", "post-check-write", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    real_rename = os.rename
+    injected = False
+
+    def _write_before_rename(src_p: str | os.PathLike[str], dst_p: str | os.PathLike[str]) -> None:
+        nonlocal injected
+        if not injected and Path(str(src_p)).name == "post-check-write":
+            injected = True
+            with (sess_write / "events.jsonl").open("ab") as fh:
+                fh.write(b'{"type":"user.message","data":{"content":"post-snapshot append"}}\n')
+        real_rename(src_p, dst_p)
+
+    monkeypatch.setattr(os, "rename", _write_before_rename)
+    with pytest.raises(protected_archive.ProtectedArchiveError, match="changed before reclamation"):
+        compact_mod.compact_session(
+            sessions.SessionRef("post-check-write", "live", sess_write),
+            cfg.compact_archive_root,
+            codec="zip",
+            reclaim=True,
+            protection=settings,
+        )
+    monkeypatch.setattr(os, "rename", real_rename)
+    # Quarantine rolled back cleanly: live session and appended event remain intact.
+    assert sess_write.is_dir()
+    assert "post-snapshot append" in (sess_write / "events.jsonl").read_text(encoding="utf-8")
+
+    # 2. Active review-annotations lock blocks reclamation without deleting the directory.
+    sess_locked = _write_rotated_session(
+        src / "session-state", "annot-locked", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    lock_file = sess_locked / f"{sessions.REVIEW_ANNOTATIONS_MEMBER}.lock"
+    with sync_lock(lock_file, timeout=1) as held:
+        assert held
+        with pytest.raises(
+            protected_archive.ProtectedArchiveError, match="changed before reclamation",
+        ):
+            compact_mod.compact_session(
+                sessions.SessionRef("annot-locked", "live", sess_locked),
+                cfg.compact_archive_root,
+                codec="zip",
+                reclaim=True,
+                protection=settings,
+            )
+    assert sess_locked.is_dir()
+
+
+def test_staging_succeeds_under_symlinked_tmpdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_tmp = tmp_path / "real-tmp"
+    real_tmp.mkdir()
+    link_tmp = tmp_path / "link-tmp"
+    try:
+        link_tmp.symlink_to(real_tmp, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks unavailable on this platform/privilege level")
+
+    monkeypatch.setenv("TMPDIR", str(link_tmp))
+    monkeypatch.setenv("TEMP", str(link_tmp))
+    monkeypatch.setenv("TMP", str(link_tmp))
+    import tempfile as _tempfile
+
+    monkeypatch.setattr(_tempfile, "tempdir", str(link_tmp))
+
+    sess = _write_rotated_session(
+        tmp_path / "copilot" / "session-state",
+        "sym-tmp",
+        updated=NOW - timedelta(days=50),
+        cwd="C:/repo/gone",
+    )
+    settings = protection.ProtectionSettings(redact_secrets=True, session_files="essential")
+    ref = protected_archive.archive_protected_session(
+        sess, tmp_path / "store", codec="zip", protection=settings,
+    )
+    assert ref.path.is_file() and sessions.verify_archive(ref, member_filter=settings.member_included)
+
+
+@pytest.mark.parametrize(("target_codec", "corrupt_suffix"), [("zip", ".tar.gz"), ("targz", ".zip")])
+def test_corrupt_sibling_archive_does_not_abort_compaction_pass(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target_codec: str,
+    corrupt_suffix: str,
+) -> None:
+    cfg, src, _dest = _make_cfg(tmp_path, codec=target_codec, redact=True)
+    monkeypatch.setattr(compact_mod, "tracked_worktree_paths", lambda: set())
+
+    bad_live = _write_rotated_session(
+        src / "session-state", "corrupt-sib", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    good_live = _write_rotated_session(
+        src / "session-state", "healthy-sib", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    cfg.compact_archive_root.mkdir(parents=True, exist_ok=True)
+    (cfg.compact_archive_root / f"corrupt-sib{corrupt_suffix}").write_bytes(b"not a valid archive")
+
+    result = compact_mod.run_compact(cfg)
+    assert result.compacted == 1
+    assert len(result.failed) == 1
+    assert "corrupt-sib" in result.failed[0]
+    assert bad_live.is_dir()
+    assert not good_live.exists()
+    assert sessions.is_archived("healthy-sib", cfg.compact_archive_root, target_codec)
+
+
+def test_reconcile_hub_scans_each_archive_only_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, _src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
+    hub_state = dest / "box" / "session-state"
+    hub_archived = dest / "box" / "archived"
+    live = _write_rotated_session(
+        hub_state, "single-scan", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    protected_archive.archive_protected_session(
+        live, hub_archived, codec="zip", protection=cfg.sync_protection,
+    )
+
+    real_digests = sessions.ZipCodec.member_digests
+    calls = 0
+
+    def _counting_digests(self: sessions.ZipCodec, archive: Path) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
+        return real_digests(self, archive)
+
+    monkeypatch.setattr(sessions.ZipCodec, "member_digests", _counting_digests)
+    target = LocalTarget({"path": str(dest)})
+    target.protection = cfg.sync_protection
+    assert target.reconcile_hub("box") == 1
+    assert not live.exists()
+    assert calls == 1
+

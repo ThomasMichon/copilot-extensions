@@ -26,7 +26,9 @@ from agent_logger import sessions
 from agent_logger.session_codecs import ArchiveMemberDigest
 from agent_logger.sessions import SessionRef
 from agent_logger.sync import protection as _protection
+from agent_logger.sync.lock import sync_lock
 from agent_logger.sync.protected_archive_receipts import (
+    ARCHIVE_FORMAT_ERRORS,
     ProtectedArchiveError as ProtectedArchiveError,
     _atomic_replace_regular,
     _stat_identity,
@@ -34,6 +36,7 @@ from agent_logger.sync.protected_archive_receipts import (
     forget_archive_receipt as forget_archive_receipt,
     has_unresolved_live_projection as has_unresolved_live_projection,
     has_valid_archive_receipt as has_valid_archive_receipt,
+    verified_protected_archive_digests as verified_protected_archive_digests,
     verify_protected_archive as verify_protected_archive,
     write_archive_receipt as write_archive_receipt,
 )
@@ -280,20 +283,12 @@ def _live_essential_digests(
     return digests, snapshot
 
 
-def _archive_covers_live_essential_with_snapshot(
-    ref: SessionRef,
+def _live_matches_archive_digests(
+    arc_digests: dict[str, ArchiveMemberDigest],
     live_dir: Path,
     settings: _protection.ProtectionSettings,
 ) -> SourceSnapshot | None:
-    """Hash *ref* FIRST, then validate *live_dir* against it; return live snapshot if covered.
-
-    Hashing the archive before reading the live projection prevents a race
-    where new events appended during archive hashing would go undetected.
-    """
-    try:
-        arc_digests = sessions.codec_for_archive(ref.path).member_digests(ref.path)
-    except (OSError, ValueError):
-        return None
+    """Validate *live_dir*'s essential projection against already-computed *arc_digests*."""
     live_result = _live_essential_digests(live_dir, settings)
     if live_result is None:
         return None
@@ -309,7 +304,11 @@ def archive_covers_live_essential(
     settings: _protection.ProtectionSettings,
 ) -> bool:
     """Whether *ref* contains the exact current essential projection of *live_dir*."""
-    return _archive_covers_live_essential_with_snapshot(ref, live_dir, settings) is not None
+    try:
+        arc_digests = sessions.codec_for_archive(ref.path).member_digests(ref.path)
+    except ARCHIVE_FORMAT_ERRORS:
+        return False
+    return _live_matches_archive_digests(arc_digests, live_dir, settings) is not None
 
 
 def _promote_file(src: Path, dst: Path) -> None:
@@ -347,8 +346,11 @@ def _archive_protected_session_with_snapshot(
         raise ProtectedArchiveError(f"session lacks {sessions.EVENTS_MEMBER}: {session_id}")
 
     with tempfile.TemporaryDirectory(prefix=f"agentlog-stage-{session_id}-") as tmp_root:
-        staging_dir = Path(tmp_root) / "src" / session_id
-        staging_store = Path(tmp_root) / "store"
+        # Resolve symlinked temporary roots (e.g. macOS /var/folders or symlinked TMPDIR)
+        # so real-directory archive guards accept our owned staging paths.
+        resolved_root = Path(tmp_root).resolve()
+        staging_dir = resolved_root / "src" / session_id
+        staging_store = resolved_root / "store"
         staging_dir.mkdir(parents=True, exist_ok=True)
         for member, expected in before_snapshot.items():
             src_path = real_source / member
@@ -364,7 +366,7 @@ def _archive_protected_session_with_snapshot(
         staged_ref = sessions.archive_session(staging_dir, staging_store, codec=codec)
         try:
             staged_digests = codec_impl.member_digests(staged_ref.path)
-        except (OSError, ValueError) as exc:
+        except ARCHIVE_FORMAT_ERRORS as exc:
             raise ProtectedArchiveError(
                 f"protected archive verification failed for {session_id}: {exc}"
             ) from exc
@@ -401,7 +403,7 @@ def _archive_protected_session_with_snapshot(
                     sibling_digests = sessions.codec_for_archive(sibling.path).member_digests(
                         sibling.path
                     )
-                except (OSError, ValueError) as exc:
+                except ARCHIVE_FORMAT_ERRORS as exc:
                     raise ProtectedArchiveError(
                         f"incumbent archive unreadable for {session_id}: {exc}"
                     ) from exc
@@ -520,6 +522,42 @@ def _prepare_removable_and_track_snapshot(
     return updated if verify_essential_snapshot(session_dir, updated) else None
 
 
+def _has_active_session_lock(session_dir: Path) -> bool:
+    """Whether *session_dir* contains an active CLI ``inuse.*`` marker."""
+    try:
+        with os.scandir(_fs._windows_extended_path(session_dir)) as entries:
+            for entry in entries:
+                if entry.name.casefold().startswith("inuse."):
+                    return True
+    except OSError:
+        return True
+    return False
+
+
+def _try_acquire_annotation_lock(session_dir: Path) -> bool:
+    """Probe the non-blocking review-annotation lock to detect active writers."""
+    lock_path = session_dir / f"{sessions.REVIEW_ANNOTATIONS_MEMBER}.lock"
+    if not os.path.lexists(_fs._windows_extended_path(lock_path)):
+        return True
+    try:
+        with sync_lock(lock_path, timeout=0) as acquired:
+            return acquired
+    except OSError:
+        return False
+
+
+def _restore_quarantine(quarantine: Path, session_dir: Path) -> None:
+    """Move a quarantined session back to *session_dir* if no replacement appeared."""
+    if not os.path.lexists(_fs._windows_extended_path(session_dir)):
+        try:
+            os.rename(
+                _fs._windows_extended_path(quarantine),
+                _fs._windows_extended_path(session_dir),
+            )
+        except OSError:
+            pass
+
+
 def _reclaim_session_if_unchanged(
     session_dir: Path,
     expected: SourceSnapshot,
@@ -528,31 +566,67 @@ def _reclaim_session_if_unchanged(
     session_id: str | None = None,
     protection: _protection.ProtectionSettings | None = None,
 ) -> bool | None:
-    """Prepare disposal, revalidate *expected*, then remove *session_dir*.
+    """Isolate *session_dir* via atomic quarantine rename, verify, then remove.
 
-    Returns ``None`` if the live session changed or developed an unresolved
-    projection before deletion (retaining *session_dir* intact), else whether
-    ``session_dir`` was removed.
+    1. Verify disposable-tree guard and absence of active CLI/annotation locks.
+    2. Atomically rename ``session_dir`` to a sibling quarantine path so no new
+       path-based writer can land events or annotations into it while it is
+       validated and deleted (on Windows, open file handles also reject rename).
+    3. Revalidate the annotation lock, ``inuse.*`` markers, live receipt, and
+       essential snapshot on the isolated quarantine tree. If anything changed
+       before or during isolation, roll back ``quarantine -> session_dir`` and
+       return ``None`` so zero history is lost.
+    4. Remove the verified quarantine directory.
     """
     if not session_dir.exists():
         return True
     try:
-        verified = _prepare_removable_and_track_snapshot(session_dir, expected)
+        require_disposable_tree(session_dir)
     except OSError:
         return False
-    if verified is None:
+    if _has_active_session_lock(session_dir) or not _try_acquire_annotation_lock(session_dir):
         return None
-    if (
-        machine_root is not None
-        and session_id is not None
-        and protection is not None
-        and has_unresolved_live_projection(machine_root, session_id, protection)
-    ):
+    if not verify_essential_snapshot(session_dir, expected):
         return None
-    if not verify_essential_snapshot(session_dir, verified):
+
+    quarantine = session_dir.with_name(
+        f".reclaim-{session_dir.name}-{_fs.short_unique_id()}.tmp"
+    )
+    try:
+        os.rename(
+            _fs._windows_extended_path(session_dir),
+            _fs._windows_extended_path(quarantine),
+        )
+    except OSError:
         return None
-    shutil.rmtree(session_dir, ignore_errors=True)
-    return not session_dir.exists()
+
+    try:
+        if _has_active_session_lock(quarantine) or not _try_acquire_annotation_lock(quarantine):
+            _restore_quarantine(quarantine, session_dir)
+            return None
+        verified = _prepare_removable_and_track_snapshot(quarantine, expected)
+        if verified is None:
+            _restore_quarantine(quarantine, session_dir)
+            return None
+        if (
+            machine_root is not None
+            and session_id is not None
+            and protection is not None
+            and has_unresolved_live_projection(
+                machine_root, session_id, protection, session_dir=quarantine,
+            )
+        ):
+            _restore_quarantine(quarantine, session_dir)
+            return None
+        if not verify_essential_snapshot(quarantine, verified):
+            _restore_quarantine(quarantine, session_dir)
+            return None
+    except BaseException:
+        _restore_quarantine(quarantine, session_dir)
+        raise
+
+    shutil.rmtree(quarantine, ignore_errors=True)
+    return not quarantine.exists()
 
 
 def archive_and_reclaim_protected_session(
@@ -600,11 +674,13 @@ def reconcile_protected_hub(
         if has_unresolved_live_projection(base, sid, protection):
             continue
         ref = SessionRef(id=sid, kind="archive", path=arc, store=archived)
-        if not verify_protected_archive(
+        # Single-pass verification + digest computation (reused for live coverage).
+        arc_digests = verified_protected_archive_digests(
             ref, protection, require_receipt=protection.redact_secrets,
-        ):
+        )
+        if arc_digests is None:
             continue
-        live_snapshot = _archive_covers_live_essential_with_snapshot(ref, live, protection)
+        live_snapshot = _live_matches_archive_digests(arc_digests, live, protection)
         if live_snapshot is None:
             continue
         if dry_run:

@@ -5,14 +5,27 @@ from __future__ import annotations
 import json
 import os
 import stat
+import tarfile
+import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 
 from agent_logger import sessions
+from agent_logger.session_codecs import ArchiveMemberDigest, _validate_member_name
 from agent_logger.sessions import SessionRef
 from agent_logger.sync import protection as _protection
 from agent_logger.sync.provenance import is_link_or_reparse, open_regular_no_follow
 from agent_logger.sync.targets import filesystem as _fs
+
+ARCHIVE_FORMAT_ERRORS: tuple[type[Exception], ...] = (
+    tarfile.TarError,
+    zipfile.BadZipFile,
+    zlib.error,
+    EOFError,
+    OSError,
+    ValueError,
+)
 
 
 class ProtectedArchiveError(ValueError):
@@ -61,7 +74,11 @@ def _atomic_replace_regular(src: Path, dst: Path) -> None:
 
 
 def has_unresolved_live_projection(
-    machine_root: Path, session_id: str, settings: _protection.ProtectionSettings,
+    machine_root: Path,
+    session_id: str,
+    settings: _protection.ProtectionSettings,
+    *,
+    session_dir: Path | None = None,
 ) -> bool:
     """Whether *session_id*'s live publication receipt still has essential gaps.
 
@@ -100,7 +117,7 @@ def has_unresolved_live_projection(
         or not isinstance(data.get("files"), dict)
     ):
         return True
-    session_dir = machine_root / sessions.SESSION_STATE_SUBDIR / session_id
+    target_dir = session_dir or (machine_root / sessions.SESSION_STATE_SUBDIR / session_id)
     for member, entry in data["files"].items():
         if not _protection.safe_member(member):
             return True
@@ -110,7 +127,7 @@ def has_unresolved_live_projection(
                 or entry.get("state") != _protection.PUBLISHED
             ):
                 return True
-            actual = _regular_file_tuple(session_dir / member)
+            actual = _regular_file_tuple(target_dir / member)
             if (
                 _protection.classify_prior_copy(entry, actual)
                 != _protection.PRIOR_COPY_PROTECTED
@@ -259,6 +276,52 @@ def has_valid_archive_receipt(
     return True
 
 
+def verified_protected_archive_digests(
+    ref: SessionRef,
+    settings: _protection.ProtectionSettings,
+    *,
+    require_receipt: bool = False,
+) -> dict[str, ArchiveMemberDigest] | None:
+    """Verify receipt, archive integrity, and essential membership in ONE scan.
+
+    Returns the verified ``{member: ArchiveMemberDigest}`` map, or ``None`` if
+    any check fails. Checks the lightweight receipt before decompressing.
+    """
+    if ref.kind != "archive":
+        return None
+    if settings.redact_secrets and not settings.essential_only:
+        return None
+    if require_receipt or settings.redact_secrets:
+        store = ref.store or ref.path.parent
+        if not has_valid_archive_receipt(store, ref, settings):
+            return None
+    try:
+        codec = sessions.codec_for_archive(ref.path)
+        overlaps = [
+            ref,
+            *(
+                candidate
+                for candidate in sessions._archive_refs_for_id(ref.id, ref.store or ref.path.parent)
+                if candidate.path != ref.path
+            ),
+        ]
+        if len(overlaps) > 1:
+            digests = sessions._matching_archive_digests(overlaps)
+        else:
+            digests = codec.member_digests(ref.path)
+        normalized = [_validate_member_name(member) for member in digests]
+        if len(normalized) != len(set(normalized)):
+            return None
+        members = set(normalized)
+    except ARCHIVE_FORMAT_ERRORS:
+        return None
+    if sessions.EVENTS_MEMBER not in members:
+        return None
+    if settings.essential_only and not all(settings.member_included(member) for member in members):
+        return None
+    return digests
+
+
 def verify_protected_archive(
     ref: SessionRef,
     settings: _protection.ProtectionSettings,
@@ -266,15 +329,7 @@ def verify_protected_archive(
     require_receipt: bool = False,
 ) -> bool:
     """Verify archive integrity, essential-only membership, and receipt match."""
-    if ref.kind != "archive":
-        return False
-    if settings.redact_secrets and not settings.essential_only:
-        return False
-    member_filter = settings.member_included if settings.essential_only else None
-    if not sessions.verify_archive(ref, member_filter=member_filter):
-        return False
-    if require_receipt or settings.redact_secrets:
-        store = ref.store or ref.path.parent
-        if not has_valid_archive_receipt(store, ref, settings):
-            return False
-    return True
+    return (
+        verified_protected_archive_digests(ref, settings, require_receipt=require_receipt)
+        is not None
+    )
