@@ -157,7 +157,7 @@ def _push_incremental(
         return target.push(source, machine, include)
 
     pp = _pe.ProtectedPass(target)
-    tracker = pp.change_tracker(resolve_db_path(settings["db_path"], cfg.home))  # type: ignore[no-untyped-call]
+    tracker = pp.change_tracker(resolve_db_path(settings["db_path"], cfg.home))
     # The repo-scope business filter (allowlist/denylist), not a transport
     # batching artifact -- `batch_mode` on target.push tells the target "this
     # explicit session set is only a size-bounded slice of what would
@@ -251,7 +251,7 @@ def _push_incremental(
         f"full reconciliation: {len(all_ids)} session(s) in {batch_count} batch(es)"
         if all_ids else "full reconciliation: nothing to push"
     )
-    return pp.finish(PushResult(  # type: ignore[no-untyped-call]
+    return pp.finish(PushResult(
         ok=True,
         detail=detail,
         file_count=total_files,
@@ -345,7 +345,7 @@ def run_sync(
         from agent_logger.usage_capture import capture_for_sync
 
         accounting_complete, accounting_failed = timed_call("accounting", capture_for_sync, cfg, include, verbose=verbose)
-        compaction = _pe.compaction_enabled(cfg)  # type: ignore[no-untyped-call]
+        compaction = _pe.compaction_enabled(cfg)
 
         # On-device compaction (before the push): archive cold, in-scope,
         # untracked local sessions into the compressed store and reclaim their
@@ -715,6 +715,8 @@ def do_compact_hub(cfg: Config, *, dry_run: bool, verbose: bool) -> int:
     if _pe.refuse_compact_hub(cfg):
         return 1
     target = build_target(cfg.sync_target, cfg.target_options(cfg.sync_target))
+    if _pe.refuse(cfg, target):
+        return 1
     lock_file = cfg.home / cfg.sync_lock_name
     # Protect hub copies of sessions whose worktree is still tracked (the
     # running machine authoritatively knows its own namespace). Hub sessions

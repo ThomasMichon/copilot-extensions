@@ -1132,12 +1132,13 @@ def test_compaction_is_skipped_and_compact_hub_refused(
     from agent_logger.sync import compact
 
     src = _make_source(tmp_path)
-    cfg = _cfg(tmp_path / "home", src, tmp_path / "dest", files="essential", compact=True)
+    # redact_secrets=True without session_files=essential stays refused/skipped.
+    cfg = _cfg(tmp_path / "home", src, tmp_path / "dest", redact=True, compact=True)
     assert engine.do_compact_hub(cfg, dry_run=False, verbose=False) == 1
     assert "not supported with sync.redact_secrets" in capsys.readouterr().err
 
     def forbidden(*_args: Any, **_kwargs: Any) -> Any:
-        raise AssertionError("compaction must not run under protection")
+        raise AssertionError("compaction must not run under redact_secrets with session_files=all")
 
     monkeypatch.setattr(compact, "compact_local", forbidden)
     monkeypatch.setattr(LocalTarget, "push_archives", forbidden)
