@@ -92,22 +92,42 @@ def _file_stamp(path: Path) -> FileStamp | None:
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _hash_regular_file(path: Path) -> ArchiveMemberDigest:
+def _hash_regular_file(
+    path: Path, *, expected_size: int | None = None
+) -> ArchiveMemberDigest | None:
+    """Hash regular *path*; if *expected_size* is given, stop early if size diverges."""
     info = path.lstat()
     if is_link_or_reparse(path, info.st_mode) or not stat.S_ISREG(info.st_mode):
         raise SourceLayoutError(f"expected regular file: {path}")
+    if expected_size is not None and info.st_size != expected_size:
+        return None
     hasher = hashlib.sha256()
     size = 0
     with path.open("rb") as fh:
-        while chunk := fh.read(1024 * 1024):
+        while True:
+            chunk_limit = (
+                min(1024 * 1024, expected_size - size + 1)
+                if expected_size is not None
+                else 1024 * 1024
+            )
+            chunk = fh.read(chunk_limit)
+            if not chunk:
+                break
             size += len(chunk)
+            if expected_size is not None and size > expected_size:
+                return None
             hasher.update(chunk)
+    if expected_size is not None and size != expected_size:
+        return None
     return ArchiveMemberDigest(size=size, sha256=hasher.hexdigest())
 
 
 def _is_inuse_lock(rel_posix: str) -> bool:
-    name = rel_posix.rsplit("/", 1)[-1]
-    return name.startswith("inuse.") and name.endswith(".lock")
+    return (
+        "/" not in rel_posix
+        and rel_posix.startswith("inuse.")
+        and rel_posix.endswith(".lock")
+    )
 
 
 def _optional_real_store(path: Path) -> Path | None:
@@ -186,8 +206,54 @@ def _tree_is_settled(
     return True, None
 
 
-def _hash_live_tree(root: Path, stamps: dict[str, FileStamp]) -> dict[str, ArchiveMemberDigest]:
-    return {rel: _hash_regular_file(root / Path(*rel.split("/"))) for rel in sorted(stamps)}
+def _compare_live_to_archive(
+    live_dir: Path,
+    stamps: dict[str, FileStamp],
+    arc_digests: dict[str, ArchiveMemberDigest],
+    *,
+    ignore_stale_locks: bool,
+) -> tuple[list[str], list[str], list[str], int]:
+    """Compare live tree against *arc_digests*, hashing only size-matching files.
+
+    Avoids reading large diverged live transcripts to EOF by checking relative
+    paths and snapshot sizes before hashing, and bounds each hash read to the
+    archive member's exact byte size.
+    """
+    comparable_live = {
+        k: v
+        for k, v in stamps.items()
+        if not (ignore_stale_locks and _is_inuse_lock(k))
+    }
+    comparable_archive = {
+        k: v
+        for k, v in arc_digests.items()
+        if not (ignore_stale_locks and _is_inuse_lock(k))
+    }
+    extra_in_live = sorted(k for k in comparable_live if k not in comparable_archive)
+    extra_in_archive = sorted(k for k in comparable_archive if k not in comparable_live)
+    mismatched: list[str] = []
+    size_matched: list[str] = []
+    for rel in sorted(comparable_live):
+        arc_dig = comparable_archive.get(rel)
+        if arc_dig is None:
+            continue
+        if comparable_live[rel][2] != arc_dig.size:
+            mismatched.append(rel)
+        else:
+            size_matched.append(rel)
+
+    if not extra_in_live and not extra_in_archive and not mismatched:
+        for rel in size_matched:
+            arc_dig = comparable_archive[rel]
+            live_path = live_dir / Path(*rel.split("/"))
+            try:
+                live_dig = _hash_regular_file(live_path, expected_size=arc_dig.size)
+            except (OSError, SourceLayoutError):
+                live_dig = None
+            if live_dig != arc_dig:
+                mismatched.append(rel)
+
+    return extra_in_live, extra_in_archive, mismatched, len(comparable_live)
 
 
 def _parse_sidecar_filename(name: str) -> tuple[str, str] | None:
@@ -641,29 +707,16 @@ def _audit_source(
                 })
                 continue
 
-            live_digests = _hash_live_tree(live_dir, stamps)
-            comparable_live = {
-                k: v
-                for k, v in live_digests.items()
-                if not (ignore_stale_locks and _is_inuse_lock(k))
-            }
-            comparable_archive = {
-                k: v
-                for k, v in arc_digests.items()
-                if not (ignore_stale_locks and _is_inuse_lock(k))
-            }
-            extra_in_live = sorted(k for k in comparable_live if k not in comparable_archive)
-            extra_in_archive = sorted(k for k in comparable_archive if k not in comparable_live)
-            mismatched = sorted(
-                k
-                for k, v in comparable_live.items()
-                if k in comparable_archive and comparable_archive[k] != v
+            extra_in_live, extra_in_archive, mismatched, live_file_count = (
+                _compare_live_to_archive(
+                    live_dir, stamps, arc_digests, ignore_stale_locks=ignore_stale_locks
+                )
             )
             if (
                 not extra_in_live
                 and not extra_in_archive
                 and not mismatched
-                and sessions.EVENTS_MEMBER in comparable_live
+                and sessions.EVENTS_MEMBER in stamps
             ):
                 # Only canonical archives permit live retirement; wrapped
                 # archives still classify accurately as identical overlaps.
@@ -679,7 +732,7 @@ def _audit_source(
                         "details": {
                             "archive_path": str(primary_arc),
                             "verified_archive_count": len(ordered_logical),
-                            "live_file_count": len(comparable_live),
+                            "live_file_count": live_file_count,
                         },
                     })
                 else:
@@ -719,7 +772,7 @@ def _audit_source(
                         "details": {
                             "archive_path": str(primary_arc),
                             "verified_archive_count": len(ordered_logical),
-                            "live_file_count": len(comparable_live),
+                            "live_file_count": live_file_count,
                             "lock_files": locks,
                         },
                     })
@@ -843,7 +896,11 @@ def audit_corpus(
 
     counts_by_kind = dict(sorted(Counter(f["kind"] for f in all_findings).items()))
     counts_by_action = dict(
-        sorted(Counter(f["action"] for f in all_findings if f.get("action")).items())
+        sorted(
+            Counter(
+                f["action"] for f in all_findings if f.get("action") and f.get("settled")
+            ).items()
+        )
     )
     return {
         "schema": CORPUS_AUDIT_SCHEMA,

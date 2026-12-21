@@ -16,7 +16,13 @@ from typing import Any
 
 import pytest
 
-from agent_logger import analytics_daily, analytics_io, session_codecs, sessions
+from agent_logger import (
+    analytics_archive_io,
+    analytics_daily,
+    analytics_io,
+    session_codecs,
+    sessions,
+)
 from agent_logger.__main__ import main as cli_main
 from agent_logger.analytics import analyze_session
 from agent_logger.analytics_daily import compile_daily_analytics
@@ -317,6 +323,9 @@ def test_multiformat_analytics_provenance_cycles_and_coverage(tmp_path: Path) ->
 
     md = render_markdown_report(report)
     assert "## Corpus Coverage & Provenance" in md
+    assert "**Archive codecs:** targz=1, zip=1" in md
+    assert "**Venues:**" in md
+    assert "machine=1" in md
     assert "Broken journal chains:** 2" in md
     assert "Unknown journal status:** 1" in md
 
@@ -373,6 +382,7 @@ def test_since_cutoff_pruning_and_malformed_journal_link_redaction(tmp_path: Pat
     assert doc_pruned["provenance"]["missing_journal_predecessor"] is None
 
     # 2. Malformed previousFile must emit fixed content-free diagnostic (no raw secret leak)
+    #    AND still skip its contiguous checkpoint: true records during replay!
     bad_dir = ss / "sess-badlink"
     bad_dir.mkdir(parents=True)
     _write_jsonl(
@@ -382,12 +392,19 @@ def test_since_cutoff_pruning_and_malformed_journal_link_redaction(tmp_path: Pat
                 "type": "session.journal_link",
                 "data": {"previousFile": "/private/secret/path/leak.jsonl"},
             },
+            {
+                "type": "user.message",
+                "checkpoint": True,
+                "timestamp": "2026-12-15T10:00:01Z",
+                "data": {"content": "checkpoint-copy-must-be-skipped"},
+            },
             *_sample_events("sess-badlink")[2:],
         ],
     )
     doc_bad = analyze_session(bad_dir)
     assert doc_bad["provenance"]["journal_chain_complete"] is False
     assert doc_bad["provenance"]["invalid_journal_predecessor"] == "invalid-journal-link"
+    assert doc_bad["turns"]["user_messages"] == 0
     assert "secret" not in json.dumps(doc_bad)
 
 
@@ -1081,14 +1098,16 @@ def test_bounded_tar_limits_with_sidecars_single_pass_audit_and_oversized_checkp
         yield _BoundedReplayStream(body) if body is not None else None
 
     sink_cap: list[Any] = []
-    list(
+    cap_lines = list(
         iter_history_lines_with_status(
-            _open_mem_bounded, sink_cap, max_line_chars=64, max_replay_line_chars=150
+            _open_mem_bounded, sink_cap, max_line_chars=64, max_replay_line_chars=220
         )
     )
     assert sink_cap and sink_cap[0].prefix_oversized is True
     assert sink_cap[0].prefix_unclassified is True
     assert sink_cap[0].complete is None
+    # Unclassified head & seg2 emit ZERO fragments/checkpoints; only clean seg1 replays!
+    assert [json.loads(ln)["type"] for ln in cap_lines if ln.strip()] == ["session.start"]
 
     # 3. Single-pass, zero-temp-disk corpus_audit: 1 ZIP CD scan, 1 bounded TAR open, 0 mkdtemp!
     corpus_sp = tmp_path / "corpus_sp"
@@ -1132,8 +1151,9 @@ def test_bounded_tar_limits_with_sidecars_single_pass_audit_and_oversized_checkp
         return orig_mkdtemp(*args, **kwargs)
 
     monkeypatch.setattr(analytics_io, "_zip_members", _cnt_zm)
+    monkeypatch.setattr(analytics_archive_io, "_zip_members", _cnt_zm)
     monkeypatch.setattr(session_codecs, "_zip_members", _cnt_zm)
-    monkeypatch.setattr(analytics_io, "_open_bounded_tar", _cnt_tar)
+    monkeypatch.setattr(analytics_archive_io, "_open_bounded_tar", _cnt_tar)
     monkeypatch.setattr(tempfile, "mkdtemp", _cnt_mkdtemp)
 
     sp_res = audit_corpus(corpus_sp, source_filter="host-sp")
@@ -1167,8 +1187,81 @@ def test_bounded_tar_limits_with_sidecars_single_pass_audit_and_oversized_checkp
         drained_after_head += 1
         return orig_copy(*args, **kwargs)
 
-    monkeypatch.setattr(analytics_io, "_copy_and_digest", _track_drain)
+    monkeypatch.setattr(analytics_archive_io, "_copy_and_digest", _track_drain)
     doc_rc = analyze_session(rot_can)
     assert doc_rc["provenance"]["journal_segments"] == 2
     assert doc_rc["provenance"]["journal_chain_complete"] is True
     assert drained_after_head == 0
+
+    # 5. Canonical TAR with both sidecars & no transcript usage captures trailing
+    #    usage-evidence.json (or its absence) in ONE pass; non-object JSON degrades cleanly!
+    ue_tar = arc_dir / "sess-can-ue.tar.gz"
+    bare_ev = (
+        json.dumps({"type": "session.start", "timestamp": "2026-12-15T10:00:00Z", "data": {}})
+        + "\n"
+    ).encode()
+    ue_body = json.dumps({
+        "records": [
+            {
+                "source": "session-store",
+                "values": {
+                    "model": "model-alpha",
+                    "input_tokens": 700,
+                    "output_tokens": 100,
+                    "created_at": "2026-12-15T10:00:02Z",
+                },
+            }
+        ]
+    }).encode()
+    with tarfile.open(ue_tar, "w:gz") as tf:
+        for mname, data in (("events.jsonl", bare_ev), ("usage-evidence.json", ue_body)):
+            mi = tarfile.TarInfo(name=mname)
+            mi.size = len(data)
+            tf.addfile(mi, io.BytesIO(data))
+    (arc_dir / "sess-can-ue.workspace.yaml").write_text("id: sess-can-ue\n", encoding="utf-8")
+    (arc_dir / "sess-can-ue.origin.json").write_text('{"machine": "host-ue"}', encoding="utf-8")
+
+    tar_opens = 0
+    doc_ue = analyze_session(ue_tar)
+    assert doc_ue["accounting_source"] == "usage-evidence"
+    assert doc_ue["usage"]["totals"]["total_tokens"] == 800
+    assert tar_opens == 2  # 1 header peek + 1 single full stream pass (NO 2nd decompression!)
+
+    # Non-object usage-evidence.json ("null" / "[]") must never raise AttributeError
+    assert analytics_io._parse_usage_evidence_bytes(b"null") == []
+    assert analytics_io._parse_usage_evidence_bytes(b"[]") == []
+
+    # 6. Nested files/inuse.*.lock is NOT ignored by --ignore-stale-locks; size-mismatch
+    #    live overlap skips hashing; unsettled findings are excluded from actionable_counts.
+    corpus_lk = tmp_path / "corpus_lk"
+    lk_ss = corpus_lk / "host-lk" / "session-state"
+    lk_arc = corpus_lk / "host-lk" / "archived"
+    s_lk = _make_live_session(lk_ss, "sess-lk", _sample_events("sess-lk"), age_hours=72)
+    sessions.archive_session(s_lk, lk_arc, codec="targz")
+    (s_lk / "files").mkdir(exist_ok=True)
+    (s_lk / "files" / "inuse.999.lock").write_text("attachment", encoding="utf-8")
+    _set_tree_age(s_lk, age_hours=72)
+    _set_tree_age(lk_arc / "sess-lk.tar.gz", age_hours=72)
+    _set_tree_age(lk_arc / "sess-lk.workspace.yaml", age_hours=72)
+
+    lk_res = audit_corpus(
+        corpus_lk, source_filter="host-lk", ignore_stale_locks=True, writers_quiesced=True
+    )
+    assert lk_res["finding_counts"].get("live_archive_overlap_divergent") == 1
+    assert lk_res["actionable_counts"] == {}
+
+    # Unsettled findings (writers_quiesced=False) MUST NOT appear in actionable_counts
+    (s_lk / "files" / "inuse.999.lock").unlink()
+    lk_unsettled = audit_corpus(corpus_lk, source_filter="host-lk", writers_quiesced=False)
+    assert lk_unsettled["finding_counts"]["live_archive_overlap_identical"] == 1
+    assert lk_unsettled["actionable_counts"] == {}
+
+    # 7. Journal cap (prefix_unclassified) sets limits.complete=False & limits.journal_capped=True
+    ss_cap = tmp_path / "ss_cap"
+    s_cap = _make_live_session(ss_cap, "sess-jcap", _sample_events("sess-jcap"))
+    (s_cap / "events.jsonl").write_text("{" + ("z" * 400) + "}\n", encoding="utf-8")
+    monkeypatch.setattr("agent_logger.journal_chain._MAX_PREFIX_LINE_CHARS", 64)
+    monkeypatch.setattr("agent_logger.journal_chain._MAX_REPLAY_PREFIX_LINE_CHARS", 128)
+    doc_jcap = analyze_session(s_cap)
+    assert doc_jcap["limits"]["complete"] is False
+    assert doc_jcap["limits"]["journal_capped"] is True

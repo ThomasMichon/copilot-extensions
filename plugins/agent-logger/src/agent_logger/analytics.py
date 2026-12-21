@@ -888,13 +888,18 @@ def _analyze_prepared_session(
     )
     unfinished_autopilot = entered_autopilot and task_complete_count == 0
     exported_summary = redact(raw_summary) if (include_summaries and raw_summary) else None
+    chain_status = prepared.chain_status_sink[-1] if prepared.chain_status_sink else None
     provenance = build_session_provenance(
         ref,
         accounting_source=accounting_source,
         source_layout=source_layout,
         venue_kind=venue_kind,
-        chain_status=prepared.chain_status_sink[-1] if prepared.chain_status_sink else None,
+        chain_status=chain_status,
         wrapper_prefix=prepared.wrapper_prefix,
+    )
+    journal_capped = bool(
+        chain_status is not None
+        and (chain_status.limit_exceeded or chain_status.prefix_unclassified)
     )
 
     return {
@@ -923,12 +928,14 @@ def _analyze_prepared_session(
                 dedup_capped
                 or duration_samples_capped
                 or footprint_samples_capped
+                or journal_capped
                 or parse_errors > 0
             ),
             "parse_errors": parse_errors,
             "dedup_capped": dedup_capped,
             "duration_samples_capped": duration_samples_capped,
             "footprint_samples_capped": footprint_samples_capped,
+            "journal_capped": journal_capped,
         },
         "turns": {
             "user_messages": user_message_count,

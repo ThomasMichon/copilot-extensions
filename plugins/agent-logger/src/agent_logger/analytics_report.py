@@ -540,8 +540,14 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         storage_bits = ", ".join(
             f"{k}={v:,}" for k, v in (cov.get("by_storage_kind") or {}).items()
         )
+        codec_bits = ", ".join(
+            f"{k}={v:,}" for k, v in (cov.get("by_archive_codec") or {}).items()
+        )
         layout_bits = ", ".join(
             f"{k}={v:,}" for k, v in (cov.get("by_source_layout") or {}).items()
+        )
+        venue_bits = ", ".join(
+            f"{k}={v:,}" for k, v in (cov.get("by_venue_kind") or {}).items()
         )
         acct_bits = ", ".join(
             f"{k}={v:,}" for k, v in (cov.get("by_accounting_source") or {}).items()
@@ -549,8 +555,12 @@ def render_markdown_report(report: dict[str, Any]) -> str:
         lines.append("## Corpus Coverage & Provenance\n")
         if storage_bits:
             lines.append(f"- **Storage:** {storage_bits}")
+        if codec_bits:
+            lines.append(f"- **Archive codecs:** {codec_bits}")
         if layout_bits:
             lines.append(f"- **Source layouts:** {layout_bits}")
+        if venue_bits:
+            lines.append(f"- **Venues:** {venue_bits}")
         if acct_bits:
             lines.append(f"- **Accounting sources:** {acct_bits}")
         lines.append(

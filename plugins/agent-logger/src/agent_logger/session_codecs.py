@@ -160,17 +160,13 @@ def _open_bounded_tar(archive: Path) -> Iterator[tarfile.TarFile]:
             gzip.GzipFile(fileobj=limited, mode="rb") as decoded,
             tarfile.open(
                 fileobj=cast(IO[bytes], _LimitedTarDecoded(decoded)),
-                mode="r|",
-                tarinfo=bounded_tarinfo,
+                mode="r|", tarinfo=bounded_tarinfo,
             ) as tar,
         ):
             yield tar
 
 
-def _validate_tar_entry(
-    info: tarfile.TarInfo, names: set[str], total: int
-) -> str | None:
-    """Validate one TAR header; return canonical name for regular files or ``None`` for dirs."""
+def _validate_tar_entry(info: tarfile.TarInfo, names: set[str], total: int) -> str | None:
     name = _validate_member_name(info.name)
     key = name.casefold() if _CASE_INSENSITIVE else name
     if not name or key in names:
@@ -198,14 +194,22 @@ def _check_tar_trailer(tar: tarfile.TarFile) -> None:
     container_bytes = stream.tell()
     if container_bytes > MAX_TAR_CONTAINER_BYTES:
         raise ValueError("session tar exceeds its decoded-container byte budget")
-    while trailing := stream.read(
-        min(1024 * 1024, MAX_TAR_CONTAINER_BYTES - container_bytes + 1)
-    ):
+    while trailing := stream.read(min(1024 * 1024, MAX_TAR_CONTAINER_BYTES - container_bytes + 1)):
         container_bytes += len(trailing)
         if container_bytes > MAX_TAR_CONTAINER_BYTES:
             raise ValueError("session tar exceeds its decoded-container byte budget")
         if any(trailing):
             raise ValueError("nonzero trailing data in session tar")
+
+
+def _check_member_limit(
+    name: str, size: int, member_limits: Callable[[str], int | None] | None
+) -> None:
+    mlimit = member_limits(name) if member_limits is not None else None
+    if mlimit is not None and size > mlimit:
+        raise ValueError(
+            f"session archive member {name!r} exceeds byte budget ({size} > {mlimit})"
+        )
 
 
 def _validate_read_limit(max_bytes: int) -> None:
@@ -312,19 +316,10 @@ class Codec(ABC):
         raise ValueError(f"codec {self.name!r} does not support bounded member reads")
 
     def stage_members_bounded(
-        self,
-        archive: Path,
-        dest_dir: Path,
-        mapper: Callable[[str], str | None],
-        *,
-        max_bytes: int,
+        self, archive: Path, dest_dir: Path, mapper: Callable[[str], str | None],
+        *, max_bytes: int, member_limits: Callable[[str], int | None] | None = None,
     ) -> tuple[list[str], dict[str, Path]]:
-        """Validate *archive* and stream mapped members to *dest_dir* in one pass.
-
-        ``mapper(member_name)`` returns a relative destination filename beneath
-        *dest_dir* (no path traversal) or ``None`` to skip the member. Returns
-        ``(all_regular_member_names, {member_name: staged_path})``.
-        """
+        """Validate *archive* and stream mapped members to *dest_dir* in one pass."""
         raise ValueError(f"codec {self.name!r} does not support bounded member staging")
 
     @abstractmethod
@@ -534,27 +529,24 @@ class TarGzCodec(Codec):
         return data
 
     def stage_members_bounded(
-        self,
-        archive: Path,
-        dest_dir: Path,
-        mapper: Callable[[str], str | None],
-        *,
-        max_bytes: int,
+        self, archive: Path, dest_dir: Path, mapper: Callable[[str], str | None],
+        *, max_bytes: int, member_limits: Callable[[str], int | None] | None = None,
     ) -> tuple[list[str], dict[str, Path]]:
         """Validate the whole bounded TAR stream once and stream mapped members to disk."""
         _validate_read_limit(max_bytes)
         staged: dict[str, Path] = {}
         digests, _ = self._scan_members(
-            archive, max_bytes=max_bytes, stage_dir=dest_dir, stage_mapper=mapper, staged=staged,
+            archive, max_bytes=max_bytes, stage_dir=dest_dir, stage_mapper=mapper,
+            staged=staged, member_limits=member_limits,
         )
         return list(digests), staged
 
     def _scan_members(
         self, archive: Path, *, wanted: Callable[[str], bool] | None = None,
-        max_bytes: int = 0,
-        stage_dir: Path | None = None,
+        max_bytes: int = 0, stage_dir: Path | None = None,
         stage_mapper: Callable[[str], str | None] | None = None,
         staged: dict[str, Path] | None = None,
+        member_limits: Callable[[str], int | None] | None = None,
     ) -> tuple[dict[str, ArchiveMemberDigest], dict[str, bytes]]:
         result: dict[str, ArchiveMemberDigest] = {}
         names: set[str] = set()
@@ -571,9 +563,10 @@ class TarGzCodec(Codec):
                 mapped_rel = stage_mapper(name) if stage_mapper is not None else None
                 if mapped_rel is not None:
                     mapped_rel = _validate_member_name(mapped_rel)
-                want_any = keep or mapped_rel is not None
-                if want_any and info.size > max_bytes - selected_total:
-                    raise ValueError("session archive member exceeds its requested byte limit")
+                if keep or mapped_rel is not None:
+                    _check_member_limit(name, info.size, member_limits)
+                    if info.size > max_bytes - selected_total:
+                        raise ValueError("session archive member exceeds its requested byte limit")
                 source = tar.extractfile(info)
                 if source is None:
                     raise ValueError(f"missing session archive member: {info.name!r}")
@@ -911,12 +904,8 @@ class ZipCodec(Codec):
             return result
 
     def stage_members_bounded(
-        self,
-        archive: Path,
-        dest_dir: Path,
-        mapper: Callable[[str], str | None],
-        *,
-        max_bytes: int,
+        self, archive: Path, dest_dir: Path, mapper: Callable[[str], str | None],
+        *, max_bytes: int, member_limits: Callable[[str], int | None] | None = None,
     ) -> tuple[list[str], dict[str, Path]]:
         """Validate ZIP central directory once and stream mapped members to disk."""
         _validate_read_limit(max_bytes)
@@ -928,6 +917,7 @@ class ZipCodec(Codec):
                 mapped = mapper(name)
                 if mapped is None:
                     continue
+                _check_member_limit(name, info.file_size, member_limits)
                 rel = _validate_member_name(mapped)
                 selected_bytes += info.file_size
                 if selected_bytes > max_bytes:
