@@ -24,6 +24,7 @@ import sys
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from agent_procutil import no_window_kwargs
 
@@ -37,14 +38,17 @@ from agent_logger.sessions import SessionRef
 from agent_logger.sync.lock import sync_lock
 from agent_logger.sync.origin import classify_for_sync, effective_harness
 
+if TYPE_CHECKING:
+    from agent_logger.sync.protection import ProtectionSettings
+
 log = logging.getLogger("agent-logger.compact")
 
 # On Windows, shelling out from a windowless parent (pythonw under a Scheduled
 # Task) flashes a console; suppress it. No-op on POSIX.
-_NO_WINDOW_KWARGS: dict = no_window_kwargs()
+_NO_WINDOW_KWARGS: dict[str, Any] = no_window_kwargs()
 
 
-def resolve_compact_settings(raw: dict) -> dict:
+def resolve_compact_settings(raw: dict[str, Any]) -> dict[str, Any]:
     """Fill in defaults for a ``sync.compact`` block (:attr:`Config.sync_compact`).
 
     Compaction is **opt-in** (``enabled: false`` by default). ``codec`` is a
@@ -63,7 +67,7 @@ def resolve_compact_settings(raw: dict) -> dict:
     }
 
 
-def resolve_archive_root(compact_settings: dict, home: Path) -> Path:
+def resolve_archive_root(compact_settings: dict[str, Any], home: Path) -> Path:
     """Local archive store for compacted sessions (:attr:`Config.compact_archive_root`).
 
     Deliberately **outside** ``~/.copilot`` (the Copilot CLI owns and rotates
@@ -181,12 +185,12 @@ def _tracked_worktree_paths_same_cell(raw_context: str) -> set[str] | None:
     an unresolved result for a confirmed-empty one.
     """
     own = _validate_owner_or_refuse(raw_context)
-    peer_root = Path(own["cellRoot"]) / "plugins" / "agent-worktrees"
+    peer_root = Path(str(own["cellRoot"])) / "plugins" / "agent-worktrees"
     if not peer_root.exists() and not peer_root.is_symlink():
         return None
     try:
         prefix = _peer_launch.launch_prefix(
-            "agent-logger", Path(own["pluginRoot"]), raw_context, "agent-worktrees",
+            "agent-logger", Path(str(own["pluginRoot"])), raw_context, "agent-worktrees",
         )
         proc = subprocess.run(
             [*prefix, "list", "--json"],
@@ -441,20 +445,34 @@ def _in_scope_ids(
 
 
 def compact_session(
-    ref: SessionRef, archive_root: Path, *, codec: str, reclaim: bool = True
+    ref: SessionRef,
+    archive_root: Path,
+    *,
+    codec: str,
+    reclaim: bool = True,
+    protection: ProtectionSettings | None = None,
 ) -> int:
     """Archive one live session and (by default) reclaim its live directory.
 
     Returns the bytes reclaimed from the live tree (0 if not reclaimed). The
     archive is verified before the live directory is removed; the local
     selected registered-format archive (tar.gz by default, or ZIP) is retained.
+    When *protection* is enabled, only verified projected (and, if configured,
+    redacted) essential members are archived.
     """
     size = _dir_size(ref.path)
-    archived = sessions.archive_session(ref.path, archive_root, codec=codec)
-    if not sessions.verify_archive(archived):
-        # Leave the live dir intact; drop the half-written archive.
-        sessions.remove_archive(archived)
-        raise RuntimeError(f"archive verification failed for {ref.id}")
+    if protection is not None and protection.enabled:
+        from agent_logger.sync.protected_archive import archive_protected_session
+
+        archive_protected_session(
+            ref.path, archive_root, codec=codec, protection=protection,
+        )
+    else:
+        archived = sessions.archive_session(ref.path, archive_root, codec=codec)
+        if not sessions.verify_archive(archived):
+            # Leave the live dir intact; drop the half-written archive.
+            sessions.remove_archive(archived)
+            raise RuntimeError(f"archive verification failed for {ref.id}")
     if reclaim:
         return size if sessions.force_rmtree(ref.path) else 0
     return 0
@@ -469,6 +487,14 @@ def run_compact(
         if verbose:
             print("session-sync compact: disabled (sync.compact.enabled=false)")
         return CompactResult()
+    protection = cfg.sync_protection
+    if protection.redact_secrets and not protection.essential_only:
+        msg = (
+            "compaction is not supported with sync.redact_secrets "
+            "unless sync.session_files=essential"
+        )
+        print(f"session-sync compact: {msg}", file=sys.stderr)
+        return CompactResult(failed=[msg])
 
     codec = opts["codec"]
     archive_root = cfg.compact_archive_root
@@ -499,8 +525,15 @@ def run_compact(
                 file=sys.stderr,
             )
             return result
-        _compact_selected(cfg, selected, result, codec=codec,
-                          archive_root=archive_root, verbose=verbose)
+        _compact_selected(
+            cfg,
+            selected,
+            result,
+            codec=codec,
+            archive_root=archive_root,
+            protection=protection,
+            verbose=verbose,
+        )
     return result
 
 
@@ -511,12 +544,19 @@ def _compact_selected(
     *,
     codec: str,
     archive_root: Path,
+    protection: ProtectionSettings | None = None,
     verbose: bool = False,
 ) -> CompactResult:
     """Archive each selected session (lock-free core; caller holds the lock)."""
     for ref in selected:
         try:
-            reclaimed = compact_session(ref, archive_root, codec=codec, reclaim=True)
+            reclaimed = compact_session(
+                ref,
+                archive_root,
+                codec=codec,
+                reclaim=True,
+                protection=protection,
+            )
         except (OSError, RuntimeError, ValueError) as exc:
             result.failed.append(f"{ref.id}: {exc}")
             continue
@@ -538,6 +578,7 @@ def compact_local(cfg: Config, *, verbose: bool = False) -> CompactResult:
     """
     codec = cfg.sync_compact["codec"]
     archive_root = cfg.compact_archive_root
+    protection = cfg.sync_protection
     selected, result = select_compactable(cfg)
     if verbose:
         print(
@@ -548,5 +589,12 @@ def compact_local(cfg: Config, *, verbose: bool = False) -> CompactResult:
         )
     if not selected:
         return result
-    return _compact_selected(cfg, selected, result, codec=codec,
-                            archive_root=archive_root, verbose=verbose)
+    return _compact_selected(
+        cfg,
+        selected,
+        result,
+        codec=codec,
+        archive_root=archive_root,
+        protection=protection,
+        verbose=verbose,
+    )

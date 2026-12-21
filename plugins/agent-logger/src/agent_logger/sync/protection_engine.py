@@ -11,26 +11,37 @@ from __future__ import annotations
 
 import dataclasses
 import sys
+from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-from agent_logger.sync.meta import (
+from agent_logger.sync.health import (
     MAX_DEFERRED_FILE_SAMPLES,
     MAX_DEFERRED_PATH_CHARS,
 )
 from agent_logger.sync.meta import (
     status_text as _status_text,
 )
-from agent_logger.sync.protection import MAX_SUMMARY_ENTRIES, PROTECTED_TARGETS
+from agent_logger.sync.protection import (
+    MAX_SUMMARY_ENTRIES,
+    PROTECTED_TARGETS,
+    ProtectionSettings,
+)
 from agent_logger.sync.targets.base import DoctorResult
+
+if TYPE_CHECKING:
+    from agent_logger.sync.change_tracker import ChangeTracker
 
 PROCESS_LOGS_REDACTION_NOTE = (
     "session-sync: process-log sync skipped (process logs are not redacted; "
     "sync.redact_secrets is on)"
 )
-_UNSUPPORTED = "not supported with sync.redact_secrets / sync.session_files"
+_UNSUPPORTED_COMPACT = (
+    "not supported with sync.redact_secrets unless sync.session_files=essential"
+)
 
 
-def apply_protection(cfg, target) -> str | None:
+def apply_protection(cfg: Any, target: Any) -> str | None:
     """Hand ``sync.redact_secrets`` / ``sync.session_files`` to *target*.
 
     Returns a refusal message when either is enabled for a target that does
@@ -50,7 +61,7 @@ def apply_protection(cfg, target) -> str | None:
     return None
 
 
-def refuse(cfg, target) -> bool:
+def refuse(cfg: Any, target: Any) -> bool:
     """Apply protection to *target*, reporting a refusal on stderr."""
     refusal = apply_protection(cfg, target)
     if refusal:
@@ -58,7 +69,7 @@ def refuse(cfg, target) -> bool:
     return bool(refusal)
 
 
-def doctor(cfg, target, machine) -> DoctorResult:
+def doctor(cfg: Any, target: Any, machine: Callable[[Any], str]) -> DoctorResult:
     """*target*'s doctor under the configured protection.
 
     A refusal (see :func:`apply_protection`) is a failed check and the target
@@ -70,29 +81,30 @@ def doctor(cfg, target, machine) -> DoctorResult:
         return DoctorResult(ok=False, checks=[("session protection", False, refusal)])
     if cfg.sync_protection.enabled:
         target.doctor_machine = machine(cfg)
-    return target.doctor()
+    result: DoctorResult = target.doctor()
+    return result
 
 
-def print_scope(cfg, label: str = "protection:") -> None:
+def print_scope(cfg: Any, label: str = "protection:") -> None:
     """Show the effective protection scope when protection is on."""
     protection = cfg.sync_protection
     if protection.enabled:
         print(f"{label} {protection.describe()}")
 
 
-def scope_suffix(cfg) -> str:
+def scope_suffix(cfg: Any) -> str:
     """Dry-run summary suffix naming the effective protection scope."""
     protection = cfg.sync_protection
     return f", protection: {protection.describe()}" if protection.enabled else ""
 
 
-def reclamation_allowed(cfg) -> bool:
+def reclamation_allowed(cfg: Any) -> bool:
     """Process logs are never redacted, so redaction keeps them -- and their
     reclamation, which needs a completed publication -- off the target."""
     return not cfg.sync_protection.redact_secrets
 
 
-def process_logs_skipped(cfg) -> bool:
+def process_logs_skipped(cfg: Any) -> bool:
     """Whether redaction keeps enabled process logs off the target (noted)."""
     skipped = bool(cfg.sync_protection.redact_secrets and cfg.process_logs_enabled)
     if skipped:
@@ -100,28 +112,43 @@ def process_logs_skipped(cfg) -> bool:
     return skipped
 
 
-def compaction_enabled(cfg):
-    """Configured compaction, kept off (and noted) while protection is on.
+def compaction_enabled(cfg: Any) -> bool:
+    """Configured compaction, kept off only when redacting without ``essential``.
 
-    Compaction publishes whole-session archives and rewrites hub copies,
-    which the protected projection does not cover.
+    ``sync.session_files: essential`` (with or without ``sync.redact_secrets``)
+    archives only verified projected/redacted essential members. Redacting
+    ``session_files: all`` can withhold databases or binaries that live-copy
+    reclamation would delete, so compaction stays off for that combination.
     """
-    enabled = cfg.sync_compact["enabled"]
-    if enabled and cfg.sync_protection.enabled:
-        print(f"session-sync: compaction skipped ({_UNSUPPORTED})")
+    enabled = bool(cfg.sync_compact["enabled"])
+    protection = cfg.sync_protection
+    if enabled and protection.redact_secrets and not protection.essential_only:
+        print(f"session-sync: compaction skipped ({_UNSUPPORTED_COMPACT})")
         return False
     return enabled
 
 
-def refuse_compact_hub(cfg) -> bool:
-    """Refuse a hub compaction pass while protection is on (see above)."""
-    if not cfg.sync_protection.enabled:
-        return False
-    print(f"session-sync compact-hub: {_UNSUPPORTED}", file=sys.stderr)
-    return True
+def refuse_compact(cfg: Any) -> bool:
+    """Refuse standalone ``session-sync compact`` for unsupported protection."""
+    protection = cfg.sync_protection
+    if protection.redact_secrets and not protection.essential_only:
+        print(f"session-sync compact: {_UNSUPPORTED_COMPACT}", file=sys.stderr)
+        return True
+    return False
 
 
-def merge_protection(total: dict | None, part: dict | None) -> dict | None:
+def refuse_compact_hub(cfg: Any) -> bool:
+    """Refuse a hub compaction pass when redacting without ``essential``."""
+    protection = cfg.sync_protection
+    if protection.redact_secrets and not protection.essential_only:
+        print(f"session-sync compact-hub: {_UNSUPPORTED_COMPACT}", file=sys.stderr)
+        return True
+    return False
+
+
+def merge_protection(
+    total: dict[str, Any] | None, part: dict[str, Any] | None,
+) -> dict[str, Any] | None:
     """Fold one batch's protection summary into the pass total."""
     if part is None:
         return total
@@ -146,7 +173,7 @@ def merge_protection(total: dict | None, part: dict | None) -> dict | None:
     return total
 
 
-def print_protection(result) -> None:
+def print_protection(result: Any) -> None:
     """Report the files a protected publication withheld or deferred."""
     summary = result.protection_summary
     if not summary:
@@ -165,7 +192,7 @@ def print_protection(result) -> None:
         print(f"session-sync: {label} {count} protected file(s){suffix}: {examples}")
 
 
-def print_protection_status(summary) -> None:
+def print_protection_status(summary: Any) -> None:
     """Show the last publication's protection summary (metadata only)."""
     if summary is None:
         return
@@ -194,7 +221,7 @@ def print_protection_status(summary) -> None:
             print(f"  - {label}: {path} [{reason}]")
 
 
-def protected_deferrals(result) -> int:
+def protected_deferrals(result: Any) -> int:
     """Files a protected publication held back for an unreadable record."""
     return int((result.protection_summary or {}).get("deferred_count", 0))
 
@@ -216,13 +243,13 @@ class ProtectedPass:
     keeps its original change tracking, completion marker and result.
     """
 
-    def __init__(self, target) -> None:
-        protection = getattr(target, "protection", None)
+    def __init__(self, target: Any) -> None:
+        protection: ProtectionSettings | None = getattr(target, "protection", None)
         enabled = protection is not None and protection.enabled
-        self.protection = protection if enabled else None
+        self.protection: ProtectionSettings | None = protection if enabled else None
         self.target = target
-        self.tracker = None
-        self.total: dict | None = None
+        self.tracker: ChangeTracker | None = None
+        self.total: dict[str, Any] | None = None
         self.deferred_paths: list[str] = []
         self.deferred_sids: set[str] = set()
         self.last_deferred_sids: set[str] = set()
@@ -230,7 +257,7 @@ class ProtectedPass:
         self.deferral = False
         self.extra_files = 0
 
-    def change_tracker(self, db_path):
+    def change_tracker(self, db_path: Path) -> ChangeTracker:
         """The pass's change tracker.
 
         In essential-only mode the change check considers exactly the files
@@ -259,7 +286,7 @@ class ProtectedPass:
         unselected), so an index change alone must not trigger a push."""
         return unfiltered and self.protection is None
 
-    def add(self, result) -> None:
+    def add(self, result: Any) -> None:
         """Fold one full-reconciliation batch result into the pass totals."""
         if self.protection is None:
             return
@@ -270,7 +297,14 @@ class ProtectedPass:
         self.last_deferred_sids = set(result.deferred_sessions)
         self.withheld_paths.update(dict.fromkeys(result.withheld_files))
 
-    def repush(self, source, machine, unfiltered: bool, verbose: bool, record):
+    def repush(
+        self,
+        source: Path,
+        machine: str,
+        unfiltered: bool,
+        verbose: bool,
+        record: Callable[..., Any],
+    ) -> Any:
         """Re-publish sessions deferred by an earlier batch; a failure result
         when that push fails, else ``None``.
 
@@ -282,6 +316,7 @@ class ProtectedPass:
         """
         if not (self.deferral and self.deferred_sids - self.last_deferred_sids):
             return None
+        assert self.tracker is not None
         repush_ids = sorted(self.deferred_sids)
         if verbose:
             print(f"session-sync: re-checking {len(repush_ids)} deferred session(s)")
@@ -310,10 +345,10 @@ class ProtectedPass:
     def mark_full_sync(self) -> None:
         """Record full-sync completion unless a protected file was held back:
         that keeps the reconciliation due, so the ordinary schedule retries it."""
-        if not self.deferral:
+        if not self.deferral and self.tracker is not None:
             self.tracker.mark_full_sync()
 
-    def finish(self, result):
+    def finish(self, result: Any) -> Any:
         """Attach the pass's protection totals to a full-reconciliation result."""
         if self.protection is None:
             return result
@@ -321,7 +356,7 @@ class ProtectedPass:
         if total is not None:
             # The session index rides along with every batch: count each
             # withheld file once.
-            samples: dict[str, dict] = {}
+            samples: dict[str, dict[str, Any]] = {}
             for item in total.get("withheld", []):
                 samples.setdefault(str(item.get("path")), item)
             total["withheld"] = list(samples.values())[:MAX_SUMMARY_ENTRIES]

@@ -10,9 +10,13 @@ from __future__ import annotations
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from agent_logger import sessions
 from agent_logger.sync.worktree_state_preservation import require_disposable_tree
+
+if TYPE_CHECKING:
+    from agent_logger.sync.protection import ProtectionSettings
 
 
 def _parse_iso(ts: str) -> datetime | None:
@@ -67,11 +71,18 @@ def _hub_session_cwd(session_dir: Path) -> str:
 
 
 def compact_hub_sessions(
-    state: Path, archived: Path, min_age_days: int, codec: str,
-    *, tracked_paths: set[str] | None, dry_run: bool,
+    state: Path,
+    archived: Path,
+    min_age_days: int,
+    codec: str,
+    *,
+    tracked_paths: set[str] | None,
+    dry_run: bool,
+    protection: ProtectionSettings | None = None,
 ) -> int:
     now = datetime.now(timezone.utc)
     compacted = 0
+    protected = protection is not None and protection.enabled
     for directory in state.iterdir():
         if not directory.is_dir() or not (directory / sessions.EVENTS_MEMBER).exists():
             continue
@@ -86,6 +97,20 @@ def compact_hub_sessions(
             continue
         if dry_run:
             require_disposable_tree(directory)
+            compacted += 1
+            continue
+        if protected and protection is not None:
+            from agent_logger.sync.protected_archive import (
+                ProtectedArchiveError,
+                archive_protected_session,
+            )
+
+            try:
+                archive_protected_session(
+                    directory, archived, codec=codec, protection=protection,
+                )
+            except (ProtectedArchiveError, OSError, ValueError):
+                continue
             compacted += 1
             continue
         ref = sessions.archive_session(directory, archived, codec=codec)

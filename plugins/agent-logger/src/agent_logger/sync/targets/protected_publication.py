@@ -198,35 +198,54 @@ def _unprotected_destination_files(
                     return stale, True
                 stale += 1
     state = _fs._existing_relative_directory(dest, Path("session-state"))
-    if state is None:
-        return stale, False
-    with os.scandir(_fs._windows_extended_path(state)) as listing:
-        session_ids = sorted(
-            entry.name for entry in listing if entry.is_dir(follow_symlinks=False)
-        )
-    for session_id in session_ids:
-        session_dir = state / session_id
-        receipt = (
-            _read_receipt(dest, session_id)
-            if settings.redact_secrets and _protection.safe_member(session_id)
-            else None
-        )
-        for path in _fs._iter_regular_source_files(session_dir):
-            if _fs._is_excluded_name(path.name):
+    if state is not None:
+        with os.scandir(_fs._windows_extended_path(state)) as listing:
+            session_ids = sorted(
+                entry.name for entry in listing if entry.is_dir(follow_symlinks=False)
+            )
+        for session_id in session_ids:
+            session_dir = state / session_id
+            receipt = (
+                _read_receipt(dest, session_id)
+                if settings.redact_secrets and _protection.safe_member(session_id)
+                else None
+            )
+            for path in _fs._iter_regular_source_files(session_dir):
+                if _fs._is_excluded_name(path.name):
+                    continue
+                budget -= 1
+                if budget < 0:
+                    return stale, True
+                member = path.relative_to(session_dir).as_posix()
+                if not settings.member_included(member):
+                    stale += 1
+                elif settings.redact_secrets:
+                    entry = receipt.files.get(member) if receipt is not None else None
+                    if (
+                        _protection.classify_prior_copy(entry, _regular_file_tuple(path))
+                        != _protection.PRIOR_COPY_PROTECTED
+                    ):
+                        stale += 1
+    archived = _fs._existing_relative_directory(dest, Path("archived"))
+    if archived is not None:
+        from agent_logger import sessions as _sessions
+        from agent_logger.sync import protected_archive as _pa
+
+        with os.scandir(_fs._windows_extended_path(archived)) as listing:
+            archive_names = sorted(
+                entry.name for entry in listing if entry.is_file(follow_symlinks=False)
+            )
+        for name in archive_names:
+            path = archived / name
+            sid = _sessions.archive_stem(path)
+            if sid is None:
                 continue
             budget -= 1
             if budget < 0:
                 return stale, True
-            member = path.relative_to(session_dir).as_posix()
-            if not settings.member_included(member):
+            ref = _sessions.SessionRef(id=sid, kind="archive", path=path, store=archived)
+            if not _pa.has_valid_archive_receipt(archived, ref, settings):
                 stale += 1
-            elif settings.redact_secrets:
-                entry = receipt.files.get(member) if receipt is not None else None
-                if (
-                    _protection.classify_prior_copy(entry, _regular_file_tuple(path))
-                    != _protection.PRIOR_COPY_PROTECTED
-                ):
-                    stale += 1
     return stale, False
 
 

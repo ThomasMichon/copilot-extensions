@@ -41,8 +41,9 @@ sync:
   # `enabled: true`, `session-sync run` also pushes the archive store to the
   # hub and reconciles away the uncompressed duplicates.
   compact:
-    enabled: false              # opt-in
-    codec: targz                # tar.gz (stdlib); pluggable (zstd later)
+    enabled: false              # opt-in; works with session_files: essential
+                                 # (and redact_secrets: true when essential)
+    codec: targz                # targz | zip (stdlib); pluggable (zstd later)
     min_age_days: 30            # only sessions at least this old
     require_untracked_worktree: true  # skip sessions of picker-tracked worktrees
     archive_root: null          # null => <home>/archived-sessions (out of ~/.copilot)

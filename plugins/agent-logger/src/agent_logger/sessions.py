@@ -43,7 +43,7 @@ import tarfile
 import tempfile
 import zipfile
 import zlib
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -697,7 +697,11 @@ def _archive_session(
     return SessionRef(id=session_id, kind="archive", path=archive_path, store=store)
 
 
-def verify_archive(ref: SessionRef) -> bool:
+def verify_archive(
+    ref: SessionRef,
+    *,
+    member_filter: Callable[[str], bool] | None = None,
+) -> bool:
     """Verify required content and equality of every same-ID representation."""
     if ref.kind != "archive":
         return False
@@ -713,7 +717,7 @@ def verify_archive(ref: SessionRef) -> bool:
         ]
         if len(overlaps) > 1:
             raw_members = list(_matching_archive_digests(overlaps))
-        elif isinstance(codec, ZipCodec):
+        elif isinstance(codec, ZipCodec) or member_filter is not None:
             raw_members = list(codec.member_digests(ref.path))
         else:
             raw_members = codec.list_members(ref.path)
@@ -723,7 +727,11 @@ def verify_archive(ref: SessionRef) -> bool:
         members = set(normalized)
     except (tarfile.TarError, zipfile.BadZipFile, zlib.error, EOFError, OSError, ValueError):
         return False
-    return EVENTS_MEMBER in members
+    if EVENTS_MEMBER not in members:
+        return False
+    if member_filter is not None and not all(member_filter(member) for member in members):
+        return False
+    return True
 
 
 def restore_session(ref: SessionRef, dest_root: Path) -> Path:
@@ -744,6 +752,8 @@ def remove_archive(ref: SessionRef) -> None:
         return
     for member in SIDECAR_MEMBERS:
         (ref.store / _sidecar_name(ref.id, member)).unlink(missing_ok=True)
+    receipt = ref.store / ".session-sync-projection" / f"{ref.id}.json"
+    receipt.unlink(missing_ok=True)
 
 
 @contextmanager
