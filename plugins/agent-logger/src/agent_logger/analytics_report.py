@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -191,6 +191,37 @@ def build_report(
     tools = aggregate_tools(filtered)
     charters = aggregate_charters(filtered, rate_card=rate_card)
 
+    storage_counts: Counter[str] = Counter()
+    codec_counts: Counter[str] = Counter()
+    layout_counts: Counter[str] = Counter()
+    venue_counts: Counter[str] = Counter()
+    accounting_counts: Counter[str] = Counter()
+    broken_journal_chains = 0
+    rotated_sessions = 0
+    for d in filtered:
+        prov = d.get("provenance") if isinstance(d.get("provenance"), dict) else {}
+        storage_counts[str(prov.get("storage_kind") or d.get("source_kind") or "unknown")] += 1
+        codec_val = prov.get("archive_codec")
+        if codec_val:
+            codec_counts[str(codec_val)] += 1
+        layout_counts[str(prov.get("source_layout") or "unknown")] += 1
+        venue_counts[str(prov.get("venue_kind") or "unknown")] += 1
+        accounting_counts[str(d.get("accounting_source") or "unknown")] += 1
+        if prov.get("journal_chain_complete") is False:
+            broken_journal_chains += 1
+        if int(prov.get("journal_segments") or 0) > 1:
+            rotated_sessions += 1
+
+    coverage = {
+        "by_storage_kind": dict(sorted(storage_counts.items())),
+        "by_archive_codec": dict(sorted(codec_counts.items())),
+        "by_source_layout": dict(sorted(layout_counts.items())),
+        "by_venue_kind": dict(sorted(venue_counts.items())),
+        "by_accounting_source": dict(sorted(accounting_counts.items())),
+        "rotated_sessions": rotated_sessions,
+        "broken_journal_chains": broken_journal_chains,
+    }
+
     comparison: dict[str, Any] | None = None
     if compare_cutoff:
         cutoff_dt = parse_iso_timestamp(compare_cutoff)
@@ -295,6 +326,7 @@ def build_report(
             "tools": tools["tools"][:top],
         },
         "top_charters": charters[:top],
+        "coverage": coverage,
         "comparison": comparison,
     }
 
@@ -494,6 +526,30 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"| $/API-min | {_fmt_usd(b['totals']['usd_per_api_minute'])} "
             f"| {_fmt_usd(a['totals']['usd_per_api_minute'])} "
             f"| {_fmt_delta(d['usd_per_api_minute'])} |"
+        )
+        lines.append("")
+
+    cov = report.get("coverage")
+    if isinstance(cov, dict) and report["session_count"] > 0:
+        storage_bits = ", ".join(
+            f"{k}={v:,}" for k, v in (cov.get("by_storage_kind") or {}).items()
+        )
+        layout_bits = ", ".join(
+            f"{k}={v:,}" for k, v in (cov.get("by_source_layout") or {}).items()
+        )
+        acct_bits = ", ".join(
+            f"{k}={v:,}" for k, v in (cov.get("by_accounting_source") or {}).items()
+        )
+        lines.append("## Corpus Coverage & Provenance\n")
+        if storage_bits:
+            lines.append(f"- **Storage:** {storage_bits}")
+        if layout_bits:
+            lines.append(f"- **Source layouts:** {layout_bits}")
+        if acct_bits:
+            lines.append(f"- **Accounting sources:** {acct_bits}")
+        lines.append(
+            f"- **Rotated journals:** {int(cov.get('rotated_sessions') or 0):,} "
+            f"| **Broken journal chains:** {int(cov.get('broken_journal_chains') or 0):,}"
         )
         lines.append("")
 

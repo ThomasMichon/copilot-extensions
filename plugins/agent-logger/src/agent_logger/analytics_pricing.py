@@ -803,3 +803,74 @@ def iter_events_lines(
             yield from stream
 
 
+_SCHEMA_ERA_BY_SOURCE: dict[str, str] = {
+    "transcript-usage-record": "usage-record",
+    "transcript-assistant-usage": "assistant-usage",
+    "usage-evidence": "usage-evidence",
+    "shutdown-snapshot": "shutdown-snapshot",
+    "none": "no-usage",
+}
+
+
+def build_session_provenance(
+    ref: sessions.SessionRef,
+    *,
+    accounting_source: str,
+    source_layout: str | None = None,
+    venue_kind: str | None = None,
+) -> dict[str, Any]:
+    """Assemble the content-free provenance block for a session analytics record."""
+    archive_codec: str | None = None
+    if ref.is_archive:
+        try:
+            archive_codec = sessions.codec_for_archive(ref.path).name
+        except ValueError:
+            archive_codec = None
+    journal_segments, missing_predecessor = inspect_session_journal_chain(ref)
+    effective_layout = source_layout or "unknown"
+    effective_venue = venue_kind or (
+        "codespace"
+        if effective_layout == "codespace"
+        else "container"
+        if effective_layout == "container"
+        else "machine"
+        if effective_layout in ("flat", "state-root")
+        else "unknown"
+    )
+    return {
+        "storage_kind": ref.kind,
+        "archive_codec": archive_codec,
+        "source_layout": effective_layout,
+        "venue_kind": effective_venue,
+        "journal_segments": journal_segments,
+        "missing_journal_predecessor": missing_predecessor,
+        "journal_chain_complete": missing_predecessor is None,
+        "schema_era": _SCHEMA_ERA_BY_SOURCE.get(accounting_source, "unknown"),
+    }
+
+
+def inspect_session_journal_chain(ref: sessions.SessionRef) -> tuple[int, str | None]:
+    """Return ``(segment_count, missing_predecessor)`` for a live or archived session."""
+    import io
+
+    from agent_logger.journal_chain import inspect_journal_chain
+
+    if ref.kind == "live":
+        status = inspect_journal_chain(live_segment_opener(ref.path))
+        return status.segment_count, status.missing_predecessor
+
+    codec = sessions.codec_for_archive(ref.path)
+
+    @contextmanager
+    def _archive_opener(name: str) -> Iterator[Iterable[str] | None]:
+        with codec.open_member(ref.path, name) as raw:
+            if raw is None:
+                yield None
+                return
+            with io.TextIOWrapper(raw, encoding="utf-8", errors="replace", newline="\n") as text:
+                yield text
+
+    status = inspect_journal_chain(_archive_opener)
+    return status.segment_count, status.missing_predecessor
+
+

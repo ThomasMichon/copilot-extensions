@@ -118,6 +118,35 @@ Removing one archive representation retains the ID's shared selector sidecars
 while any other registered representation remains, even if that sibling is
 unreadable. Removing the last representation also removes its sidecars.
 
+## Corpus audit and settled-source normalization
+
+`agent-logger corpus audit --root <corpus>` performs a read-only inspection
+across all discovered sources and reports historical corpus anomalies: missing
+or orphan uncompressed selector sidecars, legacy `<id>/`-wrapped `.zip`/`.tar.gz`
+archives, live-vs-archive overlaps (distinguishing byte-identical overlaps from
+divergent conflicts), same-store format overlaps, broken rotated
+`events.<n>.jsonl` journal chains, evidence-only live directories
+(`usage-evidence.json` without `events.jsonl`), stub/staging remnants,
+housekeeping lock directories inside `session-state/`, leftover
+`.session-sync-replacement` directories, and legacy `.codespaces` namespaces.
+
+`agent-logger corpus normalize --root <corpus>` defaults to dry-run planning
+and requires explicit `--apply` to mutate storage. Every destructive or
+in-place operation enforces:
+
+- **Settled-source verification:** Live session retirement requires every file
+  in the session directory to be older than `--min-settle-hours` (default `24`)
+  and free of `inuse.*.lock` files (unless `--ignore-stale-locks` is passed).
+- **Pre/post snapshot race guard:** File identities and mtimes are captured
+  before staging/verification and re-checked immediately before retiring or
+  replacing any source; an append, rotation, or concurrent change aborts
+  retirement without losing evidence.
+- **Conflict and worktree-state preservation:** Divergent same-ID overlaps are
+  never overwritten or retired, and typed `worktree-state` collections are
+  refused via `require_disposable_tree`.
+- **Append-only audit journal:** Applied operations append JSONL entries to
+  `<root>/.corpus-normalize-journal.jsonl` (overridable via `--journal`).
+
 ZIP descriptor mutation checks include size, mtime, and ctime. POSIX ctime
 detects same-size in-place rewrites even if the writer restores mtime; Windows
 ctime is creation time and does not provide that same guarantee. These checks

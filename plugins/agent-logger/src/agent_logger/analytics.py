@@ -32,6 +32,7 @@ from agent_logger.analytics_pricing import (
 from agent_logger.analytics_pricing import (
     UsageBucket,
     args_fingerprint,
+    build_session_provenance,
     day_for_dt,
     error_signature,
     extract_nano_aiu,
@@ -110,6 +111,8 @@ def analyze_session(
     tz_name: str | None = None,
     since_cutoff_epoch: float | None = None,
     include_summaries: bool = False,
+    source_layout: str | None = None,
+    venue_kind: str | None = None,
 ) -> dict[str, Any]:
     """Stream one session and return its structured analytics document.
 
@@ -877,6 +880,12 @@ def analyze_session(
     )
     unfinished_autopilot = entered_autopilot and task_complete_count == 0
     exported_summary = redact(raw_summary) if (include_summaries and raw_summary) else None
+    provenance = build_session_provenance(
+        ref,
+        accounting_source=accounting_source,
+        source_layout=source_layout,
+        venue_kind=venue_kind,
+    )
 
     return {
         "schema": SESSION_ANALYTICS_SCHEMA,
@@ -897,6 +906,7 @@ def analyze_session(
         "start_day": day_for_dt(first_ts, tz),
         "timezone": tz_name or "UTC",
         "accounting_source": accounting_source,
+        "provenance": provenance,
         "event_count": event_count,
         "limits": {
             "complete": not (

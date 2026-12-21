@@ -15,6 +15,7 @@ import json
 import stat
 from collections.abc import Callable, Generator, Iterable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
@@ -22,6 +23,22 @@ HEAD_SEGMENT = "events.jsonl"
 _MAX_SEGMENTS = 100_000
 
 OpenSegment = Callable[[str], AbstractContextManager[Iterable[str] | None]]
+
+
+@dataclass(frozen=True)
+class JournalChainStatus:
+    """Summary of a session's rotated journal chain without altering history order."""
+
+    segments: tuple[str, ...]
+    missing_predecessor: str | None = None
+
+    @property
+    def segment_count(self) -> int:
+        return len(self.segments)
+
+    @property
+    def complete(self) -> bool:
+        return self.missing_predecessor is None
 
 
 def segment_number(name: str) -> int | None:
@@ -242,6 +259,38 @@ def live_segment_opener(session_dir: Path) -> OpenSegment:
             yield fh
 
     return opener
+
+
+def inspect_journal_chain(open_segment: OpenSegment) -> JournalChainStatus:
+    """Inspect a session's journal chain and detect a missing rotated predecessor.
+
+    Reads only the link-and-checkpoint prefix of each segment in the chain
+    (oldest-first order in ``segments``). When ``events.jsonl`` is absent,
+    returns an empty status with ``missing_predecessor=None``.
+    """
+    with open_segment(HEAD_SEGMENT) as head:
+        if head is None:
+            return JournalChainStatus(segments=(), missing_predecessor=None)
+        previous, _, _ = _read_prefix(iter(head))
+
+    predecessors: list[str] = []
+    missing: str | None = None
+    current: int | None = None
+    while previous is not None and len(predecessors) < _MAX_SEGMENTS:
+        number = segment_number(previous)
+        if number is None or (current is not None and number >= current):
+            break
+        with open_segment(previous) as lines:
+            if lines is None:
+                missing = previous
+                break
+            next_prev, _, _ = _read_prefix(iter(lines))
+        predecessors.append(previous)
+        current = number
+        previous = next_prev
+    predecessors.reverse()
+    predecessors.append(HEAD_SEGMENT)
+    return JournalChainStatus(segments=tuple(predecessors), missing_predecessor=missing)
 
 
 def iter_session_history(session_dir: Path) -> Iterator[str]:

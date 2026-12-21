@@ -34,7 +34,7 @@ from agent_logger.sync.lock import sync_lock
 DAILY_MACHINE_SCHEMA = "agent-logger.daily-machine-analytics"
 DAILY_FLEET_SCHEMA = "agent-logger.daily-fleet-analytics"
 DAILY_SCHEMA_VERSION = 1
-CACHE_SCHEMA_VERSION = 2
+CACHE_SCHEMA_VERSION = 3
 
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _CONSUMED_LIVE_MEMBERS = (
@@ -203,9 +203,9 @@ def _discover_sources(
     machine: str | None,
     include_session_ids: set[str] | None,
     session_filter: Callable[[sessions.SessionRef], bool] | None = None,
-) -> tuple[list[tuple[str, list[sessions.SessionRef]]], list[str]]:
+) -> tuple[list[tuple[str, str, str | None, list[sessions.SessionRef]]], list[str]]:
     errors: list[str] = []
-    discovered: list[tuple[str, list[sessions.SessionRef]]] = []
+    discovered: list[tuple[str, str, str | None, list[sessions.SessionRef]]] = []
 
     def _filter_refs(refs: list[sessions.SessionRef]) -> list[sessions.SessionRef]:
         out_refs = refs if include_session_ids is None else [
@@ -229,7 +229,8 @@ def _discover_sources(
             except Exception as exc:
                 errors.append(f"{source.key}: {exc}")
                 continue
-            discovered.append((source.key, refs))
+            venue_kind = source.identity.venue_kind if source.identity is not None else None
+            discovered.append((source.key, source.layout, venue_kind, refs))
         return discovered, errors
 
     if state_root is not None:
@@ -249,7 +250,7 @@ def _discover_sources(
                 )
             )
         )
-        discovered.append((label, refs))
+        discovered.append((label, "state-root", "machine", refs))
         return discovered, errors
 
     raise ValueError("either corpus_root or state_root must be provided")
@@ -284,6 +285,7 @@ def _price_session_for_index(
         "ended_at": doc.get("ended_at"),
         "start_day": doc.get("start_day"),
         "accounting_source": doc.get("accounting_source"),
+        "provenance": doc.get("provenance"),
         "limits": doc.get("limits"),
         "turns": doc.get("turns"),
         "usage": {"totals": totals, "by_model": by_model},
@@ -347,7 +349,7 @@ def compile_daily_analytics(
         include_session_ids=include_session_ids,
         session_filter=session_filter,
     )
-    scanned_machines = {source_key for source_key, _ in sources}
+    scanned_machines = {source_key for source_key, _, _, _ in sources}
     if machine and not errors:
         scanned_machines.add(machine)
 
@@ -366,7 +368,7 @@ def compile_daily_analytics(
         if sdt is not None:
             since_cutoff_epoch = (sdt - timedelta(days=2)).timestamp()
 
-    for source_key, refs in sources:
+    for source_key, source_layout, venue_kind, refs in sources:
         for ref in refs:
             cache_key = f"{source_key}::{ref.id}::{since or 'all'}"
             fp = _session_fingerprint(ref)
@@ -389,6 +391,8 @@ def compile_daily_analytics(
                         rate_card=None,
                         tz_name=effective_tz,
                         since_cutoff_epoch=since_cutoff_epoch,
+                        source_layout=source_layout,
+                        venue_kind=venue_kind,
                     )
                     cache_misses += 1
                     cache_dirty = True
