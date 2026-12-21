@@ -640,7 +640,7 @@ def ensure_root_include(
 def _validate_refresh_owner(
     path: Path, transport: str, registry: Path, module: str, proposed: set[str],
 ) -> None:
-    from .fragment_registry import FragmentMetadata, _parse_structure
+    from .fragment_registry import _parse_structure
 
     try:
         info = path.lstat()
@@ -649,7 +649,15 @@ def _validate_refresh_owner(
     if not stat.S_ISREG(info.st_mode) or _is_reparse(info):
         raise ValueError("Cannot refresh a non-regular managed fragment")
     owner, aliases, metadata = _parse_structure(path, path.read_text(encoding="utf-8"))
-    if owner != transport or metadata != FragmentMetadata(transport, str(registry), module):
+    if (
+        owner != transport or metadata is None or metadata.transport != transport
+        or metadata.registry != str(registry)
+    ):
+        raise ValueError("Cannot refresh a fragment owned by another source or module")
+    stamped_module = metadata.module
+    if Path(stamped_module).is_absolute():
+        stamped_module = normalize_module_reference(stamped_module, transport=transport)
+    if stamped_module != module:
         raise ValueError("Cannot refresh a fragment owned by another source or module")
     if not {alias.casefold() for alias in aliases}.issubset(proposed):
         raise ValueError("Refresh would remove managed aliases; retain them or retire them separately")

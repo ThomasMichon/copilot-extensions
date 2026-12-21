@@ -192,6 +192,40 @@ def test_refresh_will_not_take_custody_of_another_registry(
     assert existing_path.read_text(encoding="utf-8") == existing
 
 
+@pytest.mark.parametrize("built_in", [False, True])
+def test_refresh_accepts_only_owned_legacy_direct_module_stamps(
+    paths: Paths, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], built_in: bool,
+) -> None:
+    source, config, config_d = paths
+    _adopt_include(config, config_d)
+    config_d.mkdir()
+    payload = tmp_path / "legacy-payload"
+    module = payload / "transports" / "direct" / "module.yaml"
+    module.parent.mkdir(parents=True)
+    (payload / "plugin.json").write_text(json.dumps({
+        "name": "agent-ssh" if built_in else "external-provider",
+    }), encoding="utf-8")
+    module.write_text("module: direct\n", encoding="utf-8")
+    fragment = config_d / "50-agent-ssh-direct.conf"
+    prior = ssh_profile.render_fragment(
+        json.loads(source.read_text()), {"module": "direct"},
+        registry_path=source.resolve(), module_path=module.resolve(), normalize_module=False,
+    )
+    fragment.write_text(prior, encoding="utf-8")
+    monkeypatch.setattr(ssh_profile, "openssh_syntax_error", lambda _path, _aliases: None)
+    assert cli.main(_args(*paths)) == (0 if built_in else 2)
+    assert fragment.read_text(encoding="utf-8") == prior
+    capsys.readouterr()
+
+    assert cli.main([*_args(*paths), "--apply"]) == (0 if built_in else 2)
+    if built_in:
+        assert '"module":"builtin:direct"' in fragment.read_text(encoding="utf-8")
+    else:
+        assert "owned by another source or module" in capsys.readouterr().err
+        assert fragment.read_text(encoding="utf-8") == prior
+
+
 @pytest.mark.parametrize("opaque_claim", [False, True])
 def test_refresh_will_not_shadow_another_managed_transport(
     paths: Paths, capsys: pytest.CaptureFixture[str], opaque_claim: bool,
