@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 import sys
 from pathlib import Path
+from collections.abc import Callable
 
 
 def main(argv: list[str] | None = None) -> int:
+    args_list = sys.argv[1:] if argv is None else argv
+    ready_help = "Read bounded-age passive local readiness"
+    if args_list[:1] == ["ready"]:
+        from .readiness import ready
+
+        probe = argparse.ArgumentParser(prog="agent-pull-requests-service ready", description=ready_help)
+        probe.add_argument("--status", type=Path, required=True)
+        return 0 if ready(probe.parse_args(args_list[1:]).status) else 1
+
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     from . import local_client
@@ -28,7 +37,7 @@ def main(argv: list[str] | None = None) -> int:
                 action="store_true",
                 help="Validate subscriber constraints and report proposed removals without modifying storage",
             )
-    health = commands.add_parser("ready", help="Read bounded-age passive local readiness")
+    health = commands.add_parser("ready", help=ready_help)
     health.add_argument("--status", type=Path, required=True)
     args = parser.parse_args(argv)
     if args.command == evaluation_client.COMMAND:
@@ -39,11 +48,10 @@ def main(argv: list[str] | None = None) -> int:
         return filtered_client.run(args)
     try:
         if args.command == http_master.COMMAND:
-            return http_master.run_command(args)
-        from .hosting import ready, run
+            run_master: Callable[[argparse.Namespace], int] = http_master.run_command
+            return run_master(args)
+        from .hosting import run
 
-        if args.command == "ready":
-            return 0 if ready(args.status) else 1
         from .local_config import load_service_config
 
         config = load_service_config(args.config)
@@ -83,6 +91,8 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("retained transition requires the workspace host profile")
             adopt(config)
         else:
+            import asyncio
+
             asyncio.run(run(config))
         return 0
     except (Exception, KeyboardInterrupt) as error:

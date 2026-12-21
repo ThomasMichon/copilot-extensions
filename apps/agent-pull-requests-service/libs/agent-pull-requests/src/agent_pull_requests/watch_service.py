@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import threading
 import time
@@ -109,6 +110,7 @@ class WatchService:
         self._closed = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._last_cycle: Document | None = None
+        self._next_cycle_warning = 0.0
         self._disk: asyncio.Task[Document | None] | None = None
         self._reminder_task: asyncio.Task[Document | None] | None = None
         self._tasks: tuple[asyncio.Task[None], ...] = ()
@@ -246,14 +248,17 @@ class WatchService:
                     self.observer.cycle, expires_at=self._authority(), checkpoint=self._check,
                 )
             )
+            outcome = "observed"
             try:
                 self._last_cycle = await asyncio.shield(self._disk)
             except OperationLockedError:
+                outcome = "lock-contention"
                 self._last_cycle = None
-            except (RepositoryBackpressure, ReplayCallerExpired):
+            except (RepositoryBackpressure, ReplayCallerExpired) as exc:
                 if self.observer.repositories is None:
                     raise
                 self._check()
+                outcome = "backpressure" if isinstance(exc, RepositoryBackpressure) else "cycle-deadline"
                 self.observer.last_cycle_needs_hint_followup = False
                 self._last_cycle = {
                     "status": "observed", "observed": 0, "unavailable": 1, "unbound": 0,
@@ -264,6 +269,20 @@ class WatchService:
                 raise
             if self._last_cycle is not None and self._last_cycle["status"] != "observed":
                 raise RuntimeError("watch observation outcome uncertain")
+            cycle = self._last_cycle or {}
+            degraded = self._last_cycle is None or any(
+                cycle.get(key, 0) for key in ("unavailable", "unbound", "sponsor_conflicts")
+            )
+            finished_at = time.monotonic()
+            if degraded and finished_at >= self._next_cycle_warning:
+                self._next_cycle_warning = finished_at + 60
+                logging.getLogger(__name__).warning(
+                    "PR observation degraded: outcome=%s observed=%d unavailable=%d "
+                    "unbound=%d sponsor_conflicts=%d duration_ms=%d",
+                    outcome, cycle.get("observed", 0), cycle.get("unavailable", 0),
+                    cycle.get("unbound", 0), cycle.get("sponsor_conflicts", 0),
+                    int((finished_at - cycle_started) * 1000),
+                )
             if (
                 not self._stop.is_set()
                 and self._last_cycle is not None
@@ -298,10 +317,12 @@ class WatchService:
                     wake_task.cancel()
             if not self._stop.is_set() and wake_task in done:
                 now_mono = time.monotonic()
-                cooldown = min(
-                    self._min_wake_interval - (now_mono - cycle_started),
-                    poll_deadline - now_mono,
+                # Hints still coalesce. Let the normal inventory retry recover
+                # budget rather than spending it on a burst of degraded cycles.
+                wake_at = poll_deadline if degraded else min(
+                    cycle_started + self._min_wake_interval, poll_deadline,
                 )
+                cooldown = wake_at - now_mono
                 if cooldown > 0:
                     try:
                         await asyncio.wait_for(self._stop.wait(), cooldown)

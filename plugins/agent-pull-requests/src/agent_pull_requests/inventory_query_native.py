@@ -134,7 +134,13 @@ def decode(
         ))
     ):
         raise ValueError("inventory refusal contradicts a started query")
-    resolved = refused or backoff is not None or (
+    no_query = value["error"] == "no-query-launched"
+    if no_query and (
+        value["outcome"] != "unavailable" or quota is not None or backoff is not None
+        or value["query_attempts"] != 1 or value["validated_primary_points"] != 0
+    ):
+        raise ValueError("native no-query evidence contradicts the inventory result")
+    resolved = refused or no_query or backoff is not None or (
         value["error"] in ("", "page-limit", "pull-limit") and quota is not None
         and value["pages"] == value["query_attempts"] == value["validated_primary_points"]
     )
