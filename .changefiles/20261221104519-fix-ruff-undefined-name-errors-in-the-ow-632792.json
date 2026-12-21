@@ -1,0 +1,9 @@
+{
+  "comment": "Fix Ruff undefined-name errors in the owner shutdown test.",
+  "changes": [
+    {
+      "plugin": "agent-codespaces",
+      "type": "patch"
+    }
+  ]
+}
