@@ -698,24 +698,31 @@ def test_parent_monitor_aborts_when_real_caller_behind_trampoline_exits(
     worker_info = tmp_path / "worker.info"
     worker_ready = tmp_path / "worker.ready"
     worker_started = tmp_path / "worker.started"
+    worker_abort = tmp_path / "worker.abort"
     go_flag = tmp_path / "go.flag"
 
     wait_for_dead = (
         f"deadline = time.monotonic() + 10.0\n"
         f"while not Path({str(go_flag)!r}).exists() and time.monotonic() < deadline:\n"
         f"    time.sleep(0.05)\n"
+        f"if not Path({str(go_flag)!r}).exists():\n"
+        f"    raise SystemExit(2)\n"
         if already_dead else ""
     )
     worker_code = (
         "import os, time\n"
         "from pathlib import Path\n"
         "from agent_worktrees import list_watchdog, locks\n"
+        "def _record_abort(reason: str) -> None:\n"
+        f"    Path({str(worker_abort)!r}).write_text(reason, encoding='utf-8')\n"
+        "    os._exit(141)\n"
         "birth = locks.process_start_time(os.getpid()) or ''\n"
         f"Path({str(worker_info)!r}).write_text(f'{{os.getpid()}}:{{birth}}', encoding='utf-8')\n"
         f"Path({str(worker_started)!r}).write_text('started', encoding='utf-8')\n"
         + wait_for_dead
         + "with list_watchdog.list_guard(deadline_seconds=30.0, hard_grace_seconds=15.0, "
-        "enabled=True, poll_interval=0.05, check_parent=True, check_pipes=False):\n"
+        "enabled=True, poll_interval=0.05, check_parent=True, check_pipes=False, "
+        "on_abort=_record_abort):\n"
         f"    Path({str(worker_ready)!r}).write_text('ready', encoding='utf-8')\n"
         "    time.sleep(30)\n"
     )
@@ -730,6 +737,8 @@ def test_parent_monitor_aborts_when_real_caller_behind_trampoline_exits(
         "deadline = time.monotonic() + 10.0\n"
         f"while not Path({str(wait_target)!r}).exists() and time.monotonic() < deadline:\n"
         "    time.sleep(0.05)\n"
+        f"if not Path({str(wait_target)!r}).exists():\n"
+        "    raise SystemExit(2)\n"
         "# Caller exits immediately while the venv trampoline stays alive waiting on worker.\n"
     )
     caller = subprocess.Popen(
@@ -742,8 +751,10 @@ def test_parent_monitor_aborts_when_real_caller_behind_trampoline_exits(
     w_pid: int | None = None
     w_birth: str | None = None
     try:
-        assert caller.wait(timeout=15) == 0
+        assert caller.wait(timeout=15) == 0, "caller timed out waiting for worker readiness"
         assert worker_info.exists(), "worker did not start"
+        if not already_dead:
+            assert worker_ready.exists(), "worker did not reach list_guard before caller exited"
         pid_s, birth_s = worker_info.read_text(encoding="utf-8").strip().split(":", 1)
         w_pid, w_birth = int(pid_s), birth_s
         assert w_birth
@@ -756,6 +767,8 @@ def test_parent_monitor_aborts_when_real_caller_behind_trampoline_exits(
         assert locks.process_start_time(w_pid) != w_birth, (
             "worker stayed alive after real caller behind venv trampoline exited"
         )
+        assert worker_abort.exists(), "worker exited without triggering list_guard on_abort"
+        assert worker_abort.read_text(encoding="utf-8").strip() == "parent-exited"
     finally:
         if caller.poll() is None:
             caller.kill()

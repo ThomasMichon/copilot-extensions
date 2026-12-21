@@ -84,17 +84,44 @@ def test_never_raises_on_dead_group(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_collect_verified_descendants_leaf_first_and_skips_recycled_older_pids() -> None:
-    ppid_map = {
-        10: 1,
-        20: 10,
-        30: 20,
-        40: 10,  # recycled PID older than parent 10 -> must be excluded
+    census = {
+        10: (1, "2000"),
+        20: (10, "2100"),
+        30: (20, "2200"),
+        40: (10, "1500"),  # recycled PID older than parent 10 -> must be excluded
     }
-    births = {10: "2000", 20: "2100", 30: "2200", 40: "1500"}
-    descendants = _worktree_exec_cleanup.collect_verified_descendants(
-        10, ppid_map, births.get,
-    )
+    descendants = _worktree_exec_cleanup.collect_verified_descendants(10, census)
     assert descendants == [(30, "2200"), (20, "2100")]
+
+
+def test_kill_windows_process_tree_retains_snapshot_birth_across_pid_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If a descendant PID is recycled after the atomic census, cleanup must pass
+    the snapshot's original birth token (never re-querying the replacement's birth),
+    so terminate_pid_if_identity fails closed without killing the replacement."""
+    import zdd.diagnostics as zdd_diag
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        _worktree_exec_cleanup,
+        "_windows_process_census",
+        lambda: {10: (1, "2000"), 20: (10, "2100"), 30: (20, "2200")},
+    )
+    # Live PID 30 has been recycled to a brand-new unrelated process ("9999").
+    live_births = {20: "2100", 30: "9999"}
+    monkeypatch.setattr(zdd_diag, "process_start_time", lambda pid: live_births.get(pid))
+    attempted: list[tuple[int, str | None, bool]] = []
+
+    def fake_terminate(pid: int, expected: str | None, **_k: object) -> dict[str, object]:
+        matched = expected == live_births.get(pid)
+        attempted.append((pid, expected, matched))
+        return {"killed": matched, "identity_verified": matched}
+
+    monkeypatch.setattr(zdd_diag, "terminate_pid_if_identity", fake_terminate)
+
+    _worktree_exec_cleanup.kill_windows_process_tree(10)
+    assert attempted == [(30, "2200", False), (20, "2100", True)]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows Job + child-tree cleanup")
