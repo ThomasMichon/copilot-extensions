@@ -336,7 +336,7 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
         #: Set by ``_maybe_self_update`` the tick it triggers a handoff; read by
         #: ``serve`` to break its loop and pick the distinct return code.
         self.self_update_triggered = False
-        self._source_handoff = None
+        self._source_handoff: dict[str, Any] | None = None
         self._governance = LoopGovernance()
         #: Cached canonical interpreter for spawning registration children --
         #: resolved once (not per-registration/per-tick) since the current-version
