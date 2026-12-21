@@ -123,6 +123,8 @@ def write_process_log_meta(
     reason: str | None = None,
 ) -> None:
     """Record a log attempt while preserving all session-state diagnostics."""
+    from agent_logger.sync.pass_outcome import derive_pass_status, validate_pass_outcome
+
     try:
         previous = read_sync_meta(dest)
         if previous is None:
@@ -139,6 +141,32 @@ def write_process_log_meta(
             sample_chars=MAX_DEFERRED_PATH_CHARS,
             reason=reason,
         )
+        if "pass_outcome" in metadata or "accounting" in metadata:
+            po, _acc = validate_pass_outcome(metadata)
+            if po is not None and po["transfer_status"] in {"ok", "partial"}:
+                updated_po = dict(po)
+                updated_po["transfer_status"] = str(metadata["status"])
+                if status == "ok":
+                    updated_po["process_logs_failed"] = False
+                still_failed = (
+                    updated_po["transfer_status"] == "failed"
+                    or updated_po["accounting_status"] == "failed"
+                    or updated_po["process_logs_failed"]
+                    or updated_po["worktree_state_failed"]
+                )
+                updated_po["exit_code"] = (
+                    updated_po["exit_code"] or 1 if still_failed else 0
+                )
+                updated_po["status"] = derive_pass_status(
+                    transfer_status=updated_po["transfer_status"],
+                    accounting_status=updated_po["accounting_status"],
+                    process_logs_failed=updated_po["process_logs_failed"],
+                    worktree_state_failed=updated_po["worktree_state_failed"],
+                    exit_code=updated_po["exit_code"],
+                )
+                updated_po["recorded_utc"] = metadata["last_sync_utc"]
+                metadata["pass_outcome"] = updated_po
+                validate_pass_outcome(metadata)
     except OSError as exc:
         log.warning("cannot update process-log sync health at %s: %s", dest, exc)
         return

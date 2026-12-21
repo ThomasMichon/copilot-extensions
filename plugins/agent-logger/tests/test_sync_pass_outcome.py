@@ -701,3 +701,111 @@ def test_validation_rejects_missing_store_or_missing_source_with_zero_gaps(
     assert classified.reason == "invalid_pass_outcome"
 
 
+def test_full_reconciliation_clears_earlier_index_deferral_when_later_batch_copies_index(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_logger.sync.targets import filesystem
+
+    data = _cfg(tmp_path).as_dict()
+    data["sync"]["change_tracking"] = {"enabled": True, "batch_size": 1}
+    cfg = Config(data, tmp_path / "home")
+    _write_session(cfg.sync_source, "s1")
+    _write_session(cfg.sync_source, "s2")
+    _write_store(cfg.sync_source, {"s1": 1, "s2": 1})
+
+    real_copy = filesystem._copy_replace
+    deferred_index_once = False
+
+    def _lock_index_in_batch_one(src: Path, dst: Path) -> None:
+        nonlocal deferred_index_once
+        if not deferred_index_once and src.name == "session-store.db":
+            deferred_index_once = True
+            raise filesystem._LockedSourceFile("simulated locked session-store.db in batch 1")
+        real_copy(src, dst)
+
+    monkeypatch.setattr(filesystem, "_copy_replace", _lock_index_in_batch_one)
+    assert engine.run_sync(cfg, full=True) == 0
+    assert deferred_index_once
+    out = capsys.readouterr().out
+    assert "session-sync: summary pass=ok transfer=ok accounting=ok" in out
+
+    recorded = meta.read_sync_meta(tmp_path / "dest" / "synthetic")
+    assert recorded is not None
+    assert recorded["status"] == "ok"
+    assert recorded["sync_legs"]["session-state"]["status"] == "ok"
+    assert recorded["pass_outcome"]["status"] == "ok"
+    assert recorded["pass_outcome"]["transfer_status"] == "ok"
+
+    assert engine.do_health(
+        cfg, fleet=False, machines=[], max_age_hours=12, partial_threshold=3, json_output=False,
+    ) == 0
+    assert "synthetic: healthy (fresh_complete)" in capsys.readouterr().out
+
+
+def test_log_only_retry_recovers_persisted_pass_outcome_without_session_transfer(
+    tmp_path: Path,
+) -> None:
+    from agent_logger.sync.targets.filesystem import LocalTarget
+
+    target = LocalTarget({"path": str(tmp_path / "dest")})
+    root = tmp_path / "dest" / "machine"
+    meta.write_sync_meta(root, "machine", "local", "ok", 7)
+    meta.write_pass_outcome_meta(
+        root,
+        {
+            "status": "ok",
+            "exit_code": 0,
+            "recorded_utc": "2026-01-01T00:00:00Z",
+            "transfer_status": "ok",
+            "accounting_status": "ok",
+            "process_logs_failed": False,
+            "worktree_state_failed": False,
+        },
+        {
+            "status": "ok",
+            "complete": True,
+            "updated_sessions": 0,
+            "deferred_count": 0,
+            "missing_transcript_count": 0,
+            "missing_store": False,
+            "missing_source": False,
+            "row_budget_exceeded_count": 0,
+            "time_budget_exceeded_count": 0,
+            "budget_exceeded_count": 0,
+            "failure_count": 0,
+            "other_failure_count": 0,
+            "gap_count": 0,
+            "rebuilt_count": 0,
+        },
+    )
+
+    missing_logs = tmp_path / "missing-logs"
+    assert target.push_process_logs(missing_logs, "machine").ok
+    partial_meta = meta.read_sync_meta(root)
+    assert partial_meta is not None
+    assert partial_meta["status"] == "partial"
+    assert partial_meta["pass_outcome"]["transfer_status"] == "partial"
+    assert partial_meta["pass_outcome"]["status"] == "partial"
+
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    (logs / "process-123-456.log").write_text("evidence\n", encoding="utf-8")
+    assert target.push_process_logs(logs, "machine").ok
+    recovered = meta.read_sync_meta(root)
+    assert recovered is not None
+    assert recovered["status"] == "ok"
+    assert recovered["pass_outcome"]["transfer_status"] == "ok"
+    assert recovered["pass_outcome"]["status"] == "ok"
+
+    classified = classify_sync_health(
+        "machine",
+        SyncStatus(supported=True, metadata=recovered),
+        max_age_hours=12,
+        partial_threshold=3,
+    )
+    assert classified.health == "healthy"
+    assert classified.reason == "fresh_complete"
+
+
+
+

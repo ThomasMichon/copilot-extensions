@@ -35,7 +35,7 @@ from agent_logger.sync.notify import post_notify
 from agent_logger.sync.origin import classify_for_sync, effective_harness
 from agent_logger.sync.source_metadata import mark_source as _mark_source
 from agent_logger.sync.targets import build_target
-from agent_logger.sync.targets.base import Target
+from agent_logger.sync.targets.base import SESSION_INDEX_NAMES, Target
 from agent_logger.sync.timing import timed_call
 
 
@@ -231,8 +231,12 @@ def _push_incremental(
         total_excluded_bytes += result.excluded_byte_count
         excluded_roots.extend(result.excluded_roots)
         deferred_sessions.extend(result.deferred_sessions)
+        if unfiltered:
+            deferred_files = [p for p in deferred_files if p not in SESSION_INDEX_NAMES]
+            index_deferred = result.index_deferred
+        else:
+            index_deferred = index_deferred or result.index_deferred
         deferred_files.extend(result.deferred_files)
-        index_deferred = index_deferred or result.index_deferred
         measurement_complete = measurement_complete and result.excluded_measurement_complete
         _record_push_result(tracker, snapshot, result, unfiltered, index_snapshot)
         pp.add(result)
@@ -240,13 +244,8 @@ def _push_incremental(
     if failed := pp.repush(source, machine, unfiltered, verbose, _record_push_result):
         return failed
 
-    vanished = tracker.vanished_sessions(source)
-    if vanished:
+    if vanished := tracker.vanished_sessions(source):
         tracker.forget(vanished)
-    # Identity before the completion marker: an interrupted exit here still
-    # leaves `should_full_sync` due (no fresh marker), so a later run forces
-    # another full reconciliation instead of silently trusting a signature
-    # set recorded under an identity that was never actually confirmed.
     tracker.record_identity(identity)
     pp.mark_full_sync()
 
