@@ -59,6 +59,7 @@ class BoundedReconciliation(SupervisorSources):
         self._status_callback: Callable[[dict[str, Any]], None] | None = None
         self._status_latest: tuple[Any, Callable[[Any], None], int] | None = None
         self._runtime_status_latest: tuple[Any, Callable[[Any], None], int] | None = None
+        self._handoff_phase_latest: tuple[str | None, Callable[[str | None], None]] | None = None
         self._status_start_latest: tuple[int, float, Callable[[int, float], None]] | None = None
         self._cycle_status_events: deque[
             tuple[int, Literal["start", "failure"], Callable[[int], None]]
@@ -237,6 +238,16 @@ class BoundedReconciliation(SupervisorSources):
         self._start_cycle_status_worker()
         self._start_progress_worker()
 
+    def queue_handoff_phase(
+        self,
+        phase_value: str | None,
+        callback: Callable[[str | None], None],
+    ) -> None:
+        """Queue a best-effort handoff_phase update on the tracked status worker."""
+        with self._progress_lock:
+            self._handoff_phase_latest = (phase_value, callback)
+        self._start_cycle_status_worker()
+
     def _queue_cycle_status_event(
         self, cycle_id: int, kind: Literal["start", "failure"],
         callback: Callable[[int], None],
@@ -347,14 +358,26 @@ class BoundedReconciliation(SupervisorSources):
                 if status is not None:
                     self._runtime_status_latest = None
                     status_event = None
+                    handoff_update = None
                 else:
                     status_event = (
                         self._cycle_status_events.popleft()
                         if self._cycle_status_events else None
                     )
-                if status is None and status_event is None:
+                    if status_event is None and self._handoff_phase_latest is not None:
+                        handoff_update = self._handoff_phase_latest
+                        self._handoff_phase_latest = None
+                    else:
+                        handoff_update = None
+                if status is None and status_event is None and handoff_update is None:
                     self._cycle_status_worker_active = False
                     break
+            if handoff_update is not None:
+                phase_value, phase_callback = handoff_update
+                try:
+                    phase_callback(phase_value)
+                except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                    self._warn_progress_failure("publication-unavailable", exc)
             if status_event is not None:
                 event_cycle_id, event_kind, event_callback = status_event
                 try:

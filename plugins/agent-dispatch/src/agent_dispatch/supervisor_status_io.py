@@ -85,6 +85,15 @@ def write_runtime_status(
         for key in ("owner", "lane_readiness", "profile_binding"):
             if previous is not None and key in previous:
                 payload[key] = previous[key]
+        prev_gen = (previous or {}).get("generation")
+        if (
+            previous is not None
+            and "handoff_phase" in previous
+            and isinstance(prev_gen, dict)
+            and prev_gen.get("pid") == os.getpid()
+            and prev_gen.get("start_token") == status_process_start_token(os.getpid())
+        ):
+            payload["handoff_phase"] = previous["handoff_phase"]
         payload["completed_cycle"] = {
             "cycle_id": published_cycle_id, "started_at": published_started_at,
             "completed_at": payload["updated_at"], "generation": payload["generation"],
@@ -123,11 +132,16 @@ def write_handoff_phase(scope: str, handoff_phase: str | None) -> None:
 
 
 def publish_handoff_phase(daemon: Any, phase_value: str | None) -> None:
-    """Best-effort publish or clear ``handoff_phase`` for ``daemon``'s lease scope."""
+    """Queue a best-effort ``handoff_phase`` update off the master loop."""
     from .supervisor_registration import supervisor_lease_scope
 
+    scope = supervisor_lease_scope(daemon.machine, daemon.env)
+    queue_fn = getattr(daemon, "queue_handoff_phase", None)
+    if callable(queue_fn):
+        queue_fn(phase_value, lambda value: write_handoff_phase(scope, value))
+        return
     try:
-        write_handoff_phase(supervisor_lease_scope(daemon.machine, daemon.env), phase_value)
+        write_handoff_phase(scope, phase_value)
     except (OSError, RuntimeError, ValueError):
         pass
 
@@ -224,6 +238,7 @@ def write_cycle_start(
         if generation_changed:
             payload["updated_at"] = None
             payload.pop("completed_cycle", None)
+            payload.pop("handoff_phase", None)
             payload["first_cycle_failed"] = first_cycle_failed
         else:
             payload["updated_at"] = (previous or {}).get("updated_at")
