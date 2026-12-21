@@ -370,6 +370,63 @@ def test_explicit_rewrite_without_saved_head(
     assert tracked_pr(record_for(wid)).head_sha == (expected if attested else "")
 
 
+@pytest.mark.parametrize(("remote_url", "api_base", "expected"), [
+    ("ssh://git@ssh.github.com:443/example/project.git", "", True),
+    ("ssh://git@ssh.github.com:443/example/project.git", "https://ghe.example.test/api/v3", False),
+    ("https://ssh.github.com/example/project.git", "", False),
+    ("ssh://git@ssh.github.com:2222/example/project.git", "", False),
+])
+def test_explicit_rewrite_github_ssh_443_alias_normalization(
+    rebased_refspec_pr_repo: RebasedPRRepo, remote_url: str, api_base: str, expected: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config, wid, wt, _remote, _old = rebased_refspec_pr_repo
+    repo = replace(
+        config.default_repo,
+        pr=replace(config.default_repo.pr, provider="github", api_base=api_base),
+    )
+    config = replace(config, repos={config.repo_name: repo})
+    identity = pr_publish._identity(remote_url, str(wt))
+    rec = record_for(wid)
+    pr = tracked_pr(rec)
+    pr.provider = "github"
+    pr.repo = "example/project"
+    pr.number = 42
+    pr.remote = "origin"
+    pr.head_repo = "example/project"
+    pr.head_identity = identity
+    pr.rewrite_identity = identity
+    pr.pr_revision += 1
+    tracking.save_record(rec)
+    url_proc = subprocess.CompletedProcess(["git"], 0, stdout=remote_url + "\n", stderr="")
+    target = pr_publish.PushTarget("origin", "example/project", identity)
+    monkeypatch.setattr(git_ops, "remote_slug", lambda *a, **k: "example/project")
+    monkeypatch.setattr(pr_publish, "push_target", lambda *a, **k: target)
+    monkeypatch.setattr(pr_publish, "_remote_snapshot", lambda *a, **k: (url_proc, url_proc, target))
+    monkeypatch.setattr(pr_rewrite, "observe_pr", lambda *a: PullResult(
+        number=42, head_sha="b" * 40, head_ref=pr.branch,
+        head_url="https://github.com/example/project.git",
+    ))
+    pushes: list[tuple[str, bool]] = []
+
+    def fake_push(_rec: object, _rem: str, refspec: str, **kw: object) -> git_ops.PushResult:
+        pushes.append((refspec, bool(kw.get("force"))))
+        return git_ops.PushResult(ok=True)
+
+    monkeypatch.setattr(pr_publish, "push_checked", fake_push)
+    monkeypatch.setattr(pr_ops, "refresh_head_observation", lambda *a: "")
+    monkeypatch.setattr(pr_ops, "refresh_source_attribution", lambda *a: "")
+    assert finalize.push_changes(wid, config, rewrite_pr=True, dry_run=True) is expected
+    assert not pushes
+    assert finalize.push_changes(wid, config, rewrite_pr=True) is expected
+    head = git("rev-parse", "HEAD", cwd=wt)
+    if expected:
+        assert pushes == [(f"{head}:refs/heads/{pr.branch}", True)]
+        assert tracked_pr(record_for(wid)).head_sha == head
+    else:
+        assert not pushes
+
+
 def test_explicit_rewrite_preserves_hook_rejection_and_dry_run(
     rebased_snapshot_pr_repo: RebasedPRRepo, capsys: pytest.CaptureFixture[str],
 ) -> None:

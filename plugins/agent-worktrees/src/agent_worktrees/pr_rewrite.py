@@ -7,6 +7,7 @@ import re
 import subprocess
 from dataclasses import replace
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import activity, config as cfg, git_ops, hooks, output, pr_authority, pr_break_glass, pr_publication_state, pr_publish, pr_recovery, pr_recovery_plan, providers, publication_deadline, tracking
 from .config import Config
@@ -35,6 +36,22 @@ def legacy_identity(pr: tracking.PRRecord, cwd: str) -> str:
     if match and pr.number is not None and int(match[2]) == pr.number:
         return pr_publish._identity(match[1], cwd)
     return ""
+
+
+def _provider_destination_matches(
+    observed_head_url: str, destination_identity: str, destination_url: str,
+    config: Config, pr: tracking.PRRecord, cwd: str,
+) -> bool:
+    """Match provider head URLs while preserving public GitHub's ssh.github.com:443 alias."""
+    provider_name = pr.provider or config.default_repo.pr.provider
+    effective = destination_identity
+    if provider_name == "github":
+        endpoint = providers.get_provider(provider_name).authority_endpoint(config.default_repo.pr.api_base)
+        if endpoint.removesuffix(":443") == "github.com":
+            parsed = urlsplit(destination_url)
+            if parsed.scheme == "ssh" and (parsed.hostname or "").lower() == "ssh.github.com" and parsed.port == 443:
+                effective = pr_publish._identity("https://github.com" + parsed.path, cwd)
+    return same_repository(pr_publish._identity(observed_head_url, cwd), effective, provider_name)
 
 
 def _exclusive_owner_rewrite(
@@ -152,7 +169,8 @@ def push_changes(worktree_id: str, config: Config, record: tracking.WorktreeReco
             target = pr_publish.push_target(repo, pr, cwd)
             if target is None:
                 raise ValueError(pr_publish.UNREADABLE_REMOTE)
-            _, _, destination = pr_publish._remote_snapshot(target.remote, cwd=cwd)
+            fetch_proc, _, destination = pr_publish._remote_snapshot(target.remote, cwd=cwd)
+            destination_url = fetch_proc.stdout.rstrip("\r\n") if fetch_proc.returncode == 0 else ""
             identity, slug = destination.head_identity, destination.head_repo
             if not identity or not slug:
                 raise ValueError(pr_publish.REPOINTED)
@@ -171,18 +189,16 @@ def push_changes(worktree_id: str, config: Config, record: tracking.WorktreeReco
                 if exclusive_owner and (
                     (observed.number is not None and observed.number != pr.number)
                     or (observed.head_ref and observed.head_ref != pr.branch)
-                    or (observed.head_url and not same_repository(
-                        pr_publish._identity(observed.head_url, cwd), identity,
-                        pr.provider or repo.pr.provider,
+                    or (observed.head_url and not _provider_destination_matches(
+                        observed.head_url, identity, destination_url, config, pr, cwd,
                     ))
                 ):
                     raise ValueError("Provider did not confirm this exact PR head and destination; nothing was pushed.")
                 if (recovery or legacy_revalidation) and (
                     observed.number != pr.number or observed.head_ref != pr.branch
                     or not observed.head_url
-                    or not same_repository(
-                        pr_publish._identity(observed.head_url, cwd), identity,
-                        pr.provider or repo.pr.provider,
+                    or not _provider_destination_matches(
+                        observed.head_url, identity, destination_url, config, pr, cwd,
                     )
                 ):
                     raise ValueError("Provider did not confirm this exact PR head and destination; nothing was pushed.")

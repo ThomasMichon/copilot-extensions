@@ -375,9 +375,10 @@ def test_force_tracking_uses_pinned_symbolic_source(tmp_path: Path, monkeypatch:
     def advance_source_then_refresh(
         name: str, destinations: tuple[str, ...], refspec: str, cwd: str | Path,
         timeout: float | None, expected: str | None = None, *, force: bool = False,
+        prior_tracked: str | None = None,
     ) -> None:
         git(root, "commit", "--allow-empty", "-qm", "not published")
-        original(name, destinations, refspec, cwd, timeout, expected, force=force)
+        original(name, destinations, refspec, cwd, timeout, expected, force=force, prior_tracked=prior_tracked)
 
     monkeypatch.setattr(git_push_transport, "_refresh_tracking", advance_source_then_refresh)
     result = pr_publish.push_checked(
@@ -387,6 +388,45 @@ def test_force_tracking_uses_pinned_symbolic_source(tmp_path: Path, monkeypatch:
     assert git(root, "rev-parse", "HEAD") != pushed_sha
     assert git(remote, "rev-parse", target) == pushed_sha
     assert git(root, "rev-parse", tracked) == pushed_sha
+
+
+def test_force_tracking_does_not_roll_back_concurrent_fetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import git_push_transport
+
+    root, remote = repository(tmp_path)
+    target = "refs/heads/pr/concurrent-fetch"
+    tracked = "refs/remotes/origin/pr/concurrent-fetch"
+    base = git(root, "rev-parse", "HEAD")
+    git(root, "commit", "--allow-empty", "-qm", "divergent remote tip")
+    divergent = git(root, "rev-parse", "HEAD")
+    git(root, "push", "origin", f"HEAD:{target}")
+    assert git(root, "rev-parse", tracked) == divergent
+    git(root, "reset", "--hard", base)
+    git(root, "commit", "--allow-empty", "-qm", "concurrent fetched tip")
+    fetched_tip = git(root, "rev-parse", "HEAD")
+    git(root, "reset", "--hard", base)
+    git(root, "commit", "--allow-empty", "-qm", "intentional rewrite")
+    pushed_sha = git(root, "rev-parse", "HEAD")
+    assert not git_ops.is_commit_ancestor(fetched_tip, pushed_sha, cwd=root)
+    real_published_ref = git_push_transport.published_ref
+
+    def fetch_after_probe(
+        name: str, destinations: tuple[str, ...], ref: str, cwd: str | Path,
+    ) -> str:
+        observed = real_published_ref(name, destinations, ref, cwd)
+        assert observed == pushed_sha
+        git(root, "update-ref", tracked, fetched_tip, divergent)
+        return observed
+
+    monkeypatch.setattr(git_push_transport, "published_ref", fetch_after_probe)
+    result = pr_publish.push_checked(
+        None, "origin", f"HEAD:{target}", cwd=str(root), force=True, allow_history_rewrite=True,
+    )
+    assert result, result.stderr
+    assert git(remote, "rev-parse", target) == pushed_sha
+    assert git(root, "rev-parse", tracked) == fetched_tip
 
 
 def test_narrow_wildcard_tracking_mapping(tmp_path: Path) -> None:
