@@ -447,9 +447,19 @@ function Invoke-CopilotBackend {
     $backendRecord = $LaunchSeedRecord
     if (
         -not $backendRecord -and $nativeSetup -and
-        [IO.Path]::GetFileName($Executable) -in @('copilot', 'copilot.exe') -and
-        (Test-AwHeadedPreparation $LaunchSeedNativeRoot (Get-AwNativeSeedRuntime $LaunchSeedNativeRoot))
-    ) { $backendRecord = $nativeSetupRecord }
+        [IO.Path]::GetFileName($Executable) -in @('copilot', 'copilot.exe')
+    ) {
+        $contractDiagnostics = @{}
+        $headedSupported = Test-AwHeadedPreparation $LaunchSeedNativeRoot (
+            Get-AwNativeSeedRuntime $LaunchSeedNativeRoot
+        ) -Diagnostics $contractDiagnostics
+        if ($contractDiagnostics['timed_out'] -eq $true) {
+            Write-AwNativeSeedContractProbeTimeout -Diagnostics $contractDiagnostics
+            $global:LASTEXITCODE = 3
+            return
+        }
+        if ($headedSupported) { $backendRecord = $nativeSetupRecord }
+    }
     if (-not $backendRecord) {
         if (
             -not $nativeSetup -and $LeadingArgs.Count -eq 0 -and

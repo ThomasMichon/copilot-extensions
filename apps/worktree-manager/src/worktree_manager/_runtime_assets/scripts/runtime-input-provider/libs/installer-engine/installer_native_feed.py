@@ -310,11 +310,25 @@ def _load_hashed_directory(context: ssl.SSLContext, directory: Path, *, deadline
             continue
 
 
+def _certificate_settings(network: dict[str, str]) -> tuple[bool, str | None]:
+    # uv 0.14.0 moved NetworkSettings.system_certs/custom_certificates into
+    # NetworkSettings.certificates: CertificateSettings { custom, stores }.
+    if "certificates" in network:
+        if "system_certs" in network or "custom_certificates" in network:
+            raise NativeFeedError("native certificate settings projection has duplicate fields")
+        parsed = _fields(_body(network["certificates"], "CertificateSettings"))
+        if set(parsed) - {"custom", "stores"} or "stores" not in parsed:
+            raise NativeFeedError("native certificate settings projection is unsupported")
+        return parsed["stores"] == "System", parsed.get("custom")
+    return network.get("system_certs") == "true", network.get("custom_certificates")
+
+
 def _tls(network: dict[str, str], *, environment: dict[str, str], deadline: float) -> ssl.SSLContext:
     _check_deadline(deadline)
     if network.get("allow_insecure_host") != "[]":
         raise NativeFeedError("insecure native feed trust is not permitted")
-    if network.get("system_certs") != "true" or sys.platform == "darwin":
+    system_certs, certificates = _certificate_settings(network)
+    if not system_certs or sys.platform == "darwin":
         raise AcquisitionUnavailable("this native certificate provider is not yet supported")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     if sys.platform == "win32":
@@ -335,7 +349,6 @@ def _tls(network: dict[str, str], *, environment: dict[str, str], deadline: floa
             _load_hashed_directory(context, Path(capath), deadline=deadline)
         if not context.get_ca_certs():
             raise AcquisitionUnavailable("native platform certificate roots are unavailable")
-    certificates = network.get("custom_certificates")
     if certificates is None:
         # Newer UV settings omit certificate bytes; use only the held selection.
         if environment.get("SSL_CERT_DIR"):
