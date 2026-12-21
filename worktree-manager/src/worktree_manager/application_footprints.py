@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import codecs
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from graphlib import CycleError, TopologicalSorter
 import hashlib
 import importlib
+import inspect
 import json
 import math
 import os
@@ -17,6 +19,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 from typing import cast
@@ -565,6 +568,7 @@ def install(
                     application.root, application.version,
                     require_installed=False, timeout=remaining(),
                 ))
+        stream_lock = threading.Lock()
         for staging in ((True,) if stage else (True, False)):
             def prepare(application: Application) -> Callable[[], subprocess.CompletedProcess[str]]:
                 remaining()
@@ -595,6 +599,18 @@ def install(
                 if not staging:
                     environment.update((activation or {}).get(application.name, {}))
 
+                def relay_output(stream_name: str, chunk: bytes) -> None:
+                    if not chunk:
+                        return
+                    text = chunk.decode("utf-8", errors="replace")
+                    target_stream = sys.stderr if stream_name == "stderr" else sys.stdout
+                    with stream_lock:
+                        try:
+                            target_stream.write(text)
+                            target_stream.flush()
+                        except (OSError, ValueError):
+                            pass
+
                 def invoke() -> subprocess.CompletedProcess[str]:
                     return cast(subprocess.CompletedProcess[str], process.run_owned(
                         command, cwd=child_cwd,
@@ -602,11 +618,12 @@ def install(
                         construction_fd=descriptors[application.name], runtime_root=application.root,
                         runtime_version=application.version, runtime_path=Path(runtime.__file__),
                         allow_breakaway=not staging,
+                        on_output=relay_output,
                     ))
 
                 return invoke
 
-            run_phase(applications, "stage" if staging else "activate", prepare)
+            run_phase(applications, "stage" if staging else "activate", prepare, stream_output=True)
 
 
 def _ensure_utf8_streams() -> None:
@@ -701,16 +718,83 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps({"state": "staged" if args.stage else "installed"}))
                 return 0
         command, environment = driver.runtime_command(_MODULE, normalized)
-        result = driver.run_explicit(
-            driver.RequestSpec(
-                _BACKEND, tuple(normalized), project=str(apps_root),
-                cwd=str(footprint), source=selection,
-            ),
-            runner=driver.TrustedRunner(
-                command, str(footprint), timeout=args.timeout, env=tuple(environment.items()),
-            ),
+        spec = driver.RequestSpec(
+            _BACKEND, tuple(normalized), project=str(apps_root),
+            cwd=str(footprint), source=selection,
         )
-        observed = driver.wait(result.id, output=sys.stdout)
+        runner = driver.TrustedRunner(
+            command, str(footprint), timeout=args.timeout, env=tuple(environment.items()),
+        )
+        explicit_params = inspect.signature(driver.run_explicit).parameters
+        supports_admitted = (
+            "on_admitted" in explicit_params
+            or any(param.kind is inspect.Parameter.VAR_KEYWORD for param in explicit_params.values())
+        )
+        if supports_admitted:
+            tail_stop = threading.Event()
+            tail_state: dict[str, Any] = {
+                "path": None,
+                "offset": 0,
+                "decoder": codecs.getincrementaldecoder("utf-8")(errors="replace"),
+                "thread": None,
+            }
+
+            def _drain_log() -> None:
+                log_path = tail_state["path"]
+                if log_path is None or not log_path.exists():
+                    return
+                try:
+                    with log_path.open("rb") as logfile:
+                        logfile.seek(int(tail_state["offset"]))
+                        data = logfile.read(65536)
+                        tail_state["offset"] = logfile.tell()
+                except OSError:
+                    return
+                if data:
+                    try:
+                        sys.stdout.write(tail_state["decoder"].decode(data))
+                        sys.stdout.flush()
+                    except (OSError, ValueError):
+                        pass
+
+            def _tail_loop() -> None:
+                while not tail_stop.is_set():
+                    _drain_log()
+                    tail_stop.wait(0.1)
+
+            def _on_admitted(admitted: Any) -> None:
+                log_path = getattr(admitted, "log_path", None)
+                if log_path is None:
+                    return
+                tail_state["path"] = Path(log_path)
+                thread = threading.Thread(target=_tail_loop, daemon=True)
+                tail_state["thread"] = thread
+                thread.start()
+
+            try:
+                result = driver.run_explicit(spec, runner=runner, on_admitted=_on_admitted)
+            finally:
+                tail_stop.set()
+                thread = tail_state["thread"]
+                if thread is not None:
+                    thread.join(timeout=2.0)
+                if tail_state["path"] is not None:
+                    while True:
+                        before = int(tail_state["offset"])
+                        _drain_log()
+                        if int(tail_state["offset"]) == before:
+                            break
+                    trailing = tail_state["decoder"].decode(b"", final=True)
+                    if trailing:
+                        try:
+                            sys.stdout.write(trailing)
+                            sys.stdout.flush()
+                        except (OSError, ValueError):
+                            pass
+            observed = driver.wait(result.id, output=None if tail_state["path"] is not None else sys.stdout)
+        else:
+            result = driver.run_explicit(spec, runner=runner)
+            observed = driver.wait(result.id, output=sys.stdout)
         return observed.exit_code if observed.state == "completed" and observed.exit_code is not None else 1
     except subprocess.CalledProcessError as error:
         if error.stdout:

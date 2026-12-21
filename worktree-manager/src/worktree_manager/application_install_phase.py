@@ -26,6 +26,8 @@ _ACTIVATION_ORDER: dict[str, tuple[str, ...]] = {
 def run_phase(
     applications: tuple[Application, ...], phase: str,
     prepare: Callable[[Application], _Callback],
+    *,
+    stream_output: bool = False,
 ) -> None:
     """Keep admission and reporting on the request thread; workers own finite children."""
     pending = {app.name: app for app in applications}
@@ -82,6 +84,16 @@ def run_phase(
                             if stopped.is_set():
                                 report(app, "not-attempted", reason="request-interrupted")
                             else:
+                                if stream_output:
+                                    print(
+                                        json.dumps({
+                                            "application": app.name,
+                                            "version": app.version,
+                                            "phase": phase,
+                                            "outcome": "started",
+                                        }),
+                                        flush=True,
+                                    )
                                 running[pool.submit(invoke, callback)] = app
                     except Exception as error:
                         fatal = error
@@ -111,10 +123,16 @@ def run_phase(
                     continue
                 else:
                     report(app, "succeeded")
-                if result.stdout:
-                    print(result.stdout, end="" if result.stdout.endswith("\n") else "\n")
-                if result.stderr:
-                    print(result.stderr, end="" if result.stderr.endswith("\n") else "\n", file=sys.stderr)
+                if not stream_output:
+                    if result.stdout:
+                        print(result.stdout, end="" if result.stdout.endswith("\n") else "\n", flush=True)
+                    if result.stderr:
+                        print(
+                            result.stderr,
+                            end="" if result.stderr.endswith("\n") else "\n",
+                            file=sys.stderr,
+                            flush=True,
+                        )
     if fatal is not None:
         print(json.dumps({"state": "interrupted", "phase": phase, "applications": outcomes}), flush=True)
         raise fatal

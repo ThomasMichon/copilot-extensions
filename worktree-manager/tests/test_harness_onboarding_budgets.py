@@ -244,3 +244,100 @@ def test_post_install_marketplace_sync_gets_fresh_deadline_after_long_prep_and_i
     assert sync_deadlines[0] == pytest.approx(clock[0] + onboarding.FINALIZATION_SYNC_BUDGET_S)
     assert sync_deadlines[0] > clock[0]
     assert refreshed == [True]
+
+
+def test_nested_application_footprints_streams_live_progress_past_driver_idle_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """application_footprints.main() tails the admitted request log live during
+    run_explicit() and run_phase(stream_output=True) relays callback progress live,
+    so a nested installation lasting longer than driver.py's idle_timeout stays
+    alive and completes cleanly."""
+    import importlib.util
+    import io
+
+    kit = Path(__file__).resolve().parents[2]
+    driver_path = kit / "install" / "new-footprint" / "driver.py"
+    spec = importlib.util.spec_from_file_location("_bootstrap_driver_test", driver_path)
+    assert spec is not None and spec.loader is not None
+    bootstrap_driver = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bootstrap_driver)
+
+    # Create a minimal valid footprint dir so application_footprints.main() reaches run_explicit().
+    footprint = tmp_path / "fp"
+    app_dir = footprint / "apps" / "sample"
+    (app_dir / "bin").mkdir(parents=True)
+    (app_dir / "application.json").write_text(
+        json.dumps({
+            "name": "sample",
+            "commands": ["sample"],
+            "root_environment": "SAMPLE_ROOT",
+            "construction": {"runtime_version": "1.0.0"},
+        }),
+        encoding="utf-8",
+    )
+    (app_dir / "pyproject.toml").write_text(
+        '[project]\nname = "sample"\nversion = "1.0.0"\n', encoding="utf-8",
+    )
+    (app_dir / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (app_dir / "bin" / "setup.ps1").write_text("exit 0\n", encoding="utf-8")
+    (app_dir / "bin" / "setup.sh").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    (footprint / "footprint.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.application-footprint",
+            "version": 1,
+            "apps": [{"name": "sample", "version": "1.0.0", "dependencies": []}],
+        }),
+        encoding="utf-8",
+    )
+
+    child_script = (
+        "import json, sys, time\n"
+        "from pathlib import Path\n"
+        "from types import SimpleNamespace\n"
+        "from unittest.mock import patch\n"
+        "import update_driver\n"
+        "from worktree_manager import application_footprints as fp\n"
+        "from worktree_manager.application_install_phase import run_phase\n"
+        "log_path = Path(sys.argv[2])\n"
+        "def fake_run_explicit(spec, *, runner, on_admitted=None):\n"
+        "    del spec, runner\n"
+        "    req = SimpleNamespace(id='req-1', log_path=log_path, state='running', exit_code=None)\n"
+        "    if on_admitted is not None:\n"
+        "        on_admitted(req)\n"
+        "    for i in range(1, 7):\n"
+        "        with log_path.open('a', encoding='utf-8') as f:\n"
+        "            f.write(f'install-progress-{i}\\n')\n"
+        "            f.flush()\n"
+        "        time.sleep(0.45)\n"
+        "    return SimpleNamespace(id='req-1', log_path=log_path, state='completed', exit_code=0)\n"
+        "def fake_wait(req_id, *, output=None):\n"
+        "    assert output is None, 'already tailed live'\n"
+        "    return SimpleNamespace(id=req_id, state='completed', exit_code=0)\n"
+        "with patch.object(update_driver, 'borrowed_custody', return_value=None), \\\n"
+        "        patch.object(update_driver, 'runtime_command', return_value=(['py'], {})), \\\n"
+        "        patch.object(update_driver, 'run_explicit', side_effect=fake_run_explicit), \\\n"
+        "        patch.object(update_driver, 'wait', side_effect=fake_wait):\n"
+        "    rc = fp.main([sys.argv[1], '--apps-root', sys.argv[3], '--apply'])\n"
+        "raise SystemExit(rc)\n"
+    )
+    out_stream = io.StringIO()
+    err_stream = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out_stream)
+    monkeypatch.setattr(sys, "stderr", err_stream)
+
+    started = time.monotonic()
+    bootstrap_driver.run(
+        sys.executable, "-I", "-B", "-c", child_script,
+        str(footprint), str(tmp_path / "req.log"), str(tmp_path / "installed"),
+        stage="onboarding",
+        idle_timeout=1.5,
+        wall_timeout=15.0,
+        poll_interval=0.05,
+    )
+    elapsed = time.monotonic() - started
+    captured = out_stream.getvalue()
+    assert elapsed >= 2.2
+    for i in range(1, 7):
+        assert f"install-progress-{i}" in captured

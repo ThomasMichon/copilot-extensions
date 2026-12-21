@@ -323,3 +323,114 @@ def test_timeout_kills_sigterm_resistant_descendant_after_leader_exits(
     assert grandchild_pid_file.is_file()
     gc_pid = int(grandchild_pid_file.read_text(encoding="ascii").strip())
     assert _wait_pid_dead(gc_pid, timeout=5.0), f"TERM-resistant grandchild {gc_pid} survived timeout"
+
+
+def test_blocked_unread_stderr_pipe_still_enforces_wall_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When redirected stderr is a full, unread OS pipe, driver.run() must still
+    enforce wall_timeout and raise BootstrapStageTimeout without hanging on a
+    blocked stderr lock."""
+    read_fd, write_fd = os.pipe()
+    write_stream = os.fdopen(write_fd, "w", encoding="utf-8", errors="replace")
+    out_stream = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out_stream)
+    monkeypatch.setattr(sys, "stderr", write_stream)
+
+    # Flood stderr with >512 KiB (exceeding OS pipe buffer) and loop forever.
+    script = (
+        "import sys, time\n"
+        "chunk = 'X' * 16384 + '\\n'\n"
+        "for _ in range(40):\n"
+        "    sys.stderr.write(chunk)\n"
+        "    sys.stderr.flush()\n"
+        "time.sleep(60)\n"
+    )
+    started = time.monotonic()
+    try:
+        with pytest.raises(driver.BootstrapStageTimeout) as caught:
+            driver.run(
+                sys.executable, "-I", "-B", "-c", script,
+                stage="onboarding",
+                idle_timeout=5.0,
+                wall_timeout=0.6,
+                poll_interval=0.05,
+            )
+        elapsed = time.monotonic() - started
+        assert caught.value.stage == "onboarding"
+        assert caught.value.reason == "wall-clock"
+        assert elapsed < 4.5
+    finally:
+        # Drain/close read end first so any blocked daemon writer thread unblocks cleanly.
+        try:
+            os.close(read_fd)
+        except OSError:
+            pass
+        try:
+            write_stream.close()
+        except OSError:
+            pass
+
+
+def test_posix_cleanup_refuses_to_signal_already_reaped_pgid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If a POSIX leader has already been reaped (returncode is not None),
+    _ProcessScope.terminate() must refuse to call os.killpg on the numeric PGID
+    so a reused process-group ID can never be signaled."""
+    killpg_calls: list[tuple[int, int]] = []
+
+    def fake_killpg(pgid: int, sig: int) -> None:
+        killpg_calls.append((pgid, sig))
+
+    class ReapedProc:
+        pid = 424242
+        returncode: int | None = 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            return 0
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os, "killpg", fake_killpg, raising=False)
+    scope = driver._ProcessScope(ReapedProc())  # type: ignore[arg-type]
+    scope.terminate()
+    assert killpg_calls == []
+
+
+def test_startup_time_worker_before_immediate_failure_is_terminated(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A child that spawns a background worker immediately at startup (with no
+    delay) and exits nonzero must still have that worker terminated by the
+    pre-resume Windows Job Object / unreaped POSIX process group."""
+    worker_pid_file = tmp_path / "startup_worker.pid"
+    out_stream = io.StringIO()
+    err_stream = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out_stream)
+    monkeypatch.setattr(sys, "stderr", err_stream)
+
+    script = (
+        "import subprocess, sys\n"
+        "from pathlib import Path\n"
+        "flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)\n"
+        "w = subprocess.Popen([sys.executable, '-I', '-B', '-c', 'import time; time.sleep(60)'], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
+        "creationflags=flags)\n"
+        "Path(sys.argv[1]).write_text(str(w.pid), encoding='ascii')\n"
+        "raise SystemExit(23)\n"
+    )
+    with pytest.raises(subprocess.CalledProcessError) as caught:
+        driver.run(
+            sys.executable, "-I", "-B", "-c", script, str(worker_pid_file),
+            stage="onboarding",
+            idle_timeout=5.0,
+            wall_timeout=10.0,
+            poll_interval=0.05,
+        )
+
+    assert caught.value.returncode == 23
+    assert worker_pid_file.is_file()
+    worker_pid = int(worker_pid_file.read_text(encoding="ascii").strip())
+    assert _wait_pid_dead(worker_pid, timeout=5.0), f"startup worker {worker_pid} escaped containment"
