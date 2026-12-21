@@ -1291,3 +1291,57 @@ def test_failed_rmtree_restores_session_and_never_exposes_quarantine_id(
     assert not live.exists()
     assert not (dest / "box" / ".session-sync-reclaim").exists()
 
+
+def test_quarantine_sweep_retains_unverified_hold_when_live_path_recreated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, _src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
+    hub_machine = dest / "box"
+    hub_state = hub_machine / "session-state"
+    hub_archived = hub_machine / "archived"
+    live = _write_rotated_session(
+        hub_state, "recreated-live", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    protected_archive.archive_protected_session(
+        live, hub_archived, codec="zip", protection=cfg.sync_protection,
+    )
+
+    real_rename = os.rename
+    injected = False
+
+    def _mutate_and_recreate(src_p: str | os.PathLike[str], dst_p: str | os.PathLike[str]) -> None:
+        nonlocal injected
+        if not injected and Path(str(src_p)).name == "recreated-live":
+            injected = True
+            # Append unarchived event right before isolation rename, then recreate live path.
+            with (live / "events.jsonl").open("ab") as fh:
+                fh.write(b'{"type":"user.message","data":{"content":"unarchived hold event"}}\n')
+            real_rename(src_p, dst_p)
+            live.mkdir(parents=True)
+            (live / "events.jsonl").write_text('{"type":"session.start","recreated":true}\n', encoding="utf-8")
+            return
+        real_rename(src_p, dst_p)
+
+    monkeypatch.setattr(os, "rename", _mutate_and_recreate)
+    target = LocalTarget({"path": str(dest)})
+    target.protection = cfg.sync_protection
+    assert target.reconcile_hub("box") == 0
+    monkeypatch.setattr(os, "rename", real_rename)
+
+    reclaim_root = hub_machine / ".session-sync-reclaim"
+    hold_entries = [p for p in reclaim_root.iterdir() if p.name.startswith("hold.")]
+    assert len(hold_entries) == 1
+    assert "unarchived hold event" in (hold_entries[0] / "events.jsonl").read_text(encoding="utf-8")
+
+    # Add a verified.* leftover alongside hold.* and run another reconcile sweep:
+    # verified.* is swept, while unverified hold.* is preserved for recovery!
+    verified_residue = reclaim_root / "verified.old-sess.abc123.tmp"
+    verified_residue.mkdir()
+    (verified_residue / "leftover.txt").write_text("residue", encoding="utf-8")
+
+    assert target.reconcile_hub("box") == 0
+    assert not verified_residue.exists()
+    assert hold_entries[0].is_dir()
+    assert "unarchived hold event" in (hold_entries[0] / "events.jsonl").read_text(encoding="utf-8")
+    assert '"recreated":true' in (live / "events.jsonl").read_text(encoding="utf-8")
+

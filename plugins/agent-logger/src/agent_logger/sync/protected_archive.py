@@ -56,6 +56,8 @@ from agent_logger.sync.worktree_state_preservation import (
 
 _COPY_CHUNK = 1024 * 1024
 _RECLAIM_QUARANTINE_DIR = ".session-sync-reclaim"
+_QUARANTINE_HOLD_PREFIX = "hold."
+_QUARANTINE_VERIFIED_PREFIX = "verified."
 _ESSENTIAL_SUBDIRS = frozenset(
     member.split("/", 1)[0]
     for member in _protection.ESSENTIAL_SESSION_FILES
@@ -560,7 +562,12 @@ def _restore_quarantine(quarantine: Path, session_dir: Path) -> None:
 
 
 def _sweep_reclaim_quarantine(reclaim_root: Path) -> None:
-    """Retry deletion of any partial quarantine leftovers from an earlier failed rmtree."""
+    """Retry deletion ONLY of ``verified.*`` quarantine leftovers.
+
+    Unverified ``hold.*`` trees (left by an interruption or a failed rollback
+    when a concurrent writer recreated the live path) are retained for recovery
+    and never deleted by this sweep.
+    """
     if not os.path.lexists(_fs._windows_extended_path(reclaim_root)):
         return
     try:
@@ -575,6 +582,8 @@ def _sweep_reclaim_quarantine(reclaim_root: Path) -> None:
     except OSError:
         return
     for name in names:
+        if not name.startswith(_QUARANTINE_VERIFIED_PREFIX):
+            continue
         shutil.rmtree(real_root / name, ignore_errors=True)
     try:
         real_root.rmdir()
@@ -590,20 +599,18 @@ def _reclaim_session_if_unchanged(
     session_id: str | None = None,
     protection: _protection.ProtectionSettings | None = None,
 ) -> bool | None:
-    """Isolate *session_dir* via atomic quarantine rename, verify, then remove.
+    """Isolate *session_dir* via two-phase quarantine rename, verify, then remove.
 
     1. Verify disposable-tree guard and absence of active CLI/annotation locks.
-    2. Atomically rename ``session_dir`` into a sibling ``.session-sync-reclaim``
-       directory *outside* ``session-state/`` so no path-based writer can land
-       events into it and ordinary session discovery can never observe a
-       quarantined directory as a session ID.
-    3. Revalidate the annotation lock, ``inuse.*`` markers, live receipt, and
-       essential snapshot on the isolated quarantine tree. If anything changed
-       before or during isolation, roll back ``quarantine -> session_dir`` and
-       return ``None`` so zero history is lost.
-    4. Remove the verified quarantine directory; if recursive deletion fails
-       with the essential tree still intact, restore ``quarantine -> session_dir``
-       so the next pass can retry cleanly.
+    2. Atomically rename ``session_dir`` to ``hold.<id>.<nonce>.tmp`` inside a
+       sibling ``.session-sync-reclaim`` directory outside ``session-state/``.
+       While named ``hold.*``, the tree is never deleted by future sweeps.
+    3. Revalidate locks, live receipt, and essential snapshot on ``hold.*``. On
+       any mismatch, restore ``hold.* -> session_dir`` (or retain ``hold.*`` for
+       recovery if a writer already recreated ``session_dir``) and return ``None``.
+    4. Atomically promote ``hold.* -> verified.*`` only after every check passes,
+       then delete ``verified.*`` (restoring intact trees on ``rmtree`` failure;
+       partial ``verified.*`` residue is safely swept on subsequent passes).
     """
     if not session_dir.exists():
         return True
@@ -625,44 +632,51 @@ def _reclaim_session_if_unchanged(
         return False
     _sweep_reclaim_quarantine(reclaim_root)
     reclaim_root.mkdir(exist_ok=True)
-    quarantine = reclaim_root / f"{session_dir.name}.{_fs.short_unique_id()}.tmp"
+    nonce = _fs.short_unique_id()
+    hold_path = reclaim_root / f"{_QUARANTINE_HOLD_PREFIX}{session_dir.name}.{nonce}.tmp"
+    verified_path = reclaim_root / f"{_QUARANTINE_VERIFIED_PREFIX}{session_dir.name}.{nonce}.tmp"
     try:
         os.rename(
             _fs._windows_extended_path(session_dir),
-            _fs._windows_extended_path(quarantine),
+            _fs._windows_extended_path(hold_path),
         )
     except OSError:
         return None
 
     try:
-        if _has_active_session_lock(quarantine) or not _try_acquire_annotation_lock(quarantine):
-            _restore_quarantine(quarantine, session_dir)
+        if _has_active_session_lock(hold_path) or not _try_acquire_annotation_lock(hold_path):
+            _restore_quarantine(hold_path, session_dir)
             return None
-        verified = _prepare_removable_and_track_snapshot(quarantine, expected)
+        verified = _prepare_removable_and_track_snapshot(hold_path, expected)
         if verified is None:
-            _restore_quarantine(quarantine, session_dir)
+            _restore_quarantine(hold_path, session_dir)
             return None
         if (
             machine_root is not None
             and session_id is not None
             and protection is not None
             and has_unresolved_live_projection(
-                machine_root, session_id, protection, session_dir=quarantine,
+                machine_root, session_id, protection, session_dir=hold_path,
             )
         ):
-            _restore_quarantine(quarantine, session_dir)
+            _restore_quarantine(hold_path, session_dir)
             return None
-        if not verify_essential_snapshot(quarantine, verified):
-            _restore_quarantine(quarantine, session_dir)
+        if not verify_essential_snapshot(hold_path, verified):
+            _restore_quarantine(hold_path, session_dir)
             return None
+        os.rename(
+            _fs._windows_extended_path(hold_path),
+            _fs._windows_extended_path(verified_path),
+        )
     except BaseException:
-        _restore_quarantine(quarantine, session_dir)
+        if os.path.lexists(_fs._windows_extended_path(hold_path)):
+            _restore_quarantine(hold_path, session_dir)
         raise
 
-    shutil.rmtree(quarantine, ignore_errors=True)
-    if quarantine.exists():
-        if verify_essential_snapshot(quarantine, verified):
-            _restore_quarantine(quarantine, session_dir)
+    shutil.rmtree(verified_path, ignore_errors=True)
+    if verified_path.exists():
+        if verify_essential_snapshot(verified_path, verified):
+            _restore_quarantine(verified_path, session_dir)
         return False
     try:
         reclaim_root.rmdir()
