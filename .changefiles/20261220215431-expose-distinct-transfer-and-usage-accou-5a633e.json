@@ -1,0 +1,9 @@
+{
+  "comment": "Expose distinct transfer and usage-accounting pass outcomes in session-sync status, health, and summary output",
+  "changes": [
+    {
+      "plugin": "agent-logger",
+      "type": "patch"
+    }
+  ]
+}

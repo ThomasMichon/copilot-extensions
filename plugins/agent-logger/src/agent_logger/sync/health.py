@@ -24,6 +24,9 @@ class SyncHealth:
     consecutive_partial_count: int = 0
     session_count: int | None = None
     deferred_file_count: int | None = None
+    transfer_status: str | None = None
+    accounting_status: str | None = None
+    accounting: dict[str, Any] | None = None
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -240,6 +243,7 @@ def classify_sync_health(
         )
 
     current = now or datetime.now(timezone.utc)
+    legs: dict[str, dict[str, Any]] | None = None
     if "sync_legs" in metadata:
         try:
             legs = validate_recorded_health(metadata)
@@ -247,10 +251,42 @@ def classify_sync_health(
             return SyncHealth(machine, "unhealthy", "invalid_leg_metadata")
         for entry in legs.values():
             timestamp = min(timestamp, _health_timestamp(entry["last_checked_utc"]))
+
+    from agent_logger.sync.pass_outcome import validate_pass_outcome
+
+    try:
+        pass_outcome, accounting = validate_pass_outcome(metadata)
+    except OSError:
+        return SyncHealth(
+            machine,
+            "unhealthy",
+            "invalid_pass_outcome",
+            last_sync_utc=raw_timestamp,
+        )
+    if (
+        pass_outcome is not None
+        and legs is not None
+        and pass_outcome["transfer_status"] == "ok"
+        and legs["session-state"]["status"] != "ok"
+    ):
+        return SyncHealth(
+            machine,
+            "unhealthy",
+            "invalid_pass_outcome",
+            last_sync_utc=raw_timestamp,
+        )
+
     age_hours = max(0.0, (current - timestamp).total_seconds() / 3600)
-    latest_status = metadata.get("status")
+    leg_status = metadata.get("status")
+    transfer_status = (
+        pass_outcome["transfer_status"]
+        if pass_outcome is not None
+        else (leg_status if isinstance(leg_status, str) else None)
+    )
+    latest_status = pass_outcome["status"] if pass_outcome is not None else transfer_status
+    accounting_status = pass_outcome["accounting_status"] if pass_outcome is not None else None
     partial_streak = _integer(metadata.get("consecutive_partial_count"))
-    if latest_status == "partial" and partial_streak is None:
+    if leg_status == "partial" and partial_streak is None:
         partial_streak = 1
     partial_streak = partial_streak or 0
     common = SyncHealth(
@@ -259,18 +295,33 @@ def classify_sync_health(
         "invalid_status",
         last_sync_utc=raw_timestamp,
         age_hours=round(age_hours, 3),
-        latest_status=latest_status if isinstance(latest_status, str) else None,
+        latest_status=latest_status,
         consecutive_partial_count=partial_streak,
         session_count=_integer(metadata.get("session_count")),
         deferred_file_count=_integer(metadata.get("deferred_file_count")),
+        transfer_status=transfer_status,
+        accounting_status=accounting_status,
+        accounting=dict(accounting) if accounting is not None else None,
     )
 
     if age_hours > max_age_hours:
         return replace(common, reason="stale")
-    if latest_status == "ok":
-        return replace(common, health="healthy", reason="fresh_complete")
-    if latest_status == "partial":
+    if pass_outcome is not None:
+        if pass_outcome["transfer_status"] == "failed":
+            return replace(common, reason="transfer_failed")
+        if pass_outcome["accounting_status"] == "failed":
+            return replace(common, reason="accounting_failed")
+        if pass_outcome["status"] == "failed":
+            return replace(common, reason="pass_failed")
+    if leg_status == "partial":
         if partial_streak >= partial_threshold:
             return replace(common, reason="repeated_partial")
         return replace(common, health="degraded", reason="transient_partial")
-    return common
+    if leg_status != "ok":
+        return common
+    if pass_outcome is not None:
+        if pass_outcome["accounting_status"] == "incomplete":
+            return replace(common, health="degraded", reason="accounting_incomplete")
+        if pass_outcome["accounting_status"] == "deferred":
+            return replace(common, health="degraded", reason="accounting_deferred")
+    return replace(common, health="healthy", reason="fresh_complete")

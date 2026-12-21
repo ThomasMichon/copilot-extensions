@@ -21,11 +21,8 @@ from typing import Any
 
 from agent_logger.config import Config, load_config
 from agent_logger.segmenter.platform import detect_machine
-from agent_logger.sync import protection_engine as _pe
-from agent_logger.sync.health import (
-    MAX_DEFERRED_FILE_SAMPLES,
-    MAX_DEFERRED_PATH_CHARS,
-)
+from agent_logger.sync import pass_outcome as _po, protection_engine as _pe
+from agent_logger.sync.health import MAX_DEFERRED_FILE_SAMPLES, MAX_DEFERRED_PATH_CHARS
 from agent_logger.sync.lock import sync_lock
 from agent_logger.sync.automation import automation_disabled as _automation_disabled
 from agent_logger.sync.log_archive_cli import run_compact_logs
@@ -342,9 +339,10 @@ def run_sync(
         reclamation = prepare_reclamation(cfg, machine, target, dry_run=False) if reclaim else None
         timed_call("source-metadata", _mark_source, source, machine, effective, dry_run=False, verbose=verbose)
 
-        from agent_logger.usage_capture import capture_for_sync
+        from agent_logger.usage_capture import capture_for_sync_outcome
 
-        accounting_complete, accounting_failed = timed_call("accounting", capture_for_sync, cfg, include, verbose=verbose)
+        accounting = timed_call("accounting", capture_for_sync_outcome, cfg, include, verbose=verbose)
+        accounting_complete, accounting_failed = accounting.complete, accounting.failed
         compaction = _pe.compaction_enabled(cfg)
 
         # On-device compaction (before the push): archive cold, in-scope,
@@ -357,33 +355,29 @@ def run_sync(
             cres = timed_call("local-compaction", compact_local, cfg, verbose=verbose)
             if cres.compacted:
                 mb = cres.reclaimed_bytes / (1024 * 1024)
-                print(
-                    f"session-sync: compacted {cres.compacted} local session(s), "
-                    f"reclaimed {mb:.1f} MB"
-                )
+                print(f"session-sync: compacted {cres.compacted} local session(s), reclaimed {mb:.1f} MB")
             if cres.failed:
-                print(
-                    f"session-sync: {len(cres.failed)} compaction failure(s): "
-                    f"{'; '.join(cres.failed)}",
-                    file=sys.stderr,
-                )
+                print(f"session-sync: {len(cres.failed)} compaction failure(s): {'; '.join(cres.failed)}", file=sys.stderr)
 
         result = timed_call(
             "session-transfer", _push_incremental, cfg, target, source, machine, include, force_full=full, verbose=verbose
         )
+        transfer_status = _po.transfer_status_for_push(result)
         if not result.ok:
             print(f"session-sync: push failed: {result.detail}", file=sys.stderr)
+            _po.record_and_print_pass_summary(
+                target, machine, transfer_status="failed", transfer_detail=result.detail,
+                accounting=accounting, process_logs_failed=False,
+                worktree_state_failed=bool(worktree_state_failed), exit_code=1,
+            )
             return 1
-        print(f"session-sync: ok {result.detail} ({result.file_count} files)")
+        shown_transfer = "ok" if transfer_status == "unchanged" else transfer_status
+        print(f"session-sync: transfer {shown_transfer} {result.detail} ({result.file_count} files)")
         _pe.print_protection(result)
         if result.excluded_roots:
             mib = result.excluded_byte_count / (1024 * 1024)
             qualifier = "" if result.excluded_measurement_complete else "at least "
-            print(
-                f"session-sync: excluded {qualifier}"
-                f"{result.excluded_file_count} detritus "
-                f"file(s) in {len(result.excluded_roots)} root(s) ({mib:.1f} MiB)"
-            )
+            print(f"session-sync: excluded {qualifier}{result.excluded_file_count} detritus file(s) in {len(result.excluded_roots)} root(s) ({mib:.1f} MiB)")
 
         process_logs_failed = not _pe.process_logs_skipped(cfg) and timed_call(
             "process-logs", sync_process_logs, cfg, target, machine, include, reclamation
@@ -437,15 +431,17 @@ def run_sync(
         notify = cfg.sync_notify
         if notify["url"]:
             sent = post_notify(
-                notify["url"],
-                machine,
-                bearer_token_file=notify["bearer_token_file"],
-                timeout=notify["timeout"],
+                notify["url"], machine, bearer_token_file=notify["bearer_token_file"], timeout=notify["timeout"],
             )
             if verbose:
                 print(f"session-sync: notify {'sent' if sent else 'failed (ignored)'}")
-        if process_logs_failed or accounting_failed or worktree_state_failed:
-            return 1
+        exit_code = 1 if (process_logs_failed or accounting_failed or worktree_state_failed) else 0
+        _po.record_and_print_pass_summary(
+            target, machine, transfer_status=transfer_status, accounting=accounting,
+            process_logs_failed=bool(process_logs_failed),
+            worktree_state_failed=bool(worktree_state_failed), exit_code=exit_code,
+        )
+        return exit_code
     return 0
 
 
@@ -548,11 +544,8 @@ def do_status(cfg: Config) -> int:
     else:
         metadata = latest.metadata
         print(f"latest_sync:    {_status_text(metadata.get('last_sync_utc'))}")
-        print(f"latest_status:  {_status_text(metadata.get('status'))}")
-        print(
-            "partial_streak: "
-            f"{_status_text(metadata.get('consecutive_partial_count', 0))}"
-        )
+        _po.print_pass_outcome_status(metadata)
+        print(f"partial_streak: {_status_text(metadata.get('consecutive_partial_count', 0))}")
         print(f"sessions:       {_status_text(metadata.get('session_count'))}")
         deferred_count = metadata.get("deferred_file_count", 0)
         print(f"deferred_files: {_status_text(deferred_count)}")
@@ -676,21 +669,18 @@ def do_health(
         )
     else:
         for result in results:
-            age = (
-                f"{result.age_hours:.1f}h"
-                if result.age_hours is not None
-                else "unknown"
+            age = f"{result.age_hours:.1f}h" if result.age_hours is not None else "unknown"
+            extra = (
+                f", transfer={_status_text(result.transfer_status, 'unknown')}, "
+                f"accounting={_status_text(result.accounting_status, 'unknown')}"
+                if result.accounting_status is not None else ""
             )
             print(
-                f"{_status_text(result.machine)}: "
-                f"{result.health} ({result.reason}); "
-                f"age={age}, "
-                f"status={_status_text(result.latest_status, 'unknown')}, "
-                f"partial_streak={result.consecutive_partial_count}"
+                f"{_status_text(result.machine)}: {result.health} ({result.reason}); "
+                f"age={age}, status={_status_text(result.latest_status, 'unknown')}"
+                f"{extra}, partial_streak={result.consecutive_partial_count}"
             )
-        print(
-            f"summary: healthy={healthy} degraded={degraded} unhealthy={unhealthy}"
-        )
+        print(f"summary: healthy={healthy} degraded={degraded} unhealthy={unhealthy}")
     return 1 if unhealthy else 0
 
 

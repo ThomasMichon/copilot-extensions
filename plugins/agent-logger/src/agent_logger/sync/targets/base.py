@@ -25,7 +25,7 @@ import subprocess
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from agent_procutil import no_window_kwargs
 
@@ -540,6 +540,12 @@ class Target(ABC):
     def sync_status(self, machine: str) -> SyncStatus:
         """Return the latest persisted sync result when the target exposes one."""
         return SyncStatus(supported=False)
+
+    def record_pass_outcome(
+        self, machine: str, pass_outcome: dict[str, Any], accounting: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Persist separate transfer and usage-accounting pass outcomes (best-effort)."""
+        return dict(pass_outcome)
 
     def fleet_sync_status(self) -> FleetSyncStatus:
         """Return persisted sync results for every visible machine."""

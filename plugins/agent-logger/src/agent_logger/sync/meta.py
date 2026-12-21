@@ -14,6 +14,7 @@ import uuid
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from agent_logger.sync.health import (
     MAX_DEFERRED_FILE_SAMPLES,
@@ -141,6 +142,59 @@ def write_process_log_meta(
         log.warning("cannot update process-log sync health at %s: %s", dest, exc)
         return
     _write_metadata(dest, metadata)
+
+
+def write_pass_outcome_meta(
+    dest: Path,
+    pass_outcome: dict[str, Any],
+    accounting: dict[str, Any],
+) -> dict[str, Any]:
+    """Record distinct transfer and usage-accounting pass outcomes into ``sync-meta.json``.
+
+    Preserves ``last_sync_utc`` and ``sync_legs`` from the last completed
+    transfer while recording the latest pass's separate transfer and
+    accounting results. A missing or malformed ``sync-meta.json`` is left
+    untouched rather than overwritten.
+    """
+    from agent_logger.sync.pass_outcome import derive_pass_status, validate_pass_outcome
+
+    try:
+        previous = read_sync_meta(dest)
+        if previous is None:
+            return dict(pass_outcome)
+        if "sync_legs" in previous:
+            legs = validate_recorded_health(previous)
+        else:
+            migrated = dict(previous)
+            migrate_legacy_health(migrated)
+            legs = migrated["sync_legs"]
+    except OSError as exc:
+        log.warning("cannot update pass outcome metadata at %s: %s", dest, exc)
+        return dict(pass_outcome)
+
+    resolved = dict(pass_outcome)
+    recorded_transfer = legs["session-state"]["status"]
+    if resolved.get("transfer_status") == "unchanged":
+        resolved["transfer_status"] = recorded_transfer
+    elif resolved.get("transfer_status") == "ok" and recorded_transfer == "partial":
+        resolved["transfer_status"] = "partial"
+    resolved["status"] = derive_pass_status(
+        transfer_status=str(resolved.get("transfer_status", "ok")),
+        accounting_status=str(resolved.get("accounting_status", "ok")),
+        process_logs_failed=bool(resolved.get("process_logs_failed", False)),
+        worktree_state_failed=bool(resolved.get("worktree_state_failed", False)),
+        exit_code=int(resolved.get("exit_code", 0)),
+    )
+    metadata = dict(previous)
+    metadata["pass_outcome"] = resolved
+    metadata["accounting"] = dict(accounting)
+    try:
+        validate_pass_outcome(metadata)
+    except OSError as exc:
+        log.warning("refusing invalid pass outcome metadata at %s: %s", dest, exc)
+        return dict(pass_outcome)
+    _write_metadata(dest, metadata)
+    return resolved
 
 
 def _write_metadata(dest: Path, metadata: dict) -> None:
