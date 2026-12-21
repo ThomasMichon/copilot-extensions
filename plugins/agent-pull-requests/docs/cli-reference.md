@@ -230,6 +230,9 @@ substitute. A reused PR keeps its original marker. If the source cannot be
 verified, reconcile through its owner or use the explicitly bound
 `--worktrees-command` route, including for delegated `--head` creation.
 Never infer the source from branch text or copy raw markers across hosts.
+Native `create --dry-run` checks the same source policy and reports
+`source_attribution_ok` without returning the marker or publishing.
+Push-only (`--no-open`) previews and completed keyed replays skip that check.
 Worktrees-backed Gitea description updates use the verified base repository's
 visibility to preserve a permitted opening marker, not the editor's identity
 or a fork's visibility. A visibility change during the edit requires reconciliation.

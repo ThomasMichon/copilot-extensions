@@ -59,13 +59,42 @@ def _prepare(monkeypatch: pytest.MonkeyPatch, marker: str) -> None:
 
 
 def test_create_stamps_before_provider_write_and_key_replay(
-    checkout: _FakeDriver, monkeypatch: pytest.MonkeyPatch,
+    checkout: _FakeDriver, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     _prepare(monkeypatch, RAW)
     args = ["create", "--title", "Change", "--body", "Intent", "--key", "example", "--json"]
     assert cli.main(args) == 0
     assert cli.main(args) == 0
+    capsys.readouterr()
+    monkeypatch.setattr(create_attribution, "run_observation_command", lambda *a, **kw: pytest.fail("restamped"))
+    assert cli.main([*args, "--dry-run"]) == 0
+    assert json.loads(capsys.readouterr().out)["replayed"] is True
     assert [call["body"] for op, call in checkout.calls if op == "create_pull"] == [f"Intent\n\n{RAW}\n"]
+
+
+def test_preview_checks_private_source_without_publishing(
+    checkout: _FakeDriver, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    def preview_push(*args: Any, dry_run: bool, **kwargs: Any) -> dict[str, Any]:
+        assert dry_run
+        return {}
+
+    monkeypatch.setattr(standalone_create_merge, "git_push_branch", preview_push)
+    _prepare(monkeypatch, RAW)
+    args = ["create", "--title", "Change", "--dry-run", "--json"]
+    assert cli.main([*args, "--head", "feature/topic"]) == 2
+    denied = json.loads(capsys.readouterr().out)
+    assert denied["dry_run"] is True and denied["ok"] is False
+    assert denied["prerequisites"]["source_attribution_ok"] is False
+    assert "managed checkout" in denied["error"]
+    assert cli.main(args) == 0
+    output = capsys.readouterr().out
+    assert json.loads(output)["steps"][0]["prerequisites"]["source_attribution_ok"] is True
+    assert RAW not in output
+    monkeypatch.setattr(create_attribution, "run_observation_command", lambda *a, **kw: pytest.fail("restamped"))
+    assert cli.main([*args, "--no-open"]) == 0
+    assert json.loads(capsys.readouterr().out)["steps"][0]["prerequisites"]["source_attribution_ok"] is None
+    assert not any(op == "create_pull" for op, _ in checkout.calls)
 
 
 @pytest.mark.parametrize("marker", [PUBLIC, RAW.replace(HEAD_SHA, "b" * 40), RAW.replace("example", "foreign")])
@@ -155,13 +184,15 @@ def test_literal_examples_are_not_real_markers(checkout: _FakeDriver, monkeypatc
 
 
 @pytest.mark.parametrize("real", [True, False])
+@pytest.mark.parametrize("dry", [True, False])
 def test_reuse_requires_an_actual_opening_marker(
-    checkout: _FakeDriver, monkeypatch: pytest.MonkeyPatch, real: bool,
+    checkout: _FakeDriver, monkeypatch: pytest.MonkeyPatch, real: bool, dry: bool,
 ) -> None:
     body = f"```\n{RAW}\n```" + (f"\n\n{RAW}" if real else "")
     monkeypatch.setattr(checkout, "get_status", lambda *a, **kw: {"body": body, "headRepository": "org/app"})
     monkeypatch.setattr(standalone_create_merge, "current_git_branch", lambda _: "feat/direct")
-    assert cli.main(["create", "--title", "Change", "--json"]) == (0 if real else 2)
+    args = ["create", "--title", "Change", "--json"] + (["--dry-run"] if dry else [])
+    assert cli.main(args) == (0 if real else 2)
     assert not any(op == "create_pull" for op, _ in checkout.calls)
 
 

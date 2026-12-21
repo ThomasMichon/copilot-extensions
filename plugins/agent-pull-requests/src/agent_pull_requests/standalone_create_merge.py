@@ -610,6 +610,8 @@ def run_create(
             return execute_create_dry_run(
                 args, driver=driver, repo=repo, head=head, base=base, eff_title=eff_title,
                 eff_body=eff_body, explicit_head=explicit_head, config=config,
+                cwd=cwd, worktree_id=worktree_id, source_head_sha=source_head_sha,
+                peer_prefix=peer_prefix,
             )
 
         # Resolve idempotency BEFORE pushing local commits so replays never re-push
