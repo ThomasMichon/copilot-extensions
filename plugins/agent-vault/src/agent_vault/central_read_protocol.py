@@ -12,7 +12,7 @@ PATH = "/vault/v1/cache/read"
 VERSION = 1
 MAX_OFFLINE_SECONDS = 900
 _ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}")
-_VALUE = re.compile(r"[\x20-\x7e]{1,8192}")
+_MAX_VALUE_BYTES = 8192
 
 
 def identifier(value: object) -> bool:
@@ -24,7 +24,12 @@ def number(value: object) -> bool:
 
 
 def valid_value(value: object) -> bool:
-    return isinstance(value, str) and _VALUE.fullmatch(value) is not None
+    if not isinstance(value, str) or not 0 < len(value) <= _MAX_VALUE_BYTES:
+        return False
+    try:
+        return len(value.encode("utf-8")) <= _MAX_VALUE_BYTES
+    except UnicodeEncodeError:
+        return False
 
 
 class Outcome(str, Enum):

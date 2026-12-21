@@ -16,7 +16,8 @@ consumer can opt a machine in through a repository or a request.
   protected cache field. The request names only an opaque binding and a
   correlation ID. The broker intersects the authenticated machine grant
   with that binding and never unlocks the database, reads on a miss, or
-  falls back to legacy credentials.
+  falls back to legacy credentials. One successful field is bounded by its
+  UTF-8 byte length, not an ASCII-only restriction.
 - Both interfaces require an audit sink for issuance. Events contain
   outcome codes and bounded correlation metadata, not request credentials,
   reply values, selectors, origins, or raw exceptions. An owner supplies
@@ -37,7 +38,10 @@ cache. It never imports legacy records or uses the Windows machine-scope
 fallback copy. A successful audited online read
 can create a backup only if both the server grant and local enrollment
 permit it. The deadline is bounded by the service record and identity
-expiry, the server lease, and the local maximum since the online read.
+expiry, the server lease, and the local maximum since the online read. A
+correlated reply tolerates two seconds of broker clock skew; broker
+deadlines are checked against the fast edge of that bound so skew never
+extends availability.
 Neither fallback nor reconnect attempts renew it. Definitive denial or an
 authoritative miss replaces the replica with a fence; a failed fence
 blocks offline issuance for that owner without blocking authorized

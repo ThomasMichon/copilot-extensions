@@ -44,6 +44,7 @@ class Fixture:
     identity: MachineIdentity
     enrollment: Enrollment
     wall: float = 1000.0
+    broker_offset: float = 0.0
     elapsed: float = 100.0
     failure: Exception | None = None
     audit_allowed: bool = True
@@ -63,8 +64,11 @@ class Fixture:
             policy_epoch=3,
             authenticate=self.authenticate,
             audit=self.audit,
-            wall=lambda: self.wall,
+            wall=self.broker_wall,
         )
+
+    def broker_wall(self) -> float:
+        return self.wall + self.broker_offset
 
     def transport(
         self,
@@ -114,7 +118,7 @@ def rig(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Fixture:
         MachineIdentity(2, "synthetic-admission"),
         Enrollment(ORIGIN, "canary", "machine", 2, 3, 10),
     )
-    monkeypatch.setattr("agent_vault.service_cache_store.time.time", lambda: fixture.wall)
+    monkeypatch.setattr("agent_vault.service_cache_store.time.time", fixture.broker_wall)
     assert central.put("fixture", "password", VALUE, 4) == 4
     return fixture
 
@@ -235,15 +239,67 @@ def test_offline_deadline_or_clock_regression_refuses(
 def test_shorter_identity_or_service_expiry_wins(rig: Fixture, cutoff: str) -> None:
     assert rig.grant is not None
     if cutoff == "identity":
-        rig.grant = replace(rig.grant, expires_at=1002)
+        rig.grant = replace(rig.grant, expires_at=1005)
     else:
-        rig.wall = 1028
+        rig.wall = 1025
     client = rig.client()
     assert client.read("canary").outcome is Outcome.OK
     rig.failure = TemporarilyUnavailable()
-    rig.wall += 2
-    rig.elapsed += 2
+    rig.wall += 3
+    rig.elapsed += 3
     assert client.read("canary").outcome is Outcome.UNAVAILABLE
+
+
+@pytest.mark.parametrize("offset", [-1.0, 1.0])
+def test_correlated_read_accepts_bounded_skew_but_shrinks_offline_lease(
+    rig: Fixture,
+    offset: float,
+) -> None:
+    rig.wall = 1003.0
+    rig.broker_offset = offset
+    assert rig.grant is not None
+    rig.grant = replace(rig.grant, expires_at=1007)
+    client = rig.client()
+    assert client.read("canary").outcome is Outcome.OK
+    rig.failure = TemporarilyUnavailable()
+    rig.wall = 1004.0
+    assert client.read("canary").outcome is Outcome.OFFLINE
+    rig.wall = 1005.0
+    assert client.read("canary").outcome is Outcome.UNAVAILABLE
+
+
+def test_excess_clock_skew_never_uses_existing_backup(rig: Fixture) -> None:
+    client = rig.client()
+    assert client.read("canary").outcome is Outcome.OK
+    rig.broker_offset = 3.0
+    assert client.read("canary").outcome is Outcome.REFUSED
+    rig.failure = TemporarilyUnavailable()
+    assert client.read("canary").outcome is Outcome.UNAVAILABLE
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("synthetic-p\u00e4ss", Outcome.OK),
+        ("\u00e4" * 4097, Outcome.REFUSED),
+        ("\ud800", Outcome.REFUSED),
+    ],
+)
+def test_credential_values_are_bounded_by_utf8_bytes(
+    rig: Fixture,
+    value: str,
+    expected: Outcome,
+) -> None:
+    assert rig.central.put("fixture", "password", value, 5) == 5
+    client = rig.client()
+    result = client.read("canary")
+    assert result.outcome is expected
+    if expected is Outcome.OK:
+        assert result.value == value
+        rig.failure = TemporarilyUnavailable()
+        assert client.read("canary").value == value
+    else:
+        assert result.value is None
 
 
 def test_central_miss_never_unlocks_or_uses_backup(rig: Fixture) -> None:

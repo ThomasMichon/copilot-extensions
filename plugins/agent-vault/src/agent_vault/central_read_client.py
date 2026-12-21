@@ -31,6 +31,7 @@ from .central_read_protocol import (
 
 Transport = Callable[[str, str, str, str, dict[str, object]], object]
 _ORIGIN = re.compile(r"https://[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::[0-9]{1,5})?")
+_MAX_CLOCK_SKEW = 2
 
 
 @dataclass(frozen=True)
@@ -164,8 +165,8 @@ class CentralReadClient:
         if (
             lease is None
             or now is None
-            or not math.floor(start) <= lease.issued_at <= now
-            or now >= min(lease.expires_at, lease.identity_expires_at)
+            or not math.floor(start - _MAX_CLOCK_SKEW) <= lease.issued_at <= now + _MAX_CLOCK_SKEW
+            or now + _MAX_CLOCK_SKEW >= min(lease.expires_at, lease.identity_expires_at)
             or (lease.installation, lease.generation, lease.policy_epoch)
             != (scope.installation, scope.generation, scope.policy_epoch)
             or lease.revision < self._revision
@@ -177,7 +178,10 @@ class CentralReadClient:
             return ReadResult(Outcome.REFUSED)
         self._remember(scope, reply, lease, now)
         delivered = self._wall_time()
-        if delivered is None or delivered >= min(lease.expires_at, lease.identity_expires_at):
+        if delivered is None or delivered + _MAX_CLOCK_SKEW >= min(
+            lease.expires_at,
+            lease.identity_expires_at,
+        ):
             return self._refuse(scope, request)
         return ReadResult(Outcome.OK, reply.value)
 
@@ -187,13 +191,13 @@ class CentralReadClient:
             or self._backup_blocked
             or not scope.offline_seconds
             or lease.offline_until is None
-            or now >= lease.offline_until
+            or now + _MAX_CLOCK_SKEW >= lease.offline_until
         ):
             return
         elapsed = self._elapsed_time()
         if elapsed is None:
             return
-        ttl = min(scope.offline_seconds, lease.offline_until - now)
+        ttl = min(scope.offline_seconds, lease.offline_until - _MAX_CLOCK_SKEW - now)
         try:
             self._backup.replace(
                 scope.cache_scope,
