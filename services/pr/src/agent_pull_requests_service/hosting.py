@@ -12,12 +12,12 @@ import time
 import uuid
 from pathlib import Path
 from types import FrameType
-from typing import Any, Callable, TypedDict, TypeVar
+from typing import Any, TypedDict
 
 from agent_pull_requests.watch_service import WatchService
 from agent_pull_requests.watch_replay_store import ReplayStore
 from agent_pull_requests.workspace_operations import WorkspaceOperations
-from agent_procutil.daemon_instances import daemon_entrypoint as _daemon_entrypoint
+from agent_procutil.daemon_instances import daemon_entrypoint
 from fleet_manager.credential_references import load_service_credentials
 from fleet_manager.gateway_service_handler import RequestDisconnected
 
@@ -26,10 +26,6 @@ from .local_config import LocalHostConfig
 from .readiness import ready as ready
 
 ServiceConfig = HostConfig | LocalHostConfig
-
-_Entry = TypeVar("_Entry", bound=Callable[..., object])
-daemon_entrypoint: Callable[..., Callable[[_Entry], _Entry]] = _daemon_entrypoint
-
 
 class _NativeReadSelection(TypedDict, total=False):
     native_read_concurrency: int
