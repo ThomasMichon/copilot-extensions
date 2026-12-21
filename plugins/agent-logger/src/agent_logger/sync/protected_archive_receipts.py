@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import sys
 import tarfile
 import zipfile
 import zlib
@@ -56,16 +57,17 @@ def _regular_file_tuple(path: Path) -> tuple[int, int] | None:
 def _atomic_replace_regular(src: Path, dst: Path) -> None:
     """Atomically replace *dst* with *src* without unlinking an incumbent first.
 
-    Clears a read-only bit on an existing regular *dst* (needed for Windows
-    ``os.replace`` over read-only synced files) while preserving the incumbent
-    intact if replacement fails.
+    On Windows, clears a read-only bit on a single-link regular *dst* (needed
+    for ``os.replace`` over read-only synced files) without altering external
+    hard-linked copies, while preserving the incumbent intact if replacement
+    fails.
     """
     dst_io = _fs._windows_extended_path(dst)
     if os.path.lexists(dst_io):
         info = _fs._lstat(dst)
         if is_link_or_reparse(dst, info.st_mode) or not stat.S_ISREG(info.st_mode):
             raise ProtectedArchiveError(f"refusing to replace non-regular destination: {dst}")
-        if not (info.st_mode & stat.S_IWUSR):
+        if sys.platform == "win32" and info.st_nlink == 1 and not (info.st_mode & stat.S_IWUSR):
             try:
                 os.chmod(dst_io, info.st_mode | stat.S_IWUSR)
             except OSError:

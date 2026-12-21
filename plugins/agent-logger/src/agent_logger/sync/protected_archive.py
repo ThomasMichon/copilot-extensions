@@ -332,7 +332,7 @@ def _archive_protected_session_with_snapshot(
     *,
     codec: str,
     protection: _protection.ProtectionSettings,
-) -> tuple[SessionRef, SourceSnapshot]:
+) -> tuple[SessionRef, SourceSnapshot, tuple[int, int, int, int, int]]:
     """Build and verify a protected archive in isolation, then promote atomically."""
     if not protection.essential_only:
         raise ProtectedArchiveError(
@@ -444,12 +444,22 @@ def _archive_protected_session_with_snapshot(
                         # so old unredacted metadata can never be certified.
                         _fs._unlink_replace_target(dst_sidecar)
 
+                archive_info = _fs._lstat(final_archive)
+                if _stat_identity(archive_info) != promoted_identities[final_archive.name]:
+                    raise ProtectedArchiveError(
+                        f"promoted archive replaced before verification for {session_id}"
+                    )
+                archive_rev = _stat_revision(archive_info)
                 ref = SessionRef(
                     id=session_id, kind="archive", path=final_archive, store=admitted,
                 )
                 if not sessions.verify_archive(ref, member_filter=protection.member_included):
                     raise ProtectedArchiveError(
                         f"protected archive verification failed for {session_id}"
+                    )
+                if _stat_revision(_fs._lstat(final_archive)) != archive_rev:
+                    raise ProtectedArchiveError(
+                        f"promoted archive changed during verification for {session_id}"
                     )
                 write_archive_receipt(
                     admitted,
@@ -459,6 +469,10 @@ def _archive_protected_session_with_snapshot(
                     include_siblings=siblings,
                     expected_identities=promoted_identities,
                 )
+                if _stat_revision(_fs._lstat(final_archive)) != archive_rev:
+                    raise ProtectedArchiveError(
+                        f"promoted archive changed during receipt write for {session_id}"
+                    )
             except BaseException:
                 if not existed_before:
                     final_archive.unlink(missing_ok=True)
@@ -468,7 +482,7 @@ def _archive_protected_session_with_snapshot(
                     forget_archive_receipt(admitted, session_id)
                 raise
 
-    return ref, before_snapshot
+    return ref, before_snapshot, archive_rev
 
 
 def archive_protected_session(
@@ -483,7 +497,7 @@ def archive_protected_session(
     Leaves *session_dir* untouched; callers reclaim only after revalidating
     that the live source has not changed.
     """
-    ref, _snapshot = _archive_protected_session_with_snapshot(
+    ref, _snapshot, _archive_rev = _archive_protected_session_with_snapshot(
         session_dir, store, codec=codec, protection=protection,
     )
     return ref
@@ -525,13 +539,16 @@ def archive_and_reclaim_protected_session(
                 ):
                     return existing_ref, False
 
-    ref, before_snapshot = _archive_protected_session_with_snapshot(
+    ref, before_snapshot, archive_rev = _archive_protected_session_with_snapshot(
         session_dir, store, codec=codec, protection=protection,
     )
     if not can_reclaim:
         return ref, False
     try:
-        archive_rev = _stat_revision(_fs._lstat(ref.path))
+        if _stat_revision(_fs._lstat(ref.path)) != archive_rev:
+            raise ProtectedArchiveError(
+                f"verified archive changed before reclamation; retaining live directory for {ref.id}"
+            )
     except OSError as exc:
         raise ProtectedArchiveError(
             f"verified archive unavailable before reclamation for {ref.id}: {exc}"
@@ -607,6 +624,52 @@ def reconcile_protected_hub(
             protected_publication.forget_receipt(receipts, sid)
             removed_ids.add(sid)
     return len(removed_ids)
+
+
+def _sidecars_match_digests(
+    archive_root: Path,
+    session_id: str,
+    present_sidecars: set[str],
+    source_revisions: dict[str, tuple[int, int, int, int, int]],
+    src_digests: dict[str, ArchiveMemberDigest],
+) -> bool:
+    """Verify every supplied sidecar matches its archived member's size and digest."""
+    for member in present_sidecars:
+        expected_digest = src_digests.get(member)
+        if expected_digest is None:
+            return False
+        sidecar = archive_root / f"{session_id}.{member}"
+        expected_rev = source_revisions.get(sidecar.name)
+        if expected_rev is None:
+            return False
+        hasher = hashlib.sha256()
+        size = 0
+        try:
+            with open_regular_no_follow(sidecar) as source:
+                before = os.fstat(source.fileno())
+                if (
+                    not stat.S_ISREG(before.st_mode)
+                    or _stat_identity(before) != expected_rev[:4]
+                    or before.st_size != expected_digest.size
+                ):
+                    return False
+                remaining = before.st_size
+                while remaining > 0:
+                    chunk = source.read(min(_COPY_CHUNK, remaining))
+                    if not chunk:
+                        return False
+                    hasher.update(chunk)
+                    size += len(chunk)
+                    remaining -= len(chunk)
+                if _stat_revision(os.fstat(source.fileno())) != _stat_revision(before):
+                    return False
+            if _stat_revision(_fs._lstat(sidecar)) != expected_rev:
+                return False
+        except OSError:
+            return False
+        if size != expected_digest.size or hasher.hexdigest() != expected_digest.sha256:
+            return False
+    return True
 
 
 def _stage_bound_copy(
@@ -744,6 +807,11 @@ def push_protected_archives(
             return PushResult(
                 ok=False, detail=f"source archive artifacts changed during verification for {sid}",
             )
+        if not _sidecars_match_digests(
+            archive_root, sid, present_sidecars, source_revisions, src_digests,
+        ):
+            skipped += 1
+            continue
 
         # Verify destination sibling codec compatibility BEFORE modifying any
         # incumbent archive or sidecar on dest, preserving incumbents on divergence.

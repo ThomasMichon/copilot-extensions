@@ -2390,3 +2390,165 @@ def test_linux_reclamation_preserves_permissions_on_external_hard_link(tmp_path:
     assert result == (False, True)
     assert _stat.S_IMODE(external.stat().st_mode) == 0o640
 
+
+def test_local_reclamation_rejects_archive_replaced_between_builder_return_and_reclaim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not _reclaim_supported(tmp_path):
+        pytest.skip("exclusive reclamation unsupported on this filesystem")
+    cfg, src, _dest = _make_cfg(tmp_path, codec="zip", redact=False)
+    live = _write_rotated_session(
+        src / "session-state", "post-build-swap", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    older_live = _write_rotated_session(
+        tmp_path / "older" / "session-state",
+        "post-build-swap",
+        updated=NOW - timedelta(days=80),
+        cwd="C:/repo/older",
+    )
+    older_arc = tmp_path / "older.zip"
+    sessions.get_codec("zip").archive_dir(older_live, older_arc)
+
+    real_builder = protected_archive._archive_protected_session_with_snapshot
+    swapped = False
+
+    def _swap_after_builder(
+        session_dir: Path,
+        store: Path,
+        *,
+        codec: str,
+        protection: protection.ProtectionSettings,
+    ) -> tuple[sessions.SessionRef, protected_archive.SourceSnapshot, tuple[int, int, int, int, int]]:
+        nonlocal swapped
+        ref, snap, arc_rev = real_builder(session_dir, store, codec=codec, protection=protection)
+        if not swapped:
+            swapped = True
+            os.replace(older_arc, ref.path)
+        return ref, snap, arc_rev
+
+    monkeypatch.setattr(protected_archive, "_archive_protected_session_with_snapshot", _swap_after_builder)
+    with pytest.raises(protected_archive.ProtectedArchiveError, match="verified archive changed"):
+        compact_mod.compact_session(
+            sessions.SessionRef("post-build-swap", "live", live),
+            cfg.compact_archive_root,
+            codec="zip",
+            reclaim=True,
+            protection=cfg.sync_protection,
+        )
+    assert swapped and live.is_dir()
+
+
+def test_push_unreceipted_archive_without_redaction_rejects_stale_or_orphan_sidecars(
+    tmp_path: Path,
+) -> None:
+    cfg, src, dest = _make_cfg(tmp_path, codec="zip", redact=False)
+    settings = cfg.sync_protection
+    sess = _write_rotated_session(
+        src / "session-state", "stale-unrec", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    protected_archive.archive_protected_session(
+        sess, cfg.compact_archive_root, codec="zip", protection=settings,
+    )
+    protected_archive.forget_archive_receipt(cfg.compact_archive_root, "stale-unrec")
+
+    # 1. Stale workspace.yaml sidecar whose bytes diverge from archived workspace.yaml.
+    sc = cfg.compact_archive_root / "stale-unrec.workspace.yaml"
+    original_sc = sc.read_bytes()
+    sc.write_text("id: stale-unrec\nsummary: stale-wrong-metadata\n", encoding="utf-8")
+
+    target = LocalTarget({"path": str(dest)})
+    target.protection = settings
+    res = target.push_archives(cfg.compact_archive_root, "box")
+    assert res.ok and res.file_count == 0
+    assert not (dest / "box" / "archived" / "stale-unrec.zip").exists()
+    assert not (dest / "box" / "archived" / protection.RECEIPT_DIR / "stale-unrec.json").exists()
+
+    # 2. Restore exact workspace.yaml, but add an orphan review-annotations.json sidecar
+    # that is not present inside the archive.
+    sc.write_bytes(original_sc)
+    orphan = cfg.compact_archive_root / "stale-unrec.review-annotations.json"
+    orphan.write_text('{"orphan": true}\n', encoding="utf-8")
+    res2 = target.push_archives(cfg.compact_archive_root, "box")
+    assert res2.ok and res2.file_count == 0
+    assert not (dest / "box" / "archived" / "stale-unrec.zip").exists()
+
+    # 3. Once the orphan sidecar is removed, the matching unreceipted archive pushes cleanly.
+    orphan.unlink()
+    res3 = target.push_archives(cfg.compact_archive_root, "box")
+    assert res3.ok and res3.file_count >= 1
+    assert (dest / "box" / "archived" / "stale-unrec.zip").is_file()
+
+
+def test_atomic_replace_regular_preserves_readonly_on_external_hard_link(
+    tmp_path: Path,
+) -> None:
+    import stat as _stat
+    import sys as _sys
+
+    from agent_logger.sync.protected_archive_receipts import _atomic_replace_regular
+
+    dst = tmp_path / "receipt.json"
+    src = tmp_path / "receipt.tmp"
+    external = tmp_path / "external-copy.json"
+    dst.write_text('{"v": 1}\n', encoding="utf-8")
+    src.write_text('{"v": 2}\n', encoding="utf-8")
+    os.link(dst, external)
+    os.chmod(dst, 0o444)
+    try:
+        if _sys.platform == "win32":
+            with pytest.raises(OSError):
+                _atomic_replace_regular(src, dst)
+        else:
+            _atomic_replace_regular(src, dst)
+            assert dst.read_text(encoding="utf-8") == '{"v": 2}\n'
+        assert not (external.stat().st_mode & _stat.S_IWUSR)
+        if _sys.platform != "win32":
+            assert _stat.S_IMODE(external.stat().st_mode) == 0o444
+    finally:
+        for p in (external, dst):
+            if p.exists():
+                os.chmod(p, 0o644)
+
+
+def test_full_reclamation_preserves_readonly_on_external_hard_links(
+    tmp_path: Path,
+) -> None:
+    import stat as _stat
+    import sys as _sys
+
+    if not _reclaim_supported(tmp_path):
+        pytest.skip("exclusive reclamation unsupported on this filesystem")
+    cfg, src, _dest = _make_cfg(tmp_path, codec="zip", redact=False)
+    live = _write_rotated_session(
+        src / "session-state", "ro-hlink", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    extra = live / "files" / "shared.txt"
+    extra.parent.mkdir(parents=True, exist_ok=True)
+    extra.write_text("non-essential shared\n", encoding="utf-8")
+
+    ext_essential = tmp_path / "ext-events.jsonl"
+    ext_nonessential = tmp_path / "ext-shared.txt"
+    os.link(live / "events.jsonl", ext_essential)
+    os.link(extra, ext_nonessential)
+    os.chmod(live / "events.jsonl", 0o444)
+    os.chmod(extra, 0o444)
+    try:
+        with pytest.raises(protected_archive.ProtectedArchiveError):
+            compact_mod.compact_session(
+                sessions.SessionRef("ro-hlink", "live", live),
+                cfg.compact_archive_root,
+                codec="zip",
+                reclaim=True,
+                protection=cfg.sync_protection,
+            )
+        assert not (ext_essential.stat().st_mode & _stat.S_IWUSR)
+        assert not (ext_nonessential.stat().st_mode & _stat.S_IWUSR)
+        if _sys.platform != "win32":
+            assert _stat.S_IMODE(ext_essential.stat().st_mode) == 0o444
+            assert _stat.S_IMODE(ext_nonessential.stat().st_mode) == 0o444
+    finally:
+        for p in (ext_essential, ext_nonessential, live / "events.jsonl", extra):
+            if p.exists():
+                os.chmod(p, 0o644)
+
+

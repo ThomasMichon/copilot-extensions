@@ -381,6 +381,8 @@ def _prepare_removable_and_track_snapshot(
             return rel_member is None
         if is_link_or_reparse(path, before.st_mode):
             return rel_member is None
+        if stat.S_ISREG(before.st_mode) and before.st_nlink != 1:
+            return True
         add = stat.S_IWUSR | stat.S_IRUSR | (stat.S_IXUSR if stat.S_ISDIR(before.st_mode) else 0)
         if (before.st_mode | add) == before.st_mode:
             return True
@@ -564,9 +566,7 @@ def _commit_staged_posix_with_leases(
     Returns ``None`` when leases or signal handling are unavailable on this
     thread/filesystem.
     """
-    if sys.platform != "linux":
-        return None
-    if threading.current_thread() is not threading.main_thread():
+    if sys.platform != "linux" or threading.current_thread() is not threading.main_thread():
         return None
     import fcntl
 
@@ -575,13 +575,7 @@ def _commit_staged_posix_with_leases(
     f_wrlck: int | None = getattr(fcntl, "F_WRLCK", None)
     f_unlck: int | None = getattr(fcntl, "F_UNLCK", None)
     sigio: int | None = getattr(signal, "SIGIO", None)
-    if (
-        f_setlease is None
-        or f_getlease is None
-        or f_wrlck is None
-        or f_unlck is None
-        or sigio is None
-    ):
+    if f_setlease is None or f_getlease is None or f_wrlck is None or f_unlck is None or sigio is None:
         return None
 
     lease_broken = False
