@@ -108,10 +108,11 @@ class _BoundedStreamForwarder:
     def _write_raw_fd(self, fd: int, chunk: bytes) -> None:
         view = memoryview(chunk)
         written = 0
+        selector_cls = getattr(selectors, "PollSelector", selectors.SelectSelector)
         while written < len(view) and not self._stop.is_set():
             if sys.platform != "win32":
                 try:
-                    with selectors.DefaultSelector() as selector:
+                    with selector_cls() as selector:
                         selector.register(fd, selectors.EVENT_WRITE)
                         ready = selector.select(timeout=0.1)
                 except (OSError, ValueError):

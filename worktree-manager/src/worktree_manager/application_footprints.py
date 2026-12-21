@@ -613,7 +613,7 @@ def install(
 
             run_phase(
                 applications, "stage" if staging else "activate", prepare,
-                stream_output=bool(live_fds),
+                streamed_streams=tuple(live_fds),
             )
 
 

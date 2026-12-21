@@ -480,3 +480,33 @@ def test_subprocess_driver_exits_124_cleanly_with_unread_full_stderr_pipe() -> N
             proc.stdout.close()
         if proc.stderr is not None:
             proc.stderr.close()
+
+
+def test_regular_file_output_redirection_preserves_progress_and_diagnostics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Redirecting stdout/stderr to regular files (e.g. >bootstrap.log 2>&1 on
+    Linux where epoll rejects regular files) must preserve all progress and
+    failure diagnostics."""
+    out_file = tmp_path / "stdout.log"
+    err_file = tmp_path / "stderr.log"
+    with out_file.open("w", encoding="utf-8") as out_fh, err_file.open("w", encoding="utf-8") as err_fh:
+        monkeypatch.setattr(sys, "stdout", out_fh)
+        monkeypatch.setattr(sys, "stderr", err_fh)
+        with pytest.raises(subprocess.CalledProcessError) as caught:
+            driver.run(
+                sys.executable, "-I", "-B", "-c",
+                "import sys; print('file-progress-line', flush=True); "
+                "print('file-error-detail', file=sys.stderr, flush=True); raise SystemExit(9)",
+                stage="onboarding",
+                idle_timeout=5.0,
+                wall_timeout=10.0,
+                poll_interval=0.05,
+            )
+    assert caught.value.returncode == 9
+    assert "file-progress-line" in out_file.read_text(encoding="utf-8")
+    err_text = err_file.read_text(encoding="utf-8")
+    assert "[bootstrap] stage: onboarding" in err_text
+    assert "file-error-detail" in err_text
+    assert "stage 'onboarding' failed with exit code 9" in err_text

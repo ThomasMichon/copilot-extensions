@@ -401,3 +401,45 @@ def test_run_owned_output_fds_relays_live_progress_before_setup_completion(
     assert elapsed >= 2.0
     for i in range(1, 6):
         assert f"setup-live-{i}" in captured
+
+
+@pytest.mark.parametrize(
+    ("relayed", "expect_out", "expect_err"),
+    [
+        (("stdout",), False, True),
+        (("stderr",), True, False),
+    ],
+)
+def test_run_phase_replays_only_non_relayed_stream(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    relayed: tuple[str, ...],
+    expect_out: bool,
+    expect_err: bool,
+) -> None:
+    """When only one stream has a live OS descriptor (e.g. stdout-only or
+    stderr-only), run_phase() suppresses only the relayed stream and still
+    replays captured output from the non-relayed stream."""
+    from worktree_manager.application_install_phase import run_phase
+
+    app = application_footprints.Application(
+        name="sample",
+        version="1.0.0",
+        source=tmp_path / "src",
+        root=tmp_path / "apps" / "sample",
+        environment="SAMPLE_ROOT",
+        declaration=b"{}",
+        dependencies=(),
+    )
+
+    def fail() -> subprocess.CompletedProcess[str]:
+        raise subprocess.CalledProcessError(
+            7, "setup", output="captured-stdout-line", stderr="captured-stderr-line",
+        )
+
+    with pytest.raises(subprocess.CalledProcessError):
+        run_phase((app,), "activate", lambda _: fail, streamed_streams=relayed)
+
+    captured = capsys.readouterr()
+    assert ("captured-stdout-line" in captured.out) is expect_out
+    assert ("captured-stderr-line" in captured.err) is expect_err
