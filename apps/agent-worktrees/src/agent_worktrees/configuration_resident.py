@@ -59,7 +59,9 @@ def discovery_fields(port: int) -> dict[str, Any]:
 
 
 def _read_discovery(root: Path) -> tuple[int, int, str, str] | None:
-    with (root / "status-monitor.lock").open(encoding="utf-8") as source:
+    from zdd.routing_persistence import open_reader
+
+    with open_reader(root / "status-monitor.lock") as source:
         raw = source.read(FRAME_BYTES + 1)
     if len(raw.encode("utf-8")) > FRAME_BYTES:
         return None
