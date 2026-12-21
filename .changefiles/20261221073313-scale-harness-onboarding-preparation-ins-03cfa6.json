@@ -1,0 +1,9 @@
+{
+  "comment": "Scale harness onboarding preparation/install budgets and emit phase progress",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

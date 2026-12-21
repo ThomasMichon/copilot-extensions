@@ -1,0 +1,233 @@
+"""Regression tests for streaming progress, stage timeouts, and cleanup in driver.py."""
+from __future__ import annotations
+
+import io
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+import driver
+
+
+def _pid_alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        SYNCHRONIZE = 0x00100000
+        handle = kernel32.OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, pid,
+        )
+        if not handle:
+            return False
+        try:
+            WAIT_TIMEOUT = 0x00000102
+            return bool(kernel32.WaitForSingleObject(handle, 0) == WAIT_TIMEOUT)
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _wait_pid_dead(pid: int, *, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid):
+            return True
+        time.sleep(0.05)
+    return not _pid_alive(pid)
+
+
+def test_productive_slow_child_streams_progress_live_and_completes_past_idle_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A productive child that reports progress faster than idle_timeout must stream
+    output live as it arrives and complete cleanly even when total duration exceeds
+    idle_timeout."""
+    arrivals: list[tuple[float, str]] = []
+
+    class RecordingStream(io.StringIO):
+        def write(self, text: str) -> int:
+            if text:
+                arrivals.append((time.monotonic(), text))
+            return super().write(text)
+
+    out_stream = RecordingStream()
+    err_stream = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out_stream)
+    monkeypatch.setattr(sys, "stderr", err_stream)
+
+    script = (
+        "import sys, time\n"
+        "for i in range(1, 5):\n"
+        "    print(f'step-{i}', flush=True)\n"
+        "    time.sleep(0.22)\n"
+        "print('done', flush=True)\n"
+    )
+    started = time.monotonic()
+    driver.run(
+        sys.executable, "-I", "-B", "-c", script,
+        stage="onboarding",
+        idle_timeout=0.55,
+        wall_timeout=5.0,
+        poll_interval=0.05,
+    )
+    finished = time.monotonic()
+
+    combined = out_stream.getvalue()
+    assert "step-1" in combined and "step-4" in combined and "done" in combined
+    assert "[bootstrap] stage: onboarding" in err_stream.getvalue()
+    # Total runtime (~0.88s) exceeded idle_timeout (0.55s), proving activity reset worked.
+    assert finished - started >= 0.7
+    # First progress line arrived well before the child exited (live streaming, not buffered).
+    first_step_time = next(ts for ts, chunk in arrivals if "step-1" in chunk)
+    assert finished - first_step_time >= 0.4
+
+
+def test_stalled_child_terminates_process_tree_and_names_stage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A child that stops producing output hits idle_timeout, terminates its entire
+    owned process tree (including grandchildren), and names the stalled stage."""
+    grandchild_pid_file = tmp_path / "grandchild.pid"
+    out_stream = io.StringIO()
+    err_stream = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out_stream)
+    monkeypatch.setattr(sys, "stderr", err_stream)
+
+    script = (
+        "import os, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)\n"
+        "gc = subprocess.Popen([sys.executable, '-I', '-B', '-c', 'import time; time.sleep(60)'], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
+        "creationflags=flags)\n"
+        "Path(sys.argv[1]).write_text(str(gc.pid), encoding='ascii')\n"
+        "print('started-before-stall', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    started = time.monotonic()
+    with pytest.raises(driver.BootstrapStageTimeout) as caught:
+        driver.run(
+            sys.executable, "-I", "-B", "-c", script, str(grandchild_pid_file),
+            stage="onboarding",
+            idle_timeout=0.45,
+            wall_timeout=10.0,
+            poll_interval=0.05,
+        )
+    elapsed = time.monotonic() - started
+
+    assert isinstance(caught.value, subprocess.TimeoutExpired)
+    assert caught.value.stage == "onboarding"
+    assert caught.value.reason == "stalled"
+    assert "onboarding" in str(caught.value)
+    assert "stalled" in str(caught.value)
+    assert "started-before-stall" in out_stream.getvalue()
+    assert "stage 'onboarding' stalled" in err_stream.getvalue()
+    assert elapsed < 5.0
+    if grandchild_pid_file.is_file():
+        gc_pid = int(grandchild_pid_file.read_text(encoding="ascii").strip())
+        assert _wait_pid_dead(gc_pid, timeout=5.0), f"grandchild {gc_pid} survived timeout cleanup"
+
+
+def test_wall_clock_ceiling_terminates_chatty_runaway_child_and_names_stage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A child that keeps emitting output indefinitely is still bounded by wall_timeout."""
+    out_stream = io.StringIO()
+    err_stream = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out_stream)
+    monkeypatch.setattr(sys, "stderr", err_stream)
+
+    script = (
+        "import time\n"
+        "i = 0\n"
+        "while True:\n"
+        "    i += 1\n"
+        "    print(f'tick-{i}', flush=True)\n"
+        "    time.sleep(0.05)\n"
+    )
+    started = time.monotonic()
+    with pytest.raises(driver.BootstrapStageTimeout) as caught:
+        driver.run(
+            sys.executable, "-I", "-B", "-c", script,
+            stage="onboarding",
+            idle_timeout=5.0,
+            wall_timeout=0.5,
+            poll_interval=0.05,
+        )
+    elapsed = time.monotonic() - started
+
+    assert caught.value.stage == "onboarding"
+    assert caught.value.reason == "wall-clock"
+    assert "onboarding" in str(caught.value)
+    assert "wall-clock" in str(caught.value)
+    assert "tick-1" in out_stream.getvalue()
+    assert "stage 'onboarding' exceeded" in err_stream.getvalue()
+    assert elapsed < 4.0
+
+
+def test_failing_child_preserves_exact_exit_code_and_streams_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failing child preserves its exact non-zero exit code and streamed output."""
+    out_stream = io.StringIO()
+    err_stream = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out_stream)
+    monkeypatch.setattr(sys, "stderr", err_stream)
+
+    script = (
+        "import sys\n"
+        "print('partial-progress', flush=True)\n"
+        "print('fatal-detail', file=sys.stderr, flush=True)\n"
+        "raise SystemExit(17)\n"
+    )
+    with pytest.raises(subprocess.CalledProcessError) as caught:
+        driver.run(
+            sys.executable, "-I", "-B", "-c", script,
+            stage="onboarding",
+            idle_timeout=5.0,
+            wall_timeout=10.0,
+            poll_interval=0.05,
+        )
+    assert caught.value.returncode == 17
+    assert "partial-progress" in out_stream.getvalue()
+    assert "fatal-detail" in err_stream.getvalue()
+    assert "stage 'onboarding' failed with exit code 17" in err_stream.getvalue()
+
+
+def test_driver_main_configures_distinct_stage_and_onboarding_budgets(tmp_path: Path) -> None:
+    """driver.main() passes distinct stage labels and uses the extended onboarding
+    wall-clock budget (7200s) with bounded idle stall detection (1800s)."""
+    root = tmp_path / "root"
+    root.mkdir()
+    calls: list[tuple[tuple[str, ...], dict[str, Any]]] = []
+
+    def fake_run(*args: str, **kwargs: Any) -> None:
+        calls.append((args, kwargs))
+
+    argv = ["driver", "--root", str(root), "--srcroot", str(tmp_path)]
+    with patch("sys.argv", argv), \
+            patch("shutil.which", return_value="/usr/bin/uv"), \
+            patch.object(driver, "run", side_effect=fake_run):
+        driver.main()
+
+    assert [kwargs["stage"] for _, kwargs in calls] == [
+        "tooling-venv", "tooling-install", "onboarding",
+    ]
+    onboarding_kwargs = calls[-1][1]
+    assert onboarding_kwargs["idle_timeout"] == driver.ONBOARDING_IDLE_TIMEOUT_S == 1800.0
+    assert onboarding_kwargs["wall_timeout"] == driver.ONBOARDING_WALL_TIMEOUT_S == 7200.0

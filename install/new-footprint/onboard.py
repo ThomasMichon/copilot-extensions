@@ -140,7 +140,7 @@ def main() -> None:
         default, anchors = registered_suite.registrations(root)
         drive = os.environ.get("OneDrive")
         selections = selected_companions(root, default, anchors, args.knowledge_repo, Path(drive) if drive else None)
-    deadline = time.monotonic() + 1200
+    deadline = time.monotonic() + 1800
     override = promoted_footprint.resolve_promoted_footprint_override(
         explicit=args.promoted_footprint, root=root, deadline=deadline,
     )
@@ -222,6 +222,7 @@ def main() -> None:
         raise ValueError("uv is required")
     with ExitStack() as lease_stack:
         leased_local_folder: Path | None = None
+        print("[onboarding] preparing worktree-manager release...", flush=True)
         if local_promoted_folder is not None:
             leased_local_folder, _leased_manifest = lease_stack.enter_context(
                 bootstrap_manager_release.lease_local_generation(
@@ -245,6 +246,7 @@ def main() -> None:
         env = {k: v for k, v in os.environ.items()
                if k.upper() not in {"GH_TOKEN", "GITHUB_TOKEN", "ARTIFACT_VERIFY_TOKEN"}}
         env.update(UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never")
+        print("[onboarding] syncing incoming worktree-manager executor...", flush=True)
         subprocess.run([uv, "sync", "--project", str(executor), "--locked", "--no-dev", "--no-build",
                         "--no-editable", "--python", sys.executable], env=env, check=True, timeout=180)
         python = executor / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
@@ -256,6 +258,7 @@ def main() -> None:
                    str(footprint), "--apps-root", str(root / "apps"), "--apply"]
         if args.stage or anchor is not None:
             command.append("--stage")
+        print("[onboarding] installing worktree-manager application...", flush=True)
         subprocess.run(command, env=env, check=True, timeout=1800)
         if anchor is not None:
             (app,) = json.loads((footprint / "footprint.json").read_bytes())["apps"]
@@ -277,8 +280,9 @@ def main() -> None:
                 handoff.append("--stage")
             # The installed preparer still needs release discovery and governed
             # dependency acquisition. Offline mode applies to closed-wheel setup.
+            print("[onboarding] handing off suite onboarding to installed worktree-manager...", flush=True)
             with phase(root, "manager-handoff"):
-                subprocess.run(handoff, executable=str(interpreter), check=True, timeout=1800)
+                subprocess.run(handoff, executable=str(interpreter), check=True, timeout=7200)
 
 
 if __name__ == "__main__":
