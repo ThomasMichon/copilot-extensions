@@ -6,8 +6,7 @@ Subcommands:
   gateway-profile Emit named peer routes through an existing Gateway SSH alias.
   explore        Introspect a reachable SSH target (repos, runtimes, agents).
   mesh-status    Render the calling repo's SSH machine mesh from machines.yaml.
-  refresh-mesh   Re-discover live tunnel ids, re-emit the profile, and verify
-                 reachability to every machines.yaml dtssh alias.
+  refresh-mesh   Refresh legacy dtssh or an explicitly supplied direct registry.
   setup          Plan/apply the local machine's SSH driver setup (ssh.driver).
   status         Report the local machine's SSH driver status (read-only).
   verify         Probe machine-name SSH reachability using the active profile.
@@ -299,6 +298,13 @@ def _cmd_mesh_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_refresh_mesh(args: argparse.Namespace) -> int:
+    if args.direct_registry is not None:
+        from .direct_refresh import run
+
+        return run(args)
+    if args.apply or args.ssh_config is not None:
+        print("[FAIL] --apply and --ssh-config require --direct-registry", file=sys.stderr)
+        return 2
     result = mesh_refresh_mod.refresh_mesh(
         machines_yaml=args.path,
         config_d=args.config_d,
@@ -507,14 +513,24 @@ def build_parser() -> argparse.ArgumentParser:
 
     refresh_mesh = sub.add_parser(
         "refresh-mesh",
-        help="Re-discover live dtssh tunnel ids, re-emit the managed SSH profile, "
-        "and verify reachability to every machines.yaml dtssh alias.",
+        help="Refresh discovered dtssh routes or preview an explicit direct registry.",
     )
-    refresh_mesh.add_argument(
+    mesh_source = refresh_mesh.add_mutually_exclusive_group()
+    mesh_source.add_argument(
         "--path",
         type=Path,
         default=None,
         help="Path to a machines.yaml (default: resolve from the current repo).",
+    )
+    mesh_source.add_argument(
+        "--direct-registry", type=Path,
+        help="Durable normalized direct registry for the current client; preview by default.",
+    )
+    refresh_mesh.add_argument(
+        "--apply", action="store_true", help="Publish the selected direct client fragment.",
+    )
+    refresh_mesh.add_argument(
+        "--ssh-config", type=Path, help="Override the root SSH config for direct publication.",
     )
     refresh_mesh.add_argument(
         "--config-d", type=Path, default=None, help="Override ~/.ssh/config.d."

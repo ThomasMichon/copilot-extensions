@@ -1,0 +1,9 @@
+{
+  "comment": "Refresh an explicit normalized direct SSH registry with a read-only preview and ownership-preserving publication.",
+  "changes": [
+    {
+      "plugin": "agent-ssh",
+      "type": "patch"
+    }
+  ]
+}

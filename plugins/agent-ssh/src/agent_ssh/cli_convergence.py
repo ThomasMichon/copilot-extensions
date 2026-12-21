@@ -260,6 +260,13 @@ def maybe_handle_dry_run(args: argparse.Namespace) -> int | None:
         return 0
 
     if cmd == "refresh-mesh":
+        if args.direct_registry is not None:
+            from .direct_refresh import run
+
+            return run(args)
+        if args.ssh_config is not None:
+            print("[FAIL] --ssh-config requires --direct-registry", file=sys.stderr)
+            return 2
         from . import mesh as mesh_mod
 
         src_path = args.path if args.path is not None else mesh_mod.find_machines_file()
