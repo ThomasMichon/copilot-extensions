@@ -8,6 +8,7 @@ import os
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from pathlib import Path
+import re
 import secrets
 import sys
 import subprocess
@@ -75,10 +76,37 @@ def ensure_preparation(
         interpreters = retained / ".python"
         interpreters.mkdir(parents=True, exist_ok=True)
         environment["UV_PYTHON_INSTALL_DIR"] = str(interpreters.resolve())
+        if name == "agent-vault" and sys.platform == "linux":
+            prepare_vault_test_python(
+                uv, runner.REPO, environment, deadline=deadline, limits=limits, sandbox=Path(private),
+            )
         return cast(Path, runner._prepare_venv(
             name, uv, reinstall=reinstall, environment=environment,
             deadline=deadline, limits=limits, sandbox=Path(private),
         ))
+
+
+def prepare_vault_test_python(
+    uv: str, repository: Path, environment: dict[str, str], *,
+    deadline: float, limits: Limits, sandbox: Path,
+) -> None:
+    """Prepare the exact interpreter the native Vault bootstrap inspects offline."""
+    request_file = repository / "libs" / "installer-engine" / "installer-instance-python-version.txt"
+    request = request_file.read_text(encoding="utf-8").removesuffix("\n")
+    if not re.fullmatch(r"cpython@3\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", request):
+        raise ValueError("Vault tests require one exact stable CPython version")
+    env = {key: value for key, value in environment.items() if key != "UV_CONFIG_FILE"}
+    env["UV_NO_CONFIG"] = "1"
+    found = run_preparation_command(
+        [uv, "python", "find", "--no-project", "--system", "--managed-python",
+         "--no-python-downloads", request],
+        env=env, cwd=repository, deadline=deadline, limits=limits, sandbox=sandbox, check=False,
+    )
+    if found.returncode != 0:
+        run_preparation_command(
+            [uv, "python", "install", "--no-bin", "--no-registry", request],
+            env=env, cwd=repository, deadline=deadline, limits=limits, sandbox=sandbox,
+        )
 
 
 def run_preparation_command(

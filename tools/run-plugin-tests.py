@@ -658,6 +658,8 @@ def run_plugin(
         tools_path = str(REPO / "tools")
         env["PYTHONPATH"] = tools_path
         env["COPILOT_EXTENSIONS_TEST_VENV_ROOT"] = str(_venv_root())
+        if name == "agent-vault" and sys.platform == "linux":
+            env["UV_PYTHON_INSTALL_DIR"] = str((_venv_root() / ".python").resolve())
         # Ambient profile state must never silently relax an ordinary run.
         env.pop(_CODESPACES_PROFILE_ENV, None)
         env.pop(_SSH_PROFILE_ENV, None)
