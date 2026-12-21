@@ -11,7 +11,9 @@ import pytest
 from worktree_manager import terminal_bridge
 
 
-@pytest.mark.parametrize("case", ["ready", "missing", "foreign-cell", "invalid-selector"])
+@pytest.mark.parametrize(
+    "case", ["ready", "missing", "foreign-cell", "invalid-selector", "missing-slot", "indirect-versions"],
+)
 def test_terminal_monitor_resolves_selected_shared_app_without_migration_map(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
 ) -> None:
@@ -40,4 +42,14 @@ def test_terminal_monitor_resolves_selected_shared_app_without_migration_map(
     )
     if case == "foreign-cell":
         monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(suite / "unproven-cell.json"))
+    if case == "missing-slot":
+        (app / "current-version").write_text("1.2.4", encoding="utf-8")
+    if case == "indirect-versions":
+        from worktree_manager import _dual_layout_fs
+
+        ordinary_probe = _dual_layout_fs.is_link_or_reparse_point
+        monkeypatch.setattr(
+            _dual_layout_fs, "is_link_or_reparse_point",
+            lambda path: path == app / "versions" or ordinary_probe(path),
+        )
     assert terminal_bridge._default_runtime_home() == (app if case == "ready" else None)

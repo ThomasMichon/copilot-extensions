@@ -549,10 +549,15 @@ def resolve_installed_plugin_slot(
                 check_ordinary_path(app / "deploy-manifest.json", root=suite)
                 if _validated_legacy_root(app, plugin_id) is None:
                     return None
-                slot = _select_complete_slot(app)
-                if slot is not None:
-                    check_ordinary_path(slot, root=app)
-                return slot
+                marker = app / "current-version"
+                check_ordinary_path(marker, root=app)
+                version = marker.read_text(encoding="utf-8").strip()
+                if not re.fullmatch(r"[0-9][A-Za-z0-9._+-]*", version):
+                    return None
+                slot = app / "versions" / version
+                complete = slot / ".install-complete.json"
+                check_ordinary_path(complete, root=app)
+                return slot if complete.is_file() and _slot_python(slot) is not None else None
         except (OSError, ValueError):
             return None
     if _validated_legacy_root(legacy_root, plugin_id) is not None:
