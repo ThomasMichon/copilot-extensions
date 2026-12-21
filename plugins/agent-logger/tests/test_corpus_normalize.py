@@ -450,12 +450,13 @@ def test_audit_and_normalize_dry_run_apply_and_idempotency(tmp_path: Path) -> No
         )
     _set_tree_age(s_div, age_hours=72)
 
-    # 3. Missing archive sidecars (valid single canonical archive)
+    # 3. Missing archive sidecars (valid single canonical archive, settled)
     stage = tmp_path / "_stage"
     s_sc = _make_live_session(
         stage, "sess-missing-sc", _sample_events("sess-missing-sc"), origin={"machine": "host-a"}
     )
     sessions.archive_session(s_sc, arc, codec="targz")
+    _set_tree_age(arc / "sess-missing-sc.tar.gz", age_hours=72)
     (arc / "sess-missing-sc.workspace.yaml").unlink()
     (arc / "sess-missing-sc.origin.json").unlink()
 
@@ -545,8 +546,8 @@ def test_audit_and_normalize_dry_run_apply_and_idempotency(tmp_path: Path) -> No
         assert dry["outcome_counts"] == {"planned": 4}
     else:
         assert dry["outcome_counts"] == {
-            "planned": 2,
-            "would_skip_platform_unsupported": 2,
+            "planned": 1,
+            "would_skip_platform_unsupported": 3,
         }
     assert not (corpus / ".corpus-normalize-journal.jsonl").exists()
 
@@ -557,8 +558,8 @@ def test_audit_and_normalize_dry_run_apply_and_idempotency(tmp_path: Path) -> No
         assert applied["outcome_counts"] == {"applied": 4}
     else:
         assert applied["outcome_counts"] == {
-            "applied": 2,
-            "skipped_permissions_not_preservable": 2,
+            "applied": 1,
+            "skipped_permissions_not_preservable": 3,
         }
     assert not s_same.exists()
     assert s_div.exists()
@@ -570,23 +571,26 @@ def test_audit_and_normalize_dry_run_apply_and_idempotency(tmp_path: Path) -> No
     assert orphan_rev.exists()
     assert hk.exists()
     assert ev_only.exists()
-    assert (arc / "sess-missing-sc.workspace.yaml").is_file()
-    assert (arc / "sess-missing-sc.origin.json").is_file()
-    # Repacked archives don't extract sidecars until a separate extract_missing_sidecars pass
-    assert not (arc / "sess-wrap-zip.workspace.yaml").exists()
-
     if platform_supports_acl_preservation():
+        assert (arc / "sess-missing-sc.workspace.yaml").is_file()
+        assert (arc / "sess-missing-sc.origin.json").is_file()
+        # Repacked archives don't extract sidecars until a separate pass
+        assert not (arc / "sess-wrap-zip.workspace.yaml").exists()
+
         # Apply pass 2 extracts missing sidecars for the newly canonical archives
+        _set_tree_age(arc / "sess-wrap-zip.zip", age_hours=72)
+        _set_tree_age(arc / "sess-wrap-tar.tar.gz", age_hours=72)
         pass2 = normalize_corpus(corpus, apply=True, writers_quiesced=True)
         assert pass2["outcome_counts"] == {"applied": 2}
         assert (arc / "sess-wrap-zip.workspace.yaml").is_file()
         assert (arc / "sess-wrap-tar.workspace.yaml").is_file()
 
-        # Journal recorded durable schema-tagged intent + outcome pairs across both passes
+        # Journal recorded durable schema-tagged intent + outcome pairs with operation_id
         j_text = (corpus / ".corpus-normalize-journal.jsonl").read_text(encoding="utf-8")
         j_rows = [json.loads(line) for line in j_text.splitlines() if line.strip()]
         assert len(j_rows) == 12
         assert all(r["schema"] == "agent-logger.corpus-normalize-journal" for r in j_rows)
+        assert all(isinstance(r.get("operation_id"), str) and r["operation_id"] for r in j_rows)
         assert sum(1 for r in j_rows if r["phase"] == "intent") == 6
         assert sum(1 for r in j_rows if r["phase"] == "outcome" and r["outcome"] == "applied") == 6
 
@@ -686,8 +690,18 @@ def test_normalize_safety_rails_settle_locks_writers_races_and_journal(tmp_path:
     assert outcomes[("sess-recent", "retire_identical_live_overlap")] == "skipped_not_settled"
     assert outcomes[("sess-locked", "retire_identical_live_overlap")] == "skipped_not_settled"
     assert outcomes[("sess-race", "retire_identical_live_overlap")] == "skipped_source_changed"
-    assert outcomes[("sess-wrap-new", "repack_wrapped_archive")] == "skipped_not_settled"
-    assert outcomes[("sess-wrap-race", "repack_wrapped_archive")] == "skipped_source_changed"
+    if platform_supports_acl_preservation():
+        assert outcomes[("sess-wrap-new", "repack_wrapped_archive")] == "skipped_not_settled"
+        assert outcomes[("sess-wrap-race", "repack_wrapped_archive")] == "skipped_source_changed"
+    else:
+        assert (
+            outcomes[("sess-wrap-new", "repack_wrapped_archive")]
+            == "skipped_permissions_not_preservable"
+        )
+        assert (
+            outcomes[("sess-wrap-race", "repack_wrapped_archive")]
+            == "skipped_permissions_not_preservable"
+        )
 
     assert s_recent.exists()
     assert s_locked.exists()
@@ -725,6 +739,7 @@ def test_cli_corpus_audit_normalize_bad_args_and_corrupt_archive(
     arc = corpus / "host-cli" / "archived"
     s_ok = _make_live_session(stage, "sess-cli-ok", _sample_events("sess-cli-ok"))
     sessions.archive_session(s_ok, arc, codec="targz")
+    _set_tree_age(arc / "sess-cli-ok.tar.gz", age_hours=72)
     (arc / "sess-cli-ok.workspace.yaml").unlink()
 
     # Non-finite settle hours and empty --actions both exit 2
@@ -748,8 +763,11 @@ def test_cli_corpus_audit_normalize_bad_args_and_corrupt_archive(
     )
     assert rc_apply == 0
     apply_out = json.loads(capsys.readouterr().out)
-    assert apply_out["outcome_counts"] == {"applied": 1}
-    assert (arc / "sess-cli-ok.workspace.yaml").is_file()
+    if platform_supports_acl_preservation():
+        assert apply_out["outcome_counts"] == {"applied": 1}
+        assert (arc / "sess-cli-ok.workspace.yaml").is_file()
+    else:
+        assert apply_out["outcome_counts"] == {"skipped_permissions_not_preservable": 1}
 
     # Corrupt archive propagates to errors and exits 1 while still auditing healthy sessions
     (arc / "sess-corrupt.zip").write_bytes(b"not-a-zip")
@@ -1102,3 +1120,94 @@ def test_inplace_rewrite_audit_drift_nested_meta_and_duplicate_tar(tmp_path: Pat
             tf.addfile(info, io.BytesIO(data))
     with pytest.raises(ValueError, match="duplicate"):
         analyze_session(dup_tar)
+
+
+def test_wrapped_tar_with_sidecars_single_scan_and_pair_cache_hit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Wrapped TAR with BOTH sidecars present & usage-evidence-only accounting:
+    #    must resolve <id>/usage-evidence.json in ONE bounded scan (no double scan!).
+    arc_dir = tmp_path / "arc_wrap_ue"
+    ev_bare = (
+        json.dumps({"type": "session.start", "timestamp": "2026-12-12T10:00:00Z", "data": {}})
+        + "\n"
+    ).encode()
+    ue_bytes = json.dumps({
+        "records": [
+            {
+                "source": "session-store",
+                "values": {
+                    "model": "model-alpha",
+                    "input_tokens": 1200,
+                    "output_tokens": 300,
+                    "created_at": "2026-12-12T10:00:05Z",
+                },
+            }
+        ]
+    }).encode()
+    tar_p = arc_dir / "sess-wrap-ue.tar.gz"
+    _make_wrapped_targz(
+        tar_p,
+        "sess-wrap-ue",
+        {"events.jsonl": ev_bare, "usage-evidence.json": ue_bytes},
+    )
+    (arc_dir / "sess-wrap-ue.workspace.yaml").write_text("id: sess-wrap-ue\n", encoding="utf-8")
+    (arc_dir / "sess-wrap-ue.origin.json").write_text('{"machine": "host-u"}', encoding="utf-8")
+
+    targz_codec = sessions.get_codec("targz")
+    scan_calls = 0
+    orig_stage = targz_codec.stage_members_bounded
+
+    def _counting_stage(*args: Any, **kwargs: Any) -> Any:
+        nonlocal scan_calls
+        scan_calls += 1
+        return orig_stage(*args, **kwargs)
+
+    monkeypatch.setattr(targz_codec, "stage_members_bounded", _counting_stage)
+    doc = analyze_session(tar_p)
+    assert scan_calls == 1
+    assert doc["accounting_source"] == "usage-evidence"
+    assert doc["usage"]["totals"]["total_tokens"] == 1500
+
+    # 2. Second daily compile on unchanged mixed canonical/wrapped pair performs 0 digest scans!
+    corpus = tmp_path / "corpus_pair"
+    c_arc = corpus / "host-p" / "archived"
+    stage = tmp_path / "_stage_p"
+    s_p = _make_live_session(stage, "sess-pair-cache", _sample_events("sess-pair-cache"))
+    sessions.archive_session(s_p, c_arc, codec="targz")
+    _make_wrapped_zip(
+        c_arc / "sess-pair-cache.zip",
+        "sess-pair-cache",
+        {p.name: p.read_bytes() for p in s_p.iterdir() if p.is_file()},
+    )
+    out_dir = tmp_path / "analytics_pair"
+    first = compile_daily_analytics(out_dir=out_dir, corpus_root=corpus, machine="host-p")
+    assert first["errors"] == []
+    assert first["sessions_included"] == 1
+
+    digest_calls = 0
+    zip_codec = sessions.get_codec("zip")
+    orig_zip_digests = zip_codec.member_digests
+    orig_tar_digests = targz_codec.member_digests
+
+    def _count_zip(*args: Any, **kwargs: Any) -> Any:
+        nonlocal digest_calls
+        digest_calls += 1
+        return orig_zip_digests(*args, **kwargs)
+
+    def _count_tar(*args: Any, **kwargs: Any) -> Any:
+        nonlocal digest_calls
+        digest_calls += 1
+        return orig_tar_digests(*args, **kwargs)
+
+    monkeypatch.setattr(zip_codec, "member_digests", _count_zip)
+    monkeypatch.setattr(targz_codec, "member_digests", _count_tar)
+    second = compile_daily_analytics(out_dir=out_dir, corpus_root=corpus, machine="host-p")
+    assert second["errors"] == []
+    assert second["cache_hits"] == 1
+    assert digest_calls == 0
+
+    # 3. Oversized metadata sidecar (> 1 MiB) fails cleanly instead of unbounded read
+    (arc_dir / "sess-wrap-ue.workspace.yaml").write_bytes(b"a" * (1024 * 1024 + 16))
+    with pytest.raises(ValueError, match="byte budget"):
+        analyze_session(tar_p)

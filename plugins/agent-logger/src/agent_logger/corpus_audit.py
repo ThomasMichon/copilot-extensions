@@ -13,7 +13,6 @@ import hashlib
 import math
 import os
 import stat
-import sys
 import tarfile
 import time
 import zipfile
@@ -27,6 +26,9 @@ from agent_logger import sessions
 from agent_logger.analytics_io import (
     detect_archive_wrapper_prefix,
     inspect_archive_journal_chain_bounded,
+)
+from agent_logger.corpus_platform import (
+    platform_supports_acl_preservation as platform_supports_acl_preservation,
 )
 from agent_logger.journal_chain import (
     JournalChainStatus,
@@ -77,14 +79,9 @@ NORMALIZE_ACTIONS: tuple[str, ...] = (
 _MAX_TREE_FILES = 20_000
 _MAX_SIDECAR_BYTES = 16 * 1024 * 1024
 
-#: ``(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)`` -- includes POSIX
-#: change time so same-size, restored-mtime in-place rewrites are detected.
+#: ``(st_dev, st_ino, st_size, st_mtime_ns, change_time_ns)`` -- uses POSIX
+#: ``st_ctime_ns`` and Windows NTFS ``FileBasicInfo.ChangeTime``.
 FileStamp = tuple[int, int, int, int, int]
-
-
-def platform_supports_acl_preservation() -> bool:
-    """Whether this platform can verify/preserve archive access control lists."""
-    return sys.platform == "win32" or callable(getattr(os, "listxattr", None))
 
 
 def _serialize_stamps(
@@ -637,14 +634,25 @@ def _audit_source(
                 if m in agreed_digests and _file_stamp(archived_root / f"{sid}.{m}") is None
             ]
             if missing_sc:
+                all_arcs_settled = all(
+                    st[3] <= (now_ns - min_settle_ns) for st in arc_stamps_map.values()
+                ) and len(arc_stamps_map) == len(arc_paths)
+                can_repair = all_arcs_settled and writers_quiesced and acl_supported
+                repair_reason = (
+                    "platform_acl_preservation_unsupported"
+                    if not acl_supported
+                    else "recently_modified"
+                    if not all_arcs_settled
+                    else ("writers_not_quiesced" if not writers_quiesced else None)
+                )
                 findings.append({
                     "kind": "missing_archive_sidecar",
                     "source_key": source.key,
                     "session_id": sid,
                     "path": str(primary_arc),
                     "action": "extract_missing_sidecars",
-                    "settled": writers_quiesced,
-                    "settle_reason": None if writers_quiesced else "writers_not_quiesced",
+                    "settled": can_repair,
+                    "settle_reason": repair_reason,
                     "audit_stamps": {"archives": _serialize_stamps(arc_stamps_map)},
                     "details": {
                         "missing_members": missing_sc,

@@ -25,7 +25,6 @@
 
 from __future__ import annotations
 
-import ctypes
 import json
 import os
 import secrets
@@ -49,6 +48,7 @@ from agent_logger.corpus_audit import (
     _archive_set_for_id,
     _file_stamp,
     _hash_live_tree,
+    _hash_regular_file,
     _is_inuse_lock,
     _serialize_stamps,
     _sidecars_agree_with_archive,
@@ -69,11 +69,16 @@ from agent_logger.corpus_audit import EXTRACTABLE_SIDECARS as EXTRACTABLE_SIDECA
 from agent_logger.corpus_audit import KNOWN_HOUSEKEEPING_DIRS as KNOWN_HOUSEKEEPING_DIRS
 from agent_logger.corpus_audit import NORMALIZE_ACTIONS as NORMALIZE_ACTIONS
 from agent_logger.corpus_audit import audit_corpus as audit_corpus
+from agent_logger.corpus_platform import (
+    copy_windows_owner_and_dacl as _copy_windows_dacl,
+)
+from agent_logger.corpus_platform import flush_regular_file as _flush_regular_file
+from agent_logger.corpus_platform import preserve_posix_access as _preserve_posix_access
+from agent_logger.corpus_platform import sync_directory_durable as _sync_directory_durable
 from agent_logger.sync.lock import sync_lock
 from agent_logger.sync.provenance import (
     existing_real_directory,
     is_link_or_reparse,
-    windows_extended_path,
 )
 from agent_logger.sync.publication_directory import publication_directory
 from agent_logger.sync.worktree_state_namespace import ordinary_publication
@@ -105,117 +110,6 @@ _FORBIDDEN_JOURNAL_NAMES = frozenset({
     "sync-meta.json",
     ".archive-source.json",
 })
-
-
-def _sync_directory_durable(directory: Path) -> None:
-    """Enforce a native directory durability barrier on both POSIX and Windows."""
-    with publication_directory(directory, create=False) as pub:
-        pub.sync()
-
-
-def _flush_regular_file(path: Path) -> None:
-    """Flush a regular file's buffers to storage without following links."""
-    if sys.platform == "win32":
-        from ctypes import wintypes
-
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel.CreateFileW.argtypes = [
-            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
-            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
-        ]
-        kernel.CreateFileW.restype = wintypes.HANDLE
-        kernel.FlushFileBuffers.argtypes = [wintypes.HANDLE]
-        kernel.FlushFileBuffers.restype = wintypes.BOOL
-        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel.CloseHandle.restype = wintypes.BOOL
-        handle = kernel.CreateFileW(
-            windows_extended_path(path),
-            0x40000000,  # GENERIC_WRITE
-            0x00000007,  # FILE_SHARE_READ | WRITE | DELETE
-            None,
-            3,  # OPEN_EXISTING
-            0x00000080,  # FILE_ATTRIBUTE_NORMAL
-            None,
-        )
-        if handle in (None, wintypes.HANDLE(-1).value):
-            raise ctypes.WinError()
-        try:
-            if not kernel.FlushFileBuffers(handle):
-                raise ctypes.WinError()
-        finally:
-            if not kernel.CloseHandle(handle):
-                raise ctypes.WinError()
-        return
-
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def _copy_windows_dacl(source: Path, dest: Path) -> None:
-    """Copy the original archive's Windows DACL (and protection flag) onto *dest*.
-
-    Raises OSError if the security descriptor cannot be read or applied so
-    callers fail closed and leave the original archive untouched.
-    """
-    if sys.platform != "win32":
-        return
-    from ctypes import wintypes
-
-    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    advapi.GetNamedSecurityInfoW.argtypes = [
-        wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD,
-        ctypes.c_void_p, ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
-        ctypes.POINTER(ctypes.c_void_p),
-    ]
-    advapi.GetNamedSecurityInfoW.restype = wintypes.DWORD
-    advapi.GetSecurityDescriptorControl.argtypes = [
-        ctypes.c_void_p, ctypes.POINTER(wintypes.WORD), ctypes.POINTER(wintypes.DWORD),
-    ]
-    advapi.GetSecurityDescriptorControl.restype = wintypes.BOOL
-    advapi.SetNamedSecurityInfoW.argtypes = [
-        wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD,
-        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
-    ]
-    advapi.SetNamedSecurityInfoW.restype = wintypes.DWORD
-    kernel.LocalFree.argtypes = [ctypes.c_void_p]
-    kernel.LocalFree.restype = ctypes.c_void_p
-
-    dacl = ctypes.c_void_p()
-    descriptor = ctypes.c_void_p()
-    # SE_FILE_OBJECT = 1, DACL_SECURITY_INFORMATION = 0x00000004
-    err = advapi.GetNamedSecurityInfoW(
-        windows_extended_path(source),
-        1,
-        0x00000004,
-        None,
-        None,
-        ctypes.byref(dacl),
-        None,
-        ctypes.byref(descriptor),
-    )
-    if err:
-        raise ctypes.WinError(err)
-    try:
-        control = wintypes.WORD()
-        revision = wintypes.DWORD()
-        if not advapi.GetSecurityDescriptorControl(
-            descriptor, ctypes.byref(control), ctypes.byref(revision)
-        ):
-            raise ctypes.WinError()
-        # SE_DACL_PROTECTED = 0x1000
-        sec_info = 0x00000004 | (0x80000000 if (control.value & 0x1000) else 0x20000000)
-        set_err = advapi.SetNamedSecurityInfoW(
-            windows_extended_path(dest), 1, sec_info, None, None, dacl, None
-        )
-        if set_err:
-            raise ctypes.WinError(set_err)
-    finally:
-        kernel.LocalFree(descriptor)
 
 
 def _validate_journal_location(journal_path: Path, corpus_root: Path) -> None:
@@ -337,9 +231,20 @@ class _DurableJournal:
         self._stack.close()
 
 
-def _publish_bytes_exclusive(store: Path, filename: str, data: bytes) -> bool:
-    """Atomically publish *filename* inside *store* privately and only if absent."""
+def _publish_bytes_exclusive(
+    store: Path,
+    filename: str,
+    data: bytes,
+    *,
+    access_source: Path | None = None,
+) -> tuple[str, bool]:
+    """Atomically publish *filename* inside *store* privately (preserving *access_source* ACL).
+
+    Returns ``("created", True)``, ``("exists", False)``, or
+    ``("permissions_not_preservable", False)``.
+    """
     tmp_name = f".{filename}.{secrets.token_hex(6)}.tmp"
+    tmp_path = store / tmp_name
     with publication_directory(store, create=False) as pub:
         created = False
         try:
@@ -348,12 +253,21 @@ def _publish_bytes_exclusive(store: Path, filename: str, data: bytes) -> bool:
                 fh.write(data)
                 fh.flush()
                 os.fsync(fh.fileno())
+            if access_source is not None:
+                ok = (
+                    _copy_windows_dacl(access_source, tmp_path)
+                    if sys.platform == "win32"
+                    else _preserve_posix_access(access_source, tmp_path)
+                )
+                if not ok:
+                    return "permissions_not_preservable", False
+                _flush_regular_file(tmp_path)
             try:
-                os.link(store / tmp_name, store / filename)
+                os.link(tmp_path, store / filename)
             except FileExistsError:
-                return False
+                return "exists", False
             pub.sync()
-            return True
+            return "created", True
         finally:
             if created:
                 pub.unlink(tmp_name)
@@ -368,50 +282,24 @@ def _source_root_for_target(corpus_root: Path, source_key: str) -> Path:
     return real
 
 
-def _has_posix_acl(path: Path) -> bool | None:
-    """Return ``True`` if *path* has a POSIX ACL xattr, ``False`` if none, ``None`` if unknown."""
-    listxattr = getattr(os, "listxattr", None)
-    if not callable(listxattr):
-        return None
-    try:
-        xattrs = listxattr(path, follow_symlinks=False)
-    except OSError:
-        return None
-    return any(
-        x in ("system.posix_acl_access", "system.posix_acl_default")
-        or x.startswith("system.posix_acl_")
-        for x in xattrs
-    )
-
-
-def _preserve_posix_access(source: Path, dest: Path) -> bool:
-    """Preserve POSIX mode/owner/group and fail closed if source OR dest has/may have ACLs."""
-    if sys.platform == "win32":
-        return True
-    # Fail closed if ACLs exist or cannot be inspected on EITHER source OR staged dest
-    # (dest may inherit a default ACL from archived/ that chmod could widen).
-    for target in (source, dest):
-        has_acl = _has_posix_acl(target)
-        if has_acl is None or has_acl is True:
-            return False
-    orig_stat = source.lstat()
-    dest_stat = dest.lstat()
-    if orig_stat.st_uid != dest_stat.st_uid or orig_stat.st_gid != dest_stat.st_gid:
-        try:
-            os.chown(dest, orig_stat.st_uid, orig_stat.st_gid)
-        except OSError:
-            return False
-    os.chmod(dest, stat.S_IMODE(orig_stat.st_mode) & 0o777)
-    return True
+def _raw_file_hashes(paths: list[Path]) -> dict[str, str]:
+    """Return ``{str(path): sha256}`` for raw regular files (Windows in-place check)."""
+    return {str(p): _hash_regular_file(p).sha256 for p in sorted(paths, key=str)}
 
 
 def _extract_missing_sidecars_apply(
     archive_path: Path,
     session_id: str,
     *,
+    now_ns: int,
+    min_settle_ns: int,
     writers_quiesced: bool,
     audit_stamps: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
+    if not platform_supports_acl_preservation():
+        return "skipped_permissions_not_preservable", {
+            "reason": "platform_acl_preservation_unsupported"
+        }
     if not writers_quiesced:
         return "skipped_writers_not_quiesced", {"reason": "writers_not_quiesced"}
     store = existing_real_directory(archive_path.parent)
@@ -427,12 +315,15 @@ def _extract_missing_sidecars_apply(
         agree, arc_paths, before_stamps, _ = _snapshot_and_verify_archives(admitted, session_id)
         if not agree or archive_path not in arc_paths:
             return "skipped_conflict", {"reason": "archive_set_disagrees_or_unreadable"}
+        if any(st[3] > (now_ns - min_settle_ns) for st in before_stamps.values()):
+            return "skipped_not_settled", {"reason": "recently_modified"}
         if (
             isinstance(audit_stamps, dict)
             and "archives" in audit_stamps
             and _serialize_stamps(before_stamps) != audit_stamps["archives"]
         ):
             return "skipped_source_changed", {"reason": "changed_since_audit"}
+        arc_before_hashes = _raw_file_hashes(arc_paths) if sys.platform == "win32" else {}
 
         codec = sessions.codec_for_archive(archive_path)
         wanted = {
@@ -447,15 +338,25 @@ def _extract_missing_sidecars_apply(
             if data is not None:
                 staged[member] = data
 
-        if _archive_set_for_id(admitted, session_id) != arc_paths or any(
-            _file_stamp(p) != st for p, st in before_stamps.items()
+        if (
+            _archive_set_for_id(admitted, session_id) != arc_paths
+            or any(_file_stamp(p) != st for p, st in before_stamps.items())
+            or (sys.platform == "win32" and _raw_file_hashes(arc_paths) != arc_before_hashes)
         ):
             return "skipped_source_changed", {}
 
         written: list[str] = []
         skipped_existing: list[str] = []
         for member, data in staged.items():
-            if _publish_bytes_exclusive(admitted, f"{session_id}.{member}", data):
+            pub_state, did_create = _publish_bytes_exclusive(
+                admitted, f"{session_id}.{member}", data, access_source=archive_path
+            )
+            if pub_state == "permissions_not_preservable":
+                return "skipped_permissions_not_preservable", {
+                    "reason": "cannot_preserve_archive_read_access",
+                    "written_sidecars": written,
+                }
+            if did_create:
                 written.append(member)
             else:
                 skipped_existing.append(member)
@@ -510,6 +411,7 @@ def _repack_wrapped_archive_apply(
         before_stamp = before_stamps[archive_path]
         if before_stamp[3] > (now_ns - min_settle_ns):
             return "skipped_not_settled", {"reason": "recently_modified"}
+        arc_before_hashes = _raw_file_hashes(arc_paths) if sys.platform == "win32" else {}
 
         codec = sessions.codec_for_archive(archive_path)
         raw_digests = codec.member_digests(archive_path)
@@ -551,7 +453,10 @@ def _repack_wrapped_archive_apply(
                     os.fsync(out_fh.fileno())
 
             if sys.platform == "win32":
-                _copy_windows_dacl(archive_path, publish_tmp)
+                if not _copy_windows_dacl(archive_path, publish_tmp):
+                    return "skipped_permissions_not_preservable", {
+                        "reason": "cannot_preserve_windows_owner_or_dacl"
+                    }
             elif not _preserve_posix_access(archive_path, publish_tmp):
                 return "skipped_permissions_not_preservable", {
                     "reason": "cannot_preserve_posix_owner_group_or_acl"
@@ -560,8 +465,10 @@ def _repack_wrapped_archive_apply(
 
             if on_before_retire is not None:
                 on_before_retire("repack_wrapped_archive", archive_path)
-            if _archive_set_for_id(admitted, session_id) != arc_paths or any(
-                _file_stamp(p) != st for p, st in before_stamps.items()
+            if (
+                _archive_set_for_id(admitted, session_id) != arc_paths
+                or any(_file_stamp(p) != st for p, st in before_stamps.items())
+                or (sys.platform == "win32" and _raw_file_hashes(arc_paths) != arc_before_hashes)
             ):
                 return "skipped_source_changed", {}
 
@@ -659,6 +566,11 @@ def _retire_identical_live_overlap_apply(
         ):
             return "skipped_source_changed", {"reason": "changed_since_audit"}
 
+    arc_before_hashes = _raw_file_hashes(arc_paths) if sys.platform == "win32" else {}
+    sc_before_hashes = (
+        _raw_file_hashes(list(sc_before_stamps)) if sys.platform == "win32" else {}
+    )
+
     live_digests = _hash_live_tree(live_dir, before_stamps)
     comparable_live = {
         k: v
@@ -706,11 +618,14 @@ def _retire_identical_live_overlap_apply(
         return "skipped_source_changed", {}
 
     # On Windows, st_ctime_ns is creation time rather than POSIX change time,
-    # so re-verify live content digests immediately before rename to catch any
-    # in-place same-size, restored-mtime rewrite.
+    # so re-verify live, archive, and sidecar content hashes immediately before
+    # rename to catch any in-place same-size, restored-mtime rewrite.
     if sys.platform == "win32":
-        final_digests = _hash_live_tree(live_dir, after_stamps)
-        if final_digests != live_digests:
+        if (
+            _hash_live_tree(live_dir, after_stamps) != live_digests
+            or _raw_file_hashes(arc_paths) != arc_before_hashes
+            or _raw_file_hashes(list(sc_before_stamps)) != sc_before_hashes
+        ):
             return "skipped_source_changed", {"reason": "content_changed_in_place"}
 
     # Atomically rename live_dir out of session-state/ into an exclusive private
@@ -799,6 +714,10 @@ def normalize_corpus(
 
         operations: list[dict[str, Any]] = []
         outcome_counts: Counter[str] = Counter()
+        # Carry forward stamps ONLY for files this run verified and modified so
+        # same-session plans do not self-invalidate while external changes abort.
+        self_archive_stamps: dict[str, list[int]] = {}
+        self_sidecar_stamps: dict[str, list[int]] = {}
 
         for finding in audit["findings"]:
             action = finding.get("action")
@@ -807,7 +726,20 @@ def normalize_corpus(
             source_key = str(finding["source_key"])
             session_id = finding.get("session_id")
             target = Path(finding["path"])
-            audit_stamps = finding.get("audit_stamps")
+            raw_audit_stamps = finding.get("audit_stamps")
+            audit_stamps: dict[str, Any] | None = None
+            if isinstance(raw_audit_stamps, dict):
+                audit_stamps = {
+                    k: dict(v) if isinstance(v, dict) else v for k, v in raw_audit_stamps.items()
+                }
+                if isinstance(audit_stamps.get("archives"), dict):
+                    for apath in list(audit_stamps["archives"]):
+                        if apath in self_archive_stamps:
+                            audit_stamps["archives"][apath] = self_archive_stamps[apath]
+                if isinstance(audit_stamps.get("sidecars"), dict) and session_id:
+                    for spath, sst in self_sidecar_stamps.items():
+                        if Path(spath).name.startswith(f"{session_id}."):
+                            audit_stamps["sidecars"][spath] = sst
 
             if not apply:
                 if finding.get("settled", True):
@@ -833,7 +765,9 @@ def normalize_corpus(
 
             if journal is None:
                 raise RuntimeError("normalization journal is not open")
+            op_id = secrets.token_hex(8)
             journal.write({
+                "operation_id": op_id,
                 "phase": "intent",
                 "timestamp": _utcnow_iso(),
                 "action": action,
@@ -852,9 +786,17 @@ def normalize_corpus(
                         outcome, details = _extract_missing_sidecars_apply(
                             target,
                             str(session_id),
+                            now_ns=now_ns,
+                            min_settle_ns=min_settle_ns,
                             writers_quiesced=writers_quiesced,
                             audit_stamps=audit_stamps,
                         )
+                        if outcome == "applied":
+                            for m in details.get("written_sidecars") or []:
+                                sc_p = target.parent / f"{session_id}.{m}"
+                                sc_st = _file_stamp(sc_p)
+                                if sc_st is not None:
+                                    self_sidecar_stamps[str(sc_p)] = list(sc_st)
                     elif action == "repack_wrapped_archive":
                         outcome, details = _repack_wrapped_archive_apply(
                             target,
@@ -865,6 +807,10 @@ def normalize_corpus(
                             audit_stamps=audit_stamps,
                             on_before_retire=on_before_retire,
                         )
+                        if outcome == "applied":
+                            new_st = _file_stamp(target)
+                            if new_st is not None:
+                                self_archive_stamps[str(target)] = list(new_st)
                     elif action == "retire_identical_live_overlap":
                         outcome, details = _retire_identical_live_overlap_apply(
                             target,
@@ -887,6 +833,7 @@ def normalize_corpus(
                 details = {"error": str(exc)}
 
             op = {
+                "operation_id": op_id,
                 "phase": "outcome",
                 "timestamp": _utcnow_iso(),
                 "action": action,

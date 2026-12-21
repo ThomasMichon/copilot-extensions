@@ -273,36 +273,44 @@ def live_segment_opener(session_dir: Path) -> OpenSegment:
 
 def _read_prefix_status(
     lines: Iterator[str],
+    *,
+    capture_pending: bool = False,
 ) -> tuple[str | None, str | None, bool, int, list[str]]:
-    """Return ``(valid_prev, invalid_prev, declared_link, skip_count, pending)``."""
+    """Return ``(valid_prev, invalid_prev, declared_link, skip_count, pending)``.
+
+    Leading blank lines are discarded without buffering so prefix probes run in
+    O(1) memory even on blank-padded segments.
+    """
     count = 0
-    consumed: list[str] = []
+    first_raw = ""
     first = ""
     for line in lines:
         count += 1
-        consumed.append(line)
-        first = line.strip().strip("\0")
-        if first:
+        stripped = line.strip().strip("\0")
+        if stripped:
+            first_raw = line
+            first = stripped
             break
     if not first:
-        return None, None, False, 0, consumed
+        return None, None, False, 0, []
+    pending_first = [first_raw] if capture_pending else []
     link = _json_object(first)
     if (
         link is None
         or link.get("type") != "session.journal_link"
         or link.get("checkpoint") is True
     ):
-        return None, None, False, 0, consumed
+        return None, None, False, 0, pending_first
     data = link.get("data")
     previous = data.get("previousFile") if isinstance(data, dict) else None
     if not isinstance(previous, str) or segment_number(previous) is None:
         # Fixed content-free diagnostic: never copy raw/arbitrary previousFile values.
-        return None, "invalid-journal-link", True, 0, consumed
+        return None, "invalid-journal-link", True, 0, pending_first
     skip = count
     for line in lines:
         event = _json_object(line.strip())
         if event is None or event.get("checkpoint") is not True:
-            return previous, None, True, skip, [line]
+            return previous, None, True, skip, ([line] if capture_pending else [])
         skip += 1
     return previous, None, True, skip, []
 
@@ -374,7 +382,9 @@ def iter_history_lines_with_status(
             status_sink.append(JournalChainStatus(segments=()))
             return
         head_lines = iter(head)
-        previous, invalid_prev, declared, _, pending = _read_prefix_status(head_lines)
+        previous, invalid_prev, declared, _, pending = _read_prefix_status(
+            head_lines, capture_pending=True
+        )
         plan: list[tuple[str, int]] = []
         missing: str | None = None
         invalid: str | None = invalid_prev

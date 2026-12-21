@@ -215,25 +215,22 @@ def _rate_card_signature(rate_card: RateCard | None) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
 
 
-def _iter_source_sessions_analytics(source: ArchiveSource) -> list[sessions.SessionRef]:
+def _archive_pair_stamp(cand_refs: list[sessions.SessionRef]) -> str:
+    return "|".join(f"{r.path.name}={_stat_token(r.path)}" for r in cand_refs)
+
+
+def _iter_source_sessions_analytics(
+    source: ArchiveSource,
+    *,
+    pair_cache: dict[str, str] | None = None,
+    pair_cache_dirty: list[bool] | None = None,
+) -> list[sessions.SessionRef]:
     """Discover sessions for analytics with opt-in wrapper-aware archive matching.
 
-    Prefers canonical :meth:`ArchiveSource.iter_sessions`. If an archive store
-    contains a legacy ``<id>/``-wrapped archive paired with a logically
-    identical canonical sibling (or alone), falls back to wrapper-normalized
-    logical comparison (preferring canonical over wrapped) while still
-    rejecting actual content divergence.
+    Reuses cached archive-pair agreement when every file name and stat token in
+    a multi-format same-ID set is unchanged, so incremental cache hits perform
+    zero redundant archive digest scans.
     """
-    try:
-        return list(source.iter_sessions())
-    except ValueError as exc:
-        msg = str(exc)
-        if (
-            "divergent session archive representations" not in msg
-            and "session archive lacks" not in msg
-        ):
-            raise
-
     source.validate()
     live_root = source.path / "session-state"
     archived_root = source.path / "archived"
@@ -263,6 +260,16 @@ def _iter_source_sessions_analytics(source: ArchiveSource) -> list[sessions.Sess
             if len(cand_refs) == 1:
                 refs.append(cand_refs[0])
                 continue
+            pair_key = f"pair::{source.key}::{sid}"
+            pair_sig = _archive_pair_stamp(cand_refs)
+            if pair_cache is not None:
+                cached_choice = pair_cache.get(pair_key)
+                if cached_choice and cached_choice.startswith(f"{pair_sig}::"):
+                    chosen_name = cached_choice[len(pair_sig) + 2 :]
+                    matched = next((r for r in cand_refs if r.path.name == chosen_name), None)
+                    if matched is not None:
+                        refs.append(matched)
+                        continue
             expected: dict[str, Any] | None = None
             canonical_choice: sessions.SessionRef | None = None
             for ref in cand_refs:
@@ -284,7 +291,12 @@ def _iter_source_sessions_analytics(source: ArchiveSource) -> list[sessions.Sess
                         "divergent session archive representations: "
                         f"{cand_refs[0].path} and {ref.path}"
                     )
-            refs.append(canonical_choice or cand_refs[0])
+            chosen = canonical_choice or cand_refs[0]
+            if pair_cache is not None:
+                pair_cache[pair_key] = f"{pair_sig}::{chosen.path.name}"
+                if pair_cache_dirty is not None:
+                    pair_cache_dirty.append(True)
+            refs.append(chosen)
     return refs
 
 
@@ -295,6 +307,8 @@ def _discover_sources(
     machine: str | None,
     include_session_ids: set[str] | None,
     session_filter: Callable[[sessions.SessionRef], bool] | None = None,
+    pair_cache: dict[str, str] | None = None,
+    pair_cache_dirty: list[bool] | None = None,
 ) -> tuple[list[tuple[str, str, str | None, list[sessions.SessionRef]]], list[str]]:
     errors: list[str] = []
     discovered: list[tuple[str, str, str | None, list[sessions.SessionRef]]] = []
@@ -324,7 +338,13 @@ def _discover_sources(
             if machine and source.key != machine and _slugify_machine(source.key) != machine:
                 continue
             try:
-                refs = _filter_refs(_iter_source_sessions_analytics(source))
+                refs = _filter_refs(
+                    _iter_source_sessions_analytics(
+                        source,
+                        pair_cache=pair_cache,
+                        pair_cache_dirty=pair_cache_dirty,
+                    )
+                )
             except Exception as exc:
                 errors.append(f"{source.key}: {exc}")
                 continue
@@ -440,6 +460,12 @@ def compile_daily_analytics(
     lock_path = out / ".cache" / "publish.lock"
     cache_entries = _load_cache(cache_path, tz_name=effective_tz) if use_cache else {}
     updated_cache_entries: dict[str, dict[str, Any]] = {}
+    pair_cache: dict[str, str] = {
+        k: str(v["choice"])
+        for k, v in cache_entries.items()
+        if k.startswith("pair::") and isinstance(v, dict) and isinstance(v.get("choice"), str)
+    }
+    pair_cache_dirty: list[bool] = []
 
     sources, errors = _discover_sources(
         corpus_root=corpus_root,
@@ -447,7 +473,12 @@ def compile_daily_analytics(
         machine=machine,
         include_session_ids=include_session_ids,
         session_filter=session_filter,
+        pair_cache=pair_cache if use_cache else None,
+        pair_cache_dirty=pair_cache_dirty,
     )
+    for pkey, pval in pair_cache.items():
+        if pair_cache_dirty:
+            updated_cache_entries[pkey] = {"choice": pval}
     scanned_machines = {source_key for source_key, _, _, _ in sources}
     if machine and not errors:
         scanned_machines.add(machine)
@@ -459,7 +490,7 @@ def compile_daily_analytics(
     cache_misses = 0
     skipped_pre_since = 0
     changed_days: set[str] = set()
-    cache_dirty = False
+    cache_dirty = bool(pair_cache_dirty)
 
     since_cutoff_epoch: float | None = None
     if since:
