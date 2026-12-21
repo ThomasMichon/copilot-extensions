@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -49,6 +50,7 @@ log = logging.getLogger("agent-worktrees")
 
 _LAST_KNOWN: dict[str, dict[str, PivotContribution]] = {}
 _WARNING_TRACKER = WarningTracker()
+_HASHED_MANIFEST_RE = re.compile(r"^.+\.[0-9a-f]{8,}\.json$", re.IGNORECASE)
 
 def _remedy(
     entry: Path,
@@ -266,7 +268,7 @@ def _classify_managed(
                     ),
                 )
             )
-        if entry.name != template_name:
+        if entry.name != template_name and _HASHED_MANIFEST_RE.fullmatch(entry.name):
             return EntryDecision.inactive(
                 _finding(
                     entry,
@@ -274,7 +276,7 @@ def _classify_managed(
                     entry_class=effective_class,
                     owner=source,
                     detail=(
-                        f"hashed or non-canonical pivot manifest filename {entry.name!r} "
+                        f"hashed pivot manifest filename {entry.name!r} "
                         f"is retired; use {template_name!r}"
                     ),
                 )

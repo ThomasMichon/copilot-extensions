@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import json
 import uuid
 
@@ -98,37 +98,33 @@ def run_retained_request(
 
 
 class PivotFormRequestActionsMixin:
-    app: Any
-    debug: str
+    if TYPE_CHECKING:
+        app: Any
+        debug: str
 
-    def _pivot_runtime(self, reg: RegisteredPivot) -> Any:
-        raise NotImplementedError
+        def _pivot_runtime(self, reg: RegisteredPivot) -> Any: ...
 
-    def _run_pivot_form_submit(
-        self,
-        reg: RegisteredPivot,
-        action: PivotAction,
-        ctx: dict[str, Any],
-        title: str,
-        values: dict[str, Any],
-        *,
-        draft_binding: Any = None,
-        draft_path: Any = None,
-        draft_cleanup: Any = None,
-        retained_request: tuple[Path, dict[str, Any]] | None = None,
-    ) -> None:
-        raise NotImplementedError
+        def _run_pivot_form_submit(
+            self,
+            reg: RegisteredPivot,
+            action: PivotAction,
+            ctx: dict[str, Any],
+            title: str,
+            values: dict[str, Any],
+            *,
+            draft_binding: Any = None,
+            draft_path: Any = None,
+            draft_cleanup: Any = None,
+            retained_request: tuple[Path, dict[str, Any]] | None = None,
+        ) -> None: ...
 
-    def _run_bg(
-        self, label: str, work: Any, done: Any, *, quiet: bool = False
-    ) -> None:
-        raise NotImplementedError
+        def _run_bg(
+            self, label: str, work: Any, done: Any, *, quiet: bool = False
+        ) -> None: ...
 
-    def call_after_refresh(self, callback: Any) -> Any:
-        raise NotImplementedError
+        def call_after_refresh(self, callback: Any) -> Any: ...
 
-    def refresh(self, *args: Any, **kwargs: Any) -> Any:
-        raise NotImplementedError
+        def refresh(self, *args: Any, **kwargs: Any) -> Any: ...
 
     def _prepare_pivot_form_submit(
         self,
