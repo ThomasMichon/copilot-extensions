@@ -502,24 +502,23 @@ class LiveMappingRepublisher:
                     self._verified[key] = (_entry_identity(entry), verified_at)
                     still_live.append((key, entry))
 
-            after_sig = _registry_file_signature(registry)
-            if still_live and (before_sig is None or after_sig != before_sig):
-                latest = registry.snapshot()
-                refreshed_live: list[tuple[tuple[str, str], dict[str, Any]]] = []
-                for key, entry in still_live:
-                    current = latest.get(key)
-                    if (
-                        current is not None
-                        and current.get("live")
-                        and _same_published_identity(current, entry)
-                    ):
-                        refreshed_live.append((key, current))
-                    else:
-                        self._verified.pop(key, None)
-                still_live = refreshed_live
-
         if tombstone_delivery_failed:
             return False
+        after_sig = _registry_file_signature(registry)
+        if still_live and (before_sig is None or after_sig != before_sig):
+            latest = registry.snapshot()
+            refreshed_live: list[tuple[tuple[str, str], dict[str, Any]]] = []
+            for key, entry in still_live:
+                current = latest.get(key)
+                if (
+                    current is not None
+                    and current.get("live")
+                    and _same_published_identity(current, entry)
+                ):
+                    refreshed_live.append((key, current))
+                else:
+                    self._verified.pop(key, None)
+            still_live = refreshed_live
         for _, entry in still_live:
             result = publish(entry, ensure_monitor=ensure_monitor)
             if not (isinstance(result, dict) and result.get("applied")):

@@ -13,10 +13,12 @@ import pytest
 from agent_remote_driver.mux_observation_types import Observation
 from work_coalescing_singleton import CoalescingServer
 
+from worktree_manager import mux_attached_clients
 from worktree_manager import mux_daemon
 from worktree_manager import mux_daemon_live
 from worktree_manager import mux_discovery
 from worktree_manager import mux_mapping_registry
+from worktree_manager import restart_observer
 
 ROOT = Path(__file__).resolve().parents[2]
 _AGENT_WORKTREES_SRC = ROOT / "plugins" / "agent-worktrees" / "src"
@@ -343,15 +345,121 @@ def test_republish_backs_off_verification_during_repeated_publish_failures(
     )
     assert len(enumerations) == 2
 
-    # Backstop interval elapses for wt-1 (t=120) and monitor recovers.
-    now[0] = 120.0
+    # Replacing wt-1's identity in-place at t=106 triggers immediate verification.
+    now[0] = 106.0
+    assert registry.register(
+        _entry("wt-1", mux_bin="tmux", session_incarnation="$9:900", mapping_revision=2)
+    )["applied"]
+    assert not republisher.republish(
+        registry, ensure_monitor=False, publish=publish, enumerate_sessions=enumerate_sessions,
+    )
+    assert len(enumerations) == 3
+
+    # Backstop interval elapses for wt-2 (t=125) and monitor recovers.
+    now[0] = 125.0
     monitor_up[0] = True
     published.clear()
     assert republisher.republish(
         registry, ensure_monitor=False, publish=publish, enumerate_sessions=enumerate_sessions,
     )
-    assert len(enumerations) == 3
-    assert set(published) == {("wt-1", True), ("wt-2", True)}
+    assert len(enumerations) == 4
+    assert ("wt-2", True) in published
+
+
+def test_daemon_foreground_backs_off_verification_across_repeated_publish_failures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """In run_daemon_foreground, repeated publication failures with a present
+    monitor generation must not re-run batch list-sessions on every poll tick."""
+    registry = mux_mapping_registry.MuxMappingRegistry(mux_daemon.registry_path(tmp_path))
+    assert registry.register(
+        _entry("wt-1", mux_bin="tmux", session_incarnation="$1:100", mapping_revision=1)
+    )["applied"]
+    lock = tmp_path / "status-monitor.lock"
+    lock.write_text(json.dumps({"managed_mux_generation": "gen-outage"}), encoding="utf-8")
+    monkeypatch.setattr(mux_daemon, "_status_monitor_lock_path", lambda: lock)
+    monkeypatch.setattr(mux_attached_clients.AttachedClientObserver, "observe", lambda self, reg: None)
+    monkeypatch.setattr(restart_observer.RestartObserver, "observe", lambda self, reg: None)
+
+    list_calls: list[list[str]] = []
+
+    def fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        list_calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout="wt-1\t$1:100\n", stderr="")
+
+    monkeypatch.setattr(mux_discovery, "run_mux_child", fake_run)
+    publish_attempts: list[str] = []
+
+    def failing_publish(entry: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        publish_attempts.append(str(entry["worktree_id"]))
+        return {"applied": False, "reason": "monitor-unavailable"}
+
+    monkeypatch.setattr(mux_daemon, "publish_live_observation", failing_publish)
+    assert mux_daemon.run_daemon_foreground(
+        tmp_path, poll_interval_s=0, max_iterations=5, backstop_interval_s=20.0,
+    ) == 0
+    assert len(publish_attempts) == 5
+    assert len(list_calls) == 1
+
+
+def test_republish_refreshes_identity_after_tombstone_retry_with_cached_verification(
+    tmp_path: Path,
+) -> None:
+    """When verification is cached and a pending tombstone retry overlaps a
+    concurrent teardown of another mapping, the torn-down mapping must not be
+    republished as live:true at the same revision."""
+    registry = mux_mapping_registry.MuxMappingRegistry(tmp_path / "mux-mapping.json")
+    assert registry.register(
+        _entry("wt-dead", mux_bin="tmux", session_incarnation="$1:100", mapping_revision=1)
+    )["applied"]
+    assert registry.register(
+        _entry("wt-stay", mux_bin="tmux", session_incarnation="$2:200", mapping_revision=1)
+    )["applied"]
+
+    now = [100.0]
+    enumerations: list[str] = []
+
+    def enumerate_sessions(mux_bin: str) -> dict[str, str | None]:
+        enumerations.append(mux_bin)
+        return {"wt-stay": "$2:200"}
+
+    republisher = mux_daemon_live.LiveMappingRepublisher(
+        verify_interval_s=20.0, clock=lambda: now[0],
+    )
+    monitor_up = [False]
+    published: list[tuple[str, bool]] = []
+
+    def publish(entry: dict[str, Any], *, ensure_monitor: bool = False) -> dict[str, Any]:
+        wid = str(entry["worktree_id"])
+        live = bool(entry["live"])
+        published.append((wid, live))
+        if monitor_up[0] and wid == "wt-dead" and not live:
+            # Concurrent teardown commits a same-revision tombstone for wt-stay
+            # while wt-dead's pending tombstone is being retried.
+            assert registry.remove(
+                "proj", "wt-stay",
+                mapping_revision=1, mux_session="wt-stay", session_incarnation="$2:200",
+            )["applied"]
+        return {"applied": monitor_up[0]}
+
+    # Pass 1 (monitor down): wt-dead retires + queues pending tombstone; wt-stay verification cached.
+    assert not republisher.republish(
+        registry, ensure_monitor=False, publish=publish, enumerate_sessions=enumerate_sessions,
+    )
+    assert len(enumerations) == 1
+    assert republisher.has_pending_tombstones is True
+
+    # Pass 2 (t=101, verification cached, monitor recovers): wt-dead tombstone retry succeeds
+    # while wt-stay is torn down concurrently -> wt-stay must NOT be republished as live:true.
+    now[0] = 101.0
+    monitor_up[0] = True
+    published.clear()
+    assert republisher.republish(
+        registry, ensure_monitor=False, publish=publish, enumerate_sessions=enumerate_sessions,
+    )
+    assert len(enumerations) == 1
+    assert _require_entry(registry, "proj", "wt-stay")["live"] is False
+    assert published == [("wt-dead", False)]
 
 
 def test_republish_retains_failed_tombstone_and_retries_after_monitor_recovery(
