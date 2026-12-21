@@ -2349,6 +2349,98 @@ def test_self_update_settings_falsy_values_disable(monkeypatch):
         assert enabled is False, value
 
 
+def test_shutdown_terminates_non_companion_units_in_parallel_with_shared_deadline(
+    monkeypatch,
+):
+    """shutdown() must signal terminate() across all live non-companion units
+    before waiting, share one bounded wait deadline across them, and keep any
+    still-alive unit in _units during source_withdrawing (fail-closed)."""
+    import subprocess
+    import agent_dispatch.supervisor_daemon as supervisor_daemon_module
+
+    monkeypatch.setattr(supervisor_daemon_module, "_UNIT_STOP_TIMEOUT_SECONDS", 0.25)
+    events: list[str] = []
+
+    class DelayedProc:
+        def __init__(self, rid: str, *, stuck: bool = False):
+            self.rid = rid
+            self.stuck = stuck
+            self._rc: int | None = None
+            self.wait_timeouts: list[float | None] = []
+
+        def poll(self) -> int | None:
+            return self._rc
+
+        def terminate(self) -> None:
+            events.append(f"term:{self.rid}")
+
+        def wait(self, timeout: float | None = None) -> int:
+            events.append(f"wait:{self.rid}")
+            self.wait_timeouts.append(timeout)
+            if self.stuck:
+                if timeout and timeout > 0:
+                    time.sleep(timeout)
+                raise subprocess.TimeoutExpired(cmd=self.rid, timeout=timeout or 0.0)
+            time.sleep(0.05)
+            self._rc = -15
+            return -15
+
+    procs: dict[str, DelayedProc] = {}
+
+    class DelayedLauncher:
+        def launch(self, reg: dict, _cmd: list[str]) -> DelayedProc:
+            proc = DelayedProc(reg["id"], stuck=(reg["id"] == "u2"))
+            procs[reg["id"]] = proc
+            return proc
+
+    rids = ["u1", "u2", "u3", "u4"]
+    client = FakeClient([_reg(rid) for rid in rids])
+    daemon = _daemon(client, DelayedLauncher())
+    daemon.reconcile_once()
+    assert set(daemon._units) == set(rids)
+
+    daemon._source_handoff = {"phase": "withdrawing"}
+    started = time.monotonic()
+    daemon.shutdown()
+    elapsed = time.monotonic() - started
+
+    # Every terminate() fires before any wait() begins.
+    first_wait = next(i for i, e in enumerate(events) if e.startswith("wait:"))
+    assert events[:first_wait] == [f"term:{rid}" for rid in rids]
+    # Shared 0.25s deadline caps total wait well below serial 4 * 0.25s = 1.0s.
+    assert elapsed < 0.65
+    # Fail-closed under source_withdrawing: stuck u2 stays in _units, exited ones clear.
+    assert set(daemon._units) == {"u2"}
+
+
+def test_shutdown_stops_companion_units_in_parallel_and_preserves_withdrawing_fail_closed():
+    """Multiple PLUGIN_COMPANION units stop concurrently during shutdown(), and
+    a failing companion remains in _units while source_withdrawing is active."""
+    rids = ["c1", "c2", "c3", "c4"]
+    barrier = threading.Barrier(len(rids), timeout=2.0)
+
+    class ParallelCompanionController(FakeCompanionController):
+        def stop(self, resolution, process) -> None:
+            rid = resolution.registration["id"]
+            # Raises BrokenBarrierError if companions are stopped serially.
+            barrier.wait()
+            if rid == "c3":
+                raise CompanionIndeterminate("c3 stop timed out")
+            super().stop(resolution, process)
+
+    client = FakeClient([_companion_reg(rid) for rid in rids])
+    controller = ParallelCompanionController()
+    daemon = _daemon(client, FakeLauncher(), companion_controller=controller)
+    daemon.reconcile_once()
+    assert set(daemon._units) == set(rids)
+
+    daemon._source_handoff = {"phase": "withdrawing"}
+    daemon.shutdown()
+
+    assert set(controller.stopped) == {"c1", "c2", "c4"}
+    assert set(daemon._units) == {"c3"}
+
+
 def test_self_update_settings_overrides(monkeypatch):
     from agent_dispatch.supervisor_daemon import _self_update_settings
 
