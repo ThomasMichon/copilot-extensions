@@ -462,17 +462,21 @@ def compact_session(
     """
     size = _dir_size(ref.path)
     if protection is not None and protection.enabled:
-        from agent_logger.sync.protected_archive import archive_protected_session
+        from agent_logger.sync.protected_archive import archive_and_reclaim_protected_session
 
-        archive_protected_session(
-            ref.path, archive_root, codec=codec, protection=protection,
+        _archived, removed = archive_and_reclaim_protected_session(
+            ref.path,
+            archive_root,
+            codec=codec,
+            protection=protection,
+            reclaim=reclaim,
         )
-    else:
-        archived = sessions.archive_session(ref.path, archive_root, codec=codec)
-        if not sessions.verify_archive(archived):
-            # Leave the live dir intact; drop the half-written archive.
-            sessions.remove_archive(archived)
-            raise RuntimeError(f"archive verification failed for {ref.id}")
+        return size if removed else 0
+    archived = sessions.archive_session(ref.path, archive_root, codec=codec)
+    if not sessions.verify_archive(archived):
+        # Leave the live dir intact; drop the half-written archive.
+        sessions.remove_archive(archived)
+        raise RuntimeError(f"archive verification failed for {ref.id}")
     if reclaim:
         return size if sessions.force_rmtree(ref.path) else 0
     return 0

@@ -578,3 +578,193 @@ def test_protected_archive_rejects_symlinked_essential_member(tmp_path: Path) ->
         protected_archive.archive_protected_session(
             sess, tmp_path / "store", codec="zip", protection=settings,
         )
+
+
+# --- Regression tests for review findings ------------------------------------
+
+
+def test_stale_sidecar_is_removed_and_never_certified(tmp_path: Path) -> None:
+    src_state = tmp_path / "copilot" / "session-state"
+    sess = _write_rotated_session(
+        src_state, "stale-sc", updated=NOW - timedelta(days=45), cwd="C:/repo/gone",
+    )
+    # Remove origin.json from current source, but leave an older unredacted
+    # origin.json sidecar behind in the archive store.
+    (sess / "origin.json").unlink()
+    store = tmp_path / "archived-sessions"
+    store.mkdir()
+    stale_origin = store / "stale-sc.origin.json"
+    stale_origin.write_text(json.dumps({"leaked": _gh()}), encoding="utf-8")
+
+    settings = protection.ProtectionSettings(redact_secrets=True, session_files="essential")
+    ref = protected_archive.archive_protected_session(
+        sess, store, codec="zip", protection=settings,
+    )
+    assert not stale_origin.exists()
+    assert protected_archive.has_valid_archive_receipt(store, ref, settings)
+
+    hub = tmp_path / "hub"
+    target = LocalTarget({"path": str(hub)})
+    target.protection = settings
+    res = target.push_archives(store, "box")
+    assert res.ok
+    assert not (hub / "box" / "archived" / "stale-sc.origin.json").exists()
+    assert not any(_has_secret(p.read_bytes()) for p in (hub / "box" / "archived").rglob("*") if p.is_file())
+
+
+def test_divergent_incumbent_archive_is_preserved_on_failure(tmp_path: Path) -> None:
+    src_state = tmp_path / "copilot" / "session-state"
+    sess = _write_rotated_session(
+        src_state, "incumbent-1", updated=NOW - timedelta(days=45), cwd="C:/repo/gone",
+    )
+    store = tmp_path / "archived-sessions"
+    # Existing full (non-essential) tar.gz archive in store.
+    incumbent = sessions.archive_session(sess, store, codec="targz")
+    assert incumbent.path.is_file()
+
+    settings = protection.ProtectionSettings(redact_secrets=False, session_files="essential")
+    with pytest.raises(protected_archive.ProtectedArchiveError, match="divergent incumbent"):
+        protected_archive.archive_protected_session(
+            sess, store, codec="zip", protection=settings,
+        )
+
+    # No conflicting .zip was left behind, and the incumbent .tar.gz stays readable.
+    assert not (store / "incumbent-1.zip").exists()
+    resolved = sessions.resolve_ref("incumbent-1", tmp_path / "empty-state", store)
+    assert resolved is not None and resolved.path == incumbent.path
+    assert sessions.verify_archive(resolved)
+
+
+def test_live_append_during_archival_aborts_promotion_and_reclamation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src_state = tmp_path / "copilot" / "session-state"
+    sess = _write_rotated_session(
+        src_state, "mutating-1", updated=NOW - timedelta(days=45), cwd="C:/repo/gone",
+    )
+    store = tmp_path / "archived-sessions"
+    settings = protection.ProtectionSettings(redact_secrets=True, session_files="essential")
+
+    real_archive = sessions.archive_session
+
+    def _append_during_archive(session_dir: Path, target_store: Path, *, codec: str = "targz") -> sessions.SessionRef:
+        ref = real_archive(session_dir, target_store, codec=codec)
+        # Simulate new rotated history arriving in the live dir mid-archival.
+        (sess / "events.2.jsonl").write_text('{"type": "late"}\n', encoding="utf-8")
+        return ref
+
+    monkeypatch.setattr(sessions, "archive_session", _append_during_archive)
+    live_ref = sessions.SessionRef("mutating-1", "live", sess)
+    with pytest.raises(protected_archive.ProtectedArchiveError, match="changed during archival"):
+        compact_mod.compact_session(
+            live_ref, store, codec="zip", reclaim=True, protection=settings,
+        )
+    # Live session (including new events.2.jsonl) stays intact; nothing promoted to store.
+    assert sess.is_dir()
+    assert (sess / "events.2.jsonl").is_file()
+    assert not (store / "mutating-1.zip").exists()
+
+
+def test_reconcile_hub_retains_resumed_session_with_newer_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, _src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
+    monkeypatch.setattr(compact_mod, "tracked_worktree_paths", lambda: set())
+
+    hub_state = dest / "box" / "session-state"
+    hub_archived = dest / "box" / "archived"
+    live = _write_rotated_session(
+        hub_state, "resumed-1", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    # Archive initial cold state into hub_archived.
+    protected_archive.archive_protected_session(
+        live, hub_archived, codec="zip", protection=cfg.sync_protection,
+    )
+    # Simulate session resumption: newer turn arrives in live hub directory.
+    with (live / "events.jsonl").open("ab") as fh:
+        fh.write(
+            (
+                json.dumps(
+                    {
+                        "type": "user.message",
+                        "timestamp": "2026-03-10T12:00:00Z",
+                        "data": {"content": "Resumed session turn"},
+                    }
+                )
+                + "\n"
+            ).encode("utf-8")
+        )
+
+    target = LocalTarget({"path": str(dest)})
+    target.protection = cfg.sync_protection
+    # Reconciliation MUST retain the newer live hub directory rather than deleting it.
+    assert target.reconcile_hub("box") == 0
+    assert live.is_dir()
+    assert "Resumed session turn" in (live / "events.jsonl").read_text(encoding="utf-8")
+
+
+def test_hub_session_with_unresolved_live_deferral_is_not_compacted_or_reclaimed(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, _src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
+    monkeypatch.setattr(compact_mod, "tracked_worktree_paths", lambda: set())
+
+    hub_machine = dest / "box"
+    hub_state = hub_machine / "session-state"
+    live = _write_rotated_session(
+        hub_state, "deferred-hub", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    # Remove events.1.jsonl from live hub and record it as deferred in the live receipt.
+    (live / "events.1.jsonl").unlink()
+    receipt_dir = hub_machine / protection.RECEIPT_DIR
+    receipt_dir.mkdir(parents=True)
+    payload = protection.encode_receipt(
+        "deferred-hub",
+        cfg.sync_protection.transform_fingerprint(),
+        {
+            "events.jsonl": protection.published_entry(10, 20, 10, 20, protection.Outcome(records=1)),
+            "events.1.jsonl": protection.unpublished_entry(
+                protection.DEFERRED,
+                protection.REASON_INCOMPLETE_RECORD,
+                100,
+                200,
+                protection.PRIOR_COPY_NONE,
+                None,
+            ),
+        },
+    )
+    assert payload is not None
+    (receipt_dir / "deferred-hub.json").write_bytes(payload)
+
+    assert engine.do_compact_hub(cfg, dry_run=False, verbose=False) == 0
+    out = capsys.readouterr().out
+    assert "compacted 0 hub session(s); reconciled 0 duplicate(s)" in out
+    assert live.is_dir()
+    assert (receipt_dir / "deferred-hub.json").is_file()
+    assert not sessions.is_archived("deferred-hub", hub_machine / "archived", "zip")
+
+
+def test_warm_push_archives_reuses_receipts_without_rehashing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
+    sess = _write_rotated_session(
+        src / "session-state", "warm-1", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    protected_archive.archive_protected_session(
+        sess, cfg.compact_archive_root, codec="zip", protection=cfg.sync_protection,
+    )
+
+    target = LocalTarget({"path": str(dest)})
+    target.protection = cfg.sync_protection
+    cold_res = target.push_archives(cfg.compact_archive_root, "box")
+    assert cold_res.ok and cold_res.file_count >= 2
+
+    # Warm pass must not decompress/hash unchanged single-codec receipted archives.
+    def _forbid_digest(self: object, archive: Path) -> dict[str, Any]:
+        raise AssertionError(f"warm push should not rehash {archive}")
+
+    monkeypatch.setattr(sessions.ZipCodec, "member_digests", _forbid_digest)
+    warm_res = target.push_archives(cfg.compact_archive_root, "box")
+    assert warm_res.ok and warm_res.file_count == 0
+

@@ -26,17 +26,14 @@ from typing import Any, BinaryIO
 
 from agent_logger import sessions
 from agent_logger.process_logs import is_process_log_candidate
-from agent_logger.sessions import SessionRef
 from agent_logger.sync.archive_directory import (
     ArchiveDirectory, ArchiveRootChangedError, archive_directory,
 )
 from agent_logger.sync.detritus import (
     DetritusSummary,
+    discover_session_detritus as discover_session_detritus,
     discover_session_tree_detritus,
     is_excluded,
-)
-from agent_logger.sync.detritus import (
-    discover_session_detritus as discover_session_detritus,
 )
 from agent_logger.sync.lock import sync_lock as sync_lock
 from agent_logger.sync.log_archive_readback import ProcessLogReadback, filesystem_log_readback
@@ -45,37 +42,23 @@ from agent_logger.sync.meta import (
     heartbeat_sync_meta,
     read_sync_meta,
     write_process_log_meta,
-)
-from agent_logger.sync.meta import (
     write_sync_meta as write_sync_meta,
 )
 from agent_logger.sync.provenance import (
     MAX_PROVENANCE_BYTES,
     RESCUE_SNAPSHOT_PROVENANCE,
+    durable_replace as _prov_durable_replace,
     ensure_real_directory,
     existing_rescue_snapshot_path,
+    fsync_directory as _fsync_directory,
+    is_link_or_reparse as is_link_or_reparse,
+    open_regular_no_follow as open_regular_no_follow,
     rescue_session_key,
     rescue_snapshot_path,
-)
-from agent_logger.sync.provenance import (
-    is_link_or_reparse as is_link_or_reparse,
-)
-from agent_logger.sync.provenance import (
-    open_regular_no_follow as open_regular_no_follow,
-)
-from agent_logger.sync.provenance import (
     short_unique_id as short_unique_id,
-)
-from agent_logger.sync.provenance import (
-    durable_replace as _prov_durable_replace,
-)
-from agent_logger.sync.provenance import (
-    fsync_directory as _fsync_directory,
-)
-from agent_logger.sync.provenance import (
+    validate_relative_path as _validate_relative_path,
     windows_extended_path as _prov_windows_extended_path,
 )
-from agent_logger.sync.provenance import validate_relative_path as _validate_relative_path
 from agent_logger.sync.targets import protected_publication, publication_admission
 from agent_logger.sync.targets.base import (
     SESSION_INDEX_NAMES,
@@ -87,7 +70,11 @@ from agent_logger.sync.targets.base import (
     Target,
     is_session_path_included,
 )
-from agent_logger.sync.targets.hub_sessions import _parse_iso, compact_hub_sessions
+from agent_logger.sync.targets.hub_sessions import (
+    _parse_iso,
+    compact_hub_sessions,
+    reconcile_hub_sessions,
+)
 from agent_logger.sync.targets.fleet_health import FleetScanLimits, read_fleet_status
 from agent_logger.sync.worktree_state_namespace import namespace_overlap, ordinary_publication
 from agent_logger.sync import worktree_state_preservation as preservation
@@ -2133,36 +2120,9 @@ class FilesystemTarget(Target):
         state = _existing_relative_directory(base, Path("session-state"))
         if archived is None or state is None:
             return 0
-        protection = self.protection if (self.protection is not None and self.protection.enabled) else None
-        receipts = protected_publication.receipts_dir(base) if protection is not None else None
-        removed_ids: set[str] = set()
-        for arc in archived.iterdir():
-            if not arc.is_file() or not any(
-                arc.name.endswith(s) for s in sessions._ARCHIVE_SUFFIXES
-            ):
-                continue
-            sid = sessions._archive_stem(arc)
-            live = state / sid
-            if sid in removed_ids or not live.is_dir():
-                continue
-            ref = SessionRef(id=sid, kind="archive", path=arc, store=archived)
-            if protection is not None:
-                from agent_logger.sync.protected_archive import verify_protected_archive
-
-                if not verify_protected_archive(
-                    ref, protection, require_receipt=protection.redact_secrets,
-                ):
-                    continue
-            elif not sessions.verify_archive(ref):
-                continue
-            if dry_run:
-                preservation.require_disposable_tree(live)
-            if dry_run or sessions.force_rmtree(live):
-                if not dry_run:
-                    protected_publication.forget_receipt(receipts, sid)
-                # Count successful removes only; OneDrive placeholders can defeat rmtree.
-                removed_ids.add(sid)
-        return len(removed_ids)
+        return reconcile_hub_sessions(
+            base, archived, state, dry_run=dry_run, protection=self.protection,
+        )
 
     def compact_backlog(
         self,
@@ -2183,13 +2143,7 @@ class FilesystemTarget(Target):
         self, root: Path, machine: str, min_age_days: int, codec: str,
         *, tracked_paths: set[str] | None, dry_run: bool,
     ) -> int:
-        """Compact cold hub-only sessions in place under ``{machine}/archived/``.
-
-        ``tracked_paths`` (when provided, for the running machine's own
-        namespace) protects any hub session whose worktree is still tracked --
-        so a hub copy of a live, picker-visible session is never archived even
-        if it is old.
-        """
+        """Compact cold hub-only sessions in place under ``{machine}/archived/``."""
         base = _existing_relative_directory(root, Path(machine))
         if base is None:
             return 0
@@ -2201,13 +2155,8 @@ class FilesystemTarget(Target):
             if dry_run else _ensure_relative_directory(base, Path("archived"))
         )
         return compact_hub_sessions(
-            state,
-            archived,
-            min_age_days,
-            codec,
-            tracked_paths=tracked_paths,
-            dry_run=dry_run,
-            protection=self.protection,
+            state, archived, min_age_days, codec,
+            tracked_paths=tracked_paths, dry_run=dry_run, protection=self.protection,
         )
 
     def doctor(self) -> DoctorResult:

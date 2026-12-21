@@ -95,16 +95,19 @@ def compact_hub_sessions(
         age = _hub_session_age_days(directory, now)
         if age is None or age < min_age_days:
             continue
-        if dry_run:
-            require_disposable_tree(directory)
-            compacted += 1
-            continue
         if protected and protection is not None:
             from agent_logger.sync.protected_archive import (
                 ProtectedArchiveError,
                 archive_protected_session,
+                has_unresolved_live_projection,
             )
 
+            if has_unresolved_live_projection(state.parent, directory.name, protection):
+                continue
+            if dry_run:
+                require_disposable_tree(directory)
+                compacted += 1
+                continue
             try:
                 archive_protected_session(
                     directory, archived, codec=codec, protection=protection,
@@ -113,9 +116,47 @@ def compact_hub_sessions(
                 continue
             compacted += 1
             continue
+        if dry_run:
+            require_disposable_tree(directory)
+            compacted += 1
+            continue
         ref = sessions.archive_session(directory, archived, codec=codec)
         if sessions.verify_archive(ref):
             compacted += 1
         else:
             sessions.remove_archive(ref)
     return compacted
+
+
+def reconcile_hub_sessions(
+    base: Path,
+    archived: Path,
+    state: Path,
+    *,
+    dry_run: bool,
+    protection: ProtectionSettings | None = None,
+) -> int:
+    """Remove uncompressed hub sessions once a verified archive covers them."""
+    if protection is not None and protection.enabled:
+        from agent_logger.sync.protected_archive import reconcile_protected_hub
+
+        return reconcile_protected_hub(base, archived, state, protection, dry_run=dry_run)
+    removed_ids: set[str] = set()
+    for arc in archived.iterdir():
+        if not arc.is_file() or not any(
+            arc.name.endswith(s) for s in sessions._ARCHIVE_SUFFIXES
+        ):
+            continue
+        sid = sessions._archive_stem(arc)
+        live = state / sid
+        if sid in removed_ids or not live.is_dir():
+            continue
+        ref = sessions.SessionRef(id=sid, kind="archive", path=arc, store=archived)
+        if not sessions.verify_archive(ref):
+            continue
+        if dry_run:
+            require_disposable_tree(live)
+        if dry_run or sessions.force_rmtree(live):
+            # Count successful removes only; OneDrive placeholders can defeat rmtree.
+            removed_ids.add(sid)
+    return len(removed_ids)
