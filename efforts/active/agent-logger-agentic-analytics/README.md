@@ -86,8 +86,9 @@ Operator direction (2026-12-20, public-safe verbatim summary):
 - **Corpus reorganization authority:** Operator explicitly authorized fixing the
   organization of already-stored session data (2026-12-20). In `agent-logger`
   source, this is implemented strictly as an **opt-in, dry-run-first,
-  checksum-verified, provenance-preserving** corpus normalizer (never automatic
-  in-place mutation during read-only discovery or analytics runs).
+  settled-source / writer-coordinated, checksum-verified, provenance-preserving**
+  corpus normalizer (retaining active sources and never mutating during
+  read-only discovery or analytics runs).
 
 ## Plan
 
@@ -116,8 +117,8 @@ Operator direction (2026-12-20, public-safe verbatim summary):
 ## Validation Plan
 
 - [ ] Unit + fixture tests covering all historical corpus shapes: live dirs, `.tar.gz`, `.zip` (canonical & legacy leading-dir), rotated `events.<n>.jsonl` chains, `.codespaces`/`.codespaces-live`, container rescue layouts, and legacy pre-`usage_record` transcripts.
-- [ ] Dry-run vs. apply tests for `corpus normalize` proving zero data loss, idempotency, checksum verification, and preserved `worktree-state` boundaries.
-- [ ] Streaming bounded-memory tests for `analytics` schema `v3` extractors and backward-compatible `v2 -> v3` cache migration.
+- [ ] Dry-run vs. apply tests for `corpus normalize` proving zero data loss, idempotency, checksum verification, preserved `worktree-state` boundaries, active-source retention, and rejection of retirement on append/rotation during staging or source change between audit and apply.
+- [ ] Streaming bounded-memory tests for `analytics` schema `v3` extractors (including `subagent.failed` terminal vs. orphaned separation) and backward-compatible `v2 -> v3` cache migration.
 - [ ] Schema-validation and mocked-provider end-to-end tests for Stage-0 packet selection, Stage-1 low-cost rubric extraction (with resume/dedup), and Stage-2 top-tier synthesis.
 - [ ] Full `plugins/agent-logger` `pytest`, `ruff check --select F,E9`, and `python tools/check-install-contract.py` pass with zero violations.
 

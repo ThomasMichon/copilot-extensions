@@ -32,10 +32,16 @@ double-counting logical sessions across storage transitions.
   listing legacy/misplaced layouts, missing uncompressed selector sidecars
   (`workspace.yaml`, `origin.json`), overlapping live + archive duplicates,
   broken rotated chains, and un-indexed `.codespaces`/container rescue folders.
-- **Explicit `--apply` with verification:** Normalizes into the canonical
-  [`docs/archive-sources.md`](../../../plugins/agent-logger/docs/archive-sources.md)
-  layout using atomic staging + SHA-256 / CRC content verification before
-  retiring redundant source copies.
+- **Explicit `--apply` with settled-source verification:** Normalizes into the
+  canonical [`docs/archive-sources.md`](../../../plugins/agent-logger/docs/archive-sources.md)
+  layout using atomic staging + SHA-256 / CRC content verification. Because
+  checksum verification alone cannot make a live source safe to retire (an
+  append or journal rotation during staging, or a change between audit and
+  apply, can leave history absent from the staged copy), retirement requires a
+  confirmed settled/quiesced source or explicit coordination with its writer.
+  Active or mutating sources are always retained rather than retired, and any
+  observed source change between audit, staging, and verification aborts
+  retirement for that session.
 - **Non-destructive invariants:** Never overwrites conflicting same-ID evidence
   (quarantines/reports conflicts explicitly), never modifies typed
   `worktree-state` collections, and writes an append-only normalization journal
@@ -57,7 +63,7 @@ and zero LLM spend.
 | **Productive code output** | `session.shutdown` (`codeChanges`), `tool.execution_complete` (`fileEdits`), `session.task_complete` (`success`) | Files modified, lines added/removed, zero-code-change high-spend flag, `task_complete` count |
 | **Refusal, warning & execution friction** | `session.warning` (`warningType`), `session.error`, `tool.execution_complete` (`sandboxEnforcement`, `shellExecution`, `error`), `assistant.message` | Warning/error counts by type, sandbox/permission denials, non-zero shell exit rate, lightweight refusal/false-blocker pre-tag counts (boolean/count only — no raw text exported) |
 | **Operator rescue / steer cadence** | `user.message` (`source`, `delivery`, timestamps) | Initial prompt vs. follow-up operator steer count, short-interval back-to-back correction bursts |
-| **Dangling local obligations** | `session.schedule_created` vs `session.schedule_cancelled`, `subagent.started` vs `subagent.completed`, unclosed async shells | Uncancelled schedule count, orphaned subagent count, unclosed turn/autopilot indicators |
+| **Dangling local obligations** | `session.schedule_created` vs `session.schedule_cancelled`, `subagent.started` vs terminal (`subagent.completed` or `subagent.failed`), unclosed async shells | Uncancelled schedule count, `failed_subagent_count` (terminal failures tracked distinctly), `orphaned_subagent_count` (started without either terminal event), unclosed turn/autopilot indicators |
 
 ---
 
