@@ -13,7 +13,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import IO, TextIO
+from typing import IO, Any, TextIO
 
 TOOLING_IDLE_TIMEOUT_S = 600.0
 TOOLING_WALL_TIMEOUT_S = 1800.0
@@ -68,49 +68,219 @@ def _write_stream(stream: TextIO, chunk: bytes) -> None:
         pass
 
 
-def _terminate_process_tree(proc: subprocess.Popen[bytes]) -> None:
-    if proc.poll() is not None:
-        return
-    if os.name == "nt":
-        taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
+def _windows_job_extended_limit_type() -> type[Any]:
+    import ctypes
+    from ctypes import wintypes
+
+    class _BasicLimit(ctypes.Structure):
+        _fields_ = [
+            ("PerProcessUserTimeLimit", wintypes.LARGE_INTEGER),
+            ("PerJobUserTimeLimit", wintypes.LARGE_INTEGER),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        ]
+
+    class _IoCounters(ctypes.Structure):
+        _fields_ = [
+            ("ReadOperationCount", ctypes.c_ulonglong),
+            ("WriteOperationCount", ctypes.c_ulonglong),
+            ("OtherOperationCount", ctypes.c_ulonglong),
+            ("ReadTransferCount", ctypes.c_ulonglong),
+            ("WriteTransferCount", ctypes.c_ulonglong),
+            ("OtherTransferCount", ctypes.c_ulonglong),
+        ]
+
+    class _ExtendedLimit(ctypes.Structure):
+        _fields_ = [
+            ("BasicLimitInformation", _BasicLimit),
+            ("IoInfo", _IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    return _ExtendedLimit
+
+
+class _ProcessScope:
+    """Retain ownership of a child's process scope across leader exit."""
+
+    def __init__(self, proc: subprocess.Popen[bytes]) -> None:
+        self._proc = proc
+        self._pgid: int | None = proc.pid if sys.platform != "win32" else None
+        self._win_job: int | None = None
+        if sys.platform == "win32":
+            self._win_job = self._attach_windows_job(proc.pid)
+
+    @staticmethod
+    def _attach_windows_job(pid: int) -> int | None:
+        if sys.platform != "win32":
+            return None
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateJobObjectW.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
+        ]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info_cls = _windows_job_extended_limit_type()
+        info = info_cls()
+        # KILL_ON_JOB_CLOSE (0x2000) | BREAKAWAY_OK (0x0800): allow durable daemons
+        # to break away cleanly while terminating all onboarding workers on failure/timeout.
+        info.BasicLimitInformation.LimitFlags = 0x2000 | 0x0800
+        if not kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+            kernel32.CloseHandle(job)
+            return None
+        # PROCESS_SET_QUOTA (0x0100) | PROCESS_TERMINATE (0x0001)
+        handle = kernel32.OpenProcess(0x0100 | 0x0001, False, pid)
+        if not handle:
+            kernel32.CloseHandle(job)
+            return None
         try:
-            subprocess.run(
-                [str(taskkill), "/PID", str(proc.pid), "/T", "/F"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=15,
-                check=False,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-        except (OSError, subprocess.SubprocessError):
-            pass
-        try:
-            proc.kill()
-        except OSError:
-            pass
-    else:
+            if not kernel32.AssignProcessToJobObject(job, handle):
+                kernel32.CloseHandle(job)
+                return None
+        finally:
+            kernel32.CloseHandle(handle)
+        return int(job)
+
+    def _pgid_alive(self, pgid: int) -> bool:
+        self._proc.poll()
         killpg = getattr(os, "killpg", None)
-        sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
-        if callable(killpg):
-            try:
-                killpg(proc.pid, signal.SIGTERM)
-            except OSError:
-                pass
-            try:
-                proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
+        if not callable(killpg):
+            return False
+        try:
+            killpg(pgid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+        return True
+
+    def _wait_pgid_empty(self, pgid: int, timeout: float) -> bool:
+        deadline = time.monotonic() + timeout
+        while True:
+            if not self._pgid_alive(pgid):
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if self._proc.poll() is None:
                 try:
-                    killpg(proc.pid, sigkill)
+                    self._proc.wait(timeout=min(0.05, remaining))
+                except subprocess.TimeoutExpired:
+                    pass
+            else:
+                time.sleep(min(0.05, remaining))
+
+    def terminate(self) -> None:
+        proc = self._proc
+        if sys.platform == "win32":
+            if self._win_job is not None:
+                import ctypes
+                from ctypes import wintypes
+
+                job = self._win_job
+                self._win_job = None
+                kernel32 = ctypes.windll.kernel32
+                kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+                kernel32.TerminateJobObject.restype = wintypes.BOOL
+                kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+                kernel32.CloseHandle.restype = wintypes.BOOL
+                try:
+                    kernel32.TerminateJobObject(job, 1)
+                finally:
+                    kernel32.CloseHandle(job)
+            if proc.poll() is None:
+                taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
+                try:
+                    subprocess.run(
+                        [str(taskkill), "/PID", str(proc.pid), "/T", "/F"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=15,
+                        check=False,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
+                try:
+                    proc.kill()
                 except OSError:
                     pass
+            try:
+                proc.wait(timeout=10.0)
+            except (OSError, subprocess.SubprocessError):
+                pass
+            return
+
+        pgid = self._pgid
+        killpg = getattr(os, "killpg", None)
+        sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+        if pgid is not None and callable(killpg):
+            if self._pgid_alive(pgid):
+                try:
+                    killpg(pgid, signal.SIGTERM)
+                except OSError:
+                    pass
+                if not self._wait_pgid_empty(pgid, 2.0):
+                    try:
+                        killpg(pgid, sigkill)
+                    except OSError:
+                        pass
+                    self._wait_pgid_empty(pgid, 5.0)
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
         try:
-            proc.kill()
-        except OSError:
+            proc.wait(timeout=10.0)
+        except (OSError, subprocess.SubprocessError):
             pass
-    try:
-        proc.wait(timeout=10.0)
-    except (OSError, subprocess.SubprocessError):
-        pass
+
+    def release_on_success(self) -> None:
+        if sys.platform == "win32" and self._win_job is not None:
+            import ctypes
+            from ctypes import wintypes
+
+            job = self._win_job
+            self._win_job = None
+            kernel32 = ctypes.windll.kernel32
+            kernel32.SetInformationJobObject.argtypes = [
+                wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD,
+            ]
+            kernel32.SetInformationJobObject.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            info_cls = _windows_job_extended_limit_type()
+            info = info_cls()
+            info.BasicLimitInformation.LimitFlags = 0
+            try:
+                kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
+            finally:
+                kernel32.CloseHandle(job)
 
 
 def _drain_pipe(
@@ -168,6 +338,7 @@ def run(
     if os.name != "nt":
         popen_kwargs["start_new_session"] = True
     proc = subprocess.Popen(args, **popen_kwargs)  # type: ignore[call-overload]
+    scope = _ProcessScope(proc)
     started = time.monotonic()
     last_activity = [started]
     activity_lock = threading.Lock()
@@ -196,7 +367,7 @@ def run(
                 idle_for = now - last_activity[0]
             elapsed = now - started
             if idle_timeout > 0 and idle_for >= idle_timeout:
-                _terminate_process_tree(proc)
+                scope.terminate()
                 _join_readers(readers)
                 message = (
                     f"[bootstrap] stage '{stage}' stalled with no output for "
@@ -208,7 +379,7 @@ def run(
                     args, idle_timeout, stage=stage, reason="stalled", elapsed=elapsed,
                 )
             if wall_timeout > 0 and elapsed >= wall_timeout:
-                _terminate_process_tree(proc)
+                scope.terminate()
                 _join_readers(readers)
                 message = (
                     f"[bootstrap] stage '{stage}' exceeded the {wall_timeout:.1f}s "
@@ -228,16 +399,21 @@ def run(
             except subprocess.TimeoutExpired:
                 pass
     except BaseException:
-        if proc.poll() is None:
-            _terminate_process_tree(proc)
+        scope.terminate()
         _join_readers(readers)
         raise
 
-    _join_readers(readers)
     if rc != 0:
+        # Settle any surviving descendant workers before returning failure so a
+        # failing onboarding wrapper cannot leave mutations running in the background.
+        scope.terminate()
+        _join_readers(readers)
         message = f"[bootstrap] stage '{stage}' failed with exit code {rc}.\n"
         _write_stream(sys.stderr, message.encode("utf-8"))
         raise subprocess.CalledProcessError(rc, args)
+
+    _join_readers(readers)
+    scope.release_on_success()
 
 
 def main() -> None:

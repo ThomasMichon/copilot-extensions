@@ -124,7 +124,7 @@ def test_stalled_child_terminates_process_tree_and_names_stage(
         driver.run(
             sys.executable, "-I", "-B", "-c", script, str(grandchild_pid_file),
             stage="onboarding",
-            idle_timeout=0.45,
+            idle_timeout=1.0,
             wall_timeout=10.0,
             poll_interval=0.05,
         )
@@ -137,7 +137,7 @@ def test_stalled_child_terminates_process_tree_and_names_stage(
     assert "stalled" in str(caught.value)
     assert "started-before-stall" in out_stream.getvalue()
     assert "stage 'onboarding' stalled" in err_stream.getvalue()
-    assert elapsed < 5.0
+    assert elapsed < 6.0
     if grandchild_pid_file.is_file():
         gc_pid = int(grandchild_pid_file.read_text(encoding="ascii").strip())
         assert _wait_pid_dead(gc_pid, timeout=5.0), f"grandchild {gc_pid} survived timeout cleanup"
@@ -231,3 +231,95 @@ def test_driver_main_configures_distinct_stage_and_onboarding_budgets(tmp_path: 
     onboarding_kwargs = calls[-1][1]
     assert onboarding_kwargs["idle_timeout"] == driver.ONBOARDING_IDLE_TIMEOUT_S == 1800.0
     assert onboarding_kwargs["wall_timeout"] == driver.ONBOARDING_WALL_TIMEOUT_S == 7200.0
+
+
+def test_nonzero_child_exit_cleans_up_surviving_worker_descendant(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When an onboarding wrapper exits nonzero while a spawned worker is still
+    running, driver.run() must settle the surviving worker before propagating
+    the wrapper's real exit status."""
+    worker_pid_file = tmp_path / "worker.pid"
+    out_stream = io.StringIO()
+    err_stream = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out_stream)
+    monkeypatch.setattr(sys, "stderr", err_stream)
+
+    script = (
+        "import subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)\n"
+        "worker = subprocess.Popen([sys.executable, '-I', '-B', '-c', 'import time; time.sleep(60)'], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
+        "creationflags=flags)\n"
+        "Path(sys.argv[1]).write_text(str(worker.pid), encoding='ascii')\n"
+        "time.sleep(0.1)\n"
+        "raise SystemExit(19)\n"
+    )
+    with pytest.raises(subprocess.CalledProcessError) as caught:
+        driver.run(
+            sys.executable, "-I", "-B", "-c", script, str(worker_pid_file),
+            stage="onboarding",
+            idle_timeout=5.0,
+            wall_timeout=10.0,
+            poll_interval=0.05,
+        )
+
+    assert caught.value.returncode == 19
+    assert worker_pid_file.is_file()
+    worker_pid = int(worker_pid_file.read_text(encoding="ascii").strip())
+    assert _wait_pid_dead(worker_pid, timeout=5.0), f"worker {worker_pid} survived wrapper failure"
+
+
+def test_timeout_kills_sigterm_resistant_descendant_after_leader_exits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Even if the group leader exits immediately on SIGTERM while a grandchild
+    ignores SIGTERM, timeout cleanup must still terminate the surviving grandchild."""
+    grandchild_pid_file = tmp_path / "term_resistant_gc.pid"
+    out_stream = io.StringIO()
+    err_stream = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out_stream)
+    monkeypatch.setattr(sys, "stderr", err_stream)
+
+    gc_code = (
+        "import signal, time\n"
+        "if hasattr(signal, 'SIGTERM'):\n"
+        "    try:\n"
+        "        signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "    except (OSError, ValueError):\n"
+        "        pass\n"
+        "time.sleep(60)\n"
+    )
+    script = (
+        "import signal, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)\n"
+        f"gc = subprocess.Popen([sys.executable, '-I', '-B', '-c', {gc_code!r}], "
+        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
+        "creationflags=flags)\n"
+        "Path(sys.argv[1]).write_text(str(gc.pid), encoding='ascii')\n"
+        "if hasattr(signal, 'SIGTERM'):\n"
+        "    try:\n"
+        "        signal.signal(signal.SIGTERM, lambda *_a: sys.exit(0))\n"
+        "    except (OSError, ValueError):\n"
+        "        pass\n"
+        "print('leader-ready', flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    with pytest.raises(driver.BootstrapStageTimeout) as caught:
+        driver.run(
+            sys.executable, "-I", "-B", "-c", script, str(grandchild_pid_file),
+            stage="onboarding",
+            idle_timeout=1.0,
+            wall_timeout=10.0,
+            poll_interval=0.05,
+        )
+
+    assert caught.value.stage == "onboarding"
+    assert caught.value.reason == "stalled"
+    assert grandchild_pid_file.is_file()
+    gc_pid = int(grandchild_pid_file.read_text(encoding="ascii").strip())
+    assert _wait_pid_dead(gc_pid, timeout=5.0), f"TERM-resistant grandchild {gc_pid} survived timeout"
