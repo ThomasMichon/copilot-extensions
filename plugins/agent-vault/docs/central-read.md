@@ -44,17 +44,19 @@ expiry, the server lease, and the local maximum since the online read. A
 correlated reply uses the broker's fractional timestamp to bound skew
 against the entire request interval. The local safety budget is two
 seconds; broker deadlines are checked at the fast edge of that bound
-so rounding and transit do not extend availability. When available, elapsed
-time counted from before transport floors the receipt and delivery clocks;
-a wall-clock correction cannot hide time spent waiting for the reply.
+so rounding and transit do not extend availability. Qualified elapsed time
+counted from before transport floors the receipt and delivery clocks; a
+wall-clock correction cannot hide time spent waiting for the reply.
 Neither fallback nor reconnect attempts renew it. Definitive denial or an
 authoritative miss replaces the replica with a fence; a failed fence
 blocks offline issuance for that owner without blocking authorized
 online reads. An in-memory witness for the latest delivery and a
 sleep-inclusive clock are required, so offline reads fail closed after
 owner restart, clock rollback, or loss of the protected cache. The default
-elapsed clock uses Linux boot time; without a qualified clock, reads remain
-online-only.
+elapsed clock uses Linux boot time. Without a qualified sleep-inclusive
+clock (including on Windows and macOS unless the owner supplies one),
+enrolled reads refuse before transport. Loss of the clock during a read
+also prevents delivery. Unenrolled routes retain existing local behavior.
 
 The integration tests exercise the owner-to-broker contract using a
 synthetic machine and cache field, injected transport and clocks, and

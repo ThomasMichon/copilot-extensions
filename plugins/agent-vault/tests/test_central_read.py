@@ -289,20 +289,40 @@ def test_excess_fractional_skew_never_uses_existing_backup(
     assert client.read("canary").outcome is Outcome.UNAVAILABLE
 
 
-def test_wall_clock_rollback_cannot_hide_a_response_past_its_deadline(rig: Fixture) -> None:
+@pytest.mark.parametrize(
+    "elapsed_after_transport", [115.0, float("nan")], ids=["qualified", "lost"]
+)
+def test_wall_clock_rollback_cannot_hide_a_response_past_its_deadline(
+    rig: Fixture,
+    elapsed_after_transport: float,
+) -> None:
     assert rig.grant is not None
     rig.grant = replace(rig.grant, expires_at=1010)
 
     def delayed_reply(reply: dict[str, object]) -> object:
-        rig.elapsed += 15
+        rig.elapsed = elapsed_after_transport
         rig.wall += 1
         return reply
 
     rig.inspect_reply = delayed_reply
     client = rig.client()
     assert client.read("canary").outcome is Outcome.REFUSED
+    rig.elapsed = 115.0
     rig.failure = TemporarilyUnavailable()
     assert client.read("canary").outcome is Outcome.UNAVAILABLE
+    assert not rig.local._cache_file.exists()
+
+
+def test_missing_initial_elapsed_sample_refuses_before_transport(rig: Fixture) -> None:
+    rig.elapsed = float("nan")
+
+    def unexpected_reply(reply: dict[str, object]) -> object:
+        pytest.fail("unqualified clock must not reach the broker")
+
+    rig.inspect_reply = unexpected_reply
+    result = rig.client().read("canary")
+    assert (result.outcome, result.value) == (Outcome.REFUSED, None)
+    assert [event.outcome for event in rig.events] == [Outcome.REFUSED]
     assert not rig.local._cache_file.exists()
 
 

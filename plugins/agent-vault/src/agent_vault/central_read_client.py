@@ -84,7 +84,7 @@ class MachineIdentity:
 @dataclass(frozen=True)
 class _ReadTime:
     wall: float
-    elapsed: float | None
+    elapsed: float
 
 
 @dataclass(frozen=True)
@@ -205,16 +205,13 @@ class CentralReadClient:
 
     def _request_start(self) -> _ReadTime | None:
         elapsed, wall = self._elapsed_time(), self._wall_time()
-        return _ReadTime(wall, elapsed) if wall is not None else None
+        if wall is None or elapsed is None:
+            return None
+        return _ReadTime(wall, elapsed)
 
     def _request_time(self, start: _ReadTime) -> _ReadTime | None:
-        wall = self._wall_time()
-        if wall is None:
-            return None
-        if start.elapsed is None:
-            return _ReadTime(wall, None)
-        elapsed = self._elapsed_time()
-        if elapsed is None:
+        wall, elapsed = self._wall_time(), self._elapsed_time()
+        if wall is None or elapsed is None:
             return None
         return _ReadTime(max(wall, start.wall + (elapsed - start.elapsed)), elapsed)
 
@@ -236,7 +233,6 @@ class CentralReadClient:
             or not scope.offline_seconds
             or lease.offline_until is None
             or now.wall + _MAX_CLOCK_SKEW >= lease.offline_until
-            or now.elapsed is None
         ):
             return
         wall_deadline = min(
