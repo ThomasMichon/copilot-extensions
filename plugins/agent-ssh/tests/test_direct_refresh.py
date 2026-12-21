@@ -191,18 +191,27 @@ def test_refresh_will_not_take_custody_of_another_registry(
     assert existing_path.read_text(encoding="utf-8") == existing
 
 
+@pytest.mark.parametrize("opaque_claim", [False, True])
 def test_refresh_will_not_shadow_another_managed_transport(
-    paths: Paths, capsys: pytest.CaptureFixture[str],
+    paths: Paths, capsys: pytest.CaptureFixture[str], opaque_claim: bool,
 ) -> None:
     _, config, config_d = paths
     _adopt_include(config, config_d)
     original_config = config.read_bytes()
     config_d.mkdir(parents=True)
+    plan = direct_refresh.prepare(paths[0], config_d, config)
     peer = config_d / "50-agent-ssh-dtssh.conf"
-    original = "# agent-ssh :: transport=dtssh\nHost desk-guest\n    User another\n"
+    original = "# agent-ssh :: transport=dtssh\n"
+    if opaque_claim:
+        original += "CanonicalizeHostname no\n"
+    original += "Host desk-guest\n    User another\n"
     peer.write_text(original, encoding="utf-8")
-    assert cli.main([*_args(*paths), "--apply"]) == 2
-    assert "belongs to another transport" in capsys.readouterr().err
+    expected = "alias ownership is incomplete" if opaque_claim else "belongs to another transport"
+    for apply in ([], ["--apply"]):
+        assert cli.main([*_args(*paths), *apply]) == 2
+        assert expected in capsys.readouterr().err
+    with pytest.raises(ValueError, match=expected):
+        direct_refresh.publish(plan, config_d=config_d, ssh_config=config)
     assert peer.read_text(encoding="utf-8") == original
     assert not (config_d / "50-agent-ssh-direct.conf").exists()
     assert config.read_bytes() == original_config

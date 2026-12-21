@@ -683,7 +683,9 @@ def validate_publication_predecessor(
 
     proposed = {alias.casefold() for alias in profile_aliases(cfg)}
     current = (
-        publication_predecessor(target_frag, proposed, targeted=target is not None)
+        publication_predecessor(
+            target_frag, proposed, targeted=target is not None, require_complete_siblings=refresh_existing,
+        )
         if target_frag is not None
         else None
     )
