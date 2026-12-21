@@ -244,13 +244,14 @@ Ordinary incremental publications on unrelated branches can overlap at transport
 Explicit `--rewrite-pr` retains its outer publication/installation authority
 locks through transport because destructive ownership changes remain serialized;
 the ordinary transport concurrency guarantee does not apply to that path.
-Same-branch updates retain explicit
-Git expected-object leases and owned-rebase proof, so competing writers are
-accepted or rejected atomically by the remote rather than serialized across the
-whole clone. All pre-push hooks and bounded process-tree timeouts still apply.
+Same-branch updates retain their lease and ownership checks. Only explicit
+rewrites of a verified, exclusively owned worktree-scoped head send `--force`
+without a lease. All pre-push hooks and bounded process-tree timeouts still apply.
 After a successful push, a short locked refresh preserves remote-tracking refs
 only if the named remote still matches the captured destination; a remote
 repoint never credits the old push to the new repository.
+For unleased force pushes, transport and tracking refresh use the same source
+commit ID, resolved before the push if the source is symbolic.
 Captured nonblank URLs and local-path identities retain their exact whitespace.
 Quoted temporary configuration preserves logical remote names containing `=`
 for forwarded hook lookups. The post-push probe

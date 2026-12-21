@@ -117,7 +117,7 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     )
     pr_publication_labels_cli.add_options(p)
     p.add_argument("--rewrite-pr", action="store_true",
-                   help="Intentionally publish rewritten owned PR history using its recorded exact head lease")
+                   help="Intentionally rewrite a verified private PR head from its owning worktree")
     p.add_argument(
         "--break-glass-reason", default=None, metavar="REASON",
         help="Recover the owning worktree's existing PR despite incomplete historical ownership. "
