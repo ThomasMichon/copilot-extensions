@@ -1,0 +1,9 @@
+{
+  "comment": "Show immediate in-flight and ephemeral receipt toasts for request-backed form confirmations instead of pushing a delayed modal over active work",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

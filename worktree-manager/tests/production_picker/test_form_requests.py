@@ -4,10 +4,12 @@ import asyncio
 from copy import deepcopy
 from dataclasses import replace
 import json
+from pathlib import Path
 import sys
+from typing import Any
 
 import pytest
-from textual.widgets import Input, OptionList, Static
+from textual.widgets import Input, OptionList, Static  # type: ignore[import-not-found]
 
 from worktree_manager.form_requests import (
     prepared_record, recovery_records, recovery_text, request_contract,
@@ -16,17 +18,18 @@ from worktree_manager.form_requests import (
 from worktree_manager.plugin_contracts import ContractError, parse_manifest
 from worktree_manager.production_picker.picker_tui import pivots
 from worktree_manager.production_picker.picker_tui import engine_form_requests as requests
+from worktree_manager.production_picker.picker_tui.pivot_manifest import RegisteredPivot
 
 pytestmark = pytest.mark.contract("worktree_manager.form_requests")
 
-SPEC = {
+SPEC: dict[str, Any] = {
     "prepare": ["provider", "prepare", "{task_id}", "{request_id}", "{json.owner_scope}", "{fields}"],
     "receipt": ["provider", "receipt", "{json.prepared_request}"],
     "scope_from": "owner_scope", "prepared_scope_from": "scope", "identity_from": "id",
 }
 
 
-def manifest():
+def manifest() -> dict[str, Any]:
     return {
         "schema_version": 1, "label": "Examples", "list": ["provider", "list", "--machine", "{machine}"],
         "view_actions": [{
@@ -39,15 +42,15 @@ def manifest():
     }
 
 
-def registered(raw=None):
+def registered(raw: dict[str, Any] | None = None) -> RegisteredPivot:
     return pivots.parse_manifest(raw or manifest(), name="examples", source_path="owned.json")
 
 
-def form_action(reg):
+def form_action(reg: Any) -> Any:
     return next(action for action in (*reg.actions, *reg.view_actions) if action.form)
 
 
-def context():
+def context() -> dict[str, Any]:
     return {
         "request_id": "original/id", "task_id": "task-one", "machine": "host",
         "owner_scope": {"installation": "install-one", "queue": "queue-one", "machine": "host"},
@@ -55,7 +58,7 @@ def context():
     }
 
 
-def original(reg=None):
+def original(reg: RegisteredPivot | None = None) -> dict[str, Any]:
     reg = reg or registered()
     ctx = context()
     return prepared_record(
@@ -66,12 +69,13 @@ def original(reg=None):
 
 
 @pytest.mark.parametrize("view", [False, True])
-def test_both_parsers_preserve_request_abi_and_json_tokens_are_single_pass(view):
+def test_both_parsers_preserve_request_abi_and_json_tokens_are_single_pass(view: bool) -> None:
     raw = manifest()
     if view:
         raw["view_actions"].append(raw["actions"].pop())
     general = parse_manifest(raw, name="examples", marketplace="demo", plugin="provider", source_path="owned.json")
     reg = registered(raw)
+    assert general.pivot is not None
     assert form_action(general.pivot).form == form_action(reg).form
     ctx = context()
     assert json.loads(pivots.format_form_template(
@@ -84,7 +88,7 @@ def test_both_parsers_preserve_request_abi_and_json_tokens_are_single_pass(view)
 
 
 @pytest.mark.parametrize("mutation", ["prepare", "receipt", "scope_from", "unknown", "nonform"])
-def test_unknown_or_malformed_request_contract_is_incompatible(mutation):
+def test_unknown_or_malformed_request_contract_is_incompatible(mutation: str) -> None:
     raw = manifest()
     action = raw["actions"][0]
     if mutation == "unknown":
@@ -100,7 +104,7 @@ def test_unknown_or_malformed_request_contract_is_incompatible(mutation):
 
 
 @pytest.mark.parametrize("view", [False, True])
-def test_configuration_never_silently_ignores_an_operational_request_contract(view):
+def test_configuration_never_silently_ignores_an_operational_request_contract(view: bool) -> None:
     raw = manifest()
     raw.update(placement="config", scope="global")
     if view:
@@ -111,7 +115,9 @@ def test_configuration_never_silently_ignores_an_operational_request_contract(vi
         registered(raw)
 
 
-def test_prepare_and_receipt_commands_are_rewritten_to_current_payload(tmp_path, monkeypatch):
+def test_prepare_and_receipt_commands_are_rewritten_to_current_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import os
     from worktree_manager.production_picker.picker_tui.pivot_registry_materialization import _rewrite_manifest_commands
     root = tmp_path / "provider"
@@ -120,7 +126,7 @@ def test_prepare_and_receipt_commands_are_rewritten_to_current_payload(tmp_path,
     binary.write_text("provider", encoding="utf-8")
     binary.chmod(0o755)
     monkeypatch.setenv("PATH", "")
-    rewritten = _rewrite_manifest_commands(manifest(), root=root, require_targets=True)
+    rewritten: Any = _rewrite_manifest_commands(manifest(), root=root, require_targets=True)
     spec = rewritten["actions"][0]["request"]
     assert spec["prepare"][0] == spec["receipt"][0] == str(binary)
     binary.unlink()
@@ -130,8 +136,8 @@ def test_prepare_and_receipt_commands_are_rewritten_to_current_payload(tmp_path,
 
 
 def test_recovery_rescans_current_attributed_template_and_refuses_removed_or_manual_provider(
-    tmp_path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from test_pivot_registry import _active_report, _command
     from worktree_manager.production_picker.picker_tui import pivot_registry_scan
     root, registry = tmp_path / "provider", tmp_path / "pivots"
@@ -160,8 +166,8 @@ def test_recovery_rescans_current_attributed_template_and_refuses_removed_or_man
 
 @pytest.mark.parametrize("uncertainty", ["registry", "entry", "template", "activation"])
 def test_indeterminate_reads_never_reuse_display_cache_as_execution_authority(
-    tmp_path, monkeypatch, uncertainty,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, uncertainty: str,
+) -> None:
     from test_pivot_registry import _active_report, _command
     from dropin_registry import ScanAuthority, ScanSnapshot
     from plugin_activation import ActivationReport
@@ -184,23 +190,23 @@ def test_indeterminate_reads_never_reuse_display_cache_as_execution_authority(
             lambda *_args, **_kwargs: ScanSnapshot("pivots", ScanAuthority.INDETERMINATE),
         )
     elif uncertainty == "entry":
-        read = pivot_registry_scan._read_json
+        read: Any = getattr(pivot_registry_scan, "_read_json")
 
-        def unreadable(path):
-            if path == registry / "examples.json":
+        def unreadable(target: Path) -> Any:
+            if target == registry / "examples.json":
                 raise PermissionError("entry temporarily unreadable")
-            return read(path)
+            return read(target)
 
         monkeypatch.setattr(pivot_registry_scan, "_read_json", unreadable)
     elif uncertainty == "template":
-        def unreadable_template(*_args):
+        def unreadable_template(*_args: Any) -> Any:
             raise PermissionError("template temporarily unreadable")
 
         monkeypatch.setattr(pivot_registry_scan, "_read_verified_template", unreadable_template)
     else:
         activation = ActivationReport(ScanAuthority.INDETERMINATE, {})
 
-    def unexpected(*_args, **_kwargs):
+    def unexpected(*_args: Any, **_kwargs: Any) -> Any:
         pytest.fail("uncertain attribution must not invoke any provider command")
 
     monkeypatch.setattr(tasks.RegisteredPivotRuntime, "run_resolved", unexpected)
@@ -215,7 +221,7 @@ def test_indeterminate_reads_never_reuse_display_cache_as_execution_authority(
     assert path.exists()
 
 
-def test_retained_request_is_detached_and_never_captures_unreferenced_task_output(tmp_path):
+def test_retained_request_is_detached_and_never_captures_unreferenced_task_output(tmp_path: Path) -> None:
     reg = registered()
     ctx = context()
     prepared = {"id": ctx["request_id"], "scope": ctx["owner_scope"], "wire": ["original"]}
@@ -232,9 +238,9 @@ def test_retained_request_is_detached_and_never_captures_unreferenced_task_outpu
 
 
 @pytest.mark.parametrize("part", ["id", "scope", "nan"])
-def test_prepare_rejects_unbound_nonfinite_or_wrong_identity(part):
+def test_prepare_rejects_unbound_nonfinite_or_wrong_identity(part: str) -> None:
     reg, ctx = registered(), context()
-    prepared = {"id": ctx["request_id"], "scope": ctx["owner_scope"]}
+    prepared: dict[str, Any] = {"id": ctx["request_id"], "scope": ctx["owner_scope"]}
     if part == "nan":
         prepared["number"] = float("nan")
     else:
@@ -243,7 +249,7 @@ def test_prepare_rejects_unbound_nonfinite_or_wrong_identity(part):
         prepared_record(reg, reg.actions[0], ctx, {}, {}, prepared)
 
 
-def test_previous_legacy_wrong_scope_and_corrupt_values_stay_visible_read_only(tmp_path):
+def test_previous_legacy_wrong_scope_and_corrupt_values_stay_visible_read_only(tmp_path: Path) -> None:
     (tmp_path / "old.json").write_text('{"values":{"answer":"old"}}', encoding="utf-8")
     (tmp_path / "corrupt.json").write_text("{", encoding="utf-8")
     (tmp_path / "scalar.json").write_text("[]", encoding="utf-8")
@@ -263,7 +269,7 @@ def test_previous_legacy_wrong_scope_and_corrupt_values_stay_visible_read_only(t
 @pytest.mark.parametrize("change", [
     "provider", "installation", "action", "form", "unavailable", "source_owner", "scope", "confirm",
 ])
-def test_changed_current_provider_or_contract_is_not_saved_execution_authority(change):
+def test_changed_current_provider_or_contract_is_not_saved_execution_authority(change: str) -> None:
     reg = registered()
     record = original(reg)
     if change == "provider":
@@ -287,7 +293,7 @@ def test_changed_current_provider_or_contract_is_not_saved_execution_authority(c
     assert record == original(reg)
 
 
-def provider(tmp_path, *, view=False):
+def provider(tmp_path: Path, *, view: bool = False) -> RegisteredPivot:
     script = tmp_path / "provider.py"
     script.write_text(
         "import json,sys\n"
@@ -317,14 +323,17 @@ def provider(tmp_path, *, view=False):
 
 
 @pytest.mark.parametrize("view", [False, True])
-def test_actual_runtime_replay_after_response_loss_and_restart_keeps_original_wire(tmp_path, monkeypatch, view):
+def test_actual_runtime_replay_after_response_loss_and_restart_keeps_original_wire(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, view: bool,
+) -> None:
     reg = provider(tmp_path, view=view)
     action = form_action(reg)
     monkeypatch.setattr(requests, "current_request_registrations", lambda: [reg])
     assert requests.current_request_action(request_contract(reg, action)) == (reg, action)
     ctx = context()
     from worktree_manager.production_picker.picker_tui import tasks
-    argv = pivots.format_form_template(action.form["request"]["prepare"], ctx, {"answer": "{task_id}"})
+    form_spec: Any = action.form
+    argv = pivots.format_form_template(form_spec["request"]["prepare"], ctx, {"answer": "{task_id}"})
     ok, output = tasks.RegisteredPivotRuntime(reg).run_json_resolved(argv)
     assert ok, output
     record = prepared_record(reg, action, ctx, {"answer": "{task_id}"}, {}, json.loads(output))
@@ -346,23 +355,33 @@ def test_actual_runtime_replay_after_response_loss_and_restart_keeps_original_wi
 
 @pytest.mark.parametrize("view", [False, True])
 def test_native_prepare_persists_before_submit_and_global_recovery_cancel_never_erases(
-    tmp_path, monkeypatch, view,
-):
-    from test_config_actions import _wait
-    from test_picker_tui import _fixture_source, _wait_for_initial_setup
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, view: bool,
+) -> None:
+    from test_config_actions import _wait as _wait_fn
+    from test_picker_tui import _fixture_source as _fixture_source_fn, _wait_for_initial_setup
     from worktree_manager.production_picker.picker_tui.engine import PickerApp, PickerScreen
     from worktree_manager.production_picker.picker_tui.configuration_form import CommandResultScreen
     from worktree_manager.production_picker.picker_tui.engine_action_confirm import ActionConfirmScreen
     from worktree_manager.production_picker.picker_tui.engine_dialogs import TaskMenuScreen
-    from worktree_manager.production_picker.picker_tui.steering import PivotFormScreen
+    from worktree_manager.production_picker.picker_tui.steering_form import PivotFormScreen
 
+    _wait: Any = _wait_fn
+    _fixture_source: Any = _fixture_source_fn
     directory = tmp_path / "drafts"
     monkeypatch.setenv("AGENT_WORKTREES_STEER_DRAFTS", str(directory))
     reg = provider(tmp_path, view=view)
     monkeypatch.setattr(requests, "current_request_registrations", lambda: [reg])
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(_fixture_source(), live=False)
+        notices: list[tuple[str, dict[str, Any]]] = []
+        orig_notify = app.notify
+
+        def _capture_notify(msg: str, **kw: Any) -> None:
+            notices.append((msg, kw))
+            orig_notify(msg, **kw)
+
+        monkeypatch.setattr(app, "notify", _capture_notify)
         async with app.run_test() as pilot:
             picker = app.query_one(PickerScreen)
             await _wait_for_initial_setup(pilot, picker)
@@ -374,15 +393,14 @@ def test_native_prepare_persists_before_submit_and_global_recovery_cancel_never_
             }}
             picker._open_pivot_form(reg, form_action(reg), rec, rec, "Original question")
             await _wait(pilot, lambda: isinstance(app.screen, PivotFormScreen))
-            form = app.screen
+            form: Any = app.screen
             form.query_one(Input).value = "literal {task_id} [red]plain"
             form._confirm()
-            await _wait(pilot, lambda: isinstance(app.screen, CommandResultScreen) and not app.screen.pending)
-            assert "accepted response lost" in str(app.screen.query_one("#command-result", Static).content)
+            await _wait(pilot, lambda: any("accepted response lost" in msg for msg, _kw in notices))
+            assert app.screen is picker.screen
             record_path = next(path for path, _record, diagnostic in recovery_records(directory) if not diagnostic)
             assert record_path.exists() and form._draft_path().exists()
-            app.screen.action_close()
-            await pilot.pause()
+            assert any(str(record_path) in msg and kw.get("severity") == "error" for msg, kw in notices)
             # No registered provider pane or board row is needed for global recovery.
             await pilot.press("ctrl+shift+r")
             await _wait(pilot, lambda: isinstance(app.screen, TaskMenuScreen))
@@ -418,14 +436,16 @@ def test_native_prepare_persists_before_submit_and_global_recovery_cancel_never_
 @pytest.mark.parametrize("stage", ["prepare", "submit"])
 @pytest.mark.parametrize("state", ["pending", "error"])
 def test_new_request_rechecks_source_but_retained_recovery_stays_independent(
-    tmp_path, monkeypatch, stage, state,
-):
-    from test_config_actions import _wait
-    from test_picker_tui import _fixture_source, _wait_for_initial_setup
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage: str, state: str,
+) -> None:
+    from test_config_actions import _wait as _wait_fn
+    from test_picker_tui import _fixture_source as _fixture_source_fn, _wait_for_initial_setup
     from worktree_manager.production_picker.picker_tui.engine import PickerApp, PickerScreen
     from worktree_manager.production_picker.picker_tui.configuration_form import CommandResultScreen
     from worktree_manager.production_picker.picker_tui.steering import SubmitErrorScreen
 
+    _wait: Any = _wait_fn
+    _fixture_source: Any = _fixture_source_fn
     directory = tmp_path / "drafts"
     monkeypatch.setenv("AGENT_WORKTREES_STEER_DRAFTS", str(directory))
     reg = provider(tmp_path)
@@ -434,18 +454,26 @@ def test_new_request_rechecks_source_but_retained_recovery_stays_independent(
     draft = tmp_path / "local-response.json"
     draft.write_text('{"answer":"original"}', encoding="utf-8")
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(_fixture_source(), live=False)
+        notices: list[tuple[str, dict[str, Any]]] = []
+        orig_notify = app.notify
+
+        def _capture_notify(msg: str, **kw: Any) -> None:
+            notices.append((msg, kw))
+            orig_notify(msg, **kw)
+
+        monkeypatch.setattr(app, "notify", _capture_notify)
         async with app.run_test() as pilot:
             picker = app.query_one(PickerScreen)
             await _wait_for_initial_setup(pilot, picker)
             runtime = picker._pivot_runtime(reg)
             runtime._cache["host"] = ("ready", [], "")
             monkeypatch.setattr(runtime, "ensure", lambda *_args: None)
-            held = []
+            held: list[tuple[str, Any, Any, dict[str, Any]]] = []
             run_background = picker._run_bg
 
-            def enqueue(label, work, done=None, **kwargs):
+            def enqueue(label: str, work: Any, done: Any = None, **kwargs: Any) -> None:
                 if label == ("Preparing original request" if stage == "prepare" else action.label):
                     held.append((label, work, done, kwargs))
                 else:
@@ -472,14 +500,12 @@ def test_new_request_rechecks_source_but_retained_recovery_stays_independent(
                 assert not (tmp_path / "prepared").exists()
                 assert recovery_records(directory) == []
             else:
-                await _wait(pilot, lambda: isinstance(app.screen, CommandResultScreen) and not app.screen.pending)
-                assert "Source read is not current" in str(app.screen.query_one("#command-result", Static).content)
+                await _wait(pilot, lambda: any("Source read is not current" in msg for msg, _kw in notices))
+                assert app.screen is picker.screen
                 assert (tmp_path / "prepared").exists()
                 path, record, diagnostic = recovery_records(directory)[0]
                 assert not diagnostic and record["values"] == {"answer": "original"}
                 assert not (tmp_path / "accepted.json").exists()
-                app.screen.action_close()
-                await pilot.pause()
                 picker._run_form_recovery(path, record)
                 await _wait(pilot, lambda: isinstance(app.screen, CommandResultScreen) and not app.screen.pending)
                 assert "accepted response lost" in str(app.screen.query_one("#command-result", Static).content)
@@ -493,13 +519,15 @@ def test_new_request_rechecks_source_but_retained_recovery_stays_independent(
 
 @pytest.mark.parametrize("read_state", ["loading", "error", "replacement"])
 def test_native_recovery_view_action_does_not_depend_on_board_read(
-    tmp_path, monkeypatch, read_state,
-):
-    from test_config_actions import _wait
-    from test_picker_tui import _fixture_source, _wait_for_initial_setup
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_state: str,
+) -> None:
+    from test_config_actions import _wait as _wait_fn
+    from test_picker_tui import _fixture_source as _fixture_source_fn, _wait_for_initial_setup
     from worktree_manager.production_picker.picker_tui.engine import PickerApp, PickerScreen
     from worktree_manager.production_picker.picker_tui.engine_form_requests import RetainedResponsesMenu
 
+    _wait: Any = _wait_fn
+    _fixture_source: Any = _fixture_source_fn
     directory = tmp_path / "drafts"
     monkeypatch.setenv("AGENT_WORKTREES_STEER_DRAFTS", str(directory))
     retained = retain_request(directory, original())
@@ -510,7 +538,7 @@ def test_native_recovery_view_action_does_not_depend_on_board_read(
     })
     reg = registered(raw)
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(_fixture_source(), live=False)
         async with app.run_test() as pilot:
             picker = app.query_one(PickerScreen)
@@ -543,43 +571,46 @@ def test_native_recovery_view_action_does_not_depend_on_board_read(
 
 
 @pytest.mark.parametrize("failure", ["write", "publication", "directory"])
-def test_local_request_write_failure_prevents_any_submit(tmp_path, monkeypatch, failure):
+def test_local_request_write_failure_prevents_any_submit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
     from worktree_manager import form_draft_storage as storage
     from worktree_manager.production_picker.picker_tui.engine_form_requests import PivotFormRequestActionsMixin
     reg = provider(tmp_path)
     monkeypatch.setattr(requests, "current_request_registrations", lambda: [reg])
     monkeypatch.setenv("AGENT_WORKTREES_STEER_DRAFTS", str(tmp_path / "new" / "drafts"))
 
-    def denied(*_args, **_kwargs):
+    def denied(*_args: Any, **_kwargs: Any) -> Any:
         raise OSError("durability barrier failed")
 
+    storage_os: Any = getattr(storage, "os")
     if failure == "write":
-        monkeypatch.setattr(storage.os, "fsync", denied)
-    elif storage.os.name == "nt":
-        move = storage._windows_move
+        monkeypatch.setattr(storage_os, "fsync", denied)
+    elif storage_os.name == "nt":
+        move: Any = storage._windows_move
 
-        def fail_barrier(source, destination, *, replace):
+        def fail_barrier(source: Any, destination: Any, *, replace: bool) -> None:
             if replace == (failure == "publication"):
                 denied()
             move(source, destination, replace=replace)
 
         monkeypatch.setattr(storage, "_windows_move", fail_barrier)
     else:
-        monkeypatch.setattr(storage.os if failure == "publication" else storage,
+        monkeypatch.setattr(storage_os if failure == "publication" else storage,
                             "replace" if failure == "publication" else "_sync_directory", denied)
-    screens = []
+    screens: list[Any] = []
 
     class Picker(PivotFormRequestActionsMixin):
         app = type("Screens", (), {"push_screen": lambda _self, screen: screens.append(screen)})()
 
-        def _pivot_runtime(self, selected):
+        def _pivot_runtime(self, selected: RegisteredPivot) -> Any:
             from worktree_manager.production_picker.picker_tui import tasks
             return tasks.RegisteredPivotRuntime(selected)
 
-        def _run_bg(self, label, work, done, **_kwargs):
+        def _run_bg(self, label: str, work: Any, done: Any, **_kwargs: Any) -> None:
             done(work())
 
-        def _run_pivot_form_submit(self, *_args, **_kwargs):
+        def _submit_prepared_pivot_form(self, *_args: Any, **_kwargs: Any) -> None:
             pytest.fail("submit must not leave the client before durable retention")
 
     Picker()._prepare_pivot_form_submit(
@@ -589,7 +620,7 @@ def test_local_request_write_failure_prevents_any_submit(tmp_path, monkeypatch, 
     assert screens and not (tmp_path / "accepted.json").exists()
 
 
-def test_corrupt_observation_does_not_hide_original_or_other_observations(tmp_path):
+def test_corrupt_observation_does_not_hide_original_or_other_observations(tmp_path: Path) -> None:
     from worktree_manager.form_requests import observe_request
     record = original()
     path = retain_request(tmp_path, record)
@@ -603,8 +634,8 @@ def test_corrupt_observation_does_not_hide_original_or_other_observations(tmp_pa
 
 
 def test_recovered_retry_reestablishes_durability_and_still_allows_receipt_reads(
-    tmp_path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import os
     from types import SimpleNamespace
     from worktree_manager import form_draft_storage as storage
@@ -612,9 +643,9 @@ def test_recovered_retry_reestablishes_durability_and_still_allows_receipt_reads
     reg, record = registered(), original()
     directory = tmp_path / "new-parent" / "new-child"
     directory.mkdir(parents=True)
-    calls = []
+    calls: list[Any] = []
 
-    def denied(_path):
+    def denied(_path: Any) -> Any:
         raise OSError("directory publication failed")
 
     monkeypatch.setattr(storage, "os", SimpleNamespace(
@@ -627,7 +658,7 @@ def test_recovered_retry_reestablishes_durability_and_still_allows_receipt_reads
     assert restored == record and not diagnostic
     monkeypatch.setattr(requests, "current_request_registrations", lambda: [reg])
 
-    def run(_runtime, argv, **_kwargs):
+    def run(_runtime: Any, argv: Any, **_kwargs: Any) -> tuple[bool, str]:
         calls.append(argv)
         return True, "original owner receipt"
 
@@ -647,19 +678,23 @@ def test_recovered_retry_reestablishes_durability_and_still_allows_receipt_reads
 
 
 @pytest.mark.parametrize("failure", [False, True])
-def test_inspection_keeps_ui_responsive_while_observation_read_is_held(tmp_path, monkeypatch, failure):
+def test_inspection_keeps_ui_responsive_while_observation_read_is_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: bool,
+) -> None:
     import threading
-    from test_config_actions import _wait
-    from test_picker_tui import _fixture_source, _wait_for_initial_setup
+    from test_config_actions import _wait as _wait_fn
+    from test_picker_tui import _fixture_source as _fixture_source_fn, _wait_for_initial_setup
     from worktree_manager.production_picker.picker_tui.engine import PickerApp, PickerScreen
     from worktree_manager.production_picker.picker_tui.configuration_form import CommandResultScreen
     from worktree_manager.production_picker.picker_tui.engine_dialogs import TaskMenuScreen
 
+    _wait: Any = _wait_fn
+    _fixture_source: Any = _fixture_source_fn
     entered, release = threading.Event(), threading.Event()
     ui_thread = threading.get_ident()
     path = retain_request(tmp_path, original())
 
-    def held_read(*_args):
+    def held_read(*_args: Any) -> str:
         assert threading.get_ident() != ui_thread, "inspection I/O must not run on UI thread"
         entered.set()
         assert release.wait(5), "test must release worker while UI remains responsive"
@@ -669,7 +704,7 @@ def test_inspection_keeps_ui_responsive_while_observation_read_is_held(tmp_path,
 
     monkeypatch.setattr(requests, "recovery_text", held_read)
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(_fixture_source(), live=False)
         async with app.run_test() as pilot:
             picker = app.query_one(PickerScreen)
@@ -695,25 +730,28 @@ def test_inspection_keeps_ui_responsive_while_observation_read_is_held(tmp_path,
 
 @pytest.mark.parametrize("failure", [False, True])
 def test_prepared_submit_refreshes_original_scope_and_retains_path_even_on_resolution_error(
-    tmp_path, monkeypatch, failure,
-):
-    from test_config_actions import _wait
-    from test_picker_tui import _fixture_source, _wait_for_initial_setup
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: bool,
+) -> None:
+    from test_config_actions import _wait as _wait_fn
+    from test_picker_tui import _fixture_source as _fixture_source_fn, _wait_for_initial_setup
     from worktree_manager.production_picker.picker_tui.engine import PickerApp, PickerScreen
     from worktree_manager.production_picker.picker_tui.configuration_form import CommandResultScreen
+
+    _wait: Any = _wait_fn
+    _fixture_source: Any = _fixture_source_fn
     reg = registered()
     record = original(reg)
     path = retain_request(tmp_path, record)
-    refreshed = []
+    refreshed: list[str] = []
 
-    def execute(*_args, **_kwargs):
+    def execute(*_args: Any, **_kwargs: Any) -> tuple[bool, str]:
         if failure:
             raise ValueError("provider changed")
         return True, "original receipt"
 
     monkeypatch.setattr(requests, "run_retained_request", execute)
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(_fixture_source(), live=False)
         async with app.run_test() as pilot:
             picker = app.query_one(PickerScreen)
@@ -735,26 +773,30 @@ def test_prepared_submit_refreshes_original_scope_and_retains_path_even_on_resol
 @pytest.mark.parametrize("outcome", ["success", "uncertain", "blocked", "receipt"])
 @pytest.mark.parametrize("account_scoped", [False, True])
 def test_recovered_submit_refreshes_original_scope_without_polling(
-    tmp_path, monkeypatch, outcome, account_scoped,
-):
-    from test_config_actions import _wait
-    from test_picker_tui import _fixture_source, _wait_for_initial_setup
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str, account_scoped: bool,
+) -> None:
+    from test_config_actions import _wait as _wait_fn
+    from test_picker_tui import _fixture_source as _fixture_source_fn, _wait_for_initial_setup
     from worktree_manager.production_picker.picker_tui.engine import PickerApp, PickerScreen
     from worktree_manager.production_picker.picker_tui.configuration_form import CommandResultScreen
+
+    _wait: Any = _wait_fn
+    _fixture_source: Any = _fixture_source_fn
     reg = replace(registered(), scope="account" if account_scoped else "machine")
     record = original(reg)
     path = retain_request(tmp_path, record)
-    invalidated, refreshed = [], []
+    invalidated: list[str] = []
+    refreshed: list[str] = []
     monkeypatch.setattr(requests, "current_request_registrations", lambda: [reg])
 
-    def execute(*_args, **_kwargs):
+    def execute(*_args: Any, **_kwargs: Any) -> tuple[bool, str]:
         if outcome == "blocked":
             raise OSError("durable retention failed; no command")
         return outcome != "uncertain", "original receipt or uncertain command output"
 
     monkeypatch.setattr(requests, "run_retained_request", execute)
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(_fixture_source(), live=False)
         async with app.run_test() as pilot:
             picker = app.query_one(PickerScreen)
@@ -772,11 +814,16 @@ def test_recovered_submit_refreshes_original_scope_without_polling(
     asyncio.run(run())
 
 
-def test_recovered_uncertain_submit_replaces_real_cached_rows_without_polling(tmp_path, monkeypatch):
-    from test_config_actions import _wait
-    from test_picker_tui import _fixture_source, _wait_for_initial_setup
+def test_recovered_uncertain_submit_replaces_real_cached_rows_without_polling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_config_actions import _wait as _wait_fn
+    from test_picker_tui import _fixture_source as _fixture_source_fn, _wait_for_initial_setup
     from worktree_manager.production_picker.picker_tui.engine import PickerApp, PickerScreen
     from worktree_manager.production_picker.picker_tui.configuration_form import CommandResultScreen
+
+    _wait: Any = _wait_fn
+    _fixture_source: Any = _fixture_source_fn
     reg = replace(provider(tmp_path), list_cmd=(
         sys.executable, "-c",
         "import json,sys;from pathlib import Path;"
@@ -787,7 +834,7 @@ def test_recovered_uncertain_submit_replaces_real_cached_rows_without_polling(tm
     path = retain_request(tmp_path / "drafts", record)
     monkeypatch.setattr(requests, "current_request_registrations", lambda: [reg])
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(_fixture_source(), live=False)
         async with app.run_test() as pilot:
             picker = app.query_one(PickerScreen)
@@ -807,16 +854,21 @@ def test_recovered_uncertain_submit_replaces_real_cached_rows_without_polling(tm
     asyncio.run(run())
 
 
-def test_retained_response_menu_scrolls_without_growing_beyond_terminal(tmp_path, monkeypatch):
-    from test_config_actions import _wait
-    from test_picker_tui import _fixture_source, _wait_for_initial_setup
+def test_retained_response_menu_scrolls_without_growing_beyond_terminal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_config_actions import _wait as _wait_fn
+    from test_picker_tui import _fixture_source as _fixture_source_fn, _wait_for_initial_setup
     from worktree_manager.production_picker.picker_tui.engine import PickerApp, PickerScreen
     from worktree_manager.production_picker.picker_tui.engine_form_requests import RetainedResponsesMenu
+
+    _wait: Any = _wait_fn
+    _fixture_source: Any = _fixture_source_fn
     monkeypatch.setenv("AGENT_WORKTREES_STEER_DRAFTS", str(tmp_path))
     for _ in range(40):
         retain_request(tmp_path, original())
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(_fixture_source(), live=False)
         async with app.run_test(size=(80, 24)) as pilot:
             picker = app.query_one(PickerScreen)
@@ -835,16 +887,21 @@ def test_retained_response_menu_scrolls_without_growing_beyond_terminal(tmp_path
     asyncio.run(run())
 
 
-def test_reset_and_draft_cleanup_never_erase_uncertain_request_or_observations(tmp_path, monkeypatch):
-    from test_form_drafts import Host, FIELDS, CARD, binding
+def test_reset_and_draft_cleanup_never_erase_uncertain_request_or_observations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_form_drafts import Host as HostCls, FIELDS, CARD, binding as binding_fn
     from worktree_manager.form_requests import observe_request
-    from worktree_manager.production_picker.picker_tui.steering import PivotFormScreen
+    from worktree_manager.production_picker.picker_tui.steering_form import PivotFormScreen
+
+    Host: Any = HostCls
+    binding: Any = binding_fn
     monkeypatch.setenv("AGENT_WORKTREES_STEER_DRAFTS", str(tmp_path))
     record = original()
     path = retain_request(tmp_path, record)
     observe_request(path, operation="submit", ok=False, output="response lost")
 
-    async def run():
+    async def run() -> None:
         form = PivotFormScreen(CARD, FIELDS, "Answer", task_id="task-one", draft_binding=binding())
         async with Host(form).run_test():
             form.query_one(Input).value = "new editable answer"
