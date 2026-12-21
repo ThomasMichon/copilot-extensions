@@ -39,12 +39,12 @@ isolated probe. Windows automatic application-entry traces and error reports use
 the existing writer; POSIX automatic reporting remains disabled. These local
 diagnostic records establish neither container readiness nor backend acceptance.
 
-The internal `__source-setup` and `__source-start` callbacks validate
-configuration strictly and repeatably without
-starting Docker, fleet members, relays or Session Hosts. Containers has no
-installation-owned resident. Configuration admission is not serving readiness:
-the existing `installer-readiness` command separately reports configured and
-provisioned fleet state.
+The installed application declares only the `__source-setup` callback. It
+validates configuration without starting Docker, fleet members, relays or
+Session Hosts. The application has no host service of its own. Older Managers
+can still call `__source-start`, which validates configuration but does not
+start anything. Use `installer-readiness` to check configured and provisioned
+fleet state.
 
 After strict configuration admission, setup publishes the explicit plain
 `providers.d/agent-containers.standalone.json` contribution through the shared

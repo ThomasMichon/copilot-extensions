@@ -47,7 +47,7 @@ _ROOTS = {
     "agent-index-engine": ("AGENT_INDEX_ENGINE_HOME", ".agent-index/engine"),
 }
 _START_CALLBACKS = {
-    "agent-bridge", "agent-codespaces", "agent-containers",
+    "agent-bridge", "agent-codespaces",
     "agent-dispatch", "agent-dispatch-service",
     "agent-pull-requests", "agent-vault",
     "agent-ssh-service",
@@ -151,8 +151,10 @@ def install_callbacks(
         name == "fleet-manager" and "gateway-host" in extras
     ):
         return ["__source-setup"], ["__source-start"]
-    if name in {"agent-codespaces", "agent-containers"}:
+    if name == "agent-codespaces":
         return ["__source-setup"], ["__source-start"]
+    if name == "agent-containers":
+        return ["__source-setup"], []
     if name in _START_CALLBACKS:
         return [], ["__source-start"]
     if name in _NO_CALLBACKS:
