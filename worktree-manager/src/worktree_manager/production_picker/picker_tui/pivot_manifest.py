@@ -667,12 +667,13 @@ def parse_manifest(data: Mapping[str, object], *, name: str, source_path: str) -
 
 
 def _resolve_state_root_path() -> Path | None:
-    engine_error = getattr(getattr(engine_group_a, "engine_client", None), "EngineError", RuntimeError)
+    from worktree_manager.engine_client import EngineError
+
     try:
         resolved = engine_group_a.state_root_resolution(picker_context.project())
         state_root = resolved.get("state_root")
         return Path(state_root).resolve() if state_root else None
-    except (engine_error, KeyError, OSError, RuntimeError, ValueError):
+    except (EngineError, KeyError, OSError, RuntimeError, ValueError):
         return None
 
 
