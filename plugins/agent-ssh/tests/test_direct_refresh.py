@@ -240,7 +240,7 @@ def test_tilde_override_cannot_hide_a_registry_inside_include(
     assert not config.exists()
 
 
-@pytest.mark.parametrize("changed", ["registry", "registry-link", "include"])
+@pytest.mark.parametrize("changed", ["registry", "type-equivalent", "registry-link", "include"])
 def test_refresh_rechecks_inputs_after_syntax_validation(
     paths: Paths, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], changed: str,
 ) -> None:
@@ -255,13 +255,16 @@ def test_refresh_rechecks_inputs_after_syntax_validation(
         registry_path=source.resolve(), module_path="builtin:direct",
     )
     fragment.write_text(prior, encoding="utf-8")
-    _registry(source, [{**RECORDS[0], "port": 2200}, RECORDS[1]])
+    port = 1 if changed == "type-equivalent" else 2200
+    _registry(source, [{**RECORDS[0], "port": port}, RECORDS[1]])
 
     def edit_during_check(_path: Path, _aliases: tuple[str, ...]) -> None:
         # A concurrent root writer need not wait for the OpenSSH parse.
         with exclusive_file_lock(config.parent / ssh_profile._LOCK_DIR_NAME / "root-config.lock", timeout=0):
             if changed == "registry":
                 _registry(source, [{**RECORDS[0], "port": 2201}, RECORDS[1]])
+            elif changed == "type-equivalent":
+                _registry(source, [{**RECORDS[0], "port": True}, RECORDS[1]])
             elif changed == "registry-link":
                 other = source.with_name("same-content.json")
                 source.rename(other)
@@ -273,6 +276,7 @@ def test_refresh_rechecks_inputs_after_syntax_validation(
     assert cli.main([*_args(*paths), "--apply"]) == 2
     error = {
         "registry": "source changed",
+        "type-equivalent": "source changed",
         "registry-link": "regular non-reparse file",
         "include": "Adopt the global managed Include",
     }[changed]

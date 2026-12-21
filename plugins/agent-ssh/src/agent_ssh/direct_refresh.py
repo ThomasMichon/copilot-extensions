@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,19 +18,47 @@ MODULE = "builtin:direct"
 
 @dataclass(frozen=True)
 class DirectRefresh:
+    selected_path: Path
     registry_path: Path
+    registry_bytes: bytes
     registry: dict[str, Any]
+    module_path: Path
+    module_bytes: bytes
     module: dict[str, Any]
     aliases: tuple[str, ...]
     rendered_bytes: int
 
 
+def _read_source(path: Path) -> bytes:
+    def identity(info: os.stat_result) -> tuple[int, int, int, int]:
+        if not stat.S_ISREG(info.st_mode) or ssh_profile._is_reparse(info):
+            raise ValueError(f"SSH profile source must be a regular non-reparse file: {path}")
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+    before = identity(path.lstat())
+    if path.resolve(strict=True) != path:
+        raise ValueError(f"SSH profile source is no longer canonical: {path}")
+    flags = (
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        if identity(os.fstat(stream.fileno())) != before:
+            raise ValueError(f"SSH profile source changed while opening: {path}")
+        data = stream.read()
+        if identity(os.fstat(stream.fileno())) != before or identity(path.lstat()) != before:
+            raise ValueError(f"SSH profile source changed while reading: {path}")
+    return data
+
+
 def prepare(registry_path: Path, config_d: Path | None, ssh_config: Path | None) -> DirectRefresh:
-    source = registry_path.expanduser().resolve(strict=True)
+    selected = registry_path.expanduser().absolute()
+    source = selected.parent.resolve(strict=True) / selected.name
     include_dir = (config_d or fragment_registry.managed_config_dir()).expanduser().resolve()
     if source.is_relative_to(include_dir):
         raise ValueError("The direct registry must be outside the OpenSSH Include directory")
-    registry = ssh_profile.load_regular_source(source)
+    registry_bytes = _read_source(source)
+    registry = ssh_profile.decode_source(registry_bytes.decode("utf-8"), source)
     if (
         registry.get("transport") != "direct"
         or registry.get("topology", "per-machine") != "per-machine"
@@ -37,7 +67,8 @@ def prepare(registry_path: Path, config_d: Path | None, ssh_config: Path | None)
     ):
         raise ValueError("A recipe-less per-machine direct registry is required")
     module_path, _ = ssh_profile.resolve_module_arg(MODULE)
-    module = ssh_profile.load_regular_source(module_path)
+    module_bytes = _read_source(module_path)
+    module = ssh_profile.decode_source(module_bytes.decode("utf-8"), module_path)
     if module.get("proxy_command"):
         raise ValueError("The built-in direct module must not define a proxy recipe")
     ssh_profile.validate_profile_inputs(registry, module, require_transport_match=True)
@@ -64,12 +95,25 @@ def prepare(registry_path: Path, config_d: Path | None, ssh_config: Path | None)
     rendered = ssh_profile.render_fragment(
         registry, module, registry_path=source, module_path=MODULE,
     )
-    return DirectRefresh(source, registry, module, aliases, len(rendered.encode("utf-8")))
+    return DirectRefresh(
+        selected, source, registry_bytes, registry, module_path, module_bytes,
+        module, aliases, len(rendered.encode("utf-8")),
+    )
 
 
 def publish(
     plan: DirectRefresh, *, config_d: Path | None, ssh_config: Path | None,
 ) -> Path:
+    def revalidate_sources() -> None:
+        module_path, _ = ssh_profile.resolve_module_arg(MODULE)
+        if (
+            plan.selected_path.parent.resolve(strict=True) / plan.selected_path.name != plan.registry_path
+            or _read_source(plan.registry_path) != plan.registry_bytes
+            or module_path != plan.module_path
+            or _read_source(module_path) != plan.module_bytes
+        ):
+            raise ValueError("Direct refresh source changed during preparation")
+
     return ssh_profile.write_fragment(
         plan.registry,
         plan.module,
@@ -77,7 +121,7 @@ def publish(
         ssh_config=ssh_config.expanduser() if ssh_config is not None else None,
         registry_path=plan.registry_path,
         module_path=MODULE,
-        refresh_existing=True,
+        refresh_sources=revalidate_sources,
     )
 
 

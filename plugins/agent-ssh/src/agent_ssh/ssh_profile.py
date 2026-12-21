@@ -79,7 +79,10 @@ def _ssh_dir() -> Path:
 
 
 def load_file(path: Path) -> dict[str, Any]:
-    text = path.read_text(encoding="utf-8")
+    return decode_source(path.read_text(encoding="utf-8"), path)
+
+
+def decode_source(text: str, path: Path) -> dict[str, Any]:
     try:
         import yaml
     except ModuleNotFoundError:
@@ -92,15 +95,6 @@ def load_file(path: Path) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError("Expected a mapping in profile inputs")
     return value
-
-
-def load_regular_source(path: Path) -> dict[str, Any]:
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or _is_reparse(info):
-        raise ValueError(f"SSH profile source must be a regular non-reparse file: {path}")
-    if os.path.normcase(str(path.resolve(strict=True))) != os.path.normcase(str(path)):
-        raise ValueError(f"SSH profile source is no longer canonical: {path}")
-    return load_file(path)
 
 
 def is_valid_transport(value: str) -> bool:
@@ -787,10 +781,11 @@ def write_fragment(
     module_path: Path | str | None = None,
     target: str | None = None,
     previous_registry: Path | None = None,
-    refresh_existing: bool = False,
+    refresh_sources: Callable[[], None] | None = None,
 ) -> Path:
     if previous_registry is not None and target is None:
         raise ValueError("A predecessor registry requires a targeted publication")
+    refresh_existing = refresh_sources is not None
     validate_profile_inputs(cfg, module, require_transport_match=True)
     root = validate_refresh_root(ssh_config, config_d) if refresh_existing else None
     config_d = config_d or (_ssh_dir() / "config.d")
@@ -803,7 +798,7 @@ def write_fragment(
     lock_dir = canonical_config_d.parent / _LOCK_DIR_NAME
     @contextmanager
     def publish_guard() -> Iterator[None]:
-        if root is None:
+        if root is None or refresh_sources is None:
             yield
             return
         root_lock = root.parent / _LOCK_DIR_NAME / "root-config.lock"
@@ -811,13 +806,7 @@ def write_fragment(
         with exclusive_file_lock(root_lock, timeout=5):
             if validate_refresh_root(ssh_config, config_d) != root:
                 raise ValueError("SSH root config target changed during refresh")
-            if (
-                registry_path is None
-                or module_path is None
-                or load_regular_source(registry_path) != cfg
-                or load_regular_source(resolve_module_source(module_path)) != module
-            ):
-                raise ValueError("Direct refresh source changed during preparation")
+            refresh_sources()
             yield
 
     with exclusive_file_lock(lock_dir / PUBLICATION_LOCK_NAME), exclusive_file_lock(

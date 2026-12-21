@@ -555,8 +555,10 @@ refuses missing aliases rather than retiring them, and leaves matching
 fragment bytes untouched on repeated runs. The root config must already
 contain the managed global Include; initial adoption is separate. Refresh
 never edits the root config. Preview checks the registry and ownership;
-publication checks candidate syntax with OpenSSH, then revalidates the
-provider inputs and the root Include before replacing the fragment. Check
+publication checks candidate syntax with OpenSSH, then compares the exact
+provider input bytes and rechecks the root Include before replacing the
+fragment. If the provider republishes during that window, prepare a fresh
+preview. Check
 effective aliases and authorize changes separately before publishing on a live
 client.
 
