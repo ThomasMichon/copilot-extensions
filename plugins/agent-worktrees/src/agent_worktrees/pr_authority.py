@@ -230,7 +230,7 @@ def _live_prs(data: dict[str, Any], path: Path) -> list[dict[str, Any]]:
         raise ValueError(f"Malformed tracked PR list: {path}")
     live: list[dict[str, Any]] = []
     for pr in prs:
-        for field in ("state", "branch", "repo", "remote", "head_identity", "rewrite_identity"):
+        for field in ("state", "branch", "repo", "head_repo", "remote", "head_identity", "rewrite_identity"):
             if field in pr and not isinstance(pr[field], str):
                 raise ValueError(f"Malformed tracked PR {field}: {path}")
         state = pr.get("state", "")
@@ -249,19 +249,27 @@ def _repo_config(config: cfg.Config) -> cfg.RepoConfig | None:
 
 def _load_peer_repo_config(
     project: str, caller_config: cfg.Config, cache: dict[str, cfg.RepoConfig | None],
+    *, strict: bool = False,
 ) -> cfg.RepoConfig | None:
     if project == caller_config.repo_name:
         return _repo_config(caller_config)
     if project in cache:
-        return cache[project]
+        cached = cache[project]
+        if strict and cached is None:
+            raise ValueError(f"Cannot load layered configuration for peer project '{project}'.")
+        return cached
     local_config = cfg.project_dir(project) / "config.yaml"
     if _exists(local_config):
         _read(local_config, context="project configuration")
     try:
-        loaded = cfg.load_project_config(project, include_control_plane_related_pr=False)
+        loaded = cfg.load_project_config(project)
         repo_cfg = _repo_config(loaded)
-    except (OSError, KeyError, TypeError, ValueError):
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        if strict:
+            raise ValueError(f"Cannot load layered configuration for peer project '{project}'.") from exc
         repo_cfg = None
+    if strict and repo_cfg is None:
+        raise ValueError(f"Cannot resolve repository configuration for peer project '{project}'.")
     cache[project] = repo_cfg
     return repo_cfg
 
@@ -283,7 +291,8 @@ def assert_exclusive(
     caller_canonical = (
         canonical_destination(
             identity_expected, caller_provider, api_base=caller_api_base,
-            repo_slug=pr.repo, gitea_ssh_url=caller_policy.ssh_url if caller_policy is not None else "",
+            repo_slug=pr.head_repo or pr.repo,
+            gitea_ssh_url=caller_policy.ssh_url if caller_policy is not None else "",
         )
         if identity_expected and caller_provider else identity_expected
     )
@@ -360,14 +369,17 @@ def assert_exclusive(
                     continue
                 same_dest = candidate_identity == identity_expected
                 if not same_dest and caller_canonical:
+                    candidate_provider = str(candidate.get("provider") or "")
+                    need_strict_peer = caller_provider == "gitea" or candidate_provider == "gitea"
                     try:
-                        peer_repo = _load_peer_repo_config(ledgers[ledger], config, peer_configs)
+                        peer_repo = _load_peer_repo_config(
+                            ledgers[ledger], config, peer_configs, strict=need_strict_peer,
+                        )
                     except ValueError as exc:
                         if not recovery:
                             raise ValueError("Cannot resolve another project's PR destination; rewrite refused.") from exc
                         waived.append(f"Historical project destination unavailable: {path}")
                         peer_repo = None
-                    candidate_provider = str(candidate.get("provider") or "")
                     peer_provider = (
                         candidate_provider
                         or (peer_repo.pr.provider if peer_repo is not None else "")
@@ -380,7 +392,7 @@ def assert_exclusive(
                     )
                     peer_policy = peer_repo.pr.publication_checks if peer_repo is not None else None
                     peer_ssh_url = peer_policy.ssh_url if peer_policy is not None else ""
-                    peer_repo_slug = str(candidate.get("repo") or "")
+                    peer_repo_slug = str(candidate.get("head_repo") or candidate.get("repo") or "")
                     candidate_canonical = (
                         canonical_destination(
                             candidate_identity, peer_provider, api_base=peer_api_base,

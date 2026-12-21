@@ -49,7 +49,7 @@ def _provider_destination_matches(
     return same_destination(
         pr_publish._identity(observed_head_url, cwd), destination_identity, provider_name,
         api_base=prcfg.api_base, right_url=destination_url,
-        repo_slug=pr.repo, gitea_ssh_url=gitea_ssh_url,
+        repo_slug=pr.head_repo or pr.repo, gitea_ssh_url=gitea_ssh_url,
     )
 
 

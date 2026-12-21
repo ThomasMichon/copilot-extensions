@@ -653,10 +653,16 @@ def test_explicit_rewrite_refuses_cross_ledger_gitea_declared_ssh_binding(
             ),
         )},
     )
+    load_calls: list[dict[str, object]] = []
+
+    def fake_load_project_config(name: str, **kwargs: object) -> cfg.Config:
+        load_calls.append({"name": name, **kwargs})
+        return peer_loaded if name == "alias" else config
+
     monkeypatch.setattr(cfg, "install_dir", lambda: root)
     monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: other_ledger if name == "alias" else ledger)
     monkeypatch.setattr(cfg, "project_dir", lambda name: absent_peer_project_dir if name == "alias" else root)
-    monkeypatch.setattr(cfg, "load_project_config", lambda name, **k: peer_loaded if name == "alias" else config)
+    monkeypatch.setattr(cfg, "load_project_config", fake_load_project_config)
     monkeypatch.setattr(installer, "projects_yaml_path", lambda: registry)
     rec = record_for(wid)
     pr = tracked_pr(rec)
@@ -699,6 +705,7 @@ def test_explicit_rewrite_refuses_cross_ledger_gitea_declared_ssh_binding(
     monkeypatch.setattr(pr_ops, "refresh_head_observation", lambda *a: "")
     monkeypatch.setattr(pr_ops, "refresh_source_attribution", lambda *a: "")
     assert finalize.push_changes(wid, config, rewrite_pr=True, dry_run=True) is (not expect_conflict)
+    assert load_calls and all(call.get("include_control_plane_related_pr", True) is True for call in load_calls)
     if expect_conflict:
         assert "Another worktree tracks this PR head" in capsys.readouterr().out
     assert finalize.push_changes(wid, config, rewrite_pr=True) is (not expect_conflict)
@@ -709,6 +716,131 @@ def test_explicit_rewrite_refuses_cross_ledger_gitea_declared_ssh_binding(
         peer.prs[0].state = "merged"
         tracking.save_record(peer)
         assert finalize.push_changes(wid, config, rewrite_pr=True)
+    assert pushes == [(f"{head}:refs/heads/{pr.branch}", True)]
+    assert tracked_pr(tracking.load_record(ledger / f"{wid}.yaml")).head_sha == head
+
+
+def test_explicit_rewrite_gitea_peer_config_failure_and_fork_head_repo(
+    rebased_refspec_pr_repo: RebasedPRRepo, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_worktrees import installer, pr_authority
+    from agent_worktrees.pr_publication_config import PublicationChecksConfig
+
+    config, wid, wt, _remote, _old = rebased_refspec_pr_repo
+    fork_ssh = "git@forge.invalid:contributor/project.git"
+    fork_http = "https://forge.invalid/gitea/contributor/project.git"
+    policy = PublicationChecksConfig(self_review=False, scope_report=False, ssh_url=fork_ssh)
+    repo = replace(
+        config.default_repo,
+        pr=replace(
+            config.default_repo.pr, provider="gitea",
+            api_base="https://forge.invalid/gitea", publication_checks=policy,
+        ),
+    )
+    config = replace(config, repos={config.repo_name: repo})
+    caller_identity = pr_publish._identity(fork_ssh, str(wt))
+    peer_identity = pr_publish._identity(fork_http, str(wt))
+    ledger = cfg.tracking_dir()
+    root = ledger.parent / "runtime-gitea-fork"
+    root.mkdir()
+    registry = root / "projects.yaml"
+    registry.write_text("projects:\n  ext: {}\n  alias: {}\n", encoding="utf-8")
+    other_ledger = ledger.parent / "gitea-fork-ledger"
+    other_ledger.mkdir()
+    monkeypatch.setattr(cfg, "install_dir", lambda: root)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: other_ledger if name == "alias" else ledger)
+    monkeypatch.setattr(cfg, "project_dir", lambda name: root / f"absent-{name}")
+    monkeypatch.setattr(installer, "projects_yaml_path", lambda: registry)
+    rec = record_for(wid)
+    pr = tracked_pr(rec)
+    pr.provider = "gitea"
+    pr.repo = "upstream/project"
+    pr.number = 42
+    pr.remote = "fork"
+    pr.head_repo = "contributor/project"
+    pr.head_identity = caller_identity
+    pr.rewrite_identity = caller_identity
+    pr.head_sha = ""
+    pr.pr_revision += 1
+    tracking.save_record(rec)
+    peer = tracking.create_new_record(
+        "peer-wt", "worktree/peer-wt", str(wt.parent / "peer-wt"),
+        "alias", "test", "linux", other_ledger,
+    )
+    peer.prs = [replace(
+        pr, pr_id="peer-pr", number=99, repo="upstream/project", head_repo="contributor/project",
+        head_identity=peer_identity, rewrite_identity=peer_identity,
+        rewrite_owner=f"peer-wt:{pr.branch}", state="open",
+    )]
+    tracking.save_record(peer)
+    url_proc = subprocess.CompletedProcess(["git"], 0, stdout=fork_ssh + "\n", stderr="")
+    target = pr_publish.PushTarget("fork", "contributor/project", caller_identity)
+    monkeypatch.setattr(git_ops, "remote_slug", lambda *a, **k: "upstream/project")
+    monkeypatch.setattr(pr_publish, "push_target", lambda *a, **k: target)
+    monkeypatch.setattr(pr_publish, "_remote_snapshot", lambda *a, **k: (url_proc, url_proc, target))
+    monkeypatch.setattr(pr_rewrite, "observe_pr", lambda *a: PullResult(
+        number=42, head_sha="b" * 40, head_ref=pr.branch, head_url=fork_http,
+    ))
+    pushes: list[tuple[str, bool]] = []
+
+    def fake_push(_rec: object, _rem: str, refspec: str, **kw: object) -> git_ops.PushResult:
+        pushes.append((refspec, bool(kw.get("force"))))
+        return git_ops.PushResult(ok=True)
+
+    monkeypatch.setattr(pr_publish, "push_checked", fake_push)
+    monkeypatch.setattr(pr_ops, "refresh_head_observation", lambda *a: "")
+    monkeypatch.setattr(pr_ops, "refresh_source_attribution", lambda *a: "")
+
+    # 1. Peer config load failure fails closed on normal rewrite and records a waiver in recovery.
+    def broken_peer_config(name: str, **kwargs: object) -> cfg.Config:
+        raise OSError("layered peer config unreadable")
+
+    monkeypatch.setattr(cfg, "load_project_config", broken_peer_config)
+    assert not finalize.push_changes(wid, config, rewrite_pr=True)
+    assert "Cannot resolve another project's PR destination" in capsys.readouterr().out
+    assert not pushes
+    https_caller_config = replace(
+        config,
+        repos={config.repo_name: replace(
+            config.default_repo,
+            pr=replace(config.default_repo.pr, publication_checks=None),
+        )},
+    )
+    peer.prs[0].head_identity = peer.prs[0].rewrite_identity = caller_identity
+    tracking.save_record(peer)
+    with pr_authority.guard():
+        waived = pr_authority.assert_exclusive(
+            https_caller_config, record_for(wid), tracked_pr(record_for(wid)),
+            recovery=True, destination_identity=peer_identity,
+        )
+    assert any("Historical project destination unavailable" in item for item in waived)
+    peer.prs[0].head_identity = peer.prs[0].rewrite_identity = peer_identity
+    tracking.save_record(peer)
+
+    # 2. Fork-headed PR collides across ledgers when peer tracks the same fork over HTTPS.
+    peer_loaded = replace(
+        config,
+        repo_name="alias",
+        repos={"alias": replace(
+            config.default_repo,
+            pr=replace(
+                config.default_repo.pr, provider="gitea",
+                api_base="https://forge.invalid/gitea", publication_checks=None,
+            ),
+        )},
+    )
+    monkeypatch.setattr(cfg, "load_project_config", lambda name, **k: peer_loaded if name == "alias" else config)
+    assert not finalize.push_changes(wid, config, rewrite_pr=True)
+    assert "Another worktree tracks this PR head" in capsys.readouterr().out
+    assert not pushes
+
+    # 3. Once the peer PR is terminal, the numbered fork-headed rewrite succeeds without a lease.
+    peer.prs[0].state = "merged"
+    tracking.save_record(peer)
+    assert finalize.push_changes(wid, config, rewrite_pr=True, dry_run=True)
+    assert finalize.push_changes(wid, config, rewrite_pr=True)
+    head = git("rev-parse", "HEAD", cwd=wt)
     assert pushes == [(f"{head}:refs/heads/{pr.branch}", True)]
     assert tracked_pr(tracking.load_record(ledger / f"{wid}.yaml")).head_sha == head
 
