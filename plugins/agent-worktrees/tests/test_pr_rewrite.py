@@ -427,6 +427,83 @@ def test_explicit_rewrite_github_ssh_443_alias_normalization(
         assert not pushes
 
 
+@pytest.mark.parametrize(("caller_url", "peer_identity"), [
+    ("ssh://git@ssh.github.com:443/example/project.git", "github.com/example/project"),
+    ("https://github.com/example/project.git", "ssh.github.com:443/example/project"),
+], ids=["ssh443-caller-https-peer", "https-caller-ssh443-peer"])
+def test_explicit_rewrite_refuses_cross_ledger_github_ssh_https_alias(
+    rebased_refspec_pr_repo: RebasedPRRepo, caller_url: str, peer_identity: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import installer
+
+    config, wid, wt, _remote, _old = rebased_refspec_pr_repo
+    repo = replace(
+        config.default_repo,
+        pr=replace(config.default_repo.pr, provider="github", api_base=""),
+    )
+    config = replace(config, repos={config.repo_name: repo})
+    caller_identity = pr_publish._identity(caller_url, str(wt))
+    ledger = cfg.tracking_dir()
+    root = ledger.parent / "runtime-alias"
+    root.mkdir()
+    registry = root / "projects.yaml"
+    registry.write_text("projects:\n  ext: {}\n  alias: {}\n", encoding="utf-8")
+    other_ledger = ledger.parent / "alias-ledger"
+    other_ledger.mkdir()
+    monkeypatch.setattr(cfg, "install_dir", lambda: root)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: other_ledger if name == "alias" else ledger)
+    monkeypatch.setattr(installer, "projects_yaml_path", lambda: registry)
+    rec = record_for(wid)
+    pr = tracked_pr(rec)
+    pr.provider = "github"
+    pr.repo = "example/project"
+    pr.number = 42
+    pr.remote = "origin"
+    pr.head_repo = "example/project"
+    pr.head_identity = caller_identity
+    pr.rewrite_identity = caller_identity
+    pr.head_sha = ""
+    pr.pr_revision += 1
+    tracking.save_record(rec)
+    peer = tracking.create_new_record(
+        "peer-wt", "worktree/peer-wt", str(wt.parent / "peer-wt"),
+        "alias", "test", "linux", other_ledger,
+    )
+    peer.prs = [replace(
+        pr, pr_id="peer-pr", head_identity=peer_identity, rewrite_identity=peer_identity,
+        rewrite_owner=f"peer-wt:{pr.branch}", state="open",
+    )]
+    tracking.save_record(peer)
+    url_proc = subprocess.CompletedProcess(["git"], 0, stdout=caller_url + "\n", stderr="")
+    target = pr_publish.PushTarget("origin", "example/project", caller_identity)
+    monkeypatch.setattr(git_ops, "remote_slug", lambda *a, **k: "example/project")
+    monkeypatch.setattr(pr_publish, "push_target", lambda *a, **k: target)
+    monkeypatch.setattr(pr_publish, "_remote_snapshot", lambda *a, **k: (url_proc, url_proc, target))
+    monkeypatch.setattr(pr_rewrite, "observe_pr", lambda *a: PullResult(
+        number=42, head_sha="b" * 40, head_ref=pr.branch,
+        head_url="https://github.com/example/project.git",
+    ))
+    pushes: list[tuple[str, bool]] = []
+
+    def fake_push(_rec: object, _rem: str, refspec: str, **kw: object) -> git_ops.PushResult:
+        pushes.append((refspec, bool(kw.get("force"))))
+        return git_ops.PushResult(ok=True)
+
+    monkeypatch.setattr(pr_publish, "push_checked", fake_push)
+    monkeypatch.setattr(pr_ops, "refresh_head_observation", lambda *a: "")
+    monkeypatch.setattr(pr_ops, "refresh_source_attribution", lambda *a: "")
+    assert not finalize.push_changes(wid, config, rewrite_pr=True, dry_run=True)
+    assert not finalize.push_changes(wid, config, rewrite_pr=True)
+    assert not pushes
+    peer.prs[0].state = "merged"
+    tracking.save_record(peer)
+    assert finalize.push_changes(wid, config, rewrite_pr=True)
+    head = git("rev-parse", "HEAD", cwd=wt)
+    assert pushes == [(f"{head}:refs/heads/{pr.branch}", True)]
+    assert tracked_pr(tracking.load_record(ledger / f"{wid}.yaml")).head_sha == head
+
+
 def test_explicit_rewrite_preserves_hook_rejection_and_dry_run(
     rebased_snapshot_pr_repo: RebasedPRRepo, capsys: pytest.CaptureFixture[str],
 ) -> None:

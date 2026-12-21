@@ -36,6 +36,33 @@ def same_repository(source_identity: str, destination_identity: str, provider: s
     )
 
 
+def same_destination(
+    left_identity: str, right_identity: str, provider: str, *,
+    api_base: str = "", left_url: str = "", right_url: str = "",
+) -> bool:
+    """Match destination identities, preserving supported endpoint-bound SSH/HTTPS aliases."""
+    def normalize(identity: str, url: str) -> str:
+        if provider == "github":
+            from . import get_provider
+
+            endpoint = get_provider(provider).authority_endpoint(api_base)
+            if endpoint.removesuffix(":443") == "github.com":
+                if url:
+                    parsed = urlsplit(url)
+                    if (parsed.scheme == "ssh"
+                            and (parsed.hostname or "").lower() == "ssh.github.com"
+                            and parsed.port == 443):
+                        path = parsed.path.strip("/")
+                        return f"github.com/{path[:-4] if path.endswith('.git') else path}".lower()
+                elif identity.startswith("ssh.github.com:443/"):
+                    return "github.com/" + identity[len("ssh.github.com:443/"):]
+        return identity
+
+    return same_repository(
+        normalize(left_identity, left_url), normalize(right_identity, right_url), provider,
+    )
+
+
 def pull_payload(body: str) -> dict[str, Any]:
     """Decode a provider response without accepting a non-object payload."""
     try:

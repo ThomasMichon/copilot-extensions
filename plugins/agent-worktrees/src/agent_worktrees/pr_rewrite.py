@@ -7,13 +7,12 @@ import re
 import subprocess
 from dataclasses import replace
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from . import activity, config as cfg, git_ops, hooks, output, pr_authority, pr_break_glass, pr_publication_state, pr_publish, pr_recovery, pr_recovery_plan, providers, publication_deadline, tracking
 from .config import Config
 from .providers.attribution import BranchLeakError, validate_effective_head
 from .providers.base import ProviderError, PullResult
-from .providers.pr_source import same_repository
+from .providers.pr_source import same_destination
 
 
 def observe_pr(config: Config, pr: tracking.PRRecord) -> PullResult:
@@ -44,14 +43,10 @@ def _provider_destination_matches(
 ) -> bool:
     """Match provider head URLs while preserving public GitHub's ssh.github.com:443 alias."""
     provider_name = pr.provider or config.default_repo.pr.provider
-    effective = destination_identity
-    if provider_name == "github":
-        endpoint = providers.get_provider(provider_name).authority_endpoint(config.default_repo.pr.api_base)
-        if endpoint.removesuffix(":443") == "github.com":
-            parsed = urlsplit(destination_url)
-            if parsed.scheme == "ssh" and (parsed.hostname or "").lower() == "ssh.github.com" and parsed.port == 443:
-                effective = pr_publish._identity("https://github.com" + parsed.path, cwd)
-    return same_repository(pr_publish._identity(observed_head_url, cwd), effective, provider_name)
+    return same_destination(
+        pr_publish._identity(observed_head_url, cwd), destination_identity, provider_name,
+        api_base=config.default_repo.pr.api_base, right_url=destination_url,
+    )
 
 
 def _exclusive_owner_rewrite(
