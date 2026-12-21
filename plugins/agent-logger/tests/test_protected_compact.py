@@ -1259,3 +1259,35 @@ def test_reconcile_hub_scans_each_archive_only_once(
     assert not live.exists()
     assert calls == 1
 
+
+def test_failed_rmtree_restores_session_and_never_exposes_quarantine_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil as _shutil
+
+    cfg, _src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
+    hub_state = dest / "box" / "session-state"
+    hub_archived = dest / "box" / "archived"
+    live = _write_rotated_session(
+        hub_state, "rmtree-fail", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    protected_archive.archive_protected_session(
+        live, hub_archived, codec="zip", protection=cfg.sync_protection,
+    )
+
+    real_rmtree = _shutil.rmtree
+    monkeypatch.setattr(_shutil, "rmtree", lambda *_a, **_kw: None)
+    target = LocalTarget({"path": str(dest)})
+    target.protection = cfg.sync_protection
+    # Simulated deletion failure: returns 0, restores original session dir,
+    # and never exposes a `.reclaim-*` directory under session-state/.
+    assert target.reconcile_hub("box") == 0
+    assert live.is_dir()
+    assert [ref.id for ref in sessions.iter_session_refs(hub_state)] == ["rmtree-fail"]
+
+    # Subsequent retry with working rmtree succeeds cleanly.
+    monkeypatch.setattr(_shutil, "rmtree", real_rmtree)
+    assert target.reconcile_hub("box") == 1
+    assert not live.exists()
+    assert not (dest / "box" / ".session-sync-reclaim").exists()
+

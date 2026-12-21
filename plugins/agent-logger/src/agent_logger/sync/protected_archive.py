@@ -55,6 +55,7 @@ from agent_logger.sync.worktree_state_preservation import (
 )
 
 _COPY_CHUNK = 1024 * 1024
+_RECLAIM_QUARANTINE_DIR = ".session-sync-reclaim"
 _ESSENTIAL_SUBDIRS = frozenset(
     member.split("/", 1)[0]
     for member in _protection.ESSENTIAL_SESSION_FILES
@@ -558,6 +559,29 @@ def _restore_quarantine(quarantine: Path, session_dir: Path) -> None:
             pass
 
 
+def _sweep_reclaim_quarantine(reclaim_root: Path) -> None:
+    """Retry deletion of any partial quarantine leftovers from an earlier failed rmtree."""
+    if not os.path.lexists(_fs._windows_extended_path(reclaim_root)):
+        return
+    try:
+        real_root = existing_real_directory(reclaim_root)
+    except OSError:
+        return
+    if real_root is None:
+        return
+    try:
+        with os.scandir(_fs._windows_extended_path(real_root)) as entries:
+            names = [entry.name for entry in entries]
+    except OSError:
+        return
+    for name in names:
+        shutil.rmtree(real_root / name, ignore_errors=True)
+    try:
+        real_root.rmdir()
+    except OSError:
+        pass
+
+
 def _reclaim_session_if_unchanged(
     session_dir: Path,
     expected: SourceSnapshot,
@@ -569,14 +593,17 @@ def _reclaim_session_if_unchanged(
     """Isolate *session_dir* via atomic quarantine rename, verify, then remove.
 
     1. Verify disposable-tree guard and absence of active CLI/annotation locks.
-    2. Atomically rename ``session_dir`` to a sibling quarantine path so no new
-       path-based writer can land events or annotations into it while it is
-       validated and deleted (on Windows, open file handles also reject rename).
+    2. Atomically rename ``session_dir`` into a sibling ``.session-sync-reclaim``
+       directory *outside* ``session-state/`` so no path-based writer can land
+       events into it and ordinary session discovery can never observe a
+       quarantined directory as a session ID.
     3. Revalidate the annotation lock, ``inuse.*`` markers, live receipt, and
        essential snapshot on the isolated quarantine tree. If anything changed
        before or during isolation, roll back ``quarantine -> session_dir`` and
        return ``None`` so zero history is lost.
-    4. Remove the verified quarantine directory.
+    4. Remove the verified quarantine directory; if recursive deletion fails
+       with the essential tree still intact, restore ``quarantine -> session_dir``
+       so the next pass can retry cleanly.
     """
     if not session_dir.exists():
         return True
@@ -589,9 +616,16 @@ def _reclaim_session_if_unchanged(
     if not verify_essential_snapshot(session_dir, expected):
         return None
 
-    quarantine = session_dir.with_name(
-        f".reclaim-{session_dir.name}-{_fs.short_unique_id()}.tmp"
-    )
+    quarantine_parent = session_dir.parent.parent
+    try:
+        reclaim_root = _fs._ensure_relative_directory(
+            quarantine_parent, Path(_RECLAIM_QUARANTINE_DIR),
+        )
+    except OSError:
+        return False
+    _sweep_reclaim_quarantine(reclaim_root)
+    reclaim_root.mkdir(exist_ok=True)
+    quarantine = reclaim_root / f"{session_dir.name}.{_fs.short_unique_id()}.tmp"
     try:
         os.rename(
             _fs._windows_extended_path(session_dir),
@@ -626,7 +660,15 @@ def _reclaim_session_if_unchanged(
         raise
 
     shutil.rmtree(quarantine, ignore_errors=True)
-    return not quarantine.exists()
+    if quarantine.exists():
+        if verify_essential_snapshot(quarantine, verified):
+            _restore_quarantine(quarantine, session_dir)
+        return False
+    try:
+        reclaim_root.rmdir()
+    except OSError:
+        pass
+    return True
 
 
 def archive_and_reclaim_protected_session(
@@ -660,6 +702,8 @@ def reconcile_protected_hub(
     dry_run: bool,
 ) -> int:
     """Remove hub live copies only when a verified archive covers their live projection."""
+    if not dry_run:
+        _sweep_reclaim_quarantine(base / _RECLAIM_QUARANTINE_DIR)
     receipts = protected_publication.receipts_dir(base)
     removed_ids: set[str] = set()
     for arc in archived.iterdir():
