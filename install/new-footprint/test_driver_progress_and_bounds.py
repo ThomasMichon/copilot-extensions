@@ -510,3 +510,53 @@ def test_regular_file_output_redirection_preserves_progress_and_diagnostics(
     assert "[bootstrap] stage: onboarding" in err_text
     assert "file-error-detail" in err_text
     assert "stage 'onboarding' failed with exit code 9" in err_text
+
+
+def test_terminating_driver_subprocess_cleans_up_active_stage_child(tmp_path: Path) -> None:
+    """Terminating the driver subprocess itself (SIGTERM on POSIX; TerminateProcess
+    closing the KILL_ON_JOB_CLOSE Job on Windows) must terminate its active stage
+    child rather than leaving an orphaned stage mutating the footprint."""
+    child_pid_file = tmp_path / "stage_child.pid"
+    driver_dir = str(Path(driver.__file__).resolve().parent)
+    runner_script = (
+        "import sys\n"
+        f"sys.path.insert(0, {driver_dir!r})\n"
+        "import driver\n"
+        "stage_code = (\n"
+        "    'import os, sys, time\\n'\n"
+        "    'from pathlib import Path\\n'\n"
+        "    'Path(sys.argv[1]).write_text(str(os.getpid()), encoding=\"ascii\")\\n'\n"
+        "    'print(\"stage-live\", flush=True)\\n'\n"
+        "    'time.sleep(60)\\n'\n"
+        ")\n"
+        "driver.run(sys.executable, '-I', '-B', '-c', stage_code, sys.argv[1],\n"
+        "           stage='onboarding', idle_timeout=30.0, wall_timeout=60.0, poll_interval=0.05)\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-I", "-B", "-c", runner_script, str(child_pid_file)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    try:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if child_pid_file.is_file() and child_pid_file.read_text(encoding="ascii").strip():
+                break
+            assert proc.poll() is None, "driver exited before stage child started"
+            time.sleep(0.05)
+        assert child_pid_file.is_file()
+        stage_pid = int(child_pid_file.read_text(encoding="ascii").strip())
+        assert _pid_alive(stage_pid)
+
+        proc.terminate()
+        proc.wait(timeout=10.0)
+        assert _wait_pid_dead(stage_pid, timeout=5.0), f"stage child {stage_pid} survived driver termination"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()

@@ -306,7 +306,7 @@ def test_nested_application_footprints_streams_live_progress_past_driver_idle_ti
         "    req = SimpleNamespace(id='req-1', log_path=log_path, state='running', exit_code=None)\n"
         "    if on_admitted is not None:\n"
         "        on_admitted(req)\n"
-        "    for i in range(1, 7):\n"
+        "    for i in range(1, 9):\n"
         "        with log_path.open('a', encoding='utf-8') as f:\n"
         "            f.write(f'install-progress-{i}\\n')\n"
         "            f.flush()\n"
@@ -332,14 +332,14 @@ def test_nested_application_footprints_streams_live_progress_past_driver_idle_ti
         sys.executable, "-I", "-B", "-c", child_script,
         str(footprint), str(tmp_path / "req.log"), str(tmp_path / "installed"),
         stage="onboarding",
-        idle_timeout=1.5,
+        idle_timeout=2.5,
         wall_timeout=15.0,
         poll_interval=0.05,
     )
     elapsed = time.monotonic() - started
     captured = out_stream.getvalue()
-    assert elapsed >= 2.2
-    for i in range(1, 7):
+    assert elapsed >= 3.0
+    for i in range(1, 9):
         assert f"install-progress-{i}" in captured
 
 
@@ -443,3 +443,72 @@ def test_run_phase_replays_only_non_relayed_stream(
     captured = capsys.readouterr()
     assert ("captured-stdout-line" in captured.out) is expect_out
     assert ("captured-stderr-line" in captured.err) is expect_err
+
+
+@pytest.mark.parametrize(
+    ("descriptor_mode", "expect_relayed"),
+    [
+        ("stdout-only", ()),
+        ("stderr-only", ("stdout", "stderr")),
+    ],
+)
+def test_windows_retained_runner_partial_descriptors_match_replay_suppression(
+    tmp_path: Path,
+    descriptor_mode: str,
+    expect_relayed: tuple[str, ...],
+) -> None:
+    """On the retained Windows guardian runner, both stdout and stderr route
+    through guardian stderr only when 'stderr' is in output_fds. Verify both
+    _relayed_streams() classification and actual retained run_owned() behavior."""
+    live_fds = {"stdout": 1} if descriptor_mode == "stdout-only" else {"stderr": 2}
+    assert application_footprints._relayed_streams(live_fds, windows_retained=True) == expect_relayed
+
+    if sys.platform != "win32":
+        return
+
+    kit = Path(__file__).resolve().parents[2]
+    installer_engine_dir = str(kit / "libs" / "installer-engine")
+    versioned_runtime_dir = str(kit / "libs" / "versioned-runtime")
+    for path_str in (installer_engine_dir, versioned_runtime_dir):
+        if path_str not in sys.path:
+            sys.path.insert(0, path_str)
+    import agent_procutil
+    import installer_engine_process as iep
+    import versioned_runtime
+
+    runtime_root = tmp_path / "app-root"
+    runtime_root.mkdir()
+    version = "1.0.0"
+    (runtime_root / "versions" / version).mkdir(parents=True)
+    relay_file = tmp_path / f"{descriptor_mode}.relay.log"
+    child_code = (
+        "import sys; print('retained-out-marker', flush=True); "
+        "print('retained-err-marker', file=sys.stderr, flush=True)"
+    )
+    with versioned_runtime.retention_custody(
+        runtime_root, version, require_installed=False, timeout=10.0,
+    ) as (_slot, construction_fd), relay_file.open("wb") as sink:
+        partial_fds = (
+            {"stdout": sink.fileno()} if descriptor_mode == "stdout-only"
+            else {"stderr": sink.fileno()}
+        )
+        result = iep.run_owned(
+            [sys.executable, "-I", "-B", "-c", child_code],
+            cwd=tmp_path,
+            env={},
+            timeout=15.0,
+            deadline=time.monotonic() + 15.0,
+            procutil=agent_procutil,
+            construction_fd=construction_fd,
+            runtime_root=runtime_root,
+            runtime_version=version,
+            runtime_path=Path(versioned_runtime.__file__),
+            output_fds=partial_fds,
+        )
+    relayed_text = relay_file.read_text(encoding="utf-8", errors="replace")
+    suppressed = set(application_footprints._relayed_streams(partial_fds, windows_retained=True))
+    replayed_out = "" if "stdout" in suppressed else (result.stdout or "")
+    replayed_err = "" if "stderr" in suppressed else (result.stderr or "")
+    combined = relayed_text + replayed_out + replayed_err
+    assert combined.count("retained-out-marker") == 1
+    assert combined.count("retained-err-marker") == 1

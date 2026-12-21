@@ -418,6 +418,18 @@ def run(
     err_forwarder = _BoundedStreamForwarder(sys.stderr)
     err_forwarder.enqueue(f"[bootstrap] stage: {stage}\n".encode())
     proc, scope = _ProcessScope.spawn(args)
+    saved_signals: dict[int, Any] = {}
+    if sys.platform != "win32":
+        def _handle_termination(signum: int, _frame: Any) -> None:
+            raise SystemExit(128 + signum)
+
+        for sig_name in ("SIGTERM", "SIGHUP"):
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                try:
+                    saved_signals[int(sig)] = signal.signal(sig, _handle_termination)
+                except (OSError, ValueError):
+                    pass
     started = time.monotonic()
     last_activity = [started]
     activity_lock = threading.Lock()
@@ -437,81 +449,88 @@ def run(
         reader.start()
 
     try:
-        while True:
-            rc = scope.poll_exit_code_without_reap()
-            if rc is not None:
-                break
-            now = time.monotonic()
-            with activity_lock:
-                idle_for = now - last_activity[0]
-            elapsed = now - started
-            if idle_timeout > 0 and idle_for >= idle_timeout:
-                scope.terminate()
-                _join_readers(readers)
-                message = (
-                    f"[bootstrap] stage '{stage}' stalled with no output for "
-                    f"{idle_for:.1f}s (limit {idle_timeout:.1f}s, elapsed {elapsed:.1f}s); "
-                    f"terminated child.\n"
-                )
-                err_forwarder.enqueue(message.encode("utf-8"))
-                out_forwarder.finish()
-                err_forwarder.finish()
-                raise BootstrapStageTimeout(
-                    args, idle_timeout, stage=stage, reason="stalled", elapsed=elapsed,
-                )
-            if wall_timeout > 0 and elapsed >= wall_timeout:
-                scope.terminate()
-                _join_readers(readers)
-                message = (
-                    f"[bootstrap] stage '{stage}' exceeded the {wall_timeout:.1f}s "
-                    f"wall-clock ceiling (elapsed {elapsed:.1f}s); terminated child.\n"
-                )
-                err_forwarder.enqueue(message.encode("utf-8"))
-                out_forwarder.finish()
-                err_forwarder.finish()
-                raise BootstrapStageTimeout(
-                    args, wall_timeout, stage=stage, reason="wall-clock", elapsed=elapsed,
-                )
-            next_wake = poll_interval
-            if idle_timeout > 0:
-                next_wake = min(next_wake, max(0.01, idle_timeout - idle_for))
-            if wall_timeout > 0:
-                next_wake = min(next_wake, max(0.01, wall_timeout - elapsed))
-            if sys.platform == "win32":
-                try:
-                    proc.wait(timeout=next_wake)
-                except subprocess.TimeoutExpired:
-                    pass
-            else:
-                time.sleep(next_wake)
-    except BaseException:
-        scope.terminate()
-        _join_readers(readers)
-        out_forwarder.finish()
-        err_forwarder.finish()
-        raise
-
-    if rc != 0:
-        # Settle any surviving descendant workers while POSIX PGID / Windows Job
-        # custody is still held, before reaping and propagating the exit code.
-        scope.terminate()
-        _join_readers(readers)
-        final_rc = proc.returncode if proc.returncode is not None else rc
-        message = f"[bootstrap] stage '{stage}' failed with exit code {final_rc}.\n"
-        err_forwarder.enqueue(message.encode("utf-8"))
-        out_forwarder.finish()
-        err_forwarder.finish()
-        raise subprocess.CalledProcessError(final_rc, args)
-
-    if proc.returncode is None:
         try:
-            proc.wait(timeout=10.0)
-        except (OSError, subprocess.SubprocessError):
-            pass
-    _join_readers(readers)
-    out_forwarder.finish()
-    err_forwarder.finish()
-    scope.release_on_success()
+            while True:
+                rc = scope.poll_exit_code_without_reap()
+                if rc is not None:
+                    break
+                now = time.monotonic()
+                with activity_lock:
+                    idle_for = now - last_activity[0]
+                elapsed = now - started
+                if idle_timeout > 0 and idle_for >= idle_timeout:
+                    scope.terminate()
+                    _join_readers(readers)
+                    message = (
+                        f"[bootstrap] stage '{stage}' stalled with no output for "
+                        f"{idle_for:.1f}s (limit {idle_timeout:.1f}s, elapsed {elapsed:.1f}s); "
+                        f"terminated child.\n"
+                    )
+                    err_forwarder.enqueue(message.encode("utf-8"))
+                    out_forwarder.finish()
+                    err_forwarder.finish()
+                    raise BootstrapStageTimeout(
+                        args, idle_timeout, stage=stage, reason="stalled", elapsed=elapsed,
+                    )
+                if wall_timeout > 0 and elapsed >= wall_timeout:
+                    scope.terminate()
+                    _join_readers(readers)
+                    message = (
+                        f"[bootstrap] stage '{stage}' exceeded the {wall_timeout:.1f}s "
+                        f"wall-clock ceiling (elapsed {elapsed:.1f}s); terminated child.\n"
+                    )
+                    err_forwarder.enqueue(message.encode("utf-8"))
+                    out_forwarder.finish()
+                    err_forwarder.finish()
+                    raise BootstrapStageTimeout(
+                        args, wall_timeout, stage=stage, reason="wall-clock", elapsed=elapsed,
+                    )
+                next_wake = poll_interval
+                if idle_timeout > 0:
+                    next_wake = min(next_wake, max(0.01, idle_timeout - idle_for))
+                if wall_timeout > 0:
+                    next_wake = min(next_wake, max(0.01, wall_timeout - elapsed))
+                if sys.platform == "win32":
+                    try:
+                        proc.wait(timeout=next_wake)
+                    except subprocess.TimeoutExpired:
+                        pass
+                else:
+                    time.sleep(next_wake)
+        except BaseException:
+            scope.terminate()
+            _join_readers(readers)
+            out_forwarder.finish()
+            err_forwarder.finish()
+            raise
+
+        if rc != 0:
+            # Settle any surviving descendant workers while POSIX PGID / Windows Job
+            # custody is still held, before reaping and propagating the exit code.
+            scope.terminate()
+            _join_readers(readers)
+            final_rc = proc.returncode if proc.returncode is not None else rc
+            message = f"[bootstrap] stage '{stage}' failed with exit code {final_rc}.\n"
+            err_forwarder.enqueue(message.encode("utf-8"))
+            out_forwarder.finish()
+            err_forwarder.finish()
+            raise subprocess.CalledProcessError(final_rc, args)
+
+        if proc.returncode is None:
+            try:
+                proc.wait(timeout=10.0)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        _join_readers(readers)
+        out_forwarder.finish()
+        err_forwarder.finish()
+        scope.release_on_success()
+    finally:
+        for signum, previous in saved_signals.items():
+            try:
+                signal.signal(signum, previous)
+            except (OSError, ValueError):
+                pass
 
 
 def main() -> None:

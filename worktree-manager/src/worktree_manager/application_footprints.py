@@ -613,8 +613,21 @@ def install(
 
             run_phase(
                 applications, "stage" if staging else "activate", prepare,
-                streamed_streams=tuple(live_fds),
+                streamed_streams=_relayed_streams(live_fds, windows_retained=(os.name == "nt")),
             )
+
+
+def _relayed_streams(live_fds: Mapping[str, int], *, windows_retained: bool) -> tuple[str, ...]:
+    """Match run_phase replay suppression to installer_engine_process.run_owned routing.
+
+    On Windows with a retained construction descriptor, the guardian runner
+    merges both child stdout and stderr onto guardian stderr and relays them
+    only when ``stderr`` is present in ``output_fds``. On POSIX each stream is
+    relayed independently.
+    """
+    if windows_retained:
+        return ("stdout", "stderr") if "stderr" in live_fds else ()
+    return tuple(live_fds)
 
 
 def _live_output_fds() -> dict[str, int]:
