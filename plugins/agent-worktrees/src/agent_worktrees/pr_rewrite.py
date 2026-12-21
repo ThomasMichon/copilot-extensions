@@ -12,7 +12,7 @@ from . import activity, config as cfg, git_ops, hooks, output, pr_authority, pr_
 from .config import Config
 from .providers.attribution import BranchLeakError, validate_effective_head
 from .providers.base import ProviderError, PullResult
-from .providers.pr_source import same_repository
+from .providers.pr_source import same_destination
 
 
 def observe_pr(config: Config, pr: tracking.PRRecord) -> PullResult:
@@ -35,6 +35,35 @@ def legacy_identity(pr: tracking.PRRecord, cwd: str) -> str:
     if match and pr.number is not None and int(match[2]) == pr.number:
         return pr_publish._identity(match[1], cwd)
     return ""
+
+
+def _provider_destination_matches(
+    observed_head_url: str, destination_identity: str, destination_url: str,
+    config: Config, pr: tracking.PRRecord, cwd: str,
+) -> bool:
+    """Match provider head URLs while preserving supported endpoint-bound SSH/HTTPS aliases."""
+    prcfg = config.default_repo.pr
+    provider_name = pr.provider or prcfg.provider
+    policy = prcfg.publication_checks
+    gitea_ssh_url = policy.ssh_url if policy is not None else ""
+    return same_destination(
+        pr_publish._identity(observed_head_url, cwd), destination_identity, provider_name,
+        api_base=prcfg.api_base, right_url=destination_url,
+        repo_slug=pr.head_repo or pr.repo, gitea_ssh_url=gitea_ssh_url,
+    )
+
+
+def _exclusive_owner_rewrite(
+    worktree_id: str, pr: tracking.PRRecord, *, recovery: bool, allow_feature_head: bool = False,
+) -> bool:
+    """True when the verified owning worktree explicitly rewrites its own private PR head."""
+    return (
+        not recovery
+        and not allow_feature_head
+        and pr.rewrite_owner == f"{worktree_id}:{pr.branch}"
+        and bool(pr.rewrite_identity)
+        and pr.branch.endswith("-" + git_ops.worktree_suffix(worktree_id))
+    )
 
 
 def _validate(worktree_id: str, config: Config, record: tracking.WorktreeRecord | None,
@@ -76,7 +105,8 @@ def _validate(worktree_id: str, config: Config, record: tracking.WorktreeRecord 
             or "/" not in pr.branch
             or pr.branch.startswith(("worktree/", "release/"))):
         raise ValueError("--rewrite-pr only rewrites a worktree-scoped private PR head.")
-    if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", pr.head_sha):
+    exclusive_owner = _exclusive_owner_rewrite(worktree_id, pr, recovery=recovery, allow_feature_head=allow_feature_head)
+    if not exclusive_owner and not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", pr.head_sha):
         raise ValueError("--rewrite-pr requires the previously recorded full expected-head SHA.")
     if recovery and (pr.number is None or not pr.repo):
         raise ValueError("PR recovery requires an existing numbered PR, never new-PR creation.")
@@ -98,7 +128,7 @@ def _validate(worktree_id: str, config: Config, record: tracking.WorktreeRecord 
 def push_changes(worktree_id: str, config: Config, record: tracking.WorktreeRecord | None,
                  *, dry_run: bool = False, recovery_reason: str | None = None,
                  confirmation: str | None = None) -> bool:
-    """Publish as-is; never rebase, squash, or refresh the saved lease."""
+    """Publish as-is without a lease for an exclusive owner; other rewrites keep exact leases."""
     from .finalize_lock import FinalizeLock
 
     repo = config.default_repo
@@ -133,11 +163,13 @@ def push_changes(worktree_id: str, config: Config, record: tracking.WorktreeReco
                 raise ValueError("Tracked PR changed while preparing the rewrite; nothing was pushed.")
             recovery = recovery_reason is not None
             pr = _validate(worktree_id, config, fresh, cwd, recovery=recovery)
+            exclusive_owner = _exclusive_owner_rewrite(worktree_id, pr, recovery=recovery)
             legacy_revalidation = not pr.rewrite_owner and pr.pr_revision > 0
             target = pr_publish.push_target(repo, pr, cwd)
             if target is None:
                 raise ValueError(pr_publish.UNREADABLE_REMOTE)
-            _, _, destination = pr_publish._remote_snapshot(target.remote, cwd=cwd)
+            fetch_proc, _, destination = pr_publish._remote_snapshot(target.remote, cwd=cwd)
+            destination_url = fetch_proc.stdout.rstrip("\r\n") if fetch_proc.returncode == 0 else ""
             identity, slug = destination.head_identity, destination.head_repo
             if not identity or not slug:
                 raise ValueError(pr_publish.REPOINTED)
@@ -147,29 +179,41 @@ def push_changes(worktree_id: str, config: Config, record: tracking.WorktreeReco
             observed = None
             if pr.number:
                 observed = observe_pr(config, pr)
-                if (observed.merged or observed.state.lower() != "open"
-                        or (not recovery and observed.head_sha != pr.head_sha)):
+                if observed.merged or observed.state.lower() != "open":
+                    if exclusive_owner:
+                        raise ValueError("Provider PR is not open; inspect and reconcile it.")
                     raise ValueError("Provider PR is not open at the recorded head; inspect and reconcile it.")
+                if not recovery and not exclusive_owner and observed.head_sha != pr.head_sha:
+                    raise ValueError("Provider PR is not open at the recorded head; inspect and reconcile it.")
+                if exclusive_owner and (
+                    (observed.number is not None and observed.number != pr.number)
+                    or (observed.head_ref and observed.head_ref != pr.branch)
+                    or (observed.head_url and not _provider_destination_matches(
+                        observed.head_url, identity, destination_url, config, pr, cwd,
+                    ))
+                ):
+                    raise ValueError("Provider did not confirm this exact PR head and destination; nothing was pushed.")
                 if (recovery or legacy_revalidation) and (
                     observed.number != pr.number or observed.head_ref != pr.branch
                     or not observed.head_url
-                    or not same_repository(
-                        pr_publish._identity(observed.head_url, cwd), identity,
-                        pr.provider or repo.pr.provider,
+                    or not _provider_destination_matches(
+                        observed.head_url, identity, destination_url, config, pr, cwd,
                     )
                 ):
                     raise ValueError("Provider did not confirm this exact PR head and destination; nothing was pushed.")
-            remote_tip = pr_publish._tip(target.remote, pr.branch, cwd)
-            if recovery:
-                if not remote_tip or observed is None or observed.head_sha != remote_tip:
-                    raise ValueError("Provider and remote must agree on the exact recovery PR head.")
-            elif remote_tip != pr.head_sha:
-                raise ValueError("PR remote head no longer matches the recorded lease; inspect and reconcile it.")
-            if not recovery and not pr.branch.endswith("-" + git_ops.worktree_suffix(worktree_id)):
-                from .pr_custom_head import verify_attested
-                if not verify_attested(fresh, repo, pr, target.remote, pr.head_sha, cwd=cwd,
-                                       config=config, observed=observed, remote_tip=remote_tip):
-                    raise ValueError("Custom PR head lacks exact saved and live publication ownership.")
+            remote_tip = None
+            if not exclusive_owner:
+                remote_tip = pr_publish._tip(target.remote, pr.branch, cwd)
+                if recovery:
+                    if not remote_tip or observed is None or observed.head_sha != remote_tip:
+                        raise ValueError("Provider and remote must agree on the exact recovery PR head.")
+                elif remote_tip != pr.head_sha:
+                    raise ValueError("PR remote head no longer matches the recorded lease; inspect and reconcile it.")
+                if not recovery and not pr.branch.endswith("-" + git_ops.worktree_suffix(worktree_id)):
+                    from .pr_custom_head import verify_attested
+                    if not verify_attested(fresh, repo, pr, target.remote, pr.head_sha, cwd=cwd,
+                                           config=config, observed=observed, remote_tip=remote_tip):
+                        raise ValueError("Custom PR head lacks exact saved and live publication ownership.")
             if not git_ops.is_clean(cwd=cwd):
                 raise ValueError("Working tree has uncommitted changes; commit them before --rewrite-pr.")
             head_sha = git_ops.git(
@@ -180,6 +224,7 @@ def push_changes(worktree_id: str, config: Config, record: tracking.WorktreeReco
             if recovery_reason is not None:
                 if pr.number is None:
                     raise ValueError("Recovery requires a numbered existing PR.")
+                assert remote_tip is not None
                 waived = pr_authority.assert_exclusive(
                     config, fresh, pr, recovery=True, destination_identity=identity,
                 )
@@ -191,7 +236,10 @@ def push_changes(worktree_id: str, config: Config, record: tracking.WorktreeReco
                 approved = pr_break_glass.confirm(operation, recovery_reason, confirmation)
             if dry_run:
                 action = approved.operation.action if approved is not None else "rewrite"
-                print(f"[dry-run] Would {action} {target.remote}/{pr.branch} with exact lease {remote_tip}.")
+                if exclusive_owner:
+                    print(f"[dry-run] Would {action} exclusively owned {target.remote}/{pr.branch} without a lease.")
+                else:
+                    print(f"[dry-run] Would {action} {target.remote}/{pr.branch} with exact lease {remote_tip}.")
                 if approved is not None:
                     preview = approved.preview(target.remote)
                     pr_break_glass.last_preview.set(preview)
@@ -199,6 +247,7 @@ def push_changes(worktree_id: str, config: Config, record: tracking.WorktreeReco
                     print(json.dumps(preview, sort_keys=True, indent=2))
                 return True
             if approved is not None:
+                assert remote_tip is not None
                 git_dir = Path(git_ops.git(
                     "rev-parse", "--absolute-git-dir", cwd=cwd, isolated_repository=True,
                 ).stdout.strip())
@@ -250,7 +299,7 @@ def push_changes(worktree_id: str, config: Config, record: tracking.WorktreeReco
                 result = pr_publish.push_checked(
                     fresh, target.remote, f"{head_sha}:refs/heads/{pr.branch}", cwd=cwd,
                     expected_head_repo=slug, expected_head_identity=identity,
-                    force_with_lease_expect=remote_tip, allow_history_rewrite=True,
+                    force_with_lease_expect=remote_tip, force=exclusive_owner, allow_history_rewrite=True,
                     strict_lease=recovery, repo=repo,
                     timeout=publication_deadline.configured(repo.pr),
                 )
@@ -277,8 +326,13 @@ def push_changes(worktree_id: str, config: Config, record: tracking.WorktreeReco
             activity.log_event("pr_history_rewritten", worktree_id=worktree_id, branch=pr.branch)
             if audit is not None:
                 audit.finish("succeeded")
-            output.ok(f"Explicitly rewrote PR head '{pr.branch}' using its exact bound lease."
-                      if recovery else f"Explicitly rewrote PR head '{pr.branch}' using its exact recorded lease.")
+            output.ok(
+                f"Explicitly rewrote PR head '{pr.branch}' using its exact bound lease."
+                if recovery else
+                f"Explicitly rewrote exclusively owned PR head '{pr.branch}'."
+                if exclusive_owner else
+                f"Explicitly rewrote PR head '{pr.branch}' using its exact recorded lease."
+            )
             return True
     except pr_break_glass.ConfirmationRequired:
         raise

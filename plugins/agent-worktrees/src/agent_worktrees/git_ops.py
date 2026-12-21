@@ -899,6 +899,7 @@ def push(
     cwd: str | Path,
     force_with_lease: bool = False,
     force_with_lease_expect: str | None = None,
+    force: bool = False,
     allow_history_rewrite: bool = False,
     timeout: float | None = push_timeout.DEFAULT_PUSH_TIMEOUT,
 ) -> PushResult:
@@ -910,15 +911,18 @@ def push(
     Unlike ``rebase``, this is NEVER given ``no_hooks=True`` (#3561): a real pre-push release guard
     must be allowed to block a push. Worktree callers wrap this with ``hooks.allow_pr_push()``.
     """
-    if allow_history_rewrite and not force_with_lease_expect:
-        return PushResult(ok=False, stderr="History rewrites require an exact expected-head lease.")
+    from . import git_push_transport
+    if error := git_push_transport.validate_force_push(
+        branch, allow_history_rewrite=allow_history_rewrite,
+        force_with_lease=force_with_lease, force_with_lease_expect=force_with_lease_expect, force=force,
+    ):
+        return PushResult(ok=False, stderr=error)
     if force_with_lease_expect and not allow_history_rewrite and not is_commit_ancestor(
         force_with_lease_expect, branch.split(":", 1)[0] if ":" in branch else branch, cwd=cwd):
         return PushResult(ok=False, stderr=f"Refusing: {force_with_lease_expect} not an ancestor.")
-    from .git_push_transport import push as transport
-    return transport(
+    return git_push_transport.push(
         remote, branch, cwd=cwd, force_with_lease=force_with_lease,
-        force_with_lease_expect=force_with_lease_expect, timeout=timeout,
+        force_with_lease_expect=force_with_lease_expect, force=force, timeout=timeout,
     )
 
 
