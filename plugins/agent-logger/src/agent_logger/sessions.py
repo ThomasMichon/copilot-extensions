@@ -752,8 +752,9 @@ def remove_archive(ref: SessionRef) -> None:
         return
     for member in SIDECAR_MEMBERS:
         (ref.store / _sidecar_name(ref.id, member)).unlink(missing_ok=True)
-    receipt = ref.store / ".session-sync-projection" / f"{ref.id}.json"
-    receipt.unlink(missing_ok=True)
+    from agent_logger.sync.protected_archive import forget_archive_receipt
+
+    forget_archive_receipt(ref.store, ref.id)
 
 
 @contextmanager

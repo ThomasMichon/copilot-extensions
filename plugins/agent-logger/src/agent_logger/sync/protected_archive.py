@@ -16,6 +16,7 @@ and no live directory is reclaimed.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import stat
 import tempfile
@@ -237,9 +238,9 @@ def has_unresolved_live_projection(
 ) -> bool:
     """Whether *session_id*'s live publication receipt still has essential gaps.
 
-    Fails closed when a receipt file exists on disk under redaction but cannot
-    be decoded cleanly, or when any essential member is recorded as deferred
-    or withheld.
+    Uses strict receipt validation (never silently dropping malformed entries)
+    and fails closed when a receipt file exists on disk but cannot be parsed
+    cleanly or contains any malformed, deferred, or withheld essential entry.
     """
     if not _protection.safe_member(session_id):
         return True
@@ -257,12 +258,29 @@ def has_unresolved_live_projection(
             raw = stream.read(_protection.MAX_RECEIPT_BYTES + 1)
     except OSError:
         return True
-    receipt = _protection.decode_receipt(raw, session_id)
-    if receipt is None:
-        return settings.redact_secrets
-    for member, entry in receipt.files.items():
-        if settings.member_included(member) and entry.get("state") != _protection.PUBLISHED:
+    if len(raw) > _protection.MAX_RECEIPT_BYTES:
+        return True
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError):
+        return True
+    if (
+        not isinstance(data, dict)
+        or data.get("schema") != _protection.RECEIPT_SCHEMA
+        or data.get("session_id") != session_id
+        or not isinstance(data.get("settings"), str)
+        or not isinstance(data.get("files"), dict)
+    ):
+        return True
+    for member, entry in data["files"].items():
+        if not _protection.safe_member(member):
             return True
+        if settings.member_included(member):
+            if (
+                not _protection._valid_entry(entry)
+                or entry.get("state") != _protection.PUBLISHED
+            ):
+                return True
     return False
 
 
@@ -271,16 +289,22 @@ def _archive_receipt_entries(
     ref: SessionRef,
     *,
     expected_sidecars: set[str] | None = None,
+    include_siblings: list[SessionRef] | None = None,
 ) -> dict[str, dict[str, Any]] | None:
-    """Build receipt entries for the archive file and its verified sidecars."""
-    arc_tuple = _regular_file_tuple(ref.path)
-    if arc_tuple is None:
-        return None
-    files: dict[str, dict[str, Any]] = {
-        ref.path.name: _protection.published_entry(
+    """Build receipt entries for *ref*, any verified same-ID siblings, and sidecars."""
+    refs_to_record: list[SessionRef] = [ref]
+    if include_siblings:
+        for sibling in include_siblings:
+            if sibling.path.name != ref.path.name:
+                refs_to_record.append(sibling)
+    files: dict[str, dict[str, Any]] = {}
+    for item in refs_to_record:
+        arc_tuple = _regular_file_tuple(item.path)
+        if arc_tuple is None:
+            return None
+        files[item.path.name] = _protection.published_entry(
             arc_tuple[0], arc_tuple[1], arc_tuple[0], arc_tuple[1], _protection.Outcome(records=1),
         )
-    }
     for member in sessions.SIDECAR_MEMBERS:
         sidecar_name = f"{ref.id}.{member}"
         sidecar_path = store / sidecar_name
@@ -313,11 +337,14 @@ def write_archive_receipt(
     settings: _protection.ProtectionSettings,
     *,
     expected_sidecars: set[str] | None = None,
+    include_siblings: list[SessionRef] | None = None,
 ) -> None:
-    """Record a durable projection receipt for *ref* under *store*."""
+    """Record a durable projection receipt for *ref* (and verified siblings) under *store*."""
     if not _protection.safe_member(ref.id):
         return
-    entries = _archive_receipt_entries(store, ref, expected_sidecars=expected_sidecars)
+    entries = _archive_receipt_entries(
+        store, ref, expected_sidecars=expected_sidecars, include_siblings=include_siblings,
+    )
     if entries is None:
         raise ProtectedArchiveError(f"cannot stat archive artifacts for receipt: {ref.id}")
     payload = _protection.encode_receipt(ref.id, settings.fingerprint(), entries)
@@ -328,8 +355,7 @@ def write_archive_receipt(
     temporary = final.with_name(f".{final.name}.{_fs.short_unique_id()}.tmp")
     try:
         _fs._write_bytes_fsync(temporary, payload)
-        _fs._unlink_replace_target(final)
-        _fs._durable_replace(temporary, final)
+        _atomic_replace_regular(temporary, final)
     finally:
         _fs._unlink_replace_target(temporary)
 
@@ -421,8 +447,8 @@ def verify_protected_archive(
 
 def _live_essential_digests(
     live_dir: Path, settings: _protection.ProtectionSettings,
-) -> dict[str, ArchiveMemberDigest] | None:
-    """Compute expected essential-member digests for *live_dir*, or ``None`` on any hazard."""
+) -> tuple[dict[str, ArchiveMemberDigest], SourceSnapshot] | None:
+    """Compute expected essential-member digests and snapshot for *live_dir*, or ``None``."""
     try:
         real_live = existing_real_directory(live_dir)
         if real_live is None:
@@ -474,7 +500,30 @@ def _live_essential_digests(
 
     if not verify_essential_snapshot(real_live, snapshot):
         return None
-    return digests
+    return digests, snapshot
+
+
+def _archive_covers_live_essential_with_snapshot(
+    ref: SessionRef,
+    live_dir: Path,
+    settings: _protection.ProtectionSettings,
+) -> SourceSnapshot | None:
+    """Hash *ref* FIRST, then validate *live_dir* against it; return live snapshot if covered.
+
+    Hashing the archive before reading the live projection prevents a race
+    where new events appended during archive hashing would go undetected.
+    """
+    try:
+        arc_digests = sessions.codec_for_archive(ref.path).member_digests(ref.path)
+    except (OSError, ValueError):
+        return None
+    live_result = _live_essential_digests(live_dir, settings)
+    if live_result is None:
+        return None
+    live_digests, snapshot = live_result
+    if arc_digests != live_digests:
+        return None
+    return snapshot
 
 
 def archive_covers_live_essential(
@@ -482,27 +531,35 @@ def archive_covers_live_essential(
     live_dir: Path,
     settings: _protection.ProtectionSettings,
 ) -> bool:
-    """Whether *ref* contains the exact current essential projection of *live_dir*.
+    """Whether *ref* contains the exact current essential projection of *live_dir*."""
+    return _archive_covers_live_essential_with_snapshot(ref, live_dir, settings) is not None
 
-    Prevents reconciliation from deleting newer or resumed live session history
-    after validating only an older archive.
+
+def _atomic_replace_regular(src: Path, dst: Path) -> None:
+    """Atomically replace *dst* with *src* without unlinking an incumbent first.
+
+    Clears a read-only bit on an existing regular *dst* (needed for Windows
+    ``os.replace`` over read-only OneDrive/synced files) while preserving the
+    incumbent intact if replacement fails.
     """
-    live_digests = _live_essential_digests(live_dir, settings)
-    if live_digests is None:
-        return False
-    try:
-        arc_digests = sessions.codec_for_archive(ref.path).member_digests(ref.path)
-    except (OSError, ValueError):
-        return False
-    return arc_digests == live_digests
+    dst_io = _fs._windows_extended_path(dst)
+    if os.path.lexists(dst_io):
+        info = _fs._lstat(dst)
+        if is_link_or_reparse(dst, info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise ProtectedArchiveError(f"refusing to replace non-regular destination: {dst}")
+        if not (info.st_mode & stat.S_IWUSR):
+            try:
+                os.chmod(dst_io, info.st_mode | stat.S_IWUSR)
+            except OSError:
+                pass
+    _fs._durable_replace(src, dst)
 
 
 def _promote_file(src: Path, dst: Path) -> None:
     temporary = dst.with_name(f".{dst.name}.{_fs.short_unique_id()}.tmp")
     try:
         _fs._copy_replace(src, temporary)
-        _fs._unlink_replace_target(dst)
-        _fs._durable_replace(temporary, dst)
+        _atomic_replace_regular(temporary, dst)
     finally:
         _fs._unlink_replace_target(temporary)
 
@@ -625,7 +682,11 @@ def _archive_protected_session_with_snapshot(
                         f"protected archive verification failed for {session_id}"
                     )
                 write_archive_receipt(
-                    admitted, ref, protection, expected_sidecars=staged_sidecars,
+                    admitted,
+                    ref,
+                    protection,
+                    expected_sidecars=staged_sidecars,
+                    include_siblings=siblings,
                 )
             except BaseException:
                 if not existed_before:
@@ -705,11 +766,17 @@ def reconcile_protected_hub(
             ref, protection, require_receipt=protection.redact_secrets,
         ):
             continue
-        if not archive_covers_live_essential(ref, live, protection):
+        live_snapshot = _archive_covers_live_essential_with_snapshot(ref, live, protection)
+        if live_snapshot is None:
             continue
         if dry_run:
             require_disposable_tree(live)
             removed_ids.add(sid)
+            continue
+        # Re-check live snapshot & receipt immediately before reclamation.
+        if has_unresolved_live_projection(base, sid, protection) or not verify_essential_snapshot(
+            live, live_snapshot
+        ):
             continue
         if sessions.force_rmtree(live):
             protected_publication.forget_receipt(receipts, sid)
@@ -805,9 +872,18 @@ def push_protected_archives(
                     ok=False,
                     detail=f"destination archive verification failed for {sid}",
                 )
+            dest_siblings = [
+                candidate
+                for candidate in sessions._archive_refs_for_id(sid, dest)
+                if candidate.path.name != dest_ref.path.name
+            ]
             try:
                 write_archive_receipt(
-                    dest, dest_ref, protection, expected_sidecars=present_sidecars,
+                    dest,
+                    dest_ref,
+                    protection,
+                    expected_sidecars=present_sidecars,
+                    include_siblings=dest_siblings,
                 )
             except (OSError, ValueError) as exc:
                 return PushResult(ok=False, detail=f"archive receipt write failed: {exc}")

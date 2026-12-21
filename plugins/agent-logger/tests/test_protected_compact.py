@@ -768,3 +768,158 @@ def test_warm_push_archives_reuses_receipts_without_rehashing(
     warm_res = target.push_archives(cfg.compact_archive_root, "box")
     assert warm_res.ok and warm_res.file_count == 0
 
+
+def test_malformed_live_receipt_essential_entry_blocks_compaction_and_reconcile(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, _src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
+    monkeypatch.setattr(compact_mod, "tracked_worktree_paths", lambda: set())
+
+    hub_machine = dest / "box"
+    live = _write_rotated_session(
+        hub_machine / "session-state", "malformed-rcpt", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    (live / "events.1.jsonl").unlink()
+    receipt_dir = hub_machine / protection.RECEIPT_DIR
+    receipt_dir.mkdir(parents=True)
+    # Missing source_size would be dropped by decode_receipt(); strict admission must reject it.
+    (receipt_dir / "malformed-rcpt.json").write_text(
+        json.dumps(
+            {
+                "schema": protection.RECEIPT_SCHEMA,
+                "session_id": "malformed-rcpt",
+                "settings": cfg.sync_protection.transform_fingerprint(),
+                "files": {
+                    "events.1.jsonl": {"state": "deferred", "reason": "incomplete-record"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert engine.do_compact_hub(cfg, dry_run=False, verbose=False) == 0
+    assert "compacted 0 hub session(s); reconciled 0 duplicate(s)" in capsys.readouterr().out
+    assert live.is_dir()
+
+
+def test_reconcile_hub_retains_live_session_appended_during_archive_hashing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, _src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
+    hub_state = dest / "box" / "session-state"
+    hub_archived = dest / "box" / "archived"
+    live = _write_rotated_session(
+        hub_state, "race-hash", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    protected_archive.archive_protected_session(
+        live, hub_archived, codec="zip", protection=cfg.sync_protection,
+    )
+
+    real_digests = sessions.ZipCodec.member_digests
+    appended = False
+
+    def _hash_then_append(self: sessions.ZipCodec, archive: Path) -> dict[str, Any]:
+        nonlocal appended
+        result = real_digests(self, archive)
+        if not appended and archive.name == "race-hash.zip":
+            appended = True
+            with (live / "events.jsonl").open("ab") as fh:
+                fh.write(b'{"type":"user.message","data":{"content":"arrived during hash"}}\n')
+        return result
+
+    monkeypatch.setattr(sessions.ZipCodec, "member_digests", _hash_then_append)
+    target = LocalTarget({"path": str(dest)})
+    target.protection = cfg.sync_protection
+    assert target.reconcile_hub("box") == 0
+    assert live.is_dir()
+    assert "arrived during hash" in (live / "events.jsonl").read_text(encoding="utf-8")
+
+
+def test_failed_atomic_promotion_preserves_incumbent_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_logger.sync.targets import filesystem as fs_mod
+
+    src_state = tmp_path / "copilot" / "session-state"
+    sess = _write_rotated_session(
+        src_state, "inc-keep", updated=NOW - timedelta(days=45), cwd="C:/repo/gone",
+    )
+    store = tmp_path / "archived-sessions"
+    settings = protection.ProtectionSettings(redact_secrets=True, session_files="essential")
+    first = protected_archive.archive_protected_session(
+        sess, store, codec="zip", protection=settings,
+    )
+    original_bytes = first.path.read_bytes()
+
+    real_replace = fs_mod._durable_replace
+
+    def _fail_replace(src: Path, dst: Path) -> None:
+        if dst == first.path:
+            raise OSError("simulated rename failure")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(fs_mod, "_durable_replace", _fail_replace)
+    with pytest.raises(OSError, match="simulated rename failure"):
+        protected_archive.archive_protected_session(
+            sess, store, codec="zip", protection=settings,
+        )
+    # Incumbent archive was never unlinked and stays byte-identical and valid.
+    assert first.path.read_bytes() == original_bytes
+    assert sessions.verify_archive(first)
+
+
+def test_remove_archive_rejects_symlinked_receipt_directory(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    victim = outside / "sym-rcpt.json"
+    victim.write_text('{"keep": true}\n', encoding="utf-8")
+
+    store = tmp_path / "store"
+    store.mkdir()
+    try:
+        (store / protection.RECEIPT_DIR).symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks unavailable on this platform/privilege level")
+
+    src = _write_rotated_session(
+        tmp_path / "copilot" / "session-state",
+        "sym-rcpt",
+        updated=NOW - timedelta(days=45),
+        cwd="C:/repo/gone",
+    )
+    ref = sessions.archive_session(src, store, codec="zip")
+    sessions.remove_archive(ref)
+    assert not ref.path.exists()
+    # Redirected target outside the store must NOT have been deleted.
+    assert victim.is_file()
+
+
+def test_dual_codec_same_id_archives_retain_valid_receipts_for_push_and_doctor(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg, src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
+    sess = _write_rotated_session(
+        src / "session-state", "dual-1", updated=NOW - timedelta(days=45), cwd="C:/repo/gone",
+    )
+    settings = cfg.sync_protection
+    tar_ref = protected_archive.archive_protected_session(
+        sess, cfg.compact_archive_root, codec="targz", protection=settings,
+    )
+    zip_ref = protected_archive.archive_protected_session(
+        sess, cfg.compact_archive_root, codec="zip", protection=settings,
+    )
+    assert protected_archive.has_valid_archive_receipt(cfg.compact_archive_root, tar_ref, settings)
+    assert protected_archive.has_valid_archive_receipt(cfg.compact_archive_root, zip_ref, settings)
+
+    target = LocalTarget({"path": str(dest)})
+    target.protection = settings
+    res = target.push_archives(cfg.compact_archive_root, "box")
+    assert res.ok
+    hub_archived = dest / "box" / "archived"
+    assert (hub_archived / "dual-1.tar.gz").is_file()
+    assert (hub_archived / "dual-1.zip").is_file()
+
+    assert engine.do_doctor(cfg) == 0
+    rows = [line for line in capsys.readouterr().out.splitlines() if "session protection" in line]
+    assert len(rows) == 1 and "warning:" not in rows[0]
+
