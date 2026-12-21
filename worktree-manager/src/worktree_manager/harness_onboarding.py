@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from contextlib import ExitStack
 from importlib import import_module
+import io
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import time
 from types import ModuleType
+from typing import Any
 from machine_transport import (local_execution_platform, machine_name, merge_machines_yaml,
                                parse_machines_yaml, resolve_local_execution_context)
 
@@ -248,6 +250,19 @@ ONBOARDING_CEILING_S = 7200.0
 FINALIZATION_SYNC_BUDGET_S = 300.0
 
 
+def _inherited_stdio_kwargs() -> dict[str, Any]:
+    """Pass real inherited stdio descriptors so Windows CREATE_NO_WINDOW keeps redirected pipes."""
+    kwargs: dict[str, Any] = {}
+    for name, stream in (("stdout", sys.stdout), ("stderr", sys.stderr)):
+        try:
+            fd = stream.fileno()
+        except (AttributeError, io.UnsupportedOperation, OSError, ValueError):
+            fd = None
+        if isinstance(fd, int) and fd >= 0:
+            kwargs[name] = stream
+    return kwargs
+
+
 def install_prepared(command: list[str], *, timeout: float = 1800.0) -> int:
     setup_env = {k: v for k, v in os.environ.items()
                  if k.upper() not in {"GH_TOKEN", "GITHUB_TOKEN", "ARTIFACT_VERIFY_TOKEN"}}
@@ -261,6 +276,7 @@ def install_prepared(command: list[str], *, timeout: float = 1800.0) -> int:
         [sys.executable, "-I", "-B", "-m", "worktree_manager.application_footprints", *effective_command],
         executable=sys.executable, env=setup_env, timeout=timeout, check=False,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        **_inherited_stdio_kwargs(),
     ).returncode
 
 
@@ -381,6 +397,7 @@ def main(argv: list[str] | None = None) -> int:
                  "--output", str(output), *options],
                 executable=sys.executable, check=True, timeout=max(0.0, effective_deadline - time.monotonic()),
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                **_inherited_stdio_kwargs(),
             )
         workspace = Path(lease_stack.enter_context(tempfile.TemporaryDirectory(prefix="ce-suite-")))
         companions: dict[str, Path] = {}
