@@ -54,6 +54,12 @@ remain in the publication path to preserve local work.
 
 ## Standalone PR job admission
 
+The mixed-Python native workflow routes an edit confined to
+`libs/agent-procutil/tests/test_darwin_caller_owned.py` to its macOS
+qualification and evidence check. The production adapter remains a shared
+input, and unknown paths, unavailable diffs and manual runs still select
+the full native portfolio. The selector retains both paths of a rename.
+
 The existing manual `installation-context-full.yml` workflow additionally accepts
 `portfolio: foundation` for bounded Windows/Ubuntu foundation construction and
 custody qualification. Its scheduled/default `context` portfolio is unchanged;
