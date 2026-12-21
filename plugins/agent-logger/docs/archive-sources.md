@@ -151,11 +151,17 @@ in-place operation enforces:
   byte-identical, and live retirement additionally requires adjacent reader-
   preferred sidecars (`workspace.yaml`, `origin.json`, `review-annotations.json`)
   to agree with the verified archive. Sidecars publish exclusively without
-  overwriting concurrent sync files, and wrapped repacks build inside a private
-  staging directory, preserve original permissions, and `fsync` before replace.
-- **Pre/post snapshot race guard:** File identities and mtimes are re-checked
-  immediately before retiring or replacing any source; an append, rotation, or
-  concurrent change aborts retirement without losing evidence.
+  overwriting concurrent sync files. Wrapped repacks build inside a private
+  staging directory, preserve original permissions/DACLs, inspect both source
+  and staged destination for POSIX ACLs, and `fsync` before replace; platforms
+  without ACL inspection (such as macOS, where Python lacks `os.listxattr`)
+  report wrapped repacks as unsupported in both dry-run and apply rather than
+  risking ACL loss.
+- **Audit-to-apply & pre/post snapshot race guard:** Audit-time file stamps
+  (including POSIX `ctime` and Windows final content verification) are carried
+  into apply and re-checked under the source lock and immediately before
+  retiring or replacing any source; an append, rotation, in-place rewrite, or
+  audit-to-apply replacement aborts retirement without losing evidence.
 - **Evidence, orphan, lock, conflict, and worktree-state preservation:**
   Divergent overlaps, orphan sidecars (both selector and evidence), and
   housekeeping/lock directories inside `session-state/` are reported read-only

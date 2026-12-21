@@ -50,11 +50,13 @@ from agent_logger.corpus_audit import (
     _file_stamp,
     _hash_live_tree,
     _is_inuse_lock,
+    _serialize_stamps,
     _sidecars_agree_with_archive,
     _snapshot_and_verify_archives,
     _snapshot_tree,
     _tree_is_settled,
     _utcnow_iso,
+    platform_supports_acl_preservation,
     validate_min_settle_hours,
 )
 from agent_logger.corpus_audit import CORPUS_AUDIT_SCHEMA as CORPUS_AUDIT_SCHEMA
@@ -366,24 +368,32 @@ def _source_root_for_target(corpus_root: Path, source_key: str) -> Path:
     return real
 
 
-def _preserve_posix_access(source: Path, dest: Path) -> bool:
-    """Preserve POSIX mode/owner/group and fail closed when ACL safety cannot be proven."""
-    if sys.platform == "win32":
-        return True
+def _has_posix_acl(path: Path) -> bool | None:
+    """Return ``True`` if *path* has a POSIX ACL xattr, ``False`` if none, ``None`` if unknown."""
     listxattr = getattr(os, "listxattr", None)
     if not callable(listxattr):
-        # Cannot prove absence of extended ACLs (e.g. macOS): fail closed.
-        return False
+        return None
     try:
-        xattrs = listxattr(source, follow_symlinks=False)
+        xattrs = listxattr(path, follow_symlinks=False)
     except OSError:
-        return False
-    if any(
+        return None
+    return any(
         x in ("system.posix_acl_access", "system.posix_acl_default")
         or x.startswith("system.posix_acl_")
         for x in xattrs
-    ):
-        return False
+    )
+
+
+def _preserve_posix_access(source: Path, dest: Path) -> bool:
+    """Preserve POSIX mode/owner/group and fail closed if source OR dest has/may have ACLs."""
+    if sys.platform == "win32":
+        return True
+    # Fail closed if ACLs exist or cannot be inspected on EITHER source OR staged dest
+    # (dest may inherit a default ACL from archived/ that chmod could widen).
+    for target in (source, dest):
+        has_acl = _has_posix_acl(target)
+        if has_acl is None or has_acl is True:
+            return False
     orig_stat = source.lstat()
     dest_stat = dest.lstat()
     if orig_stat.st_uid != dest_stat.st_uid or orig_stat.st_gid != dest_stat.st_gid:
@@ -396,7 +406,11 @@ def _preserve_posix_access(source: Path, dest: Path) -> bool:
 
 
 def _extract_missing_sidecars_apply(
-    archive_path: Path, session_id: str, *, writers_quiesced: bool
+    archive_path: Path,
+    session_id: str,
+    *,
+    writers_quiesced: bool,
+    audit_stamps: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     if not writers_quiesced:
         return "skipped_writers_not_quiesced", {"reason": "writers_not_quiesced"}
@@ -413,6 +427,12 @@ def _extract_missing_sidecars_apply(
         agree, arc_paths, before_stamps, _ = _snapshot_and_verify_archives(admitted, session_id)
         if not agree or archive_path not in arc_paths:
             return "skipped_conflict", {"reason": "archive_set_disagrees_or_unreadable"}
+        if (
+            isinstance(audit_stamps, dict)
+            and "archives" in audit_stamps
+            and _serialize_stamps(before_stamps) != audit_stamps["archives"]
+        ):
+            return "skipped_source_changed", {"reason": "changed_since_audit"}
 
         codec = sessions.codec_for_archive(archive_path)
         wanted = {
@@ -455,8 +475,13 @@ def _repack_wrapped_archive_apply(
     now_ns: int,
     min_settle_ns: int,
     writers_quiesced: bool,
+    audit_stamps: dict[str, Any] | None = None,
     on_before_retire: BeforeRetireHook | None = None,
 ) -> tuple[str, dict[str, Any]]:
+    if not platform_supports_acl_preservation():
+        return "skipped_permissions_not_preservable", {
+            "reason": "platform_acl_preservation_unsupported"
+        }
     if not writers_quiesced:
         return "skipped_writers_not_quiesced", {"reason": "writers_not_quiesced"}
     store = existing_real_directory(archive_path.parent)
@@ -475,6 +500,12 @@ def _repack_wrapped_archive_apply(
         )
         if not agree or archive_path not in arc_paths:
             return "skipped_conflict", {"reason": "archive_set_disagrees_or_unreadable"}
+        if (
+            isinstance(audit_stamps, dict)
+            and "archives" in audit_stamps
+            and _serialize_stamps(before_stamps) != audit_stamps["archives"]
+        ):
+            return "skipped_source_changed", {"reason": "changed_since_audit"}
 
         before_stamp = before_stamps[archive_path]
         if before_stamp[3] > (now_ns - min_settle_ns):
@@ -570,6 +601,7 @@ def _retire_identical_live_overlap_apply(
     min_settle_ns: int,
     ignore_stale_locks: bool,
     writers_quiesced: bool,
+    audit_stamps: dict[str, Any] | None = None,
     on_before_retire: BeforeRetireHook | None = None,
 ) -> tuple[str, dict[str, Any]]:
     if not writers_quiesced:
@@ -611,6 +643,21 @@ def _retire_identical_live_overlap_apply(
             "reason": "archive_sidecar_disagreement",
             "mismatched_sidecars": sc_mismatches,
         }
+
+    # Reject any source change between audit and locked apply.
+    if isinstance(audit_stamps, dict):
+        if (
+            ("live" in audit_stamps and _serialize_stamps(before_stamps) != audit_stamps["live"])
+            or (
+                "archives" in audit_stamps
+                and _serialize_stamps(arc_before_stamps) != audit_stamps["archives"]
+            )
+            or (
+                "sidecars" in audit_stamps
+                and _serialize_stamps(sc_before_stamps) != audit_stamps["sidecars"]
+            )
+        ):
+            return "skipped_source_changed", {"reason": "changed_since_audit"}
 
     live_digests = _hash_live_tree(live_dir, before_stamps)
     comparable_live = {
@@ -658,6 +705,14 @@ def _retire_identical_live_overlap_apply(
     ):
         return "skipped_source_changed", {}
 
+    # On Windows, st_ctime_ns is creation time rather than POSIX change time,
+    # so re-verify live content digests immediately before rename to catch any
+    # in-place same-size, restored-mtime rewrite.
+    if sys.platform == "win32":
+        final_digests = _hash_live_tree(live_dir, after_stamps)
+        if final_digests != live_digests:
+            return "skipped_source_changed", {"reason": "content_changed_in_place"}
+
     # Atomically rename live_dir out of session-state/ into an exclusive private
     # per-operation retirement directory within the ordinary_publication boundary
     # before removing it (never reusing an unverified pre-existing directory).
@@ -698,6 +753,7 @@ def normalize_corpus(
     journal_path: Path | None = None,
     now_epoch: float | None = None,
     on_before_retire: BeforeRetireHook | None = None,
+    on_after_audit: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     """Plan (``apply=False``) or execute (``apply=True``) safe corpus normalization."""
     min_settle_ns = validate_min_settle_hours(min_settle_hours)
@@ -738,6 +794,8 @@ def normalize_corpus(
             writers_quiesced=writers_quiesced,
             now_epoch=effective_now,
         )
+        if on_after_audit is not None:
+            on_after_audit(audit)
 
         operations: list[dict[str, Any]] = []
         outcome_counts: Counter[str] = Counter()
@@ -749,10 +807,13 @@ def normalize_corpus(
             source_key = str(finding["source_key"])
             session_id = finding.get("session_id")
             target = Path(finding["path"])
+            audit_stamps = finding.get("audit_stamps")
 
             if not apply:
                 if finding.get("settled", True):
                     outcome = "planned"
+                elif finding.get("settle_reason") == "platform_acl_preservation_unsupported":
+                    outcome = "would_skip_platform_unsupported"
                 elif finding.get("settle_reason") == "writers_not_quiesced":
                     outcome = "would_skip_writers_not_quiesced"
                 else:
@@ -789,7 +850,10 @@ def normalize_corpus(
                         outcome, details = "skipped_writer_busy", {"lock": str(lock_file)}
                     elif action == "extract_missing_sidecars":
                         outcome, details = _extract_missing_sidecars_apply(
-                            target, str(session_id), writers_quiesced=writers_quiesced
+                            target,
+                            str(session_id),
+                            writers_quiesced=writers_quiesced,
+                            audit_stamps=audit_stamps,
                         )
                     elif action == "repack_wrapped_archive":
                         outcome, details = _repack_wrapped_archive_apply(
@@ -798,6 +862,7 @@ def normalize_corpus(
                             now_ns=now_ns,
                             min_settle_ns=min_settle_ns,
                             writers_quiesced=writers_quiesced,
+                            audit_stamps=audit_stamps,
                             on_before_retire=on_before_retire,
                         )
                     elif action == "retire_identical_live_overlap":
@@ -810,6 +875,7 @@ def normalize_corpus(
                             min_settle_ns=min_settle_ns,
                             ignore_stale_locks=ignore_stale_locks,
                             writers_quiesced=writers_quiesced,
+                            audit_stamps=audit_stamps,
                             on_before_retire=on_before_retire,
                         )
                     else:

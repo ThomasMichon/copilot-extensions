@@ -200,6 +200,22 @@ class Codec(ABC):
         """
         raise ValueError(f"codec {self.name!r} does not support bounded member reads")
 
+    def stage_members_bounded(
+        self,
+        archive: Path,
+        dest_dir: Path,
+        mapper: Callable[[str], str | None],
+        *,
+        max_bytes: int,
+    ) -> tuple[list[str], dict[str, Path]]:
+        """Validate *archive* and stream mapped members to *dest_dir* in one pass.
+
+        ``mapper(member_name)`` returns a relative destination filename beneath
+        *dest_dir* (no path traversal) or ``None`` to skip the member. Returns
+        ``(all_regular_member_names, {member_name: staged_path})``.
+        """
+        raise ValueError(f"codec {self.name!r} does not support bounded member staging")
+
     @abstractmethod
     def extract_all(self, archive: Path, dest_dir: Path) -> None:
         """Safely extract every member of ``archive`` under ``dest_dir``."""
@@ -406,9 +422,28 @@ class TarGzCodec(Codec):
         _, data = self._scan_members(archive, wanted=wanted, max_bytes=max_bytes)
         return data
 
+    def stage_members_bounded(
+        self,
+        archive: Path,
+        dest_dir: Path,
+        mapper: Callable[[str], str | None],
+        *,
+        max_bytes: int,
+    ) -> tuple[list[str], dict[str, Path]]:
+        """Validate the whole bounded TAR stream once and stream mapped members to disk."""
+        _validate_read_limit(max_bytes)
+        staged: dict[str, Path] = {}
+        digests, _ = self._scan_members(
+            archive, max_bytes=max_bytes, stage_dir=dest_dir, stage_mapper=mapper, staged=staged,
+        )
+        return list(digests), staged
+
     def _scan_members(
         self, archive: Path, *, wanted: Callable[[str], bool] | None = None,
         max_bytes: int = 0,
+        stage_dir: Path | None = None,
+        stage_mapper: Callable[[str], str | None] | None = None,
+        staged: dict[str, Path] | None = None,
     ) -> tuple[dict[str, ArchiveMemberDigest], dict[str, bytes]]:
         result: dict[str, ArchiveMemberDigest] = {}
         names: set[str] = set()
@@ -496,23 +531,39 @@ class TarGzCodec(Codec):
                     if info.size > MAX_ARCHIVE_BYTES - total:
                         raise ValueError("session archive exceeds its total byte budget")
                     keep = wanted is not None and wanted(name)
-                    if keep and info.size > max_bytes - selected_total:
+                    mapped_rel = stage_mapper(name) if stage_mapper is not None else None
+                    if mapped_rel is not None:
+                        mapped_rel = _validate_member_name(mapped_rel)
+                    want_any = keep or mapped_rel is not None
+                    if want_any and info.size > max_bytes - selected_total:
                         raise ValueError("session archive member exceeds its requested byte limit")
                     source = tar.extractfile(info)
                     if source is None:
                         raise ValueError(f"missing session archive member: {info.name!r}")
-                    destination = io.BytesIO() if keep else None
-                    # Bounded member reads only need the selected members' bytes;
-                    # draining the rest without hashing avoids SHA-256 cost
-                    # proportional to total archive content.
-                    with source:
-                        result[name] = _copy_and_digest(
-                            source, destination, info.size, digest=wanted is None or keep,
-                        )
-                    if destination is not None:
-                        selected[name] = destination.getvalue()
-                        selected_total += len(selected[name])
-                        destination.close()
+                    if mapped_rel is not None and stage_dir is not None:
+                        out_path = stage_dir / mapped_rel
+                        out_path.parent.mkdir(parents=True, exist_ok=True)
+                        with source, out_path.open("xb") as out_fh:
+                            result[name] = _copy_and_digest(
+                                source, out_fh, info.size, digest=False,
+                            )
+                        selected_total += result[name].size
+                        if staged is not None:
+                            staged[name] = out_path
+                    else:
+                        destination = io.BytesIO() if keep else None
+                        # Bounded member reads only need the selected members' bytes;
+                        # draining the rest without hashing avoids SHA-256 cost
+                        # proportional to total archive content.
+                        with source:
+                            result[name] = _copy_and_digest(
+                                source, destination, info.size,
+                                digest=(wanted is None and stage_mapper is None) or keep,
+                            )
+                        if destination is not None:
+                            selected[name] = destination.getvalue()
+                            selected_total += len(selected[name])
+                            destination.close()
                     if result[name].size != info.size:
                         raise ValueError(f"truncated session archive member: {info.name!r}")
                     total += result[name].size
@@ -834,6 +885,40 @@ class ZipCodec(Codec):
                     raise ValueError(f"truncated session ZIP member: {info.filename!r}")
                 result[name] = data
             return result
+
+    def stage_members_bounded(
+        self,
+        archive: Path,
+        dest_dir: Path,
+        mapper: Callable[[str], str | None],
+        *,
+        max_bytes: int,
+    ) -> tuple[list[str], dict[str, Path]]:
+        """Validate ZIP central directory once and stream mapped members to disk."""
+        _validate_read_limit(max_bytes)
+        with _open_zip(archive) as opened:
+            all_members = _zip_members(opened)
+            planned: list[tuple[str, zipfile.ZipInfo, str]] = []
+            selected_bytes = 0
+            for name, info in all_members.items():
+                mapped = mapper(name)
+                if mapped is None:
+                    continue
+                rel = _validate_member_name(mapped)
+                selected_bytes += info.file_size
+                if selected_bytes > max_bytes:
+                    raise ValueError("session ZIP members exceed their requested byte limit")
+                planned.append((name, info, rel))
+            staged: dict[str, Path] = {}
+            for name, info, rel in planned:
+                out_path = dest_dir / rel
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                with opened.open(info) as source, out_path.open("xb") as dst:
+                    copied = _copy_and_digest(source, dst, info.file_size, digest=False)
+                if copied.size != info.file_size:
+                    raise ValueError(f"truncated session ZIP member: {info.filename!r}")
+                staged[name] = out_path
+            return list(all_members), staged
 
     def extract_all(self, archive: Path, dest_dir: Path) -> None:
         from agent_logger.sync.provenance import ensure_real_directory

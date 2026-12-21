@@ -19,6 +19,7 @@ from agent_logger.__main__ import main as cli_main
 from agent_logger.analytics import analyze_session
 from agent_logger.analytics_daily import compile_daily_analytics
 from agent_logger.analytics_report import build_report, render_markdown_report
+from agent_logger.corpus_audit import platform_supports_acl_preservation
 from agent_logger.corpus_normalize import (
     CORPUS_AUDIT_SCHEMA,
     CORPUS_NORMALIZE_SCHEMA,
@@ -368,6 +369,9 @@ def test_wrapped_archives_readable_by_analytics_before_apply(tmp_path: Path) -> 
         actions=["repack_wrapped_archive"],
         writers_quiesced=True,
     )
+    if not platform_supports_acl_preservation():
+        assert res["outcome_counts"] == {"skipped_permissions_not_preservable": 2}
+        return
     assert res["outcome_counts"] == {"applied": 2}
     # Sidecars were NOT written because extract_missing_sidecars was not selected
     assert not (c_arc / "sess-wrap-z.workspace.yaml").exists()
@@ -532,18 +536,30 @@ def test_audit_and_normalize_dry_run_apply_and_idempotency(tmp_path: Path) -> No
     dry_unquiesced = normalize_corpus(corpus, apply=False, writers_quiesced=False)
     assert dry_unquiesced["outcome_counts"]["would_skip_writers_not_quiesced"] == 4
 
-    # Dry-run with writers_quiesced plans all 4 safe operations without writing
+    # Dry-run with writers_quiesced plans safe operations without writing
     dry = normalize_corpus(corpus, apply=False, writers_quiesced=True)
     assert dry["schema"] == CORPUS_NORMALIZE_SCHEMA
     assert dry["mode"] == "dry-run"
     assert dry["journal_path"] is None
-    assert dry["outcome_counts"] == {"planned": 4}
+    if platform_supports_acl_preservation():
+        assert dry["outcome_counts"] == {"planned": 4}
+    else:
+        assert dry["outcome_counts"] == {
+            "planned": 2,
+            "would_skip_platform_unsupported": 2,
+        }
     assert not (corpus / ".corpus-normalize-journal.jsonl").exists()
 
     # Apply pass 1: retires sess-same, extracts sess-missing-sc sidecars, repacks 2 wrapped
     applied = normalize_corpus(corpus, apply=True, writers_quiesced=True)
     assert applied["mode"] == "apply"
-    assert applied["outcome_counts"] == {"applied": 4}
+    if platform_supports_acl_preservation():
+        assert applied["outcome_counts"] == {"applied": 4}
+    else:
+        assert applied["outcome_counts"] == {
+            "applied": 2,
+            "skipped_permissions_not_preservable": 2,
+        }
     assert not s_same.exists()
     assert s_div.exists()
     assert s_pair1.exists()
@@ -559,23 +575,24 @@ def test_audit_and_normalize_dry_run_apply_and_idempotency(tmp_path: Path) -> No
     # Repacked archives don't extract sidecars until a separate extract_missing_sidecars pass
     assert not (arc / "sess-wrap-zip.workspace.yaml").exists()
 
-    # Apply pass 2 extracts missing sidecars for the newly canonical archives
-    pass2 = normalize_corpus(corpus, apply=True, writers_quiesced=True)
-    assert pass2["outcome_counts"] == {"applied": 2}
-    assert (arc / "sess-wrap-zip.workspace.yaml").is_file()
-    assert (arc / "sess-wrap-tar.workspace.yaml").is_file()
+    if platform_supports_acl_preservation():
+        # Apply pass 2 extracts missing sidecars for the newly canonical archives
+        pass2 = normalize_corpus(corpus, apply=True, writers_quiesced=True)
+        assert pass2["outcome_counts"] == {"applied": 2}
+        assert (arc / "sess-wrap-zip.workspace.yaml").is_file()
+        assert (arc / "sess-wrap-tar.workspace.yaml").is_file()
 
-    # Journal recorded durable schema-tagged intent + outcome pairs across both passes
-    j_text = (corpus / ".corpus-normalize-journal.jsonl").read_text(encoding="utf-8")
-    j_rows = [json.loads(line) for line in j_text.splitlines() if line.strip()]
-    assert len(j_rows) == 12
-    assert all(r["schema"] == "agent-logger.corpus-normalize-journal" for r in j_rows)
-    assert sum(1 for r in j_rows if r["phase"] == "intent") == 6
-    assert sum(1 for r in j_rows if r["phase"] == "outcome" and r["outcome"] == "applied") == 6
+        # Journal recorded durable schema-tagged intent + outcome pairs across both passes
+        j_text = (corpus / ".corpus-normalize-journal.jsonl").read_text(encoding="utf-8")
+        j_rows = [json.loads(line) for line in j_text.splitlines() if line.strip()]
+        assert len(j_rows) == 12
+        assert all(r["schema"] == "agent-logger.corpus-normalize-journal" for r in j_rows)
+        assert sum(1 for r in j_rows if r["phase"] == "intent") == 6
+        assert sum(1 for r in j_rows if r["phase"] == "outcome" and r["outcome"] == "applied") == 6
 
-    # Idempotent third run
-    third = normalize_corpus(corpus, apply=True, writers_quiesced=True)
-    assert third["operations"] == []
+        # Idempotent third run
+        third = normalize_corpus(corpus, apply=True, writers_quiesced=True)
+        assert third["operations"] == []
 
 
 def test_normalize_safety_rails_settle_locks_writers_races_and_journal(tmp_path: Path) -> None:
@@ -815,18 +832,19 @@ def test_rotated_wrapped_archives_mixed_daily_discovery_and_source_filter(
     assert daily["sessions_included"] == 3
 
     # Repack rotated wrapped zip and verify exact parity
-    repack = normalize_corpus(
-        corpus,
-        apply=True,
-        source_filter="host-good",
-        actions=["repack_wrapped_archive"],
-        writers_quiesced=True,
-    )
-    assert repack["outcome_counts"]["applied"] >= 1
-    after = analyze_session(arc / "sess-wrap-rot.zip")
-    assert after["usage"]["totals"] == before["usage"]["totals"]
-    assert after["provenance"]["journal_segments"] == 2
-    assert after["provenance"]["journal_chain_complete"] is True
+    if platform_supports_acl_preservation():
+        repack = normalize_corpus(
+            corpus,
+            apply=True,
+            source_filter="host-good",
+            actions=["repack_wrapped_archive"],
+            writers_quiesced=True,
+        )
+        assert repack["outcome_counts"]["applied"] >= 1
+        after = analyze_session(arc / "sess-wrap-rot.zip")
+        assert after["usage"]["totals"] == before["usage"]["totals"]
+        assert after["provenance"]["journal_segments"] == 2
+        assert after["provenance"]["journal_chain_complete"] is True
 
 
 def test_bidirectional_overlap_unterminated_journal_and_archive_worktree_guard(
@@ -964,3 +982,123 @@ def test_same_size_same_mtime_replacement_and_grouped_source_isolation(tmp_path:
     assert (
         without_sidecar["turns"]["wall_duration_ms"] == with_sidecar["turns"]["wall_duration_ms"]
     )
+
+
+def test_inplace_rewrite_audit_drift_nested_meta_and_duplicate_tar(tmp_path: Path) -> None:
+    corpus = tmp_path / "corpus"
+    host = corpus / "host-r6"
+    ss = host / "session-state"
+    arc = host / "archived"
+
+    # 1. In-place same-size, restored-mtime rewrite (same inode!) must abort retirement
+    s_inp = _make_live_session(ss, "sess-inplace", _sample_events("sess-inplace"), age_hours=72)
+    sessions.archive_session(s_inp, arc, codec="targz")
+    _set_tree_age(s_inp, age_hours=72)
+
+    def _rewrite_in_place(action: str, target: Path) -> None:
+        if action != "retire_identical_live_overlap" or target.name != "sess-inplace":
+            return
+        ev = target / "events.jsonl"
+        st = ev.stat()
+        orig = ev.read_bytes()
+        swapped = orig.replace(b'"hi"', b'"zz"')
+        assert len(swapped) == len(orig)
+        with ev.open("r+b") as fh:
+            fh.write(swapped)
+            fh.flush()
+        os.utime(ev, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+    r_inp = normalize_corpus(
+        corpus,
+        apply=True,
+        source_filter="host-r6",
+        writers_quiesced=True,
+        on_before_retire=_rewrite_in_place,
+    )
+    inp_ops = [op for op in r_inp["operations"] if op["session_id"] == "sess-inplace"]
+    assert inp_ops and inp_ops[0]["outcome"] == "skipped_source_changed"
+    assert s_inp.exists()
+    assert b'"zz"' in (s_inp / "events.jsonl").read_bytes()
+
+    # 2. Replacing BOTH live and archive with a different settled pair between audit & apply
+    s_drift = _make_live_session(ss, "sess-drift", _sample_events("sess-drift"), age_hours=72)
+    sessions.archive_session(s_drift, arc, codec="targz")
+    _set_tree_age(s_drift, age_hours=72)
+
+    def _swap_between_audit_and_apply(_audit: dict[str, Any]) -> None:
+        v2_ev = {
+            "type": "user.message",
+            "timestamp": "2026-12-16T00:00:00Z",
+            "data": {"content": "v2"},
+        }
+        extra = [*_sample_events("sess-drift"), v2_ev]
+        _write_jsonl(s_drift / "events.jsonl", extra)
+        _set_tree_age(s_drift, age_hours=72)
+        sessions.archive_session(s_drift, arc, codec="targz")
+        _set_tree_age(s_drift, age_hours=72)
+
+    r_drift = normalize_corpus(
+        corpus,
+        apply=True,
+        source_filter="host-r6",
+        writers_quiesced=True,
+        on_after_audit=_swap_between_audit_and_apply,
+    )
+    drift_ops = [op for op in r_drift["operations"] if op["session_id"] == "sess-drift"]
+    assert drift_ops and drift_ops[0]["outcome"] == "skipped_source_changed"
+    assert s_drift.exists()
+
+    # 3. Canonical archive with nested files/workspace.yaml & empty sidecar workspace.yaml:
+    #    must NOT adopt nested attachment metadata or override the present empty sidecar!
+    stage = tmp_path / "_stage_nest"
+    s_nest = _make_live_session(
+        stage,
+        "sess-nest",
+        _sample_events("sess-nest"),
+        extra_files={"files/workspace.yaml": "repository: evil/nested-attachment\n"},
+    )
+    (s_nest / "workspace.yaml").write_text(
+        "id: sess-nest\nrepository: real/embedded\n", encoding="utf-8"
+    )
+    arc_nest = tmp_path / "arc_nest"
+    sessions.archive_session(s_nest, arc_nest, codec="targz")
+    # Overwrite sidecar with empty file (present sidecar must win over embedded!)
+    (arc_nest / "sess-nest.workspace.yaml").write_text("", encoding="utf-8")
+    doc_empty_sc = analyze_session(arc_nest / "sess-nest.tar.gz")
+    assert doc_empty_sc["repository"] is None
+
+    # Remove sidecar AND root workspace.yaml from a canonical archive -> nested attachment ignored!
+    tar_only_nested = arc_nest / "sess-only-nested.tar.gz"
+    ev_bytes = (
+        "\n".join(json.dumps(e) for e in _sample_events("sess-only-nested")).encode() + b"\n"
+    )
+    with tarfile.open(tar_only_nested, "w:gz") as tf:
+        for mname, data in (
+            ("events.jsonl", ev_bytes),
+            ("files/workspace.yaml", b"repository: evil/nested-attachment\n"),
+            ("sess-only-nested/workspace.yaml", b"repository: evil/id-subdir\n"),
+        ):
+            info = tarfile.TarInfo(name=mname)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    doc_nested = analyze_session(tar_only_nested)
+    assert doc_nested["repository"] is None
+
+    # 4. Rotated TAR with duplicate events.1.jsonl entry MUST be rejected by strict staging!
+    dup_tar = arc_nest / "sess-dup-rot.tar.gz"
+    head_rot = (
+        json.dumps({"type": "session.journal_link", "data": {"previousFile": "events.1.jsonl"}})
+        + "\n"
+        + ev_bytes.decode()
+    ).encode()
+    with tarfile.open(dup_tar, "w:gz") as tf:
+        for mname, data in (
+            ("events.jsonl", head_rot),
+            ("events.1.jsonl", b'{"type":"user.message","data":{"content":"a"}}\n'),
+            ("events.1.jsonl", b'{"type":"user.message","data":{"content":"b"}}\n'),
+        ):
+            info = tarfile.TarInfo(name=mname)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    with pytest.raises(ValueError, match="duplicate"):
+        analyze_session(dup_tar)

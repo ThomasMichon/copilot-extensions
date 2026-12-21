@@ -41,12 +41,10 @@ from agent_logger.analytics_pricing import (
     extract_worktree_id,
     finalize_guidance_lists,
     finalize_model_map,
-    iter_events_lines,
+    open_analytics_session,
     parse_iso_timestamp,
     path_to_ref,
     percentile,
-    read_archive_metadata_early,
-    read_usage_evidence_fallback,
     resolve_timezone,
     safe_float,
     safe_int,
@@ -123,8 +121,19 @@ def analyze_session(
     """
     ref = session if isinstance(session, sessions.SessionRef) else path_to_ref(session)
     tz = resolve_timezone(tz_name)
-    workspace, origin, pre_resolved_wrap = read_archive_metadata_early(ref)
-    session_id = ref.id
+    with open_analytics_session(ref, since_cutoff_epoch=since_cutoff_epoch) as prepared:
+        return _analyze_prepared_session(
+            ref, prepared, tz, tz_name, machine, rate_card, include_summaries,
+            source_layout, venue_kind,
+        )
+
+
+def _analyze_prepared_session(
+    ref: sessions.SessionRef, prepared: Any, tz: Any, tz_name: str | None,
+    machine: str | None, rate_card: RateCard | None, include_summaries: bool,
+    source_layout: str | None, venue_kind: str | None,
+) -> dict[str, Any]:
+    workspace, origin, session_id = prepared.workspace, prepared.origin, ref.id
     effective_machine = machine or origin.get("machine") or origin.get("host") or "unknown"
     cwd = workspace.get("cwd") or ""
     git_root = workspace.get("git_root") or ""
@@ -264,15 +273,7 @@ def analyze_session(
             tool_stats[name] = entry
         return entry
 
-    chain_status_sink: list[Any] = []
-    wrapper_prefix_sink: list[str] = []
-    for raw_line in iter_events_lines(
-        ref,
-        since_cutoff_epoch=since_cutoff_epoch,
-        chain_status_sink=chain_status_sink,
-        wrapper_prefix_sink=wrapper_prefix_sink,
-        known_wrapper_prefix=pre_resolved_wrap,
-    ):
+    for raw_line in prepared.iter_lines():
         line = raw_line.strip()
         if not line:
             continue
@@ -661,12 +662,6 @@ def analyze_session(
                 shutdown_snapshot = snap
                 shutdown_ts = ts
 
-    resolved_wrap = (
-        wrapper_prefix_sink[-1]
-        if wrapper_prefix_sink
-        else (pre_resolved_wrap or "")
-    )
-
     # Choose the single preferred accounting source after scanning (never mix).
     first_turn_input_tokens: int | None = None
     if primary_models:
@@ -683,7 +678,7 @@ def analyze_session(
         accounting_source = "none"
         model_buckets = defaultdict(UsageBucket)
         day_model_buckets = defaultdict(lambda: defaultdict(UsageBucket))
-        ev_records = read_usage_evidence_fallback(ref, wrapper_prefix=resolved_wrap)
+        ev_records = prepared.read_usage_evidence()
         if ev_records:
             accounting_source = "usage-evidence"
             for rec in ev_records:
@@ -898,8 +893,8 @@ def analyze_session(
         accounting_source=accounting_source,
         source_layout=source_layout,
         venue_kind=venue_kind,
-        chain_status=chain_status_sink[-1] if chain_status_sink else None,
-        wrapper_prefix=resolved_wrap,
+        chain_status=prepared.chain_status_sink[-1] if prepared.chain_status_sink else None,
+        wrapper_prefix=prepared.wrapper_prefix,
     )
 
     return {

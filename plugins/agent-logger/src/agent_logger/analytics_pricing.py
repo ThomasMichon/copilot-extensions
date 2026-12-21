@@ -25,19 +25,10 @@ from agent_logger.analytics_io import (
     iter_events_lines as iter_events_lines,
 )
 from agent_logger.analytics_io import (
-    read_archive_metadata_early as read_archive_metadata_early,
-)
-from agent_logger.analytics_io import (
-    read_origin_compat as read_origin_compat,
-)
-from agent_logger.analytics_io import (
-    read_sidecar_metadata_fast as read_sidecar_metadata_fast,
+    open_analytics_session as open_analytics_session,
 )
 from agent_logger.analytics_io import (
     read_usage_evidence_fallback as read_usage_evidence_fallback,
-)
-from agent_logger.analytics_io import (
-    read_workspace_compat as read_workspace_compat,
 )
 
 RATE_CARD_SCHEMA = "agent-logger.rate-card"

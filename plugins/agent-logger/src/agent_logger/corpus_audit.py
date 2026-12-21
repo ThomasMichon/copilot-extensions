@@ -13,6 +13,7 @@ import hashlib
 import math
 import os
 import stat
+import sys
 import tarfile
 import time
 import zipfile
@@ -76,7 +77,20 @@ NORMALIZE_ACTIONS: tuple[str, ...] = (
 _MAX_TREE_FILES = 20_000
 _MAX_SIDECAR_BYTES = 16 * 1024 * 1024
 
-FileStamp = tuple[int, int, int, int]
+#: ``(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)`` -- includes POSIX
+#: change time so same-size, restored-mtime in-place rewrites are detected.
+FileStamp = tuple[int, int, int, int, int]
+
+
+def platform_supports_acl_preservation() -> bool:
+    """Whether this platform can verify/preserve archive access control lists."""
+    return sys.platform == "win32" or callable(getattr(os, "listxattr", None))
+
+
+def _serialize_stamps(
+    stamps: dict[str, FileStamp] | dict[Path, FileStamp],
+) -> dict[str, list[int]]:
+    return {str(k): list(v) for k, v in sorted(stamps.items(), key=lambda kv: str(kv[0]))}
 
 
 def _utcnow_iso() -> str:
@@ -101,7 +115,7 @@ def _file_stamp(path: Path) -> FileStamp | None:
         return None
     if is_link_or_reparse(path, info.st_mode) or not stat.S_ISREG(info.st_mode):
         return None
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 def _hash_regular_file(path: Path) -> ArchiveMemberDigest:
@@ -167,7 +181,13 @@ def _snapshot_tree(root: Path) -> tuple[dict[str, FileStamp], bool, list[str]]:
                 if len(stamps) >= _MAX_TREE_FILES:
                     has_unsafe = True
                     return stamps, has_unsafe, lock_files
-                stamps[rel] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+                stamps[rel] = (
+                    info.st_dev,
+                    info.st_ino,
+                    info.st_size,
+                    info.st_mtime_ns,
+                    info.st_ctime_ns,
+                )
                 if _is_inuse_lock(rel):
                     lock_files.append(rel)
             else:
@@ -186,7 +206,7 @@ def _tree_is_settled(
     if lock_files and not ignore_stale_locks:
         return False, "active_lock_present"
     cutoff_ns = now_ns - min_settle_ns
-    for rel, (_, _, _, mtime_ns) in stamps.items():
+    for rel, (_, _, _, mtime_ns, _) in stamps.items():
         if mtime_ns > cutoff_ns:
             return False, f"recently_modified:{rel}"
     return True, None
@@ -483,6 +503,13 @@ def _audit_source(
         wrapped_paths: dict[Path, str] = {}
         read_errors = 0
 
+        arc_stamps_map: dict[Path, FileStamp] = {}
+        for arc_path in arc_paths:
+            st = _file_stamp(arc_path)
+            if st is not None:
+                arc_stamps_map[arc_path] = st
+
+        acl_supported = platform_supports_acl_preservation()
         wrapped_candidates: list[tuple[Path, str, int, bool, str | None]] = []
 
         for arc_path in arc_paths:
@@ -498,13 +525,15 @@ def _audit_source(
                         if k.startswith(wrap_prefix)
                     }
                     logical_digests_map[arc_path] = logical
-                    arc_stamp = _file_stamp(arc_path)
+                    arc_stamp = arc_stamps_map.get(arc_path) or _file_stamp(arc_path)
                     arc_settled = (
                         arc_stamp is not None and arc_stamp[3] <= (now_ns - min_settle_ns)
                     )
-                    can_repack = arc_settled and writers_quiesced
+                    can_repack = arc_settled and writers_quiesced and acl_supported
                     repack_reason = (
-                        "recently_modified"
+                        "platform_acl_preservation_unsupported"
+                        if not acl_supported
+                        else "recently_modified"
                         if not arc_settled
                         else ("writers_not_quiesced" if not writers_quiesced else None)
                     )
@@ -512,7 +541,7 @@ def _audit_source(
                         (arc_path, codec.name, len(logical), can_repack, repack_reason)
                     )
                     chain = inspect_archive_journal_chain_bounded(
-                        arc_path, wrapper_prefix=wrap_prefix
+                        arc_path, session_id=sid, wrapper_prefix=wrap_prefix
                     )
                     if _record_journal_finding(
                         findings,
@@ -529,7 +558,7 @@ def _audit_source(
                     raise ValueError(f"session archive lacks {sessions.EVENTS_MEMBER}")
                 logical_digests_map[arc_path] = digests
 
-                chain = inspect_archive_journal_chain_bounded(arc_path)
+                chain = inspect_archive_journal_chain_bounded(arc_path, session_id=sid)
                 if _record_journal_finding(
                     findings,
                     source_key=source.key,
@@ -575,6 +604,7 @@ def _audit_source(
                 "settle_reason": (
                     repack_reason if all_logical_agree else "archive_set_disagrees_or_unreadable"
                 ),
+                "audit_stamps": {"archives": _serialize_stamps(arc_stamps_map)},
                 "details": {
                     "codec": codec_name,
                     "member_count": mem_count,
@@ -615,6 +645,7 @@ def _audit_source(
                     "action": "extract_missing_sidecars",
                     "settled": writers_quiesced,
                     "settle_reason": None if writers_quiesced else "writers_not_quiesced",
+                    "audit_stamps": {"archives": _serialize_stamps(arc_stamps_map)},
                     "details": {
                         "missing_members": missing_sc,
                         "verified_archive_count": len(ordered_logical),
@@ -639,7 +670,7 @@ def _audit_source(
                 continue
 
             primary_arc, arc_digests = ordered_logical[0]
-            sidecars_ok, sc_mismatches, _ = _sidecars_agree_with_archive(
+            sidecars_ok, sc_mismatches, sc_stamps = _sidecars_agree_with_archive(
                 archived_root, sid, arc_digests
             )
             if not sidecars_ok:
@@ -735,6 +766,11 @@ def _audit_source(
                         "action": "retire_identical_live_overlap",
                         "settled": can_retire,
                         "settle_reason": effective_reason,
+                        "audit_stamps": {
+                            "live": _serialize_stamps(stamps),
+                            "archives": _serialize_stamps(arc_stamps_map),
+                            "sidecars": _serialize_stamps(sc_stamps),
+                        },
                         "details": {
                             "archive_path": str(primary_arc),
                             "verified_archive_count": len(ordered_logical),
