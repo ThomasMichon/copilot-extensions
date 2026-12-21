@@ -13,6 +13,7 @@ import pytest
 
 from agent_vault import cache, cache_machine, cache_machine_cli, cli, config, credential_reads, kek
 from agent_vault.cache_dpapi import MAGIC, CacheDecryptionUnavailable, CacheProtectionError
+from agent_vault.central_read_backup import COLLECTION, ProtectedBackup
 
 
 class PrivateFiles:
@@ -115,6 +116,21 @@ def test_additive_preparation_and_primary_first_reads(protected: SimpleNamespace
     assert (True, True) in protected.state.calls
     protected.machine.write_bytes(b"corrupt redundant data")
     assert protected.open().get("Allowed/token", readonly=True) == "fixture-value"
+
+
+def test_central_read_backup_is_not_copied_to_machine_scope(protected: SimpleNamespace) -> None:
+    backup = ProtectedBackup(protected.open)
+    record: dict[str, object] = {"reply": {"value": "synthetic-owner-only"}}
+    backup.replace("scope", record)
+    prepare(protected)
+    assert COLLECTION not in cache_machine.read_store(protected.open())
+    backup.replace("scope", {"fenced": True})
+    assert COLLECTION not in cache_machine.read_store(protected.open())
+    assert backup.load("scope") == {"fenced": True}
+    protected.state.user_unavailable = True
+    assert protected.open().get("Allowed/token", readonly=True) == "fixture-value"
+    with pytest.raises(CacheDecryptionUnavailable):
+        backup.load("scope")
 
 
 @pytest.mark.parametrize("target", ["primary", "wrapped-key"])
