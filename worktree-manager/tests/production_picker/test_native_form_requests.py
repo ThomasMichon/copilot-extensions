@@ -1,6 +1,7 @@
 """Opt-in real owner + native parser/runtime, without installation or live tasks."""
 
 import asyncio
+from collections.abc import Iterator
 from copy import deepcopy
 import http.client
 import json
@@ -9,6 +10,7 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+from typing import Any
 from urllib.parse import urlparse
 
 import pytest
@@ -22,7 +24,7 @@ HELPER = Path(__file__).with_name("_native_form_request_owner.py")
 
 
 @pytest.fixture
-def native_owner(tmp_path):
+def native_owner(tmp_path: Path) -> Iterator[tuple[str, Path]]:
     python = os.environ.get("COPILOT_TEST_FORM_REQUEST_OWNER_PYTHON")
     if not python:
         pytest.skip("opt-in isolated dispatch test interpreter is not selected")
@@ -63,8 +65,8 @@ def native_owner(tmp_path):
 @pytest.mark.parametrize("name", ["agent-dispatch.json", "agent-dispatch-maintenance.json"])
 @pytest.mark.timeout(120)
 def test_native_contributions_recover_only_original_acceptance_after_row_and_card_loss(
-    native_owner, monkeypatch, name,
-):
+    native_owner: tuple[str, Path], monkeypatch: pytest.MonkeyPatch, name: str,
+) -> None:
     python, root = native_owner
     repo = Path(__file__).resolve().parents[3]
     raw = json.loads((repo / "plugins" / "agent-dispatch" / "pivots" / name).read_text(encoding="utf-8"))
@@ -81,8 +83,9 @@ def test_native_contributions_recover_only_original_acceptance_after_row_and_car
     ctx = json.loads(output)
     ctx.update(task_id=task_id, machine="host", request_id="native-original")
     values = {"answer": "original\nliteral {task_id} [red]plain"}
+    form_spec: Any = action.form
     ok, output = runtime.run_json_resolved(pivots.format_form_template(
-        action.form["request"]["prepare"], ctx, values,
+        form_spec["request"]["prepare"], ctx, values,
     ))
     assert ok, output
     record = prepared_record(reg, action, ctx, values, {"card": "original"}, json.loads(output))
@@ -145,16 +148,22 @@ def test_native_contributions_recover_only_original_acceptance_after_row_and_car
 @pytest.mark.parametrize("size", [(80, 24), (120, 40)])
 @pytest.mark.timeout(120)
 def test_rendered_native_form_and_fresh_global_recovery_use_the_real_owner(
-    native_owner, monkeypatch, name, size,
-):
-    from textual.widgets import OptionList, Static, TextArea
-    from test_config_actions import _wait
-    from test_picker_tui import _fixture_source, _wait_for_initial_setup
+    native_owner: tuple[str, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    size: tuple[int, int],
+) -> None:
+    from textual.widgets import OptionList, Static, TextArea  # type: ignore[import-not-found]
+    from test_config_actions import _wait as _wait_fn
+    from test_picker_tui import _fixture_source as _fixture_source_fn, _wait_for_initial_setup
     from worktree_manager.production_picker.picker_tui.configuration_form import CommandResultScreen
     from worktree_manager.production_picker.picker_tui.engine import PickerApp, PickerScreen
     from worktree_manager.production_picker.picker_tui.engine_action_confirm import ActionConfirmScreen
     from worktree_manager.production_picker.picker_tui.engine_dialogs import TaskMenuScreen
-    from worktree_manager.production_picker.picker_tui.steering import PivotFormScreen
+    from worktree_manager.production_picker.picker_tui.steering_form import PivotFormScreen
+
+    _wait: Any = _wait_fn
+    _fixture_source: Any = _fixture_source_fn
 
     python, root = native_owner
     directory = root / "rendered-drafts"
@@ -180,8 +189,16 @@ def test_rendered_native_form_and_fresh_global_recovery_use_the_real_owner(
     answer = "original\nliteral {task_id} [red]plain"
     monkeypatch.setattr(tasks.RegisteredPivotRuntime, "ensure", lambda *_args: None)
 
-    async def run():
+    async def run() -> None:
         app = PickerApp(_fixture_source(), live=False)
+        notices: list[tuple[str, dict[str, Any]]] = []
+        orig_notify = app.notify
+
+        def _capture_notify(msg: str, **kw: Any) -> None:
+            notices.append((msg, kw))
+            orig_notify(msg, **kw)
+
+        monkeypatch.setattr(app, "notify", _capture_notify)
         async with app.run_test(size=size) as pilot:
             picker = app.query_one(PickerScreen)
             await _wait_for_initial_setup(pilot, picker)
@@ -192,8 +209,8 @@ def test_rendered_native_form_and_fresh_global_recovery_use_the_real_owner(
             await pilot.pause()
             assert form.query_one("#steer-frame").region.bottom <= size[1]
             form._confirm()
-            await _wait(pilot, lambda: isinstance(app.screen, CommandResultScreen) and not app.screen.pending)
-            assert "response lost" in str(app.screen.query_one("#command-result", Static).content)
+            await _wait(pilot, lambda: any("response lost" in msg for msg, _kw in notices))
+            assert app.screen is picker.screen
             retained = [(path, record) for path, record, error in recovery_records(directory) if not error]
             assert len(retained) == 1
             path, record = retained[0]
