@@ -1,0 +1,9 @@
+{
+  "comment": "Periodically verify live mux-mapping.json entries against batch tmux/psmux session listings and retire confirmed-absent entries with live:false tombstones",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
