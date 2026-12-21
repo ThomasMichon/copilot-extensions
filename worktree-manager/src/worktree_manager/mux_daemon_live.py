@@ -350,6 +350,7 @@ def _same_published_identity(current: dict[str, Any], expected: dict[str, Any]) 
         current["mapping_revision"] == expected["mapping_revision"]
         and current["mux_session"] == expected["mux_session"]
         and current.get("session_incarnation") == expected.get("session_incarnation")
+        and current.get("mux_bin") == expected.get("mux_bin")
     )
 
 
@@ -421,6 +422,7 @@ class LiveMappingRepublisher:
         ensure_monitor: bool,
         publish: Callable[..., dict[str, Any]],
     ) -> bool:
+        all_delivered = True
         for key, tombstone in list(self._pending_tombstones.items()):
             current = snapshot.get(key)
             if (
@@ -434,8 +436,8 @@ class LiveMappingRepublisher:
             if isinstance(result, dict) and result.get("applied"):
                 self._pending_tombstones.pop(key, None)
             else:
-                return False
-        return True
+                all_delivered = False
+        return all_delivered
 
     def republish(
         self,
@@ -453,10 +455,9 @@ class LiveMappingRepublisher:
         )
         before_sig = _registry_file_signature(registry)
         snapshot = registry.snapshot()
-        if not self._retry_pending_tombstones(
+        tombstone_delivery_failed = not self._retry_pending_tombstones(
             snapshot, ensure_monitor=ensure_monitor, publish=publish,
-        ):
-            return False
+        )
 
         live_items = [
             (key, entry) for key, entry in snapshot.items() if entry.get("live")
@@ -466,7 +467,7 @@ class LiveMappingRepublisher:
             if key not in live_keys:
                 self._verified.pop(key, None)
         if not live_items:
-            return True
+            return not tombstone_delivery_failed
 
         now = self._clock()
         to_verify: list[tuple[tuple[str, str], dict[str, Any]]] = []
@@ -482,7 +483,6 @@ class LiveMappingRepublisher:
             else:
                 to_verify.append((key, entry))
 
-        tombstone_delivery_failed = False
         if to_verify:
             live_by_bin = _enumerate_by_mux_bin(
                 [entry for _, entry in to_verify], enumerate_fn,
@@ -502,8 +502,6 @@ class LiveMappingRepublisher:
                     self._verified[key] = (_entry_identity(entry), verified_at)
                     still_live.append((key, entry))
 
-        if tombstone_delivery_failed:
-            return False
         after_sig = _registry_file_signature(registry)
         if still_live and (before_sig is None or after_sig != before_sig):
             latest = registry.snapshot()
@@ -523,7 +521,7 @@ class LiveMappingRepublisher:
             result = publish(entry, ensure_monitor=ensure_monitor)
             if not (isinstance(result, dict) and result.get("applied")):
                 return False
-        return True
+        return not tombstone_delivery_failed
 
 
 def republish_live_mappings(

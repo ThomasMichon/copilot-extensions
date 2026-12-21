@@ -264,6 +264,94 @@ def test_republish_retirement_does_not_clobber_concurrent_replacement(
     assert published == []
 
 
+def test_republish_retirement_fences_same_revision_binary_only_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A same-revision replacement changing only mux_bin (same session name and
+    legacy incarnation) must not be tombstoned based on absence from the old server."""
+    registry = mux_mapping_registry.MuxMappingRegistry(tmp_path / "mux-mapping.json")
+    assert registry.register(
+        _entry("wt-1", mux_bin="tmux", session_incarnation="sess:1", mapping_revision=1)
+    )["applied"]
+
+    def fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert registry.register(
+            _entry("wt-1", mux_bin="/opt/tmux", session_incarnation="sess:1", mapping_revision=1)
+        )["applied"]
+        return subprocess.CompletedProcess(
+            argv, 1, stdout="", stderr="no server running on /tmp/tmux-1000/default\n",
+        )
+
+    monkeypatch.setattr(mux_discovery, "run_mux_child", fake_run)
+    published: list[tuple[str, bool]] = []
+    assert mux_daemon_live.republish_live_mappings(
+        registry, ensure_monitor=False, publish=_recording_publish(published),
+    )
+    stored = _require_entry(registry, "proj", "wt-1")
+    assert stored["live"] is True
+    assert stored["mux_bin"] == "/opt/tmux"
+    assert published == []
+
+
+def test_republish_continues_live_heartbeats_and_other_retries_when_one_tombstone_fails(
+    tmp_path: Path,
+) -> None:
+    """An entry-specific tombstone rejection must stay queued and fail the pass,
+    without suppressing healthy live heartbeats or other pending tombstone retries."""
+    registry = mux_mapping_registry.MuxMappingRegistry(tmp_path / "mux-mapping.json")
+    assert registry.register(
+        _entry("wt-bad-tomb", mux_bin="tmux", session_incarnation="$1:100", mapping_revision=1)
+    )["applied"]
+    assert registry.register(
+        _entry("wt-good-tomb", mux_bin="tmux", session_incarnation="$2:200", mapping_revision=1)
+    )["applied"]
+    assert registry.register(
+        _entry("wt-alive", mux_bin="tmux", session_incarnation="$3:300", mapping_revision=1)
+    )["applied"]
+
+    now = [100.0]
+    republisher = mux_daemon_live.LiveMappingRepublisher(
+        verify_interval_s=20.0, clock=lambda: now[0],
+    )
+    reject_ids = {"wt-bad-tomb", "wt-good-tomb"}
+    published: list[tuple[str, bool]] = []
+    publish = _recording_publish(
+        published, should_apply=lambda entry: str(entry["worktree_id"]) not in reject_ids,
+    )
+
+    # Pass 1: both tombstones fail, yet wt-alive still gets its live heartbeat.
+    assert not republisher.republish(
+        registry, ensure_monitor=False, publish=publish,
+        enumerate_sessions=lambda _: {"wt-alive": "$3:300"},
+    )
+    assert ("wt-alive", True) in published
+    assert republisher.has_pending_tombstones is True
+
+    # Pass 2 (t=101): wt-bad-tomb still rejected, wt-good-tomb succeeds, and wt-alive still refreshes.
+    now[0] = 101.0
+    reject_ids.remove("wt-good-tomb")
+    published.clear()
+    assert not republisher.republish(
+        registry, ensure_monitor=False, publish=publish,
+        enumerate_sessions=lambda _: {"wt-alive": "$3:300"},
+    )
+    assert ("wt-bad-tomb", False) in published
+    assert ("wt-good-tomb", False) in published
+    assert ("wt-alive", True) in published
+    assert republisher.has_pending_tombstones is True
+
+    # Pass 3 (t=102): wt-bad-tomb finally succeeds; queue drains and pass succeeds.
+    now[0] = 102.0
+    reject_ids.clear()
+    published.clear()
+    assert republisher.republish(
+        registry, ensure_monitor=False, publish=publish,
+        enumerate_sessions=lambda _: {"wt-alive": "$3:300"},
+    )
+    assert published == [("wt-bad-tomb", False), ("wt-alive", True)]
+    assert republisher.has_pending_tombstones is False
+
+
 def test_republish_does_not_revive_mapping_torn_down_during_enumeration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

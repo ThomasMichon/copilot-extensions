@@ -162,12 +162,13 @@ def retire_missing_mapping_with_status(
         entry["project"], entry["worktree_id"],
         mapping_revision=entry["mapping_revision"], mux_session=entry["mux_session"],
         session_incarnation=entry.get("session_incarnation"),
+        mux_bin=entry.get("mux_bin"),
     )
     if result.get("applied"):
         current = registry.get(entry["project"], entry["worktree_id"])
         if current is not None and not current["live"] and all(
             current.get(field) == entry.get(field)
-            for field in ("mapping_revision", "mux_session", "session_incarnation")
+            for field in ("mapping_revision", "mux_session", "session_incarnation", "mux_bin")
         ):
             pub_result = publish_fn(current, ensure_monitor=ensure_monitor)
             return current, bool(isinstance(pub_result, dict) and pub_result.get("applied"))
