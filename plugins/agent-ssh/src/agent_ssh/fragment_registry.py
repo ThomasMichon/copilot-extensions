@@ -1006,7 +1006,9 @@ def scan_fragment_registry(
     )
 
 
-def publication_predecessor(path: Path, proposed: set[str], *, targeted: bool) -> ManagedFragment | None:
+def publication_predecessor(
+    path: Path, proposed: set[str], *, targeted: bool, require_complete_siblings: bool = False,
+) -> ManagedFragment | None:
     """Inspect ownership only. The writer syntax-checks the actual candidate before replace."""
     report = scan_fragment_registry(path.parent, syntax_check=lambda _path, _aliases: None)
     if report.snapshot.authority is ScanAuthority.INDETERMINATE:
@@ -1014,6 +1016,8 @@ def publication_predecessor(path: Path, proposed: set[str], *, targeted: bool) -
     for entry, claim in report.claims.items():
         if Path(entry) == path:
             continue
+        if require_complete_siblings and not claim.complete:
+            raise ValueError("Cannot refresh while a sibling fragment's alias ownership is incomplete")
         if proposed.intersection(alias.casefold() for alias in claim.aliases):
             raise ValueError("A proposed alias belongs to another transport")
     if targeted and (report.findings or report.unscoped_blocking):
