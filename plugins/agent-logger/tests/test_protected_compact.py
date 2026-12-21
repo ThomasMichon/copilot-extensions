@@ -923,3 +923,194 @@ def test_dual_codec_same_id_archives_retain_valid_receipts_for_push_and_doctor(
     rows = [line for line in capsys.readouterr().out.splitlines() if "session protection" in line]
     assert len(rows) == 1 and "warning:" not in rows[0]
 
+
+def test_directory_at_essential_member_path_is_rejected(tmp_path: Path) -> None:
+    src_state = tmp_path / "copilot" / "session-state"
+    sess = _write_rotated_session(
+        src_state, "dir-member", updated=NOW - timedelta(days=45), cwd="C:/repo/gone",
+    )
+    (sess / "usage-evidence.json").unlink()
+    (sess / "usage-evidence.json").mkdir()
+    (sess / "usage-evidence.json" / "nested.txt").write_text("keep", encoding="utf-8")
+
+    settings = protection.ProtectionSettings(session_files="essential")
+    with pytest.raises(protected_archive.ProtectedArchiveError, match="directory"):
+        protected_archive.archive_protected_session(
+            sess, tmp_path / "store", codec="zip", protection=settings,
+        )
+    assert (sess / "usage-evidence.json" / "nested.txt").is_file()
+
+
+def test_published_receipt_missing_destination_essential_file_blocks_hub_compaction(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, _src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
+    monkeypatch.setattr(compact_mod, "tracked_worktree_paths", lambda: set())
+
+    hub_machine = dest / "box"
+    live = _write_rotated_session(
+        hub_machine / "session-state", "missing-seg", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    ev_st = (live / "events.jsonl").stat()
+    # Receipt claims events.1.jsonl was published, but the file hasn't arrived yet.
+    (live / "events.1.jsonl").unlink()
+    receipt_dir = hub_machine / protection.RECEIPT_DIR
+    receipt_dir.mkdir(parents=True)
+    payload = protection.encode_receipt(
+        "missing-seg",
+        cfg.sync_protection.transform_fingerprint(),
+        {
+            "events.jsonl": protection.published_entry(
+                ev_st.st_size, ev_st.st_mtime_ns, ev_st.st_size, ev_st.st_mtime_ns,
+                protection.Outcome(records=1),
+            ),
+            "events.1.jsonl": protection.published_entry(
+                500, 1000, 500, 1000, protection.Outcome(records=1),
+            ),
+        },
+    )
+    assert payload is not None
+    (receipt_dir / "missing-seg.json").write_bytes(payload)
+
+    assert engine.do_compact_hub(cfg, dry_run=False, verbose=False) == 0
+    assert "compacted 0 hub session(s); reconciled 0 duplicate(s)" in capsys.readouterr().out
+    assert live.is_dir()
+    assert (receipt_dir / "missing-seg.json").is_file()
+
+
+def test_append_during_disposal_preparation_aborts_local_and_hub_reclamation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
+    settings = cfg.sync_protection
+
+    # 1. Local reclamation: append during pre-delete require_disposable_tree walk.
+    local_sess = _write_rotated_session(
+        src / "session-state", "disposal-local", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    from agent_logger.sync.worktree_state_preservation import (
+        require_disposable_tree as real_disposable,
+    )
+
+    local_calls = 0
+
+    def _append_on_local_disposal(path: Path) -> None:
+        nonlocal local_calls
+        real_disposable(path)
+        if path == local_sess:
+            local_calls += 1
+            if local_calls == 2:  # 1st call is archival admission; 2nd is pre-delete prep
+                with (local_sess / "events.jsonl").open("ab") as fh:
+                    fh.write(b'{"type":"user.message","data":{"content":"late local"}}\n')
+
+    monkeypatch.setattr(protected_archive, "require_disposable_tree", _append_on_local_disposal)
+    with pytest.raises(protected_archive.ProtectedArchiveError, match="changed before reclamation"):
+        compact_mod.compact_session(
+            sessions.SessionRef("disposal-local", "live", local_sess),
+            cfg.compact_archive_root,
+            codec="zip",
+            reclaim=True,
+            protection=settings,
+        )
+    assert local_sess.is_dir()
+    assert "late local" in (local_sess / "events.jsonl").read_text(encoding="utf-8")
+
+    # 2. Hub reconciliation: append during pre-delete disposal walk retains live dir and receipt.
+    monkeypatch.setattr(protected_archive, "require_disposable_tree", real_disposable)
+    hub_machine = dest / "box"
+    hub_live = _write_rotated_session(
+        hub_machine / "session-state", "disposal-hub", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    protected_archive.archive_protected_session(
+        hub_live, hub_machine / "archived", codec="zip", protection=settings,
+    )
+
+    def _append_on_hub_disposal(path: Path) -> None:
+        real_disposable(path)
+        if path == hub_live:
+            with (hub_live / "events.jsonl").open("ab") as fh:
+                fh.write(b'{"type":"user.message","data":{"content":"late hub"}}\n')
+
+    monkeypatch.setattr(protected_archive, "require_disposable_tree", _append_on_hub_disposal)
+    target = LocalTarget({"path": str(dest)})
+    target.protection = settings
+    assert target.reconcile_hub("box") == 0
+    assert hub_live.is_dir()
+    assert "late hub" in (hub_live / "events.jsonl").read_text(encoding="utf-8")
+
+
+def test_push_archives_preserves_incumbent_on_rename_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_logger.sync.targets import filesystem as fs_mod
+
+    cfg, src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
+    settings = cfg.sync_protection
+    sess = _write_rotated_session(
+        src / "session-state", "push-inc", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    protected_archive.archive_protected_session(
+        sess, cfg.compact_archive_root, codec="zip", protection=settings,
+    )
+    target = LocalTarget({"path": str(dest)})
+    target.protection = settings
+    assert target.push_archives(cfg.compact_archive_root, "box").ok
+    hub_arc = dest / "box" / "archived" / "push-inc.zip"
+    incumbent_bytes = hub_arc.read_bytes()
+
+    # Re-archive updated source so push needs to replace hub_arc.
+    with (sess / "events.jsonl").open("ab") as fh:
+        fh.write(b'{"type":"user.message","data":{"content":"v2"}}\n')
+    protected_archive.archive_protected_session(
+        sess, cfg.compact_archive_root, codec="zip", protection=settings,
+    )
+
+    real_replace = fs_mod._durable_replace
+
+    def _fail_hub_replace(src_p: Path, dst_p: Path) -> None:
+        if dst_p == hub_arc:
+            raise OSError("simulated sharing violation")
+        real_replace(src_p, dst_p)
+
+    monkeypatch.setattr(fs_mod, "_durable_replace", _fail_hub_replace)
+    res = target.push_archives(cfg.compact_archive_root, "box")
+    assert not res.ok
+    # Incumbent hub archive stays intact and byte-identical.
+    assert hub_arc.read_bytes() == incumbent_bytes
+
+
+@pytest.mark.parametrize("swap_kind", ["archive", "sidecar"])
+def test_push_archives_fails_closed_when_source_replaced_after_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swap_kind: str,
+) -> None:
+    cfg, src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
+    settings = cfg.sync_protection
+    sess = _write_rotated_session(
+        src / "session-state", "swap-src", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    ref = protected_archive.archive_protected_session(
+        sess, cfg.compact_archive_root, codec="zip", protection=settings,
+    )
+    real_verify = protected_archive.verify_protected_archive
+
+    def _swap_after_verify(
+        arc_ref: sessions.SessionRef, prot: protection.ProtectionSettings, *, require_receipt: bool = False,
+    ) -> bool:
+        ok = real_verify(arc_ref, prot, require_receipt=require_receipt)
+        if swap_kind == "archive":
+            # Replace archive with unredacted copy after validation succeeded.
+            sessions.get_codec("zip").archive_dir(sess, ref.path)
+        else:
+            (cfg.compact_archive_root / "swap-src.workspace.yaml").write_text(
+                f"id: swap-src\nsummary: {_gh()}\n", encoding="utf-8",
+            )
+        return ok
+
+    monkeypatch.setattr(protected_archive, "verify_protected_archive", _swap_after_verify)
+    target = LocalTarget({"path": str(dest)})
+    target.protection = settings
+    res = target.push_archives(cfg.compact_archive_root, "box")
+    assert not res.ok
+    assert not (dest / "box" / "archived" / "swap-src.zip").exists()
+    assert not (dest / "box" / "archived" / protection.RECEIPT_DIR / "swap-src.json").exists()
+

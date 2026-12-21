@@ -16,17 +16,27 @@ and no live directory is reclaimed.
 from __future__ import annotations
 
 import hashlib
-import json
 import os
+import shutil
 import stat
 import tempfile
 from pathlib import Path
-from typing import Any
 
 from agent_logger import sessions
 from agent_logger.session_codecs import ArchiveMemberDigest
 from agent_logger.sessions import SessionRef
 from agent_logger.sync import protection as _protection
+from agent_logger.sync.protected_archive_receipts import (
+    ProtectedArchiveError as ProtectedArchiveError,
+    _atomic_replace_regular,
+    _stat_identity,
+    _stat_revision,
+    forget_archive_receipt as forget_archive_receipt,
+    has_unresolved_live_projection as has_unresolved_live_projection,
+    has_valid_archive_receipt as has_valid_archive_receipt,
+    verify_protected_archive as verify_protected_archive,
+    write_archive_receipt as write_archive_receipt,
+)
 from agent_logger.sync.provenance import (
     existing_real_directory,
     is_link_or_reparse,
@@ -49,31 +59,6 @@ _ESSENTIAL_SUBDIRS = frozenset(
 )
 
 SourceSnapshot = dict[str, tuple[int, int, int, int, int]]
-
-
-class ProtectedArchiveError(ValueError):
-    """Sanitized, fail-closed error when a protected archive cannot be built."""
-
-
-def _stat_identity(info: os.stat_result) -> tuple[int, int, int, int]:
-    """Cross-API file identity (``lstat`` vs ``fstat`` safe on Windows)."""
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
-
-
-def _stat_revision(info: os.stat_result) -> tuple[int, int, int, int, int]:
-    """Same-API revision including ``st_ctime_ns`` (compare lstat-to-lstat or fstat-to-fstat)."""
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-
-
-def _regular_file_tuple(path: Path) -> tuple[int, int] | None:
-    """``(size, mtime_ns)`` of a regular, non-link file; else ``None``."""
-    try:
-        info = _fs._lstat(path)
-    except OSError:
-        return None
-    if is_link_or_reparse(path, info.st_mode) or not stat.S_ISREG(info.st_mode):
-        return None
-    return info.st_size, info.st_mtime_ns
 
 
 def _copy_verified_essential(
@@ -197,6 +182,10 @@ def _iter_essential_source_entries(session_dir: Path) -> list[tuple[str, Path]]:
                     )
                 continue
             if stat.S_ISDIR(mode):
+                if _protection.is_essential_member(member):
+                    raise ProtectedArchiveError(
+                        f"essential path is a directory, not a regular file: {member}"
+                    )
                 if not prefix and entry.name in _ESSENTIAL_SUBDIRS:
                     pending.append((path, entry.name))
                 continue
@@ -231,218 +220,6 @@ def verify_essential_snapshot(session_dir: Path, expected: SourceSnapshot) -> bo
         return snapshot_essential_source(session_dir) == expected
     except (ProtectedArchiveError, OSError):
         return False
-
-
-def has_unresolved_live_projection(
-    machine_root: Path, session_id: str, settings: _protection.ProtectionSettings,
-) -> bool:
-    """Whether *session_id*'s live publication receipt still has essential gaps.
-
-    Uses strict receipt validation (never silently dropping malformed entries)
-    and fails closed when a receipt file exists on disk but cannot be parsed
-    cleanly or contains any malformed, deferred, or withheld essential entry.
-    """
-    if not _protection.safe_member(session_id):
-        return True
-    try:
-        directory = _fs._existing_relative_directory(machine_root, Path(_protection.RECEIPT_DIR))
-    except OSError:
-        return True
-    if directory is None:
-        return False
-    receipt_path = directory / f"{session_id}.json"
-    if not os.path.lexists(_fs._windows_extended_path(receipt_path)):
-        return False
-    try:
-        with open_regular_no_follow(receipt_path) as stream:
-            raw = stream.read(_protection.MAX_RECEIPT_BYTES + 1)
-    except OSError:
-        return True
-    if len(raw) > _protection.MAX_RECEIPT_BYTES:
-        return True
-    try:
-        data = json.loads(raw.decode("utf-8"))
-    except (ValueError, RecursionError):
-        return True
-    if (
-        not isinstance(data, dict)
-        or data.get("schema") != _protection.RECEIPT_SCHEMA
-        or data.get("session_id") != session_id
-        or not isinstance(data.get("settings"), str)
-        or not isinstance(data.get("files"), dict)
-    ):
-        return True
-    for member, entry in data["files"].items():
-        if not _protection.safe_member(member):
-            return True
-        if settings.member_included(member):
-            if (
-                not _protection._valid_entry(entry)
-                or entry.get("state") != _protection.PUBLISHED
-            ):
-                return True
-    return False
-
-
-def _archive_receipt_entries(
-    store: Path,
-    ref: SessionRef,
-    *,
-    expected_sidecars: set[str] | None = None,
-    include_siblings: list[SessionRef] | None = None,
-) -> dict[str, dict[str, Any]] | None:
-    """Build receipt entries for *ref*, any verified same-ID siblings, and sidecars."""
-    refs_to_record: list[SessionRef] = [ref]
-    if include_siblings:
-        for sibling in include_siblings:
-            if sibling.path.name != ref.path.name:
-                refs_to_record.append(sibling)
-    files: dict[str, dict[str, Any]] = {}
-    for item in refs_to_record:
-        arc_tuple = _regular_file_tuple(item.path)
-        if arc_tuple is None:
-            return None
-        files[item.path.name] = _protection.published_entry(
-            arc_tuple[0], arc_tuple[1], arc_tuple[0], arc_tuple[1], _protection.Outcome(records=1),
-        )
-    for member in sessions.SIDECAR_MEMBERS:
-        sidecar_name = f"{ref.id}.{member}"
-        sidecar_path = store / sidecar_name
-        exists = os.path.lexists(_fs._windows_extended_path(sidecar_path))
-        if expected_sidecars is not None:
-            if member not in expected_sidecars:
-                if exists:
-                    return None
-                continue
-            if not exists:
-                return None
-        elif not exists:
-            continue
-        sidecar_tuple = _regular_file_tuple(sidecar_path)
-        if sidecar_tuple is None:
-            return None
-        files[sidecar_name] = _protection.published_entry(
-            sidecar_tuple[0],
-            sidecar_tuple[1],
-            sidecar_tuple[0],
-            sidecar_tuple[1],
-            _protection.Outcome(records=1),
-        )
-    return files
-
-
-def write_archive_receipt(
-    store: Path,
-    ref: SessionRef,
-    settings: _protection.ProtectionSettings,
-    *,
-    expected_sidecars: set[str] | None = None,
-    include_siblings: list[SessionRef] | None = None,
-) -> None:
-    """Record a durable projection receipt for *ref* (and verified siblings) under *store*."""
-    if not _protection.safe_member(ref.id):
-        return
-    entries = _archive_receipt_entries(
-        store, ref, expected_sidecars=expected_sidecars, include_siblings=include_siblings,
-    )
-    if entries is None:
-        raise ProtectedArchiveError(f"cannot stat archive artifacts for receipt: {ref.id}")
-    payload = _protection.encode_receipt(ref.id, settings.fingerprint(), entries)
-    if payload is None:
-        raise ProtectedArchiveError(f"archive receipt exceeds size cap: {ref.id}")
-    directory = _fs._ensure_relative_directory(store, Path(_protection.RECEIPT_DIR))
-    final = directory / f"{ref.id}.json"
-    temporary = final.with_name(f".{final.name}.{_fs.short_unique_id()}.tmp")
-    try:
-        _fs._write_bytes_fsync(temporary, payload)
-        _atomic_replace_regular(temporary, final)
-    finally:
-        _fs._unlink_replace_target(temporary)
-
-
-def _read_archive_receipt(store: Path, session_id: str) -> _protection.Receipt | None:
-    if not _protection.safe_member(session_id):
-        return None
-    try:
-        directory = _fs._existing_relative_directory(store, Path(_protection.RECEIPT_DIR))
-        if directory is None:
-            return None
-        with open_regular_no_follow(directory / f"{session_id}.json") as stream:
-            raw = stream.read(_protection.MAX_RECEIPT_BYTES + 1)
-    except (OSError, ValueError):
-        return None
-    return _protection.decode_receipt(raw, session_id)
-
-
-def forget_archive_receipt(store: Path | None, session_id: str) -> None:
-    """Remove a session's archive projection receipt if present."""
-    if store is None or not _protection.safe_member(session_id):
-        return
-    try:
-        directory = _fs._existing_relative_directory(store, Path(_protection.RECEIPT_DIR))
-    except OSError:
-        return
-    if directory is not None:
-        (directory / f"{session_id}.json").unlink(missing_ok=True)
-
-
-def has_valid_archive_receipt(
-    store: Path, ref: SessionRef, settings: _protection.ProtectionSettings,
-) -> bool:
-    """Whether *ref* and its sidecars match a current archive receipt in *store*.
-
-    Pure stat + small JSON receipt check; never decompresses the archive.
-    """
-    receipt = _read_archive_receipt(store, ref.id)
-    if receipt is None or receipt.settings != settings.fingerprint():
-        return False
-    arc_tuple = _regular_file_tuple(ref.path)
-    if arc_tuple is None:
-        return False
-    if (
-        _protection.classify_prior_copy(receipt.files.get(ref.path.name), arc_tuple)
-        != _protection.PRIOR_COPY_PROTECTED
-    ):
-        return False
-    for member in sessions.SIDECAR_MEMBERS:
-        sidecar_name = f"{ref.id}.{member}"
-        sidecar_path = store / sidecar_name
-        exists = os.path.lexists(_fs._windows_extended_path(sidecar_path))
-        recorded = receipt.files.get(sidecar_name)
-        if not exists:
-            if recorded is not None:
-                return False
-            continue
-        sidecar_tuple = _regular_file_tuple(sidecar_path)
-        if sidecar_tuple is None:
-            return False
-        if (
-            _protection.classify_prior_copy(recorded, sidecar_tuple)
-            != _protection.PRIOR_COPY_PROTECTED
-        ):
-            return False
-    return True
-
-
-def verify_protected_archive(
-    ref: SessionRef,
-    settings: _protection.ProtectionSettings,
-    *,
-    require_receipt: bool = False,
-) -> bool:
-    """Verify archive integrity, essential-only membership, and receipt match."""
-    if ref.kind != "archive":
-        return False
-    if settings.redact_secrets and not settings.essential_only:
-        return False
-    member_filter = settings.member_included if settings.essential_only else None
-    if not sessions.verify_archive(ref, member_filter=member_filter):
-        return False
-    if require_receipt or settings.redact_secrets:
-        store = ref.store or ref.path.parent
-        if not has_valid_archive_receipt(store, ref, settings):
-            return False
-    return True
 
 
 def _live_essential_digests(
@@ -533,26 +310,6 @@ def archive_covers_live_essential(
 ) -> bool:
     """Whether *ref* contains the exact current essential projection of *live_dir*."""
     return _archive_covers_live_essential_with_snapshot(ref, live_dir, settings) is not None
-
-
-def _atomic_replace_regular(src: Path, dst: Path) -> None:
-    """Atomically replace *dst* with *src* without unlinking an incumbent first.
-
-    Clears a read-only bit on an existing regular *dst* (needed for Windows
-    ``os.replace`` over read-only OneDrive/synced files) while preserving the
-    incumbent intact if replacement fails.
-    """
-    dst_io = _fs._windows_extended_path(dst)
-    if os.path.lexists(dst_io):
-        info = _fs._lstat(dst)
-        if is_link_or_reparse(dst, info.st_mode) or not stat.S_ISREG(info.st_mode):
-            raise ProtectedArchiveError(f"refusing to replace non-regular destination: {dst}")
-        if not (info.st_mode & stat.S_IWUSR):
-            try:
-                os.chmod(dst_io, info.st_mode | stat.S_IWUSR)
-            except OSError:
-                pass
-    _fs._durable_replace(src, dst)
 
 
 def _promote_file(src: Path, dst: Path) -> None:
@@ -718,6 +475,86 @@ def archive_protected_session(
     return ref
 
 
+def _prepare_removable_and_track_snapshot(
+    session_dir: Path, expected: SourceSnapshot,
+) -> SourceSnapshot | None:
+    """Clear read-only bits before deletion while detecting any live mutation."""
+    require_disposable_tree(session_dir)
+    if not verify_essential_snapshot(session_dir, expected):
+        return None
+    updated = dict(expected)
+
+    def _clear_readonly(path: Path, rel_member: str | None) -> bool:
+        if path.is_symlink():
+            return True
+        try:
+            before = _fs._lstat(path)
+        except OSError:
+            return rel_member is None
+        add = stat.S_IWUSR | stat.S_IRUSR | (stat.S_IXUSR if stat.S_ISDIR(before.st_mode) else 0)
+        if (before.st_mode | add) == before.st_mode:
+            return True
+        if rel_member is not None and _stat_identity(before) != updated[rel_member][:4]:
+            return False
+        try:
+            os.chmod(_fs._windows_extended_path(path), before.st_mode | add)
+        except OSError:
+            pass
+        if rel_member is not None:
+            try:
+                after = _fs._lstat(path)
+            except OSError:
+                return False
+            if _stat_identity(after) != updated[rel_member][:4]:
+                return False
+            updated[rel_member] = _stat_revision(after)
+        return True
+
+    if not _clear_readonly(session_dir, None):
+        return None
+    for path in session_dir.rglob("*"):
+        rel = path.relative_to(session_dir).as_posix()
+        rel_member = rel if rel in updated else None
+        if not _clear_readonly(path, rel_member):
+            return None
+    return updated if verify_essential_snapshot(session_dir, updated) else None
+
+
+def _reclaim_session_if_unchanged(
+    session_dir: Path,
+    expected: SourceSnapshot,
+    *,
+    machine_root: Path | None = None,
+    session_id: str | None = None,
+    protection: _protection.ProtectionSettings | None = None,
+) -> bool | None:
+    """Prepare disposal, revalidate *expected*, then remove *session_dir*.
+
+    Returns ``None`` if the live session changed or developed an unresolved
+    projection before deletion (retaining *session_dir* intact), else whether
+    ``session_dir`` was removed.
+    """
+    if not session_dir.exists():
+        return True
+    try:
+        verified = _prepare_removable_and_track_snapshot(session_dir, expected)
+    except OSError:
+        return False
+    if verified is None:
+        return None
+    if (
+        machine_root is not None
+        and session_id is not None
+        and protection is not None
+        and has_unresolved_live_projection(machine_root, session_id, protection)
+    ):
+        return None
+    if not verify_essential_snapshot(session_dir, verified):
+        return None
+    shutil.rmtree(session_dir, ignore_errors=True)
+    return not session_dir.exists()
+
+
 def archive_and_reclaim_protected_session(
     session_dir: Path,
     store: Path,
@@ -732,11 +569,12 @@ def archive_and_reclaim_protected_session(
     )
     if not reclaim:
         return ref, False
-    if not verify_essential_snapshot(session_dir, before_snapshot):
+    removed = _reclaim_session_if_unchanged(session_dir, before_snapshot)
+    if removed is None:
         raise ProtectedArchiveError(
             f"live session changed before reclamation; retaining live directory for {ref.id}"
         )
-    return ref, sessions.force_rmtree(session_dir)
+    return ref, removed
 
 
 def reconcile_protected_hub(
@@ -773,15 +611,49 @@ def reconcile_protected_hub(
             require_disposable_tree(live)
             removed_ids.add(sid)
             continue
-        # Re-check live snapshot & receipt immediately before reclamation.
-        if has_unresolved_live_projection(base, sid, protection) or not verify_essential_snapshot(
-            live, live_snapshot
-        ):
-            continue
-        if sessions.force_rmtree(live):
+        removed = _reclaim_session_if_unchanged(
+            live,
+            live_snapshot,
+            machine_root=base,
+            session_id=sid,
+            protection=protection,
+        )
+        if removed:
             protected_publication.forget_receipt(receipts, sid)
             removed_ids.add(sid)
     return len(removed_ids)
+
+
+def _stage_bound_copy(
+    src: Path, dst_temp: Path, expected: tuple[int, int, int, int, int],
+) -> int:
+    """Copy *src* into *dst_temp* bound to its validated *expected* lstat revision."""
+    with open_regular_no_follow(src) as source:
+        before = os.fstat(source.fileno())
+        if not stat.S_ISREG(before.st_mode) or _stat_identity(before) != expected[:4]:
+            raise ProtectedArchiveError(f"source artifact changed before copy: {src.name}")
+        copied = 0
+        with open(_fs._windows_extended_path(dst_temp), "xb") as target:
+            remaining = before.st_size
+            while remaining > 0:
+                chunk = source.read(min(_COPY_CHUNK, remaining))
+                if not chunk:
+                    raise ProtectedArchiveError(f"source artifact truncated during copy: {src.name}")
+                target.write(chunk)
+                copied += len(chunk)
+                remaining -= len(chunk)
+            target.flush()
+            os.fsync(target.fileno())
+        after = os.fstat(source.fileno())
+        if _stat_revision(after) != _stat_revision(before) or copied != before.st_size:
+            raise ProtectedArchiveError(f"source artifact changed during copy: {src.name}")
+        if _stat_revision(_fs._lstat(src)) != expected:
+            raise ProtectedArchiveError(f"source artifact replaced during copy: {src.name}")
+        try:
+            os.utime(_fs._windows_extended_path(dst_temp), ns=(before.st_atime_ns, before.st_mtime_ns))
+        except OSError:
+            pass
+    return copied
 
 
 def push_protected_archives(
@@ -794,7 +666,9 @@ def push_protected_archives(
     Warm passes reuse valid source and destination receipts in O(1) stat
     without decompressing or rehashing unchanged single-codec archives, while
     preserving full representation verification on changed, unreceipted, or
-    multi-codec sessions.
+    multi-codec sessions. Every staged copy is bound to the exact source
+    revision that passed receipt validation, and incumbents are preserved if
+    atomic replacement fails.
     """
     if protection.redact_secrets and not protection.essential_only:
         return PushResult(
@@ -817,13 +691,31 @@ def push_protected_archives(
         overlaps = sessions._archive_refs_for_id(sid, archive_root)
         src_receipt_ok = has_valid_archive_receipt(archive_root, src_ref, protection)
 
-        session_files = [src_file]
+        session_files: list[Path] = [src_file]
         present_sidecars: set[str] = set()
+        source_revisions: dict[str, tuple[int, int, int, int, int]] = {}
+        try:
+            src_info = _fs._lstat(src_file)
+        except OSError:
+            skipped += 1
+            continue
+        if is_link_or_reparse(src_file, src_info.st_mode) or not stat.S_ISREG(src_info.st_mode):
+            skipped += 1
+            continue
+        source_revisions[src_file.name] = _stat_revision(src_info)
         for member in sessions.SIDECAR_MEMBERS:
             sidecar = archive_root / f"{sid}.{member}"
-            if _regular_file_tuple(sidecar) is not None:
-                session_files.append(sidecar)
-                present_sidecars.add(member)
+            if not os.path.lexists(_fs._windows_extended_path(sidecar)):
+                continue
+            try:
+                sc_info = _fs._lstat(sidecar)
+            except OSError:
+                continue
+            if is_link_or_reparse(sidecar, sc_info.st_mode) or not stat.S_ISREG(sc_info.st_mode):
+                continue
+            session_files.append(sidecar)
+            present_sidecars.add(member)
+            source_revisions[sidecar.name] = _stat_revision(sc_info)
 
         dest_ref = SessionRef(id=sid, kind="archive", path=dest / src_file.name, store=dest)
         dest_valid = has_valid_archive_receipt(dest, dest_ref, protection)
@@ -848,18 +740,43 @@ def push_protected_archives(
         ):
             skipped += 1
             continue
+        # Confirm source revisions still match the validated archive/receipt.
+        if any(
+            not os.path.lexists(_fs._windows_extended_path(item))
+            or _stat_revision(_fs._lstat(item)) != source_revisions[item.name]
+            for item in session_files
+        ):
+            return PushResult(
+                ok=False, detail=f"source archive artifacts changed during verification for {sid}",
+            )
 
-        changed = False
-        for item in session_files:
-            dst_item = dest / item.name
-            if not dest_valid or _fs._needs_copy(item, dst_item):
+        staged: list[tuple[Path, Path, int]] = []
+        try:
+            for item in session_files:
+                dst_item = dest / item.name
+                if not dest_valid or _fs._needs_copy(item, dst_item):
+                    temporary = dst_item.with_name(
+                        f".{dst_item.name}.{_fs.short_unique_id()}.tmp"
+                    )
+                    try:
+                        size = _stage_bound_copy(item, temporary, source_revisions[item.name])
+                    except (ProtectedArchiveError, OSError) as exc:
+                        _fs._unlink_replace_target(temporary)
+                        return PushResult(ok=False, detail=f"copy failed: {exc}")
+                    staged.append((temporary, dst_item, size))
+
+            changed = False
+            for temporary, dst_item, size in staged:
                 try:
-                    _fs._copy_replace(item, dst_item)
-                except OSError as exc:
+                    _atomic_replace_regular(temporary, dst_item)
+                except (ProtectedArchiveError, OSError) as exc:
                     return PushResult(ok=False, detail=f"copy failed: {exc}")
                 copied += 1
-                nbytes += _fs._lstat(dst_item).st_size
+                nbytes += size
                 changed = True
+        finally:
+            for temporary, _dst_item, _size in staged:
+                _fs._unlink_replace_target(temporary)
 
         for stale_sidecar in stale_dest_sidecars:
             _fs._unlink_replace_target(stale_sidecar)
