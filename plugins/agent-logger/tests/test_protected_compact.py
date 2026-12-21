@@ -1264,7 +1264,7 @@ def test_reconcile_hub_scans_each_archive_only_once(
 def test_failed_rmtree_restores_session_and_never_exposes_quarantine_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import shutil as _shutil
+    from agent_logger.sync import protected_archive_reclaim
 
     cfg, _src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
     hub_state = dest / "box" / "session-state"
@@ -1276,13 +1276,13 @@ def test_failed_rmtree_restores_session_and_never_exposes_quarantine_id(
         live, hub_archived, codec="zip", protection=cfg.sync_protection,
     )
 
-    real_rmtree = _shutil.rmtree
-    monkeypatch.setattr(_shutil, "rmtree", lambda *_a, **_kw: None)
+    real_remove = protected_archive_reclaim._remove_nonessential_tree
+    monkeypatch.setattr(protected_archive_reclaim, "_remove_nonessential_tree", lambda _root: False)
     target = LocalTarget({"path": str(dest)})
     target.protection = cfg.sync_protection
-    # Simulated rmtree failure after verified essential removal: returns 0,
-    # never exposes a quarantine ID under session-state/, and retains only
-    # non-essential residue under .session-sync-reclaim/verified.* for sweep.
+    # Simulated non-essential removal failure after verified essential commit:
+    # returns 0, never exposes a quarantine ID under session-state/, and retains
+    # only non-essential residue under .session-sync-reclaim/verified.* for sweep.
     assert target.reconcile_hub("box") == 0
     assert list(sessions.iter_session_refs(hub_state)) == []
     reclaim_root = dest / "box" / ".session-sync-reclaim"
@@ -1290,8 +1290,8 @@ def test_failed_rmtree_restores_session_and_never_exposes_quarantine_id(
     assert len(verified_dirs) == 1
     assert not (verified_dirs[0] / "events.jsonl").exists()
 
-    # Subsequent pass with working rmtree sweeps the verified non-essential residue.
-    monkeypatch.setattr(_shutil, "rmtree", real_rmtree)
+    # Subsequent pass with working removal sweeps the verified non-essential residue.
+    monkeypatch.setattr(protected_archive_reclaim, "_remove_nonessential_tree", real_remove)
     assert target.reconcile_hub("box") == 0
     assert not reclaim_root.exists()
 
@@ -1397,4 +1397,92 @@ def test_reclaim_detects_open_handle_append_during_hold_to_verified_rename(
     reclaim_root = hub_machine / ".session-sync-reclaim"
     if reclaim_root.exists():
         assert not [p for p in reclaim_root.iterdir() if p.name.startswith("verified.")]
+
+
+def test_reclaim_restores_first_segment_when_writer_appends_mid_removal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, _src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
+    hub_machine = dest / "box"
+    hub_state = hub_machine / "session-state"
+    hub_archived = hub_machine / "archived"
+    live = _write_rotated_session(
+        hub_state, "mid-append", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    seg1_original = (live / "events.1.jsonl").read_bytes()
+    protected_archive.archive_protected_session(
+        live, hub_archived, codec="zip", protection=cfg.sync_protection,
+    )
+
+    real_rename = os.rename
+    appended = False
+
+    def _append_after_seg1_staged(
+        src_p: str | os.PathLike[str], dst_p: str | os.PathLike[str],
+    ) -> None:
+        nonlocal appended
+        real_rename(src_p, dst_p)
+        src_path = Path(str(src_p))
+        if not appended and src_path.name == "events.1.jsonl" and src_path.parent.name.startswith("verified."):
+            appended = True
+            # Writer appends to events.jsonl AFTER events.1.jsonl was already staged.
+            with (src_path.parent / "events.jsonl").open("ab") as fh:
+                fh.write(b'{"type":"user.message","data":{"content":"mid-removal append"}}\n')
+
+    monkeypatch.setattr(os, "rename", _append_after_seg1_staged)
+    target = LocalTarget({"path": str(dest)})
+    target.protection = cfg.sync_protection
+    assert target.reconcile_hub("box") == 0
+    monkeypatch.setattr(os, "rename", real_rename)
+
+    assert appended
+    assert live.is_dir()
+    # Both the earlier events.1.jsonl segment AND the newly appended event are intact!
+    assert (live / "events.1.jsonl").read_bytes() == seg1_original
+    assert "mid-removal append" in (live / "events.jsonl").read_text(encoding="utf-8")
+
+
+def test_reclaim_preserves_new_essential_segment_arriving_during_removal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, _src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
+    hub_machine = dest / "box"
+    hub_state = hub_machine / "session-state"
+    hub_archived = hub_machine / "archived"
+    live = _write_rotated_session(
+        hub_state, "new-seg-arrival", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    seg1_original = (live / "events.1.jsonl").read_bytes()
+    protected_archive.archive_protected_session(
+        live, hub_archived, codec="zip", protection=cfg.sync_protection,
+    )
+
+    real_rename = os.rename
+    created = False
+
+    def _create_seg2_during_staging(
+        src_p: str | os.PathLike[str], dst_p: str | os.PathLike[str],
+    ) -> None:
+        nonlocal created
+        real_rename(src_p, dst_p)
+        src_path = Path(str(src_p))
+        if not created and src_path.name == "events.1.jsonl" and src_path.parent.name.startswith("verified."):
+            created = True
+            # Writer adds a brand-new rotated events.2.jsonl while essential members are staging.
+            (src_path.parent / "events.2.jsonl").write_text(
+                '{"type":"user.message","data":{"content":"brand-new rotated segment"}}\n',
+                encoding="utf-8",
+            )
+
+    monkeypatch.setattr(os, "rename", _create_seg2_during_staging)
+    target = LocalTarget({"path": str(dest)})
+    target.protection = cfg.sync_protection
+    assert target.reconcile_hub("box") == 0
+    monkeypatch.setattr(os, "rename", real_rename)
+
+    assert created
+    assert live.is_dir()
+    assert (live / "events.1.jsonl").read_bytes() == seg1_original
+    assert (live / "events.2.jsonl").is_file()
+    assert "brand-new rotated segment" in (live / "events.2.jsonl").read_text(encoding="utf-8")
 
