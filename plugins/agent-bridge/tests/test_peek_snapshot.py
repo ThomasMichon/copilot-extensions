@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, NoReturn, cast
 
 import pytest
@@ -313,6 +314,48 @@ def test_an_unanswered_permission_outlives_later_events(tmp_path: Path) -> None:
     assert (p["state"], p["pending_permissions"]) == ("awaiting_input", 1)
 
 
+@pytest.mark.parametrize("event, key", [("user_input", "requestId"), ("elicitation", "toolCallId")])
+def test_root_input_notifications_stay_pending_until_matched(
+    tmp_path: Path, event: str, key: str,
+) -> None:
+    requested = _ev(f"{event}.requested", 3, **{key: "r1"})
+    completed = _ev(f"{event}.completed", 5, requestId="r1" if key == "requestId" else "other",
+                    **({"toolCallId": "r1"} if key == "toolCallId" else {}))
+    # A request is presence-bearing even when there is no explicit turn start.
+    p = _presence(tmp_path / "pending", [_TURN[0], requested, _ev(f"{event}.completed", 4, requestId="other")])
+    assert (p["state"], p["reason"]) == ("awaiting_input", "an ask_user request is unanswered")
+    assert _presence(tmp_path / "done", _TURN + [requested, completed])["state"] == "busy"
+
+
+def test_ask_user_tool_and_input_notification_resolve_independently(tmp_path: Path) -> None:
+    ask = _ev("tool.execution_start", 3, toolName="ask_user", toolCallId="call")
+    end_ask = _ev("tool.execution_complete", 5, toolCallId="call")
+    request = _ev("elicitation.requested", 4, requestId="request")
+    response = _ev("elicitation.completed", 7, requestId="request")
+    assert _presence(tmp_path / "tool", _TURN + [ask, end_ask])["state"] == "busy"
+    assert _presence(tmp_path / "request", _TURN + [ask, request, end_ask])["state"] == "awaiting_input"
+    settled = [_ev("session.mode_changed", 6, newMode="autopilot"), _ev("assistant.turn_end", 6)]
+    assert _presence(tmp_path / "settled", _TURN + [ask, request, *settled, end_ask, response])["state"] == "idle"
+    gone = _presence(tmp_path / "gone", _TURN + [ask, _ev("session.shutdown", 4)])
+    assert gone["state"] == "absent"
+
+
+@pytest.mark.parametrize("marker", [
+    {"agentId": "sub"},
+    {"data": {"agentId": "sub"}},
+    {"data": {"parentToolCallId": "parent"}},
+])
+def test_sub_agent_input_does_not_make_the_parent_await_input(
+    tmp_path: Path, marker: dict[str, Any],
+) -> None:
+    def nested(event: dict[str, Any]) -> dict[str, Any]:
+        return {**event, **marker, "data": {**event["data"], **marker.get("data", {})}}
+
+    events = [nested(_ev("tool.execution_start", 3, toolName="ask_user", toolCallId="nested")),
+              nested(_ev("user_input.requested", 4, requestId="nested"))]
+    assert _presence(tmp_path, _TURN + events)["state"] == "busy"
+
+
 def test_only_events_since_the_last_resume_count(tmp_path: Path) -> None:
     """A permission left pending before a shutdown and resume is no longer asked."""
     p = _presence(tmp_path, [*_TURN, _ev("permission.requested", 3, requestId="old"),
@@ -549,3 +592,301 @@ def test_usage_is_found_beyond_the_presence_scan_cap(tmp_path: Path, monkeypatch
     u = _usage(tmp_path, [*_events(), *filler])
     assert u["reported"] is True and u["premium_requests"] == 2
 
+
+def _set_client(monkeypatch: pytest.MonkeyPatch, **methods: Any) -> None:
+    from agent_bridge import __main__ as core
+
+    monkeypatch.setattr(core, "_get_client", lambda: SimpleNamespace(**methods))
+
+
+def _run_cli(*argv: str) -> None:
+    from agent_bridge import __main__ as core
+
+    args = core.build_parser().parse_args(argv)
+    args.func(args)
+
+
+def test_registered_live_session_reads_native_transcript(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("COPILOT_HOME", str(tmp_path))
+    _write_session(str(tmp_path / "session-state"), _ACP,
+                   [*_events(), _ev("tool.execution_start", 9, toolName="ask_user", toolCallId="call")])
+    live = {"session_id": _ACP, "worktree_id": "sample-worktree", "status": "live"}
+    _set_client(monkeypatch, get_live_session=lambda sid: live if sid == _ACP else {},
+                list_live_sessions=lambda: [live])
+
+    _run_cli("presence", _ACP, "--json")
+    presence = json.loads(capsys.readouterr().out)
+    assert (presence["session_id"], presence["acp_session_id"]) == (_ACP, None)
+    assert presence["observed_at"] is not None
+    assert presence["presence"]["state"] == "awaiting_input"
+    assert presence["presence"]["reason"] == "an ask_user request is unanswered"
+
+    _run_cli("peek", _ACP[:8], "--json")
+    peek = json.loads(capsys.readouterr().out)
+    assert peek["acp_session_id"] is peek["snapshot"]["acp_session_id"] is None
+    assert peek["snapshot"]["presence"]["state"] == "awaiting_input"
+    _run_cli("peek", _ACP)
+    assert f"transcript: {_ACP}" in capsys.readouterr().out
+
+    _run_cli("usage", "sample-worktree", "--json")
+    usage = json.loads(capsys.readouterr().out)["sessions"][0]
+    assert (usage["session_id"], usage["acp_session_id"], usage["usage"]["premium_requests"]) == (_ACP, None, 2)
+
+
+@pytest.mark.parametrize("mode, durable, transcript_id", [
+    ("cli", None, "abcde123-1234"),
+    ("cli", _ACP, _ACP),
+    ("acp", _ACP, _ACP),
+])
+def test_bridge_session_reads_native_id_when_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    mode: str, durable: str | None, transcript_id: str,
+) -> None:
+    sid = "abcde123-1234"
+    monkeypatch.setenv("COPILOT_HOME", str(tmp_path))
+    _write_session(str(tmp_path / "session-state"), transcript_id, _TURN)
+    session = {"session_id": sid, "mode": mode, "acp_session_id": None, "durable_session_id": durable}
+    _set_client(monkeypatch, get_session=lambda target: session if target == sid else {})
+    _run_cli("presence", sid, "--json")
+    presence = json.loads(capsys.readouterr().out)
+    assert (presence["presence"]["state"], presence["acp_session_id"]) == ("busy", None)
+
+
+def test_prefix_deduplicates_both_views_but_rejects_distinct_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("COPILOT_HOME", str(tmp_path))
+    _write_session(str(tmp_path / "session-state"), _ACP, _TURN)
+    bridge = {"session_id": "abcd1234-1111", "acp_session_id": _ACP, "durable_session_id": _ACP}
+    registered = [{"session_id": _ACP}]
+    _set_client(monkeypatch, list_sessions=lambda: [bridge], list_live_sessions=lambda: registered)
+    for prefix in (bridge["session_id"][:8], _ACP[:8]):
+        _run_cli("presence", prefix, "--json")
+        result = json.loads(capsys.readouterr().out)
+        assert result["presence"]["state"] == "busy"
+        assert result["acp_session_id"] == _ACP
+
+    registered.append({"session_id": "079691b3-0000"})
+    for command in ("presence", "peek", "usage"):
+        with pytest.raises(SystemExit) as exc:
+            _run_cli(command, _ACP[:8], "--json")
+        assert exc.value.code == 1
+        assert f"[FAIL] ambiguous session prefix '{_ACP[:8]}'" in capsys.readouterr().err
+    _run_cli("presence", _ACP, "--json")
+    assert json.loads(capsys.readouterr().out)["presence"]["state"] == "busy"
+
+
+def test_an_unconsulted_transcript_is_not_reported_as_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("COPILOT_HOME", str(tmp_path))
+    _write_session(str(tmp_path / "session-state"), _ACP, _TURN)
+    session = {"session_id": _ACP, "mode": "acp", "durable_session_id": _ACP}
+    _set_client(monkeypatch, get_session=lambda _sid: session)
+    for command in ("presence", "peek", "usage"):
+        _run_cli(command, _ACP, "--json")
+        output = json.loads(capsys.readouterr().out)
+        result = (output["presence"] if command == "presence" else
+                  output["sessions"][0]["usage"] if command == "usage" else output)
+        assert "no transcript session id recorded; transcript not consulted" in result["reason"]
+
+
+@pytest.mark.parametrize("kind", ["container", "ssh", "other", "codespace"])
+def test_registered_live_session_respects_remote_venue(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], kind: str,
+) -> None:
+    live = {"session_id": _ACP, "venue": {"kind": kind, "target": "remote", "mux_session_name": "wt-sample"}}
+    # The bridge alias lacks venue metadata. The registration still owns routing.
+    bridge = {"session_id": "abcd1234-1111", "acp_session_id": _ACP}
+    _set_client(monkeypatch, get_session=lambda sid: bridge if sid == bridge["session_id"] else {},
+                list_live_sessions=lambda: [live])
+
+    def forbidden(*args: Any, **kwargs: Any) -> NoReturn:
+        pytest.fail("a remote live session must never consult a local transcript")
+
+    def remote(target: dict[str, Any], command: str, *, timeout: float) -> str:
+        assert tx.target_kind(target) == "codespace"
+        assert tx.codespace_name(target) == "remote"
+        assert f"/session-state/{_ACP}" in command
+        return 'PEEK_JSON:{"ok": true}'
+
+    monkeypatch.setattr(ps, "snapshot_local", forbidden)
+    monkeypatch.setattr(tx, "exec_bash_on_target", remote)
+    if kind == "codespace":
+        _run_cli("peek", "codespace:remote", "--json")
+        assert json.loads(capsys.readouterr().out)["snapshot"]["ok"] is True
+    else:
+        with pytest.raises(SystemExit) as exc:
+            _run_cli("peek", bridge["session_id"])
+        assert exc.value.code == 1
+        assert f"unsupported target transport: '{kind}'" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("clear_event", ["abort", "session.idle", "assistant.idle"])
+def test_root_cancellation_and_idle_clear_pending_input_for_later_turns(
+    tmp_path: Path, clear_event: str,
+) -> None:
+    ask = _ev("tool.execution_start", 3, toolName="ask_user", toolCallId="call-1")
+    req = _ev("user_input.requested", 4, requestId="req-1")
+    sub_clear = {**_ev(clear_event, 5), "agentId": "sub-1"}
+    assert _presence(tmp_path / "sub", _TURN + [ask, req, sub_clear])["state"] == "awaiting_input"
+
+    cleared = _ev(clear_event, 6)
+    next_turn = [_ev("user.message", 7, content="continue"), _ev("assistant.turn_start", 8, turnId="2")]
+    p = _presence(tmp_path / "root", _TURN + [ask, req, cleared, *next_turn])
+    assert p["state"] == "busy"
+
+    late_complete = _ev("tool.execution_complete", 9, toolCallId="call-1")
+    after_shutdown = _presence(
+        tmp_path / "shutdown",
+        _TURN + [ask, req, cleared, _ev("session.shutdown", 7, shutdownType="routine"), late_complete],
+    )
+    assert after_shutdown["state"] == "absent"
+
+    after_autopilot_end = _presence(
+        tmp_path / "autopilot",
+        _TURN + [ask, req, cleared, _ev("session.mode_changed", 7, newMode="autopilot"),
+                 _ev("assistant.turn_end", 8), late_complete],
+    )
+    assert after_autopilot_end["state"] == "idle"
+
+
+def test_live_registry_lookup_errors_fail_closed_while_404_means_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_bridge.client import BridgeClientError
+
+    monkeypatch.setenv("COPILOT_HOME", str(tmp_path))
+    _write_session(str(tmp_path / "session-state"), _ACP, _TURN)
+    bridge = {"session_id": "abcd1234-1111", "acp_session_id": _ACP}
+
+    def fail_500(*_args: Any, **_kwargs: Any) -> NoReturn:
+        raise BridgeClientError(500, "live registry unavailable")
+
+    def not_found(*_args: Any, **_kwargs: Any) -> NoReturn:
+        raise BridgeClientError(404, "not found")
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> NoReturn:
+        pytest.fail("must not read local transcript when live registry lookup fails")
+
+    monkeypatch.setattr(ps, "snapshot_local", forbidden)
+    # Bridge alias cannot verify remote venue when live lookup errors.
+    _set_client(
+        monkeypatch,
+        get_session=lambda sid: bridge if sid == bridge["session_id"] else not_found(),
+        get_live_session=fail_500,
+    )
+    for command in ("presence", "peek", "usage"):
+        with pytest.raises(SystemExit) as exc:
+            _run_cli(command, bridge["session_id"], "--json")
+        assert exc.value.code == 1
+        assert "peek session lookup error" in capsys.readouterr().err
+
+    # Prefix resolution must not accept a match from incomplete inventory.
+    _set_client(
+        monkeypatch,
+        get_session=not_found,
+        get_live_session=not_found,
+        list_sessions=lambda: [bridge],
+        list_live_sessions=fail_500,
+    )
+    with pytest.raises(SystemExit) as exc:
+        _run_cli("presence", bridge["session_id"][:8], "--json")
+    assert exc.value.code == 1
+    assert "peek session lookup error" in capsys.readouterr().err
+
+    # 404 from live-registry lookup still represents absence cleanly.
+    monkeypatch.undo()
+    monkeypatch.setenv("COPILOT_HOME", str(tmp_path))
+    _set_client(
+        monkeypatch,
+        get_session=lambda sid: bridge if sid == bridge["session_id"] else not_found(),
+        get_live_session=not_found,
+        list_live_sessions=lambda: [],
+    )
+    _run_cli("presence", bridge["session_id"], "--json")
+    assert json.loads(capsys.readouterr().out)["presence"]["state"] == "busy"
+
+
+def test_worktree_selector_prefers_current_owner_over_ended_bridge_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("COPILOT_HOME", str(tmp_path))
+    old_id = "11111111-1111-1111-1111-111111111111"
+    _write_session(str(tmp_path / "session-state"), old_id, _events(shutdown="routine"))
+    _write_session(
+        str(tmp_path / "session-state"),
+        _ACP,
+        [*_events(), _ev("tool.execution_start", 9, toolName="ask_user", toolCallId="call-live")],
+    )
+    ended = {
+        "session_id": "ended-bridge-1",
+        "acp_session_id": old_id,
+        "worktree_id": "wt-mixed",
+        "status": "stopped",
+    }
+    current = {
+        "session_id": _ACP,
+        "worktree_id": "wt-mixed",
+        "status": "live",
+    }
+
+    _set_client(
+        monkeypatch,
+        list_sessions=lambda: [ended],
+        list_live_sessions=lambda: [current],
+    )
+    _run_cli("presence", "wt-mixed", "--json")
+    presence = json.loads(capsys.readouterr().out)
+    assert (presence["session_id"], presence["presence"]["state"]) == (_ACP, "awaiting_input")
+
+    _run_cli("peek", "wt-mixed", "--json")
+    peek = json.loads(capsys.readouterr().out)
+    assert peek["session_id"] == _ACP
+
+    _run_cli("usage", "wt-mixed", "--json")
+    usage = json.loads(capsys.readouterr().out)["sessions"][0]
+    assert usage["session_id"] == _ACP
+
+    # When resolve_bridge identifies a specific active owner, honor it over list order.
+    second_active = {
+        "session_id": "active-bridge-2",
+        "acp_session_id": old_id,
+        "worktree_id": "wt-mixed",
+        "status": "idle",
+    }
+    def strict_resolve_bridge(
+        handle: str, *, local_only: bool = False, project: str | None = None, all_projects: bool = False,
+    ) -> dict[str, Any]:
+        if project is None and not all_projects:
+            raise ValueError("pass project=... or all_projects=True")
+        assert local_only is True and all_projects is True and handle == "wt-mixed"
+        return {"bridge": {"registered_session_id": _ACP, "session_id": _ACP}}
+
+    _set_client(
+        monkeypatch,
+        list_sessions=lambda: [second_active, ended],
+        list_live_sessions=lambda: [current],
+        resolve_bridge=strict_resolve_bridge,
+    )
+    _run_cli("presence", "wt-mixed", "--json")
+    assert json.loads(capsys.readouterr().out)["session_id"] == _ACP
+
+    # 503 incomplete inventory from resolve_bridge must fail closed rather than fall back.
+    from agent_bridge.client import BridgeClientError
+
+    def incomplete_inventory(*_args: Any, **_kwargs: Any) -> NoReturn:
+        raise BridgeClientError(503, "bridge_inventory_incomplete")
+
+    _set_client(
+        monkeypatch,
+        list_sessions=lambda: [second_active, ended],
+        list_live_sessions=lambda: [current],
+        resolve_bridge=incomplete_inventory,
+    )
+    with pytest.raises(SystemExit) as exc:
+        _run_cli("presence", "wt-mixed", "--json")
+    assert exc.value.code == 1
+    assert "peek worktree lookup error" in capsys.readouterr().err
