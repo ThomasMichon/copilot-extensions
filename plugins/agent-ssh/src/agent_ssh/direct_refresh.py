@@ -25,7 +25,7 @@ class DirectRefresh:
 
 def prepare(registry_path: Path, config_d: Path | None, ssh_config: Path | None) -> DirectRefresh:
     source = registry_path.expanduser().resolve(strict=True)
-    include_dir = (config_d or fragment_registry.managed_config_dir()).resolve()
+    include_dir = (config_d or fragment_registry.managed_config_dir()).expanduser().resolve()
     if source.is_relative_to(include_dir):
         raise ValueError("The direct registry must be outside the OpenSSH Include directory")
     registry = ssh_profile.load_regular_source(source)
@@ -50,10 +50,15 @@ def prepare(registry_path: Path, config_d: Path | None, ssh_config: Path | None)
     if not aliases:
         raise ValueError("An empty direct registry cannot refresh client profiles")
 
-    ssh_profile.validate_refresh_root(ssh_config, config_d)
+    ssh_profile.validate_refresh_root(
+        ssh_config.expanduser() if ssh_config is not None else None,
+        config_d.expanduser() if config_d is not None else None,
+    )
     ssh_profile.validate_publication_predecessor(
         registry, module,
-        target_frag=ssh_profile.inspect_dry_run_target_fragment(config_d, "direct"),
+        target_frag=ssh_profile.inspect_dry_run_target_fragment(
+            config_d.expanduser() if config_d is not None else None, "direct",
+        ),
         registry_path=source, module_path=MODULE, refresh_existing=True,
     )
     rendered = ssh_profile.render_fragment(
@@ -68,8 +73,8 @@ def publish(
     return ssh_profile.write_fragment(
         plan.registry,
         plan.module,
-        config_d=config_d,
-        ssh_config=ssh_config,
+        config_d=config_d.expanduser() if config_d is not None else None,
+        ssh_config=ssh_config.expanduser() if ssh_config is not None else None,
         registry_path=plan.registry_path,
         module_path=MODULE,
         refresh_existing=True,
@@ -96,9 +101,9 @@ def run(args: argparse.Namespace) -> int:
             steps=({
                 "step": "refresh-direct-profile",
                 "aliases": list(plan.aliases),
-                "config_d": str(args.config_d or fragment_registry.managed_config_dir()),
+                "config_d": str((args.config_d or fragment_registry.managed_config_dir()).expanduser()),
                 "rendered_bytes": plan.rendered_bytes,
-                "ssh_config": str(args.ssh_config) if args.ssh_config is not None else None,
+                "ssh_config": str(args.ssh_config.expanduser()) if args.ssh_config is not None else None,
             },),
         )
         print(json.dumps(preview.to_dict(), indent=2, sort_keys=True))

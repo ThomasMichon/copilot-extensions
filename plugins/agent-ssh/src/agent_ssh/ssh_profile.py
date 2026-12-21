@@ -30,6 +30,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -582,31 +584,34 @@ def _include_line(config_d: Path | None = None) -> str:
     return f'Include "{text}/*"'
 
 
-def _validate_refresh_include(existing: str, include_line: str) -> None:
-    if not existing.strip():
-        return
-    for line in existing.splitlines():
-        if line.strip() == include_line:
-            return
-        if re.match(r"\s*(?:Host|Match)(?:\s|=|$)", line, re.IGNORECASE):
-            break
-    raise ValueError("Adopt the global managed Include separately before refreshing a nonempty SSH config")
-
-
-def validate_refresh_root(ssh_config: Path | None, config_d: Path | None) -> None:
+def validate_refresh_root(ssh_config: Path | None, config_d: Path | None) -> Path:
     target = _root_config_target(ssh_config or (_ssh_dir() / "config"))
     try:
         existing = target.read_text(encoding="utf-8")
     except FileNotFoundError:
         existing = ""
-    _validate_refresh_include(existing, _include_line(config_d))
+    include_line = _include_line(config_d)
+    for line in existing.splitlines():
+        if line.strip() == include_line:
+            return target
+        if re.match(r"\s*(?:Host|Match)(?:\s|=|$)", line, re.IGNORECASE):
+            break
+    raise ValueError("Adopt the global managed Include separately before refreshing direct profiles")
+
+
+@contextmanager
+def _lock_refresh_root(ssh_config: Path | None, config_d: Path | None) -> Iterator[Path]:
+    target = validate_refresh_root(ssh_config, config_d)
+    with exclusive_file_lock(target.parent / _LOCK_DIR_NAME / "root-config.lock"):
+        if validate_refresh_root(ssh_config, config_d) != target:
+            raise ValueError("SSH root config target changed while acquiring the refresh lock")
+        yield target
 
 
 def ensure_root_include(
     ssh_config: Path | None = None,
     *,
     config_d: Path | None = None,
-    refresh_existing: bool = False,
 ) -> bool:
     ssh_config = ssh_config or (_ssh_dir() / "config")
     include_line = _include_line(config_d)
@@ -620,8 +625,6 @@ def ensure_root_include(
                 f"SSH config target changed while waiting for the write lock: {ssh_config}"
             )
         existing = target.read_text(encoding="utf-8") if target.exists() else ""
-        if refresh_existing:
-            _validate_refresh_include(existing, include_line)
         if any(line.strip() == include_line for line in existing.splitlines()):
             return False
         content = f"{include_line}\n\n{existing}".rstrip() + "\n"
@@ -754,7 +757,10 @@ def inspect_dry_run_target_fragment(
     return canonical / fragment_name(module_name)
 
 
-def _replace_fragment(path: Path, rendered: str, aliases: tuple[str, ...]) -> None:
+def _replace_fragment(
+    path: Path, rendered: str, aliases: tuple[str, ...],
+    *, before_replace: Callable[[], None] | None = None,
+) -> None:
     fd, temporary = tempfile.mkstemp(
         dir=str(path.parent.parent),
         prefix=".agent-ssh-fragment-",  # marketplace-isolation: allow shared-config-lock
@@ -770,6 +776,8 @@ def _replace_fragment(path: Path, rendered: str, aliases: tuple[str, ...]) -> No
         syntax_error = openssh_syntax_error(tmp, aliases)
         if syntax_error:
             raise ValueError(f"OpenSSH rejected the managed fragment: {syntax_error}")
+        if before_replace is not None:
+            before_replace()
         os.replace(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
@@ -799,7 +807,10 @@ def write_fragment(
     target_frag = canonical_config_d / frag.name
 
     lock_dir = canonical_config_d.parent / _LOCK_DIR_NAME
-    with exclusive_file_lock(lock_dir / PUBLICATION_LOCK_NAME), exclusive_file_lock(lock_dir / f"{frag.name}.lock"):
+    root_lock = _lock_refresh_root(ssh_config, config_d) if refresh_existing else nullcontext()
+    with exclusive_file_lock(lock_dir / PUBLICATION_LOCK_NAME), exclusive_file_lock(
+        lock_dir / f"{frag.name}.lock",
+    ), root_lock as locked_root:
         validate_publication_predecessor(
             cfg,
             module,
@@ -813,7 +824,9 @@ def write_fragment(
         rendered = render_fragment(
             cfg, module, registry_path=registry_path, module_path=module_path,
         )
-        if refresh_existing:
+        def recheck_refresh_sources() -> None:
+            if validate_refresh_root(ssh_config, config_d) != locked_root:
+                raise ValueError("SSH root config target changed during refresh")
             if (
                 registry_path is None
                 or module_path is None
@@ -821,6 +834,9 @@ def write_fragment(
                 or load_regular_source(resolve_module_source(module_path)) != module
             ):
                 raise ValueError("Direct refresh source changed during preparation")
+
+        if refresh_existing:
+            recheck_refresh_sources()
             try:
                 unchanged = target_frag.read_bytes() == rendered.encode("utf-8")
             except FileNotFoundError:
@@ -831,9 +847,14 @@ def write_fragment(
             syntax_error = openssh_syntax_error(target_frag, profile_aliases(cfg))
             if syntax_error:
                 raise ValueError(f"OpenSSH rejected the managed fragment: {syntax_error}")
+            recheck_refresh_sources()
         else:
-            _replace_fragment(target_frag, rendered, profile_aliases(cfg))
-    ensure_root_include(ssh_config, config_d=config_d, refresh_existing=refresh_existing)
+            _replace_fragment(
+                target_frag, rendered, profile_aliases(cfg),
+                before_replace=recheck_refresh_sources if refresh_existing else None,
+            )
+    if not refresh_existing:
+        ensure_root_include(ssh_config, config_d=config_d)
     return frag
 
 

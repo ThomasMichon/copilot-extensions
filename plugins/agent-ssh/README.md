@@ -552,11 +552,11 @@ keys, trust, server state or maintenance enrollment. Use `--config-d` and
 
 Direct refresh retains an existing fragment's registry and module ownership,
 refuses missing aliases rather than retiring them, and leaves matching
-fragment bytes untouched on repeated runs. A nonempty root config must
-already contain the managed global Include; the command will not insert a
-new precedence rule into an existing root. An empty or missing root can
-receive the core's normal Include. Preview checks the registry and ownership;
-publication additionally checks candidate syntax with OpenSSH. Check
+fragment bytes untouched on repeated runs. The root config must already
+contain the managed global Include; initial adoption is separate. Refresh
+never edits the root config. Preview checks the registry and ownership;
+publication checks candidate syntax with OpenSSH, then revalidates the
+provider inputs and the root Include before replacing the fragment. Check
 effective aliases and authorize changes separately before publishing on a live
 client.
 

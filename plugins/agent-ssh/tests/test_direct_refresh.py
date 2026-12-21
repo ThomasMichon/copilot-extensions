@@ -5,6 +5,7 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 from agent_procutil import no_window_kwargs
@@ -12,26 +13,27 @@ from agent_procutil import no_window_kwargs
 from agent_ssh import __main__ as cli
 from agent_ssh import direct_refresh, mesh_refresh, ssh_profile
 
-RECORDS = [
+RECORDS: list[dict[str, Any]] = [
     {"name": "desk-native", "hostname": "desk.example.test", "port": 2222,
      "user": "native", "identity_file": "~/.ssh/origin-id"},
     {"name": "desk-guest", "hostname": "desk.example.test", "port": 22,
      "user": "guest", "identity_file": "~/.ssh/origin-id"},
 ]
+Paths = tuple[Path, Path, Path]
 
 
-def _registry(path: Path, machines: list | None = None, **values) -> None:
+def _registry(path: Path, machines: list[dict[str, Any]] | None = None, **values: Any) -> None:
     path.write_text(json.dumps({
         "transport": "direct", "machines": RECORDS if machines is None else machines, **values,
     }), encoding="utf-8")
 
 
 @pytest.fixture
-def paths(tmp_path, monkeypatch):
+def paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Paths:
     monkeypatch.setenv("AGENT_SSH_PAYLOAD_ROOT", str(Path(__file__).resolve().parents[1]))
     monkeypatch.setattr(ssh_profile, "_ssh_dir", lambda: tmp_path / "home" / ".ssh")
 
-    def forbid_probe(*_args, **_kwargs):
+    def forbid_probe(*_args: Any, **_kwargs: Any) -> None:
         pytest.fail("direct refresh must not probe or run dtssh discovery")
 
     monkeypatch.setattr(mesh_refresh, "probe_alias", forbid_probe)
@@ -43,6 +45,11 @@ def paths(tmp_path, monkeypatch):
     return source, config, config_d
 
 
+def _adopt_include(config: Path, config_d: Path, remainder: str = "") -> None:
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text(f'Include "{config_d.resolve().as_posix()}/*"\n' + remainder, encoding="utf-8")
+
+
 def _args(source: Path, config: Path, config_d: Path) -> list[str]:
     return [
         "refresh-mesh", "--direct-registry", str(source), "--config-d",
@@ -51,23 +58,24 @@ def _args(source: Path, config: Path, config_d: Path) -> list[str]:
 
 
 @pytest.mark.parametrize("explicit", [False, True])
-def test_preview_is_read_only(paths, capsys, explicit):
+def test_preview_is_read_only(paths: Paths, capsys: pytest.CaptureFixture[str], explicit: bool) -> None:
     source, config, config_d = paths
+    _adopt_include(config, config_d)
+    unchanged = config.read_bytes()
     flags = ["--dry-run"] if explicit else []
     assert cli.main([*_args(*paths), *flags]) == 0
     plan = json.loads(capsys.readouterr().out)
     assert plan["target"] == str(source.resolve())
     assert plan["steps"][0]["aliases"] == ["desk-native", "desk-guest"]
-    assert not config.parent.exists()
+    assert config.read_bytes() == unchanged
     assert not config_d.exists()
 
 
 @pytest.mark.skipif(not shutil.which("ssh"), reason="requires OpenSSH")
-def test_direct_publish_and_reconcile_are_idempotent(paths, capsys):
+def test_direct_publish_and_reconcile_are_idempotent(paths: Paths, capsys: pytest.CaptureFixture[str]) -> None:
     source, config, config_d = paths
     config_d.mkdir(parents=True)
-    include = f'Include "{config_d.resolve().as_posix()}/*"\n'
-    config.write_text(include + "\nHost personal\n    User owner\n", encoding="utf-8")
+    _adopt_include(config, config_d, "\nHost personal\n    User owner\n")
     trust = config.parent / "known_hosts"
     trust.write_text("unchanged\n", encoding="utf-8")
     unrelated = config_d / "40-private.conf"
@@ -115,7 +123,9 @@ def test_direct_publish_and_reconcile_are_idempotent(paths, capsys):
 
 
 @pytest.mark.parametrize("kind", ["missing", "directory", "malformed", "empty", "proxy", "wrong-transport"])
-def test_invalid_registry_fails_before_publication(paths, tmp_path, capsys, kind):
+def test_invalid_registry_fails_before_publication(
+    paths: Paths, tmp_path: Path, capsys: pytest.CaptureFixture[str], kind: str,
+) -> None:
     source, config, _ = paths
     if kind == "missing":
         paths = (tmp_path / "missing.yaml", *paths[1:])
@@ -135,7 +145,9 @@ def test_invalid_registry_fails_before_publication(paths, tmp_path, capsys, kind
 
 
 @pytest.mark.parametrize("conditional_include", [False, True])
-def test_existing_root_without_global_managed_include_is_not_rewritten(paths, capsys, conditional_include):
+def test_existing_root_without_global_managed_include_is_not_rewritten(
+    paths: Paths, capsys: pytest.CaptureFixture[str], conditional_include: bool,
+) -> None:
     _, config, config_d = paths
     config.parent.mkdir()
     existing = b"Host desk-native\n    HostName explicit.example.test\n"
@@ -148,18 +160,23 @@ def test_existing_root_without_global_managed_include_is_not_rewritten(paths, ca
     assert not config_d.exists()
 
 
-def test_publish_refuses_a_replaced_provider_registry(paths):
+def test_publish_refuses_a_replaced_provider_registry(paths: Paths) -> None:
     source, config, config_d = paths
+    _adopt_include(config, config_d)
+    original_config = config.read_bytes()
     plan = direct_refresh.prepare(source, config_d, config)
     _registry(source, [{**RECORDS[0], "port": 2200}, RECORDS[1]])
     with pytest.raises(ValueError, match="source changed"):
         direct_refresh.publish(plan, config_d=config_d, ssh_config=config)
     assert not (config_d / "50-agent-ssh-direct.conf").exists()
-    assert not config.exists()
+    assert config.read_bytes() == original_config
 
 
-def test_refresh_will_not_take_custody_of_another_registry(paths, tmp_path, capsys):
-    source, _, config_d = paths
+def test_refresh_will_not_take_custody_of_another_registry(
+    paths: Paths, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    source, config, config_d = paths
+    _adopt_include(config, config_d)
     config_d.mkdir(parents=True)
     other_source = tmp_path / "another.json"
     _registry(other_source)
@@ -174,8 +191,12 @@ def test_refresh_will_not_take_custody_of_another_registry(paths, tmp_path, caps
     assert existing_path.read_text(encoding="utf-8") == existing
 
 
-def test_refresh_will_not_shadow_another_managed_transport(paths, capsys):
+def test_refresh_will_not_shadow_another_managed_transport(
+    paths: Paths, capsys: pytest.CaptureFixture[str],
+) -> None:
     _, config, config_d = paths
+    _adopt_include(config, config_d)
+    original_config = config.read_bytes()
     config_d.mkdir(parents=True)
     peer = config_d / "50-agent-ssh-dtssh.conf"
     original = "# agent-ssh :: transport=dtssh\nHost desk-guest\n    User another\n"
@@ -184,11 +205,54 @@ def test_refresh_will_not_shadow_another_managed_transport(paths, capsys):
     assert "belongs to another transport" in capsys.readouterr().err
     assert peer.read_text(encoding="utf-8") == original
     assert not (config_d / "50-agent-ssh-direct.conf").exists()
-    assert not config.exists()
+    assert config.read_bytes() == original_config
 
 
-def test_explicit_dry_run_never_executes_an_apply(paths, capsys):
+def test_explicit_dry_run_never_executes_an_apply(paths: Paths, capsys: pytest.CaptureFixture[str]) -> None:
     _, config, _ = paths
     assert cli.main([*_args(*paths), "--dry-run", "--apply"]) == 2
     assert "cannot be combined" in capsys.readouterr().err
     assert not config.parent.exists()
+
+
+def test_tilde_override_cannot_hide_a_registry_inside_include(
+    paths: Paths, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, config, config_d = paths
+    monkeypatch.setenv("HOME", str(config.parent))
+    monkeypatch.setenv("USERPROFILE", str(config.parent))
+    config_d.mkdir(parents=True)
+    source = config_d / "direct.json"
+    _registry(source)
+    for apply in ([], ["--apply"]):
+        assert cli.main([*_args(source, config, Path("~/config.d")), *apply]) == 2
+        assert "outside the OpenSSH Include directory" in capsys.readouterr().err
+    assert not config.exists()
+
+
+@pytest.mark.parametrize("changed", ["registry", "include"])
+def test_refresh_rechecks_inputs_after_syntax_validation(
+    paths: Paths, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], changed: str,
+) -> None:
+    source, config, config_d = paths
+    _adopt_include(config, config_d)
+    config_d.mkdir()
+    fragment = config_d / "50-agent-ssh-direct.conf"
+    prior = ssh_profile.render_fragment(
+        json.loads(source.read_text()), {"module": "direct"},
+        registry_path=source.resolve(), module_path="builtin:direct",
+    )
+    fragment.write_text(prior, encoding="utf-8")
+    _registry(source, [{**RECORDS[0], "port": 2200}, RECORDS[1]])
+
+    def edit_during_check(_path: Path, _aliases: tuple[str, ...]) -> None:
+        if changed == "registry":
+            _registry(source, [{**RECORDS[0], "port": 2201}, RECORDS[1]])
+        else:
+            config.write_text("Host personal\n    User owner\n", encoding="utf-8")
+
+    monkeypatch.setattr(ssh_profile, "openssh_syntax_error", edit_during_check)
+    assert cli.main([*_args(*paths), "--apply"]) == 2
+    error = "source changed" if changed == "registry" else "Adopt the global managed Include"
+    assert error in capsys.readouterr().err
+    assert fragment.read_text(encoding="utf-8") == prior
