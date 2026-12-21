@@ -77,6 +77,8 @@ extension contract tests without relying on a host installation; only its
 interpreter is extracted, not npm. Both x86-64 and ARM64 archives are pinned.
 The actual suites still run after every container network has been disconnected.
 
+For Agent Vault, dependency preparation also installs the exact uv-managed Python version declared by the installer. The offline bootstrap tests use that interpreter from the test cache, not the container's system Python.
+
 ```bash
 tools/run-python tools/run_tests_in_devcontainer.py agent-worktrees
 tools/run-python tools/run_tests_in_devcontainer.py --changed

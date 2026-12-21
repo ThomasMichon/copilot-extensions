@@ -31,6 +31,44 @@ def _record(events: list[object], event: object, result: _T) -> _T:
     events.append(event)
     return result
 
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_vault_bootstrap_python_is_prepared_only_when_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cached: bool,
+) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).parents[1] / "tools"))
+    import plugin_test_owned_scratch as preparation
+
+    request = tmp_path / "libs" / "installer-engine" / "installer-instance-python-version.txt"
+    request.parent.mkdir(parents=True)
+    request.write_text("cpython@3.12.20\n", encoding="utf-8")
+    store = str(tmp_path / "owned-python")
+    operations: list[str] = []
+
+    def run(
+        command: list[str], *, env: dict[str, str], check: bool = True, **_: object,
+    ) -> subprocess.CompletedProcess[bytes]:
+        assert env["UV_PYTHON_INSTALL_DIR"] == store
+        assert env["UV_NO_CONFIG"] == "1" and "UV_CONFIG_FILE" not in env
+        assert command[-1] == "cpython@3.12.20"
+        operation = command[2]
+        operations.append(operation)
+        if operation == "find":
+            assert "--managed-python" in command and "--no-python-downloads" in command
+            assert not check
+            return subprocess.CompletedProcess(command, 0 if cached else 1)
+        assert operations == ["find", "install"]
+        assert check and "--no-bin" in command and "--no-registry" in command
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(preparation, "run_preparation_command", run)
+    preparation.prepare_vault_test_python(
+        "uv", tmp_path, {"UV_PYTHON_INSTALL_DIR": store, "UV_CONFIG_FILE": "resolver.toml"},
+        deadline=time.monotonic() + 10, limits=Limits(), sandbox=tmp_path,
+    )
+    assert operations == (["find"] if cached else ["find", "install"])
+
+
 def test_poisoned_parent_state_is_detached_before_preparation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import importlib.util
     root = Path(__file__).parents[1]

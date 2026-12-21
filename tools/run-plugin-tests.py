@@ -80,8 +80,8 @@ from plugin_test_containment import (
 )
 from plugin_test_command_safety import UnsafeTestCommand, check_test_sources
 from plugin_test_owned_scratch import (
-    OwnedTestSandbox, add_cli_argument, admit_owned_root, ensure_preparation,
-    finish_owned_run, preparation_scope, run_preparation_command,
+    OwnedTestSandbox, add_cli_argument, admit_owned_root, bind_prepared_test_inputs,
+    ensure_preparation, finish_owned_run, preparation_scope, run_preparation_command,
     run_preparation_install, test_sandbox,
 )
 
@@ -657,7 +657,7 @@ def run_plugin(
         )
         tools_path = str(REPO / "tools")
         env["PYTHONPATH"] = tools_path
-        env["COPILOT_EXTENSIONS_TEST_VENV_ROOT"] = str(_venv_root())
+        bind_prepared_test_inputs(name, env, _venv_root())
         # Ambient profile state must never silently relax an ordinary run.
         env.pop(_CODESPACES_PROFILE_ENV, None)
         env.pop(_SSH_PROFILE_ENV, None)
