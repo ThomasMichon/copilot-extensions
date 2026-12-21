@@ -408,6 +408,7 @@ class MuxMappingRegistry:
         mapping_revision: int | None = None,
         mux_session: str | None = None,
         session_incarnation: str | None = None,
+        mux_bin: str | None = None,
         pane_id: str | None = None,
         exit_code: int | None = None,
     ) -> dict[str, Any]:
@@ -492,6 +493,16 @@ class MuxMappingRegistry:
                     mismatch = current["mux_session"] != mux_session
                 else:
                     mismatch = False
+                if not mismatch and mux_session is not None:
+                    mismatch = current["mux_session"] != mux_session
+                if not mismatch and mux_bin is not None:
+                    mismatch = (
+                        current["mux_bin"] != mux_bin
+                        or (
+                            session_incarnation is not None
+                            and current.get("session_incarnation") != session_incarnation
+                        )
+                    )
                 if mismatch:
                     return {
                         "applied": False,
