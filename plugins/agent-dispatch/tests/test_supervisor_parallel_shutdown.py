@@ -112,7 +112,7 @@ def test_shutdown_terminates_non_companion_units_in_parallel_with_shared_deadlin
     assert set(daemon._units) == {"u2"}
 
 
-def test_shutdown_stops_companion_units_in_parallel_and_preserves_withdrawing_fail_closed() -> None:
+def test_shutdown_stops_companion_units_in_parallel_and_preserves_fail_closed() -> None:
     """Multiple PLUGIN_COMPANION units stop concurrently during shutdown(), and
     a failing companion remains in _units while source_withdrawing is active."""
     rids = ["c1", "c2", "c3", "c4"]
