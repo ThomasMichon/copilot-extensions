@@ -1,4 +1,4 @@
-"""Opt-in source checks over retained emitter receipts, under the receipt owner."""
+"""Opt-in source checks with bounded selection and durable report recovery."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from agent_procutil import no_window_kwargs
 
 from ..client import DispatchClient
 from ..client_errors import RelevanceNotSent
+from ..identity import canonicalize_remote
 from ..queue_records import Status
 from ..repository_resources import resolve_execution_resources, validate_resource_arguments
 from ..task_relevance_contract import emitter_spec_revision
@@ -36,7 +37,7 @@ def validate_config(spec: dict[str, Any]) -> None:
             )
     else:
         if (
-            set(config) - {"command", "batch_size", "timeout_seconds"}
+            set(config) - {"command", "batch_size", "timeout_seconds", "task_repo"}
             or not spec.get("command") or spec.get("task_output") != "json"
         ):
             raise emitter.EmitterError("relevance requires a task-authoring command emitter")
@@ -47,6 +48,13 @@ def validate_config(spec: dict[str, Any]) -> None:
         ):
             raise emitter.EmitterError("relevance.command must be a nonempty argument list")
         validate_resource_arguments(command)
+        if "task_repo" in config:
+            repo = config["task_repo"]
+            if (
+                not isinstance(repo, str) or not repo or "\0" in repo
+                or canonicalize_remote(repo) != repo
+            ):
+                raise emitter.EmitterError("relevance.task_repo needs a canonical task repository")
     size = config.get("batch_size", 25)
     if type(size) is not int or not 1 <= size <= 100:
         raise emitter.EmitterError("relevance.batch_size must be an integer from 1 to 100")
@@ -78,7 +86,37 @@ def _load(path: Path) -> dict[str, Any]:
     sweep = state.setdefault("sweep", [])
     if not isinstance(sweep, list) or any(not isinstance(task_id, str) for task_id in sweep):
         raise emitter.EmitterError("invalid retained emitter relevance sweep")
+    if not isinstance(state.setdefault("candidate_cursor", ""), str):
+        raise emitter.EmitterError("invalid relevance source candidate cursor")
     return state
+
+
+def _select(
+    client: DispatchClient, spec: dict[str, Any], registration_id: str,
+    state: dict[str, Any], result: dict[str, Any], count: int,
+) -> tuple[list[str], dict[str, dict[str, Any]]]:
+    if "task_repo" in spec["relevance"]:
+        if not count:
+            return [], {}
+        selected = client.relevance_candidate_ids(
+            registration_id=registration_id, after=state.get("candidate_cursor", ""), limit=count,
+        )
+        state["candidate_cursor"] = selected[-1] if selected else ""
+        return selected, {}
+    receipts = emitter.read_receipts(spec["id"])
+    rows = {
+        row["task_id"]: row for row in receipts["receipts"] if isinstance(row.get("task_id"), str)
+    }
+    if not state["sweep"]:
+        ordered = sorted(rows.values(), key=lambda row: row["seq"])
+        state["sweep"] = [row["task_id"] for row in ordered]
+    selected = state["sweep"][:count]
+    state["sweep"] = state["sweep"][len(selected):]
+    result["retained_receipts"] = len(rows)
+    result["receipt_history_trimmed"] = bool(
+        receipts["receipts"] and receipts["receipts"][0]["seq"] > 1
+    )
+    return [task_id for task_id in selected if task_id in rows], rows
 
 
 def _save(path: Path, state: dict[str, Any]) -> None:
@@ -153,22 +191,22 @@ def reconcile_receipts(
             del state["pending"][task_id]
             result["recovered"].append(acceptance)
 
-        receipts = emitter.read_receipts(spec["id"])
-        rows = {}
-        for row in receipts["receipts"]:
-            if isinstance(row.get("task_id"), str):
-                rows[row["task_id"]] = row
-        ordered = sorted(rows.values(), key=lambda row: row["seq"])
-        if not state["sweep"]:
-            state["sweep"] = [row["task_id"] for row in ordered]
+        task_snapshots = "task_repo" in config
         available = max(0, emitter.DEFAULT_MAX_RECEIPTS - len(state["pending"]))
         result["capacity_held"] = available == 0
         if not available:
             result["errors"].append({"error": "recover retained relevance requests before admitting more"})
         tasks = []
-        selected = state["sweep"][:min(size, available)]
-        state["sweep"] = state["sweep"][len(selected):]
-        selected = [task_id for task_id in selected if task_id in rows and task_id not in state["pending"]]
+        try:
+            selected, rows = _select(
+                client, spec, registration_id, state, result, min(size, available),
+            )
+        except Exception as exc:
+            if not task_snapshots:
+                raise
+            result["errors"].append({"error": str(exc)})
+            selected, rows = [], {}
+        selected = [task_id for task_id in selected if task_id not in state["pending"]]
         snapshots = {}
         if selected:
             try:
@@ -176,7 +214,6 @@ def reconcile_receipts(
             except Exception as exc:
                 result["errors"].append({"error": str(exc)})
         for task_id in selected:
-            row = rows.get(task_id)
             try:
                 item = snapshots.get(task_id, {})
                 if "result" not in item:
@@ -187,20 +224,23 @@ def reconcile_receipts(
                     or snapshot["registration_id"] != registration_id
                     or snapshot["source"] != (spec.get("source") or "emitter")
                     or snapshot["origin_ref"] != spec["id"]
+                    or (task_snapshots and snapshot["repo"] != config["task_repo"])
                     or not snapshot.get("effective_revision")
                     or snapshot.get("emitter_spec_revision") != emitter_spec_revision(spec)
                 ):
                     raise emitter.EmitterError("source snapshot does not match this emitter")
-                if snapshot["status"] in {*Status.TERMINAL, Status.DEAD_LETTER} or snapshot["closeout"]:
+                if (
+                    snapshot["status"] in {*Status.TERMINAL, Status.DEAD_LETTER}
+                    or snapshot["closeout"] or snapshot.get("held")
+                ):
                     continue
-                tasks.append({"receipt": row, "snapshot": snapshot})
+                entry = {"snapshot": snapshot}
+                if not task_snapshots:
+                    entry["receipt"] = rows[task_id]
+                tasks.append(entry)
             except Exception as exc:
                 result["errors"].append({"task_id": task_id, "error": str(exc)})
         _save(path, state)
-        result["retained_receipts"] = len(rows)
-        result["receipt_history_trimmed"] = bool(
-            receipts["receipts"] and receipts["receipts"][0]["seq"] > 1
-        )
         if tasks:
             try:
                 if config.get("builtin") == "pr_service_reviewer":
@@ -222,7 +262,7 @@ def reconcile_receipts(
                             **os.environ, **(spec.get("env") or {}),
                             emitter.RECEIPTS_PATH_ENV: str(emitter.receipts_path(spec["id"])),
                         },
-                        input=json.dumps({"version": 1, "tasks": tasks}),
+                        input=json.dumps({"version": 2 if task_snapshots else 1, "tasks": tasks}),
                         capture_output=True, text=True, check=False,
                         timeout=config.get("timeout_seconds", 30), **no_window_kwargs(),
                     )
