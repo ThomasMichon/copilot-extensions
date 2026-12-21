@@ -404,6 +404,9 @@ def test_since_cutoff_pruning_and_malformed_journal_link_redaction(tmp_path: Pat
     doc_bad = analyze_session(bad_dir)
     assert doc_bad["provenance"]["journal_chain_complete"] is False
     assert doc_bad["provenance"]["invalid_journal_predecessor"] == "invalid-journal-link"
+    assert doc_bad["limits"]["complete"] is False
+    assert doc_bad["limits"]["journal_capped"] is False
+    assert doc_pruned["limits"]["complete"] is True
     assert doc_bad["turns"]["user_messages"] == 0
     assert "secret" not in json.dumps(doc_bad)
 
@@ -1265,3 +1268,189 @@ def test_bounded_tar_limits_with_sidecars_single_pass_audit_and_oversized_checkp
     doc_jcap = analyze_session(s_cap)
     assert doc_jcap["limits"]["complete"] is False
     assert doc_jcap["limits"]["journal_capped"] is True
+
+
+def test_wrapped_policy_state_root_deferred_ue_readonly_codec_and_audit_edge_cases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from agent_logger.sync.analytics_hook import _hub_ref_admitted
+    from agent_logger.sync.worktree_state_namespace import _MARKER as WORKTREE_STATE_MARKER
+
+    # 1. Post-push policy checks read wrapped archive repository metadata (denylist & allowlist)
+    pol_arc = tmp_path / "pol_arc"
+    ev_pol = "\n".join(json.dumps(e) for e in _sample_events("sess-pol")).encode() + b"\n"
+    _make_wrapped_zip(
+        pol_arc / "sess-pol.zip",
+        "sess-pol",
+        {
+            "events.jsonl": ev_pol,
+            "workspace.yaml": b"id: sess-pol\nrepository: acme/secret-repo\n",
+        },
+    )
+    pol_ref = sessions.SessionRef(
+        id="sess-pol", kind="archive", path=pol_arc / "sess-pol.zip", store=pol_arc
+    )
+    deny_cfg = SimpleNamespace(
+        sync_repo_allowlist=[],
+        sync_repo_denylist=["secret-repo"],
+        sync_repo_allowlist_fail_closed=False,
+        sync_require_repo_opt_in=False,
+    )
+    allow_cfg = SimpleNamespace(
+        sync_repo_allowlist=["secret-repo"],
+        sync_repo_denylist=[],
+        sync_repo_allowlist_fail_closed=True,
+        sync_require_repo_opt_in=False,
+    )
+    assert _hub_ref_admitted(pol_ref, deny_cfg) is False
+    assert _hub_ref_admitted(pol_ref, allow_cfg) is True
+
+    # 2. --state-root shares wrapper-aware archive selection with --corpus
+    sroot = tmp_path / "sroot"
+    (sroot / "session-state").mkdir(parents=True)
+    sr_arc = sroot / "archived"
+    sr_stage = tmp_path / "_sr_stage"
+    s_sr = _make_live_session(sr_stage, "sess-sr", _sample_events("sess-sr"))
+    sessions.archive_session(s_sr, sr_arc, codec="targz")
+    _make_wrapped_zip(
+        sr_arc / "sess-sr.zip",
+        "sess-sr",
+        {p.name: p.read_bytes() for p in s_sr.iterdir() if p.is_file()},
+    )
+    sr_res = compile_daily_analytics(out_dir=tmp_path / "out_sr", state_root=sroot)
+    assert sr_res["errors"] == []
+    assert sr_res["sessions_included"] == 1
+
+    # 3. UTF-8 BOM usage-evidence.json parses cleanly
+    bom_ue = b'\xef\xbb\xbf{"records":[{"source":"session-store","values":{"input_tokens":5}}]}'
+    assert len(analytics_io._parse_usage_evidence_bytes(bom_ue)) == 1
+
+    # 4. Canonical TAR with >1 MiB nested <id>/workspace.yaml attachment & oversized
+    #    usage-evidence.json succeeds when transcript already provides usage!
+    att_arc = tmp_path / "att_arc"
+    att_arc.mkdir()
+    att_tar = att_arc / "sess-att.tar.gz"
+    ev_full = "\n".join(json.dumps(e) for e in _sample_events("sess-att")).encode() + b"\n"
+    monkeypatch.setattr(analytics_archive_io, "MAX_USAGE_EVIDENCE_BYTES", 64)
+    monkeypatch.setattr(analytics_archive_io, "META_MEMBER_LIMITS", {
+        "workspace.yaml": 64,
+        "origin.json": 64,
+        "usage-evidence.json": 64,
+    })
+    monkeypatch.setattr(
+        analytics_io, "_META_MEMBER_LIMITS", analytics_archive_io.META_MEMBER_LIMITS
+    )
+    with tarfile.open(att_tar, "w:gz") as tf:
+        for mname, data in (
+            ("events.jsonl", ev_full),
+            ("sess-att/workspace.yaml", b"x" * 200),
+            ("usage-evidence.json", b"{" + b" " * 200 + b"}"),
+        ):
+            mi = tarfile.TarInfo(name=mname)
+            mi.size = len(data)
+            tf.addfile(mi, io.BytesIO(data))
+    doc_att = analyze_session(att_tar)
+    assert doc_att["usage"]["totals"]["total_tokens"] == 4500
+
+    # 5. Rotated TAR in TarGzCodec's real alphabetical order (events.1.jsonl before events.jsonl)
+    #    routes straight to single-pass staging without opening events.1.jsonl twice!
+    rot_stage = tmp_path / "_rot_stage"
+    rdir = rot_stage / "sess-rot-real"
+    rdir.mkdir(parents=True)
+    evs_r = _sample_events("sess-rot-real")
+    _write_jsonl(rdir / "events.1.jsonl", evs_r[:2])
+    _write_jsonl(
+        rdir / "events.jsonl",
+        [{"type": "session.journal_link", "data": {"previousFile": "events.1.jsonl"}}, *evs_r[2:]],
+    )
+    (rdir / "workspace.yaml").write_text("id: sess-rot-real\n", encoding="utf-8")
+    (rdir / "origin.json").write_text('{"machine": "host-rr"}', encoding="utf-8")
+    rr_arc = tmp_path / "rr_arc"
+    sessions.archive_session(rdir, rr_arc, codec="targz")
+    full_stages = 0
+    tz_codec = sessions.get_codec("targz")
+    orig_st = tz_codec.stage_members_bounded
+
+    def _cnt_st(*args: Any, **kwargs: Any) -> Any:
+        nonlocal full_stages
+        full_stages += 1
+        return orig_st(*args, **kwargs)
+
+    monkeypatch.setattr(tz_codec, "stage_members_bounded", _cnt_st)
+    doc_rr = analyze_session(rr_arc / "sess-rot-real.tar.gz")
+    assert full_stages == 1
+    assert doc_rr["provenance"]["journal_segments"] == 2
+    assert doc_rr["usage"]["totals"]["total_tokens"] == 4500
+
+    # 6. Custom ReadOnlyCodec (no stage_members_bounded / read_member_bounded) stays readable!
+    class _MemReadOnlyCodec(sessions.Codec):
+        name = "memro"
+        suffix = ".memro"
+
+        def read_member(self, archive: Path, member: str) -> bytes | None:
+            return ev_full if member == "events.jsonl" else None
+
+        def extract_all(self, archive: Path, dest_dir: Path) -> None:
+            pass
+
+        def list_members(self, archive: Path) -> list[str]:
+            return ["events.jsonl"]
+
+    sessions.CODECS["memro"] = _MemReadOnlyCodec()
+    try:
+        ro_file = tmp_path / "sess-ro.memro"
+        ro_file.write_bytes(b"stub")
+        doc_ro = analyze_session(ro_file)
+        assert doc_ro["usage"]["totals"]["total_tokens"] == 4500
+    finally:
+        sessions.CODECS.pop("memro", None)
+
+    # 7. Audit: worktree-state live overlap refused, empty ".zip" rejected, unreadable sibling
+    #    reports same_store_format_overlap_unverified, and ZIP audit opens each member ONCE!
+    ec_corpus = tmp_path / "ec_corpus"
+    ec_ss = ec_corpus / "host-ec" / "session-state"
+    ec_arc = ec_corpus / "host-ec" / "archived"
+    s_wt = _make_live_session(ec_ss, "sess-wt", _sample_events("sess-wt"), age_hours=72)
+    sessions.archive_session(s_wt, ec_arc, codec="zip")
+    # Inject worktree-state marker into live copy AND re-archive so bytes match identically
+    wt_dir = s_wt / "worktree-state"
+    wt_dir.mkdir()
+    (wt_dir / WORKTREE_STATE_MARKER).write_text('{"schema_version": 1}\n', encoding="utf-8")
+    _set_tree_age(s_wt, age_hours=72)
+    sessions.get_codec("zip").archive_dir(s_wt, ec_arc / "sess-wt.zip")
+    _set_tree_age(ec_arc / "sess-wt.zip", age_hours=72)
+    _set_tree_age(ec_arc / "sess-wt.workspace.yaml", age_hours=72)
+
+    # Empty session ID ".zip"
+    (ec_arc / ".zip").write_bytes((ec_arc / "sess-wt.zip").read_bytes())
+
+    # Readable TAR + corrupt ZIP for same ID -> unverified overlap
+    s_uv = _make_live_session(sr_stage, "sess-uv", _sample_events("sess-uv"), age_hours=72)
+    sessions.archive_session(s_uv, ec_arc, codec="targz")
+    (ec_arc / "sess-uv.zip").write_bytes(b"corrupt")
+
+    # Count ZipFile.open calls during audit of sess-wt.zip (1 open per member, zero reopens!)
+    member_opens = 0
+    orig_zf_open = zipfile.ZipFile.open
+
+    def _cnt_zf_open(self: zipfile.ZipFile, *args: Any, **kwargs: Any) -> Any:
+        nonlocal member_opens
+        member_opens += 1
+        return orig_zf_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", _cnt_zf_open)
+    ec_res = audit_corpus(ec_corpus, source_filter="host-ec", writers_quiesced=True)
+    by_k = {(f["kind"], f["session_id"]): f for f in ec_res["findings"]}
+    assert by_k[("live_archive_overlap_identical", "sess-wt")]["action"] is None
+    assert (
+        by_k[("live_archive_overlap_identical", "sess-wt")]["settle_reason"]
+        == "worktree_state_protected"
+    )
+    assert ("archive_read_error", "") in by_k
+    assert ("same_store_format_overlap_unverified", "sess-uv") in by_k
+    uv_arcs = by_k[("same_store_format_overlap_unverified", "sess-uv")]["details"]["archives"]
+    assert set(uv_arcs) == {"sess-uv.tar.gz", "sess-uv.zip"}
+    # sess-wt.zip has 3 files (events.jsonl, workspace.yaml, worktree-state marker) -> 3 opens!
+    assert member_opens == 3

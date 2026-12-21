@@ -335,6 +335,7 @@ def _read_prefix_status(
     *,
     capture_pending: bool = False,
     full_checkpoint_filter: bool = False,
+    stop_on_valid_link: bool = False,
     max_line_chars: int | None = None,
     max_replay_line_chars: int | None = None,
 ) -> tuple[str | None, str | None, bool, int, bool, bool, list[str]]:
@@ -399,6 +400,8 @@ def _read_prefix_status(
     if isinstance(raw_prev, str) and segment_number(raw_prev) is not None:
         valid_prev = raw_prev
         invalid_prev = None
+        if stop_on_valid_link:
+            return valid_prev, None, True, count, saw_oversized, False, []
     else:
         # Fixed content-free diagnostic: never copy raw/arbitrary previousFile values,
         # and still skip the malformed link plus its contiguous checkpoint copies.

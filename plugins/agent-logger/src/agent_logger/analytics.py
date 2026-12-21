@@ -890,16 +890,15 @@ def _analyze_prepared_session(
     exported_summary = redact(raw_summary) if (include_summaries and raw_summary) else None
     chain_status = prepared.chain_status_sink[-1] if prepared.chain_status_sink else None
     provenance = build_session_provenance(
-        ref,
-        accounting_source=accounting_source,
-        source_layout=source_layout,
-        venue_kind=venue_kind,
-        chain_status=chain_status,
-        wrapper_prefix=prepared.wrapper_prefix,
+        ref, accounting_source=accounting_source, source_layout=source_layout,
+        venue_kind=venue_kind, chain_status=chain_status, wrapper_prefix=prepared.wrapper_prefix,
     )
     journal_capped = bool(
-        chain_status is not None
-        and (chain_status.limit_exceeded or chain_status.prefix_unclassified)
+        chain_status and (chain_status.limit_exceeded or chain_status.prefix_unclassified)
+    )
+    journal_broken = bool(
+        chain_status
+        and (chain_status.missing_predecessor or chain_status.invalid_predecessor)
     )
 
     return {
@@ -925,11 +924,8 @@ def _analyze_prepared_session(
         "event_count": event_count,
         "limits": {
             "complete": not (
-                dedup_capped
-                or duration_samples_capped
-                or footprint_samples_capped
-                or journal_capped
-                or parse_errors > 0
+                dedup_capped or duration_samples_capped or footprint_samples_capped
+                or journal_capped or journal_broken or parse_errors > 0
             ),
             "parse_errors": parse_errors,
             "dedup_capped": dedup_capped,

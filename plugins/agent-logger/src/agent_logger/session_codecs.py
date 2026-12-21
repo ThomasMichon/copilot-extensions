@@ -203,13 +203,18 @@ def _check_tar_trailer(tar: tarfile.TarFile) -> None:
 
 
 def _check_member_limit(
-    name: str, size: int, member_limits: Callable[[str], int | None] | None
-) -> None:
+    name: str, size: int, member_limits: Callable[[str], int | None] | None,
+    on_oversized: Callable[[str, int, int], None] | None = None,
+) -> bool:
     mlimit = member_limits(name) if member_limits is not None else None
     if mlimit is not None and size > mlimit:
+        if on_oversized is not None:
+            on_oversized(name, size, mlimit)
+            return True
         raise ValueError(
             f"session archive member {name!r} exceeds byte budget ({size} > {mlimit})"
         )
+    return False
 
 
 def _validate_read_limit(max_bytes: int) -> None:
@@ -318,6 +323,7 @@ class Codec(ABC):
     def stage_members_bounded(
         self, archive: Path, dest_dir: Path, mapper: Callable[[str], str | None],
         *, max_bytes: int, member_limits: Callable[[str], int | None] | None = None,
+        on_oversized: Callable[[str, int, int], None] | None = None,
     ) -> tuple[list[str], dict[str, Path]]:
         """Validate *archive* and stream mapped members to *dest_dir* in one pass."""
         raise ValueError(f"codec {self.name!r} does not support bounded member staging")
@@ -531,13 +537,14 @@ class TarGzCodec(Codec):
     def stage_members_bounded(
         self, archive: Path, dest_dir: Path, mapper: Callable[[str], str | None],
         *, max_bytes: int, member_limits: Callable[[str], int | None] | None = None,
+        on_oversized: Callable[[str, int, int], None] | None = None,
     ) -> tuple[list[str], dict[str, Path]]:
         """Validate the whole bounded TAR stream once and stream mapped members to disk."""
         _validate_read_limit(max_bytes)
         staged: dict[str, Path] = {}
         digests, _ = self._scan_members(
             archive, max_bytes=max_bytes, stage_dir=dest_dir, stage_mapper=mapper,
-            staged=staged, member_limits=member_limits,
+            staged=staged, member_limits=member_limits, on_oversized=on_oversized,
         )
         return list(digests), staged
 
@@ -547,6 +554,7 @@ class TarGzCodec(Codec):
         stage_mapper: Callable[[str], str | None] | None = None,
         staged: dict[str, Path] | None = None,
         member_limits: Callable[[str], int | None] | None = None,
+        on_oversized: Callable[[str, int, int], None] | None = None,
     ) -> tuple[dict[str, ArchiveMemberDigest], dict[str, bytes]]:
         result: dict[str, ArchiveMemberDigest] = {}
         names: set[str] = set()
@@ -564,8 +572,10 @@ class TarGzCodec(Codec):
                 if mapped_rel is not None:
                     mapped_rel = _validate_member_name(mapped_rel)
                 if keep or mapped_rel is not None:
-                    _check_member_limit(name, info.size, member_limits)
-                    if info.size > max_bytes - selected_total:
+                    if _check_member_limit(name, info.size, member_limits, on_oversized):
+                        keep = False
+                        mapped_rel = None
+                    elif info.size > max_bytes - selected_total:
                         raise ValueError("session archive member exceeds its requested byte limit")
                 source = tar.extractfile(info)
                 if source is None:
@@ -906,6 +916,7 @@ class ZipCodec(Codec):
     def stage_members_bounded(
         self, archive: Path, dest_dir: Path, mapper: Callable[[str], str | None],
         *, max_bytes: int, member_limits: Callable[[str], int | None] | None = None,
+        on_oversized: Callable[[str, int, int], None] | None = None,
     ) -> tuple[list[str], dict[str, Path]]:
         """Validate ZIP central directory once and stream mapped members to disk."""
         _validate_read_limit(max_bytes)
@@ -917,7 +928,8 @@ class ZipCodec(Codec):
                 mapped = mapper(name)
                 if mapped is None:
                     continue
-                _check_member_limit(name, info.file_size, member_limits)
+                if _check_member_limit(name, info.file_size, member_limits, on_oversized):
+                    continue
                 rel = _validate_member_name(mapped)
                 selected_bytes += info.file_size
                 if selected_bytes > max_bytes:

@@ -22,7 +22,7 @@ from agent_logger.analytics_aggregate import (
     aggregate_tools,
     slice_session_for_window,
 )
-from agent_logger.analytics_io import detect_archive_wrapper_prefix
+from agent_logger.analytics_archive_io import select_archive_refs_wrapper_aware
 from agent_logger.analytics_pricing import (
     RateCard,
     parse_iso_timestamp,
@@ -248,13 +248,7 @@ def _iter_source_sessions_analytics(
     pair_cache: dict[str, str] | None = None,
     pair_cache_dirty: list[bool] | None = None,
 ) -> list[sessions.SessionRef]:
-    """Discover sessions for analytics with opt-in wrapper-aware archive matching.
-
-    Reuses ``ArchiveSource`` store and entry validation so linked stores,
-    dangling archive links, and non-regular entries fail closed identically to
-    :meth:`ArchiveSource.iter_sessions`. Caches archive-pair agreement keyed by
-    full file identity ``(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)``.
-    """
+    """Discover sessions for analytics with opt-in wrapper-aware archive matching."""
     source.validate()
     live_root = _optional_directory(source.path / "session-state")
     archived_root = _optional_directory(source.path / "archived")
@@ -274,58 +268,18 @@ def _iter_source_sessions_analytics(
             refs.append(ref)
 
     if archived_root is not None:
-        by_id: dict[str, list[sessions.SessionRef]] = defaultdict(list)
-        for entry in sorted(archived_root.iterdir(), key=lambda p: p.name):
-            stem = sessions.archive_stem(entry)
-            if stem is None or stem in seen:
-                continue
-            by_id[stem].append(
-                sessions.SessionRef(id=stem, kind="archive", path=entry, store=archived_root)
+        refs.extend(
+            select_archive_refs_wrapper_aware(
+                archived_root,
+                seen,
+                source_key=source.key,
+                pair_stamp=_archive_pair_stamp,
+                validate_source=source.validate,
+                validate_ref_fn=validate_session_ref,
+                pair_cache=pair_cache,
+                pair_cache_dirty=pair_cache_dirty,
             )
-        for sid, cand_refs in sorted(by_id.items()):
-            source.validate()
-            for ref in cand_refs:
-                validate_session_ref(ref)
-            if len(cand_refs) == 1:
-                refs.append(cand_refs[0])
-                continue
-            pair_key = f"pair::{source.key}::{sid}"
-            pair_sig = _archive_pair_stamp(cand_refs)
-            if pair_cache is not None and pair_sig is not None:
-                cached_choice = pair_cache.get(pair_key)
-                if cached_choice and cached_choice.startswith(f"{pair_sig}::"):
-                    chosen_name = cached_choice[len(pair_sig) + 2 :]
-                    matched = next((r for r in cand_refs if r.path.name == chosen_name), None)
-                    if matched is not None:
-                        refs.append(matched)
-                        continue
-            expected: dict[str, Any] | None = None
-            canonical_choice: sessions.SessionRef | None = None
-            for ref in cand_refs:
-                raw_digests = sessions.codec_for_archive(ref.path).member_digests(ref.path)
-                wrap = detect_archive_wrapper_prefix(raw_digests.keys(), sid)
-                logical = (
-                    {k[len(wrap) :]: v for k, v in raw_digests.items() if k.startswith(wrap)}
-                    if wrap
-                    else raw_digests
-                )
-                if sessions.EVENTS_MEMBER not in logical:
-                    raise ValueError(f"session archive lacks {sessions.EVENTS_MEMBER}: {ref.path}")
-                if not wrap and canonical_choice is None:
-                    canonical_choice = ref
-                if expected is None:
-                    expected = logical
-                elif logical != expected:
-                    raise ValueError(
-                        "divergent session archive representations: "
-                        f"{cand_refs[0].path} and {ref.path}"
-                    )
-            chosen = canonical_choice or cand_refs[0]
-            if pair_cache is not None and pair_sig is not None:
-                pair_cache[pair_key] = f"{pair_sig}::{chosen.path.name}"
-                if pair_cache_dirty is not None:
-                    pair_cache_dirty.append(True)
-            refs.append(chosen)
+        )
     return refs
 
 
@@ -390,15 +344,19 @@ def _discover_sources(
             else sroot
         )
         archived_dir = sroot / "archived" if (sroot / "archived").is_dir() else None
-        refs = _filter_refs(
-            list(
-                sessions.iter_session_refs(
-                    live_dir,
-                    *((archived_dir,) if archived_dir is not None else ()),
+        state_refs: list[sessions.SessionRef] = list(sessions.iter_session_refs(live_dir))
+        if archived_dir is not None:
+            state_refs.extend(
+                select_archive_refs_wrapper_aware(
+                    archived_dir,
+                    {r.id for r in state_refs},
+                    source_key=label,
+                    pair_stamp=_archive_pair_stamp,
+                    pair_cache=pair_cache,
+                    pair_cache_dirty=pair_cache_dirty,
                 )
             )
-        )
-        discovered.append((label, "state-root", "machine", refs))
+        discovered.append((label, "state-root", "machine", _filter_refs(state_refs)))
         return discovered, errors
 
     raise ValueError("either corpus_root or state_root must be provided")

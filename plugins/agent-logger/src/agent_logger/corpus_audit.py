@@ -34,6 +34,10 @@ from agent_logger.journal_chain import (
 from agent_logger.session_codecs import ArchiveMemberDigest
 from agent_logger.source_roots import ArchiveSource, SourceLayoutError, iter_archive_sources
 from agent_logger.sync.provenance import existing_real_directory, is_link_or_reparse
+from agent_logger.sync.worktree_state_preservation import (
+    WorktreeStatePreservationError,
+    require_disposable_tree,
+)
 
 CORPUS_AUDIT_SCHEMA = "agent-logger.corpus-audit"
 CORPUS_SCHEMA_VERSION = 1
@@ -499,6 +503,7 @@ def _audit_source(
 
         for arc_path in arc_paths:
             try:
+                sessions._validate_session_id(sid)
                 codec = sessions.codec_for_archive(arc_path)
                 digests, wrap_prefix, chain = audit_archive_single_pass(arc_path, sid)
                 if wrap_prefix:
@@ -589,19 +594,24 @@ def _audit_source(
                 },
             })
 
-        if len(ordered_logical) > 1:
-            same = all(d == ordered_logical[0][1] for _, d in ordered_logical[1:])
+        if len(arc_paths) > 1:
+            divergent = len(ordered_logical) > 1 and any(
+                d != ordered_logical[0][1] for _, d in ordered_logical[1:]
+            )
+            overlap_kind = (
+                "same_store_format_overlap_divergent"
+                if divergent
+                else "same_store_format_overlap_unverified"
+                if read_errors > 0 or len(ordered_logical) < len(arc_paths)
+                else "same_store_format_overlap_identical"
+            )
             findings.append({
-                "kind": (
-                    "same_store_format_overlap_identical"
-                    if same
-                    else "same_store_format_overlap_divergent"
-                ),
+                "kind": overlap_kind,
                 "source_key": source.key,
                 "session_id": sid,
                 "path": str(archived_root),
                 "action": None,
-                "details": {"archives": [p.name for p, _ in ordered_logical]},
+                "details": {"archives": [p.name for p in arc_paths]},
             })
 
         # Report missing sidecars across any readable archive, but offer repair
@@ -736,6 +746,28 @@ def _audit_source(
                         },
                     })
                 else:
+                    try:
+                        require_disposable_tree(live_dir)
+                        disposable_live = True
+                    except (WorktreeStatePreservationError, OSError, ValueError):
+                        disposable_live = False
+                    if not disposable_live:
+                        findings.append({
+                            "kind": "live_archive_overlap_identical",
+                            "source_key": source.key,
+                            "session_id": sid,
+                            "path": str(live_dir),
+                            "action": None,
+                            "settled": False,
+                            "settle_reason": "worktree_state_protected",
+                            "details": {
+                                "archive_path": str(primary_arc),
+                                "verified_archive_count": len(ordered_logical),
+                                "live_file_count": live_file_count,
+                                "lock_files": locks,
+                            },
+                        })
+                        continue
                     cutoff_ns = now_ns - min_settle_ns
                     arcs_settled = len(arc_stamps_map) == len(arc_paths) and all(
                         st[3] <= cutoff_ns for st in arc_stamps_map.values()

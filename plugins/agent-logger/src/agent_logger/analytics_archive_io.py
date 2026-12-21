@@ -5,10 +5,11 @@ from __future__ import annotations
 import hashlib
 import io
 import zipfile
-from collections.abc import Iterable, Iterator
+from collections import defaultdict
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import BinaryIO
+from typing import IO, Any, BinaryIO
 
 from agent_logger import sessions
 from agent_logger.journal_chain import (
@@ -17,7 +18,6 @@ from agent_logger.journal_chain import (
     OpenSegment,
     StreamingPrefixProbe,
     chain_status_from_prefixes,
-    inspect_journal_chain,
     segment_number,
 )
 from agent_logger.session_codecs import (
@@ -120,9 +120,20 @@ def open_tar_member_bounded(
     member: str,
     *,
     abandon_signal: list[bool] | None = None,
+    stop_on_rotated: list[bool] | None = None,
     capture_meta: dict[str, bytes | None] | None = None,
+    capture_errors: dict[str, str] | None = None,
 ) -> Iterator[BinaryIO | None]:
-    """Stream *member* lazily while enforcing the codec's full TAR budgets and checks."""
+    """Stream *member* lazily while enforcing the codec's full TAR budgets and checks.
+
+    If *stop_on_rotated* is provided and a top-level rotated segment header
+    (``events.<n>.jsonl``) is seen before *member*, appends ``True`` and exits
+    immediately so callers can switch straight to single-pass staging without
+    decompressing predecessor segments twice. If a captured metadata member
+    exceeds its byte budget and *capture_errors* is provided, records the error
+    without buffering so fallback-only members (like ``usage-evidence.json``)
+    fail only when fallback accounting actually needs them.
+    """
     target = _validate_member_name(member)
     names: set[str] = set()
     total = 0
@@ -132,6 +143,15 @@ def open_tar_member_bounded(
             name = _validate_tar_entry(info, names, total)
             if name is None:
                 continue
+            if (
+                stop_on_rotated is not None
+                and not yielded
+                and "/" not in name
+                and segment_number(name) is not None
+            ):
+                stop_on_rotated.append(True)
+                yield None
+                return
             if name == target:
                 source = tar.extractfile(info)
                 if source is None:
@@ -151,10 +171,19 @@ def open_tar_member_bounded(
             if capture_meta is not None and name in capture_meta:
                 mlimit = META_MEMBER_LIMITS.get(name, MAX_USAGE_EVIDENCE_BYTES)
                 if info.size > mlimit:
-                    raise ValueError(
+                    msg = (
                         f"session archive member {name!r} exceeds byte budget "
                         f"({info.size} > {mlimit})"
                     )
+                    if capture_errors is None:
+                        raise ValueError(msg)
+                    capture_errors[name] = msg
+                    with source:
+                        copied = _copy_and_digest(source, None, info.size, digest=False)
+                    if copied.size != info.size:
+                        raise ValueError(f"truncated session archive member: {info.name!r}")
+                    total += copied.size
+                    continue
                 buf = io.BytesIO()
                 with source:
                     copied = _copy_and_digest(source, buf, info.size, digest=False)
@@ -174,33 +203,72 @@ def open_tar_member_bounded(
         yield None
 
 
+def _hash_and_probe_stream(
+    source: IO[bytes], expected_size: int, label: str, probe: StreamingPrefixProbe | None
+) -> ArchiveMemberDigest:
+    hasher = hashlib.sha256()
+    size = 0
+    while chunk := source.read(min(1024 * 1024, expected_size - size + 1)):
+        size += len(chunk)
+        if size > expected_size:
+            raise ValueError("session archive member exceeds its byte budget")
+        hasher.update(chunk)
+        if probe is not None:
+            probe.feed(chunk)
+    if size != expected_size:
+        raise ValueError(f"truncated session archive member: {label!r}")
+    return ArchiveMemberDigest(size, hasher.hexdigest())
+
+
 def audit_archive_single_pass(
     archive: Path, session_id: str
 ) -> tuple[dict[str, ArchiveMemberDigest], str, JournalChainStatus]:
     """Compute member digests, wrapper prefix, and journal-chain status in ONE pass.
 
-    Zero temporary disk usage for both ZIP and TAR.GZ archives.
+    Zero temporary disk usage and one member decompression per file for both
+    ZIP and TAR.GZ archives.
     """
     codec = sessions.codec_for_archive(archive)
+    wrap_candidate = f"{session_id}/"
+
+    def _probe_for(
+        member_name: str,
+        root_prefixes: dict[str, tuple[str | None, str | None, bool, bool]],
+        wrapped_prefixes: dict[str, tuple[str | None, str | None, bool, bool]],
+    ) -> tuple[
+        StreamingPrefixProbe | None,
+        tuple[dict[str, tuple[str | None, str | None, bool, bool]], str] | None,
+    ]:
+        if "/" not in member_name and is_journal_segment_name(member_name):
+            return StreamingPrefixProbe(), (root_prefixes, member_name)
+        if member_name.startswith(wrap_candidate):
+            logical = member_name[len(wrap_candidate) :]
+            if "/" not in logical and is_journal_segment_name(logical):
+                return StreamingPrefixProbe(), (wrapped_prefixes, logical)
+        return None, None
+
     if codec.name == "zip":
         with _open_zip(archive) as zf:
             members = _zip_members(zf)
             digests: dict[str, ArchiveMemberDigest] = {}
+            root_prefixes: dict[str, tuple[str | None, str | None, bool, bool]] = {}
+            wrapped_prefixes: dict[str, tuple[str | None, str | None, bool, bool]] = {}
             for name, info in members.items():
+                probe, probe_target = _probe_for(name, root_prefixes, wrapped_prefixes)
                 with zf.open(info) as source:
-                    digest = _copy_and_digest(source, None, info.file_size)
-                if digest.size != info.file_size:
-                    raise ValueError(f"truncated session ZIP member: {info.filename!r}")
-                digests[name] = digest
+                    digests[name] = _hash_and_probe_stream(
+                        source, info.file_size, info.filename, probe
+                    )
+                if probe is not None and probe_target is not None:
+                    probe_target[0][probe_target[1]] = probe.finish()
             wrap_prefix = detect_archive_wrapper_prefix(digests.keys(), session_id)
-            chain = inspect_journal_chain(zip_segment_opener(zf, members, wrap_prefix))
+            chain = chain_status_from_prefixes(wrapped_prefixes if wrap_prefix else root_prefixes)
             return digests, wrap_prefix, chain
 
     if isinstance(codec, TarGzCodec):
-        wrap_candidate = f"{session_id}/"
         digests = {}
-        root_prefixes: dict[str, tuple[str | None, str | None, bool, bool]] = {}
-        wrapped_prefixes: dict[str, tuple[str | None, str | None, bool, bool]] = {}
+        root_prefixes = {}
+        wrapped_prefixes = {}
         names: set[str] = set()
         total = 0
         with _open_bounded_tar(archive) as tar:
@@ -208,37 +276,17 @@ def audit_archive_single_pass(
                 tname = _validate_tar_entry(tinfo, names, total)
                 if tname is None:
                     continue
-                probe: StreamingPrefixProbe | None = None
-                probe_target: (
-                    tuple[dict[str, tuple[str | None, str | None, bool, bool]], str] | None
-                ) = None
-                if "/" not in tname and is_journal_segment_name(tname):
-                    probe = StreamingPrefixProbe()
-                    probe_target = (root_prefixes, tname)
-                elif tname.startswith(wrap_candidate):
-                    logical = tname[len(wrap_candidate) :]
-                    if "/" not in logical and is_journal_segment_name(logical):
-                        probe = StreamingPrefixProbe()
-                        probe_target = (wrapped_prefixes, logical)
+                probe, probe_target = _probe_for(tname, root_prefixes, wrapped_prefixes)
                 tsource = tar.extractfile(tinfo)
                 if tsource is None:
                     raise ValueError(f"missing session archive member: {tinfo.name!r}")
                 with tsource:
-                    hasher = hashlib.sha256()
-                    size = 0
-                    while chunk := tsource.read(min(1024 * 1024, tinfo.size - size + 1)):
-                        size += len(chunk)
-                        if size > tinfo.size:
-                            raise ValueError("session archive member exceeds its byte budget")
-                        hasher.update(chunk)
-                        if probe is not None:
-                            probe.feed(chunk)
-                    if size != tinfo.size:
-                        raise ValueError(f"truncated session archive member: {tinfo.name!r}")
-                    digests[tname] = ArchiveMemberDigest(size, hasher.hexdigest())
+                    digests[tname] = _hash_and_probe_stream(
+                        tsource, tinfo.size, tinfo.name, probe
+                    )
                 if probe is not None and probe_target is not None:
                     probe_target[0][probe_target[1]] = probe.finish()
-                total += size
+                total += tinfo.size
             _check_tar_trailer(tar)
         wrap_prefix = detect_archive_wrapper_prefix(digests.keys(), session_id)
         chain = chain_status_from_prefixes(wrapped_prefixes if wrap_prefix else root_prefixes)
@@ -252,3 +300,75 @@ def audit_archive_single_pass(
         archive, session_id=session_id, wrapper_prefix=wrap_prefix
     )
     return digests, wrap_prefix, chain
+
+
+def select_archive_refs_wrapper_aware(
+    archived_root: Path,
+    seen_live_ids: set[str],
+    *,
+    source_key: str,
+    pair_stamp: Callable[[list[sessions.SessionRef]], str | None],
+    validate_source: Callable[[], None] | None = None,
+    validate_ref_fn: Callable[[sessions.SessionRef], None] | None = None,
+    pair_cache: dict[str, str] | None = None,
+    pair_cache_dirty: list[bool] | None = None,
+) -> list[sessions.SessionRef]:
+    """Select archived session refs with wrapper-aware multi-format agreement checks."""
+    refs: list[sessions.SessionRef] = []
+    by_id: dict[str, list[sessions.SessionRef]] = defaultdict(list)
+    for entry in sorted(archived_root.iterdir(), key=lambda p: p.name):
+        stem = sessions.archive_stem(entry)
+        if stem is None or stem in seen_live_ids:
+            continue
+        if validate_ref_fn is None and not entry.is_file():
+            continue
+        by_id[stem].append(
+            sessions.SessionRef(id=stem, kind="archive", path=entry, store=archived_root)
+        )
+    for sid, cand_refs in sorted(by_id.items()):
+        if validate_source is not None:
+            validate_source()
+        if validate_ref_fn is not None:
+            for ref in cand_refs:
+                validate_ref_fn(ref)
+        if len(cand_refs) == 1:
+            refs.append(cand_refs[0])
+            continue
+        pair_key = f"pair::{source_key}::{sid}"
+        pair_sig = pair_stamp(cand_refs)
+        if pair_cache is not None and pair_sig is not None:
+            cached_choice = pair_cache.get(pair_key)
+            if cached_choice and cached_choice.startswith(f"{pair_sig}::"):
+                chosen_name = cached_choice[len(pair_sig) + 2 :]
+                matched = next((r for r in cand_refs if r.path.name == chosen_name), None)
+                if matched is not None:
+                    refs.append(matched)
+                    continue
+        expected: dict[str, Any] | None = None
+        canonical_choice: sessions.SessionRef | None = None
+        for ref in cand_refs:
+            raw_digests = sessions.codec_for_archive(ref.path).member_digests(ref.path)
+            wrap = detect_archive_wrapper_prefix(raw_digests.keys(), sid)
+            logical = (
+                {k[len(wrap) :]: v for k, v in raw_digests.items() if k.startswith(wrap)}
+                if wrap
+                else raw_digests
+            )
+            if sessions.EVENTS_MEMBER not in logical:
+                raise ValueError(f"session archive lacks {sessions.EVENTS_MEMBER}: {ref.path}")
+            if not wrap and canonical_choice is None:
+                canonical_choice = ref
+            if expected is None:
+                expected = logical
+            elif logical != expected:
+                raise ValueError(
+                    "divergent session archive representations: "
+                    f"{cand_refs[0].path} and {ref.path}"
+                )
+        chosen = canonical_choice or cand_refs[0]
+        if pair_cache is not None and pair_sig is not None:
+            pair_cache[pair_key] = f"{pair_sig}::{chosen.path.name}"
+            if pair_cache_dirty is not None:
+                pair_cache_dirty.append(True)
+        refs.append(chosen)
+    return refs

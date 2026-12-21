@@ -8,6 +8,7 @@ from typing import Any
 
 from agent_logger import sessions
 from agent_logger.analytics_daily import compile_daily_analytics
+from agent_logger.analytics_io import read_workspace_and_origin_compat
 from agent_logger.analytics_pricing import load_rate_card
 from agent_logger.sync.origin import resolve_repo_opt_in
 from agent_logger.sync.timing import timed_call
@@ -40,8 +41,7 @@ def _hub_ref_admitted(ref: sessions.SessionRef, cfg: Any) -> bool:
     if not allowlist and not denylist and not require_opt_in:
         return True
 
-    ws = sessions.read_workspace(ref)
-    origin = sessions.read_origin(ref)
+    ws, origin = read_workspace_and_origin_compat(ref)
     candidates = [
         str(v).strip()
         for v in (
