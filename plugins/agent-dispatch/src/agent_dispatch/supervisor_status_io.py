@@ -331,29 +331,31 @@ class OwnerSettleTracker:
             and generation.get("pid") == holder_pid
             and status.get("runtime_version") == runtime_version
         )
+        birth: str | None = None
         if status_matches_holder:
             assert isinstance(status, dict) and isinstance(generation, dict)
             birth = get_start_token(holder_pid)
             current_owner = bool(birth) and generation.get("start_token") == birth
-            if (
-                current_owner
-                and self.owner_observed_at is None
-                and isinstance(birth, str)
-                and self._checked_status_owner != (holder_pid, birth)
-            ):
-                self._checked_status_owner = (holder_pid, birth)
-                if matches_requested_profile(
-                    status, expected_binding, expected_settings,
-                    holder_pid, lambda: read_prepared_for_pid(holder_pid),
+            if current_owner:
+                if (
+                    self.owner_observed_at is None
+                    and isinstance(birth, str)
+                    and self._checked_status_owner != (holder_pid, birth)
                 ):
-                    self.owner_observed_at = now
-                    return True, now
-            return current_owner, None
+                    self._checked_status_owner = (holder_pid, birth)
+                    if matches_requested_profile(
+                        status, expected_binding, expected_settings,
+                        holder_pid, lambda: read_prepared_for_pid(holder_pid),
+                    ):
+                        self.owner_observed_at = now
+                        return True, now
+                return True, None
         if self.owner_observed_at is not None:
             return False, None
         if holder_pid == self._checked_pre_status_pid and now < self._next_pre_status_probe:
             return False, None
-        birth = get_start_token(holder_pid)
+        if birth is None:
+            birth = get_start_token(holder_pid)
         self._checked_pre_status_pid = holder_pid
         self._next_pre_status_probe = now + self._interval_s
         if not isinstance(birth, str) or not birth:

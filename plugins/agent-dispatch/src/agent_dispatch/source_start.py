@@ -814,18 +814,13 @@ def ensure_supervisor(
         if child is not None and child.poll() is not None and not is_locked(lock):
             raise RuntimeError("selected supervisor exited before application readiness")
         status, error = read_status(runtime_status_path(scope))
-        if error is not None:
-            if error == "status-read-unavailable" and time.monotonic() < deadline:
-                time.sleep(0.1)
-                continue
+        if error is not None and error != "status-read-unavailable":
             raise RuntimeError(f"supervisor readiness observation is unavailable: {error}")
-        if not spawned and time.monotonic() >= next_discovery_check:
-            _maybe_spawn_candidate(status)
         holder_pid = read_holder_pid(lock) if is_locked(lock) else None
         current_owner, observed_at = settle_tracker.observe(
             now=time.monotonic(),
             holder_pid=holder_pid,
-            status=status,
+            status=None if error is not None else status,
             runtime_version=__version__,
             expected_binding=expected_binding,
             expected_settings=expected_settings,
@@ -834,6 +829,13 @@ def ensure_supervisor(
         )
         if observed_at is not None:
             deadline = max(deadline, observed_at + min(_SUPERVISOR_OWNER_SETTLE_GRACE_S, _SUPERVISOR_READINESS_TIMEOUT_S))
+        if error is not None:
+            if time.monotonic() < deadline:
+                time.sleep(0.1)
+                continue
+            raise RuntimeError(f"supervisor readiness observation is unavailable: {error}")
+        if not spawned and time.monotonic() >= next_discovery_check:
+            _maybe_spawn_candidate(status)
         if status is None:
             if time.monotonic() >= deadline:
                 detail = unconfirmed_readiness_detail(
