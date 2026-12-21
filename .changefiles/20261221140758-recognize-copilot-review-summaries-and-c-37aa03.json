@@ -1,0 +1,13 @@
+{
+  "comment": "Recognize Copilot review summaries and count only rounds with findings toward the review limit",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "copilot-extensions-maintainer",
+      "type": "patch"
+    }
+  ]
+}

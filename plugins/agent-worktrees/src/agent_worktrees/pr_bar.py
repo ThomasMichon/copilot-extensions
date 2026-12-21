@@ -38,14 +38,16 @@ verdict can be replayed from recorded snapshots.
 from __future__ import annotations
 
 import re
-from typing import Any
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
+from html.parser import HTMLParser
+from typing import Any
 
 from .pr_review_policy import latest_effective_reviews, outstanding_change_requests
 
 #: The login GitHub gives Copilot's pull-request reviewer.
 COPILOT_REVIEWER = "copilot-pull-request-reviewer"
+_CCR_OVERVIEW_V2 = "<!-- ccr-overview-v2 -->"
 #: Each clause's evidence is a short tail, never a dump.
 EVIDENCE_CAP = 600
 CLAUSES = ("ci_green", "review_on_head", "review_findings_zero",
@@ -160,15 +162,88 @@ def _review_on_head(snap: Snapshot, reviewer: str) -> Clause:
     return Clause("review_on_head", "met", f"{reviewer} reviewed {_short(snap.head)} at {latest.get('at')}")
 
 
+_OPEN_COUNT = re.compile(r"\b(?:(\d+)|no)\s+open\s+(?:findings?|issues?)\b", re.IGNORECASE)
+_MISSED_COUNT = re.compile(
+    r"\b(?:previously\s+missed\s*\((\d+)\)|(\d+)\s+previously\s+missed\s+(?:issues?|findings?)\b)",
+    re.IGNORECASE,
+)
+_BLOCK_TAGS = frozenset({"br", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "p"})
+
+
+def _clean_marker(text: str) -> str:
+    collapsed = " ".join(text.split())
+    return re.sub(r"[^\w)]+$", "", collapsed).strip(" \t\r\n*_")
+
+
+class _ReviewSummary(HTMLParser):
+    """Keep top-level review lines and count headings, not issue or PR descriptions."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.text: list[list[str]] = [[]]
+        self.headings: list[str] = []
+        self._depth = 0
+        self._summary: list[str] | None = None
+        self._has_summary = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "details":
+            if not self._depth:
+                self._has_summary = False
+            self._depth += 1
+        elif tag == "summary" and self._depth == 1 and not self._has_summary:
+            self._has_summary = True
+            self._summary = []
+        elif not self._depth and tag in _BLOCK_TAGS:
+            self.text[-1].append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "summary" and self._depth == 1 and self._summary is not None:
+            heading = _clean_marker(" ".join(self._summary))
+            if _OPEN_COUNT.fullmatch(heading) or _MISSED_COUNT.fullmatch(heading):
+                self.headings.append(heading)
+            self._summary = None
+        elif tag == "details" and self._depth:
+            self._depth -= 1
+            if not self._depth:
+                self._summary = None
+                self.text.append([])
+        elif not self._depth and tag in _BLOCK_TAGS:
+            self.text[-1].append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if not self._depth:
+            self.text[-1].append(data)
+        elif self._depth == 1 and self._summary is not None:
+            self._summary.append(data)
+
+
+def _finding_signals(body: str) -> tuple[set[int], set[int]]:
+    summary = _ReviewSummary()
+    summary.feed(body or "")
+    summary.close()
+    candidates = [
+        _clean_marker(line)
+        for part in summary.text
+        for line in "".join(part).splitlines()
+    ] + summary.headings
+    opened: set[int] = set()
+    missed: set[int] = set()
+    for candidate in candidates:
+        if open_match := _OPEN_COUNT.fullmatch(candidate):
+            opened.add(int(open_match.group(1) or 0))
+        elif missed_match := _MISSED_COUNT.fullmatch(candidate):
+            missed.add(int(missed_match.group(1) or missed_match.group(2)))
+    return opened, missed
+
+
 def finding_counts(body: str) -> tuple[int, int] | None:
     """``(open, previously_missed)`` from a Copilot review summary, or ``None``
-    when the body doesn't state its open findings."""
-    text = re.sub(r"<[^>]+>", " ", body or "")
-    found = re.search(r"(\d+)\s+open\s+findings?", text, re.IGNORECASE)
-    if not found:
+    when the open count is absent or the findings signals conflict."""
+    opened, missed = _finding_signals(body)
+    if len(opened) != 1 or len(missed) > 1:
         return None
-    missed = re.search(r"previously\s+missed\s*\((\d+)\)", text, re.IGNORECASE)
-    return int(found.group(1)), int(missed.group(1)) if missed else 0
+    return next(iter(opened)), next(iter(missed), 0)
 
 
 def _findings(snap: Snapshot, reviewer: str) -> Clause:
@@ -181,10 +256,9 @@ def _findings(snap: Snapshot, reviewer: str) -> Clause:
     counts = finding_counts(latest.get("body", ""))
     if counts is None:
         return Clause("review_findings_zero", "unknown",
-                      f"{reviewer}'s review of {_short(snap.head)} states no open-finding count")
+                      f"{reviewer}'s review of {_short(snap.head)} has missing or conflicting finding counts")
     open_count, missed = counts
-    reviewer_open = sum(1 for t in snap.threads
-                        if _open(t) and (t.get("author") or "").lower() == reviewer.lower())
+    reviewer_open = _reviewer_open(snap, reviewer)
     if open_count != reviewer_open:
         return Clause("review_findings_zero", "unknown",
                       f"the summary reports {open_count} open findings but {reviewer_open} "
@@ -245,6 +319,10 @@ def _open(thread: dict[str, Any]) -> bool:
     """Still open: neither resolved nor outdated (outdated is terminal in the shared
     thread contract, ``pr_contract.CommentThread``)."""
     return not thread.get("resolved") and not thread.get("outdated")
+
+
+def _reviewer_open(snap: Snapshot, reviewer: str) -> int:
+    return sum(1 for t in snap.threads if _open(t) and (t.get("author") or "").lower() == reviewer.lower())
 
 
 def _outstanding_change_requests(snap: Snapshot) -> list[str]:

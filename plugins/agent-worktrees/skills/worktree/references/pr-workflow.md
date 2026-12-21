@@ -1371,7 +1371,7 @@ Act on its exit code:
   carries neither severity nor whether a finding was already dismissed. On
   `done` there is nothing left to fix, so check `pr bar` and merge when it is
   met.
-- **20** (`plateau`) or **21** (`round_cap`) -- **stop starting rounds.** The
+- **20** (`plateau`) -- **stop starting rounds.** The
   loop isn't converging; another round won't fix that. Look for the
   lower-level cause the findings share, or bring in a person. If this work
   runs as an agent-dispatch task, post a steer card on it rather than asking
@@ -1389,11 +1389,16 @@ Act on its exit code:
   round) and the remaining findings. Resume only on the operator's answer.
   The answer steers the review loop only: it never waives the repo's merge
   gates (its verdict rules, required approvals, `pr bar`).
+- **21** (`round_cap`) -- **split or narrow the PR.** Land the converged part
+  after it passes the merge gates, and move the remainder to a follow-up PR.
+  Only rounds with open or previously missed findings count toward the cap.
+  Clean reviews and CI-only re-reviews without findings do not count.
 - **12** (`unknown`) -- never permission to continue, and never a stop. Read
   its `reason`: a read that moved under it (the head moved, the PR changed)
-  is transient, so re-run once. Anything else (the reviews couldn't be read,
-  a provider without this read, the same `unknown` again) is not going to
-  clear by retrying: stop and escalate as for a plateau, with the reason.
+  is transient, so re-run once. If the reviewer's finding counts could not
+  be parsed, inspect the review and its threads; do not count it as clean or
+  as a round with findings. If the result stays unknown, escalate as for a
+  plateau, with the reason.
 
 `--max-rounds` and `--plateau-passes` override the defaults (6 and 3) when the
 operator sets a different budget for this PR.
