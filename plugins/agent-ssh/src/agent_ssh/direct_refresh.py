@@ -58,7 +58,7 @@ def prepare(registry_path: Path, config_d: Path | None, ssh_config: Path | None)
     if source.is_relative_to(include_dir):
         raise ValueError("The direct registry must be outside the OpenSSH Include directory")
     registry_bytes = _read_source(source)
-    registry = ssh_profile.decode_source(registry_bytes.decode("utf-8"), source)
+    registry = fragment_registry._decode_mapping(registry_bytes.decode("utf-8-sig"), source)
     if (
         registry.get("transport") != "direct"
         or registry.get("topology", "per-machine") != "per-machine"
@@ -68,7 +68,7 @@ def prepare(registry_path: Path, config_d: Path | None, ssh_config: Path | None)
         raise ValueError("A recipe-less per-machine direct registry is required")
     module_path, _ = ssh_profile.resolve_module_arg(MODULE)
     module_bytes = _read_source(module_path)
-    module = ssh_profile.decode_source(module_bytes.decode("utf-8"), module_path)
+    module = fragment_registry._decode_mapping(module_bytes.decode("utf-8-sig"), module_path)
     if module.get("proxy_command"):
         raise ValueError("The built-in direct module must not define a proxy recipe")
     ssh_profile.validate_profile_inputs(registry, module, require_transport_match=True)

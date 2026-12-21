@@ -11,7 +11,7 @@ import pytest
 from agent_procutil import no_window_kwargs
 
 from agent_ssh import __main__ as cli
-from agent_ssh import direct_refresh, mesh_refresh, ssh_profile
+from agent_ssh import direct_refresh, fragment_registry, mesh_refresh, ssh_profile
 from agent_ssh.file_lock import exclusive_file_lock
 
 RECORDS: list[dict[str, Any]] = [
@@ -77,6 +77,7 @@ def test_direct_publish_and_reconcile_are_idempotent(paths: Paths, capsys: pytes
     source, config, config_d = paths
     config_d.mkdir(parents=True)
     _adopt_include(config, config_d, "\nHost personal\n    User owner\n")
+    source.write_bytes(b"\xef\xbb\xbf" + source.read_bytes())
     trust = config.parent / "known_hosts"
     trust.write_text("unchanged\n", encoding="utf-8")
     unrelated = config_d / "40-private.conf"
@@ -92,6 +93,9 @@ def test_direct_publish_and_reconcile_are_idempotent(paths: Paths, capsys: pytes
     assert fragment.name == "50-agent-ssh-direct.conf"
     original_fragment = fragment.read_bytes()
     assert b'"module":"builtin:direct"' in original_fragment
+    assert fragment_registry.scan_fragment_registry(config_d).entries[str(fragment.resolve())].aliases == (
+        "desk-native", "desk-guest",
+    )
 
     for row in RECORDS:
         effective = subprocess.run(
@@ -159,6 +163,35 @@ def test_existing_root_without_global_managed_include_is_not_rewritten(
     assert "Adopt the global managed Include separately" in capsys.readouterr().err
     assert config.read_bytes() == existing
     assert not config_d.exists()
+
+
+def test_yaml_disguised_as_json_cannot_replace_a_fragment(
+    paths: Paths, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    source, config, config_d = paths
+    _adopt_include(config, config_d)
+    config_d.mkdir()
+    fragment = config_d / "50-agent-ssh-direct.conf"
+    prior = ssh_profile.render_fragment(
+        json.loads(source.read_text()), {"module": "direct"},
+        registry_path=source.resolve(), module_path="builtin:direct",
+    )
+    fragment.write_text(prior, encoding="utf-8")
+    source.write_text(
+        "transport: direct\nmachines:\n"
+        " - {name: desk-native, hostname: changed.example.test, port: 2200}\n"
+        " - {name: desk-guest, hostname: desk.example.test, port: 22}\n",
+        encoding="utf-8",
+    )
+
+    def forbid_syntax_check(_path: Path, _aliases: tuple[str, ...]) -> None:
+        pytest.fail("invalid JSON must fail before publication")
+
+    monkeypatch.setattr(ssh_profile, "openssh_syntax_error", forbid_syntax_check)
+    for apply in ([], ["--apply"]):
+        assert cli.main([*_args(*paths), *apply]) == 2
+        assert "cannot refresh direct client profiles" in capsys.readouterr().err
+    assert fragment.read_text(encoding="utf-8") == prior
 
 
 def test_publish_refuses_a_replaced_provider_registry(paths: Paths) -> None:

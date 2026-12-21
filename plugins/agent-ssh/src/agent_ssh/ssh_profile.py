@@ -79,19 +79,12 @@ def _ssh_dir() -> Path:
 
 
 def load_file(path: Path) -> dict[str, Any]:
-    return decode_source(path.read_text(encoding="utf-8"), path)
-
-
-def decode_source(text: str, path: Path) -> dict[str, Any]:
+    text = path.read_text(encoding="utf-8")
     try:
         import yaml
+        value = yaml.safe_load(text)
     except ModuleNotFoundError:
         value = json.loads(text)
-    else:
-        try:
-            value = yaml.safe_load(text)
-        except yaml.YAMLError as exc:
-            raise ValueError(f"Invalid SSH profile source YAML: {path}") from exc
     if not isinstance(value, dict):
         raise ValueError("Expected a mapping in profile inputs")
     return value
