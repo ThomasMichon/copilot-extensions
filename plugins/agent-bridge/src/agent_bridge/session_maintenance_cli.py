@@ -7,6 +7,16 @@ import sys
 from types import ModuleType
 from typing import Any
 
+_TRANSCRIPT_UNCONSULTED = "no transcript session id recorded; transcript not consulted"
+_PEEK_SELECTOR_HELP = (
+    "Bridge or registered live session ID (or unique ID prefix), worktree ID, "
+    "or agent name (e.g. codespace:<name>)"
+)
+
+
+class _AmbiguousPeekPrefix(SystemExit):
+    """An ambiguous selector must fail even in a multi-target usage query."""
+
 
 def _core() -> ModuleType:
     from . import __main__ as core
@@ -119,63 +129,130 @@ def _peek_iso(ts: object) -> str:
     return s[:19].replace("T", " ") if s else "-"
 
 
+def _peek_session_id(session: dict[str, Any]) -> str:
+    return str(session.get("session_id") or session.get("id") or "")
+
+
+def _peek_identity(session: dict[str, Any]) -> str:
+    return str(session.get("acp_session_id") or session.get("durable_session_id")
+               or _peek_session_id(session))
+
+
+def _peek_ids(session: dict[str, Any]) -> tuple[str, ...]:
+    return (_peek_session_id(session), str(session.get("acp_session_id") or ""),
+            str(session.get("durable_session_id") or ""))
+
+
+def _resolve_peek_session(client: Any, target: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    from .target_exec import codespace_name
+
+    def lookup(method: str, *args: str) -> Any:
+        read = getattr(client, method, None)
+        if read is None:
+            return None
+        try:
+            return read(*args)
+        except Exception:
+            return None
+
+    bridge = lookup("get_session", target)
+    live = lookup("get_live_session", target)
+    if target and bridge and target in _peek_ids(bridge):
+        # The bridge can resolve an escrow ID for a live session registered
+        # under its native ID. Check for its venue before reading any transcript.
+        identity = _peek_identity(bridge)
+        if identity != target:
+            live = lookup("get_live_session", identity)
+        if not live or _peek_identity(live) != identity:
+            live = next((s for s in lookup("list_live_sessions") or []
+                         if _peek_identity(s) == identity), None)
+        return bridge, live
+    if target and live and target in _peek_ids(live):
+        return live, live
+
+    owned = ([bridge] if bridge else []) + (lookup("list_sessions") or [])
+    registered = ([live] if live else []) + (lookup("list_live_sessions") or [])
+    live_by_id = {ident: s for s in reversed(registered) if (ident := _peek_identity(s))}
+    sessions = owned + registered
+    if target:
+        exact = next((s for s in sessions if target in _peek_ids(s)), None)
+        if exact is None:
+            exact = next((s for s in sessions if target in (s.get("agent_name"), s.get("worktree_id"))), None)
+        if exact is None:
+            name = target.removeprefix("codespace:")
+            exact = next((s for s in sessions if name and codespace_name(s) == name), None)
+        if exact is not None:
+            return exact, live_by_id.get(_peek_identity(exact))
+
+        matches: dict[str, dict[str, Any]] = {}
+        for s in sessions:
+            if any(sid.startswith(target) for sid in _peek_ids(s)):
+                matches.setdefault(_peek_identity(s), s)
+        if len(matches) == 1:
+            identity, session = next(iter(matches.items()))
+            return session, live_by_id.get(identity)
+        if matches:
+            print(f"[FAIL] ambiguous session prefix '{target}' (matches {', '.join(sorted(matches))})",
+                  file=sys.stderr)
+            raise _AmbiguousPeekPrefix(1)
+    print(f"[FAIL] no session found for '{target}' (pass a session ID, worktree ID, or agent name)",
+          file=sys.stderr)
+    sys.exit(1)
+
+
 def _peek_target(args: argparse.Namespace) -> tuple[dict[str, Any], str, str, str | None, dict[str, Any] | None]:
-    """Resolve ``args.target`` to a session and read its transcript snapshot over
-    its own transport: ``(session, session_id, agent, acp_session_id, snapshot)``, with
-    ``snapshot`` None when Copilot hasn't written a transcript yet. Exits 1 when
-    no session matches or the transport fails."""
+    """Return ``(session, session_id, agent, transcript_id, snapshot)``.
+
+    The snapshot is None only when there was no transcript ID to consult.
+    """
     from . import peek_snapshot as ps
     from . import target_exec as tx
 
-    core = _core()
-    client = core._get_client()
-    target = args.target
-
-    session = None
-    try:
-        session = client.get_session(target)
-    except Exception:
-        session = None
-    if not session:
-        try:
-            sessions = client.list_sessions()
-        except Exception:
-            sessions = []
-        cands = [s for s in sessions if s.get("agent_name") == target]
-        if not cands and not target.startswith("codespace:"):
-            alt = f"codespace:{target}"
-            cands = [s for s in sessions if s.get("agent_name") == alt]
-        session = cands[0] if cands else None
-    if not session:
-        print(f"[FAIL] no session found for '{target}' (pass a session id or agent name)", file=sys.stderr)
-        sys.exit(1)
-
-    sid = session.get("session_id") or session.get("id") or ""
+    session, live = _resolve_peek_session(_core()._get_client(), args.target)
+    sid = _peek_session_id(session)
     agent = session.get("agent_name") or ""
-    acp = session.get("acp_session_id")
-    if not acp:
-        return session, sid, agent, acp, None
+    durable = session.get("durable_session_id")
+    transcript_id = session.get("acp_session_id") or None
+    if not transcript_id:
+        if live is not None or session.get("mode") == "cli":
+            native = live if live is not None else session
+            transcript_id = durable or native.get("durable_session_id") or _peek_session_id(native) or None
+        elif durable and durable != sid:
+            transcript_id = durable
+    if not transcript_id:
+        return session, sid, agent, None, None
+
+    target = live if live is not None and live.get("venue") is not None else session
     try:
-        kind = tx.target_kind(session)
+        kind = tx.target_kind(target)
         if kind == "local":
-            snap = ps.snapshot_local(acp, tail_lines=args.tail, recent_messages=args.recent, message_chars=args.message_chars)
-        else:
-            cmd = ps.build_peek_command(acp, tail_lines=args.tail, recent_messages=args.recent, message_chars=args.message_chars)
-            out = tx.exec_bash_on_target(session, cmd, timeout=float(args.timeout))
+            snap = ps.snapshot_local(
+                transcript_id, tail_lines=args.tail, recent_messages=args.recent,
+                message_chars=args.message_chars,
+            )
+        elif kind == "codespace":
+            cmd = ps.build_peek_command(
+                transcript_id, tail_lines=args.tail, recent_messages=args.recent,
+                message_chars=args.message_chars,
+            )
+            out = tx.exec_bash_on_target(target, cmd, timeout=float(args.timeout))
             snap = ps.parse_peek_result(out)
+        else:
+            raise tx.TargetExecError(f"unsupported target transport: {kind!r}")
     except tx.TargetExecError as exc:
         print(f"[FAIL] peek transport error: {exc}", file=sys.stderr)
         sys.exit(1)
-    return session, sid, agent, acp, snap
+    return session, sid, agent, transcript_id, snap
 
 
 def _cmd_peek(args: argparse.Namespace) -> None:
     from . import peek_snapshot as ps
 
     core = _core()
-    session, sid, agent, acp, snap = _peek_target(args)
+    session, sid, agent, transcript_id, snap = _peek_target(args)
+    acp = session.get("acp_session_id") or None
     if snap is None:
-        msg = f"session {sid} ({agent}) has no acp_session_id yet -- copilot has not written a transcript"
+        msg = f"session {sid} ({agent}): {_TRANSCRIPT_UNCONSULTED}"
         if args.json:
             core._json_out({"ok": False, "reason": msg, "session_id": sid, "agent": agent})
         else:
@@ -184,11 +261,12 @@ def _cmd_peek(args: argparse.Namespace) -> None:
     verdict, reason = ps.reuse_verdict(snap, stale_after_seconds=float(args.stale_hours) * 3600)
 
     if args.json:
-        core._json_out({"session_id": sid, "agent": agent, "acp_session_id": acp, "verdict": verdict, "verdict_reason": reason, "snapshot": snap})
+        snapshot = {**snap, "acp_session_id": acp} if "acp_session_id" in snap else snap
+        core._json_out({"session_id": sid, "agent": agent, "acp_session_id": acp, "verdict": verdict, "verdict_reason": reason, "snapshot": snapshot})
         return
 
     print(f"  {sid}  ({agent})  [{session.get('status', '')}]")
-    print(f"    acp:     {acp}")
+    print(f"    acp:     {acp}" if acp else f"    transcript: {transcript_id}")
     print(f"    reuse:   {verdict.upper()} -- {reason}")
     if not snap.get("ok"):
         print(f"    (no snapshot: {snap.get('reason', '?')})")
@@ -214,10 +292,10 @@ def _cmd_presence(args: argparse.Namespace) -> None:
     """What a session is doing now, from its own transcript (see ``peek_snapshot``'s
     "Presence"): busy | awaiting_input | idle | absent | unknown."""
     core = _core()
-    _session, sid, agent, acp, snap = _peek_target(args)
+    session, sid, agent, _, snap = _peek_target(args)
     if snap is None:
         presence = {"state": "unknown", "confidence": "scanned",
-                    "reason": "copilot hasn't written a transcript yet"}
+                    "reason": _TRANSCRIPT_UNCONSULTED}
     elif not snap.get("ok"):
         presence = {"state": "unknown", "confidence": "scanned",
                     "reason": snap.get("reason", "the transcript couldn't be read")}
@@ -225,7 +303,7 @@ def _cmd_presence(args: argparse.Namespace) -> None:
         presence = snap.get("presence") or {"state": "unknown", "confidence": "scanned",
                                             "reason": "the transcript reader reported no presence"}
     if args.json:
-        core._json_out({"session_id": sid, "agent": agent, "acp_session_id": acp, "presence": presence,
+        core._json_out({"session_id": sid, "agent": agent, "acp_session_id": session.get("acp_session_id") or None, "presence": presence,
                         "observed_at": snap.get("mtime") if snap else None})
         return
     when = f" since {_peek_iso(presence.get('last_event_at'))}" if presence.get("last_event_at") else ""
@@ -257,18 +335,20 @@ def _cmd_usage(args: argparse.Namespace) -> None:
     for target in args.targets:
         args.target = target
         try:
-            _session, sid, agent, acp, snap = _peek_target(args)
+            session, sid, agent, _, snap = _peek_target(args)
+        except _AmbiguousPeekPrefix:
+            raise
         except SystemExit:  # its reason is already on stderr; the other targets still count
             rows.append({"session_id": "", "agent": target, "acp_session_id": None, "usage": {
                 "reported": False, "reason": "the session or its transcript couldn't be found or read"}})
             continue
         if snap is None:
-            usage = {"reported": False, "reason": "copilot hasn't written a transcript yet"}
+            usage = {"reported": False, "reason": _TRANSCRIPT_UNCONSULTED}
         elif not snap.get("ok"):
             usage = {"reported": False, "reason": snap.get("reason", "the transcript couldn't be read")}
         else:
             usage = snap.get("usage") or {"reported": False, "reason": "the transcript reader reported no usage"}
-        rows.append({"session_id": sid, "agent": agent, "acp_session_id": acp, "usage": usage})
+        rows.append({"session_id": sid, "agent": agent, "acp_session_id": session.get("acp_session_id") or None, "usage": usage})
     reported = [r["usage"] for r in rows if r["usage"].get("reported")]
 
     def total(key: str) -> dict[str, Any]:
@@ -390,7 +470,7 @@ def register_session_maintenance_commands(sub: argparse._SubParsersAction[Any]) 
         "peek",
         help="Copilot-free peek at a target's current session transcript (events.jsonl snapshot + reuse-worthiness) without launching ACP",
     )
-    peek_p.add_argument("target", help="Session ID or agent name (e.g. codespace:<name>)")
+    peek_p.add_argument("target", help=_PEEK_SELECTOR_HELP)
     peek_p.add_argument("--tail", type=int, default=400, help="Trailing events.jsonl lines to scan (default 400)")
     peek_p.add_argument("--recent", type=int, default=8, help="Recent user+assistant messages / tool calls to surface (default 8)")
     peek_p.add_argument("--message-chars", dest="message_chars", type=int, default=400, help="Max chars per surfaced message (default 400)")
@@ -404,7 +484,7 @@ def register_session_maintenance_commands(sub: argparse._SubParsersAction[Any]) 
         help="What a session is doing now -- busy | awaiting_input | idle | absent | unknown -- "
              "read from its own events.jsonl (never self-reported), without launching ACP",
     )
-    presence_p.add_argument("target", help="Session ID or agent name (e.g. codespace:<name>)")
+    presence_p.add_argument("target", help=_PEEK_SELECTOR_HELP)
     presence_p.add_argument("--tail", type=int, default=400, help="Trailing events.jsonl lines to scan (default 400)")
     presence_p.add_argument("--timeout", type=float, default=90.0, help="Remote read timeout seconds for a codespace target (default 90)")
     # SUPPRESS: never overwrite the top-level --json ('agent-bridge --json presence <t>').
@@ -418,7 +498,7 @@ def register_session_maintenance_commands(sub: argparse._SubParsersAction[Any]) 
              "use is session-usage)",
     )
     spend_p.add_argument("targets", nargs="+", metavar="target",
-                         help="Session IDs or agent names (e.g. codespace:<name>)")
+                         help=_PEEK_SELECTOR_HELP)
     spend_p.add_argument("--timeout", type=float, default=90.0,
                          help="Remote read timeout seconds per codespace target (default 90)")
     # SUPPRESS: never overwrite the top-level --json ('agent-bridge --json usage <t>').

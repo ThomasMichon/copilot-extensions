@@ -1,0 +1,9 @@
+{
+  "comment": "Read registered live and CLI session transcripts in peek, presence, and usage; report unanswered ask_user prompts as awaiting input (#16371).",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

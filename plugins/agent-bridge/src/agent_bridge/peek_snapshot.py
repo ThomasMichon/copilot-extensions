@@ -3,7 +3,7 @@
 The "is the most-recent head session on this target worth reusing?" primitive.
 Instead of launching ``copilot --acp`` (which can stall on the ACP resume race,
 dotfiles#1422), we read the Copilot CLI's own per-session transcript
-(``~/.copilot/session-state/<acp_session_id>/events.jsonl``) directly and distill
+(``~/.copilot/session-state/<transcript_session_id>/events.jsonl``) directly and distill
 a compact, ingestible snapshot: lifecycle/health, the recent message tail, a
 high-level tool-call summary, usage, and a coarse reuse-worthiness verdict.
 
@@ -25,15 +25,16 @@ self-reported activity. ``busy`` when the last presence-bearing event is
 ``user.message``, ``assistant.turn_start``, ``tool.execution_start``/``complete``
 or ``permission.completed`` (or is a sub-agent's ``assistant.turn_end``, carrying
 ``agentId`` on the event (or legacy ``data.agentId`` / ``data.parentToolCallId``):
-the parent turn is still taking in its result); ``awaiting_input`` while a ``permission.requested``
-is unanswered (paired by ``requestId``), or when a turn ended
+the parent turn is still taking in its result); ``awaiting_input`` while a permission
+request or a root ``ask_user`` call, ``user_input.requested``, or
+``elicitation.requested`` is unanswered, or when a turn ended
 (``assistant.turn_end``) in an interactive session; ``idle`` when a turn ended in
 an autopilot (or headless) session -- the mode is the latest of
 ``session.mode_changed``, and ``agentMode`` on ``user.message`` /
 ``permission.requested``, defaulting to interactive; ``absent`` after
 ``session.shutdown``; ``unknown`` when no such event follows the boundary, when
 no boundary is found at all (a truncated transcript) or within the newest 64 MiB
-(an older permission request or mode signal could be unread), or when the last
+(an older input request or mode signal could be unread), or when the last
 line is partial or malformed. The
 transcript is read backward in blocks to that boundary, never cut at a fixed
 tail. Every other event carries no presence signal.
@@ -68,9 +69,9 @@ DEFAULT_TAIL_LINES = 400
 DEFAULT_RECENT_MESSAGES = 8
 DEFAULT_MESSAGE_CHARS = 400
 
-# Remote stdlib driver. argv: [1]=session dir (…/session-state/<acp_session_id>),
+# Remote stdlib driver. argv: [1]=session dir (…/session-state/<transcript_session_id>),
 # [2]=tail-lines, [3]=recent-messages, [4]=message-chars. agent-bridge names the
-# CURRENT session's dir explicitly (it tracks the target's acp_session_id) -- no
+# CURRENT session's dir explicitly from its recorded transcript ID -- no
 # newest-by-mtime sweep across session-state. Emits exactly one ``RESULT_MARKER``
 # line with the snapshot. Never throws to the channel: any failure yields
 # ``{"ok": false, ...}``.
@@ -195,9 +196,11 @@ BUSY = ("user.message", "assistant.turn_start", "tool.execution_start",
         "tool.execution_complete", "permission.completed")
 SETTLED = ("assistant.turn_end",)
 BOUNDARY = ("session.start", "session.resume")
+INPUT_REQUESTED = ("user_input.requested", "elicitation.requested")
+INPUT_COMPLETED = ("user_input.completed", "elicitation.completed")
 
-RELEVANT = BUSY + SETTLED + BOUNDARY + ("session.shutdown", "permission.requested",
-                                       "session.mode_changed")
+RELEVANT = (BUSY + SETTLED + BOUNDARY + INPUT_REQUESTED + INPUT_COMPLETED
+            + ("session.shutdown", "permission.requested", "session.mode_changed"))
 
 SCAN_BLOCK = 1 << 20
 # How far back to look for the session boundary (overridable for tests).
@@ -236,7 +239,7 @@ def _events_back(ef, size, types, cap=None):
 def scan_back(ef, size):
     """Presence-relevant events from the end of the transcript back to its latest
     session boundary (newest last), read backward in blocks so a long session's
-    unanswered permission request or mode signal is never cut off by a fixed tail.
+    unanswered input request or mode signal is never cut off by a fixed tail.
     A cheap substring prefilter, then the parsed ``type`` decides -- an event name
     appearing as a payload value is not that event. Returns ``(events, complete)``;
     *complete* is True only when a boundary was found: with none (a truncated file,
@@ -301,7 +304,7 @@ def presence(evs, last_line_bad, complete=True):
                 "mode": mode, "pending_permissions": pending}
     if last_line_bad:
         return out("unknown", "the transcript's last line is partial or malformed")
-    if not complete:  # an older permission request or mode signal may be unread
+    if not complete:  # an older input request or mode signal may be unread
         return out("unknown", "no session start or resume found in the transcript (read back up "
                    "to %%d bytes)" %% SCAN_CAP)
     start = 0
@@ -310,24 +313,50 @@ def presence(evs, last_line_bad, complete=True):
             start = i
     mode = None
     pending = {}
+    pending_asks = set()
+    pending_inputs = set()
     last = None
     busy = False
     for e in evs[start:]:
-        t = e.get("type"); d = e.get("data") or {}
+        t = e.get("type")
+        d = e.get("data") if isinstance(e.get("data"), dict) else {}
+        subagent = bool(e.get("agentId") or d.get("agentId") or d.get("parentToolCallId"))
         if t == "session.mode_changed" and d.get("newMode"):
             mode = d.get("newMode")
-        elif t in ("user.message", "permission.requested") and d.get("agentMode"):
+        elif t in ("user.message", "permission.requested") + INPUT_REQUESTED and d.get("agentMode"):
             mode = d.get("agentMode")
         if t == "permission.requested":
             pending[d.get("requestId") or e.get("id")] = e
         elif t == "permission.completed":
             pending.pop(d.get("requestId"), None)
+        if not subagent:
+            call_id = d.get("toolCallId")
+            request_id = d.get("requestId")
+            if t == "tool.execution_start" and d.get("toolName") == "ask_user":
+                pending_asks.add(call_id or e.get("id"))
+            elif t == "tool.execution_complete" and call_id and call_id in pending_asks:
+                pending_asks.remove(call_id)
+                # A late answer clears the request without restarting a settled turn.
+                if not busy and last is not None and last.get("type") in SETTLED + ("session.shutdown",):
+                    continue
+            elif t in INPUT_REQUESTED:
+                pending_inputs.add(request_id or call_id or e.get("id"))
+                if last is None:
+                    busy = True
+                last = e
+            elif t in INPUT_COMPLETED:
+                if request_id:
+                    pending_inputs.discard(request_id)
+                if call_id:
+                    pending_inputs.discard(call_id)
+                # A late response must not restart a turn that has already ended.
+                if last is None or busy:
+                    last = e
+                    busy = True
         if t in BUSY or t in SETTLED or t == "session.shutdown" or t == "permission.requested":
             last = e
-            # A sub-agent's turn end (envelope ``agentId``, or a parent marker) doesn't
-            # settle the session: the parent turn is still taking in its result.
-            busy = t in BUSY or (t in SETTLED and bool(e.get("agentId") or (
-                isinstance(d, dict) and (d.get("agentId") or d.get("parentToolCallId")))))
+            # A sub-agent's turn end does not settle its parent.
+            busy = t in BUSY or (t in SETTLED and subagent)
     if last is None:
         return out("unknown", "no presence-bearing event since the session started", mode=mode)
     kind = last.get("type")
@@ -335,6 +364,8 @@ def presence(evs, last_line_bad, complete=True):
         return out("absent", "the session shut down", last, mode)
     if pending:
         return out("awaiting_input", "a permission request is unanswered", last, mode, len(pending))
+    if pending_asks or pending_inputs:
+        return out("awaiting_input", "an ask_user request is unanswered", last, mode)
     if busy:
         return out("busy", "mid-turn", last, mode)
     if mode in ("autopilot", "headless"):
@@ -370,8 +401,8 @@ def build_peek_command(
 ) -> str:
     """Bash to base64-ship + run the distiller against the CURRENT session's dir.
 
-    ``acp_session_id`` is the Copilot session id agent-bridge tracks for the
-    target (``sessions.acp_session_id``); its transcript lives at
+    ``acp_session_id`` is the Copilot transcript ID recorded for the target;
+    its transcript lives at
     ``<session_state_root>/<acp_session_id>/events.jsonl`` on the target. No
     newest-by-mtime sweep -- the caller names the current session explicitly.
 
