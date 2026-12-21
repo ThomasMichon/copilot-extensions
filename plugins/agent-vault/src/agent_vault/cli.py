@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 from agent_procutil import no_window_kwargs
 
@@ -27,7 +27,7 @@ from .cli_status import (
 )
 from .config import IS_WINDOWS as IS_WINDOWS
 from .config import SOCKET_PATH, ResolvedVault
-from .command_transport import startup_ping
+from .command_transport import CommandRoute, startup_ping
 from .credential_reads import cmd_get as cmd_get, legacy_cache_entry
 from .mutation_client import _ensure_unlocked_service as _ensure_unlocked_service, ordinary_mutation
 from .password_lifetime import register as register_password_policy
@@ -39,9 +39,6 @@ from .terminal_input import (
 from .transport_binding import MutationBinding
 from .vault_registry_cli import cmd_vault_add as cmd_vault_add, register as register_vault_registry
 from .winpipe import pipe_send
-
-if TYPE_CHECKING:
-    from .command_transport import CommandRoute
 
 _read_cache_manifest = read_cache_manifest
 
@@ -293,21 +290,36 @@ def send_command(
 
 def _startup_ping() -> dict[str, Any] | None:
     """Do not accept an unrelated legacy TCP listener as this installation."""
-    return startup_ping(send_command, rendezvous.EndpointUnavailable)
+    if not IS_WSL:
+        return startup_ping(send_command, rendezvous.EndpointUnavailable)
+    route = CommandRoute()
+    response = startup_ping(partial(send_command, _route=route), rendezvous.EndpointUnavailable)
+    if response is None:
+        return None
+    return {**response, "_host_owned_selection": route.host_owned_selection}
 
 
 def _start_service_systemd() -> bool:
     return launch.start_systemd(_startup_ping, _ready_for_work)
 
 
-def _ready_for_work(response: dict[str, Any] | None) -> bool:
-    if not response or not response.get("ok") or response.get("accepting_work", True) is not True:
+def _unverified_windows_owner(
+    response: dict[str, Any], *, host_owned_selection: bool = False,
+) -> bool:
+    if not (IS_WINDOWS or host_owned_selection or response.get("_host_owned_selection") is True):
         return False
-    if not IS_WINDOWS:
-        return True
     from .serving_context import verified_windows_owner
 
-    return verified_windows_owner(response)
+    return not verified_windows_owner(response)
+
+
+def _ready_for_work(
+    response: dict[str, Any] | None, *, host_owned_selection: bool = False,
+) -> bool:
+    return bool(
+        response and response.get("ok") and response.get("accepting_work", True) is True
+        and not _unverified_windows_owner(response, host_owned_selection=host_owned_selection)
+    )
 
 
 def _runtime_active() -> bool:
@@ -329,6 +341,10 @@ def start_service(tcp_port: int | None = None) -> bool:
     if not _runtime_active():
         return False
     context = config.resolve_context()
+    if IS_WSL:
+        discovered = _discover_endpoint(context)
+        if discovered is not None and discovered.source == "windows":
+            return _ready_for_work(_startup_ping())
     bound_port = config.daemon_bind_port(context)
     if (
         tcp_port is None and not IS_WINDOWS and context.sources.get("port") == "default"
@@ -641,11 +657,15 @@ def cmd_installer_readiness(args: Any) -> int:
         context = config.resolve_context(strict=True)
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         return emit(evaluate(None, None, [str(exc)]))
+    route = CommandRoute()
     try:
-        service = send_command({"action": "ping"}, strict_endpoint=True)
+        if IS_WSL:
+            service = send_command({"action": "ping"}, strict_endpoint=True, _route=route)
+        else:
+            service = send_command({"action": "ping"}, strict_endpoint=True)
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         return emit(evaluate(context, None, service_errors=[str(exc)]))
-    return emit(evaluate(context, service))
+    return emit(evaluate(context, service, host_owned_selection=route.host_owned_selection))
 
 
 def cmd_start(args: Any) -> int:
@@ -657,16 +677,13 @@ def cmd_start(args: Any) -> int:
         status = _vault_status_label(resp["cli"])
         print(f"Already running - PID {resp['pid']}, status={status}")
         return 0
-    if IS_WINDOWS and resp and resp.get("ok"):
-        from .serving_context import verified_windows_owner
-
-        if not verified_windows_owner(resp):
-            print(
-                "Error: the existing Windows Vault has not verified its serving context; "
-                "use the managed interactive AgentVault cutover",
-                file=sys.stderr,
-            )
-            return 1
+    if resp and resp.get("ok") and _unverified_windows_owner(resp):
+        print(
+            "Error: the existing Windows Vault has not verified its serving context; "
+            "use the managed interactive AgentVault cutover",
+            file=sys.stderr,
+        )
+        return 1
 
     if ensure_service():
         resp = _startup_ping()

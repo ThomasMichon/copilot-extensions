@@ -119,6 +119,8 @@ resident as the primary cache owner. A new, empty store is allowed. The
 existing generation and single-writer leases serialize credential work during
 replacement. `ping` reports the receiving resident's serving-context and
 primary-cache startup check; an older peer without evidence is `unverified`.
+WSL callers require the Windows serving-context check when the selected route
+comes from the Windows rendezvous, not when it comes from a local Unix resident.
 
 On startup the daemon writes a rendezvous file at `~/.agent-vault/run/endpoint.json` (`AGENT_VAULT_RUN_DIR` overrides) using `src/agent_vault/rendezvous.py`. Clients resolve in this order:
 
@@ -330,13 +332,16 @@ disables bytecode writes for an unsealed or older provider before invoking
 `agent_vault.service`. The unit's selected runtime and captured configuration
 remain explicit; no resident cache collector is added.
 
-The Windows installer registers a Scheduled Task named `AgentVault`, triggered at logon with a 15-second delay, running the resolved version-slot Python through `conhost.exe --headless ... -m agent_vault.service --foreground --persistent`.
+The Windows installer can register an `AgentVault` scheduled task, triggered at
+logon with a 15-second delay. Its stable `service.ps1` launcher resolves the
+selected version slot at each start.
 The Vault task does not inherit the machine's S4U preference. A headless
 `start` or selected-generation activation may ask the registered task to run;
-it waits for the selected, verified resident and never spawns a Vault in the
-headless logon as fallback. If there is no usable task or signed-in desktop,
-start from the user's interactive session or repair the interactive task
-through normal installation management.
+it first requires an enabled, limited interactive task whose only action runs
+this installation's launcher. It waits for the selected, verified resident
+and never spawns a Vault in the headless logon as fallback. If there is no
+usable task or signed-in desktop, start from the user's interactive session
+or repair the interactive task through normal installation management.
 
 `--no-service` / `-NoService` installs a client-only runtime. Even without
 supervision, the CLI can cold-start from an eligible serving context.

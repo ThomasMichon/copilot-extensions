@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import stat
 import subprocess
@@ -166,6 +166,67 @@ def verified_windows_owner(response: Mapping[str, object]) -> bool:
     )
 
 
+def _task_executable(command: str) -> str:
+    path = PureWindowsPath(command)
+    name = path.name.casefold()
+    if name not in {"conhost.exe", "powershell.exe", "pwsh.exe"}:
+        return ""
+    if command.casefold() == name:
+        return name
+    windows = os.environ.get("SystemRoot")
+    if windows and name in {"conhost.exe", "powershell.exe"}:
+        system = PureWindowsPath(windows) / "System32"
+        expected = (
+            system / name if name == "conhost.exe"
+            else system / "WindowsPowerShell" / "v1.0" / name
+        )
+        return name if path == expected else ""
+    programs = os.environ.get("ProgramFiles")
+    if programs and name == "pwsh.exe":
+        base = PureWindowsPath(programs) / "PowerShell"
+        if path.parent.parent == base and path.parent.name in {"7", "7-preview"}:
+            return name
+    return ""
+
+
+def _task_installation_root() -> PureWindowsPath:
+    return PureWindowsPath(config.home_dir())
+
+
+def _owned_task_action(definition: ElementTree.Element) -> bool:
+    actions = definition.findall("./{*}Actions")
+    if len(actions) != 1 or len(actions[0]) != 1:
+        return False
+    action = actions[0].find("{*}Exec")
+    if action is None or any(len(action.findall(f"{{*}}{field}")) > 1 for field in (
+        "Command", "Arguments", "WorkingDirectory",
+    )):
+        return False
+    root = _task_installation_root()
+    if not root.is_absolute() or ".." in root.parts or any(char in str(root) for char in '%"'):
+        return False
+    working_directory = action.findtext("{*}WorkingDirectory", "")
+    if working_directory and PureWindowsPath(working_directory) != root:
+        return False
+    executor = _task_executable(action.findtext("{*}Command", ""))
+    arguments = action.findtext("{*}Arguments", "")
+    if executor == "conhost.exe":
+        wrapper = re.fullmatch(r'\s*--headless\s+(?:"([^"]+)"|([^\s"]+))\s+(.+)', arguments, re.I)
+        if wrapper is None:
+            return False
+        executor = _task_executable(wrapper[1] or wrapper[2])
+        arguments = wrapper[3]
+    if executor not in {"powershell.exe", "pwsh.exe"}:
+        return False
+    launcher = re.escape(str(root / "service.ps1"))
+    operand = f'"{launcher}"'
+    if not any(char.isspace() for char in str(root)):
+        operand += f"|{launcher}"
+    # Match the installer's shell options and its sole, terminal -File argument.
+    options = r"(?:(?:-NoProfile|-NonInteractive|-NoLogo)\s+|-ExecutionPolicy\s+Bypass\s+|-WindowStyle\s+Hidden\s+)*"
+    return re.fullmatch(rf"\s*{options}-File\s+(?:{operand})\s*", arguments, re.I) is not None
+
+
 def use_interactive_task(error: ServingContextError) -> bool:
     """Request the existing owner, never grant admission to the calling logon."""
     if not config.IS_WINDOWS or error.code != "context_mismatch":
@@ -197,6 +258,11 @@ def use_interactive_task(error: ServingContextError) -> bool:
         raise ServingContextError(
             error.code, f"{error}; the AgentVault task cannot start a successor while its predecessor "
             "is running. Update the managed task or start from the interactive desktop",
+        )
+    if not _owned_task_action(definition):
+        raise ServingContextError(
+            error.code, f"{error}; the registered AgentVault task does not exclusively launch "
+            "this installation's managed service.ps1",
         )
     try:
         result = subprocess.run(

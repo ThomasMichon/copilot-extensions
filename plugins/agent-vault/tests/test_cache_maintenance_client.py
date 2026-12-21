@@ -338,6 +338,42 @@ def test_unsupported_or_failed_provider_never_uses_local_cache_or_replays(
     assert "fixture-private-diagnostic" not in output.out + output.err
 
 
+@pytest.mark.parametrize(("host_owned", "attested"), [(True, False), (True, True), (False, False)])
+def test_wsl_cache_population_verifies_the_selected_windows_owner(
+    selected: SelectedFixture, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    host_owned: bool, attested: bool,
+) -> None:
+    repository = configure(selected, monkeypatch)
+    monkeypatch.setattr(config, "IS_WINDOWS", False)
+    monkeypatch.setattr(cli, "IS_WINDOWS", False)
+    monkeypatch.setattr(cli, "IS_WSL", True)
+    endpoint = (
+        Endpoint("tcp", "127.0.0.1:10170", source="windows") if host_owned
+        else Endpoint("unix", "/fixture/vault.sock", source="local")
+    )
+    monkeypatch.setattr(cli, "_discover_endpoint", lambda *_a, **_kw: endpoint)
+    calls: list[str] = []
+
+    def send(request: dict[str, Any], *_a: object, **_kw: object) -> dict[str, Any]:
+        calls.append(request["action"])
+        if request["action"] == "ping":
+            response = qualified_ping()
+            if not attested:
+                response.pop("serving_context")
+            return response
+        return {
+            "ok": True, "contract": cache_maintenance.CONTRACT, "version": 1,
+            "owner": "selected-service", "present": True,
+        }
+
+    monkeypatch.setattr(cli, "_send_tcp" if host_owned else "_send_socket", send)
+    allowed = not host_owned or attested
+    assert cli.main(["--configuration-root", str(repository), "cache-populate"]) == (0 if allowed else 1)
+    assert calls == (["ping", "cache-maintenance", "cache-maintenance"] if allowed else ["ping"])
+    if not allowed:
+        assert cache_maintenance.FAILURE_MESSAGES["context_mismatch"] in capsys.readouterr().err
+
+
 def test_missing_records_keep_verification_exit_status_without_local_access(
     selected: SelectedFixture, monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],

@@ -88,7 +88,7 @@ def command(args: Any, entries: list[tuple[str, str]], operation: str) -> int:
         )
         serving = provider.get("serving_context") if provider else None
         protection = provider.get("cache_protection") if provider else None
-        if config.IS_WINDOWS and provider and provider.get("ok"):
+        if (config.IS_WINDOWS or route.host_owned_selection) and provider and provider.get("ok"):
             from .serving_context import verified_windows_owner
 
             if not verified_windows_owner(provider):

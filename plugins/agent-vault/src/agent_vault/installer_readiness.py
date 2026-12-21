@@ -27,6 +27,8 @@ def evaluate(
     service: Mapping[str, Any] | None,
     config_errors: Sequence[str] = (),
     service_errors: Sequence[str] = (),
+    *,
+    host_owned_selection: bool = False,
 ) -> dict[str, Any]:
     """Map strict config and the existing ping response without unlocking."""
     if config_errors or context is None:
@@ -57,7 +59,7 @@ def evaluate(
             "not admitting credential work during replacement. Runtime "
             "installation and service readiness are separate outcomes.",
         )
-    if IS_WINDOWS:
+    if IS_WINDOWS or host_owned_selection:
         from .serving_context import verified_windows_owner
 
         if not verified_windows_owner(service):

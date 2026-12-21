@@ -20,6 +20,7 @@ from agent_procutil.daemon_instances import INSTANCE_ENV, REGISTRY_ENV, TEST_CON
 
 from agent_vault import cli, config, configuration, configuration_scope, launch, service
 from agent_vault.cache import CACHE_DIR_ENV
+from agent_vault.rendezvous import Endpoint
 
 
 def _cache_args(argv: Sequence[str], root: Path) -> None:
@@ -173,6 +174,46 @@ def test_start_service_waits_for_credential_work_admission(
     assert cli.start_service(0)
     assert len(seen) == 3
     assert recorded_spawns == [["--tcp-port", "0", "--foreground", "--persistent"]]
+
+
+@pytest.mark.parametrize(("host_owned", "attested"), [(True, False), (True, True), (False, False)])
+def test_wsl_startup_and_installer_readiness_follow_selected_endpoint(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    host_owned: bool, attested: bool,
+) -> None:
+    from agent_vault import installer_readiness
+
+    monkeypatch.setattr(cli, "IS_WINDOWS", False)
+    monkeypatch.setattr(cli, "IS_WSL", True)
+    monkeypatch.setattr(installer_readiness, "IS_WINDOWS", False)
+    monkeypatch.setattr(configuration, "runtime_enabled", lambda: True)
+    monkeypatch.setattr(
+        config, "resolve_context",
+        lambda **_kw: config.ResolvedVault(None, "fixture.kdbx", "", 19999, {"port": "default"}),
+    )
+    endpoint = (
+        Endpoint("tcp", "127.0.0.1:10170", source="windows") if host_owned
+        else Endpoint("unix", "/fixture/vault.sock", source="local")
+    )
+    monkeypatch.setattr(cli, "_discover_endpoint", lambda *_a, **_kw: endpoint)
+    response = {**_startup_response(), "pid": 42, "cli": "locked", "_host_owned_selection": False}
+    if not attested:
+        response.pop("serving_context")
+
+    monkeypatch.setattr(cli, "_send_tcp" if host_owned else "_send_socket", lambda *_a, **_kw: dict(response))
+    monkeypatch.setattr(launch, "start_serialized", lambda *_a, **_kw: pytest.fail("spawned a new daemon"))
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    ready = not host_owned or attested
+    assert cli.ensure_service() is ready
+    if host_owned:
+        assert cli.start_service(0) is ready
+    assert cli.cmd_start(None) == (0 if ready else 1)
+    output = capsys.readouterr()
+    if not ready:
+        assert "has not verified its serving context" in output.err
+    assert cli.cmd_installer_readiness(None) == (0 if ready else 1)
+    report = json.loads(capsys.readouterr().out)
+    assert report["state"] == ("ready" if ready else "failed")
 
 
 def test_delayed_start_service_acquirer_rechecks_readiness_without_spawning(

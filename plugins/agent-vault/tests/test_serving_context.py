@@ -1,15 +1,34 @@
 """Every resident proves protected-cache admission before opening endpoints."""
 
 import asyncio
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import stat
 import subprocess
 import sys
 from types import SimpleNamespace
+from xml.sax.saxutils import escape
 
 import pytest
 
 from agent_vault import cache, config, launch, service, service_generation, serving_context
+
+
+TASK_ROOT = r"C:\Program Files\Vault"
+LAUNCHER = rf'-File "{TASK_ROOT}\service.ps1"'
+
+
+def _task_xml(actions: str, *, policy: str = "Parallel") -> bytes:
+    return (
+        '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">'
+        "<Principals><Principal><LogonType>InteractiveToken</LogonType>"
+        "<RunLevel>LeastPrivilege</RunLevel></Principal></Principals>"
+        f"<Settings><MultipleInstancesPolicy>{policy}</MultipleInstancesPolicy></Settings>"
+        f"<Actions>{actions}</Actions></Task>"
+    ).encode()
+
+
+def _exec(command: str, arguments: str) -> str:
+    return f"<Exec><Command>{escape(command)}</Command><Arguments>{escape(arguments)}</Arguments></Exec>"
 
 
 @pytest.fixture
@@ -65,6 +84,7 @@ def test_headless_updater_requests_successor_while_predecessor_is_running(
     monkeypatch.setattr(service_generation, "selected", lambda: True)
     monkeypatch.setattr(launch, "spawn_service", lambda *args: pytest.fail("spawned from updater"))
     monkeypatch.delenv(config.TASK_NAME_ENV, raising=False)
+    monkeypatch.setattr(serving_context, "_task_installation_root", lambda: PureWindowsPath(TASK_ROOT))
     monkeypatch.setattr(serving_context, "no_window_kwargs", lambda: {"creationflags": 0x08000000})
     health = {
         "ok": True, "pid": 2, "generation_protocol": service_generation.PROTOCOL,
@@ -86,10 +106,10 @@ def test_headless_updater_requests_successor_while_predecessor_is_running(
         if argv[1] == "/Run":
             resident = health
         return SimpleNamespace(
-            returncode=0, stdout=b"<Task><Principals><Principal>"
-            b"<LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel>"
-            b"</Principal></Principals><Settings><MultipleInstancesPolicy>Parallel"
-            b"</MultipleInstancesPolicy></Settings></Task>",
+            returncode=0,
+            stdout=_task_xml(_exec(
+                "conhost.exe", f"--headless powershell.exe -NoProfile -WindowStyle Hidden {LAUNCHER}",
+            )),
         )
 
     monkeypatch.setattr(subprocess, "run", run)
@@ -134,6 +154,30 @@ def test_headless_start_refuses_a_task_that_would_ignore_its_successor(
 
     monkeypatch.setattr(subprocess, "run", run)
     with pytest.raises(serving_context.ServingContextError, match="cannot start a successor"):
+        launch.request_interactive_owner()
+
+
+@pytest.mark.parametrize("actions", [
+    _exec("not-vault.exe", LAUNCHER),
+    _exec(r"C:\Other\powershell.exe", LAUNCHER),
+    _exec("powershell.exe", r'-File "C:\Other\service.ps1"'),
+    _exec("powershell.exe", f"{LAUNCHER} unexpected"),
+    _exec("powershell.exe", LAUNCHER) * 2,
+])
+def test_headless_start_never_runs_foreign_or_ambiguous_tasks(
+    monkeypatch: pytest.MonkeyPatch, actions: str,
+) -> None:
+    monkeypatch.setattr(config, "IS_WINDOWS", True)
+    monkeypatch.setattr(serving_context, "_task_installation_root", lambda: PureWindowsPath(TASK_ROOT))
+    monkeypatch.setattr(serving_context, "_windows_interactive", lambda: False)
+    monkeypatch.setattr(serving_context, "cache_enabled_state", lambda: True)
+
+    def run(argv: list[str], **_kwargs: object) -> SimpleNamespace:
+        assert argv[1] == "/Query"
+        return SimpleNamespace(returncode=0, stdout=_task_xml(actions))
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(serving_context.ServingContextError, match="installation's managed service.ps1"):
         launch.request_interactive_owner()
 
 
