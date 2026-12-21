@@ -17,12 +17,53 @@ from plugin_activation import ActivationReport, ActivePlugin
 
 from .pivot_actions import ManifestError, _as_argv
 from .pivot_manifest import (
+    MANAGED_SCHEMA_VERSION,
     _FILE_ATTRIBUTE_REPARSE_POINT,
     _KNOWN_LEGACY_PIVOTS,
     _MANAGED_BRIDGE_KEYS,
     _MIGRATABLE_SCHEMA_VERSIONS,
     _read_json,
 )
+
+
+def _prior_dispatch_tasks_template(
+    current_template: Mapping[str, object],
+) -> dict[str, object] | None:
+    """Reconstruct the exact canonical pre-category schema-v1 Tasks manifest."""
+    list_cmd = current_template.get("list")
+    actions = current_template.get("actions")
+    if (
+        not isinstance(list_cmd, list)
+        or len(list_cmd) < 2
+        or list_cmd[-2:] != ["--category", "work"]
+        or not isinstance(actions, list)
+    ):
+        return None
+    prior: dict[str, object] = deepcopy(dict(current_template))
+    prior.pop("view_actions", None)
+    prior["list"] = list(list_cmd[:-2])
+    prior_actions: list[object] = []
+    saw_steer = False
+    for item in actions:
+        if not isinstance(item, dict):
+            return None
+        if item.get("key") == "inspect-evidence":
+            continue
+        entry = deepcopy(item)
+        if entry.get("key") == "steer":
+            saw_steer = True
+            entry.pop("result_view", None)
+            entry.pop("draft", None)
+            entry.pop("request", None)
+            entry["run"] = [
+                "agent-dispatch", "steer", "submit", "{task_id}", "{fields}",
+                "--expected-status", "{status}",
+            ]
+        prior_actions.append(entry)
+    if not saw_steer:
+        return None
+    prior["actions"] = prior_actions
+    return prior
 
 
 def _known_legacy_owned(
@@ -43,12 +84,8 @@ def _known_legacy_owned(
     if existing == dict(current_template):
         return True
     if template_name == "agent-dispatch.json":
-        return (
-            existing.get("label") == "Tasks"
-            and existing.get("list") == ["agent-dispatch-board", "--machine", "{machine}"]
-            and existing.get("entry") == current_template.get("entry")
-            and existing.get("columns") == current_template.get("columns")
-        )
+        expected_prior = _prior_dispatch_tasks_template(current_template)
+        return expected_prior is not None and existing == expected_prior
     return False
 
 class TargetUnusableError(ValueError):
@@ -127,6 +164,7 @@ def _resolve_command(command: Sequence[str], *, root: Path | None = None) -> lis
     payload = _payload_command(root, first)
     candidate = Path(first).expanduser()
     has_path = candidate.is_absolute() or "/" in first or "\\" in first
+    resolved: str | None
     if payload is not None:
         resolved = str(payload)
     elif has_path:
@@ -313,19 +351,19 @@ def _managed_manifest_data(
 
 
 def _managed_pointer_data(
-    *, source: str, template_name: str, root: Path | None = None
+    *, source: str, root: Path, template_name: str
 ) -> dict[str, object]:
-    """Single stable, unversioned registration bridge for a managed pivot.
+    """Attributed pointer persisted during Phase 1 reader-first bridge rollout.
 
-    Carries only ``{plugin, template}`` -- no ``schema_version``, no mutable
-    ``plugin_root``, and no baked content. The active plugin root is always
-    resolved fresh through ``plugin_activation`` on every scan, so this bridge
-    file never needs rewriting across template edits, version bumps, or
-    footprint moves.
+    Both readers already accept the unversioned ``{plugin, template}``
+    registration bridge and preserve an existing bridge in place; writers
+    continue emitting the schema-v3 pointer until Phase 2 cutover so mixed-
+    version updates and rollbacks to older readers never lose pivots.
     """
-    del root
     return {
+        "schema_version": MANAGED_SCHEMA_VERSION,
         "plugin": source,
+        "plugin_root": str(root),
         "template": template_name,
     }
 
@@ -442,6 +480,16 @@ def _publish_managed_pointer(
             existing = json.loads(existing_raw)
         except (UnicodeDecodeError, json.JSONDecodeError):
             return False
+        if (
+            isinstance(existing, dict)
+            and set(existing) == _MANAGED_BRIDGE_KEYS
+            and existing.get("plugin") == source
+            and existing.get("template") == template_name
+        ):
+            # Already a valid unversioned registration bridge for this
+            # (plugin, template); preserve it unchanged rather than
+            # downgrading back to a v3 pointer.
+            return None
         return (
             _owned_pointer_identity(existing) == (source, template_name)
             or _known_legacy_owned(

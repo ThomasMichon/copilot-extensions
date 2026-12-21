@@ -648,7 +648,7 @@ def parse_manifest(data: Mapping[str, object], *, name: str, source_path: str) -
         columns=columns,
         summary_template=summary_template,
         scope=scope,
-        placement=placement,
+        placement=str(placement),
         group_field=group_field,
         stream=stream,
         subscribe=subscribe,
@@ -667,11 +667,12 @@ def parse_manifest(data: Mapping[str, object], *, name: str, source_path: str) -
 
 
 def _resolve_state_root_path() -> Path | None:
+    engine_error = getattr(getattr(engine_group_a, "engine_client", None), "EngineError", RuntimeError)
     try:
         resolved = engine_group_a.state_root_resolution(picker_context.project())
         state_root = resolved.get("state_root")
         return Path(state_root).resolve() if state_root else None
-    except (engine_group_a.engine_client.EngineError, KeyError, OSError, RuntimeError, ValueError):
+    except (engine_error, KeyError, OSError, RuntimeError, ValueError):
         return None
 
 
@@ -751,7 +752,7 @@ def _parse_columns(raw: object) -> tuple[Column, ...]:
     return tuple(cols)
 
 
-def parse_list_payload(data: object) -> tuple[list[dict], dict]:
+def parse_list_payload(data: object) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Normalize a registered pivot's ``list`` output into ``(rows, summary)`` (D1).
 
     Two accepted shapes, so the summary/header line (D1) is expressible without
@@ -839,6 +840,7 @@ def _resolve_compat_document(
         ):
             return None
         env_root = os.environ.get(PLUGINS_ROOT_ENV)
+        roots: tuple[Path, ...]
         if env_root:
             plugin_name, marketplace = source.split("@", 1)
             roots = (Path(env_root) / marketplace / plugin_name,)
@@ -970,7 +972,7 @@ def discover_pivots(base: str | os.PathLike[str] | None = None) -> list[Register
     ]
 
 
-def order_pivots(builtins: Sequence[str], registered: Sequence[RegisteredPivot]) -> list[dict]:
+def order_pivots(builtins: Sequence[str], registered: Sequence[RegisteredPivot]) -> list[dict[str, Any]]:
     """Weave registered pivots into the builtin order via their ``after`` hint.
 
     Returns a list of pivot descriptors (dicts) in final display order. Each is
@@ -979,7 +981,7 @@ def order_pivots(builtins: Sequence[str], registered: Sequence[RegisteredPivot])
     their :class:`RegisteredPivot`. A registered pivot whose ``after`` matches
     no builtin is appended at the end (still shown, never dropped).
     """
-    descriptors: list[dict] = [
+    descriptors: list[dict[str, Any]] = [
         {"label": b, "kind": b.strip().lower(), "pivot": None} for b in builtins
     ]
     for reg in registered:

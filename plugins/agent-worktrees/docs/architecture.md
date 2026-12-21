@@ -2733,22 +2733,26 @@ does.
 - **Attributed materialization** (`ensure_pivots`, #2180): before runtime
   discovery, agent-worktrees resolves plugins that are currently enabled
   globally or in an adopted project, verifies their active live roots, and
-  validates each root's shipped `pivots/*.json` template. It publishes a single
-  stable, unversioned registration bridge at `<name>.json` containing only
-  `plugin` and `template` -- no `schema_version`, no mutable `plugin_root`, no
-  baked `list`/`actions` content, and no hash-suffixed filenames. Every scan
-  resolves `plugin` through `plugin_activation`, reads `pivots/<template>`
-  fresh from the authoritative live root, and re-resolves commands to canonical
-  absolute paths, so template edits, version bumps, and footprint moves never
-  require rewriting the bridge file.
+  validates each root's shipped `pivots/*.json` template. Both readers accept
+  the single stable, unversioned registration bridge at `<name>.json`
+  containing only `plugin` and `template` -- no `schema_version`, no mutable
+  `plugin_root`, no baked `list`/`actions` content, and no hash-suffixed
+  filenames -- resolving `plugin` dynamically through `plugin_activation` on
+  every scan so template edits, version bumps, and footprint moves never
+  require rewriting the bridge file. During Phase 1 (expand-migrate-contract)
+  rollout, materializers preserve any existing unversioned bridge in place
+  while continuing to emit schema-v3 pointers for newly written entries so
+  mixed-version updates and rollbacks to older readers never lose pivots;
+  Phase 2 cuts writers over to the unversioned bridge once bridge-capable
+  readers have rolled out.
   Cached installed payloads alone are never authority. Publication is
   exclusive-create when the slot is empty, or an atomic in-place refresh when
-  an existing file is our own bridge or a legacy v2/v3/known-v1 artifact for
-  that `(plugin, template)`; an operator-authored file, or one belonging to a
-  different plugin/template, is never touched. Routine discovery never deletes
-  registry files. Hash-suffixed legacy filenames (`<name>.<hash>.json`) are
-  retired as inactive (`identity-mismatch`) and prunable via
-  `doctor --fix --prune-pivots`.
+  an existing file is our own bridge or a legacy v2/v3/exact-known-v1 artifact
+  for that `(plugin, template)`; an operator-authored or customized file, or
+  one belonging to a different plugin/template, is never touched. Routine
+  discovery never deletes registry files. Hash-suffixed legacy filenames
+  (`<name>.<hash>.json`) are retired as inactive (`identity-mismatch`) and
+  prunable via `doctor --fix --prune-pivots`.
 - **Compatibility and diagnostics.** Known schema-v1 suite manifests and
   canonical-named legacy schema-v2 manifests remain active only while their
   contributing plugin is enabled and identity-verified, with a

@@ -66,7 +66,7 @@ def test_dispatch_category_known_prior_v1_upgrades_without_losing_tasks(tmp_path
     assert {pivot.label for pivot in report.pivots} == {"Tasks", "Maintenance tasks"}
     assert {item.entry_class for item in report.contributions} == {"managed-plugin"}
     pointer = json.loads(legacy.read_text())
-    assert pointer == {"plugin": SOURCE, "template": NAMES[0]}
+    assert pointer["schema_version"] == 3 and pointer["plugin"] == SOURCE
     before = legacy.read_bytes()
     pivots.scan_pivot_registry(registry, activation_report=_activation(root))
     assert legacy.read_bytes() == before
@@ -259,7 +259,9 @@ def test_dispatch_category_materialization_uses_one_provider_and_two_verified_te
     for name in NAMES:
         pointer = json.loads((registry / name).read_text())
         assert pointer == {
+            "schema_version": 3,
             "plugin": SOURCE,
+            "plugin_root": str(root.resolve()),
             "template": name,
         }
     before = {name: (registry / name).read_bytes() for name in NAMES}
@@ -280,22 +282,11 @@ def test_dispatch_category_disabled_provider_withdraws_both_without_retention_ch
 
 @pytest.mark.guard
 @pytest.mark.parametrize("name", NAMES)
-def test_dispatch_category_stale_legacy_v3_root_rejected_by_actual_discovery(tmp_path, name):
+def test_dispatch_category_stale_root_rejected_by_actual_discovery(tmp_path, name):
     root = _payload(tmp_path)
     replacement = _payload(tmp_path, "replacement")
     registry = tmp_path / "registry"
-    registry.mkdir()
-    (registry / name).write_text(
-        json.dumps(
-            {
-                "schema_version": 3,
-                "plugin": SOURCE,
-                "plugin_root": str(root.resolve()),
-                "template": name,
-            }
-        ),
-        encoding="utf-8",
-    )
+    pivots.scan_pivot_registry(registry, activation_report=_activation(root))
     report = pivots.scan_pivot_registry(
         registry,
         activation_report=_activation(replacement),
@@ -340,10 +331,7 @@ def test_dispatch_category_windows_registration_then_actual_discovery_is_attribu
     assert {item.owner for item in report.contributions} == {SOURCE}
     assert {pivot.label for pivot in report.pivots} == {"Tasks", "Maintenance tasks"}
     for name in NAMES:
-        assert json.loads((registry / name).read_text()) == {
-            "plugin": SOURCE,
-            "template": name,
-        }
+        assert json.loads((registry / name).read_text())["schema_version"] == 3
     before = {name: (registry / name).read_bytes() for name in NAMES}
     _register_windows(root, home)
     pivots.scan_pivot_registry(registry, activation_report=_activation(root))

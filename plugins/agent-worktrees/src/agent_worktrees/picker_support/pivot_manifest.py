@@ -792,6 +792,7 @@ def _resolve_compat_document(
         ):
             return None
         env_root = os.environ.get(PLUGINS_ROOT_ENV)
+        roots: tuple[Path, ...]
         if env_root:
             plugin_name, marketplace = source.split("@", 1)
             roots = (Path(env_root) / marketplace / plugin_name,)

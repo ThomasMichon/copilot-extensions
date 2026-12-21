@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 import json
 import uuid
 
@@ -15,6 +18,7 @@ from worktree_manager.form_requests import (
 )
 from worktree_manager.form_draft_storage import write_record
 from .engine_dialogs import TaskMenuScreen
+from .pivot_manifest import PivotAction, RegisteredPivot
 from .registered_scopes import action_scopes, read_scope
 
 
@@ -26,7 +30,7 @@ class RetainedResponsesMenu(TaskMenuScreen):
     """
 
 
-def current_request_registrations():
+def current_request_registrations() -> list[RegisteredPivot]:
     from . import pivots
     from .task_category_filter import combine_task_categories
 
@@ -35,14 +39,19 @@ def current_request_registrations():
         contribution.pivot for contribution in report.contributions
         if contribution.owner and contribution.pivot is not None
     ]
-    combined = combine_task_categories([
+    combined: list[dict[str, Any]] = combine_task_categories([  # type: ignore[no-untyped-call]
         {"label": reg.label, "kind": "registered", "pivot": reg}
         for reg in attributed
     ])
-    return [item["pivot"] for item in combined if item.get("pivot") is not None]
+    return [
+        pivot for item in combined
+        if isinstance((pivot := item.get("pivot")), RegisteredPivot)
+    ]
 
 
-def current_request_action(contract):
+def current_request_action(
+    contract: Mapping[str, Any],
+) -> tuple[RegisteredPivot, PivotAction]:
     matches = [
         (reg, action) for reg in current_request_registrations()
         for action in (*reg.actions, *reg.view_actions)
@@ -54,34 +63,85 @@ def current_request_action(contract):
     return matches[0]
 
 
-def run_retained_request(path, record, *, receipt=False, runtime=None, scopes=None):
+def run_retained_request(
+    path: Path,
+    record: dict[str, Any],
+    *,
+    receipt: bool = False,
+    runtime: Any = None,
+    scopes: Any = None,
+) -> tuple[bool, str]:
     from . import pivots, tasks
 
     reg, action = resolve_request(record, current_request_registrations())
     if not receipt:
         write_record(path, record)
     ctx = {**record["context"], "prepared_request": record["prepared_request"]}
-    template = action.form["request"]["receipt"] if receipt else action.run
+    form_spec = action.form or {}
+    request_spec = form_spec.get("request")
+    if not isinstance(request_spec, Mapping):
+        raise ValueError("Original attributed provider/action unavailable or changed; recovery is read-only")
+    template: Sequence[str] = request_spec["receipt"] if receipt else action.run
     argv = pivots.format_form_template(template, ctx, record["values"])
     runtime = runtime if runtime is not None else tasks.RegisteredPivotRuntime(reg)
     ok, output = runtime.run_resolved(argv, preserve_output=True, scopes=scopes)
     try:
         observe_request(
-            path, operation="receipt" if receipt else "submit", ok=ok, output=output,
+            path, operation="receipt" if receipt else "submit", ok=bool(ok), output=str(output),
         )
     except OSError as exc:
         return False, (
             f"{output}\n\nCommand completed; local observation could not be retained: {exc}."
             "\nThe original request remains retained. Check the owner's receipt."
         )
-    return ok, output
+    return bool(ok), str(output)
 
 
 class PivotFormRequestActionsMixin:
+    app: Any
+    debug: str
+
+    def _pivot_runtime(self, reg: RegisteredPivot) -> Any:
+        raise NotImplementedError
+
+    def _run_pivot_form_submit(
+        self,
+        reg: RegisteredPivot,
+        action: PivotAction,
+        ctx: dict[str, Any],
+        title: str,
+        values: dict[str, Any],
+        *,
+        draft_binding: Any = None,
+        draft_path: Any = None,
+        draft_cleanup: Any = None,
+        retained_request: tuple[Path, dict[str, Any]] | None = None,
+    ) -> None:
+        raise NotImplementedError
+
+    def _run_bg(
+        self, label: str, work: Any, done: Any, *, quiet: bool = False
+    ) -> None:
+        raise NotImplementedError
+
+    def call_after_refresh(self, callback: Any) -> Any:
+        raise NotImplementedError
+
+    def refresh(self, *args: Any, **kwargs: Any) -> Any:
+        raise NotImplementedError
+
     def _prepare_pivot_form_submit(
-        self, reg, action, ctx, title, values, *, draft_binding=None,
-        draft_path=None, draft_cleanup=None,
-    ):
+        self,
+        reg: RegisteredPivot,
+        action: PivotAction,
+        ctx: dict[str, Any],
+        title: str,
+        values: dict[str, Any],
+        *,
+        draft_binding: Any = None,
+        draft_path: Any = None,
+        draft_cleanup: Any = None,
+    ) -> None:
         from . import pivots
         from .steering import SubmitErrorScreen, _steer_drafts_dir
 
@@ -90,14 +150,19 @@ class PivotFormRequestActionsMixin:
         ctx["request_id"] = uuid.uuid4().hex
         runtime = self._pivot_runtime(reg)
 
-        def work():
+        def work() -> tuple[bool, str, tuple[Path, dict[str, Any]] | None]:
             try:
                 current_reg, current_action = current_request_action(contract)
-                spec = current_action.form["request"]
+                form_spec = current_action.form or {}
+                spec = form_spec["request"]
+                if not isinstance(spec, Mapping):
+                    raise ValueError("Missing request contract")
                 argv = pivots.format_form_template(spec["prepare"], ctx, values)
-                ok, output = runtime.run_json_resolved(argv, scopes=action_scopes(ctx))
+                ok, output = runtime.run_json_resolved(
+                    argv, scopes=action_scopes(ctx)  # type: ignore[no-untyped-call]
+                )
                 if not ok:
-                    return False, output, None
+                    return False, str(output), None
                 record = prepared_record(
                     current_reg, current_action, ctx, values, draft_binding, json.loads(output),
                 )
@@ -106,7 +171,7 @@ class PivotFormRequestActionsMixin:
             except Exception as exc:
                 return False, f"{type(exc).__name__}: {exc}", None
 
-        def done(result):
+        def done(result: tuple[bool, str, tuple[Path, dict[str, Any]] | None]) -> None:
             ok, output, retained = result
             if not ok:
                 self.debug = "Preparation failed; no submit invoked"
@@ -122,10 +187,10 @@ class PivotFormRequestActionsMixin:
 
         self._run_bg("Preparing original request", work, done, quiet=True)
 
-    def action_recover_forms(self):
+    def action_recover_forms(self) -> None:
         from .steering import _steer_drafts_dir
 
-        def done(records):
+        def done(records: list[tuple[Path, dict[str, Any], str]]) -> None:
             if not records:
                 self.debug = "No retained form responses or original requests"
                 return
@@ -141,7 +206,7 @@ class PivotFormRequestActionsMixin:
                 for path, record, diagnostic in records
             ]
 
-            def selected(index):
+            def selected(index: int | None) -> None:
                 if index is not None:
                     self._open_form_recovery(*records[index])
 
@@ -154,8 +219,10 @@ class PivotFormRequestActionsMixin:
             done, quiet=True,
         )
 
-    def _open_form_recovery(self, path, record, diagnostic):
-        def work():
+    def _open_form_recovery(
+        self, path: Path, record: dict[str, Any], diagnostic: str
+    ) -> None:
+        def work() -> str:
             if diagnostic:
                 return diagnostic
             try:
@@ -169,7 +236,9 @@ class PivotFormRequestActionsMixin:
             lambda detail: self._show_form_recovery(path, record, detail), quiet=True,
         )
 
-    def _show_form_recovery(self, path, record, diagnostic):
+    def _show_form_recovery(
+        self, path: Path, record: dict[str, Any], diagnostic: str
+    ) -> None:
         menu = SimpleNamespace(
             label="Original request recovery", title_field="title", id_field="id",
             worktree_field=None, subtitle_field="diagnostic",
@@ -190,15 +259,15 @@ class PivotFormRequestActionsMixin:
                 ),
             ])
 
-        def selected(index):
+        def selected(index: int | None) -> None:
             if index == 0:
                 from .configuration_form import CommandResultScreen
-                screen = CommandResultScreen(
+                screen: Any = CommandResultScreen(  # type: ignore[no-untyped-call]
                     "Retained form response", context=str(path), return_label="Return to Manager",
                 )
                 self.app.push_screen(screen)
 
-                def work():
+                def work() -> tuple[bool, str]:
                     try:
                         return True, recovery_text(path, record, diagnostic)
                     except Exception as exc:
@@ -224,27 +293,35 @@ class PivotFormRequestActionsMixin:
             menu, {"title": str(record.get("task_id") or path.stem), "diagnostic": diagnostic}, choices,
         ), selected)
 
-    def _run_form_recovery(self, path, record, *, receipt=False):
+    def _run_form_recovery(
+        self, path: Path, record: dict[str, Any], *, receipt: bool = False
+    ) -> None:
         from .configuration_form import CommandResultScreen
 
         label = "Check original receipt" if receipt else "Retry identical original request"
-        screen = CommandResultScreen(label, context=str(path), return_label="Return to Manager")
+        screen: Any = CommandResultScreen(  # type: ignore[no-untyped-call]
+            label, context=str(path), return_label="Return to Manager"
+        )
         self.app.push_screen(screen)
 
-        def work():
+        def work() -> tuple[bool, str, RegisteredPivot | None]:
             try:
-                reg = None if receipt else resolve_request(record, current_request_registrations())[0]
+                reg: RegisteredPivot | None = (
+                    None if receipt else resolve_request(record, current_request_registrations())[0]
+                )
                 ok, output = run_retained_request(path, record, receipt=receipt)
                 return ok, output, reg
             except Exception as exc:
                 return False, f"{type(exc).__name__}: {exc}", None
 
-        def done(result):
+        def done(result: tuple[bool, str, RegisteredPivot | None]) -> None:
             ok, output, reg = result
             if reg is not None:
                 try:
                     runtime = self._pivot_runtime(reg)
-                    scope = read_scope(reg, str(record["context"].get("machine") or ""))
+                    scope = read_scope(  # type: ignore[no-untyped-call]
+                        reg, str(record["context"].get("machine") or "")
+                    )
                     runtime.invalidate(scope)
                     runtime.ensure(scope)
                     self.refresh()

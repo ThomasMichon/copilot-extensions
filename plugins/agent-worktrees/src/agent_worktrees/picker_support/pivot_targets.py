@@ -17,6 +17,7 @@ from plugin_activation import ActivationReport, ActivePlugin
 
 from .pivot_actions import ManifestError
 from .pivot_manifest import (
+    MANAGED_SCHEMA_VERSION,
     _FILE_ATTRIBUTE_REPARSE_POINT,
     _MANAGED_BRIDGE_KEYS,
     _MIGRATABLE_SCHEMA_VERSIONS,
@@ -89,6 +90,7 @@ def _resolve_command(command: Sequence[str], *, root: Path | None = None) -> lis
     payload = _payload_command(root, first)
     candidate = Path(first).expanduser()
     has_path = candidate.is_absolute() or "/" in first or "\\" in first
+    resolved: str | None
     if payload is not None:
         resolved = str(payload)
     elif has_path:
@@ -182,19 +184,19 @@ def _managed_manifest_data(
 
 
 def _managed_pointer_data(
-    *, source: str, template_name: str, root: Path | None = None
+    *, source: str, root: Path, template_name: str
 ) -> dict[str, object]:
-    """Single stable, unversioned registration bridge for a managed pivot.
+    """Attributed pointer persisted during Phase 1 reader-first bridge rollout.
 
-    Carries only ``{plugin, template}`` -- no ``schema_version``, no mutable
-    ``plugin_root``, and no baked content. The active plugin root is always
-    resolved fresh through ``plugin_activation`` on every scan, so this bridge
-    file never needs rewriting across template edits, version bumps, or
-    footprint moves.
+    Both readers already accept the unversioned ``{plugin, template}``
+    registration bridge and preserve an existing bridge in place; writers
+    continue emitting the schema-v3 pointer until Phase 2 cutover so mixed-
+    version updates and rollbacks to older readers never lose pivots.
     """
-    del root
     return {
+        "schema_version": MANAGED_SCHEMA_VERSION,
         "plugin": source,
+        "plugin_root": str(root),
         "template": template_name,
     }
 
@@ -310,6 +312,14 @@ def _publish_managed_pointer(
             existing = json.loads(existing_raw)
         except (UnicodeDecodeError, json.JSONDecodeError):
             return False
+        if (
+            isinstance(existing, dict)
+            and set(existing) == _MANAGED_BRIDGE_KEYS
+            and existing.get("plugin") == source
+            and existing.get("template") == template_name
+        ):
+            # Already a valid unversioned registration bridge; preserve it.
+            return None
         return _owned_pointer_identity(existing) == (source, template_name)
 
     if _owned_and_stale() is not True:
