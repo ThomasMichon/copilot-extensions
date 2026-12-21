@@ -50,6 +50,17 @@ def _toast_excerpt(output: str, *, limit: int = 140) -> str:
     return ""
 
 
+_OBSERVATION_WARNING_PREFIX = "Command completed; local observation could not be retained:"
+
+
+def _observation_warning_line(output: str) -> str:
+    for raw_line in (output or "").splitlines():
+        line = " ".join(raw_line.split())
+        if line.startswith(_OBSERVATION_WARNING_PREFIX):
+            return line
+    return ""
+
+
 def _format_receipt_toast(
     title: str,
     *,
@@ -57,6 +68,16 @@ def _format_receipt_toast(
     output: str,
     retained_path: Path | None,
 ) -> str:
+    if not ok:
+        warning = _observation_warning_line(output)
+        if warning:
+            trimmed = warning if len(warning) <= 140 else warning[:139] + "…"
+            if retained_path is not None:
+                return (
+                    f"{title} — {trimmed}\n"
+                    f"Check the owner's receipt via Ctrl+Shift+R ({retained_path.name})"
+                )
+            return f"{title} — {trimmed}\nCheck the owner's receipt via Ctrl+Shift+R"
     outcome = "command completed" if ok else "command failed"
     excerpt = _toast_excerpt(output)
     headline = f"{title} — {outcome}: {excerpt}" if excerpt else f"{title} — {outcome}"

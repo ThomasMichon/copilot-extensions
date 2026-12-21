@@ -291,3 +291,59 @@ def test_draft_cleanup_oserror_reports_warning_toast_without_hijacking_next_card
             )
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["ok", "json-receipt"])
+def test_observation_persistence_warning_takes_priority_over_command_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    from test_config_actions import _wait
+    from test_picker_tui import _fixture_source, _wait_for_initial_setup
+
+    directory = tmp_path / "drafts"
+    monkeypatch.setenv("AGENT_WORKTREES_STEER_DRAFTS", str(directory))
+    reg = _provider(tmp_path, mode=mode)
+    action = _steer_action(reg)
+    monkeypatch.setattr(requests, "current_request_registrations", lambda: [reg])
+
+    def _fail_observe(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(requests, "observe_request", _fail_observe)
+
+    async def run() -> None:
+        app = PickerApp(_fixture_source(), live=False)  # type: ignore[no-untyped-call]
+        notices: list[tuple[str, dict[str, Any]]] = []
+        orig_notify = app.notify
+
+        def _capture_notify(message: str, **kwargs: Any) -> None:
+            notices.append((message, kwargs))
+            orig_notify(message, **kwargs)
+
+        monkeypatch.setattr(app, "notify", _capture_notify)
+
+        async with app.run_test() as pilot:
+            picker = app.query_one(PickerScreen)
+            await _wait_for_initial_setup(pilot, picker)
+            runtime = picker._pivot_runtime(reg)
+            monkeypatch.setattr(runtime, "ensure", lambda _scope: None)
+
+            rec_a = _row("task-a", "Card A")
+            picker._open_pivot_form(reg, action, rec_a, rec_a, "Card A")
+            await _wait(pilot, lambda: isinstance(app.screen, PivotFormScreen))  # type: ignore[no-untyped-call]
+            form_a: Any = app.screen
+            form_a.query_one(Input).value = "Answer for A"
+            form_a._confirm()
+
+            await _wait(pilot, lambda: len(notices) >= 2)  # type: ignore[no-untyped-call]
+            assert app.screen is picker.screen
+            final_msg, final_kw = notices[-1]
+            assert final_kw.get("severity") == "error"
+            assert final_kw.get("markup") is False
+            assert "local observation could not be retained" in final_msg
+            assert "disk full" in final_msg
+            assert "Check the owner's receipt via Ctrl+Shift+R" in final_msg
+            assert "command failed: steer recorded" not in final_msg
+            assert '"receipt": {' not in final_msg
+
+    asyncio.run(run())
