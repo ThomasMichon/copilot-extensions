@@ -492,6 +492,27 @@ def _matrix_git(root: Path, *arguments: str) -> str:
     return result.stdout.strip()
 
 
+def _checker_runtime_closure() -> tuple[str, ...]:
+    checker = next(item for item in typecheck.load_projects() if item.name == "checker")
+    return (
+        *(
+            path for path in checker.include
+            if not path.startswith("tools/promotion_unit_tests/") and not Path(path).name.startswith("test_")
+        ),
+        "tools/_admission_protocol.py", "tools/plugin_test_resources.py",
+        "tools/native_test_paths.py", "tools/typecheck-requirements.txt",
+        "tools/installer_engine_ref.py", "tools/uv_editable_ref.py", "tools/standalone_consumers.py",
+        "libs/installer-engine/installer_dependency_policy.py",
+        "libs/installer-engine/installer_dependency_config.py",
+        "libs/installer-engine/installer_dependency_arguments.py",
+        "libs/installer-engine/installer_retained_content.py",
+        *(
+            path.relative_to(typecheck.ROOT).as_posix()
+            for path in sorted((typecheck.ROOT / "libs/single-instance-lease/src").rglob("*.py"))
+        ),
+    )
+
+
 @pytest.mark.parametrize(("additional", "regression"), [
     (False, "3.11"), (True, "none"), (True, "3.10"), (True, "3.11"),
 ])
@@ -505,25 +526,7 @@ def test_real_source_and_frozen_candidate_frontdoors_enforce_version_matrix(
     policy = next(item for item in typecheck.load_projects() if item.name == "lib-versioned-runtime")
     root = tmp_path / "source"
     root.mkdir()
-    closure = [
-        "tools/typecheck.py", "tools/_admission_protocol.py", "tools/cache_directory_paths.py",
-        "tools/plugin_test_resources.py",
-        "tools/typecheck_source_views.py", "tools/typecheck_catalog_views.py",
-        "tools/typecheck_bootstrap_views.py", "tools/typecheck_new_code.py",
-        "tools/native_test_paths.py", "tools/typecheck-requirements.txt",
-        *(
-            "libs/installer-engine/" + name
-            for name in (
-                "installer_dependency_policy.py", "installer_dependency_config.py",
-                "installer_dependency_arguments.py", "installer_retained_content.py",
-            )
-        ),
-        *(
-            path.relative_to(typecheck.ROOT).as_posix()
-            for path in (typecheck.ROOT / "libs/single-instance-lease/src").rglob("*.py")
-        ),
-    ]
-    for name in closure:
+    for name in _checker_runtime_closure():
         target = root / name
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(typecheck.ROOT / name, target)
@@ -659,32 +662,40 @@ def test_real_shim_selector_source_and_frozen_frontdoors(
 
 
 @pytest.mark.timeout(30)
-@pytest.mark.parametrize("configured", [False, True])
-def test_shim_selector_annotation_preserves_real_fallback(
-    tmp_path: Path, configured: bool,
-) -> None:
-    template = (typecheck.ROOT / "libs/payload-invocation/templates/powershell-shim.tmpl").read_text(
+@pytest.mark.parametrize("shell", ["powershell", "posix"])
+def test_shim_selector_preserves_real_fallback(tmp_path: Path, shell: str) -> None:
+    template = (typecheck.ROOT / f"libs/payload-invocation/templates/{shell}-shim.tmpl").read_text(
         encoding="utf-8",
     )
-    body = template.split("    $selector = @'\n", 1)[1].split("\n'@", 1)[0]
-    original = body.replace("prefix: str | None\n", "", 1)
-    assert original != body
-    expected = str(tmp_path / "existing-cache") if configured else None
+    if shell == "powershell":
+        body = template.split("    $selector = @'\n", 1)[1].split("\n'@", 1)[0]
+    else:
+        body = template.split(" -I -B -X utf8 -c '", 1)[1].split("' \"$_selector_root\"", 1)[0]
+
     provider = typecheck.ROOT / "libs/agent-procutil/src"
-    outputs = []
-    for program in (original, body):
-        code = (
-            "import sys;from pathlib import Path;"
-            f"sys.path.insert(0,{str(provider)!r});"
-            "from agent_procutil import python_cache;"
-            f"assert Path(python_cache.__file__).resolve()==Path({str(provider / 'agent_procutil/python_cache.py')!r}).resolve();"
-            f"sys.pycache_prefix={expected!r};sys.argv=['-c'];"
-            f"exec(compile({program!r},'<actual-shim-selector>','exec'))"
-        )
-        result = typecheck._run([sys.executable, "-I", "-B", "-c", code], tmp_path)
+    root = tmp_path / "runtime"
+    slot = root / "versions" / "1.2.3"
+    record = slot / "Lib/site-packages/fixture.dist-info/RECORD"
+    record.parent.mkdir(parents=True)
+    record.write_text(f"fixture.py,sha256={'A' * 43},12\n", encoding="utf-8")
+    (slot / ".install-complete.json").write_text(json.dumps({
+        "version": slot.name, "completed_at": "fixture", "pid": 1, "payload_hash": "a" * 64,
+    }), encoding="utf-8")
+    prefix = tmp_path / "user-cache" / "bytecode"
+    # Keep host cache storage out of the test; the policy still reads the real slot evidence.
+    code = (
+        "import sys\nfrom pathlib import Path\n"
+        f"sys.path.insert(0, {str(provider)!r})\n"
+        "from agent_procutil import python_cache_store\n"
+        f"python_cache_store.prepare = lambda *args, **kwargs: Path({str(prefix)!r})\n"
+        f"sys.executable = {str(slot / 'Scripts/python.exe')!r}\n"
+        f"exec(compile({body!r}, '<actual-shim-selector>', 'exec'))\n"
+    )
+    for runtime_root, expected in (("relative", ["-B"]), (str(root), ["-X", f"pycache_prefix={prefix}"])):
+        result = typecheck._run([sys.executable, "-I", "-B", "-X", "utf8", "-c", code, runtime_root], tmp_path)
         assert result.returncode == 0 and not result.stderr, result.stdout + result.stderr
-        outputs.append(result.stdout)
-    assert outputs == [json.dumps(expected, ensure_ascii=True) + "\n"] * 2
+        arguments = json.loads(result.stdout) if shell == "powershell" else result.stdout.splitlines()
+        assert arguments == expected
 
 
 def _real_catalog_frontdoors(
@@ -702,22 +713,8 @@ def _real_catalog_frontdoors(
     root = tmp_path / "source"
     root.mkdir()
     closure = {
-        "tools/typecheck.py", "tools/_admission_protocol.py", "tools/cache_directory_paths.py",
-        "tools/plugin_test_resources.py",
-        "tools/typecheck_source_views.py", "tools/typecheck_catalog_views.py",
-        "tools/typecheck_bootstrap_views.py", "tools/typecheck_new_code.py",
-        "tools/native_test_paths.py", "tools/typecheck-requirements.txt",
+        *_checker_runtime_closure(),
         catalog.DECLARATION, *catalog.MEMBERS, *bootstrap_views.INPUTS,
-        *(
-            "libs/installer-engine/" + name for name in (
-                "installer_dependency_policy.py", "installer_dependency_config.py",
-                "installer_dependency_arguments.py", "installer_retained_content.py",
-            )
-        ),
-        *(
-            path.relative_to(typecheck.ROOT).as_posix()
-            for path in (typecheck.ROOT / "libs/single-instance-lease/src").rglob("*.py")
-        ),
         *(
             path.relative_to(typecheck.ROOT).as_posix()
             for library in ("agent-procutil", "zdd")
@@ -748,12 +745,13 @@ def _real_catalog_frontdoors(
         assert changed != original
         producer.write_text(changed, encoding="utf-8")
         producer_tree = ast.parse(producer.read_bytes())
-        (root / catalog.DECLARATION).write_text(json.dumps({
-            "kind": "in-process-catalog-v1", "module": _shape(producer_tree),
-            "functions": {n.name: _shape(n) for n in producer_tree.body
-                          if isinstance(n, ast.FunctionDef)
-                          and n.name in {"_load_command", "load_manifest", "render", "expected_files"}},
-        }), encoding="utf-8")
+        render = next(n for n in producer_tree.body if isinstance(n, ast.FunctionDef) and n.name == "render")
+        declaration_path = root / catalog.DECLARATION
+        declaration = cast(dict[str, object], json.loads(declaration_path.read_bytes()))
+        functions = cast(dict[str, str], declaration["functions"])
+        declaration["module"] = _shape(producer_tree)
+        functions["render"] = _shape(render)
+        declaration_path.write_text(json.dumps(declaration), encoding="utf-8")
     expected_template = template.read_bytes()
     expected_declaration = (root / catalog.DECLARATION).read_bytes()
     if bad_selector is not None:
@@ -857,8 +855,11 @@ def _real_catalog_frontdoors(
     assert "Pending project probes do not certify admission." in result.stderr
     label_prefix = "[pending] lib-payload-invocation (Python "
     assert result.stdout.count(label_prefix) == 1, result.stdout + result.stderr
+    physical = len(catalog.MEMBERS)
+    # Four catalog witnesses, one binding bootstrap, and two cache selectors.
+    targets = physical + 7
     for version in (python_version,):
-        label = f"{label_prefix}{version}, {platform}, 4 physical files, 11 targets)"
+        label = f"{label_prefix}{version}, {platform}, {physical} physical files, {targets} targets)"
         assert label in result.stdout, result.stdout + result.stderr
         segment = result.stdout.split(label, 1)[1].split(label_prefix, 1)[0]
         errors = [line for line in segment.splitlines() if ": error:" in line]
