@@ -164,7 +164,9 @@ def snapshot(
         from .gitea_observation_account import verify_account
         verify_account(owner, token)
     if not token:
-        raise ProviderError("Gitea provider needs a token to query a PR.")
+        raise ProviderError(
+            "Gitea provider needs a token to query a PR.", error_kind="no_token_configured",
+        )
     status, body = owner._curl(
         "GET", owner._api(api_base, f"/repos/{repo}/pulls/{number}"), token,
     )
@@ -172,13 +174,16 @@ def snapshot(
         raise ProviderError(
             f"Gitea PR #{number} snapshot failed (HTTP {status}).",
             transient=status in (0, 408, 429) or status >= 500,
+            error_kind="transport_failure" if status == 0 else "",
         )
     try:
         pr = json.loads(body)
     except json.JSONDecodeError as error:
-        raise ProviderError("Gitea returned non-JSON PR payload") from error
+        raise ProviderError(
+            "Gitea returned non-JSON PR payload.", error_kind="response_parse_failure",
+        ) from error
     if not isinstance(pr, dict):
-        raise ProviderError("unexpected Gitea PR payload")
+        raise ProviderError("Unexpected Gitea PR payload.", error_kind="response_parse_failure")
     head, base = pr.get("head") or {}, pr.get("base") or {}
     labels = tuple(
         str(label["name"]) for label in pr.get("labels") or []

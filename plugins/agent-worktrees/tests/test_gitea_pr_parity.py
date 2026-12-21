@@ -30,6 +30,24 @@ from agent_worktrees.providers.gitea import GiteaProvider
 GITEA_BASE = "https://gitea.example.test"
 
 
+@pytest.mark.parametrize("count", ["", "invalid"])
+def test_gitea_failed_curl_with_usable_json_still_requires_count_for_recovery(
+    monkeypatch: pytest.MonkeyPatch, count: str,
+) -> None:
+    monkeypatch.setattr(gitea, "run_cli", lambda argv, **_: subprocess.CompletedProcess(
+        argv, 56, f"[]\n{count}\n200", "",
+    ))
+    with pytest.raises(ProviderError) as error:
+        GiteaProvider()._curl("GET", f"{GITEA_BASE}/api/v1/repos/example/widgets/pulls", "fixture")
+    assert error.value.error_kind == "transport_failure"
+    assert error.value.details["exit_code"] == 56
+
+
+def test_gitea_failed_curl_recovers_a_no_content_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(gitea, "run_cli", lambda argv, **_: subprocess.CompletedProcess(argv, 56, "\n204", ""))
+    assert GiteaProvider()._curl("DELETE", f"{GITEA_BASE}/api/v1/example", "fixture") == (204, "")
+
+
 def _gitea_config(
     api_base: str = GITEA_BASE,
     *,

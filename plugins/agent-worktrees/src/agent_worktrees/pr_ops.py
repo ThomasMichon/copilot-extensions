@@ -342,7 +342,7 @@ _Publication = TypeVar("_Publication", bound=Callable[..., Any])
 
 
 def _publication(function: _Publication) -> _Publication:
-    return cast(_Publication, pr_authority.publication(function))  # type: ignore[no-untyped-call]
+    return cast(_Publication, pr_authority.publication(function))
 
 
 @_publication
@@ -1736,6 +1736,9 @@ def _live_pr_state(
             target_repo, active.number,
             prcfg=prcfg, api_base=getattr(prcfg, "api_base", "") or "", token=token,
         )
+    except providers.ProviderError as exc:
+        from .pr_watch_errors import error_fields
+        return error_fields(exc, message_key="live_error")
     except Exception as exc:
         return {"live_error": str(exc)}
     evidence_matches_endpoint = (
