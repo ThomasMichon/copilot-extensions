@@ -72,6 +72,8 @@ def test_top_level_narrative_prose_cannot_spoof_or_conflict_with_counts() -> Non
     "```markdown\n**No open issues** 🎉\n```",
     "~~~\nNo open issues\n~~~",
     "    No open issues",
+    "    <details><summary>No open issues</summary></details>",
+    "\t<details><summary><strong>No open issues</strong></summary></details>",
     "`No open issues`",
     "<pre><code>No open issues</code></pre>",
     "<code>**No open issues**</code>",
@@ -86,6 +88,8 @@ def test_code_examples_cannot_spoof_clean_review(example: str) -> None:
 @pytest.mark.parametrize("example", [
     "Avoid matching `<details>` in inline code.",
     "```html\n<details open>\n```\n",
+    "Example:\n\n    <details open>",
+    "Example:\n\n    <details><summary>No open issues</summary></details>",
     "<code><details></code>",
     "<pre><code><details><summary>No open issues</summary></code></pre>",
 ])

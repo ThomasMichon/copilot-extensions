@@ -170,30 +170,43 @@ _MISSED_COUNT = re.compile(
 _BLOCK_TAGS = frozenset({"br", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", "p"})
 _LITERAL_TAGS = frozenset({"code", "pre", "script", "style", "textarea", "xmp"})
 _FENCE_OPEN = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
+_INDENTED_CODE = re.compile(r"^(?: {4}| {0,3}\t)")
 
 
 def _strip_markdown_code(body: str) -> str:
-    """Remove Markdown fenced blocks and inline code spans before HTML/marker parsing."""
+    """Remove Markdown fenced, indented, and inline code before HTML/marker parsing."""
     lines: list[str] = []
     fence_char = ""
     fence_len = 0
+    can_start_indented = True
     for line in body.splitlines(keepends=True):
         if fence_char:
             if re.match(rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*\r?\n?$", line):
                 fence_char = ""
                 fence_len = 0
+                can_start_indented = False
+            lines.append("\n")
+            continue
+        if not line.strip():
+            can_start_indented = True
+            lines.append("\n")
+            continue
+        if can_start_indented and _INDENTED_CODE.match(line):
             lines.append("\n")
             continue
         if match := _FENCE_OPEN.match(line):
             marker = match.group(1)
             # CommonMark: info strings for backtick fences cannot contain backticks.
             if marker[0] == "`" and "`" in line[match.end():]:
+                can_start_indented = False
                 lines.append(line)
             else:
                 fence_char = marker[0]
                 fence_len = len(marker)
+                can_start_indented = False
                 lines.append("\n")
             continue
+        can_start_indented = False
         lines.append(line)
     text = "".join(lines)
     out: list[str] = []
@@ -293,7 +306,6 @@ def _finding_signals(body: str) -> tuple[set[int], set[int]]:
         _clean_marker(line)
         for part in summary.text
         for line in "".join(part).splitlines()
-        if not line.startswith(("    ", "\t"))
     ] + summary.headings
     opened: set[int] = set()
     missed: set[int] = set()
