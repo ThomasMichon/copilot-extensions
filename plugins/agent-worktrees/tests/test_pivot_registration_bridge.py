@@ -115,6 +115,42 @@ def test_hashed_legacy_manifest_is_inactive_prunable_and_never_shadows_canonical
     assert (registry / "sample.json").exists()
 
 
+def test_non_hash_alias_pointer_is_inactive_prunable_and_never_shadows_canonical(
+    tmp_path: Path,
+) -> None:
+    source = "sample@example-marketplace"
+    root = tmp_path / "plugin"
+    _command(root)
+    _template(root, label="Canonical")
+    registry = tmp_path / "pivots"
+    registry.mkdir()
+    alias = registry / "aaa.json"
+    alias.write_text(
+        json.dumps(
+            {
+                "schema_version": 3,
+                "plugin": source,
+                "plugin_root": str(root.resolve()),
+                "template": "sample.json",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    report = pivots.scan_pivot_registry(registry, activation_report=_active_report(source, root))
+    assert [p.label for p in report.pivots] == ["Canonical"]
+    assert [c.entry.name for c in report.contributions] == ["sample.json"]
+    assert any(
+        f.entry == str(alias) and f.status == "inactive" and f.reason == "identity-mismatch"
+        for f in report.findings
+    )
+
+    pruned = pivots.prune_stale_entries(report, base=registry, apply=True)
+    assert any(item["entry"] == str(alias) and item["removed"] is True for item in pruned)
+    assert not alias.exists()
+    assert (registry / "sample.json").exists()
+
+
 def test_tampered_bridge_rejected_and_v2_precedence_is_unknown_legacy(tmp_path: Path) -> None:
     source = "sample@example-marketplace"
     root = tmp_path / "plugin"
