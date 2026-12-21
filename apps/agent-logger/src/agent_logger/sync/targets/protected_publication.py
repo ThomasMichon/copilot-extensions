@@ -198,70 +198,116 @@ def _unprotected_destination_files(
                     return stale, True
                 stale += 1
     state = _fs._existing_relative_directory(dest, Path("session-state"))
-    if state is None:
-        return stale, False
-    with os.scandir(_fs._windows_extended_path(state)) as listing:
-        session_ids = sorted(
-            entry.name for entry in listing if entry.is_dir(follow_symlinks=False)
-        )
-    for session_id in session_ids:
-        session_dir = state / session_id
-        receipt = (
-            _read_receipt(dest, session_id)
-            if settings.redact_secrets and _protection.safe_member(session_id)
-            else None
-        )
-        for path in _fs._iter_regular_source_files(session_dir):
-            if _fs._is_excluded_name(path.name):
+    if state is not None:
+        with os.scandir(_fs._windows_extended_path(state)) as listing:
+            session_ids = sorted(
+                entry.name for entry in listing if entry.is_dir(follow_symlinks=False)
+            )
+        for session_id in session_ids:
+            session_dir = state / session_id
+            receipt = (
+                _read_receipt(dest, session_id)
+                if settings.redact_secrets and _protection.safe_member(session_id)
+                else None
+            )
+            for path in _fs._iter_regular_source_files(session_dir):
+                if _fs._is_excluded_name(path.name):
+                    continue
+                budget -= 1
+                if budget < 0:
+                    return stale, True
+                member = path.relative_to(session_dir).as_posix()
+                if not settings.member_included(member):
+                    stale += 1
+                elif settings.redact_secrets:
+                    entry = receipt.files.get(member) if receipt is not None else None
+                    if (
+                        _protection.classify_prior_copy(entry, _regular_file_tuple(path))
+                        != _protection.PRIOR_COPY_PROTECTED
+                    ):
+                        stale += 1
+    archived = _fs._existing_relative_directory(dest, Path("archived"))
+    if archived is not None:
+        from agent_logger import sessions as _sessions
+        from agent_logger.sync import protected_archive as _pa
+
+        with os.scandir(_fs._windows_extended_path(archived)) as listing:
+            archive_names = sorted(
+                entry.name for entry in listing if entry.is_file(follow_symlinks=False)
+            )
+        for name in archive_names:
+            path = archived / name
+            sid = _sessions.archive_stem(path)
+            if sid is None:
                 continue
             budget -= 1
             if budget < 0:
                 return stale, True
-            member = path.relative_to(session_dir).as_posix()
-            if not settings.member_included(member):
+            ref = _sessions.SessionRef(id=sid, kind="archive", path=path, store=archived)
+            if not _pa.has_valid_archive_receipt(archived, ref, settings):
                 stale += 1
-            elif settings.redact_secrets:
-                entry = receipt.files.get(member) if receipt is not None else None
-                if (
-                    _protection.classify_prior_copy(entry, _regular_file_tuple(path))
-                    != _protection.PRIOR_COPY_PROTECTED
-                ):
-                    stale += 1
     return stale, False
 
 
 def _protection_doctor_detail(
-    settings: _protection.ProtectionSettings, root: Path, machine: str | None = None,
+    settings: _protection.ProtectionSettings,
+    root: Path,
+    machine: str | None = None,
+    source: Path | None = None,
 ) -> str:
-    """Doctor detail for session protection, warning about earlier copies.
-
-    A settings change replaces only differing selected files of sessions that
-    are still synced and removes no copy, so a destination can still hold
-    files the current settings did not produce.
-    """
+    """Doctor detail for session protection, warning about earlier copies."""
     detail = settings.describe()
+    from agent_logger.sync.protected_archive_reclaim import (
+        count_quarantined_reclaim_entries,
+    )
+
+    warnings: list[str] = []
+    q_truncated = False
+    if source is not None:
+        src_q, src_trunc = count_quarantined_reclaim_entries(source, _DOCTOR_SCAN_LIMIT)
+        q_truncated = q_truncated or src_trunc
+        if src_q:
+            bound = "at least " if src_trunc else ""
+            warnings.append(
+                f"{bound}{src_q} local session tree(s) retained in "
+                "source/.session-sync-reclaim/ after interrupted or conflicting "
+                "reclamation (inspect and recover any newer events before removing)"
+            )
     if not machine:
-        return (
+        base_note = (
             f"{detail}; note: a settings change replaces only differing "
             "selected files of sessions still synced and removes no copy -- "
             "files outside session_files, withheld files and copies of "
             "sessions no longer synced stay as previously published"
         )
+        return f"{base_note}; warning: " + "; ".join(warnings) if warnings else base_note
     try:
         dest = _fs._existing_relative_directory(root, Path(machine))
         if dest is None:
-            return f"{detail}; nothing published for this machine yet"
+            base_note = f"{detail}; nothing published for this machine yet"
+            return f"{base_note}; warning: " + "; ".join(warnings) if warnings else base_note
         stale, truncated = _unprotected_destination_files(settings, dest)
+        quarantined, dst_trunc = count_quarantined_reclaim_entries(dest, _DOCTOR_SCAN_LIMIT)
+        q_truncated = q_truncated or dst_trunc
     except (OSError, ValueError):
         return f"{detail}; warning: destination not inspected"
     if stale:
         bound = "at least " if truncated else ""
-        return (
-            f"{detail}; warning: {bound}{stale} destination file(s) were not "
-            "produced under these settings and stay as previously published "
-            "(remove them manually if they must not be kept)"
+        warnings.append(
+            f"{bound}{stale} destination file(s) were not produced under these "
+            "settings and stay as previously published (remove them manually "
+            "if they must not be kept)"
         )
-    if truncated:
+    if quarantined:
+        q_bound = "at least " if q_truncated else ""
+        warnings.append(
+            f"{q_bound}{quarantined} session tree(s) retained in "
+            ".session-sync-reclaim/ after interrupted or conflicting "
+            "reclamation (inspect and recover any newer events before removing)"
+        )
+    if warnings:
+        return f"{detail}; warning: " + "; ".join(warnings)
+    if truncated or q_truncated:
         return (
             f"{detail}; warning: destination check stopped after "
             f"{_DOCTOR_SCAN_LIMIT} files"
@@ -286,7 +332,12 @@ def add_doctor_row(target: FilesystemTarget, result: DoctorResult, root: Path) -
         result.add(
             "session protection",
             True,
-            _protection_doctor_detail(target.protection, root, target.doctor_machine),
+            _protection_doctor_detail(
+                target.protection,
+                root,
+                target.doctor_machine,
+                getattr(target, "doctor_source", None),
+            ),
         )
 
 
