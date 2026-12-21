@@ -12,17 +12,21 @@ HARNESS = r"""
 import asyncio, contextlib, json, os, subprocess, sys, threading, uuid
 from pathlib import Path
 from agent_procutil import daemon_instances as api
-from agent_vault import config, keepassxc, service
+from agent_vault import config, keepassxc, service, serving_context
 
 state, mode, transport = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 state.mkdir()
 registry = state / "registry"
 os.environ[config.HOME_ENV] = str(state)
+os.environ[config.RUN_DIR_ENV] = str(state / "run")
+os.environ["AGENT_VAULT_CACHE"] = "0"
 service.PID_FILE = str(state / "vault.pid")
-service.SOCKET_PATH = str(state / "vault.sock")
+config.SOCKET_PATH = service.SOCKET_PATH = str(state / "vault.sock")
 service.PIPE_PATH = r"\\.\pipe\vault-settlement-" + uuid.uuid4().hex
 service.run_dir = lambda: state / "run"
 service.configured_tcp_port = lambda: 0
+if os.name == "nt":
+    serving_context._windows_interactive = lambda: True
 entered, release, settled = (threading.Event() for _ in range(3))
 vault = service.VaultService()
 vault.ttl_override = 0
@@ -106,7 +110,7 @@ async def main():
     await until(unrelated_started.is_set)
     startup_entered = asyncio.Event()
     startup_release = asyncio.Event()
-    original_context = service.resolve_context
+    fail_resident = asyncio.Event()
     close_release = threading.Event()
     close_attempts = []
     close_failed = threading.Event()
@@ -118,7 +122,7 @@ async def main():
         else OSError("fixture intake close failed")
     )
 
-    # Fail after an actual listener has accepted a request, not before startup.
+    # Hold a real listener open before endpoint publication.
     if mode.startswith("startup"):
         if os.name == "nt":
             original_pipe = service.start_pipe_server
@@ -143,6 +147,12 @@ async def main():
         transport_local = "pipe" if os.name == "nt" else "unix"
         assert transport == transport_local
 
+    if mode == "resident-error":
+        async def fail_tick(generation):
+            await fail_resident.wait()
+            raise RuntimeError("fixture resident failed")
+        service.ServiceGeneration.tick = fail_tick
+
     server = asyncio.create_task(service.run_server(vault))
     response_task = None
     try:
@@ -154,6 +164,36 @@ async def main():
         writers.append(writer)
         writer.write((json.dumps(dict(action="get", kpdb=kpdb, entry="fixture")) + "\n").encode())
         await writer.drain()
+        if mode.startswith("startup"):
+            refused = json.loads(await asyncio.wait_for(reader.readline(), 3))
+            assert refused == {"ok": False, "error": "service_transition", "retryable": True}
+            assert not (state / "run" / "endpoint.json").exists()
+            assert not native_calls and not entered.is_set()
+            running()
+            if mode == "startup-cancel":
+                server.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.wait_for(asyncio.shield(server), 4)
+                assert server.cancelled()
+            else:
+                startup_release.set()
+                try:
+                    await asyncio.wait_for(asyncio.shield(server), 4)
+                except RuntimeError as exc:
+                    if os.name == "nt":
+                        assert isinstance(exc, serving_context.ServingContextError)
+                        assert exc.code == "named_pipe_unavailable"
+                    else:
+                        assert str(exc) == "fixture startup failed"
+                else:
+                    raise AssertionError("startup failure was not propagated")
+            assert not native_calls and not vault.cache
+            assert rows()[0]["state"] == "finished", rows()
+            assert not Path(service.PID_FILE).exists()
+            assert not cohost.done()
+            print(json.dumps({"state": rows()[0]["state"], "native_calls": 0, "cohost_preserved": True}))
+            return
+
         response_task = asyncio.create_task(reader.readline())
         await until(entered.is_set)
         running()
@@ -189,16 +229,8 @@ async def main():
             await asyncio.sleep(.03)
             handler.cancel()
 
-        if mode.startswith("startup"):
-            if mode == "startup-cancel":
-                server.cancel()
-            else:
-                # The Windows pipe bind is best-effort; context failure is fatal.
-                if os.name == "nt":
-                    def fail_context(*args, **kwargs):
-                        raise RuntimeError("fixture startup failed")
-                    service.resolve_context = fail_context
-                startup_release.set()
+        if mode == "resident-error":
+            fail_resident.set()
         elif mode == "cancel":
             server.cancel()
         else:
@@ -213,7 +245,7 @@ async def main():
         running()
         assert not settled.is_set()
         assert not vault._credential_lock.acquire(False), "real request lost its credential lock"
-        if mode in {"cancel", "startup-cancel"} or close_mode:
+        if mode == "cancel" or close_mode:
             if close_mode:
                 assert close_failed.is_set()
                 assert {id(listener) for _, listener in listeners} <= set(close_attempts)
@@ -253,11 +285,12 @@ async def main():
             assert close_mode and exc is close_error, exc
             failure_observed = True
         except asyncio.CancelledError:
-            assert mode in {"cancel", "startup-cancel"}
+            assert mode == "cancel"
         except RuntimeError as exc:
-            assert mode.startswith("startup") and str(exc) == "fixture startup failed"
-        if close_mode:
-            assert failure_observed, "first intake-close error was lost"
+            assert mode == "resident-error" and str(exc) == "fixture resident failed"
+            failure_observed = True
+        if close_mode or mode == "resident-error":
+            assert failure_observed, "serving or intake-close error was lost"
         assert settled.is_set() and vault.cache
         if mode != "handler-cancel":
             response = json.loads(await asyncio.wait_for(response_task, 2))
@@ -271,10 +304,10 @@ async def main():
         print(json.dumps({"mode": mode, "transport": transport, "state": rows()[0]["state"],
                           "native_calls": len(native_calls), "cohost_preserved": True}))
     finally:
-        service.resolve_context = original_context
         release.set()
         close_release.set()
         startup_release.set()
+        fail_resident.set()
         unrelated_release.set()
         vault._shutdown = True
         with contextlib.suppress(BaseException):
@@ -303,6 +336,7 @@ with api.daemon_test_lifecycle(owner="vault-direct-settlement", registry_root=re
         ("handler-cancel", "pipe" if sys.platform == "win32" else "tcp"),
         ("startup-error", "pipe" if sys.platform == "win32" else "unix"),
         ("startup-cancel", "pipe" if sys.platform == "win32" else "unix"),
+        ("resident-error", "pipe" if sys.platform == "win32" else "tcp"),
         ("close-error", "pipe" if sys.platform == "win32" else "tcp"),
         ("close-base-error", "pipe" if sys.platform == "win32" else "tcp"),
         ("close-unknown", "pipe" if sys.platform == "win32" else "tcp"),
@@ -325,3 +359,4 @@ def test_direct_server_retains_native_request_until_settled(tmp_path, mode, tran
     summary = json.loads(result.stdout.splitlines()[-1])
     assert summary["state"] == "finished"
     assert summary["cohost_preserved"]
+    assert summary["native_calls"] == (0 if mode.startswith("startup") else 1)
