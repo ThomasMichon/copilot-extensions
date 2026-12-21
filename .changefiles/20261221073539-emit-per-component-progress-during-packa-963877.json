@@ -1,0 +1,9 @@
+{
+  "comment": "Emit per-component progress during packaged bootstrap_manager_release preparation",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
