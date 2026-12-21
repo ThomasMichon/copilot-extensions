@@ -16,38 +16,47 @@ from typing import Any, BinaryIO, Iterator
 @contextmanager
 def observe_profile_progress(
     profiles_root: Path, components: tuple[str, ...], *, enabled: bool,
+    poll_interval: float | None = 0.1,
 ) -> Iterator[Callable[[], None]]:
     """Relay real per-component profile milestones to stderr across captured workers."""
     if not enabled or not components:
         yield lambda: None
         return
     total = len(components)
-    seen: set[tuple[str, str]] = set()
+    milestones: list[tuple[Path, bool, str]] = []
+    for index, name in enumerate(components, start=1):
+        base = profiles_root / name
+        milestones.extend((
+            (base, True, f"({index}/{total}) {name}"),
+            (base / "pylock.toml", False, f"({index}/{total}) {name}: lock resolved"),
+            (base / "registry-lock.json", False, f"({index}/{total}) {name}: ready"),
+        ))
+    cursor = 0
     lock = threading.Lock()
     stop = threading.Event()
 
     def scan() -> None:
+        nonlocal cursor
         with lock:
-            for index, name in enumerate(components, start=1):
-                base = profiles_root / name
-                for phase, target, label in (
-                    ("started", base, f"({index}/{total}) {name}"),
-                    ("locked", base / "pylock.toml", f"({index}/{total}) {name}: lock resolved"),
-                    ("ready", base / "registry-lock.json", f"({index}/{total}) {name}: ready"),
-                ):
-                    key = (name, phase)
-                    if key in seen:
-                        continue
-                    try:
-                        present = target.is_dir() if phase == "started" else target.is_file()
-                    except OSError:
-                        present = False
-                    if present:
-                        seen.add(key)
-                        print(f"[prepare] {label}", file=sys.stderr, flush=True)
+            while cursor < len(milestones):
+                target, is_dir, label = milestones[cursor]
+                try:
+                    present = target.is_dir() if is_dir else target.is_file()
+                except OSError:
+                    present = False
+                if not present:
+                    return
+                cursor += 1
+                print(f"[prepare] {label}", file=sys.stderr, flush=True)
+
+    if poll_interval is None:
+        yield scan
+        return
+
+    interval = poll_interval
 
     def poll() -> None:
-        while not stop.wait(0.1):
+        while not stop.wait(interval):
             scan()
 
     watcher = threading.Thread(target=poll, daemon=True)

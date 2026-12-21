@@ -781,4 +781,45 @@ def test_prepare_paths_emit_real_stderr_progress_without_polluting_stdout(
     assert gen.is_dir()
 
 
+def test_observe_profile_progress_stops_at_first_missing_milestone(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When a sequential profile worker stalls on one component, each scan probes
+    only the next missing milestone instead of scanning unstarted components."""
+    import source_preparation_process as spp
 
+    profiles_root = tmp_path / "profiles"
+    (profiles_root / "app-0").mkdir(parents=True)
+    components = tuple(f"app-{i}" for i in range(16))
+
+    probed: list[Path] = []
+    orig_is_dir = Path.is_dir
+    orig_is_file = Path.is_file
+
+    def counting_is_dir(self: Path) -> bool:
+        probed.append(self)
+        return orig_is_dir(self)
+
+    def counting_is_file(self: Path) -> bool:
+        probed.append(self)
+        return orig_is_file(self)
+
+    monkeypatch.setattr(Path, "is_dir", counting_is_dir)
+    monkeypatch.setattr(Path, "is_file", counting_is_file)
+
+    with spp.observe_profile_progress(
+        profiles_root, components, enabled=True, poll_interval=None,
+    ) as scan:
+        for _ in range(5):
+            scan()
+
+    err = capsys.readouterr().err
+    assert "[prepare] (1/16) app-0" in err
+    assert "lock resolved" not in err
+    # Tick 1 probes app-0 (True) + app-0/pylock.toml (False); ticks 2..5 probe only app-0/pylock.toml.
+    assert probed == [
+        profiles_root / "app-0",
+        *(profiles_root / "app-0" / "pylock.toml" for _ in range(5)),
+    ]
