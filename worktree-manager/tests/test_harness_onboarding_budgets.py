@@ -96,8 +96,8 @@ def test_harness_onboarding_scales_preparation_and_install_budgets_and_logs_phas
             patch.object(registered_suite, "required_applications", return_value=roster), \
             patch.object(registered_suite, "registered_plan", return_value=plan_items), \
             patch.object(onboarding, "install_prepared", side_effect=fake_install), \
-            patch.object(onboarding.promoted_footprint, "validate_promoted_commit"), \
-            patch.object(onboarding.main_marketplace, "sync_main_marketplace_from_checkout"), \
+            patch.object(promoted_footprint, "validate_promoted_commit"), \
+            patch.object(main_marketplace, "sync_main_marketplace_from_checkout"), \
             patch.object(subprocess, "run", side_effect=fake_run):
         code = onboarding.main([
             "--root", str(root),
