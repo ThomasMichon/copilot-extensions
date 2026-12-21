@@ -142,7 +142,10 @@ def write_process_log_meta(
             reason=reason,
         )
         if "pass_outcome" in metadata or "accounting" in metadata:
-            po, _acc = validate_pass_outcome(metadata)
+            try:
+                po, _acc = validate_pass_outcome(metadata)
+            except OSError:
+                po = None
             if po is not None and po["transfer_status"] in {"ok", "partial"}:
                 updated_po = dict(po)
                 updated_po["transfer_status"] = str(metadata["status"])

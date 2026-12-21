@@ -807,5 +807,53 @@ def test_log_only_retry_recovers_persisted_pass_outcome_without_session_transfer
     assert classified.reason == "fresh_complete"
 
 
+def test_corrupt_pass_outcome_preserves_process_log_deferral_on_heartbeat_pass(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    data = _cfg(tmp_path).as_dict()
+    data["sync"]["process_logs"] = {
+        "enabled": True,
+        "source": str(tmp_path / "missing-logs"),
+    }
+    cfg = Config(data, tmp_path / "home")
+    _write_session(cfg.sync_source, "s1")
+    _write_store(cfg.sync_source, {"s1": 1})
+
+    # Seed a clean initial pass (with an existing log source) so the next pass
+    # takes the no-change heartbeat path.
+    logs = tmp_path / "missing-logs"
+    logs.mkdir()
+    (logs / "process-1-2.log").write_text("ok\n", encoding="utf-8")
+    assert engine.run_sync(cfg) == 0
+    _ = capsys.readouterr()
+
+    # Corrupt pass_outcome in sync-meta.json and remove the log source before
+    # the next no-change pass.
+    root = tmp_path / "dest" / "synthetic"
+    corrupted = meta.read_sync_meta(root)
+    assert corrupted is not None
+    corrupted["pass_outcome"] = {"status": ["corrupt"]}
+    (root / "sync-meta.json").write_text(json.dumps(corrupted), encoding="utf-8")
+    (logs / "process-1-2.log").unlink()
+    logs.rmdir()
+
+    # Heartbeat + missing log source + closeout must preserve the observed
+    # partial process-log leg rather than reporting healthy (fresh_complete).
+    assert engine.run_sync(cfg) == 0
+    out = capsys.readouterr().out
+    assert "session-sync: summary pass=partial transfer=partial accounting=ok" in out
+    recorded = meta.read_sync_meta(root)
+    assert recorded is not None
+    assert recorded["status"] == "partial"
+    assert recorded["sync_legs"]["process-logs"]["status"] == "partial"
+    assert recorded["pass_outcome"]["status"] == "partial"
+    assert recorded["pass_outcome"]["transfer_status"] == "partial"
+    assert engine.do_health(
+        cfg, fleet=False, machines=[], max_age_hours=12, partial_threshold=3, json_output=False,
+    ) == 0
+    assert "synthetic: degraded (transient_partial)" in capsys.readouterr().out
+
+
+
 
 
