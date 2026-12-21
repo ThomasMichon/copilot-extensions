@@ -22,13 +22,14 @@ from agent_logger.analytics_aggregate import (
     aggregate_tools,
     slice_session_for_window,
 )
+from agent_logger.analytics_io import detect_archive_wrapper_prefix
 from agent_logger.analytics_pricing import (
     RateCard,
     parse_iso_timestamp,
     resolve_timezone,
 )
 from agent_logger.journal_chain import segment_number
-from agent_logger.source_roots import iter_archive_sources
+from agent_logger.source_roots import ArchiveSource, iter_archive_sources, validate_session_ref
 from agent_logger.sync.lock import sync_lock
 
 DAILY_MACHINE_SCHEMA = "agent-logger.daily-machine-analytics"
@@ -214,6 +215,79 @@ def _rate_card_signature(rate_card: RateCard | None) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
 
 
+def _iter_source_sessions_analytics(source: ArchiveSource) -> list[sessions.SessionRef]:
+    """Discover sessions for analytics with opt-in wrapper-aware archive matching.
+
+    Prefers canonical :meth:`ArchiveSource.iter_sessions`. If an archive store
+    contains a legacy ``<id>/``-wrapped archive paired with a logically
+    identical canonical sibling (or alone), falls back to wrapper-normalized
+    logical comparison (preferring canonical over wrapped) while still
+    rejecting actual content divergence.
+    """
+    try:
+        return list(source.iter_sessions())
+    except ValueError as exc:
+        msg = str(exc)
+        if (
+            "divergent session archive representations" not in msg
+            and "session archive lacks" not in msg
+        ):
+            raise
+
+    source.validate()
+    live_root = source.path / "session-state"
+    archived_root = source.path / "archived"
+    refs: list[sessions.SessionRef] = []
+    seen: set[str] = set()
+
+    if live_root.is_dir():
+        for ref in sessions.iter_session_refs(live_root):
+            validate_session_ref(ref)
+            seen.add(ref.id)
+            refs.append(ref)
+
+    if archived_root.is_dir():
+        by_id: dict[str, list[sessions.SessionRef]] = defaultdict(list)
+        for entry in sorted(archived_root.iterdir(), key=lambda p: p.name):
+            if not entry.is_file():
+                continue
+            stem = sessions.archive_stem(entry)
+            if stem is None or stem in seen:
+                continue
+            by_id[stem].append(
+                sessions.SessionRef(id=stem, kind="archive", path=entry, store=archived_root)
+            )
+        for sid, cand_refs in sorted(by_id.items()):
+            for ref in cand_refs:
+                validate_session_ref(ref)
+            if len(cand_refs) == 1:
+                refs.append(cand_refs[0])
+                continue
+            expected: dict[str, Any] | None = None
+            canonical_choice: sessions.SessionRef | None = None
+            for ref in cand_refs:
+                raw_digests = sessions.codec_for_archive(ref.path).member_digests(ref.path)
+                wrap = detect_archive_wrapper_prefix(raw_digests.keys(), sid)
+                logical = (
+                    {k[len(wrap) :]: v for k, v in raw_digests.items() if k.startswith(wrap)}
+                    if wrap
+                    else raw_digests
+                )
+                if sessions.EVENTS_MEMBER not in logical:
+                    raise ValueError(f"session archive lacks {sessions.EVENTS_MEMBER}: {ref.path}")
+                if not wrap and canonical_choice is None:
+                    canonical_choice = ref
+                if expected is None:
+                    expected = logical
+                elif logical != expected:
+                    raise ValueError(
+                        "divergent session archive representations: "
+                        f"{cand_refs[0].path} and {ref.path}"
+                    )
+            refs.append(canonical_choice or cand_refs[0])
+    return refs
+
+
 def _discover_sources(
     *,
     corpus_root: Path | None,
@@ -250,7 +324,7 @@ def _discover_sources(
             if machine and source.key != machine and _slugify_machine(source.key) != machine:
                 continue
             try:
-                refs = _filter_refs(list(source.iter_sessions()))
+                refs = _filter_refs(_iter_source_sessions_analytics(source))
             except Exception as exc:
                 errors.append(f"{source.key}: {exc}")
                 continue

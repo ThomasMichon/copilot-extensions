@@ -33,13 +33,12 @@ import shutil
 import stat
 import sys
 import tarfile
-import tempfile
 import time
 import zipfile
 import zlib
 from collections import Counter
 from collections.abc import Callable, Iterable
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -275,35 +274,49 @@ def _verify_existing_journal_content(path: Path) -> None:
 
 
 class _DurableJournal:
-    """Pre-opened, validated, no-follow, fsync-per-record JSONL normalization journal."""
+    """Pre-opened, validated, ordinary-publication-guarded JSONL normalization journal."""
 
     def __init__(self, path: Path, corpus_root: Path) -> None:
         self.path = path
         self.corpus_root = corpus_root
         self._fh: TextIO | None = None
+        self._stack = ExitStack()
 
     def open(self) -> None:
         _validate_journal_location(self.path, self.corpus_root)
+        admitted = self._stack.enter_context(
+            ordinary_publication(self.path.parent, self.path.name)
+        )
+        if admitted is None:
+            self._stack.close()
+            raise WorktreeStatePreservationError(
+                "normalization journal would enter a retained worktree-state "
+                f"collection: {self.path}"
+            )
         try:
-            info = self.path.lstat()
-        except FileNotFoundError:
-            pass
-        else:
-            if is_link_or_reparse(self.path, info.st_mode) or not stat.S_ISREG(info.st_mode):
-                raise OSError(f"journal path is not a regular file: {self.path}")
-            _verify_existing_journal_content(self.path)
+            try:
+                info = self.path.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if is_link_or_reparse(self.path, info.st_mode) or not stat.S_ISREG(info.st_mode):
+                    raise OSError(f"journal path is not a regular file: {self.path}")
+                _verify_existing_journal_content(self.path)
 
-        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(self.path, flags, 0o600)
-        try:
-            opened = os.fstat(fd)
-            if not stat.S_ISREG(opened.st_mode):
-                raise OSError(f"journal path is not a regular file: {self.path}")
-            os.fsync(fd)
-            _sync_directory_durable(self.path.parent)
-            self._fh = os.fdopen(fd, "a", encoding="utf-8", newline="\n")
+            flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(self.path, flags, 0o600)
+            try:
+                opened = os.fstat(fd)
+                if not stat.S_ISREG(opened.st_mode):
+                    raise OSError(f"journal path is not a regular file: {self.path}")
+                os.fsync(fd)
+                _sync_directory_durable(self.path.parent)
+                self._fh = os.fdopen(fd, "a", encoding="utf-8", newline="\n")
+            except BaseException:
+                os.close(fd)
+                raise
         except BaseException:
-            os.close(fd)
+            self._stack.close()
             raise
 
     def write(self, entry: dict[str, Any]) -> None:
@@ -319,29 +332,29 @@ class _DurableJournal:
             with suppress(OSError):
                 self._fh.close()
             self._fh = None
+        self._stack.close()
 
 
 def _publish_bytes_exclusive(store: Path, filename: str, data: bytes) -> bool:
-    """Atomically publish *filename* inside *store* only if absent (never overwrite)."""
+    """Atomically publish *filename* inside *store* privately and only if absent."""
+    tmp_name = f".{filename}.{secrets.token_hex(6)}.tmp"
     with publication_directory(store, create=False) as pub:
-        fd, tmp_name = tempfile.mkstemp(
-            dir=str(store), prefix=f".{filename}.", suffix=".tmp"
-        )
-        tmp_path = Path(tmp_name)
+        created = False
         try:
-            with os.fdopen(fd, "wb") as fh:
+            with pub.create(tmp_name, mode=0o600) as fh:
+                created = True
                 fh.write(data)
                 fh.flush()
                 os.fsync(fh.fileno())
             try:
-                os.link(tmp_path, store / filename)
+                os.link(store / tmp_name, store / filename)
             except FileExistsError:
                 return False
             pub.sync()
             return True
         finally:
-            with suppress(OSError):
-                tmp_path.unlink()
+            if created:
+                pub.unlink(tmp_name)
 
 
 def _source_root_for_target(corpus_root: Path, source_key: str) -> Path:
@@ -353,9 +366,38 @@ def _source_root_for_target(corpus_root: Path, source_key: str) -> Path:
     return real
 
 
+def _preserve_posix_access(source: Path, dest: Path) -> bool:
+    """Preserve POSIX mode, owner/group, and refuse if extended ACLs cannot be preserved."""
+    if sys.platform == "win32":
+        return True
+    listxattr = getattr(os, "listxattr", None)
+    if callable(listxattr):
+        try:
+            xattrs = listxattr(source, follow_symlinks=False)
+        except OSError:
+            xattrs = []
+        if any(
+            x in ("system.posix_acl_access", "system.posix_acl_default")
+            or x.startswith("system.posix_acl_")
+            for x in xattrs
+        ):
+            return False
+    orig_stat = source.lstat()
+    dest_stat = dest.lstat()
+    if orig_stat.st_uid != dest_stat.st_uid or orig_stat.st_gid != dest_stat.st_gid:
+        try:
+            os.chown(dest, orig_stat.st_uid, orig_stat.st_gid)
+        except OSError:
+            return False
+    os.chmod(dest, stat.S_IMODE(orig_stat.st_mode) & 0o777)
+    return True
+
+
 def _extract_missing_sidecars_apply(
-    archive_path: Path, session_id: str
+    archive_path: Path, session_id: str, *, writers_quiesced: bool
 ) -> tuple[str, dict[str, Any]]:
+    if not writers_quiesced:
+        return "skipped_writers_not_quiesced", {"reason": "writers_not_quiesced"}
     store = existing_real_directory(archive_path.parent)
     if store is None:
         return "skipped_unsafe", {}
@@ -435,7 +477,6 @@ def _repack_wrapped_archive_apply(
         before_stamp = before_stamps[archive_path]
         if before_stamp[3] > (now_ns - min_settle_ns):
             return "skipped_not_settled", {"reason": "recently_modified"}
-        orig_mode = stat.S_IMODE(archive_path.lstat().st_mode) & 0o777
 
         codec = sessions.codec_for_archive(archive_path)
         raw_digests = codec.member_digests(archive_path)
@@ -474,10 +515,12 @@ def _repack_wrapped_archive_apply(
                     out_fh.flush()
                     os.fsync(out_fh.fileno())
 
-            if os.name == "nt":
+            if sys.platform == "win32":
                 _copy_windows_dacl(archive_path, publish_tmp)
-            else:
-                os.chmod(publish_tmp, orig_mode)
+            elif not _preserve_posix_access(archive_path, publish_tmp):
+                return "skipped_permissions_not_preservable", {
+                    "reason": "cannot_preserve_posix_owner_group_or_acl"
+                }
             _flush_regular_file(publish_tmp)
 
             if on_before_retire is not None:
@@ -501,9 +544,21 @@ def _repack_wrapped_archive_apply(
             shutil.rmtree(stage_parent, ignore_errors=True)
 
 
+def _remove_retired_tree(tree: Path) -> None:
+    """Remove an already-renamed retirement tree, clearing read-only bits if needed."""
+
+    def _handle_readonly(func: Any, path_str: str, _exc: Any) -> None:
+        with suppress(OSError):
+            os.chmod(path_str, stat.S_IREAD | stat.S_IWRITE | stat.S_IEXEC)
+        func(path_str)
+
+    shutil.rmtree(tree, onerror=_handle_readonly)
+
+
 def _retire_identical_live_overlap_apply(
     live_dir: Path,
     archived_root: Path,
+    source_root: Path,
     session_id: str,
     *,
     now_ns: int,
@@ -566,6 +621,15 @@ def _retire_identical_live_overlap_apply(
     if sessions.EVENTS_MEMBER not in comparable_live or comparable_live != comparable_archive:
         return "skipped_conflict", {}
 
+    # Flush surviving archive(s) and parent directory FIRST, BEFORE the final
+    # stamp check, so any append/rotation while flushing is caught before deletion.
+    try:
+        for p in arc_paths:
+            _flush_regular_file(p)
+        _sync_directory_durable(real_archived)
+    except OSError as exc:
+        return "error_durability_flush", {"error": str(exc)}
+
     if on_before_retire is not None:
         on_before_retire("retire_identical_live_overlap", live_dir)
 
@@ -589,16 +653,20 @@ def _retire_identical_live_overlap_apply(
     ):
         return "skipped_source_changed", {}
 
-    # Flush every verified surviving archive and its parent directory BEFORE
-    # deleting the live copy so power loss cannot lose both copies.
-    try:
-        for p in arc_paths:
-            _flush_regular_file(p)
-        _sync_directory_durable(real_archived)
-    except OSError as exc:
-        return "error_durability_flush", {"error": str(exc)}
-
-    shutil.rmtree(live_dir)
+    # Atomically rename live_dir out of session-state/ into a private same-FS
+    # retirement area before removing it, so an interrupted or read-only removal
+    # can never leave a half-deleted live session shadowing the archive.
+    retire_area = source_root / ".corpus-retire-staging"
+    if not retire_area.exists():
+        with publication_directory(source_root, create=False) as pub:
+            with suppress(FileExistsError):
+                pub.mkdir(".corpus-retire-staging", private=True)
+    moved_target = retire_area / f"{session_id}-{secrets.token_hex(6)}"
+    os.rename(live_dir, moved_target)
+    _sync_directory_durable(live_dir.parent)
+    _remove_retired_tree(moved_target)
+    with suppress(OSError):
+        retire_area.rmdir()
     return "applied", {
         "verified_archives": [p.name for p in arc_paths],
         "retired_files": len(before_stamps),
@@ -708,7 +776,9 @@ def normalize_corpus(
                     if not acquired:
                         outcome, details = "skipped_writer_busy", {"lock": str(lock_file)}
                     elif action == "extract_missing_sidecars":
-                        outcome, details = _extract_missing_sidecars_apply(target, str(session_id))
+                        outcome, details = _extract_missing_sidecars_apply(
+                            target, str(session_id), writers_quiesced=writers_quiesced
+                        )
                     elif action == "repack_wrapped_archive":
                         outcome, details = _repack_wrapped_archive_apply(
                             target,
@@ -722,6 +792,7 @@ def normalize_corpus(
                         outcome, details = _retire_identical_live_overlap_apply(
                             target,
                             source_root / "archived",
+                            source_root,
                             str(session_id),
                             now_ns=now_ns,
                             min_settle_ns=min_settle_ns,

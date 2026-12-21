@@ -154,7 +154,7 @@ def _snapshot_tree(root: Path) -> tuple[dict[str, FileStamp], bool, list[str]]:
             child = cur_dir / entry.name
             rel = f"{prefix}/{entry.name}" if prefix else entry.name
             try:
-                info = entry.stat(follow_symlinks=False)
+                info = child.lstat()
             except OSError:
                 has_unsafe = True
                 continue
@@ -483,6 +483,8 @@ def _audit_source(
         wrapped_paths: dict[Path, str] = {}
         read_errors = 0
 
+        wrapped_candidates: list[tuple[Path, str, int, bool, str | None]] = []
+
         for arc_path in arc_paths:
             try:
                 codec = sessions.codec_for_archive(arc_path)
@@ -506,19 +508,9 @@ def _audit_source(
                         if not arc_settled
                         else ("writers_not_quiesced" if not writers_quiesced else None)
                     )
-                    findings.append({
-                        "kind": "wrapped_archive",
-                        "source_key": source.key,
-                        "session_id": sid,
-                        "path": str(arc_path),
-                        "action": "repack_wrapped_archive",
-                        "settled": can_repack,
-                        "settle_reason": repack_reason,
-                        "details": {
-                            "codec": codec.name,
-                            "member_count": len(logical),
-                        },
-                    })
+                    wrapped_candidates.append(
+                        (arc_path, codec.name, len(logical), can_repack, repack_reason)
+                    )
                     chain = inspect_archive_journal_chain_bounded(
                         arc_path, wrapper_prefix=wrap_prefix
                     )
@@ -570,6 +562,26 @@ def _audit_source(
         )
         all_canonical_agree = all_logical_agree and not wrapped_paths
 
+        # Gate actionable wrapped repacks on all_logical_agree so conflicting
+        # same-ID archive sets are reported read-only instead of planned.
+        for arc_path, codec_name, mem_count, can_repack, repack_reason in wrapped_candidates:
+            findings.append({
+                "kind": "wrapped_archive",
+                "source_key": source.key,
+                "session_id": sid,
+                "path": str(arc_path),
+                "action": "repack_wrapped_archive" if all_logical_agree else None,
+                "settled": can_repack if all_logical_agree else False,
+                "settle_reason": (
+                    repack_reason if all_logical_agree else "archive_set_disagrees_or_unreadable"
+                ),
+                "details": {
+                    "codec": codec_name,
+                    "member_count": mem_count,
+                    "blocked_by_conflict": not all_logical_agree,
+                },
+            })
+
         if len(ordered_logical) > 1:
             same = all(d == ordered_logical[0][1] for _, d in ordered_logical[1:])
             findings.append({
@@ -601,7 +613,8 @@ def _audit_source(
                     "session_id": sid,
                     "path": str(primary_arc),
                     "action": "extract_missing_sidecars",
-                    "settled": True,
+                    "settled": writers_quiesced,
+                    "settle_reason": None if writers_quiesced else "writers_not_quiesced",
                     "details": {
                         "missing_members": missing_sc,
                         "verified_archive_count": len(ordered_logical),
@@ -747,6 +760,39 @@ def _audit_source(
     return stats, findings, source_errors
 
 
+def _resolve_single_source(resolved: Path, source_filter: str) -> ArchiveSource | None:
+    """Resolve one validated *source_filter* directly without scanning sibling groups."""
+    from agent_logger.source_roots import LayoutKind, _source, validate_source_key
+    from agent_logger.sync.worktree_state_namespace import is_namespace_directory
+
+    key = validate_source_key(source_filter)
+    parts = key.split("/")
+    if len(parts) == 1:
+        layout: LayoutKind = "flat"
+        target = resolved / parts[0]
+        if not target.exists():
+            return None
+        if is_namespace_directory(resolved, parts[0]):
+            return None
+        return _source(resolved, target, layout)
+
+    group_name, leaf_name = parts
+    group_dir = resolved / group_name
+    if not group_dir.exists():
+        return None
+    if existing_real_directory(group_dir) is None:
+        raise SourceLayoutError(f"unsafe or linked provider group: {group_dir}")
+    if is_namespace_directory(resolved, group_name):
+        return None
+    target = group_dir / leaf_name
+    if not target.exists():
+        return None
+    if is_namespace_directory(group_dir, leaf_name):
+        return None
+    layout = "container" if group_name.endswith(".containers") else "codespace"
+    return _source(resolved, target, layout)
+
+
 def audit_corpus(
     root: Path,
     *,
@@ -778,9 +824,20 @@ def audit_corpus(
             "details": {"error": str(exc)},
         })
 
-    for source in iter_archive_sources(resolved, on_error=_on_error):
-        if source_filter and source.key != source_filter:
-            continue
+    if source_filter is not None:
+        if existing_real_directory(resolved) is None:
+            raise SourceLayoutError(f"missing or unsafe archive directory: {resolved}")
+        selected_sources: list[ArchiveSource] = []
+        try:
+            one = _resolve_single_source(resolved, source_filter)
+            if one is not None:
+                selected_sources.append(one)
+        except (OSError, ValueError) as exc:
+            _on_error(source_filter, exc)
+    else:
+        selected_sources = list(iter_archive_sources(resolved, on_error=_on_error))
+
+    for source in selected_sources:
         try:
             stats, s_findings, s_errors = _audit_source(
                 source,

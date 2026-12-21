@@ -45,9 +45,9 @@ from agent_logger.analytics_pricing import (
     parse_iso_timestamp,
     path_to_ref,
     percentile,
-    read_origin_compat,
+    read_archive_metadata_if_missing,
+    read_sidecar_metadata_fast,
     read_usage_evidence_fallback,
-    read_workspace_compat,
     resolve_timezone,
     safe_float,
     safe_int,
@@ -124,9 +124,7 @@ def analyze_session(
     """
     ref = session if isinstance(session, sessions.SessionRef) else path_to_ref(session)
     tz = resolve_timezone(tz_name)
-    workspace = read_workspace_compat(ref)
-    origin = read_origin_compat(ref)
-
+    workspace, origin = read_sidecar_metadata_fast(ref)
     session_id = ref.id
     effective_machine = machine or origin.get("machine") or origin.get("host") or "unknown"
     cwd = workspace.get("cwd") or ""
@@ -268,8 +266,12 @@ def analyze_session(
         return entry
 
     chain_status_sink: list[Any] = []
+    wrapper_prefix_sink: list[str] = []
     for raw_line in iter_events_lines(
-        ref, since_cutoff_epoch=since_cutoff_epoch, chain_status_sink=chain_status_sink
+        ref,
+        since_cutoff_epoch=since_cutoff_epoch,
+        chain_status_sink=chain_status_sink,
+        wrapper_prefix_sink=wrapper_prefix_sink,
     ):
         line = raw_line.strip()
         if not line:
@@ -659,6 +661,20 @@ def analyze_session(
                 shutdown_snapshot = snap
                 shutdown_ts = ts
 
+    resolved_wrap = wrapper_prefix_sink[-1] if wrapper_prefix_sink else ""
+    workspace, origin = read_archive_metadata_if_missing(
+        ref, workspace, origin, wrapper_prefix=resolved_wrap
+    )
+    cwd = cwd or workspace.get("cwd") or ""
+    git_root = git_root or workspace.get("git_root") or ""
+    branch = branch or workspace.get("branch") or ""
+    repository = repository or workspace.get("repository") or ""
+    raw_summary = raw_summary or workspace.get("summary") or ""
+    first_ts = first_ts or parse_iso_timestamp(workspace.get("created_at"))
+    last_ts = last_ts or parse_iso_timestamp(workspace.get("updated_at"))
+    if not machine and origin:
+        effective_machine = origin.get("machine") or origin.get("host") or effective_machine
+
     # Choose the single preferred accounting source after scanning (never mix).
     first_turn_input_tokens: int | None = None
     if primary_models:
@@ -675,7 +691,7 @@ def analyze_session(
         accounting_source = "none"
         model_buckets = defaultdict(UsageBucket)
         day_model_buckets = defaultdict(lambda: defaultdict(UsageBucket))
-        ev_records = read_usage_evidence_fallback(ref)
+        ev_records = read_usage_evidence_fallback(ref, wrapper_prefix=resolved_wrap)
         if ev_records:
             accounting_source = "usage-evidence"
             for rec in ev_records:
@@ -891,6 +907,7 @@ def analyze_session(
         source_layout=source_layout,
         venue_kind=venue_kind,
         chain_status=chain_status_sink[-1] if chain_status_sink else None,
+        wrapper_prefix=resolved_wrap,
     )
 
     return {

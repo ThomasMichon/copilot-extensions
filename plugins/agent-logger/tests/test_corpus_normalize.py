@@ -528,10 +528,9 @@ def test_audit_and_normalize_dry_run_apply_and_idempotency(tmp_path: Path) -> No
     assert fc["housekeeping_dir_in_session_state"] == 1
     assert fc["evidence_only_session"] == 1
 
-    # Dry-run without writers_quiesced blocks BOTH live retirement AND wrapped repack
+    # Dry-run without writers_quiesced blocks all mutating actions
     dry_unquiesced = normalize_corpus(corpus, apply=False, writers_quiesced=False)
-    assert dry_unquiesced["outcome_counts"]["would_skip_writers_not_quiesced"] == 3
-    assert dry_unquiesced["outcome_counts"]["planned"] == 1  # extract_missing_sidecars
+    assert dry_unquiesced["outcome_counts"]["would_skip_writers_not_quiesced"] == 4
 
     # Dry-run with writers_quiesced plans all 4 safe operations without writing
     dry = normalize_corpus(corpus, apply=False, writers_quiesced=True)
@@ -727,7 +726,9 @@ def test_cli_corpus_audit_normalize_bad_args_and_corrupt_archive(
     assert dry_out["mode"] == "dry-run"
     assert not (arc / "sess-cli-ok.workspace.yaml").exists()
 
-    rc_apply = cli_main(["corpus", "normalize", "--root", str(corpus), "--apply"])
+    rc_apply = cli_main(
+        ["corpus", "normalize", "--root", str(corpus), "--apply", "--writers-quiesced"]
+    )
     assert rc_apply == 0
     apply_out = json.loads(capsys.readouterr().out)
     assert apply_out["outcome_counts"] == {"applied": 1}
@@ -870,3 +871,64 @@ def test_bidirectional_overlap_unterminated_journal_and_archive_worktree_guard(
     ops = [op for op in res["operations"] if op["action"] == "extract_missing_sidecars"]
     assert ops and ops[0]["outcome"] == "skipped_worktree_state_protected"
     assert not (arc / "sess-extra-arc.workspace.yaml").exists()
+
+
+def test_same_size_same_mtime_replacement_and_grouped_source_isolation(tmp_path: Path) -> None:
+    corpus = tmp_path / "corpus"
+    host = corpus / "host-win"
+    ss = host / "session-state"
+    arc = host / "archived"
+
+    # 1. Atomic same-size, same-mtime replacement of events.jsonl during flush/before retire
+    s_rep = _make_live_session(ss, "sess-rep", _sample_events("sess-rep"), age_hours=72)
+    sessions.archive_session(s_rep, arc, codec="targz")
+    _set_tree_age(s_rep, age_hours=72)
+
+    def _replace_same_size_mtime(action: str, target: Path) -> None:
+        if action != "retire_identical_live_overlap" or target.name != "sess-rep":
+            return
+        ev = target / "events.jsonl"
+        orig = ev.read_bytes()
+        st = ev.stat()
+        # Same exact byte length, different content, identical mtime, new inode!
+        swapped = orig.replace(b'"hi"', b'"yo"')
+        assert len(swapped) == len(orig)
+        tmp = target / ".events.swap"
+        tmp.write_bytes(swapped)
+        os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+        os.replace(tmp, ev)
+
+    res = normalize_corpus(
+        corpus,
+        apply=True,
+        source_filter="host-win",
+        writers_quiesced=True,
+        on_before_retire=_replace_same_size_mtime,
+    )
+    ops = [op for op in res["operations"] if op["session_id"] == "sess-rep"]
+    assert ops and ops[0]["outcome"] == "skipped_source_changed"
+    assert s_rep.exists()
+    assert b'"yo"' in (s_rep / "events.jsonl").read_bytes()
+
+    # 2. Grouped --source ignores broken sibling provider group (.codespaces file instead of dir)
+    (corpus / ".codespaces").write_text("broken-non-dir-group", encoding="utf-8")
+    ctr_ss = corpus / "host-win.containers" / "ctr-ok" / "session-state"
+    _make_live_session(ctr_ss, "sess-ctr-ok", _sample_events("sess-ctr-ok"), age_hours=72)
+    scoped_ctr = audit_corpus(
+        corpus, source_filter="host-win.containers/ctr-ok", writers_quiesced=True
+    )
+    assert scoped_ctr["errors"] == []
+    assert scoped_ctr["source_count"] == 1
+
+    # 3. Conflicting wrapped ZIP + different canonical TAR -> dry-run MUST NOT plan repack
+    ev_a = "\n".join(json.dumps(e) for e in _sample_events("sess-wconf")).encode() + b"\n"
+    _make_wrapped_zip(arc / "sess-wconf.zip", "sess-wconf", {"events.jsonl": ev_a})
+    stage = tmp_path / "_stage_wc"
+    s_b = _make_live_session(
+        stage, "sess-wconf", _sample_events("sess-wconf", legacy_assistant_usage=True)
+    )
+    sessions.get_codec("targz").archive_dir(s_b, arc / "sess-wconf.tar.gz")
+    dry_wc = normalize_corpus(
+        corpus, apply=False, source_filter="host-win", writers_quiesced=True
+    )
+    assert all(op["session_id"] != "sess-wconf" for op in dry_wc["operations"])

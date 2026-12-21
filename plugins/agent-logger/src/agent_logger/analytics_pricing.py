@@ -25,7 +25,13 @@ from agent_logger.analytics_io import (
     iter_events_lines as iter_events_lines,
 )
 from agent_logger.analytics_io import (
+    read_archive_metadata_if_missing as read_archive_metadata_if_missing,
+)
+from agent_logger.analytics_io import (
     read_origin_compat as read_origin_compat,
+)
+from agent_logger.analytics_io import (
+    read_sidecar_metadata_fast as read_sidecar_metadata_fast,
 )
 from agent_logger.analytics_io import (
     read_usage_evidence_fallback as read_usage_evidence_fallback,
