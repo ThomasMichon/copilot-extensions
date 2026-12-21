@@ -555,7 +555,6 @@ class TarGzCodec(Codec):
         stage_dir: Path | None = None,
         stage_mapper: Callable[[str], str | None] | None = None,
         staged: dict[str, Path] | None = None,
-        digest_all: bool = False,
     ) -> tuple[dict[str, ArchiveMemberDigest], dict[str, bytes]]:
         result: dict[str, ArchiveMemberDigest] = {}
         names: set[str] = set()
@@ -583,7 +582,7 @@ class TarGzCodec(Codec):
                     out_path.parent.mkdir(parents=True, exist_ok=True)
                     with source, out_path.open("xb") as out_fh:
                         result[name] = _copy_and_digest(
-                            source, out_fh, info.size, digest=digest_all,
+                            source, out_fh, info.size, digest=False,
                         )
                     selected_total += result[name].size
                     if staged is not None:
@@ -596,7 +595,7 @@ class TarGzCodec(Codec):
                     with source:
                         result[name] = _copy_and_digest(
                             source, destination, info.size,
-                            digest=digest_all or (wanted is None and stage_mapper is None) or keep,
+                            digest=(wanted is None and stage_mapper is None) or keep,
                         )
                     if destination is not None:
                         selected[name] = destination.getvalue()

@@ -11,6 +11,7 @@ oldest surviving segment, as in the runtime's own journal reader.
 
 from __future__ import annotations
 
+import codecs
 import json
 import stat
 from collections.abc import Callable, Generator, Iterable, Iterator
@@ -21,7 +22,8 @@ from typing import Protocol
 
 HEAD_SEGMENT = "events.jsonl"
 _MAX_SEGMENTS = 100_000
-_MAX_PREFIX_LINE_CHARS = 1024 * 1024  # 1 MiB cap for bounded journal prefix probes
+_MAX_PREFIX_LINE_CHARS = 1024 * 1024  # 1 MiB cap for bounded journal prefix inspection
+_MAX_REPLAY_PREFIX_LINE_CHARS = 64 * 1024 * 1024  # 64 MiB cap for bounded replay checkpoints
 
 OpenSegment = Callable[[str], AbstractContextManager[Iterable[str] | None]]
 
@@ -37,6 +39,7 @@ class JournalChainStatus:
     declared_rotation: bool = False
     cutoff_pruned: bool = False
     prefix_oversized: bool = False
+    prefix_unclassified: bool = False
 
     @property
     def segment_count(self) -> int:
@@ -50,7 +53,11 @@ class JournalChainStatus:
             or self.limit_exceeded
         ):
             return False
-        if self.segment_count == 0 or self.cutoff_pruned or self.prefix_oversized:
+        if (
+            self.segment_count == 0
+            or self.cutoff_pruned
+            or self.prefix_unclassified
+        ):
             return None
         return True
 
@@ -299,16 +306,28 @@ def _next_bounded_line(
     return line, False
 
 
-def _finish_line_for_replay(stream: _TextLines | Iterator[str], chunk: str) -> str:
-    """Reassemble a line that exceeded the prefix bound only when replaying history."""
+def _finish_line_for_replay(
+    stream: _TextLines | Iterator[str],
+    chunk: str,
+    max_replay_chars: int,
+) -> tuple[str, bool]:
+    """Reassemble an oversized prefix line up to *max_replay_chars* during replay.
+
+    Returns ``(line_text, exceeded_replay_limit)``. Never calls unbounded
+    ``readline()``.
+    """
     if chunk.endswith("\n"):
-        return chunk
+        return chunk, len(chunk) > max_replay_chars
+    if len(chunk) > max_replay_chars:
+        return chunk, True
     readline = getattr(stream, "readline", None)
     if callable(readline):
-        rest = readline()
+        remaining = max_replay_chars - len(chunk) + 1
+        rest = readline(remaining)
         if isinstance(rest, str):
-            return chunk + rest
-    return chunk
+            combined = chunk + rest
+            return combined, len(combined) > max_replay_chars
+    return chunk, len(chunk) > max_replay_chars
 
 
 def _read_prefix_status(
@@ -317,16 +336,19 @@ def _read_prefix_status(
     capture_pending: bool = False,
     full_checkpoint_filter: bool = False,
     max_line_chars: int = _MAX_PREFIX_LINE_CHARS,
-) -> tuple[str | None, str | None, bool, int, bool, list[str]]:
-    """Return ``(valid_prev, invalid_prev, declared_link, skip_count, oversized, pending)``.
+    max_replay_line_chars: int = _MAX_REPLAY_PREFIX_LINE_CHARS,
+) -> tuple[str | None, str | None, bool, int, bool, bool, list[str]]:
+    """Return ``(prev, invalid_prev, declared, skip, oversized, unclassified, pending)``.
 
     During read-only inspection (``full_checkpoint_filter=False``), both the
     initial journal-link probe and subsequent checkpoint probe read at most
     ``max_line_chars`` per line at the stream (matching :func:`history_start`)
-    and stop immediately on an oversized line, reporting ``oversized=True``.
+    and stop immediately on an oversized line, reporting ``oversized=True`` and
+    ``unclassified=True``.
     During history replay (``full_checkpoint_filter=True``), oversized lines
-    are reassembled so oversized ``checkpoint: true`` records and any following
-    checkpoints continue to be filtered from original history.
+    are read up to the explicit ``max_replay_line_chars`` bound, preserving
+    ``oversized=True`` while marking ``unclassified=True`` only when the replay
+    limit itself prevents classifying the prefix.
     """
     stream: _TextLines | Iterator[str]
     if callable(getattr(lines, "readline", None)):
@@ -336,16 +358,26 @@ def _read_prefix_status(
     count = 0
     first_raw = ""
     first = ""
+    saw_oversized = False
     while True:
         line, oversized = _next_bounded_line(stream, max_line_chars)
         if line is None:
-            return None, None, False, 0, False, []
+            return None, None, False, 0, saw_oversized, False, []
         count += 1
         if oversized:
+            saw_oversized = True
             if not full_checkpoint_filter:
-                pending = [_finish_line_for_replay(stream, line)] if capture_pending else []
-                return None, None, False, 0, True, pending
-            line = _finish_line_for_replay(stream, line)
+                pending = (
+                    [_finish_line_for_replay(stream, line, max_replay_line_chars)[0]]
+                    if capture_pending
+                    else []
+                )
+                return None, None, False, 0, True, True, pending
+            line, replay_exceeded = _finish_line_for_replay(
+                stream, line, max_replay_line_chars
+            )
+            if replay_exceeded:
+                return None, None, False, 0, True, True, ([line] if capture_pending else [])
         stripped = line.strip().strip("\0")
         if stripped:
             first_raw = line
@@ -358,26 +390,181 @@ def _read_prefix_status(
         or link.get("type") != "session.journal_link"
         or link.get("checkpoint") is True
     ):
-        return None, None, False, 0, False, pending_first
+        return None, None, False, 0, saw_oversized, False, pending_first
     data = link.get("data")
     previous = data.get("previousFile") if isinstance(data, dict) else None
     if not isinstance(previous, str) or segment_number(previous) is None:
         # Fixed content-free diagnostic: never copy raw/arbitrary previousFile values.
-        return None, "invalid-journal-link", True, 0, False, pending_first
+        return None, "invalid-journal-link", True, 0, saw_oversized, False, pending_first
     skip = count
     while True:
         line, oversized = _next_bounded_line(stream, max_line_chars)
         if line is None:
-            return previous, None, True, skip, False, []
+            return previous, None, True, skip, saw_oversized, False, []
         if oversized:
+            saw_oversized = True
             if not full_checkpoint_filter:
-                pending = [_finish_line_for_replay(stream, line)] if capture_pending else []
-                return previous, None, True, skip, True, pending
-            line = _finish_line_for_replay(stream, line)
+                pending = (
+                    [_finish_line_for_replay(stream, line, max_replay_line_chars)[0]]
+                    if capture_pending
+                    else []
+                )
+                return previous, None, True, skip, True, True, pending
+            line, replay_exceeded = _finish_line_for_replay(
+                stream, line, max_replay_line_chars
+            )
+            if replay_exceeded:
+                return previous, None, True, skip, True, True, ([line] if capture_pending else [])
         event = _json_object(line.strip())
         if event is None or event.get("checkpoint") is not True:
-            return previous, None, True, skip, False, ([line] if capture_pending else [])
+            return (
+                previous,
+                None,
+                True,
+                skip,
+                saw_oversized,
+                False,
+                ([line] if capture_pending else []),
+            )
         skip += 1
+
+
+class StreamingPrefixProbe:
+    """Incrementally capture a segment's bounded prefix status from streamed bytes.
+
+    Uses at most ``max_line_chars`` buffered characters and stops buffering as
+    soon as the link-and-checkpoint prefix ends or an oversized line appears,
+    so callers hashing multi-gigabyte TAR segments need zero temporary disk.
+    """
+
+    def __init__(self, *, max_line_chars: int = _MAX_PREFIX_LINE_CHARS) -> None:
+        self._max_chars = max_line_chars
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        self._buf = ""
+        self._done = False
+        self._stage = "start"
+        self.previous: str | None = None
+        self.invalid_predecessor: str | None = None
+        self.declared_rotation: bool = False
+        self.prefix_oversized: bool = False
+
+    def feed(self, chunk: bytes) -> None:
+        if self._done or not chunk:
+            return
+        self._consume_text(self._decoder.decode(chunk, final=False))
+
+    def finish(self) -> tuple[str | None, str | None, bool, bool]:
+        if not self._done:
+            self._consume_text(self._decoder.decode(b"", final=True))
+            if not self._done and self._buf:
+                self._process_line(self._buf)
+                self._buf = ""
+            self._done = True
+        return (
+            self.previous,
+            self.invalid_predecessor,
+            self.declared_rotation,
+            self.prefix_oversized,
+        )
+
+    def _consume_text(self, text: str) -> None:
+        pos = 0
+        n = len(text)
+        while not self._done and pos < n:
+            nl = text.find("\n", pos)
+            if nl == -1:
+                piece = text[pos:]
+                if len(self._buf) + len(piece) > self._max_chars:
+                    self.prefix_oversized = True
+                    self._buf = ""
+                    self._done = True
+                    return
+                self._buf += piece
+                return
+            piece = text[pos : nl + 1]
+            pos = nl + 1
+            if len(self._buf) + len(piece) > self._max_chars:
+                self.prefix_oversized = True
+                self._buf = ""
+                self._done = True
+                return
+            line = self._buf + piece
+            self._buf = ""
+            self._process_line(line)
+
+    def _process_line(self, line: str) -> None:
+        if self._stage == "start":
+            stripped = line.strip().strip("\0")
+            if not stripped:
+                return
+            link = _json_object(stripped)
+            if (
+                link is None
+                or link.get("type") != "session.journal_link"
+                or link.get("checkpoint") is True
+            ):
+                self._done = True
+                return
+            self.declared_rotation = True
+            data = link.get("data")
+            previous = data.get("previousFile") if isinstance(data, dict) else None
+            if not isinstance(previous, str) or segment_number(previous) is None:
+                self.invalid_predecessor = "invalid-journal-link"
+                self._done = True
+                return
+            self.previous = previous
+            self._stage = "checkpoints"
+            return
+        event = _json_object(line.strip())
+        if event is None or event.get("checkpoint") is not True:
+            self._done = True
+
+
+def chain_status_from_prefixes(
+    prefixes: dict[str, tuple[str | None, str | None, bool, bool]],
+) -> JournalChainStatus:
+    """Resolve a :class:`JournalChainStatus` from pre-captured segment prefix tuples."""
+    head = prefixes.get(HEAD_SEGMENT)
+    if head is None:
+        return JournalChainStatus(segments=())
+    previous, invalid_prev, declared, prefix_oversized = head
+    predecessors: list[str] = []
+    missing: str | None = None
+    invalid: str | None = invalid_prev
+    limit_exceeded = False
+    current: int | None = None
+    while previous is not None:
+        if len(predecessors) >= _MAX_SEGMENTS:
+            limit_exceeded = True
+            break
+        number = segment_number(previous)
+        if number is None or (current is not None and number >= current):
+            invalid = previous
+            break
+        seg = prefixes.get(previous)
+        if seg is None:
+            missing = previous
+            break
+        next_prev, next_invalid, _, seg_oversized = seg
+        if seg_oversized:
+            prefix_oversized = True
+        predecessors.append(previous)
+        current = number
+        if next_invalid is not None:
+            invalid = next_invalid
+            break
+        previous = next_prev
+    predecessors.reverse()
+    predecessors.append(HEAD_SEGMENT)
+    return JournalChainStatus(
+        segments=tuple(predecessors),
+        missing_predecessor=missing,
+        invalid_predecessor=invalid,
+        limit_exceeded=limit_exceeded,
+        declared_rotation=declared,
+        prefix_oversized=prefix_oversized,
+        prefix_unclassified=prefix_oversized,
+    )
 
 
 def inspect_journal_chain(
@@ -396,8 +583,8 @@ def inspect_journal_chain(
     with open_segment(HEAD_SEGMENT) as head:
         if head is None:
             return JournalChainStatus(segments=())
-        previous, invalid_prev, declared, _, prefix_oversized, _ = _read_prefix_status(
-            head, max_line_chars=max_line_chars
+        previous, invalid_prev, declared, _, prefix_oversized, prefix_unclassified, _ = (
+            _read_prefix_status(head, max_line_chars=max_line_chars)
         )
 
     predecessors: list[str] = []
@@ -417,11 +604,13 @@ def inspect_journal_chain(
             if lines is None:
                 missing = previous
                 break
-            next_prev, next_invalid, _, _, seg_oversized, _ = _read_prefix_status(
-                lines, max_line_chars=max_line_chars
+            next_prev, next_invalid, _, _, seg_oversized, seg_unclassified, _ = (
+                _read_prefix_status(lines, max_line_chars=max_line_chars)
             )
             if seg_oversized:
                 prefix_oversized = True
+            if seg_unclassified:
+                prefix_unclassified = True
         predecessors.append(previous)
         current = number
         if next_invalid is not None:
@@ -437,6 +626,7 @@ def inspect_journal_chain(
         limit_exceeded=limit_exceeded,
         declared_rotation=declared,
         prefix_oversized=prefix_oversized,
+        prefix_unclassified=prefix_unclassified,
     )
 
 
@@ -446,6 +636,7 @@ def iter_history_lines_with_status(
     *,
     is_cutoff_pruned: Callable[[str], bool] | None = None,
     max_line_chars: int = _MAX_PREFIX_LINE_CHARS,
+    max_replay_line_chars: int = _MAX_REPLAY_PREFIX_LINE_CHARS,
 ) -> Generator[str, None, None]:
     """Yield original history lines and append one :class:`JournalChainStatus` to *status_sink*.
 
@@ -461,11 +652,20 @@ def iter_history_lines_with_status(
             status_sink.append(JournalChainStatus(segments=()))
             return
         head_lines = head if hasattr(head, "readline") else iter(head)
-        previous, invalid_prev, declared, _, prefix_oversized, pending = _read_prefix_status(
+        (
+            previous,
+            invalid_prev,
+            declared,
+            _,
+            prefix_oversized,
+            prefix_unclassified,
+            pending,
+        ) = _read_prefix_status(
             head_lines,
             capture_pending=True,
             full_checkpoint_filter=True,
             max_line_chars=max_line_chars,
+            max_replay_line_chars=max_replay_line_chars,
         )
         plan: list[tuple[str, int]] = []
         missing: str | None = None
@@ -488,13 +688,18 @@ def iter_history_lines_with_status(
                     else:
                         missing = previous
                     break
-                next_prev, next_invalid, _, skip, seg_oversized, _ = _read_prefix_status(
-                    lines,
-                    full_checkpoint_filter=True,
-                    max_line_chars=max_line_chars,
+                next_prev, next_invalid, _, skip, seg_oversized, seg_unclassified, _ = (
+                    _read_prefix_status(
+                        lines,
+                        full_checkpoint_filter=True,
+                        max_line_chars=max_line_chars,
+                        max_replay_line_chars=max_replay_line_chars,
+                    )
                 )
                 if seg_oversized:
                     prefix_oversized = True
+                if seg_unclassified:
+                    prefix_unclassified = True
             plan.append((previous, skip))
             current = number
             if next_invalid is not None:
@@ -525,6 +730,7 @@ def iter_history_lines_with_status(
                     declared_rotation=declared,
                     cutoff_pruned=cutoff_pruned,
                     prefix_oversized=prefix_oversized,
+                    prefix_unclassified=prefix_unclassified,
                 )
             )
 

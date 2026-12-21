@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import shutil
@@ -19,7 +20,9 @@ from agent_logger.journal_chain import (
     HEAD_SEGMENT,
     JournalChainStatus,
     OpenSegment,
+    StreamingPrefixProbe,
     _read_prefix_status,
+    chain_status_from_prefixes,
     inspect_journal_chain,
     is_plain_segment,
     iter_history_lines_with_status,
@@ -190,34 +193,9 @@ def _stage_archive_selected(
                 return f"wrapped/{logical}"
         return None
 
-    try:
-        all_members, raw_staged = codec.stage_members_bounded(
-            archive, dest_dir, _mapper, max_bytes=MAX_ARCHIVE_BYTES
-        )
-    except ValueError as exc:
-        if "bounded member staging" not in str(exc):
-            raise
-        all_members = codec.list_members(archive)
-        raw_staged = {}
-        total_bytes = 0
-        for member in all_members:
-            mapped = _mapper(member)
-            if mapped is None:
-                continue
-            out_path = dest_dir / mapped
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            with codec.open_member(archive, member) as src:
-                if src is None:
-                    continue
-                with out_path.open("wb") as dst:
-                    while chunk := src.read(1024 * 1024):
-                        total_bytes += len(chunk)
-                        if total_bytes > MAX_ARCHIVE_BYTES:
-                            raise ValueError(
-                                "session archive exceeds staging byte budget"
-                            ) from None
-                        dst.write(chunk)
-            raw_staged[member] = out_path
+    all_members, raw_staged = codec.stage_members_bounded(
+        archive, dest_dir, _mapper, max_bytes=MAX_ARCHIVE_BYTES
+    )
 
     resolved = (
         wrapper_prefix
@@ -306,37 +284,51 @@ def audit_archive_single_pass(
 
     if isinstance(codec, TarGzCodec):
         wrap_candidate = f"{session_id}/"
-
-        def _journal_mapper(member: str) -> str | None:
-            if "/" not in member and _is_journal_segment_name(member):
-                return f"root/{member}"
-            if member.startswith(wrap_candidate):
-                logical = member[len(wrap_candidate) :]
-                if "/" not in logical and _is_journal_segment_name(logical):
-                    return f"wrapped/{logical}"
-            return None
-
-        tmp_dir = Path(tempfile.mkdtemp(prefix=f"agentlog-audit-{session_id}-"))
-        try:
-            staged: dict[str, Path] = {}
-            digests, _ = codec._scan_members(
-                archive,
-                max_bytes=MAX_ARCHIVE_BYTES,
-                stage_dir=tmp_dir,
-                stage_mapper=_journal_mapper,
-                staged=staged,
-                digest_all=True,
-            )
-            wrap_prefix = detect_archive_wrapper_prefix(digests.keys(), session_id)
-            journal_dir = tmp_dir / ("wrapped" if wrap_prefix else "root")
-            chain = (
-                inspect_journal_chain(live_segment_opener(journal_dir))
-                if journal_dir.is_dir()
-                else JournalChainStatus(segments=())
-            )
-            return digests, wrap_prefix, chain
-        finally:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+        digests = {}
+        root_prefixes: dict[str, tuple[str | None, str | None, bool, bool]] = {}
+        wrapped_prefixes: dict[str, tuple[str | None, str | None, bool, bool]] = {}
+        names: set[str] = set()
+        total = 0
+        with _open_bounded_tar(archive) as tar:
+            for tinfo in tar:
+                tname = _validate_tar_entry(tinfo, names, total)
+                if tname is None:
+                    continue
+                probe: StreamingPrefixProbe | None = None
+                probe_target: (
+                    tuple[dict[str, tuple[str | None, str | None, bool, bool]], str] | None
+                ) = None
+                if "/" not in tname and _is_journal_segment_name(tname):
+                    probe = StreamingPrefixProbe()
+                    probe_target = (root_prefixes, tname)
+                elif tname.startswith(wrap_candidate):
+                    logical = tname[len(wrap_candidate) :]
+                    if "/" not in logical and _is_journal_segment_name(logical):
+                        probe = StreamingPrefixProbe()
+                        probe_target = (wrapped_prefixes, logical)
+                tsource = tar.extractfile(tinfo)
+                if tsource is None:
+                    raise ValueError(f"missing session archive member: {tinfo.name!r}")
+                with tsource:
+                    hasher = hashlib.sha256()
+                    size = 0
+                    while chunk := tsource.read(min(1024 * 1024, tinfo.size - size + 1)):
+                        size += len(chunk)
+                        if size > tinfo.size:
+                            raise ValueError("session archive member exceeds its byte budget")
+                        hasher.update(chunk)
+                        if probe is not None:
+                            probe.feed(chunk)
+                    if size != tinfo.size:
+                        raise ValueError(f"truncated session archive member: {tinfo.name!r}")
+                    digests[tname] = ArchiveMemberDigest(size, hasher.hexdigest())
+                if probe is not None and probe_target is not None:
+                    probe_target[0][probe_target[1]] = probe.finish()
+                total += size
+            _check_tar_trailer(tar)
+        wrap_prefix = detect_archive_wrapper_prefix(digests.keys(), session_id)
+        chain = chain_status_from_prefixes(wrapped_prefixes if wrap_prefix else root_prefixes)
+        return digests, wrap_prefix, chain
 
     digests = codec.member_digests(archive)
     wrap_prefix = detect_archive_wrapper_prefix(digests.keys(), session_id)
@@ -364,19 +356,23 @@ def inspect_archive_journal_chain_bounded(
         if raw is None:
             return JournalChainStatus(segments=())
         with io.TextIOWrapper(raw, encoding="utf-8", errors="replace", newline="\n") as text:
-            first_prev, first_invalid, declared, _, first_oversized, _ = _read_prefix_status(text)
+            first_prev, first_invalid, declared, _, first_oversized, first_unclassified, _ = (
+                _read_prefix_status(text)
+            )
     if first_invalid is not None:
         return JournalChainStatus(
             segments=(HEAD_SEGMENT,),
             invalid_predecessor=first_invalid,
             declared_rotation=True,
             prefix_oversized=first_oversized,
+            prefix_unclassified=first_unclassified,
         )
     if not declared or first_prev is None:
         return JournalChainStatus(
             segments=(HEAD_SEGMENT,),
             declared_rotation=False,
             prefix_oversized=first_oversized,
+            prefix_unclassified=first_unclassified,
         )
 
     sid = session_id or sessions.archive_stem(archive) or archive.stem
@@ -431,14 +427,7 @@ def read_member_compat(
     codec = sessions.codec_for_archive(ref.path)
     target = f"{wrapper_prefix}{member}" if wrapper_prefix is not None else member
     if limit is not None:
-        try:
-            raw = codec.read_member_bounded(ref.path, target, max_bytes=limit)
-        except ValueError as exc:
-            if "bounded member reads" not in str(exc):
-                raise
-            raw = codec.read_member(ref.path, target)
-            if raw is not None and len(raw) > limit:
-                raise ValueError(f"{member} exceeds byte budget (> {limit})") from None
+        raw = codec.read_member_bounded(ref.path, target, max_bytes=limit)
     else:
         raw = codec.read_member(ref.path, target)
     if raw is not None or wrapper_prefix is not None:
@@ -448,15 +437,7 @@ def read_member_compat(
         return None
     wrapped_target = f"{prefix}{member}"
     if limit is not None:
-        try:
-            return codec.read_member_bounded(ref.path, wrapped_target, max_bytes=limit)
-        except ValueError as exc:
-            if "bounded member reads" not in str(exc):
-                raise
-            raw_w = codec.read_member(ref.path, wrapped_target)
-            if raw_w is not None and len(raw_w) > limit:
-                raise ValueError(f"{member} exceeds byte budget (> {limit})") from None
-            return raw_w
+        return codec.read_member_bounded(ref.path, wrapped_target, max_bytes=limit)
     return codec.read_member(ref.path, wrapped_target)
 
 
@@ -511,8 +492,19 @@ def peek_tar_first_member_name(archive: Path) -> str | None:
 
 
 @contextmanager
-def open_tar_member_bounded(archive: Path, member: str) -> Iterator[BinaryIO | None]:
-    """Stream *member* lazily while enforcing the codec's full TAR budgets and checks."""
+def open_tar_member_bounded(
+    archive: Path,
+    member: str,
+    *,
+    abandon_signal: list[bool] | None = None,
+) -> Iterator[BinaryIO | None]:
+    """Stream *member* lazily while enforcing the codec's full TAR budgets and checks.
+
+    Callers that switch to a separate pass (for example, detecting a rotated
+    journal head and switching to full chain staging) append to
+    *abandon_signal* before closing the context so this helper exits
+    immediately without draining the remaining TAR stream.
+    """
     target = _validate_member_name(member)
     names: set[str] = set()
     total = 0
@@ -531,8 +523,7 @@ def open_tar_member_bounded(archive: Path, member: str) -> Iterator[BinaryIO | N
                     reader = _ExactSizeReader(source, info.size, info.name)
                     with io.BufferedReader(reader) as stream:
                         yield stream
-                    consumed_all = reader._remaining == 0
-                if not consumed_all:
+                if abandon_signal:
                     return
                 total += info.size
                 continue
@@ -796,12 +787,13 @@ def iter_events_lines(
     rotated_prefix: str | None = None
     found_canonical = False
     if known_wrapper_prefix in (None, ""):
-        open_head = (
-            open_tar_member_bounded
+        abandon_probe: list[bool] = []
+        head_ctx = (
+            open_tar_member_bounded(ref.path, HEAD_SEGMENT, abandon_signal=abandon_probe)
             if isinstance(codec, TarGzCodec)
-            else codec.open_member
+            else codec.open_member(ref.path, HEAD_SEGMENT)
         )
-        with open_head(ref.path, HEAD_SEGMENT) as raw:
+        with head_ctx as raw:
             if raw is not None:
                 found_canonical = True
                 if wrapper_prefix_sink is not None:
@@ -809,10 +801,16 @@ def iter_events_lines(
                 with io.TextIOWrapper(
                     raw, encoding="utf-8", errors="replace", newline="\n"
                 ) as text:
-                    first_prev, first_invalid, declared, _, first_oversized, pending = (
-                        _read_prefix_status(
-                            text, capture_pending=True, full_checkpoint_filter=True
-                        )
+                    (
+                        first_prev,
+                        first_invalid,
+                        declared,
+                        _,
+                        first_oversized,
+                        first_unclassified,
+                        pending,
+                    ) = _read_prefix_status(
+                        text, capture_pending=True, full_checkpoint_filter=True
                     )
                     if not declared or first_prev is None:
                         status = JournalChainStatus(
@@ -820,12 +818,14 @@ def iter_events_lines(
                             invalid_predecessor=first_invalid,
                             declared_rotation=declared,
                             prefix_oversized=first_oversized,
+                            prefix_unclassified=first_unclassified,
                         )
                         if chain_status_sink is not None:
                             chain_status_sink.append(status)
                         yield from pending
                         yield from text
                         return
+                    abandon_probe.append(True)
                     rotated_prefix = ""
 
     # Either canonical head is rotated OR canonical head is absent (possibly wrapped):

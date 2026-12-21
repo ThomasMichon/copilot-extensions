@@ -6,6 +6,7 @@ import io
 import json
 import os
 import tarfile
+import tempfile
 import time
 import zipfile
 from collections.abc import Iterator
@@ -1046,7 +1047,9 @@ def test_bounded_tar_limits_with_sidecars_single_pass_audit_and_oversized_checkp
     sink: list[Any] = []
     replayed = [
         json.loads(line)
-        for line in iter_history_lines_with_status(_open_mem, sink, max_line_chars=128)
+        for line in iter_history_lines_with_status(
+            _open_mem, sink, max_line_chars=128, max_replay_line_chars=1024
+        )
         if line.strip()
     ]
     assert [e["type"] for e in replayed] == [
@@ -1055,9 +1058,39 @@ def test_bounded_tar_limits_with_sidecars_single_pass_audit_and_oversized_checkp
         "assistant.turn_start",
     ]
     assert all(e.get("checkpoint") is not True for e in replayed)
-    assert sink and sink[0].complete is True
+    assert sink and sink[0].prefix_oversized is True
+    assert sink[0].prefix_unclassified is False
+    assert sink[0].complete is True
 
-    # 3. Single-pass corpus_audit: 1 ZIP CD scan per ZIP, 1 TAR decode per rotated TAR!
+    # When a checkpoint exceeds even max_replay_line_chars, replay never calls unbounded
+    # readline() and reports unknown completeness (prefix_unclassified=True, complete=None).
+    class _BoundedReplayStream:
+        def __init__(self, text: str) -> None:
+            self._inner = io.StringIO(text)
+
+        def readline(self, size: int = -1) -> str:
+            assert size > 0, "unbounded readline() called during replay prefix scan"
+            return self._inner.readline(size)
+
+        def __iter__(self) -> Iterator[str]:
+            return iter(self._inner)
+
+    @contextmanager
+    def _open_mem_bounded(name: str) -> Iterator[Any]:
+        body = seg_map.get(name)
+        yield _BoundedReplayStream(body) if body is not None else None
+
+    sink_cap: list[Any] = []
+    list(
+        iter_history_lines_with_status(
+            _open_mem_bounded, sink_cap, max_line_chars=64, max_replay_line_chars=150
+        )
+    )
+    assert sink_cap and sink_cap[0].prefix_oversized is True
+    assert sink_cap[0].prefix_unclassified is True
+    assert sink_cap[0].complete is None
+
+    # 3. Single-pass, zero-temp-disk corpus_audit: 1 ZIP CD scan, 1 bounded TAR open, 0 mkdtemp!
     corpus_sp = tmp_path / "corpus_sp"
     sp_arc = corpus_sp / "host-sp" / "archived"
     sp_arc.mkdir(parents=True)
@@ -1075,26 +1108,67 @@ def test_bounded_tar_limits_with_sidecars_single_pass_audit_and_oversized_checkp
     )
 
     zip_scans = 0
-    tar_scans = 0
+    tar_opens = 0
+    mkdtemp_calls = 0
     orig_zm = session_codecs._zip_members
-    targz_codec = sessions.get_codec("targz")
-    orig_ts = targz_codec._scan_members  # type: ignore[attr-defined]
+    orig_open_tar = session_codecs._open_bounded_tar
+    orig_mkdtemp = tempfile.mkdtemp
 
     def _cnt_zm(*args: Any, **kwargs: Any) -> Any:
         nonlocal zip_scans
         zip_scans += 1
         return orig_zm(*args, **kwargs)
 
-    def _cnt_ts(*args: Any, **kwargs: Any) -> Any:
-        nonlocal tar_scans
-        tar_scans += 1
-        return orig_ts(*args, **kwargs)
+    @contextmanager
+    def _cnt_tar(*args: Any, **kwargs: Any) -> Iterator[Any]:
+        nonlocal tar_opens
+        tar_opens += 1
+        with orig_open_tar(*args, **kwargs) as tf:
+            yield tf
+
+    def _cnt_mkdtemp(*args: Any, **kwargs: Any) -> Any:
+        nonlocal mkdtemp_calls
+        mkdtemp_calls += 1
+        return orig_mkdtemp(*args, **kwargs)
 
     monkeypatch.setattr(analytics_io, "_zip_members", _cnt_zm)
     monkeypatch.setattr(session_codecs, "_zip_members", _cnt_zm)
-    monkeypatch.setattr(targz_codec, "_scan_members", _cnt_ts)
+    monkeypatch.setattr(analytics_io, "_open_bounded_tar", _cnt_tar)
+    monkeypatch.setattr(tempfile, "mkdtemp", _cnt_mkdtemp)
 
     sp_res = audit_corpus(corpus_sp, source_filter="host-sp")
     assert sp_res["errors"] == []
     assert zip_scans == 1
-    assert tar_scans == 1
+    assert tar_opens == 1
+    assert mkdtemp_calls == 0
+
+    # 4. Short rotated canonical TAR with both sidecars abandons probe without draining rest
+    rot_can = arc_dir / "sess-rot-can.tar.gz"
+    short_head = (
+        json.dumps({"type": "session.journal_link", "data": {"previousFile": "events.1.jsonl"}})
+        + "\n"
+        + json.dumps(evs[2])
+        + "\n"
+    ).encode()
+    prev_ev = (json.dumps(evs[0]) + "\n" + json.dumps(evs[1]) + "\n").encode()
+    with tarfile.open(rot_can, "w:gz") as tf:
+        for mname, data in (("events.jsonl", short_head), ("events.1.jsonl", prev_ev)):
+            mi = tarfile.TarInfo(name=mname)
+            mi.size = len(data)
+            tf.addfile(mi, io.BytesIO(data))
+    (arc_dir / "sess-rot-can.workspace.yaml").write_text("id: sess-rot-can\n", encoding="utf-8")
+    (arc_dir / "sess-rot-can.origin.json").write_text('{"machine": "host-r"}', encoding="utf-8")
+
+    drained_after_head = 0
+    orig_copy = session_codecs._copy_and_digest
+
+    def _track_drain(*args: Any, **kwargs: Any) -> Any:
+        nonlocal drained_after_head
+        drained_after_head += 1
+        return orig_copy(*args, **kwargs)
+
+    monkeypatch.setattr(analytics_io, "_copy_and_digest", _track_drain)
+    doc_rc = analyze_session(rot_can)
+    assert doc_rc["provenance"]["journal_segments"] == 2
+    assert doc_rc["provenance"]["journal_chain_complete"] is True
+    assert drained_after_head == 0

@@ -94,7 +94,7 @@ _PAIR_CACHE_RELIABLE_CTIME = os.name != "nt"
 
 def _stat_token(path: Path) -> str:
     try:
-        st = path.lstat()
+        st = path.stat()
         return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
     except OSError:
         return "absent"
