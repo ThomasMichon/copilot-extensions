@@ -298,6 +298,79 @@ def matches_lock_owner(
     return True
 
 
+class OwnerSettleTracker:
+    """Rate-limited, one-time settle-grace gate with separate pre-status and status caches."""
+
+    def __init__(self, *, pre_status_probe_interval_s: float) -> None:
+        self._interval_s = pre_status_probe_interval_s
+        self.owner_observed_at: float | None = None
+        self._checked_status_owner: tuple[int, str] | None = None
+        self._checked_pre_status_owner: tuple[int, str] | None = None
+        self._checked_pre_status_pid: int | None = None
+        self._next_pre_status_probe: float = 0.0
+
+    def observe(
+        self,
+        *,
+        now: float,
+        holder_pid: int | None,
+        status: dict[str, Any] | None,
+        runtime_version: str,
+        expected_binding: dict[str, str] | None,
+        expected_settings: dict[str, Any],
+        get_start_token: Callable[[int], str | None],
+        read_prepared_for_pid: Callable[[int], dict[str, Any] | None],
+    ) -> tuple[bool, float | None]:
+        """Return ``(current_owner, newly_observed_at)`` while rate-limiting pre-status probes."""
+        if type(holder_pid) is not int or holder_pid <= 0:
+            return False, None
+        generation = status.get("generation") if isinstance(status, dict) else None
+        status_matches_holder = (
+            isinstance(status, dict)
+            and isinstance(generation, dict)
+            and generation.get("pid") == holder_pid
+            and status.get("runtime_version") == runtime_version
+        )
+        if status_matches_holder:
+            assert isinstance(status, dict) and isinstance(generation, dict)
+            birth = get_start_token(holder_pid)
+            current_owner = bool(birth) and generation.get("start_token") == birth
+            if (
+                current_owner
+                and self.owner_observed_at is None
+                and isinstance(birth, str)
+                and self._checked_status_owner != (holder_pid, birth)
+            ):
+                self._checked_status_owner = (holder_pid, birth)
+                if matches_requested_profile(
+                    status, expected_binding, expected_settings,
+                    holder_pid, lambda: read_prepared_for_pid(holder_pid),
+                ):
+                    self.owner_observed_at = now
+                    return True, now
+            return current_owner, None
+        if self.owner_observed_at is not None:
+            return False, None
+        if holder_pid == self._checked_pre_status_pid and now < self._next_pre_status_probe:
+            return False, None
+        birth = get_start_token(holder_pid)
+        self._checked_pre_status_pid = holder_pid
+        self._next_pre_status_probe = now + self._interval_s
+        if not isinstance(birth, str) or not birth:
+            return False, None
+        if self._checked_pre_status_owner == (holder_pid, birth):
+            return False, None
+        self._checked_pre_status_owner = (holder_pid, birth)
+        if matches_lock_owner(
+            None, current_owner=False, pid=holder_pid, start_token=birth,
+            expected_binding=expected_binding, expected_settings=expected_settings,
+            read_prepared_for_pid=lambda: read_prepared_for_pid(holder_pid),
+        ):
+            self.owner_observed_at = now
+            return False, now
+        return False, None
+
+
 def write_cycle_failure(
     scope: str, expected_cycle_id: int, *, start_token: str | None = None,
 ) -> None:

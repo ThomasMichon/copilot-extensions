@@ -664,7 +664,7 @@ def ensure_supervisor(
     from .install_paths import capture_supervisor_environment, temporary_environment
     from .single_instance import is_locked, lock_path_for, read_holder_pid
     from .supervisor_status_io import (
-        completed_cycle_ready, first_cycle_pending, matches_lock_owner,
+        OwnerSettleTracker, completed_cycle_ready, first_cycle_pending,
         read_status, runtime_status_path,
     )
     from .supervisor_source import (
@@ -799,8 +799,7 @@ def ensure_supervisor(
             if initial_error is None:
                 _maybe_spawn_candidate(initial_status)
     deadline = started + _SUPERVISOR_READINESS_TIMEOUT_S
-    owner_observed_at: float | None = None
-    checked_owner: tuple[int, str] | None = None
+    settle_tracker = OwnerSettleTracker(pre_status_probe_interval_s=_SUPERVISOR_CANDIDATE_REDISCOVERY_S)
 
     def _current_prepared_pid() -> int | None:
         candidate = _read_prepared()
@@ -823,24 +822,18 @@ def ensure_supervisor(
         if not spawned and time.monotonic() >= next_discovery_check:
             _maybe_spawn_candidate(status)
         holder_pid = read_holder_pid(lock) if is_locked(lock) else None
-        holder_birth = process_start_token(holder_pid) if type(holder_pid) is int and holder_pid > 0 else None
-        generation = status.get("generation") if isinstance(status, dict) else None
-        current_owner = (
-            isinstance(status, dict) and isinstance(generation, dict)
-            and type(holder_pid) is int and bool(holder_birth)
-            and generation.get("pid") == holder_pid
-            and generation.get("start_token") == holder_birth
-            and status.get("runtime_version") == __version__
+        current_owner, observed_at = settle_tracker.observe(
+            now=time.monotonic(),
+            holder_pid=holder_pid,
+            status=status,
+            runtime_version=__version__,
+            expected_binding=expected_binding,
+            expected_settings=expected_settings,
+            get_start_token=process_start_token,
+            read_prepared_for_pid=_read_prepared,
         )
-        if owner_observed_at is None and type(holder_pid) is int and isinstance(holder_birth, str) and holder_birth and checked_owner != (holder_pid, holder_birth):
-            checked_owner = (holder_pid, holder_birth)
-            if matches_lock_owner(
-                status, current_owner=current_owner, pid=holder_pid, start_token=holder_birth,
-                expected_binding=expected_binding, expected_settings=expected_settings,
-                read_prepared_for_pid=lambda: _read_prepared(holder_pid),
-            ):
-                owner_observed_at = time.monotonic()
-                deadline = max(deadline, owner_observed_at + min(_SUPERVISOR_OWNER_SETTLE_GRACE_S, _SUPERVISOR_READINESS_TIMEOUT_S))
+        if observed_at is not None:
+            deadline = max(deadline, observed_at + min(_SUPERVISOR_OWNER_SETTLE_GRACE_S, _SUPERVISOR_READINESS_TIMEOUT_S))
         if status is None:
             if time.monotonic() >= deadline:
                 detail = unconfirmed_readiness_detail(
