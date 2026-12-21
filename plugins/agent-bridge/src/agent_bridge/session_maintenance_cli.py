@@ -12,10 +12,17 @@ _PEEK_SELECTOR_HELP = (
     "Bridge or registered live session ID (or unique ID prefix), worktree ID, "
     "or agent name (e.g. codespace:<name>)"
 )
+_TERMINAL_SESSION_STATUSES = frozenset({
+    "stopped", "ended", "failed", "expired", "taken-over", "closed",
+})
 
 
-class _AmbiguousPeekPrefix(SystemExit):
-    """An ambiguous selector must fail even in a multi-target usage query."""
+class _FatalPeekError(SystemExit):
+    """A lookup failure or ambiguous selector must fail even in multi-target usage."""
+
+
+def _is_active_session(session: dict[str, Any]) -> bool:
+    return str(session.get("status") or "").lower() not in _TERMINAL_SESSION_STATUSES
 
 
 def _core() -> ModuleType:
@@ -143,7 +150,40 @@ def _peek_ids(session: dict[str, Any]) -> tuple[str, ...]:
             str(session.get("durable_session_id") or ""))
 
 
+def _resolve_worktree_owner(
+    client: Any,
+    target: str,
+    sessions: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    from .client import BridgeClientError
+
+    resolver = getattr(client, "resolve_bridge", None)
+    if resolver is None:
+        return None
+    try:
+        resolved = resolver(target, local_only=True)
+    except BridgeClientError as exc:
+        if exc.status in (404, 503):
+            return None
+        print(f"[FAIL] peek worktree lookup error: {exc.detail}", file=sys.stderr)
+        raise _FatalPeekError(1) from exc
+    except Exception as exc:
+        print(f"[FAIL] peek worktree lookup error: {exc}", file=sys.stderr)
+        raise _FatalPeekError(1) from exc
+    row = resolved.get("bridge") if isinstance(resolved, dict) else None
+    if not isinstance(row, dict):
+        return None
+    for key in ("managed_session_id", "registered_session_id", "session_id", "retained_managed_session_id"):
+        owner_id = row.get(key)
+        if isinstance(owner_id, str) and owner_id:
+            matched = next((s for s in sessions if owner_id in _peek_ids(s)), None)
+            if matched is not None:
+                return matched
+    return None
+
+
 def _resolve_peek_session(client: Any, target: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    from .client import BridgeClientError
     from .target_exec import codespace_name
 
     def lookup(method: str, *args: str) -> Any:
@@ -152,8 +192,14 @@ def _resolve_peek_session(client: Any, target: str) -> tuple[dict[str, Any], dic
             return None
         try:
             return read(*args)
-        except Exception:
-            return None
+        except BridgeClientError as exc:
+            if exc.status == 404:
+                return None
+            print(f"[FAIL] peek session lookup error ({method}): {exc.detail}", file=sys.stderr)
+            raise _FatalPeekError(1) from exc
+        except Exception as exc:
+            print(f"[FAIL] peek session lookup error ({method}): {exc}", file=sys.stderr)
+            raise _FatalPeekError(1) from exc
 
     bridge = lookup("get_session", target)
     live = lookup("get_live_session", target)
@@ -174,18 +220,25 @@ def _resolve_peek_session(client: Any, target: str) -> tuple[dict[str, Any], dic
     registered = ([live] if live else []) + (lookup("list_live_sessions") or [])
     live_by_id = {ident: s for s in reversed(registered) if (ident := _peek_identity(s))}
     sessions = owned + registered
+    prioritized = [s for s in sessions if _is_active_session(s)] + [
+        s for s in sessions if not _is_active_session(s)
+    ]
     if target:
         exact = next((s for s in sessions if target in _peek_ids(s)), None)
+        if exact is None and any(s.get("worktree_id") == target for s in sessions):
+            exact = _resolve_worktree_owner(client, target, prioritized)
+            if exact is None:
+                exact = next((s for s in prioritized if s.get("worktree_id") == target), None)
         if exact is None:
-            exact = next((s for s in sessions if target in (s.get("agent_name"), s.get("worktree_id"))), None)
+            exact = next((s for s in prioritized if s.get("agent_name") == target), None)
         if exact is None:
             name = target.removeprefix("codespace:")
-            exact = next((s for s in sessions if name and codespace_name(s) == name), None)
+            exact = next((s for s in prioritized if name and codespace_name(s) == name), None)
         if exact is not None:
             return exact, live_by_id.get(_peek_identity(exact))
 
         matches: dict[str, dict[str, Any]] = {}
-        for s in sessions:
+        for s in prioritized:
             if any(sid.startswith(target) for sid in _peek_ids(s)):
                 matches.setdefault(_peek_identity(s), s)
         if len(matches) == 1:
@@ -194,7 +247,7 @@ def _resolve_peek_session(client: Any, target: str) -> tuple[dict[str, Any], dic
         if matches:
             print(f"[FAIL] ambiguous session prefix '{target}' (matches {', '.join(sorted(matches))})",
                   file=sys.stderr)
-            raise _AmbiguousPeekPrefix(1)
+            raise _FatalPeekError(1)
     print(f"[FAIL] no session found for '{target}' (pass a session ID, worktree ID, or agent name)",
           file=sys.stderr)
     sys.exit(1)
@@ -336,7 +389,7 @@ def _cmd_usage(args: argparse.Namespace) -> None:
         args.target = target
         try:
             session, sid, agent, _, snap = _peek_target(args)
-        except _AmbiguousPeekPrefix:
+        except _FatalPeekError:
             raise
         except SystemExit:  # its reason is already on stderr; the other targets still count
             rows.append({"session_id": "", "agent": target, "acp_session_id": None, "usage": {

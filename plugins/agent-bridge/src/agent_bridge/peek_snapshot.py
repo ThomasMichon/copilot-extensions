@@ -27,7 +27,8 @@ or ``permission.completed`` (or is a sub-agent's ``assistant.turn_end``, carryin
 ``agentId`` on the event (or legacy ``data.agentId`` / ``data.parentToolCallId``):
 the parent turn is still taking in its result); ``awaiting_input`` while a permission
 request or a root ``ask_user`` call, ``user_input.requested``, or
-``elicitation.requested`` is unanswered, or when a turn ended
+``elicitation.requested`` is unanswered (cleared by completion or root ``abort`` /
+``session.idle`` / ``assistant.idle``), or when a turn ended
 (``assistant.turn_end``) in an interactive session; ``idle`` when a turn ended in
 an autopilot (or headless) session -- the mode is the latest of
 ``session.mode_changed``, and ``agentMode`` on ``user.message`` /
@@ -198,8 +199,9 @@ SETTLED = ("assistant.turn_end",)
 BOUNDARY = ("session.start", "session.resume")
 INPUT_REQUESTED = ("user_input.requested", "elicitation.requested")
 INPUT_COMPLETED = ("user_input.completed", "elicitation.completed")
+INPUT_CLEARED = ("abort", "session.idle", "assistant.idle")
 
-RELEVANT = (BUSY + SETTLED + BOUNDARY + INPUT_REQUESTED + INPUT_COMPLETED
+RELEVANT = (BUSY + SETTLED + BOUNDARY + INPUT_REQUESTED + INPUT_COMPLETED + INPUT_CLEARED
             + ("session.shutdown", "permission.requested", "session.mode_changed"))
 
 SCAN_BLOCK = 1 << 20
@@ -344,6 +346,9 @@ def presence(evs, last_line_bad, complete=True):
                 if last is None:
                     busy = True
                 last = e
+            elif t in INPUT_CLEARED:
+                pending_asks.clear()
+                pending_inputs.clear()
             elif t in INPUT_COMPLETED:
                 if request_id:
                     pending_inputs.discard(request_id)
