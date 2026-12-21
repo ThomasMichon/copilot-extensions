@@ -163,7 +163,7 @@ def _resolve_worktree_owner(
     try:
         resolved = resolver(target, local_only=True, all_projects=True)
     except BridgeClientError as exc:
-        if exc.status in (404, 503):
+        if exc.status == 404:
             return None
         print(f"[FAIL] peek worktree lookup error: {exc.detail}", file=sys.stderr)
         raise _FatalPeekError(1) from exc

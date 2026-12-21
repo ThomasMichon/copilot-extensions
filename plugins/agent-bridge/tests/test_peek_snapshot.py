@@ -873,3 +873,20 @@ def test_worktree_selector_prefers_current_owner_over_ended_bridge_session(
     )
     _run_cli("presence", "wt-mixed", "--json")
     assert json.loads(capsys.readouterr().out)["session_id"] == _ACP
+
+    # 503 incomplete inventory from resolve_bridge must fail closed rather than fall back.
+    from agent_bridge.client import BridgeClientError
+
+    def incomplete_inventory(*_args: Any, **_kwargs: Any) -> NoReturn:
+        raise BridgeClientError(503, "bridge_inventory_incomplete")
+
+    _set_client(
+        monkeypatch,
+        list_sessions=lambda: [second_active, ended],
+        list_live_sessions=lambda: [current],
+        resolve_bridge=incomplete_inventory,
+    )
+    with pytest.raises(SystemExit) as exc:
+        _run_cli("presence", "wt-mixed", "--json")
+    assert exc.value.code == 1
+    assert "peek worktree lookup error" in capsys.readouterr().err
