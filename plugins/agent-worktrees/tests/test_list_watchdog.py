@@ -577,3 +577,201 @@ def test_deadline_classification_preserves_resident_coalescing_and_lease(
         assert states2["wt-1"].state == git_ops.WorktreeState.WIP
     finally:
         holder.release()
+
+
+def test_resolve_windows_ancestor_chain_walks_trampolines_and_detects_dead_caller(
+    tmp_path: Path,
+) -> None:
+    venv = tmp_path / ".venv"
+    scripts = venv / "Scripts"
+    scripts.mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = C:\\Python312\n", encoding="utf-8")
+    venv_python = str(scripts / "python.exe")
+    venv_cli = str(scripts / "agent-worktrees.exe")
+    uv_exe = str(tmp_path / "bin" / "uv.exe")
+    real_caller = str(tmp_path / "bin" / "pwsh.exe")
+
+    assert list_watchdog._is_windows_venv_trampoline(venv_python) is True
+    assert list_watchdog._is_windows_venv_trampoline(venv_cli) is True
+    assert list_watchdog._is_windows_venv_trampoline(uv_exe) is True
+    assert list_watchdog._is_windows_venv_trampoline(real_caller) is False
+
+    # 1. Single venv python trampoline resolves through to the real caller.
+    table = {
+        300: {"ppid": 200, "start_time": "3000"},
+        200: {"ppid": 100, "start_time": "2000"},
+        100: {"ppid": 50, "start_time": "1000"},
+    }
+    images = {200: venv_python, 100: real_caller}
+    entries, dead = list_watchdog._resolve_windows_ancestor_chain(
+        300, 200, table=table, get_image_path=images.get,
+    )
+    assert dead is False
+    assert entries == [(200, "2000"), (100, "1000")]
+
+    # 2. Multi-hop uv.exe -> Scripts\agent-worktrees.exe -> Scripts\python.exe -> worker.
+    table_multi = {
+        400: {"ppid": 300, "start_time": "4000"},
+        300: {"ppid": 200, "start_time": "3000"},
+        200: {"ppid": 150, "start_time": "2000"},
+        150: {"ppid": 100, "start_time": "1500"},
+        100: {"ppid": 50, "start_time": "1000"},
+    }
+    images_multi = {300: venv_python, 200: venv_cli, 150: uv_exe, 100: real_caller}
+    entries_m, dead_m = list_watchdog._resolve_windows_ancestor_chain(
+        400, 300, table=table_multi, get_image_path=images_multi.get,
+    )
+    assert dead_m is False
+    assert entries_m == [(300, "3000"), (200, "2000"), (150, "1500"), (100, "1000")]
+
+    # 3. Already-dead real caller (absent from process table) behind live trampoline.
+    table_dead = {
+        300: {"ppid": 200, "start_time": "3000"},
+        200: {"ppid": 100, "start_time": "2000"},
+    }
+    entries_d, dead_d = list_watchdog._resolve_windows_ancestor_chain(
+        300, 200, table=table_dead, get_image_path=images.get,
+    )
+    assert dead_d is True
+    assert entries_d == [(200, "2000")]
+
+    # 4. Already-dead real caller whose PID was recycled by a newer process.
+    table_reused = {
+        300: {"ppid": 200, "start_time": "3000"},
+        200: {"ppid": 100, "start_time": "2000"},
+        100: {"ppid": 50, "start_time": "9999"},
+    }
+    entries_r, dead_r = list_watchdog._resolve_windows_ancestor_chain(
+        300, 200, table=table_reused, get_image_path=images.get,
+    )
+    assert dead_r is True
+    assert entries_r == [(200, "2000")]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows anonymous pipe FILE_OBJECT lock semantics")
+def test_list_guard_hard_deadline_fires_while_main_thread_blocked_on_full_pipe() -> None:
+    """When the main thread blocks inside synchronous WriteFile on a full Windows
+    stdout pipe whose reader stopped draining, hard_deadline must still fire and
+    terminate the process instead of deadlocking inside _windows_pipe_closed()."""
+    code = (
+        "import sys\n"
+        "from agent_worktrees.list_watchdog import list_guard\n"
+        "with list_guard(deadline_seconds=0.2, hard_grace_seconds=0.25, "
+        "enabled=True, poll_interval=0.05, check_parent=False, check_pipes=True):\n"
+        "    # Exceed Windows anonymous pipe buffer (~4-64 KiB) with an undrained reader.\n"
+        "    sys.stdout.buffer.write(b'x' * (512 * 1024))\n"
+        "    sys.stdout.buffer.flush()\n"
+    )
+    started = time.monotonic()
+    proc = subprocess.Popen(
+        [sys.executable, "-c", code],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        env={k: v for k, v in os.environ.items() if k != "PYTEST_CURRENT_TEST"},
+    )
+    try:
+        # Intentionally keep proc.stdout open WITHOUT reading so WriteFile blocks.
+        rc = proc.wait(timeout=8)
+        elapsed = time.monotonic() - started
+        assert rc == 124
+        assert elapsed < 6.0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows venv trampoline parent resolution")
+@pytest.mark.parametrize("already_dead", [False, True], ids=["caller-exits", "caller-already-dead"])
+def test_parent_monitor_aborts_when_real_caller_behind_trampoline_exits(
+    tmp_path: Path, already_dead: bool,
+) -> None:
+    """When an owned caller spawns a worker through the Windows venv trampoline
+    (.venv\\Scripts\\python.exe -> cpython\\python.exe) and exits while the
+    trampoline stays alive waiting on the worker (or is already dead before
+    list_guard starts), list_guard must resolve past the trampoline and exit 141."""
+    worker_info = tmp_path / "worker.info"
+    worker_ready = tmp_path / "worker.ready"
+    worker_started = tmp_path / "worker.started"
+    worker_abort = tmp_path / "worker.abort"
+    go_flag = tmp_path / "go.flag"
+
+    wait_for_dead = (
+        f"deadline = time.monotonic() + 10.0\n"
+        f"while not Path({str(go_flag)!r}).exists() and time.monotonic() < deadline:\n"
+        f"    time.sleep(0.05)\n"
+        f"if not Path({str(go_flag)!r}).exists():\n"
+        f"    raise SystemExit(2)\n"
+        if already_dead else ""
+    )
+    worker_code = (
+        "import os, time\n"
+        "from pathlib import Path\n"
+        "from agent_worktrees import list_watchdog, locks\n"
+        "def _record_abort(reason: str) -> None:\n"
+        f"    Path({str(worker_abort)!r}).write_text(reason, encoding='utf-8')\n"
+        "    os._exit(141)\n"
+        "birth = locks.process_start_time(os.getpid()) or ''\n"
+        f"Path({str(worker_info)!r}).write_text(f'{{os.getpid()}}:{{birth}}', encoding='utf-8')\n"
+        f"Path({str(worker_started)!r}).write_text('started', encoding='utf-8')\n"
+        + wait_for_dead
+        + "with list_watchdog.list_guard(deadline_seconds=30.0, hard_grace_seconds=15.0, "
+        "enabled=True, poll_interval=0.05, check_parent=True, check_pipes=False, "
+        "on_abort=_record_abort):\n"
+        f"    Path({str(worker_ready)!r}).write_text('ready', encoding='utf-8')\n"
+        "    time.sleep(30)\n"
+    )
+    wait_target = worker_started if already_dead else worker_ready
+    caller_code = (
+        "import subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "env = {k: v for k, v in __import__('os').environ.items() if k != 'PYTEST_CURRENT_TEST'}\n"
+        f"subprocess.Popen([sys.executable, '-c', {worker_code!r}], "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
+        "creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), env=env)\n"
+        "deadline = time.monotonic() + 10.0\n"
+        f"while not Path({str(wait_target)!r}).exists() and time.monotonic() < deadline:\n"
+        "    time.sleep(0.05)\n"
+        f"if not Path({str(wait_target)!r}).exists():\n"
+        "    raise SystemExit(2)\n"
+        "# Caller exits immediately while the venv trampoline stays alive waiting on worker.\n"
+    )
+    caller = subprocess.Popen(
+        [sys.executable, "-c", caller_code],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        env={k: v for k, v in os.environ.items() if k != "PYTEST_CURRENT_TEST"},
+    )
+    w_pid: int | None = None
+    w_birth: str | None = None
+    try:
+        assert caller.wait(timeout=15) == 0, "caller timed out waiting for worker readiness"
+        assert worker_info.exists(), "worker did not start"
+        if not already_dead:
+            assert worker_ready.exists(), "worker did not reach list_guard before caller exited"
+        pid_s, birth_s = worker_info.read_text(encoding="utf-8").strip().split(":", 1)
+        w_pid, w_birth = int(pid_s), birth_s
+        assert w_birth
+        if already_dead:
+            # Release worker into list_guard AFTER caller has definitely exited.
+            go_flag.write_text("go", encoding="utf-8")
+        deadline = time.monotonic() + 8.0
+        while locks.process_start_time(w_pid) == w_birth and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert locks.process_start_time(w_pid) != w_birth, (
+            "worker stayed alive after real caller behind venv trampoline exited"
+        )
+        assert worker_abort.exists(), "worker exited without triggering list_guard on_abort"
+        assert worker_abort.read_text(encoding="utf-8").strip() == "parent-exited"
+    finally:
+        if caller.poll() is None:
+            caller.kill()
+            caller.wait(timeout=5)
+        if w_pid and w_birth and locks.process_start_time(w_pid) == w_birth:
+            procs.terminate_pid_if_identity(w_pid, w_birth)

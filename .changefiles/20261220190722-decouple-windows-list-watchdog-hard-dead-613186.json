@@ -1,0 +1,13 @@
+{
+  "comment": "Decouple Windows list_watchdog hard deadline from blocking pipe writes, resolve uv/venv trampolines to the real caller, and harden Bridge _exec_ex/_kill_process_tree Windows child-tree timeout cleanup",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
