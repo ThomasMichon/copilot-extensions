@@ -648,7 +648,10 @@ def supervisor_plan(
 
 
 _SUPERVISOR_READINESS_TIMEOUT_S = 60.0
-_SUPERVISOR_OWNER_SETTLE_GRACE_S = 30.0
+# Match the fresh-start readiness window once the requested owner acquires the
+# singleton lock late in handoff (e.g. 5 exponential-backoff discovery retries
+# under heavy CPU contention take ~47s); remains strictly one-time and fail-closed.
+_SUPERVISOR_OWNER_SETTLE_GRACE_S = 60.0
 _SUPERVISOR_CANDIDATE_REDISCOVERY_S = 5.0
 
 
