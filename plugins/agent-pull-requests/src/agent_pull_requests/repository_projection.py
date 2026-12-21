@@ -16,7 +16,7 @@ from .watch_contract import PRSnapshot
 from .watch_replay import ObservationTarget
 
 if TYPE_CHECKING:
-    from .watch_replay_store import ReplayStore
+    from .watch_replay_store import Commit, ReplayStore
 
 _T = TypeVar("_T")
 ObservationKey = tuple[str, str, int]
@@ -667,10 +667,11 @@ class RepositoryProjection:
         observed_at = int(self.store.clock()) if observed_at is None else observed_at
         if type(observed_at) is not int or not 0 <= observed_at <= self.store.clock():
             raise ValueError("invalid observation cycle timestamp")
-        def apply(document: dict[str, Any]) -> dict[str, Any]:
+        def apply(document: dict[str, Any], commit: Commit) -> dict[str, Any]:
             state = document["repository_cache"]
             now = int(self.store.clock())
             first_new = state["next_sequence"]
+            changed = False
             for key, identity in self.identities.items():
                 row = next((row for row in state["repositories"]
                             if RepositoryIdentity.parse(row["identity"]).key == key), None)
@@ -682,6 +683,7 @@ class RepositoryProjection:
                     state["repositories"].append(row)
                 initial = row["inventory"]["last_complete_at"] is None and not row["pulls"]
                 if scan is not None:
+                    changed = True
                     pending = frozenset(
                         num
                         for (snap_key, _repo, num), snap in snapshots.items()
@@ -711,9 +713,11 @@ class RepositoryProjection:
                     except (ValueError, TypeError):
                         facts = None
                     if facts is None:
-                        if pull.get("error") != "selection_reentry_unconfirmed":
+                        if pull.get("error") not in {"selection_reentry_unconfirmed", "snapshot_unavailable"}:
                             pull["error"] = "snapshot_unavailable"
+                            changed = True
                         continue
+                    changed = True
                     previous = pull["facts"]
                     event_id = None
                     if previous != facts or self.store.repository_activity and pull["activity"] is None:
@@ -787,6 +791,7 @@ class RepositoryProjection:
                             term_item = terminal_by_num.get(number)
                             if term_item is not None and term_item.get("merged") is True:
                                 continue
+                            changed = True
                             _remove_overflow_entry(row, "deselected_reconciliations", number)
                             _remove_overflow_entry(row, "terminal_reconciliations", number)
                             if (
@@ -795,6 +800,7 @@ class RepositoryProjection:
                             ):
                                 _add_pending_reconciliation(row, number)
                         continue
+                    changed = True
                     if _is_terminal_facts(facts):
                         _remove_pending_reconciliation(row, number)
                         _remove_overflow_entry(row, "deselected_reconciliations", number)
@@ -837,9 +843,11 @@ class RepositoryProjection:
                             "number": number, "observed_at": observed_at,
                             "head_sha": facts["head_sha"], "base_sha": facts["base_sha"],
                         })
-            _trim_bytes(state, now, first_new, 2 if self.store.repository_continuing else 1)
+            if changed:
+                _trim_bytes(state, now, first_new, 2 if self.store.repository_continuing else 1)
+                commit()
             return {"status": "projected", "cursor": state["next_sequence"] - 1}
-        return self.store._review_transaction(apply, persist=True, **authority)
+        return self.store._review_transaction(apply, persist=False, staged=True, **authority)
 
     def _apply_inventory(
         self, state: dict[str, Any], row: dict[str, Any], key: str, scan: dict[str, Any],

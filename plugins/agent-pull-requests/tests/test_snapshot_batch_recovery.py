@@ -176,6 +176,53 @@ def test_capacity_refuses_without_pruning_prior_uncertainty(
     assert store.path.read_bytes() == before
 
 
+def test_full_history_recovery_archives_exact_receipts_before_releasing_fence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _store(tmp_path, [1000.])
+    store.provision()
+    monkeypatch.setattr(recovery, "MAX_RECOVERIES", 1)
+    first = _pending(store)
+    original = _recover(store, first)
+    later = _pending(store, recovery_id="2" * 32)
+    before = store.path.read_bytes()
+
+    def interrupt(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("interrupted before updating active history")
+
+    def rotate() -> recovery.RecoveryRecord:
+        return recovery.recover(
+            store, later, lifecycle_checkpoint=lambda: None, expires_at=EXPIRES,
+            archive_full_history=True,
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "_atomic_write_json", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            rotate()
+
+    assert store.path.read_bytes() == before
+    assert recovery.read_recovery(store, first, expires_at=EXPIRES) == original
+    assert recovery.read_recovery(store, later, expires_at=EXPIRES) is None
+
+    new = rotate()
+    after = json.loads(store.path.read_bytes())
+    assert after[VERSION_FIELD] == 2  # The old image can still read this bounded ledger.
+    validate(after[STATE_FIELD], version=2)
+    assert after[STATE_FIELD]["recoveries"] == [new]
+    assert after[STATE_FIELD]["scopes"][0]["pending"] is None
+    assert recovery.read_recovery(store, first, expires_at=EXPIRES) == original
+    assert recovery.read_recovery(store, later, expires_at=EXPIRES) == new
+
+    next_pending = _pending(store, recovery_id="3" * 32)
+    with pytest.raises(ValueError, match="different history"):
+        recovery.recover(
+            store, next_pending, lifecycle_checkpoint=lambda: None, expires_at=EXPIRES,
+            archive_full_history=True,
+        )
+    assert recovery.read_recovery(store, first, expires_at=EXPIRES) == original
+
+
 @pytest.mark.parametrize("failure", ["withdrawn", "backwards"])
 def test_commit_rechecks_current_lifecycle_and_clock_without_clearing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,

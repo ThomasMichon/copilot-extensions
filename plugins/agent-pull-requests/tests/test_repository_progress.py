@@ -86,6 +86,28 @@ def case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Case:
     return selected
 
 
+def test_repeated_unavailable_snapshot_does_not_replace_replay_file(
+    case: Case, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deadline = int(case.started) + 60
+    case.observer.cycle(expires_at=deadline)
+    key = (case.identity.key, case.identity.repo, 1)
+    original = case.store.path.read_bytes()
+    case.projection.apply_facts({}, {key: None}, expires_at=deadline)
+    failed = case.store.path.read_bytes()
+    assert failed != original
+
+    def reject_write(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("an unchanged failure must not replace the replay file")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("agent_pull_requests.watch_replay_store._atomic_write_json", reject_write)
+        case.projection.apply_facts({}, {key: None}, expires_at=deadline)
+    assert case.store.path.read_bytes() == failed
+    case.observer.cycle(expires_at=deadline)
+    assert case.store.path.read_bytes() != failed
+
+
 @pytest.mark.parametrize("registered", [False, True])
 def test_completed_read_is_durable_before_a_later_read_expires(
     case: Case, monkeypatch: pytest.MonkeyPatch, registered: bool,

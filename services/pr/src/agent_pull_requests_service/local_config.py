@@ -570,6 +570,7 @@ class LocalHostConfig:
             config.status_path, store.path, store._lock().path,
             config.root / "watch-subscriptions.json",
             config.root / "stale-reminders.json",
+            config.root / "snapshot-query-recoveries.json",
             writer.lock_path,
         }:
             raise ValueError("local repository socket collides with readiness or storage ownership")

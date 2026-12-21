@@ -8,6 +8,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from fleet_manager.gateway_service_handler import (
     BoundedServiceResponse,
     CallerContext,
@@ -148,6 +150,44 @@ def test_watch_service_webhook_ping_wake_coalescing_and_cooldown_bounds(tmp_path
                 await svc3.close(timeout=5.0)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("observed", [0, 1])
+def test_webhook_burst_waits_for_inventory_cadence_while_degraded(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, observed: int,
+) -> None:
+    async def scenario() -> None:
+        service, cycles = _make_fleet_service(
+            tmp_path, 1_700_000_000, interval=0.4, min_wake_interval=0.01,
+        )
+
+        def fake_cycle(**_kwargs: Any) -> dict[str, Any]:
+            cycles.append(time.monotonic())
+            unavailable = int(len(cycles) == 1)
+            return {"status": "observed", "observed": observed if unavailable else 1,
+                    "unavailable": unavailable, "unbound": 0}
+
+        service.observer.cycle = fake_cycle  # type: ignore[method-assign]
+        try:
+            async def first_result() -> None:
+                while service._last_cycle is None:
+                    await asyncio.sleep(0.001)
+            await asyncio.wait_for(first_result(), 2.0)
+            assert not service.status()["ready"]
+            assert service.notify_refresh("project")["accepted"]
+            assert service.notify_refresh("project")["coalesced"]
+
+            async def recovered() -> None:
+                while not service.status()["ready"]:
+                    await asyncio.sleep(0.001)
+            await asyncio.wait_for(recovered(), 3.0)
+            assert len(cycles) == 2
+            assert cycles[1] - cycles[0] >= 0.35
+        finally:
+            await service.close(timeout=5.0)
+
+    asyncio.run(scenario())
+    assert f"observed={observed} unavailable=1 unbound=0" in caplog.text
 
 
 def test_watch_gateway_and_repository_gateway_accept_webhook_ping(tmp_path: Path) -> None:

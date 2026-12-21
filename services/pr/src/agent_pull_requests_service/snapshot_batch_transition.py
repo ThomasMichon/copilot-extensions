@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 import os
 import time
@@ -82,6 +83,7 @@ def _require_scope(config: LocalHostConfig, selection: RecoverySelection) -> Non
 def recover(
     config: LocalHostConfig, selection: RecoverySelection, *,
     owner_checkpoint: Callable[[], None], expires_at: int,
+    archive_full_history: bool = False,
 ) -> RecoveryRecord:
     """Compose the embedding owner's verified graceful drain with writer exclusion.
 
@@ -91,6 +93,10 @@ def recover(
     receiver = _recovery_core()
     if not callable(owner_checkpoint) or not isinstance(selection, receiver.RecoverySelection):
         raise ValueError("explicit snapshot query recovery and owner checkpoint required")
+    if type(archive_full_history) is not bool:
+        raise ValueError("snapshot query recovery archive selection must be explicit")
+    if archive_full_history and "archive_full_history" not in inspect.signature(receiver.recover).parameters:
+        raise ValueError("executing snapshot query recovery core cannot archive a full history")
     deadline = time.monotonic() + config.operation_seconds
     _require_scope(config, selection)
     store = config.store()
@@ -111,6 +117,11 @@ def recover(
     lock = lease.lock_path.lstat()
     lease.acquire(expected_file_identity=(lock.st_dev, lock.st_ino))
     try:
+        if archive_full_history:
+            return cast("RecoveryRecord", receiver.recover(
+                store, selection, lifecycle_checkpoint=lifecycle, expires_at=expires_at,
+                archive_full_history=True,
+            ))
         return cast("RecoveryRecord", receiver.recover(
             store, selection, lifecycle_checkpoint=lifecycle, expires_at=expires_at,
         ))
