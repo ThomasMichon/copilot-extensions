@@ -360,15 +360,20 @@ Request forms are operational-pivot actions; Configuration rejects this
 declaration rather than silently bypassing it through its separate Apply/Cancel
 editor.
 
-After explicit Confirm, Manager generates one request identity and invokes
-read-only Prepare off the render flow. The provider returns a finite JSON
-object that freezes all wire fields, sender/default text and wake intent.
-Its declared identity and complete scope must match the original request and
-row. Before invoking Submit, Manager atomically retains that object, the
-original card/form binding and consent, submitted values and only referenced
-context in a new immutable record in the **existing** local draft directory.
-Failed preparation or retention invokes no Submit. A crash after retention
-is uncertain, not proof of acceptance.
+After explicit Confirm, Manager immediately displays an ephemeral in-flight
+toast, generates one request identity, and invokes read-only Prepare off the
+render flow. The provider returns a finite JSON object that freezes all wire
+fields, sender/default text and wake intent. Its declared identity and complete
+scope must match the original request and row. Before invoking Submit, Manager
+atomically retains that object, the original card/form binding and consent,
+submitted values and only referenced context in a new immutable record in the
+**existing** local draft directory. Failed preparation or retention invokes no
+Submit (and shows an error toast rather than pushing a blocking modal if the
+user has already opened another screen). Submit completion delivers its receipt
+or error summary as an ephemeral toast so it never interrupts editing another
+card, while the full original request and command observation remain inspectable
+via `Ctrl+Shift+R`. A crash after retention is uncertain, not proof of
+acceptance.
 
 The provider must enforce original scope/installation and guarded ownership
 at every Submit and receipt read, refuse unsupported/downgraded owners and
