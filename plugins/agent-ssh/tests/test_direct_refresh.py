@@ -12,6 +12,7 @@ from agent_procutil import no_window_kwargs
 
 from agent_ssh import __main__ as cli
 from agent_ssh import direct_refresh, mesh_refresh, ssh_profile
+from agent_ssh.file_lock import exclusive_file_lock
 
 RECORDS: list[dict[str, Any]] = [
     {"name": "desk-native", "hostname": "desk.example.test", "port": 2222,
@@ -239,10 +240,12 @@ def test_tilde_override_cannot_hide_a_registry_inside_include(
     assert not config.exists()
 
 
-@pytest.mark.parametrize("changed", ["registry", "include"])
+@pytest.mark.parametrize("changed", ["registry", "registry-link", "include"])
 def test_refresh_rechecks_inputs_after_syntax_validation(
     paths: Paths, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], changed: str,
 ) -> None:
+    if changed == "registry-link" and os.name == "nt":
+        pytest.skip("symlink creation may require privilege on native Windows")
     source, config, config_d = paths
     _adopt_include(config, config_d)
     config_d.mkdir()
@@ -255,13 +258,23 @@ def test_refresh_rechecks_inputs_after_syntax_validation(
     _registry(source, [{**RECORDS[0], "port": 2200}, RECORDS[1]])
 
     def edit_during_check(_path: Path, _aliases: tuple[str, ...]) -> None:
-        if changed == "registry":
-            _registry(source, [{**RECORDS[0], "port": 2201}, RECORDS[1]])
-        else:
-            config.write_text("Host personal\n    User owner\n", encoding="utf-8")
+        # A concurrent root writer need not wait for the OpenSSH parse.
+        with exclusive_file_lock(config.parent / ssh_profile._LOCK_DIR_NAME / "root-config.lock", timeout=0):
+            if changed == "registry":
+                _registry(source, [{**RECORDS[0], "port": 2201}, RECORDS[1]])
+            elif changed == "registry-link":
+                other = source.with_name("same-content.json")
+                source.rename(other)
+                source.symlink_to(other)
+            else:
+                config.write_text("Host personal\n    User owner\n", encoding="utf-8")
 
     monkeypatch.setattr(ssh_profile, "openssh_syntax_error", edit_during_check)
     assert cli.main([*_args(*paths), "--apply"]) == 2
-    error = "source changed" if changed == "registry" else "Adopt the global managed Include"
+    error = {
+        "registry": "source changed",
+        "registry-link": "regular non-reparse file",
+        "include": "Adopt the global managed Include",
+    }[changed]
     assert error in capsys.readouterr().err
     assert fragment.read_text(encoding="utf-8") == prior
