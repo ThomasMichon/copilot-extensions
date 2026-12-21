@@ -620,6 +620,8 @@ def _commit_staged_posix_with_leases(
         return None
 
     fds: list[tuple[str, int]] = []
+    backup_root = staged_root.with_name(f"{staged_root.name}.bak")
+    backed_up: list[str] = []
     unlinked: list[str] = []
     try:
         for member in moved:
@@ -651,23 +653,76 @@ def _commit_staged_posix_with_leases(
                 _restore_staged_essential_members(staged_root, verified_path, moved)
                 return False, True
 
-        # Confirm every lease is still intact immediately before unlinking.
-        if lease_broken or any(fcntl.fcntl(fd, f_getlease) != f_wrlck for _m, fd in fds):
+        # Keep a durable hardlink in backup_root while unlinking staged_root so
+        # if a writer blocks on our lease across os.unlink, we restore the path
+        # BEFORE releasing F_UNLCK and the writer's bytes land on disk intact.
+        backup_root.mkdir(parents=True, exist_ok=True)
+        for member, _fd in fds:
+            bak = backup_root / member
+            bak.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.link(staged_root / member, bak)
+            except OSError:
+                for prev in backed_up:
+                    try:
+                        os.unlink(backup_root / prev)
+                    except OSError:
+                        pass
+                _rmdir_empty_tree(backup_root)
+                _restore_staged_essential_members(staged_root, verified_path, moved)
+                return False, True
+            backed_up.append(member)
+
+        def _rollback_leases() -> tuple[bool, bool]:
+            unlinked_set = set(unlinked)
+            for m in reversed(backed_up):
+                bak_p = backup_root / m
+                tgt_p = staged_root / m
+                if m in unlinked_set:
+                    if os.path.lexists(bak_p) and not os.path.lexists(tgt_p):
+                        tgt_p.parent.mkdir(parents=True, exist_ok=True)
+                        try:
+                            os.rename(bak_p, tgt_p)
+                        except OSError:
+                            pass
+                elif os.path.lexists(bak_p):
+                    try:
+                        os.unlink(bak_p)
+                    except OSError:
+                        pass
+            _rmdir_empty_tree(backup_root)
             _restore_staged_essential_members(staged_root, verified_path, moved)
             return False, True
 
+        if lease_broken or any(fcntl.fcntl(fd, f_getlease) != f_wrlck for _m, fd in fds):
+            return _rollback_leases()
+
         for member, fd in fds:
             if lease_broken or fcntl.fcntl(fd, f_getlease) != f_wrlck:
-                if not unlinked:
-                    _restore_staged_essential_members(staged_root, verified_path, moved)
-                return False, True
+                return _rollback_leases()
             try:
                 os.unlink(staged_root / member)
             except OSError:
-                if not unlinked:
-                    _restore_staged_essential_members(staged_root, verified_path, moved)
-                return False, True
+                return _rollback_leases()
             unlinked.append(member)
+
+        # Post-unlink lease check: if a competing opener blocked on our lease
+        # right across os.unlink, restore every pathname from backup_root BEFORE
+        # finally releases F_UNLCK so the opener's writes remain recoverable.
+        if lease_broken or any(fcntl.fcntl(fd, f_getlease) != f_wrlck for _m, fd in fds):
+            return _rollback_leases()
+
+        # Every staged pathname is gone and every lease remained unbroken: now
+        # remove backup hardlinks while leases stay held.
+        for member, fd in fds:
+            if lease_broken or fcntl.fcntl(fd, f_getlease) != f_wrlck:
+                # Preserve remaining backups in backup_root for recovery rather
+                # than deleting an inode a blocked opener is about to write to.
+                return False, True
+            try:
+                os.unlink(backup_root / member)
+            except OSError:
+                return False, True
     finally:
         for _member, fd in fds:
             try:
@@ -682,6 +737,7 @@ def _commit_staged_posix_with_leases(
             signal.signal(sigio, prev_handler)
         except (OSError, ValueError):
             pass
+    _rmdir_empty_tree(backup_root)
     return _rmdir_empty_tree(staged_root), False
 
 

@@ -253,6 +253,12 @@ def _all_archive_bytes(archive: Path) -> bytes:
     return b"\n".join(chunks)
 
 
+def _reclaim_supported(tmp_path: Path) -> bool:
+    from agent_logger.sync import protected_archive_reclaim
+
+    return protected_archive_reclaim.probe_exclusive_reclamation_supported(tmp_path)
+
+
 # --- End-to-end essential + compact (zip & targz, with & without redaction) ---
 
 
@@ -295,9 +301,14 @@ def test_essential_compact_end_to_end_and_readback(
     assert "compaction skipped" not in captured.out
     assert "compacted 2 local session(s)" in captured.out
 
-    # Local cold untracked dirs reclaimed; recent and tracked kept live.
-    assert not old_rot.exists()
-    assert not old_ev.exists()
+    # Local cold untracked dirs reclaimed where exclusive writer exclusion is
+    # supported (retained under the documented archive-only fallback otherwise).
+    if _reclaim_supported(tmp_path):
+        assert not old_rot.exists()
+        assert not old_ev.exists()
+    else:
+        assert old_rot.is_dir()
+        assert old_ev.is_dir()
     assert recent.is_dir()
     assert active.is_dir()
 
@@ -418,8 +429,12 @@ def test_compact_hub_essential_and_redacted_reconciles_live_duplicates(
     rc = engine.do_compact_hub(cfg, dry_run=False, verbose=True)
     out = capsys.readouterr().out
     assert rc == 0
-    assert "compacted 1 hub session(s); reconciled 1 duplicate(s)" in out
-    assert not cold.exists()
+    if _reclaim_supported(tmp_path):
+        assert "compacted 1 hub session(s); reconciled 1 duplicate(s)" in out
+        assert not cold.exists()
+    else:
+        assert "compacted 1 hub session(s); reconciled 0 duplicate(s)" in out
+        assert cold.is_dir()
     assert tracked.is_dir()
     assert recent.is_dir()
 
@@ -1228,13 +1243,18 @@ def test_corrupt_sibling_archive_does_not_abort_compaction_pass(
     assert len(result.failed) == 1
     assert "corrupt-sib" in result.failed[0]
     assert bad_live.is_dir()
-    assert not good_live.exists()
+    if _reclaim_supported(tmp_path):
+        assert not good_live.exists()
+    else:
+        assert good_live.is_dir()
     assert sessions.is_archived("healthy-sib", cfg.compact_archive_root, target_codec)
 
 
 def test_reconcile_hub_scans_each_archive_only_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if not _reclaim_supported(tmp_path):
+        pytest.skip("exclusive reclamation unsupported on this filesystem")
     cfg, _src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
     hub_state = dest / "box" / "session-state"
     hub_archived = dest / "box" / "archived"
@@ -1264,6 +1284,8 @@ def test_reconcile_hub_scans_each_archive_only_once(
 def test_failed_rmtree_restores_session_and_never_exposes_quarantine_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if not _reclaim_supported(tmp_path):
+        pytest.skip("exclusive reclamation unsupported on this filesystem")
     from agent_logger.sync import protected_archive_reclaim
 
     cfg, _src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
@@ -1528,7 +1550,10 @@ def test_standalone_run_compact_captures_usage_evidence_and_requires_completenes
 
     complete_res = compact_mod.run_compact(cfg)
     assert complete_res.compacted == 1
-    assert not cold.exists()
+    if _reclaim_supported(tmp_path):
+        assert not cold.exists()
+    else:
+        assert cold.is_dir()
     arc = cfg.compact_archive_root / "standalone-acct.zip"
     assert arc.is_file()
     assert "usage-evidence.json" in _archive_members(arc)
@@ -1542,6 +1567,8 @@ def test_standalone_run_compact_captures_usage_evidence_and_requires_completenes
 def test_nonessential_cleanup_does_not_descend_directory_junction_or_symlink(
     tmp_path: Path,
 ) -> None:
+    if not _reclaim_supported(tmp_path):
+        pytest.skip("exclusive reclamation unsupported on this filesystem")
     import stat as _stat
     import subprocess
 
@@ -1932,6 +1959,7 @@ def test_linux_write_lease_break_does_not_terminate_sync(
 ) -> None:
     import subprocess
     import sys as _sys
+    import time as _time
 
     from agent_logger.sync import protected_archive_reclaim
 
@@ -1950,26 +1978,39 @@ def test_linux_write_lease_break_does_not_terminate_sync(
     snap = {"events.jsonl": (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)}
 
     real_unlink = os.unlink
+    writer_proc: list[subprocess.Popen[bytes]] = []
 
-    def _competing_open_before_unlink(path: str | os.PathLike[str]) -> None:
-        # Spawn a competing non-blocking opener on the write-leased file,
-        # immediately triggering SIGIO on this process without blocking for
-        # Linux's 45s lease-break-time; our handler must catch SIGIO safely!
-        subprocess.run(
-            [
-                _sys.executable,
-                "-c",
-                f"import os\ntry:\n os.open({str(path)!r}, os.O_RDONLY | os.O_NONBLOCK)\nexcept OSError:\n pass",
-            ],
-            check=False,
-            timeout=5,
-        )
+    def _blocking_writer_during_unlink(path: str | os.PathLike[str]) -> None:
+        if not writer_proc and Path(str(path)) == ev:
+            # Start a competing blocking writer that opens the leased file and
+            # appends after lease release; SIGIO must not terminate us, and the
+            # hardlink rollback must preserve the writer's bytes on disk!
+            proc = subprocess.Popen(
+                [
+                    _sys.executable,
+                    "-c",
+                    (
+                        f"with open({str(path)!r}, 'ab') as f:\n"
+                        "    f.write(b'{\"type\":\"late-blocked-writer\"}\\n')\n"
+                        "    f.flush()\n"
+                    ),
+                ]
+            )
+            writer_proc.append(proc)
+            _time.sleep(0.15)
         real_unlink(path)
 
-    monkeypatch.setattr(os, "unlink", _competing_open_before_unlink)
-    committed, mutated = protected_archive_reclaim._commit_staged_posix_with_leases(
+    monkeypatch.setattr(os, "unlink", _blocking_writer_during_unlink)
+    result = protected_archive_reclaim._commit_staged_posix_with_leases(
         staged, verified_dir, snap, ["events.jsonl"],
-    ) or (False, False)
-    # Process survived SIGIO without terminating!
-    assert isinstance(committed, bool) and isinstance(mutated, bool)
+    )
+    monkeypatch.setattr(os, "unlink", real_unlink)
+    assert result == (False, True)
+    assert writer_proc
+    writer_proc[0].wait(timeout=10)
+    assert writer_proc[0].returncode == 0
+    # Writer's bytes MUST remain recoverable on disk in the restored file!
+    restored = verified_dir / "events.jsonl"
+    assert restored.is_file()
+    assert "late-blocked-writer" in restored.read_text(encoding="utf-8")
 
