@@ -1,0 +1,9 @@
+{
+  "comment": "Grant 30-second Windows cold-start headroom to --describe-contract and --phase prepare in native-seed-boundary.ps1 and fail clearly on contract-probe timeout instead of downgrading headed preparation",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
