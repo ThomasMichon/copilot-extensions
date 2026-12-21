@@ -69,11 +69,15 @@ def _cmd_corpus_normalize(args: argparse.Namespace) -> int:
 
     from agent_logger.corpus_normalize import normalize_corpus
 
-    actions = (
-        [a.strip() for a in args.actions.split(",") if a.strip()]
-        if args.actions
-        else None
-    )
+    actions: list[str] | None = None
+    if args.actions is not None:
+        actions = [a.strip() for a in args.actions.split(",") if a.strip()]
+        if not actions:
+            print(
+                "agent-logger corpus normalize: --actions requires at least one action name",
+                file=sys.stderr,
+            )
+            return 2
     try:
         result = normalize_corpus(
             Path(args.root),

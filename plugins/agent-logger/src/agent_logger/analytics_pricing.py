@@ -6,8 +6,6 @@ import json
 import math
 import re
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -17,7 +15,24 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import yaml
 
 from agent_logger import sessions
-from agent_logger.journal_chain import HEAD_SEGMENT, live_segment_opener
+from agent_logger.analytics_io import (
+    build_session_provenance as build_session_provenance,
+)
+from agent_logger.analytics_io import (
+    detect_archive_wrapper_prefix as detect_archive_wrapper_prefix,
+)
+from agent_logger.analytics_io import (
+    iter_events_lines as iter_events_lines,
+)
+from agent_logger.analytics_io import (
+    read_origin_compat as read_origin_compat,
+)
+from agent_logger.analytics_io import (
+    read_usage_evidence_fallback as read_usage_evidence_fallback,
+)
+from agent_logger.analytics_io import (
+    read_workspace_compat as read_workspace_compat,
+)
 
 RATE_CARD_SCHEMA = "agent-logger.rate-card"
 RATE_CARD_VERSION = 1
@@ -743,45 +758,6 @@ def extract_repo_name(
     return None
 
 
-def detect_archive_wrapper_prefix(member_names: Iterable[str], session_id: str) -> str:
-    """Return ``'<session_id>/'`` for a legacy wrapped archive, else ``''``."""
-    names = [m for m in member_names if m]
-    if not names or sessions.EVENTS_MEMBER in names:
-        return ""
-    prefix = f"{session_id}/"
-    if not all(name.startswith(prefix) and len(name) > len(prefix) for name in names):
-        return ""
-    stripped = [name[len(prefix) :] for name in names]
-    if sessions.EVENTS_MEMBER not in stripped or len(set(stripped)) != len(stripped):
-        return ""
-    return prefix
-
-
-def read_usage_evidence_fallback(ref: sessions.SessionRef) -> list[dict[str, Any]]:
-    raw = sessions.read_member(ref, "usage-evidence.json")
-    if not raw and ref.is_archive:
-        codec = sessions.codec_for_archive(ref.path)
-        prefix = detect_archive_wrapper_prefix(codec.list_members(ref.path), ref.id)
-        if prefix:
-            raw = codec.read_member(ref.path, f"{prefix}usage-evidence.json")
-    if not raw:
-        return []
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError:
-        return []
-    records = payload.get("records")
-    if not isinstance(records, list):
-        return []
-    by_source: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for rec in records:
-        if isinstance(rec, dict) and isinstance(rec.get("source"), str):
-            by_source[rec["source"]].append(rec)
-    if by_source.get("session-store"):
-        return by_source["session-store"]
-    return by_source.get("transcript", [])
-
-
 def path_to_ref(session_path: Path) -> sessions.SessionRef:
     resolved = session_path.expanduser().resolve()
     if resolved.is_dir():
@@ -792,184 +768,5 @@ def path_to_ref(session_path: Path) -> sessions.SessionRef:
             id=stem, kind="archive", path=resolved, store=resolved.parent
         )
     raise FileNotFoundError(f"not a live session directory or archive: {session_path}")
-
-
-def _is_journal_segment_name(name: str) -> bool:
-    from agent_logger.journal_chain import segment_number
-
-    return name == HEAD_SEGMENT or segment_number(name) is not None
-
-
-def iter_events_lines(
-    ref: sessions.SessionRef,
-    *,
-    since_cutoff_epoch: float | None = None,
-    chain_status_sink: list[Any] | None = None,
-) -> Iterator[str]:
-    import io
-
-    from agent_logger.journal_chain import (
-        JournalChainStatus,
-        is_plain_segment,
-        iter_history_lines_with_status,
-    )
-    from agent_logger.session_codecs import MAX_ARCHIVE_BYTES
-
-    sink: list[JournalChainStatus] = []
-
-    if ref.kind == "live":
-        base_opener = live_segment_opener(ref.path)
-
-        @contextmanager
-        def _live_opener(name: str) -> Iterator[Iterable[str] | None]:
-            seg_path = ref.path / name
-            if not is_plain_segment(seg_path):
-                yield None
-                return
-            if since_cutoff_epoch is not None and name != HEAD_SEGMENT:
-                try:
-                    if seg_path.stat().st_mtime < since_cutoff_epoch:
-                        yield None
-                        return
-                except OSError:
-                    yield None
-                    return
-            with base_opener(name) as lines:
-                yield lines
-
-        yield from iter_history_lines_with_status(_live_opener, sink)
-        if chain_status_sink is not None and sink:
-            chain_status_sink.append(sink[-1])
-        return
-
-    codec = sessions.codec_for_archive(ref.path)
-    prefix = f"{ref.id}/"
-
-    def _wanted_journal(member: str) -> bool:
-        if _is_journal_segment_name(member):
-            return True
-        return member.startswith(prefix) and _is_journal_segment_name(member[len(prefix) :])
-
-    try:
-        raw_members = codec.read_members_bounded(
-            ref.path, _wanted_journal, max_bytes=MAX_ARCHIVE_BYTES
-        )
-    except ValueError as exc:
-        if "bounded member reads" not in str(exc):
-            raise
-        raw_members = {}
-        names = codec.list_members(ref.path)
-        wrap = detect_archive_wrapper_prefix(names, ref.id)
-        for m in names:
-            stripped = m[len(wrap) :] if wrap and m.startswith(wrap) else m
-            if _is_journal_segment_name(stripped):
-                data = codec.read_member(ref.path, m)
-                if data is not None:
-                    raw_members[m] = data
-
-    # Use wrapped members only when the archive is a validated <session_id>/ wrapper.
-    if HEAD_SEGMENT in raw_members:
-        by_segment = {k: v for k, v in raw_members.items() if _is_journal_segment_name(k)}
-    else:
-        all_names = codec.list_members(ref.path)
-        wrap = detect_archive_wrapper_prefix(all_names, ref.id)
-        by_segment = (
-            {
-                k[len(wrap) :]: v
-                for k, v in raw_members.items()
-                if k.startswith(wrap) and _is_journal_segment_name(k[len(wrap) :])
-            }
-            if wrap
-            else {}
-        )
-
-    @contextmanager
-    def _mem_opener(name: str) -> Iterator[Iterable[str] | None]:
-        blob = by_segment.get(name)
-        if blob is None:
-            yield None
-            return
-        with io.TextIOWrapper(
-            io.BytesIO(blob), encoding="utf-8", errors="replace", newline="\n"
-        ) as text:
-            yield text
-
-    yield from iter_history_lines_with_status(_mem_opener, sink)
-    if chain_status_sink is not None and sink:
-        chain_status_sink.append(sink[-1])
-
-
-_SCHEMA_ERA_BY_SOURCE: dict[str, str] = {
-    "transcript-usage-record": "usage-record",
-    "transcript-assistant-usage": "assistant-usage",
-    "usage-evidence": "usage-evidence",
-    "shutdown-snapshot": "shutdown-snapshot",
-    "none": "no-usage",
-}
-
-
-def build_session_provenance(
-    ref: sessions.SessionRef,
-    *,
-    accounting_source: str,
-    source_layout: str | None = None,
-    venue_kind: str | None = None,
-    chain_status: Any | None = None,
-) -> dict[str, Any]:
-    """Assemble the content-free provenance block for a session analytics record."""
-    archive_codec: str | None = None
-    if ref.is_archive:
-        try:
-            archive_codec = sessions.codec_for_archive(ref.path).name
-        except ValueError:
-            archive_codec = None
-
-    if chain_status is not None:
-        journal_segments = int(chain_status.segment_count)
-        missing_predecessor = chain_status.missing_predecessor
-        invalid_predecessor = chain_status.invalid_predecessor
-        limit_exceeded = bool(chain_status.limit_exceeded)
-        declared_rotation = bool(chain_status.declared_rotation)
-        chain_complete = bool(chain_status.complete)
-    else:
-        journal_segments, missing_predecessor = inspect_session_journal_chain(ref)
-        invalid_predecessor = None
-        limit_exceeded = False
-        declared_rotation = journal_segments > 1 or missing_predecessor is not None
-        chain_complete = missing_predecessor is None
-
-    effective_layout = source_layout or "unknown"
-    effective_venue = venue_kind or (
-        "codespace"
-        if effective_layout == "codespace"
-        else "container"
-        if effective_layout == "container"
-        else "machine"
-        if effective_layout == "state-root"
-        else "unknown"
-    )
-    return {
-        "storage_kind": ref.kind,
-        "archive_codec": archive_codec,
-        "source_layout": effective_layout,
-        "venue_kind": effective_venue,
-        "journal_segments": journal_segments,
-        "journal_rotated": declared_rotation,
-        "missing_journal_predecessor": missing_predecessor,
-        "invalid_journal_predecessor": invalid_predecessor,
-        "journal_limit_exceeded": limit_exceeded,
-        "journal_chain_complete": chain_complete,
-        "schema_era": _SCHEMA_ERA_BY_SOURCE.get(accounting_source, "unknown"),
-    }
-
-
-def inspect_session_journal_chain(ref: sessions.SessionRef) -> tuple[int, str | None]:
-    """Return ``(segment_count, missing_predecessor)`` for a live or archived session."""
-    sink: list[Any] = []
-    for _ in iter_events_lines(ref, chain_status_sink=sink):
-        break
-    if not sink:
-        return 0, None
-    return int(sink[-1].segment_count), sink[-1].missing_predecessor
 
 

@@ -1,15 +1,15 @@
 """Read-only corpus audit across multi-format, multi-era synced session stores.
 
 :func:`audit_corpus` is strictly read-only and never follows symlinks or
-reparse points at source stores (`session-state/`, `archived/`) or journal
-heads (`events.jsonl`). All archive inspection runs through the shared
-bounded codecs in :mod:`agent_logger.sessions` / :mod:`agent_logger.session_codecs`.
+reparse points at source stores (``session-state/``, ``archived/``) or journal
+heads (``events.jsonl``). All archive inspection runs through the shared
+bounded codecs in :mod:`agent_logger.sessions` / :mod:`agent_logger.session_codecs`
+and bounded-memory streaming in :mod:`agent_logger.analytics_io`.
 """
 
 from __future__ import annotations
 
 import hashlib
-import io
 import math
 import os
 import stat
@@ -18,31 +18,28 @@ import time
 import zipfile
 import zlib
 from collections import Counter
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from agent_logger import sessions
-from agent_logger.analytics_pricing import detect_archive_wrapper_prefix
+from agent_logger.analytics_io import (
+    detect_archive_wrapper_prefix,
+    inspect_archive_journal_chain_bounded,
+)
 from agent_logger.journal_chain import (
-    HEAD_SEGMENT,
     JournalChainStatus,
     inspect_journal_chain,
     is_plain_segment,
     live_segment_opener,
-    segment_number,
 )
-from agent_logger.session_codecs import (
-    MAX_ARCHIVE_BYTES,
-    ArchiveMemberDigest,
-)
+from agent_logger.session_codecs import ArchiveMemberDigest
 from agent_logger.source_roots import ArchiveSource, SourceLayoutError, iter_archive_sources
 from agent_logger.sync.provenance import existing_real_directory, is_link_or_reparse
 
 CORPUS_AUDIT_SCHEMA = "agent-logger.corpus-audit"
 CORPUS_NORMALIZE_SCHEMA = "agent-logger.corpus-normalize"
+CORPUS_JOURNAL_SCHEMA = "agent-logger.corpus-normalize-journal"
 CORPUS_SCHEMA_VERSION = 1
 
 DEFAULT_MIN_SETTLE_HOURS = 24.0
@@ -54,14 +51,6 @@ EXTRACTABLE_SIDECARS: tuple[str, ...] = (
     *sessions.SIDECAR_MEMBERS,
     "usage-evidence.json",
 )
-
-#: Pure selector sidecars safe to prune when orphaned. Evidence-bearing
-#: sidecars (``review-annotations.json``, ``usage-evidence.json``) are NEVER
-#: auto-pruned because they may be the last surviving copy of session evidence.
-PRUNABLE_ORPHAN_SIDECARS: frozenset[str] = frozenset({
-    "workspace.yaml",
-    "origin.json",
-})
 
 #: Known non-session lock/temp directories sometimes present inside
 #: ``session-state/`` (reported read-only; never auto-pruned because active
@@ -77,7 +66,6 @@ NORMALIZE_ACTIONS: tuple[str, ...] = (
     "extract_missing_sidecars",
     "repack_wrapped_archive",
     "retire_identical_live_overlap",
-    "prune_orphan_sidecars",
 )
 
 _MAX_TREE_FILES = 20_000
@@ -109,6 +97,19 @@ def _file_stamp(path: Path) -> FileStamp | None:
     if is_link_or_reparse(path, info.st_mode) or not stat.S_ISREG(info.st_mode):
         return None
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _hash_regular_file(path: Path) -> ArchiveMemberDigest:
+    info = path.lstat()
+    if is_link_or_reparse(path, info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise SourceLayoutError(f"expected regular file: {path}")
+    hasher = hashlib.sha256()
+    size = 0
+    with path.open("rb") as fh:
+        while chunk := fh.read(1024 * 1024):
+            size += len(chunk)
+            hasher.update(chunk)
+    return ArchiveMemberDigest(size=size, sha256=hasher.hexdigest())
 
 
 def _is_inuse_lock(rel_posix: str) -> bool:
@@ -187,20 +188,7 @@ def _tree_is_settled(
 
 
 def _hash_live_tree(root: Path, stamps: dict[str, FileStamp]) -> dict[str, ArchiveMemberDigest]:
-    digests: dict[str, ArchiveMemberDigest] = {}
-    for rel in sorted(stamps):
-        fpath = root / Path(*rel.split("/"))
-        info = fpath.lstat()
-        if is_link_or_reparse(fpath, info.st_mode) or not stat.S_ISREG(info.st_mode):
-            raise SourceLayoutError(f"live session file is not regular: {fpath}")
-        hasher = hashlib.sha256()
-        size = 0
-        with fpath.open("rb") as fh:
-            while chunk := fh.read(1024 * 1024):
-                size += len(chunk)
-                hasher.update(chunk)
-        digests[rel] = ArchiveMemberDigest(size=size, sha256=hasher.hexdigest())
-    return digests
+    return {rel: _hash_regular_file(root / Path(*rel.split("/"))) for rel in sorted(stamps)}
 
 
 def _parse_sidecar_filename(name: str) -> tuple[str, str] | None:
@@ -211,74 +199,81 @@ def _parse_sidecar_filename(name: str) -> tuple[str, str] | None:
     return None
 
 
-def _is_journal_member(name: str) -> bool:
-    return name == HEAD_SEGMENT or segment_number(name) is not None
-
-
-def _inspect_archive_journal_chain_single_pass(
-    archive: Path,
-    *,
-    wrapper_prefix: str = "",
-) -> JournalChainStatus:
-    """Inspect an archive's rotated journal chain in one bounded archive pass."""
-    codec = sessions.codec_for_archive(archive)
-
-    def _wanted(member: str) -> bool:
-        if wrapper_prefix:
-            return member.startswith(wrapper_prefix) and _is_journal_member(
-                member[len(wrapper_prefix) :]
-            )
-        return _is_journal_member(member)
-
-    raw_members = codec.read_members_bounded(archive, _wanted, max_bytes=MAX_ARCHIVE_BYTES)
-    by_seg = {
-        (k[len(wrapper_prefix) :] if wrapper_prefix else k): v
-        for k, v in raw_members.items()
-    }
-
-    @contextmanager
-    def _mem_opener(name: str) -> Iterator[Iterable[str] | None]:
-        blob = by_seg.get(name)
-        if blob is None:
-            yield None
-            return
-        with io.TextIOWrapper(
-            io.BytesIO(blob), encoding="utf-8", errors="replace", newline="\n"
-        ) as text:
-            yield text
-
-    return inspect_journal_chain(_mem_opener)
-
-
 def _archive_set_for_id(archived_root: Path, session_id: str) -> list[Path]:
     """Return every registered archive path for *session_id* inside *archived_root*."""
     found: list[Path] = []
     for suffix in sessions.archive_suffixes():
         cand = archived_root / f"{session_id}{suffix}"
-        stamp = _file_stamp(cand)
-        if stamp is not None and sessions.archive_stem(cand) == session_id:
+        if _file_stamp(cand) is not None and sessions.archive_stem(cand) == session_id:
             found.append(cand)
     return sorted(found, key=lambda p: p.name)
 
 
-def _verify_all_archives_agree(
+def _snapshot_and_verify_archives(
     archived_root: Path, session_id: str
-) -> tuple[bool, list[Path], dict[str, ArchiveMemberDigest]]:
-    """Verify every registered canonical archive for *session_id* is readable and identical."""
+) -> tuple[bool, list[Path], dict[Path, FileStamp], dict[str, ArchiveMemberDigest]]:
+    """Capture archive paths and stamps BEFORE hashing, then verify agreement and stability."""
     arc_paths = _archive_set_for_id(archived_root, session_id)
     if not arc_paths:
-        return False, [], {}
+        return False, [], {}, {}
+    before_stamps: dict[Path, FileStamp] = {}
+    for p in arc_paths:
+        st = _file_stamp(p)
+        if st is None:
+            return False, arc_paths, {}, {}
+        before_stamps[p] = st
+
     expected: dict[str, ArchiveMemberDigest] | None = None
     for arc_path in arc_paths:
         codec = sessions.codec_for_archive(arc_path)
         digests = codec.member_digests(arc_path)
         if sessions.EVENTS_MEMBER not in digests:
-            return False, arc_paths, {}
+            return False, arc_paths, before_stamps, {}
         if expected is None:
             expected = digests
         elif digests != expected:
-            return False, arc_paths, {}
-    return True, arc_paths, expected or {}
+            return False, arc_paths, before_stamps, {}
+
+    # Confirm the archive set and stamps did not change during hashing.
+    if _archive_set_for_id(archived_root, session_id) != arc_paths or any(
+        _file_stamp(p) != st for p, st in before_stamps.items()
+    ):
+        return False, arc_paths, before_stamps, {}
+    return True, arc_paths, before_stamps, expected or {}
+
+
+def _sidecars_agree_with_archive(
+    archived_root: Path,
+    session_id: str,
+    archive_digests: dict[str, ArchiveMemberDigest],
+) -> tuple[bool, list[str], dict[Path, FileStamp]]:
+    """Verify every existing reader-preferred archive sidecar matches the archive bytes.
+
+    :func:`sessions.read_member` prefers uncompressed sidecars in
+    ``sessions.SIDECAR_MEMBERS`` over embedded archive members, so a stale or
+    divergent sidecar would take precedence once a live copy is retired.
+    """
+    mismatches: list[str] = []
+    sidecar_stamps: dict[Path, FileStamp] = {}
+    for member in sessions.SIDECAR_MEMBERS:
+        sc_path = archived_root / f"{session_id}.{member}"
+        try:
+            sc_path.lstat()
+        except FileNotFoundError:
+            continue
+        st = _file_stamp(sc_path)
+        if st is None:
+            mismatches.append(member)
+            continue
+        sidecar_stamps[sc_path] = st
+        try:
+            sc_digest = _hash_regular_file(sc_path)
+        except OSError:
+            mismatches.append(member)
+            continue
+        if archive_digests.get(member) != sc_digest:
+            mismatches.append(member)
+    return not mismatches, mismatches, sidecar_stamps
 
 
 def _record_journal_finding(
@@ -290,7 +285,7 @@ def _record_journal_finding(
     storage_kind: str,
     chain: JournalChainStatus,
 ) -> bool:
-    if chain.complete:
+    if chain.complete is not False:
         return False
     findings.append({
         "kind": "broken_journal_chain",
@@ -316,9 +311,10 @@ def _audit_source(
     min_settle_ns: int,
     ignore_stale_locks: bool,
     writers_quiesced: bool,
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
     source.validate()
     findings: list[dict[str, Any]] = []
+    source_errors: list[str] = []
     live_root = _optional_real_store(source.path / "session-state")
     archived_root = _optional_real_store(source.path / "archived")
 
@@ -444,34 +440,28 @@ def _audit_source(
 
     stats["archived_sessions"] = len(archives_by_id)
 
+    # All orphan sidecars are reported read-only (never auto-deleted without a
+    # verified surviving copy, since origin.json/workspace.yaml/annotations may
+    # be the last surviving attribution or evidence).
     for sid, member, sc_path in sidecars_found:
         if sid in archives_by_id:
             continue
-        if member in PRUNABLE_ORPHAN_SIDECARS:
-            stamp = _file_stamp(sc_path)
-            settled = stamp is not None and stamp[3] <= (now_ns - min_settle_ns)
-            findings.append({
-                "kind": "orphan_archive_sidecar",
-                "source_key": source.key,
-                "session_id": sid,
-                "path": str(sc_path),
-                "action": "prune_orphan_sidecars",
-                "settled": settled,
-                "settle_reason": None if settled else "recently_modified",
-                "details": {"member": member},
-            })
-        else:
-            findings.append({
-                "kind": "orphan_evidence_sidecar",
-                "source_key": source.key,
-                "session_id": sid,
-                "path": str(sc_path),
-                "action": None,
-                "details": {"member": member, "preserved": True},
-            })
+        kind = (
+            "orphan_archive_sidecar"
+            if member in ("workspace.yaml", "origin.json")
+            else "orphan_evidence_sidecar"
+        )
+        findings.append({
+            "kind": kind,
+            "source_key": source.key,
+            "session_id": sid,
+            "path": str(sc_path),
+            "action": None,
+            "details": {"member": member, "preserved": True},
+        })
 
     for sid, arc_paths in sorted(archives_by_id.items()):
-        arc_digests_map: dict[Path, dict[str, ArchiveMemberDigest]] = {}
+        logical_digests_map: dict[Path, dict[str, ArchiveMemberDigest]] = {}
         wrapped_paths: dict[Path, str] = {}
         read_errors = 0
 
@@ -482,9 +472,21 @@ def _audit_source(
                 wrap_prefix = detect_archive_wrapper_prefix(digests.keys(), sid)
                 if wrap_prefix:
                     wrapped_paths[arc_path] = wrap_prefix
+                    logical = {
+                        k[len(wrap_prefix) :]: v
+                        for k, v in digests.items()
+                        if k.startswith(wrap_prefix)
+                    }
+                    logical_digests_map[arc_path] = logical
                     arc_stamp = _file_stamp(arc_path)
                     arc_settled = (
                         arc_stamp is not None and arc_stamp[3] <= (now_ns - min_settle_ns)
+                    )
+                    can_repack = arc_settled and writers_quiesced
+                    repack_reason = (
+                        "recently_modified"
+                        if not arc_settled
+                        else ("writers_not_quiesced" if not writers_quiesced else None)
                     )
                     findings.append({
                         "kind": "wrapped_archive",
@@ -492,14 +494,14 @@ def _audit_source(
                         "session_id": sid,
                         "path": str(arc_path),
                         "action": "repack_wrapped_archive",
-                        "settled": arc_settled,
-                        "settle_reason": None if arc_settled else "recently_modified",
+                        "settled": can_repack,
+                        "settle_reason": repack_reason,
                         "details": {
                             "codec": codec.name,
-                            "member_count": len(digests),
+                            "member_count": len(logical),
                         },
                     })
-                    chain = _inspect_archive_journal_chain_single_pass(
+                    chain = inspect_archive_journal_chain_bounded(
                         arc_path, wrapper_prefix=wrap_prefix
                     )
                     if _record_journal_finding(
@@ -515,9 +517,9 @@ def _audit_source(
 
                 if sessions.EVENTS_MEMBER not in digests:
                     raise ValueError(f"session archive lacks {sessions.EVENTS_MEMBER}")
-                arc_digests_map[arc_path] = digests
+                logical_digests_map[arc_path] = digests
 
-                chain = _inspect_archive_journal_chain_single_pass(arc_path)
+                chain = inspect_archive_journal_chain_bounded(arc_path)
                 if _record_journal_finding(
                     findings,
                     source_key=source.key,
@@ -531,6 +533,7 @@ def _audit_source(
                 OSError, ValueError, tarfile.TarError, zipfile.BadZipFile, zlib.error, EOFError,
             ) as exc:
                 read_errors += 1
+                source_errors.append(f"{source.key}/{sid} ({arc_path.name}): {exc}")
                 findings.append({
                     "kind": "archive_read_error",
                     "source_key": source.key,
@@ -540,19 +543,17 @@ def _audit_source(
                     "details": {"error": str(exc)},
                 })
 
-        all_canonical_readable = (
+        ordered_logical = list(logical_digests_map.items())
+        all_logical_agree = (
             read_errors == 0
-            and not wrapped_paths
-            and len(arc_digests_map) == len(arc_paths)
-            and bool(arc_digests_map)
+            and len(ordered_logical) == len(arc_paths)
+            and bool(ordered_logical)
+            and all(d == ordered_logical[0][1] for _, d in ordered_logical[1:])
         )
-        ordered_arcs = list(arc_digests_map.items())
-        all_archives_agree = all_canonical_readable and all(
-            d == ordered_arcs[0][1] for _, d in ordered_arcs[1:]
-        )
+        all_canonical_agree = all_logical_agree and not wrapped_paths
 
-        if len(ordered_arcs) > 1:
-            same = all(d == ordered_arcs[0][1] for _, d in ordered_arcs[1:])
+        if len(ordered_logical) > 1:
+            same = all(d == ordered_logical[0][1] for _, d in ordered_logical[1:])
             findings.append({
                 "kind": (
                     "same_store_format_overlap_identical"
@@ -563,13 +564,13 @@ def _audit_source(
                 "session_id": sid,
                 "path": str(archived_root),
                 "action": None,
-                "details": {"archives": [p.name for p, _ in ordered_arcs]},
+                "details": {"archives": [p.name for p, _ in ordered_logical]},
             })
 
         # Queue at most ONE shared sidecar repair per ID, only when EVERY
         # representation for this ID is readable, canonical, and byte-identical.
-        if all_archives_agree and archived_root is not None:
-            primary_arc, agreed_digests = ordered_arcs[0]
+        if all_canonical_agree and archived_root is not None:
+            primary_arc, agreed_digests = ordered_logical[0]
             missing_sc = [
                 m
                 for m in EXTRACTABLE_SIDECARS
@@ -585,14 +586,14 @@ def _audit_source(
                     "settled": True,
                     "details": {
                         "missing_members": missing_sc,
-                        "verified_archive_count": len(ordered_arcs),
+                        "verified_archive_count": len(ordered_logical),
                     },
                 })
 
-        if sid in live_sessions and arc_paths:
+        if sid in live_sessions and arc_paths and archived_root is not None:
             stats["overlaps"] += 1
             live_dir = live_sessions[sid]
-            if not all_archives_agree:
+            if not all_logical_agree:
                 findings.append({
                     "kind": "live_archive_overlap_divergent",
                     "source_key": source.key,
@@ -600,13 +601,31 @@ def _audit_source(
                     "path": str(live_dir),
                     "action": None,
                     "details": {
-                        "reason": "archive_set_unreadable_wrapped_or_divergent",
+                        "reason": "archive_set_unreadable_or_divergent",
                         "archives": [p.name for p in arc_paths],
                     },
                 })
                 continue
 
-            primary_arc, arc_digests = ordered_arcs[0]
+            primary_arc, arc_digests = ordered_logical[0]
+            sidecars_ok, sc_mismatches, _ = _sidecars_agree_with_archive(
+                archived_root, sid, arc_digests
+            )
+            if not sidecars_ok:
+                findings.append({
+                    "kind": "live_archive_overlap_divergent",
+                    "source_key": source.key,
+                    "session_id": sid,
+                    "path": str(live_dir),
+                    "action": None,
+                    "details": {
+                        "archive_path": str(primary_arc),
+                        "reason": "archive_sidecar_disagreement",
+                        "mismatched_sidecars": sc_mismatches,
+                    },
+                })
+                continue
+
             stamps, has_unsafe, locks = _snapshot_tree(live_dir)
             settled, settle_reason = _tree_is_settled(
                 stamps,
@@ -642,27 +661,45 @@ def _audit_source(
                 if k in arc_digests and arc_digests[k] != v
             )
             if not extra_in_live and not mismatched and sessions.EVENTS_MEMBER in comparable_live:
-                can_retire = settled and writers_quiesced
-                effective_reason = (
-                    settle_reason
-                    if not settled
-                    else ("writers_not_quiesced" if not writers_quiesced else None)
-                )
-                findings.append({
-                    "kind": "live_archive_overlap_identical",
-                    "source_key": source.key,
-                    "session_id": sid,
-                    "path": str(live_dir),
-                    "action": "retire_identical_live_overlap",
-                    "settled": can_retire,
-                    "settle_reason": effective_reason,
-                    "details": {
-                        "archive_path": str(primary_arc),
-                        "verified_archive_count": len(ordered_arcs),
-                        "live_file_count": len(comparable_live),
-                        "lock_files": locks,
-                    },
-                })
+                # Only canonical archives permit live retirement; wrapped
+                # archives still classify accurately as identical overlaps.
+                if wrapped_paths:
+                    findings.append({
+                        "kind": "live_archive_overlap_identical",
+                        "source_key": source.key,
+                        "session_id": sid,
+                        "path": str(live_dir),
+                        "action": None,
+                        "settled": False,
+                        "settle_reason": "archive_requires_repack_first",
+                        "details": {
+                            "archive_path": str(primary_arc),
+                            "verified_archive_count": len(ordered_logical),
+                            "live_file_count": len(comparable_live),
+                        },
+                    })
+                else:
+                    can_retire = settled and writers_quiesced
+                    effective_reason = (
+                        settle_reason
+                        if not settled
+                        else ("writers_not_quiesced" if not writers_quiesced else None)
+                    )
+                    findings.append({
+                        "kind": "live_archive_overlap_identical",
+                        "source_key": source.key,
+                        "session_id": sid,
+                        "path": str(live_dir),
+                        "action": "retire_identical_live_overlap",
+                        "settled": can_retire,
+                        "settle_reason": effective_reason,
+                        "details": {
+                            "archive_path": str(primary_arc),
+                            "verified_archive_count": len(ordered_logical),
+                            "live_file_count": len(comparable_live),
+                            "lock_files": locks,
+                        },
+                    })
             else:
                 findings.append({
                     "kind": "live_archive_overlap_divergent",
@@ -677,7 +714,7 @@ def _audit_source(
                     },
                 })
 
-    return stats, findings
+    return stats, findings, source_errors
 
 
 def audit_corpus(
@@ -713,7 +750,7 @@ def audit_corpus(
         if source_filter and source.key != source_filter:
             continue
         try:
-            stats, s_findings = _audit_source(
+            stats, s_findings, s_errors = _audit_source(
                 source,
                 now_ns=now_ns,
                 min_settle_ns=min_settle_ns,
@@ -725,6 +762,7 @@ def audit_corpus(
             continue
         sources_out.append(stats)
         all_findings.extend(s_findings)
+        errors.extend(s_errors)
 
     counts_by_kind = dict(sorted(Counter(f["kind"] for f in all_findings).items()))
     counts_by_action = dict(

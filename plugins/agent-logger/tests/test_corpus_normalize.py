@@ -319,35 +319,106 @@ def test_multiformat_analytics_provenance_cycles_and_coverage(tmp_path: Path) ->
 def test_wrapped_archives_readable_by_analytics_before_apply(tmp_path: Path) -> None:
     arc_dir = tmp_path / "archived"
     ev_zip = "\n".join(json.dumps(e) for e in _sample_events("sess-wrap-z")).encode() + b"\n"
+    ws_zip = b"id: sess-wrap-z\nrepository: acme/wrapped-repo\nbranch: feat/wrap\n"
+    org_zip = json.dumps({"machine": "wrapped-host"}).encode()
     zip_path = arc_dir / "sess-wrap-z.zip"
-    _make_wrapped_zip(zip_path, "sess-wrap-z", {"events.jsonl": ev_zip})
+    _make_wrapped_zip(
+        zip_path,
+        "sess-wrap-z",
+        {"events.jsonl": ev_zip, "workspace.yaml": ws_zip, "origin.json": org_zip},
+    )
 
     ev_tar = "\n".join(json.dumps(e) for e in _sample_events("sess-wrap-t")).encode() + b"\n"
+    ws_tar = b"id: sess-wrap-t\nrepository: acme/wrapped-tar\n"
     tar_path = arc_dir / "sess-wrap-t.tar.gz"
-    _make_wrapped_targz(tar_path, "sess-wrap-t", {"events.jsonl": ev_tar})
+    _make_wrapped_targz(
+        tar_path, "sess-wrap-t", {"events.jsonl": ev_tar, "workspace.yaml": ws_tar}
+    )
 
-    # Readable directly BEFORE any mutating normalize --apply!
+    # Readable directly BEFORE any mutating normalize --apply, with full attribution parity!
     before_z = analyze_session(zip_path)
     before_t = analyze_session(tar_path)
     assert before_z["usage"]["totals"]["calls"] == 1
     assert before_z["usage"]["totals"]["total_tokens"] == 4500
+    assert before_z["repository"] == "acme/wrapped-repo"
+    assert before_z["machine"] == "wrapped-host"
+    assert before_z["branch"] == "feat/wrap"
     assert before_z["provenance"]["journal_segments"] == 1
     assert before_t["usage"]["totals"]["calls"] == 1
-    assert before_t["usage"]["totals"]["total_tokens"] == 4500
+    assert before_t["repository"] == "acme/wrapped-tar"
 
-    # Place under a corpus and repack; verify exact parity afterward
+    # Repack via --actions repack_wrapped_archive only (must NOT extract sidecars!)
     corpus = tmp_path / "corpus"
     c_arc = corpus / "host-w" / "archived"
     c_arc.mkdir(parents=True)
-    _make_wrapped_zip(c_arc / "sess-wrap-z.zip", "sess-wrap-z", {"events.jsonl": ev_zip})
-    _make_wrapped_targz(c_arc / "sess-wrap-t.tar.gz", "sess-wrap-t", {"events.jsonl": ev_tar})
+    _make_wrapped_zip(
+        c_arc / "sess-wrap-z.zip",
+        "sess-wrap-z",
+        {"events.jsonl": ev_zip, "workspace.yaml": ws_zip, "origin.json": org_zip},
+    )
+    _make_wrapped_targz(
+        c_arc / "sess-wrap-t.tar.gz",
+        "sess-wrap-t",
+        {"events.jsonl": ev_tar, "workspace.yaml": ws_tar},
+    )
 
-    res = normalize_corpus(corpus, apply=True)
+    res = normalize_corpus(
+        corpus,
+        apply=True,
+        actions=["repack_wrapped_archive"],
+        writers_quiesced=True,
+    )
     assert res["outcome_counts"] == {"applied": 2}
+    # Sidecars were NOT written because extract_missing_sidecars was not selected
+    assert not (c_arc / "sess-wrap-z.workspace.yaml").exists()
+    assert not (c_arc / "sess-wrap-t.workspace.yaml").exists()
+
     after_z = analyze_session(c_arc / "sess-wrap-z.zip")
     after_t = analyze_session(c_arc / "sess-wrap-t.tar.gz")
     assert after_z["usage"]["totals"] == before_z["usage"]["totals"]
+    assert after_z["repository"] == before_z["repository"]
+    assert after_z["machine"] == before_z["machine"]
     assert after_t["usage"]["totals"] == before_t["usage"]["totals"]
+    assert after_t["repository"] == before_t["repository"]
+
+
+def test_since_cutoff_pruning_and_malformed_journal_link_redaction(tmp_path: Path) -> None:
+    ss = tmp_path / "session-state"
+
+    # 1. Existing old rotated segment pruned by --since must be unknown, NOT broken
+    pruned_dir = ss / "sess-pruned"
+    pruned_dir.mkdir(parents=True)
+    _write_jsonl(pruned_dir / "events.1.jsonl", [_sample_events("sess-pruned")[0]])
+    _set_tree_age(pruned_dir / "events.1.jsonl", age_hours=24 * 30)
+    _write_jsonl(
+        pruned_dir / "events.jsonl",
+        [
+            {"type": "session.journal_link", "data": {"previousFile": "events.1.jsonl"}},
+            *_sample_events("sess-pruned")[2:],
+        ],
+    )
+    doc_pruned = analyze_session(pruned_dir, since_cutoff_epoch=time.time() - 3600)
+    assert doc_pruned["provenance"]["journal_cutoff_pruned"] is True
+    assert doc_pruned["provenance"]["journal_chain_complete"] is None
+    assert doc_pruned["provenance"]["missing_journal_predecessor"] is None
+
+    # 2. Malformed previousFile must emit fixed content-free diagnostic (no raw secret leak)
+    bad_dir = ss / "sess-badlink"
+    bad_dir.mkdir(parents=True)
+    _write_jsonl(
+        bad_dir / "events.jsonl",
+        [
+            {
+                "type": "session.journal_link",
+                "data": {"previousFile": "/private/secret/path/leak.jsonl"},
+            },
+            *_sample_events("sess-badlink")[2:],
+        ],
+    )
+    doc_bad = analyze_session(bad_dir)
+    assert doc_bad["provenance"]["journal_chain_complete"] is False
+    assert doc_bad["provenance"]["invalid_journal_predecessor"] == "invalid-journal-link"
+    assert "secret" not in json.dumps(doc_bad)
 
 
 def test_audit_and_normalize_dry_run_apply_and_idempotency(tmp_path: Path) -> None:
@@ -399,7 +470,15 @@ def test_audit_and_normalize_dry_run_apply_and_idempotency(tmp_path: Path) -> No
     (arc / "sess-disagree.workspace.yaml").unlink()
     _set_tree_age(s_pair1, age_hours=72)
 
-    # 5. Orphan selector sidecar (prunable) vs orphan evidence sidecars (preserved!)
+    # 5. Stale adjacent sidecar disagrees with archive -> blocks live retirement!
+    s_stale_sc = _make_live_session(
+        ss, "sess-stale-sc", _sample_events("sess-stale-sc"), age_hours=72
+    )
+    sessions.archive_session(s_stale_sc, arc, codec="targz")
+    (arc / "sess-stale-sc.workspace.yaml").write_text("id: stale-override\n", encoding="utf-8")
+    _set_tree_age(s_stale_sc, age_hours=72)
+
+    # 6. All orphan sidecars (selector + evidence) are reported read-only and preserved!
     orphan_ws = arc / "sess-gone.workspace.yaml"
     orphan_ws.write_text("id: sess-gone\n", encoding="utf-8")
     _set_tree_age(orphan_ws, age_hours=72)
@@ -410,7 +489,7 @@ def test_audit_and_normalize_dry_run_apply_and_idempotency(tmp_path: Path) -> No
     orphan_rev.write_text("[]", encoding="utf-8")
     _set_tree_age(orphan_rev, age_hours=72)
 
-    # 6. Wrapped legacy .zip and .tar.gz archives (settled)
+    # 7. Wrapped legacy .zip and .tar.gz archives (settled)
     ev_zip = "\n".join(json.dumps(e) for e in _sample_events("sess-wrap-zip")).encode() + b"\n"
     _make_wrapped_zip(
         arc / "sess-wrap-zip.zip",
@@ -424,13 +503,13 @@ def test_audit_and_normalize_dry_run_apply_and_idempotency(tmp_path: Path) -> No
         {"events.jsonl": ev_tar, "workspace.yaml": b"id: sess-wrap-tar\n"},
     )
 
-    # 7. Housekeeping dir inside session-state/ -> reported read-only, NEVER pruned!
+    # 8. Housekeeping dir inside session-state/ -> reported read-only, NEVER pruned!
     hk = ss / ".agent-worktrees-locks"
     hk.mkdir(parents=True)
     (hk / "abc.lock").write_text("", encoding="utf-8")
     _set_tree_age(hk, age_hours=72)
 
-    # 8. Evidence-only live dir -> preserved
+    # 9. Evidence-only live dir -> preserved
     ev_only = ss / "sess-ev-only"
     ev_only.mkdir(parents=True)
     (ev_only / "usage-evidence.json").write_text('{"records": []}', encoding="utf-8")
@@ -440,56 +519,64 @@ def test_audit_and_normalize_dry_run_apply_and_idempotency(tmp_path: Path) -> No
     assert audit["schema"] == CORPUS_AUDIT_SCHEMA
     fc = audit["finding_counts"]
     assert fc["live_archive_overlap_identical"] == 1
-    assert fc["live_archive_overlap_divergent"] == 2  # sess-div + sess-disagree
+    assert fc["live_archive_overlap_divergent"] == 3  # sess-div + sess-disagree + sess-stale-sc
     assert fc["same_store_format_overlap_divergent"] == 1
     assert fc["missing_archive_sidecar"] == 1  # sess-disagree blocked!
     assert fc["orphan_archive_sidecar"] == 1
-    assert fc["orphan_evidence_sidecar"] == 2  # usage-evidence + review-annotations
+    assert fc["orphan_evidence_sidecar"] == 2
     assert fc["wrapped_archive"] == 2
     assert fc["housekeeping_dir_in_session_state"] == 1
     assert fc["evidence_only_session"] == 1
 
-    # Dry-run without writers_quiesced keeps live retirement blocked
+    # Dry-run without writers_quiesced blocks BOTH live retirement AND wrapped repack
     dry_unquiesced = normalize_corpus(corpus, apply=False, writers_quiesced=False)
-    assert dry_unquiesced["outcome_counts"]["would_skip_writers_not_quiesced"] == 1
-    assert dry_unquiesced["outcome_counts"]["planned"] == 4
+    assert dry_unquiesced["outcome_counts"]["would_skip_writers_not_quiesced"] == 3
+    assert dry_unquiesced["outcome_counts"]["planned"] == 1  # extract_missing_sidecars
 
-    # Dry-run with writers_quiesced plans all 5 safe operations without writing
+    # Dry-run with writers_quiesced plans all 4 safe operations without writing
     dry = normalize_corpus(corpus, apply=False, writers_quiesced=True)
     assert dry["schema"] == CORPUS_NORMALIZE_SCHEMA
     assert dry["mode"] == "dry-run"
     assert dry["journal_path"] is None
-    assert dry["outcome_counts"] == {"planned": 5}
+    assert dry["outcome_counts"] == {"planned": 4}
     assert not (corpus / ".corpus-normalize-journal.jsonl").exists()
 
-    # Apply executes all 5 safe operations
+    # Apply pass 1: retires sess-same, extracts sess-missing-sc sidecars, repacks 2 wrapped
     applied = normalize_corpus(corpus, apply=True, writers_quiesced=True)
     assert applied["mode"] == "apply"
-    assert applied["outcome_counts"] == {"applied": 5}
+    assert applied["outcome_counts"] == {"applied": 4}
     assert not s_same.exists()
     assert s_div.exists()
-    assert s_pair1.exists()  # divergent archive pair prevented retirement
-    assert not (arc / "sess-disagree.workspace.yaml").exists()  # sidecar repair blocked
-    assert not orphan_ws.exists()
-    assert orphan_ev.exists()  # orphan evidence sidecar preserved!
-    assert orphan_rev.exists()  # orphan review-annotations preserved!
-    assert hk.exists()  # housekeeping dir NEVER auto-pruned!
+    assert s_pair1.exists()
+    assert s_stale_sc.exists()  # stale adjacent sidecar prevented live retirement!
+    assert not (arc / "sess-disagree.workspace.yaml").exists()
+    assert orphan_ws.exists()  # orphan selector sidecar preserved read-only!
+    assert orphan_ev.exists()
+    assert orphan_rev.exists()
+    assert hk.exists()
     assert ev_only.exists()
     assert (arc / "sess-missing-sc.workspace.yaml").is_file()
     assert (arc / "sess-missing-sc.origin.json").is_file()
+    # Repacked archives don't extract sidecars until a separate extract_missing_sidecars pass
+    assert not (arc / "sess-wrap-zip.workspace.yaml").exists()
+
+    # Apply pass 2 extracts missing sidecars for the newly canonical archives
+    pass2 = normalize_corpus(corpus, apply=True, writers_quiesced=True)
+    assert pass2["outcome_counts"] == {"applied": 2}
     assert (arc / "sess-wrap-zip.workspace.yaml").is_file()
     assert (arc / "sess-wrap-tar.workspace.yaml").is_file()
 
-    # Journal recorded durable intent + outcome pairs for all 5 operations
+    # Journal recorded durable schema-tagged intent + outcome pairs across both passes
     j_text = (corpus / ".corpus-normalize-journal.jsonl").read_text(encoding="utf-8")
     j_rows = [json.loads(line) for line in j_text.splitlines() if line.strip()]
-    assert len(j_rows) == 10
-    assert sum(1 for r in j_rows if r["phase"] == "intent") == 5
-    assert sum(1 for r in j_rows if r["phase"] == "outcome" and r["outcome"] == "applied") == 5
+    assert len(j_rows) == 12
+    assert all(r["schema"] == "agent-logger.corpus-normalize-journal" for r in j_rows)
+    assert sum(1 for r in j_rows if r["phase"] == "intent") == 6
+    assert sum(1 for r in j_rows if r["phase"] == "outcome" and r["outcome"] == "applied") == 6
 
-    # Idempotent second run
-    second = normalize_corpus(corpus, apply=True, writers_quiesced=True)
-    assert second["operations"] == []
+    # Idempotent third run
+    third = normalize_corpus(corpus, apply=True, writers_quiesced=True)
+    assert third["operations"] == []
 
 
 def test_normalize_safety_rails_settle_locks_writers_races_and_journal(tmp_path: Path) -> None:
@@ -529,13 +616,27 @@ def test_normalize_safety_rails_settle_locks_writers_races_and_journal(tmp_path:
     wrap_race = arc / "sess-wrap-race.zip"
     _make_wrapped_zip(wrap_race, "sess-wrap-race", {"events.jsonl": ev_race}, age_hours=72.0)
 
-    # 6. Unwritable journal path (directory) fails BEFORE any mutation
+    # 6. Invalid journal locations / non-journal files fail BEFORE any mutation
     bad_journal = tmp_path / "journal-is-a-dir"
     bad_journal.mkdir()
     with pytest.raises(OSError):
         normalize_corpus(
             corpus, apply=True, writers_quiesced=True, journal_path=bad_journal
         )
+    with pytest.raises(ValueError):
+        normalize_corpus(
+            corpus,
+            apply=True,
+            writers_quiesced=True,
+            journal_path=arc / "not-allowed-inside-archived.jsonl",
+        )
+    not_a_journal = tmp_path / "unrelated.txt"
+    not_a_journal.write_text("do not overwrite me\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        normalize_corpus(
+            corpus, apply=True, writers_quiesced=True, journal_path=not_a_journal
+        )
+    assert not_a_journal.read_text(encoding="utf-8") == "do not overwrite me\n"
 
     # 7. Non-finite / negative min_settle_hours rejected
     for bad_hours in (math.nan, math.inf, -math.inf, -1.0):
@@ -589,41 +690,53 @@ def test_normalize_refuses_worktree_state_protected_live_overlap(tmp_path: Path)
 
     s_wt = _make_live_session(ss, "sess-wt", _sample_events("sess-wt"), age_hours=72)
     sessions.archive_session(s_wt, arc, codec="targz")
-    (s_wt / WORKTREE_STATE_MARKER).write_text('{"schema_version": 1}', encoding="utf-8")
     _set_tree_age(s_wt, age_hours=72)
+    # Place marker on ancestor session-state/ so sess-wt files still match archive
+    # 100%, exercising require_disposable_tree directly during apply!
+    (ss / WORKTREE_STATE_MARKER).write_text('{"schema_version": 1}', encoding="utf-8")
 
     res = normalize_corpus(corpus, apply=True, writers_quiesced=True)
     assert s_wt.exists()
-    assert all(op["session_id"] != "sess-wt" for op in res["operations"])
+    wt_ops = [op for op in res["operations"] if op["session_id"] == "sess-wt"]
+    assert wt_ops and wt_ops[0]["outcome"] == "skipped_worktree_state_protected"
 
 
-def test_cli_corpus_audit_normalize_and_bad_settle_hours(
+def test_cli_corpus_audit_normalize_bad_args_and_corrupt_archive(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     corpus = tmp_path / "corpus"
+    stage = tmp_path / "_stage"
     arc = corpus / "host-cli" / "archived"
-    arc.mkdir(parents=True)
-    orphan = arc / "sess-old.workspace.yaml"
-    orphan.write_text("id: sess-old\n", encoding="utf-8")
-    _set_tree_age(orphan, age_hours=48)
+    s_ok = _make_live_session(stage, "sess-cli-ok", _sample_events("sess-cli-ok"))
+    sessions.archive_session(s_ok, arc, codec="targz")
+    (arc / "sess-cli-ok.workspace.yaml").unlink()
 
-    # Non-finite settle hours exits 2
+    # Non-finite settle hours and empty --actions both exit 2
     assert cli_main(["corpus", "audit", "--root", str(corpus), "--min-settle-hours", "nan"]) == 2
+    assert cli_main(["corpus", "normalize", "--root", str(corpus), "--actions", ""]) == 2
     capsys.readouterr()
 
     rc = cli_main(["corpus", "audit", "--root", str(corpus)])
     assert rc == 0
     audit_out = json.loads(capsys.readouterr().out)
-    assert audit_out["finding_counts"]["orphan_archive_sidecar"] == 1
+    assert audit_out["finding_counts"]["missing_archive_sidecar"] == 1
 
     rc_dry = cli_main(["corpus", "normalize", "--root", str(corpus)])
     assert rc_dry == 0
     dry_out = json.loads(capsys.readouterr().out)
     assert dry_out["mode"] == "dry-run"
-    assert orphan.exists()
+    assert not (arc / "sess-cli-ok.workspace.yaml").exists()
 
     rc_apply = cli_main(["corpus", "normalize", "--root", str(corpus), "--apply"])
     assert rc_apply == 0
     apply_out = json.loads(capsys.readouterr().out)
     assert apply_out["outcome_counts"] == {"applied": 1}
-    assert not orphan.exists()
+    assert (arc / "sess-cli-ok.workspace.yaml").is_file()
+
+    # Corrupt archive propagates to errors and exits 1 while still auditing healthy sessions
+    (arc / "sess-corrupt.zip").write_bytes(b"not-a-zip")
+    rc_corrupt = cli_main(["corpus", "audit", "--root", str(corpus)])
+    assert rc_corrupt == 1
+    corrupt_out = json.loads(capsys.readouterr().out)
+    assert corrupt_out["finding_counts"]["archive_read_error"] == 1
+    assert corrupt_out["errors"]

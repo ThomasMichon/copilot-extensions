@@ -1,19 +1,20 @@
 """Opt-in settled-source corpus layout normalization and append-only audit journal.
 
 :func:`normalize_corpus` defaults to ``apply=False`` (dry-run). When
-``apply=True``, every destructive or in-place mutation enforces:
+``apply=True``, every mutation enforces:
 
-- Pre-opened, validated, durably flushed append-only JSONL journal recording
-  intent BEFORE each mutation and outcome afterward.
+- A dedicated, validated, pre-opened append-only JSONL journal outside managed
+  session stores, with durable parent-directory sync on creation and durable
+  ``"intent"`` / ``"outcome"`` records around each operation.
 - Per-source publisher lock coordination (``.session-sync-rescue.lock``) and
-  explicit ``writers_quiesced=True`` opt-in before deleting any live overlap.
-- Settled-source age verification (``min_settle_hours``) on live overlaps,
-  wrapped archives, and orphan selector sidecars.
-- All-representation archive agreement before shared sidecar publication or
-  live-overlap retirement.
-- Exclusive, non-overwriting atomic sidecar publication (never overwriting a
-  concurrently synced sidecar).
-- Pre/post snapshot race guards aborting retirement on any observed change.
+  explicit ``writers_quiesced=True`` opt-in for destructive/replacing actions
+  (``repack_wrapped_archive`` and ``retire_identical_live_overlap``).
+- Settled-source age verification (``min_settle_hours``).
+- Pre-hash capture of all same-ID archive paths and stamps, all-archive
+  agreement, and sidecar agreement before retiring a live copy.
+- Private staging, file-mode preservation, and ``fsync`` before atomic
+  replacement when repacking wrapped archives (never widening permissions).
+- Exclusive, non-overwriting atomic sidecar publication.
 - Typed ``worktree-state`` preservation via :func:`require_disposable_tree`.
 """
 
@@ -35,21 +36,22 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from agent_logger import sessions
-from agent_logger.analytics_pricing import detect_archive_wrapper_prefix
+from agent_logger.analytics_io import detect_archive_wrapper_prefix
 from agent_logger.corpus_audit import (
     _MAX_SIDECAR_BYTES,
     _archive_set_for_id,
     _file_stamp,
     _hash_live_tree,
     _is_inuse_lock,
-    _parse_sidecar_filename,
+    _sidecars_agree_with_archive,
+    _snapshot_and_verify_archives,
     _snapshot_tree,
     _tree_is_settled,
     _utcnow_iso,
-    _verify_all_archives_agree,
     validate_min_settle_hours,
 )
 from agent_logger.corpus_audit import CORPUS_AUDIT_SCHEMA as CORPUS_AUDIT_SCHEMA
+from agent_logger.corpus_audit import CORPUS_JOURNAL_SCHEMA as CORPUS_JOURNAL_SCHEMA
 from agent_logger.corpus_audit import CORPUS_NORMALIZE_SCHEMA as CORPUS_NORMALIZE_SCHEMA
 from agent_logger.corpus_audit import CORPUS_SCHEMA_VERSION as CORPUS_SCHEMA_VERSION
 from agent_logger.corpus_audit import DEFAULT_JOURNAL_FILENAME as DEFAULT_JOURNAL_FILENAME
@@ -57,10 +59,13 @@ from agent_logger.corpus_audit import DEFAULT_MIN_SETTLE_HOURS as DEFAULT_MIN_SE
 from agent_logger.corpus_audit import EXTRACTABLE_SIDECARS as EXTRACTABLE_SIDECARS
 from agent_logger.corpus_audit import KNOWN_HOUSEKEEPING_DIRS as KNOWN_HOUSEKEEPING_DIRS
 from agent_logger.corpus_audit import NORMALIZE_ACTIONS as NORMALIZE_ACTIONS
-from agent_logger.corpus_audit import PRUNABLE_ORPHAN_SIDECARS as PRUNABLE_ORPHAN_SIDECARS
 from agent_logger.corpus_audit import audit_corpus as audit_corpus
 from agent_logger.sync.lock import sync_lock
-from agent_logger.sync.provenance import existing_real_directory, is_link_or_reparse
+from agent_logger.sync.provenance import (
+    existing_real_directory,
+    fsync_directory,
+    is_link_or_reparse,
+)
 from agent_logger.sync.publication_directory import publication_directory
 from agent_logger.sync.worktree_state_preservation import (
     WorktreeStatePreservationError,
@@ -69,19 +74,62 @@ from agent_logger.sync.worktree_state_preservation import (
 
 BeforeRetireHook = Callable[[str, Path], None]
 _SOURCE_RESCUE_LOCK = ".session-sync-rescue.lock"
+_FORBIDDEN_JOURNAL_COMPONENTS = frozenset({"session-state", "archived", "provenance", "logs"})
+
+
+def _validate_journal_location(journal_path: Path, corpus_root: Path) -> None:
+    """Reject journal paths pointing into managed stores or through symlinks."""
+    if any(p.casefold() in _FORBIDDEN_JOURNAL_COMPONENTS for p in journal_path.parts):
+        raise ValueError(
+            f"normalization journal must live outside managed session stores: {journal_path}"
+        )
+    parent = existing_real_directory(journal_path.parent)
+    if parent is None:
+        raise OSError(f"journal parent is not a real directory: {journal_path.parent}")
+    # Prevent pointing directly at a corpus file other than the dedicated root journal.
+    try:
+        rel = journal_path.relative_to(corpus_root)
+    except ValueError:
+        rel = None
+    if rel is not None and len(rel.parts) > 1:
+        raise ValueError(
+            f"normalization journal inside corpus must sit at the corpus root: {journal_path}"
+        )
+
+
+def _verify_existing_journal_content(path: Path) -> None:
+    """Refuse to append to an existing non-empty file that is not a normalization journal."""
+    with path.open("r", encoding="utf-8") as fh:
+        for line_no, raw in enumerate(fh, 1):
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"existing file is not a normalization journal ({path}:{line_no})"
+                ) from exc
+            if (
+                not isinstance(obj, dict)
+                or obj.get("schema") != CORPUS_JOURNAL_SCHEMA
+                or obj.get("phase") not in ("intent", "outcome")
+            ):
+                raise ValueError(
+                    f"existing file is not a normalization journal ({path}:{line_no})"
+                )
 
 
 class _DurableJournal:
-    """Pre-opened, no-follow, fsync-per-record JSONL normalization journal."""
+    """Pre-opened, validated, no-follow, fsync-per-record JSONL normalization journal."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, corpus_root: Path) -> None:
         self.path = path
+        self.corpus_root = corpus_root
         self._fh: TextIO | None = None
 
     def open(self) -> None:
-        parent = existing_real_directory(self.path.parent)
-        if parent is None:
-            raise OSError(f"journal parent is not a real directory: {self.path.parent}")
+        _validate_journal_location(self.path, self.corpus_root)
         try:
             info = self.path.lstat()
         except FileNotFoundError:
@@ -89,12 +137,16 @@ class _DurableJournal:
         else:
             if is_link_or_reparse(self.path, info.st_mode) or not stat.S_ISREG(info.st_mode):
                 raise OSError(f"journal path is not a regular file: {self.path}")
+            _verify_existing_journal_content(self.path)
+
         flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(self.path, flags, 0o600)
         try:
             opened = os.fstat(fd)
             if not stat.S_ISREG(opened.st_mode):
                 raise OSError(f"journal path is not a regular file: {self.path}")
+            os.fsync(fd)
+            fsync_directory(self.path.parent)
             self._fh = os.fdopen(fd, "a", encoding="utf-8", newline="\n")
         except BaseException:
             os.close(fd)
@@ -103,7 +155,8 @@ class _DurableJournal:
     def write(self, entry: dict[str, Any]) -> None:
         if self._fh is None:
             raise RuntimeError("normalization journal is not open")
-        self._fh.write(json.dumps(entry, sort_keys=True, ensure_ascii=True) + "\n")
+        payload = {"schema": CORPUS_JOURNAL_SCHEMA, **entry}
+        self._fh.write(json.dumps(payload, sort_keys=True, ensure_ascii=True) + "\n")
         self._fh.flush()
         os.fsync(self._fh.fileno())
 
@@ -115,10 +168,7 @@ class _DurableJournal:
 
 
 def _publish_bytes_exclusive(store: Path, filename: str, data: bytes) -> bool:
-    """Atomically publish *filename* inside *store* only if absent (never overwrite).
-
-    Returns ``True`` if created, ``False`` if *filename* already existed.
-    """
+    """Atomically publish *filename* inside *store* only if absent (never overwrite)."""
     with publication_directory(store, create=False) as pub:
         fd, tmp_name = tempfile.mkstemp(
             dir=str(store), prefix=f".{filename}.", suffix=".tmp"
@@ -156,13 +206,10 @@ def _extract_missing_sidecars_apply(
     if store is None:
         return "skipped_unsafe", {}
 
-    agree, arc_paths, _ = _verify_all_archives_agree(store, session_id)
+    # Capture full archive set and stamps BEFORE hashing.
+    agree, arc_paths, before_stamps, _ = _snapshot_and_verify_archives(store, session_id)
     if not agree or archive_path not in arc_paths:
         return "skipped_conflict", {"reason": "archive_set_disagrees_or_unreadable"}
-
-    before_stamps = {p: _file_stamp(p) for p in arc_paths}
-    if any(st is None for st in before_stamps.values()):
-        return "skipped_missing_or_unsafe", {}
 
     codec = sessions.codec_for_archive(archive_path)
     wanted = {m for m in EXTRACTABLE_SIDECARS if _file_stamp(store / f"{session_id}.{m}") is None}
@@ -175,8 +222,10 @@ def _extract_missing_sidecars_apply(
         if data is not None:
             staged[member] = data
 
-    # Discard staged bytes if any same-ID archive changed while reading.
-    if any(_file_stamp(p) != st for p, st in before_stamps.items()):
+    # Re-verify archive set (including newly added formats) and stamps before publishing.
+    if _archive_set_for_id(store, session_id) != arc_paths or any(
+        _file_stamp(p) != st for p, st in before_stamps.items()
+    ):
         return "skipped_source_changed", {}
 
     written: list[str] = []
@@ -195,14 +244,42 @@ def _extract_missing_sidecars_apply(
     return "noop", {"written_sidecars": [], "skipped_existing": skipped_existing}
 
 
+def _copy_private_synced_temp(
+    src_file: Path, store: Path, prefix: str, target_mode: int
+) -> Path:
+    """Copy *src_file* into a private (0600 -> *target_mode*) fsynced temp file in *store*."""
+    fd, tmp_name = tempfile.mkstemp(dir=str(store), prefix=prefix, suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as out_fh, src_file.open("rb") as in_fh:
+            shutil.copyfileobj(in_fh, out_fh, length=1024 * 1024)
+            out_fh.flush()
+            os.fsync(out_fh.fileno())
+        if os.name != "nt":
+            os.chmod(tmp_path, target_mode)
+            reopened = os.open(tmp_path, os.O_RDONLY)
+            try:
+                os.fsync(reopened)
+            finally:
+                os.close(reopened)
+        return tmp_path
+    except BaseException:
+        with suppress(OSError):
+            tmp_path.unlink()
+        raise
+
+
 def _repack_wrapped_archive_apply(
     archive_path: Path,
     session_id: str,
     *,
     now_ns: int,
     min_settle_ns: int,
+    writers_quiesced: bool,
     on_before_retire: BeforeRetireHook | None = None,
 ) -> tuple[str, dict[str, Any]]:
+    if not writers_quiesced:
+        return "skipped_writers_not_quiesced", {"reason": "writers_not_quiesced"}
     store = existing_real_directory(archive_path.parent)
     if store is None:
         return "skipped_unsafe", {}
@@ -211,6 +288,7 @@ def _repack_wrapped_archive_apply(
         return "skipped_missing_or_unsafe", {}
     if before_stamp[3] > (now_ns - min_settle_ns):
         return "skipped_not_settled", {"reason": "recently_modified"}
+    orig_mode = stat.S_IMODE(archive_path.lstat().st_mode) & 0o777
 
     codec = sessions.codec_for_archive(archive_path)
     raw_digests = codec.member_digests(archive_path)
@@ -222,38 +300,42 @@ def _repack_wrapped_archive_apply(
         k[len(wrap_prefix) :]: v for k, v in raw_digests.items() if k.startswith(wrap_prefix)
     }
 
+    # Build the repacked archive inside a private (0700) staging directory so
+    # intermediate TAR/ZIP writes never widen transcript permissions in `store`.
     stage_parent = Path(
         tempfile.mkdtemp(dir=str(store), prefix=f".repack-{session_id}-")
     )
-    tmp_archive = store / f".{archive_path.name}.repack.{os.getpid()}.tmp"
+    publish_tmp: Path | None = None
     try:
-        # Use the codec's own bounded, verified extractor so wrapped archives
-        # obey identical ZIP/TAR security & byte limits as canonical ones.
-        codec.extract_all(archive_path, stage_parent)
-        inner_dir = stage_parent / session_id
+        extract_dir = stage_parent / "extract"
+        extract_dir.mkdir(mode=0o700)
+        codec.extract_all(archive_path, extract_dir)
+        inner_dir = extract_dir / session_id
         if existing_real_directory(inner_dir) is None:
             return "error_digest_mismatch", {"reason": "missing_wrapped_root"}
-        codec.archive_dir(inner_dir, tmp_archive)
-        verified_digests = codec.member_digests(tmp_archive)
+        private_archive = stage_parent / f"repacked{codec.suffix}"
+        codec.archive_dir(inner_dir, private_archive)
+        verified_digests = codec.member_digests(private_archive)
         if verified_digests != expected_digests:
             return "error_digest_mismatch", {}
+        publish_tmp = _copy_private_synced_temp(
+            private_archive, store, f".{archive_path.name}.repack.", orig_mode
+        )
         if on_before_retire is not None:
             on_before_retire("repack_wrapped_archive", archive_path)
         if _file_stamp(archive_path) != before_stamp:
             return "skipped_source_changed", {}
         with publication_directory(store, create=False) as pub:
-            pub.replace(tmp_archive.name, archive_path.name)
-        sc_outcome, sc_details = _extract_missing_sidecars_apply(archive_path, session_id)
+            pub.replace(publish_tmp.name, archive_path.name)
+            publish_tmp = None
         return "applied", {
             "members": len(verified_digests),
             "events_sha256": verified_digests[sessions.EVENTS_MEMBER].sha256,
-            "sidecar_outcome": sc_outcome,
-            "extracted_sidecars": sc_details.get("written_sidecars", []),
         }
     finally:
-        with suppress(OSError):
-            if tmp_archive.exists():
-                tmp_archive.unlink()
+        if publish_tmp is not None:
+            with suppress(OSError):
+                publish_tmp.unlink()
         shutil.rmtree(stage_parent, ignore_errors=True)
 
 
@@ -290,13 +372,22 @@ def _retire_identical_live_overlap_apply(
     if not settled:
         return "skipped_not_settled", {"reason": settle_reason}
 
-    # Verify EVERY registered archive for session_id is readable and agrees.
-    agree, arc_paths, arc_digests = _verify_all_archives_agree(archived_root, session_id)
+    # Capture full archive set + stamps BEFORE hashing, verify all agree & stay stable.
+    agree, arc_paths, arc_before_stamps, arc_digests = _snapshot_and_verify_archives(
+        archived_root, session_id
+    )
     if not agree or not arc_paths:
         return "skipped_conflict", {"reason": "archive_set_disagrees_or_unreadable"}
-    arc_before_stamps = {p: _file_stamp(p) for p in arc_paths}
-    if any(st is None for st in arc_before_stamps.values()):
-        return "skipped_archive_missing", {}
+
+    # Verify adjacent sidecars preferred by sessions.read_member also match.
+    sidecars_ok, sc_mismatches, sc_before_stamps = _sidecars_agree_with_archive(
+        archived_root, session_id, arc_digests
+    )
+    if not sidecars_ok:
+        return "skipped_conflict", {
+            "reason": "archive_sidecar_disagreement",
+            "mismatched_sidecars": sc_mismatches,
+        }
 
     live_digests = _hash_live_tree(live_dir, before_stamps)
     comparable_live = {
@@ -318,7 +409,19 @@ def _retire_identical_live_overlap_apply(
     arcs_unchanged = current_arcs == arc_paths and all(
         _file_stamp(p) == st for p, st in arc_before_stamps.items()
     )
-    if after_unsafe or after_stamps != before_stamps or not arcs_unchanged:
+    sidecars_unchanged = all(
+        _file_stamp(p) == st for p, st in sc_before_stamps.items()
+    ) and all(
+        _file_stamp(archived_root / f"{session_id}.{m}") is None
+        for m in sessions.SIDECAR_MEMBERS
+        if (archived_root / f"{session_id}.{m}") not in sc_before_stamps
+    )
+    if (
+        after_unsafe
+        or after_stamps != before_stamps
+        or not arcs_unchanged
+        or not sidecars_unchanged
+    ):
         return "skipped_source_changed", {}
 
     shutil.rmtree(live_dir)
@@ -327,41 +430,6 @@ def _retire_identical_live_overlap_apply(
         "retired_files": len(before_stamps),
         "events_sha256": arc_digests[sessions.EVENTS_MEMBER].sha256,
     }
-
-
-def _prune_orphan_sidecar_apply(
-    sidecar_path: Path,
-    *,
-    now_ns: int,
-    min_settle_ns: int,
-    on_before_retire: BeforeRetireHook | None = None,
-) -> tuple[str, dict[str, Any]]:
-    store = existing_real_directory(sidecar_path.parent)
-    if store is None:
-        return "skipped_unsafe", {}
-    parsed = _parse_sidecar_filename(sidecar_path.name)
-    if parsed is None:
-        return "skipped_invalid", {}
-    sid, member = parsed
-    if member not in PRUNABLE_ORPHAN_SIDECARS:
-        return "skipped_evidence_preserved", {"member": member}
-
-    before_stamp = _file_stamp(sidecar_path)
-    if before_stamp is None:
-        return "skipped_missing_or_unsafe", {}
-    if before_stamp[3] > (now_ns - min_settle_ns):
-        return "skipped_not_settled", {"reason": "recently_modified"}
-    if _archive_set_for_id(store, sid):
-        return "skipped_archive_present", {}
-    if on_before_retire is not None:
-        on_before_retire("prune_orphan_sidecars", sidecar_path)
-    with publication_directory(store, create=False) as pub:
-        if _archive_set_for_id(store, sid):
-            return "skipped_archive_present", {}
-        if _file_stamp(sidecar_path) != before_stamp:
-            return "skipped_source_changed", {}
-        pub.unlink(sidecar_path.name)
-    return "applied", {"size": before_stamp[2], "member": member}
 
 
 def normalize_corpus(
@@ -380,7 +448,12 @@ def normalize_corpus(
     """Plan (``apply=False``) or execute (``apply=True``) safe corpus normalization."""
     min_settle_ns = validate_min_settle_hours(min_settle_hours)
     resolved = root.expanduser().resolve()
-    selected_actions = set(NORMALIZE_ACTIONS) if actions is None else set(actions)
+    if actions is None:
+        selected_actions = set(NORMALIZE_ACTIONS)
+    else:
+        selected_actions = set(actions)
+        if not selected_actions:
+            raise ValueError("actions must select at least one action when provided")
     unknown = sorted(selected_actions - set(NORMALIZE_ACTIONS))
     if unknown:
         raise ValueError(
@@ -399,8 +472,7 @@ def normalize_corpus(
 
     journal: _DurableJournal | None = None
     if apply:
-        # Open and validate the audit journal BEFORE reading or mutating any source.
-        journal = _DurableJournal(effective_journal)
+        journal = _DurableJournal(effective_journal, resolved)
         journal.open()
 
     try:
@@ -469,6 +541,7 @@ def normalize_corpus(
                             str(session_id),
                             now_ns=now_ns,
                             min_settle_ns=min_settle_ns,
+                            writers_quiesced=writers_quiesced,
                             on_before_retire=on_before_retire,
                         )
                     elif action == "retire_identical_live_overlap":
@@ -480,13 +553,6 @@ def normalize_corpus(
                             min_settle_ns=min_settle_ns,
                             ignore_stale_locks=ignore_stale_locks,
                             writers_quiesced=writers_quiesced,
-                            on_before_retire=on_before_retire,
-                        )
-                    elif action == "prune_orphan_sidecars":
-                        outcome, details = _prune_orphan_sidecar_apply(
-                            target,
-                            now_ns=now_ns,
-                            min_settle_ns=min_settle_ns,
                             on_before_retire=on_before_retire,
                         )
                     else:

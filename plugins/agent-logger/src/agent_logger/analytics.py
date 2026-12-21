@@ -45,7 +45,9 @@ from agent_logger.analytics_pricing import (
     parse_iso_timestamp,
     path_to_ref,
     percentile,
+    read_origin_compat,
     read_usage_evidence_fallback,
+    read_workspace_compat,
     resolve_timezone,
     safe_float,
     safe_int,
@@ -122,8 +124,8 @@ def analyze_session(
     """
     ref = session if isinstance(session, sessions.SessionRef) else path_to_ref(session)
     tz = resolve_timezone(tz_name)
-    workspace = sessions.read_workspace(ref)
-    origin = sessions.read_origin(ref)
+    workspace = read_workspace_compat(ref)
+    origin = read_origin_compat(ref)
 
     session_id = ref.id
     effective_machine = machine or origin.get("machine") or origin.get("host") or "unknown"

@@ -34,13 +34,16 @@ class JournalChainStatus:
     invalid_predecessor: str | None = None
     limit_exceeded: bool = False
     declared_rotation: bool = False
+    cutoff_pruned: bool = False
 
     @property
     def segment_count(self) -> int:
         return len(self.segments)
 
     @property
-    def complete(self) -> bool:
+    def complete(self) -> bool | None:
+        if self.segment_count == 0 or self.cutoff_pruned:
+            return None
         return (
             self.missing_predecessor is None
             and self.invalid_predecessor is None
@@ -293,7 +296,8 @@ def _read_prefix_status(
     data = link.get("data")
     previous = data.get("previousFile") if isinstance(data, dict) else None
     if not isinstance(previous, str) or segment_number(previous) is None:
-        return None, str(previous) if previous is not None else "<missing>", True, 0, consumed
+        # Fixed content-free diagnostic: never copy raw/arbitrary previousFile values.
+        return None, "invalid-journal-link", True, 0, consumed
     skip = count
     for line in lines:
         event = _json_object(line.strip())
@@ -353,11 +357,16 @@ def inspect_journal_chain(open_segment: OpenSegment) -> JournalChainStatus:
 def iter_history_lines_with_status(
     open_segment: OpenSegment,
     status_sink: list[JournalChainStatus],
+    *,
+    is_cutoff_pruned: Callable[[str], bool] | None = None,
 ) -> Generator[str, None, None]:
     """Yield original history lines and append one :class:`JournalChainStatus` to *status_sink*.
 
     Uses the same single head-open traversal as :func:`iter_history_lines` so
-    analytics captures journal provenance without reopening segments.
+    analytics captures journal provenance without reopening segments. When
+    ``is_cutoff_pruned(name)`` returns ``True`` for a segment omitted due to a
+    caller time cutoff, sets ``cutoff_pruned=True`` instead of treating the
+    existing file as missing.
     """
     with ExitStack() as stack:
         head = stack.enter_context(open_segment(HEAD_SEGMENT))
@@ -370,6 +379,7 @@ def iter_history_lines_with_status(
         missing: str | None = None
         invalid: str | None = invalid_prev
         limit_exceeded = False
+        cutoff_pruned = False
         current: int | None = None
         while previous is not None:
             if len(plan) >= _MAX_SEGMENTS:
@@ -377,11 +387,14 @@ def iter_history_lines_with_status(
                 break
             number = segment_number(previous)
             if number is None or (current is not None and number >= current):
-                invalid = previous
+                invalid = previous if number is not None else "invalid-journal-link"
                 break
             with open_segment(previous) as lines:
                 if lines is None:
-                    missing = previous
+                    if is_cutoff_pruned is not None and is_cutoff_pruned(previous):
+                        cutoff_pruned = True
+                    else:
+                        missing = previous
                     break
                 next_prev, next_invalid, _, skip, _ = _read_prefix_status(iter(lines))
             plan.append((previous, skip))
@@ -398,6 +411,7 @@ def iter_history_lines_with_status(
                 invalid_predecessor=invalid,
                 limit_exceeded=limit_exceeded,
                 declared_rotation=declared,
+                cutoff_pruned=cutoff_pruned,
             )
         )
         for name, skip in reversed(plan):

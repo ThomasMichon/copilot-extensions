@@ -134,29 +134,33 @@ housekeeping lock directories inside `session-state/`, leftover
 and requires explicit `--apply` to mutate storage. Every destructive or
 in-place operation enforces:
 
-- **Pre-opened durable audit journal:** The append-only JSONL journal
-  (`<root>/.corpus-normalize-journal.jsonl`, overridable via `--journal`) is
-  opened and validated before any mutation, recording durable `"intent"` before
-  each operation and `"outcome"` afterward.
+- **Pre-opened durable audit journal:** The dedicated append-only JSONL journal
+  (`<root>/.corpus-normalize-journal.jsonl`, or `--journal` outside managed
+  session stores) is validated, opened, and directory-synced before any
+  mutation, recording durable `"intent"` before each operation and `"outcome"`
+  afterward.
 - **Writer coordination & settled-source verification:** Mutations acquire the
-  source's `.session-sync-rescue.lock`; live overlap retirement additionally
-  requires explicit `--writers-quiesced`, every file older than
-  `--min-settle-hours` (default `24`, finite non-negative), and no
-  `inuse.*.lock` files (unless `--ignore-stale-locks` is passed). Wrapped
-  archive repacking also enforces `--min-settle-hours`.
-- **All-archive agreement & exclusive sidecar publication:** Shared sidecar
-  repair and live retirement require every registered archive for the session
-  ID to be readable, canonical, and byte-identical; sidecars publish atomically
-  without overwriting concurrent sync files.
-- **Pre/post snapshot race guard:** File identities and mtimes are captured
-  before staging/verification and re-checked immediately before retiring or
-  replacing any source; an append, rotation, or concurrent change aborts
-  retirement without losing evidence.
-- **Evidence, lock, conflict, and worktree-state preservation:** Divergent
-  overlaps, orphan evidence sidecars (`review-annotations.json`,
-  `usage-evidence.json`), and housekeeping/lock directories inside
-  `session-state/` are reported without auto-deletion, and typed
-  `worktree-state` collections are refused via `require_disposable_tree`.
+  source's `.session-sync-rescue.lock`; destructive or replacing actions
+  (`retire_identical_live_overlap`, `repack_wrapped_archive`) additionally
+  require explicit `--writers-quiesced`, every file older than
+  `--min-settle-hours` (default `24`, finite non-negative), and (for live
+  retirement) no `inuse.*.lock` files unless `--ignore-stale-locks` is passed.
+- **All-archive & sidecar agreement:** Archive sets and file stamps are
+  captured before hashing; shared sidecar repair and live retirement require
+  every registered archive for the session ID to be readable, canonical, and
+  byte-identical, and live retirement additionally requires adjacent reader-
+  preferred sidecars (`workspace.yaml`, `origin.json`, `review-annotations.json`)
+  to agree with the verified archive. Sidecars publish exclusively without
+  overwriting concurrent sync files, and wrapped repacks build inside a private
+  staging directory, preserve original permissions, and `fsync` before replace.
+- **Pre/post snapshot race guard:** File identities and mtimes are re-checked
+  immediately before retiring or replacing any source; an append, rotation, or
+  concurrent change aborts retirement without losing evidence.
+- **Evidence, orphan, lock, conflict, and worktree-state preservation:**
+  Divergent overlaps, orphan sidecars (both selector and evidence), and
+  housekeeping/lock directories inside `session-state/` are reported read-only
+  without auto-deletion, and typed `worktree-state` collections are refused via
+  `require_disposable_tree`.
 
 ZIP descriptor mutation checks include size, mtime, and ctime. POSIX ctime
 detects same-size in-place rewrites even if the writer restores mtime; Windows
