@@ -44,7 +44,9 @@ expiry, the server lease, and the local maximum since the online read. A
 correlated reply uses the broker's fractional timestamp to bound skew
 against the entire request interval. The local safety budget is two
 seconds; broker deadlines are checked at the fast edge of that bound
-so rounding and transit do not extend availability.
+so rounding and transit do not extend availability. When available, elapsed
+time counted from before transport floors the receipt and delivery clocks;
+a wall-clock correction cannot hide time spent waiting for the reply.
 Neither fallback nor reconnect attempts renew it. Definitive denial or an
 authoritative miss replaces the replica with a fence; a failed fence
 blocks offline issuance for that owner without blocking authorized

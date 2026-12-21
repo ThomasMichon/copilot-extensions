@@ -82,6 +82,12 @@ class MachineIdentity:
 
 
 @dataclass(frozen=True)
+class _ReadTime:
+    wall: float
+    elapsed: float | None
+
+
+@dataclass(frozen=True)
 class _Witness:
     request: ReadRequest
     lease: Lease
@@ -140,10 +146,10 @@ class CentralReadClient:
     def _read(self, scope: Enrollment) -> ReadResult:
         request = ReadRequest(uuid4().hex, scope.binding)
         try:
-            start = self._wall_time()
             identity = self._identity() if self._identity is not None else None
         except Exception:
             return self._refuse(scope, request)
+        start = self._request_start()
         if (
             start is None
             or identity is None
@@ -192,35 +198,51 @@ class CentralReadClient:
         if not self._audit_outcome(scope, request, Outcome.OK):
             return ReadResult(Outcome.REFUSED)
         self._remember(scope, reply, lease, now)
-        delivered = self._wall_time()
-        if delivered is None or delivered + _MAX_CLOCK_SKEW >= expires:
+        delivered = self._request_time(start)
+        if delivered is None or delivered.wall + _MAX_CLOCK_SKEW >= expires:
             return self._refuse(scope, request)
         return ReadResult(Outcome.OK, reply.value)
 
-    def _validated_time(self, start: float, issued: float, expires: int) -> float | None:
-        now = self._wall_time()
+    def _request_start(self) -> _ReadTime | None:
+        elapsed, wall = self._elapsed_time(), self._wall_time()
+        return _ReadTime(wall, elapsed) if wall is not None else None
+
+    def _request_time(self, start: _ReadTime) -> _ReadTime | None:
+        wall = self._wall_time()
+        if wall is None:
+            return None
+        if start.elapsed is None:
+            return _ReadTime(wall, None)
+        elapsed = self._elapsed_time()
+        if elapsed is None:
+            return None
+        return _ReadTime(max(wall, start.wall + (elapsed - start.elapsed)), elapsed)
+
+    def _validated_time(self, start: _ReadTime, issued: float, expires: int) -> _ReadTime | None:
+        now = self._request_time(start)
         # Bound skew against both ends of the interval; transit cannot hide a fast broker.
         if (
             now is None
-            or not now - _MAX_CLOCK_SKEW <= issued <= start + _MAX_CLOCK_SKEW
-            or now + _MAX_CLOCK_SKEW >= expires
+            or not now.wall - _MAX_CLOCK_SKEW <= issued <= start.wall + _MAX_CLOCK_SKEW
+            or now.wall + _MAX_CLOCK_SKEW >= expires
         ):
             return None
         return now
 
-    def _remember(self, scope: Enrollment, reply: Reply, lease: Lease, now: float) -> None:
+    def _remember(self, scope: Enrollment, reply: Reply, lease: Lease, now: _ReadTime) -> None:
         if (
             self._backup is None
             or self._backup_blocked
             or not scope.offline_seconds
             or lease.offline_until is None
-            or now + _MAX_CLOCK_SKEW >= lease.offline_until
+            or now.wall + _MAX_CLOCK_SKEW >= lease.offline_until
+            or now.elapsed is None
         ):
             return
-        elapsed = self._elapsed_time()
-        if elapsed is None:
-            return
-        ttl = min(scope.offline_seconds, lease.offline_until - _MAX_CLOCK_SKEW - now)
+        wall_deadline = min(
+            now.wall + scope.offline_seconds, lease.offline_until - _MAX_CLOCK_SKEW
+        )
+        ttl = wall_deadline - now.wall
         try:
             self._backup.replace(
                 scope.cache_scope,
@@ -228,7 +250,7 @@ class CentralReadClient:
             )
         except Exception:
             return
-        self._witness = _Witness(reply.request, lease, elapsed + ttl, now + ttl)
+        self._witness = _Witness(reply.request, lease, now.elapsed + ttl, wall_deadline)
 
     def _outage(self, scope: Enrollment, request: ReadRequest) -> ReadResult:
         witness = self._witness

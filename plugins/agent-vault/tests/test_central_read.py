@@ -289,6 +289,23 @@ def test_excess_fractional_skew_never_uses_existing_backup(
     assert client.read("canary").outcome is Outcome.UNAVAILABLE
 
 
+def test_wall_clock_rollback_cannot_hide_a_response_past_its_deadline(rig: Fixture) -> None:
+    assert rig.grant is not None
+    rig.grant = replace(rig.grant, expires_at=1010)
+
+    def delayed_reply(reply: dict[str, object]) -> object:
+        rig.elapsed += 15
+        rig.wall += 1
+        return reply
+
+    rig.inspect_reply = delayed_reply
+    client = rig.client()
+    assert client.read("canary").outcome is Outcome.REFUSED
+    rig.failure = TemporarilyUnavailable()
+    assert client.read("canary").outcome is Outcome.UNAVAILABLE
+    assert not rig.local._cache_file.exists()
+
+
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
