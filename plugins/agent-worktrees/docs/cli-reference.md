@@ -1279,10 +1279,15 @@ reset to the retained commit. A backup write failure refuses the rewrite.
 Prefer normal `push-changes` or `git sync` from the source-owning worktree's CWD.
 Do not request operator approval merely because publication acknowledgement or
 the old replay checkpoint is missing: a verified owned fast-forward above is
-ordinary continuation, not history replacement. An intentional rebase or squash
-of an owned private PR whose provider/ref still matches the saved lease uses
-the existing `push-changes --rewrite-pr` ownership checks; the host's explicit
-command confirms that intent without a separate operator recovery ceremony.
+ordinary continuation, not history replacement. After an intentional rebase
+or squash, `push-changes --rewrite-pr` publishes the committed source as-is.
+It force-pushes without a saved-head or remote-head lease only for a verified,
+exclusively owned, worktree-scoped private PR head. The command still checks
+the owning worktree, the exact destination, and that the provider PR is open
+when it is numbered. Unattested legacy records and custom heads without the
+worktree suffix must still meet their existing ownership and exact-lease
+checks. Plain `push-changes` and break-glass recovery do not gain unleased
+rewrite authority.
 When that context or ordinary
 ownership/lineage proof is unavailable, select the
 recovery worktree explicitly with its project configuration and run recovery:
@@ -1324,7 +1329,8 @@ Invalid ref arguments and failed optional Git probes receive the same treatment.
 The imperfect evidence snapshot is preview-bound and preserved unchanged;
 it is neither repaired nor accepted as authority.
 Outside the routine backed reconciliation above, ordinary `push-changes` and
-`--rewrite-pr` retain their saved-lease refusal.
+explicit rewrites that lack verified exclusive ownership of a worktree-scoped
+private head retain their saved-lease refusal.
 Historical
 ownership, suffix and replay bookkeeping may be waived; provider-confirmed
 destination, exact remote lease, serialization, protected refs, clean source,
