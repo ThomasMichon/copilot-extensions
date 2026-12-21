@@ -1,14 +1,62 @@
 """Adapt source preparation to the existing native process and permission owners."""
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import contextmanager
 import io
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 from types import ModuleType
 from typing import Any, BinaryIO, Iterator
+
+
+@contextmanager
+def observe_profile_progress(
+    profiles_root: Path, components: tuple[str, ...], *, enabled: bool,
+) -> Iterator[Callable[[], None]]:
+    """Relay real per-component profile milestones to stderr across captured workers."""
+    if not enabled or not components:
+        yield lambda: None
+        return
+    total = len(components)
+    seen: set[tuple[str, str]] = set()
+    lock = threading.Lock()
+    stop = threading.Event()
+
+    def scan() -> None:
+        with lock:
+            for index, name in enumerate(components, start=1):
+                base = profiles_root / name
+                for phase, target, label in (
+                    ("started", base, f"({index}/{total}) {name}"),
+                    ("locked", base / "pylock.toml", f"({index}/{total}) {name}: lock resolved"),
+                    ("ready", base / "registry-lock.json", f"({index}/{total}) {name}: ready"),
+                ):
+                    key = (name, phase)
+                    if key in seen:
+                        continue
+                    try:
+                        present = target.is_dir() if phase == "started" else target.is_file()
+                    except OSError:
+                        present = False
+                    if present:
+                        seen.add(key)
+                        print(f"[prepare] {label}", file=sys.stderr, flush=True)
+
+    def poll() -> None:
+        while not stop.wait(0.1):
+            scan()
+
+    watcher = threading.Thread(target=poll, daemon=True)
+    watcher.start()
+    try:
+        yield scan
+    finally:
+        stop.set()
+        watcher.join(timeout=1.0)
 
 
 @contextmanager

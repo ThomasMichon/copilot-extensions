@@ -671,24 +671,29 @@ def _prepare_profiles(
 
     environment = _query_marker_environment(Path(sys.executable), deadline=deadline)
     preparation._remaining(deadline)
-    result = preparation_process.run(
-        [
-            sys.executable, str(Path(__file__).with_name("local_install_profile.py")),
-            "--install-source", str(built), "--output", str(output / "profiles"),
-            "--uv", uv, "--deadline", str(deadline),
-            "--application-components", json.dumps(components),
-            "--application-extras", json.dumps(extras),
-            "--target-environment", json.dumps(environment, sort_keys=True),
-            "--source-record-sha256", hashlib.sha256(
-                json.dumps(record, sort_keys=True).encode("utf-8"),
-            ).hexdigest(),
-            *(["--reuse-applications", str(reuse_source),
-               "--toolchain-record", json.dumps(cast("ToolchainLock", toolchain).record, sort_keys=True)]
-              if reuse_source is not None else []),
-        ],
-        capture_output=True, text=True, env=sanitize_subprocess_env(),
-        deadline=deadline,
-    )
+    with preparation_process.observe_profile_progress(
+        output / "profiles", components, enabled=reuse_source is None,
+    ) as flush_progress:
+        result = preparation_process.run(
+            [
+                sys.executable, str(Path(__file__).with_name("local_install_profile.py")),
+                "--install-source", str(built), "--output", str(output / "profiles"),
+                "--uv", uv, "--deadline", str(deadline),
+                "--application-components", json.dumps(components),
+                "--application-extras", json.dumps(extras),
+                "--target-environment", json.dumps(environment, sort_keys=True),
+                "--source-record-sha256", hashlib.sha256(
+                    json.dumps(record, sort_keys=True).encode("utf-8"),
+                ).hexdigest(),
+                *(["--reuse-applications", str(reuse_source),
+                   "--toolchain-record", json.dumps(cast("ToolchainLock", toolchain).record, sort_keys=True)]
+                  if reuse_source is not None else []),
+            ],
+            capture_output=True, text=True, env=sanitize_subprocess_env(),
+            deadline=deadline,
+        )
+        if result.returncode == 0:
+            flush_progress()
     preparation._remaining(deadline)
     if result.returncode == 3 and reuse_source is not None:
         return None
