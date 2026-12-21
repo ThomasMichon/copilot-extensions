@@ -45,6 +45,10 @@ _KEY_SENDER: ContextVar[ReadSender | None] = ContextVar("vault_key_sender", defa
 _SCOPED_READ_ACTIONS = READ_ACTIONS | {"ping"}
 
 
+def has_read_sender() -> bool:
+    return _READ_SENDER.get() is not None
+
+
 @contextmanager
 def use_read_sender(sender: ReadSender) -> Iterator[None]:
     token = _READ_SENDER.set(sender)

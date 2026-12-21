@@ -27,7 +27,7 @@ from .cli_status import (
 )
 from .config import IS_WINDOWS as IS_WINDOWS
 from .config import SOCKET_PATH, ResolvedVault
-from .command_transport import CommandRoute, startup_ping
+from .command_transport import CommandRoute, has_read_sender, startup_ping
 from .credential_reads import cmd_get as cmd_get, legacy_cache_entry
 from .mutation_client import _ensure_unlocked_service as _ensure_unlocked_service, ordinary_mutation
 from .password_lifetime import register as register_password_policy
@@ -290,7 +290,7 @@ def send_command(
 
 def _startup_ping() -> dict[str, Any] | None:
     """Do not accept an unrelated legacy TCP listener as this installation."""
-    if not IS_WSL:
+    if not IS_WSL or has_read_sender():
         return startup_ping(send_command, rendezvous.EndpointUnavailable)
     route = CommandRoute()
     response = startup_ping(partial(send_command, _route=route), rendezvous.EndpointUnavailable)

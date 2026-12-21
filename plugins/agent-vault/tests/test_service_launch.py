@@ -20,6 +20,7 @@ from agent_procutil.daemon_instances import INSTANCE_ENV, REGISTRY_ENV, TEST_CON
 
 from agent_vault import cli, config, configuration, configuration_scope, launch, service
 from agent_vault.cache import CACHE_DIR_ENV
+from agent_vault.read_client import ReadSession
 from agent_vault.rendezvous import Endpoint
 
 
@@ -214,6 +215,34 @@ def test_wsl_startup_and_installer_readiness_follow_selected_endpoint(
     assert cli.cmd_installer_readiness(None) == (0 if ready else 1)
     report = json.loads(capsys.readouterr().out)
     assert report["state"] == ("ready" if ready else "failed")
+
+
+def test_wsl_read_retains_the_attested_windows_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_vault import extensions
+
+    monkeypatch.setattr(cli, "IS_WINDOWS", False)
+    monkeypatch.setattr(cli, "IS_WSL", True)
+    registry = extensions.ExtensionRegistry()
+    registry._loaded = True
+    monkeypatch.setattr(extensions, "_REGISTRY", registry)
+    endpoints = iter(Endpoint("tcp", f"127.0.0.1:{port}", source="windows") for port in (19071, 19072))
+    monkeypatch.setattr(cli, "_discover_endpoint", lambda *_a, **_kw: next(endpoints))
+    calls: list[tuple[str, int]] = []
+
+    def send(request: dict[str, Any], _host: str, port: int, _timeout: float | None) -> dict[str, Any]:
+        calls.append((request["action"], port))
+        if request["action"] == "ping":
+            return _startup_response() if port == 19071 else {"ok": True}
+        assert port == 19071
+        return {"ok": True, "value": "fixture-value"}
+
+    monkeypatch.setattr(cli, "_send_tcp", send)
+    context = config.ResolvedVault(None, "fixture.kdbx", "", 19999, {"port": "default"})
+    with ReadSession(context=context).activate():
+        assert cli.ensure_service()
+        response = cli.send_command({"action": "get", "entry": "fixture"})
+    assert response is not None and response["value"] == "fixture-value"
+    assert calls == [("ping", 19071), ("get", 19071)]
 
 
 def test_delayed_start_service_acquirer_rechecks_readiness_without_spawning(
