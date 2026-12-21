@@ -170,3 +170,25 @@ def test_unix_refuses_redirected_runtime_and_foreign_endpoint(
     (paths / "run").symlink_to(target, target_is_directory=True)
     with pytest.raises(serving_context.ServingContextError, match="rendezvous directory"):
         serving_context.verify()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Unix filesystem and UID checks")
+@pytest.mark.parametrize("location", ["runtime root", "rendezvous directory", "socket parent"])
+def test_unix_requires_canonical_launch_paths(
+    paths: Path, monkeypatch: pytest.MonkeyPatch, location: str,
+) -> None:
+    monkeypatch.setattr(config, "IS_WINDOWS", False)
+    monkeypatch.setattr(serving_context, "cache_enabled_state", lambda: False)
+    paths.mkdir(mode=0o700)
+    (paths / "child").mkdir()
+    assert serving_context.verify()["context"] == "unix-user"
+    candidate = paths / "child" / ".."
+    if location == "runtime root":
+        monkeypatch.setattr(config, "home_dir", lambda: candidate)
+    elif location == "rendezvous directory":
+        monkeypatch.setenv(config.RUN_DIR_ENV, str(candidate / "run"))
+    else:
+        monkeypatch.setattr(config, "SOCKET_PATH", str(candidate / "vault.sock"))
+    with pytest.raises(serving_context.ServingContextError, match=location) as caught:
+        serving_context.verify()
+    assert caught.value.code == "context_mismatch"

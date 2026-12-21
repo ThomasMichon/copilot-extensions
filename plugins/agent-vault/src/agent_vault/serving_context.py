@@ -70,8 +70,12 @@ def _windows_interactive() -> bool:
 
 
 def _unix_directory(path: Path, label: str, uid: int, *, shared_socket_parent: bool = False) -> None:
+    if ".." in path.parts:
+        raise ServingContextError(
+            "context_mismatch", f"Unix Vault {label} must not contain parent-directory components",
+        )
     try:
-        path = Path(os.path.abspath(path))
+        path = path.absolute()
         resolved = path.resolve()
         system_tmp = (
             shared_socket_parent and sys.platform == "darwin"

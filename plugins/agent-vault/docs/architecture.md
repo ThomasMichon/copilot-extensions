@@ -111,7 +111,8 @@ The daemon is local-only. It serves the same newline-framed JSON protocol over t
 The resident checks launch custody before opening either listener. Windows
 requires an interactive logon in the user's interactive window station, not
 Session 0 or an S4U logon. Unix/WSL requires the serving user's runtime and
-rendezvous directories and refuses a foreign or redirected Unix socket. When
+rendezvous directories and refuses a foreign or redirected Unix socket. Use
+direct paths without parent-directory (`..`) components for these locations. When
 protected caching is enabled, startup verifies the primary store read-only;
 neither an in-memory cache nor an optional machine replica qualifies the
 resident as the primary cache owner. A new, empty store is allowed. The
