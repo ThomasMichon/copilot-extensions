@@ -142,6 +142,7 @@ def _archive_receipt_entries(
     *,
     expected_sidecars: set[str] | None = None,
     include_siblings: list[SessionRef] | None = None,
+    expected_identities: dict[str, tuple[int, int, int, int]] | None = None,
 ) -> dict[str, dict[str, Any]] | None:
     """Build receipt entries for *ref*, any verified same-ID siblings, and sidecars."""
     refs_to_record: list[SessionRef] = [ref]
@@ -151,11 +152,24 @@ def _archive_receipt_entries(
                 refs_to_record.append(sibling)
     files: dict[str, dict[str, Any]] = {}
     for item in refs_to_record:
-        arc_tuple = _regular_file_tuple(item.path)
-        if arc_tuple is None:
+        try:
+            arc_info = _fs._lstat(item.path)
+        except OSError:
+            return None
+        if is_link_or_reparse(item.path, arc_info.st_mode) or not stat.S_ISREG(arc_info.st_mode):
+            return None
+        if (
+            expected_identities is not None
+            and item.path.name in expected_identities
+            and _stat_identity(arc_info) != expected_identities[item.path.name]
+        ):
             return None
         files[item.path.name] = _protection.published_entry(
-            arc_tuple[0], arc_tuple[1], arc_tuple[0], arc_tuple[1], _protection.Outcome(records=1),
+            arc_info.st_size,
+            arc_info.st_mtime_ns,
+            arc_info.st_size,
+            arc_info.st_mtime_ns,
+            _protection.Outcome(records=1),
         )
     for member in sessions.SIDECAR_MEMBERS:
         sidecar_name = f"{ref.id}.{member}"
@@ -170,14 +184,23 @@ def _archive_receipt_entries(
                 return None
         elif not exists:
             continue
-        sidecar_tuple = _regular_file_tuple(sidecar_path)
-        if sidecar_tuple is None:
+        try:
+            sc_info = _fs._lstat(sidecar_path)
+        except OSError:
+            return None
+        if is_link_or_reparse(sidecar_path, sc_info.st_mode) or not stat.S_ISREG(sc_info.st_mode):
+            return None
+        if (
+            expected_identities is not None
+            and sidecar_name in expected_identities
+            and _stat_identity(sc_info) != expected_identities[sidecar_name]
+        ):
             return None
         files[sidecar_name] = _protection.published_entry(
-            sidecar_tuple[0],
-            sidecar_tuple[1],
-            sidecar_tuple[0],
-            sidecar_tuple[1],
+            sc_info.st_size,
+            sc_info.st_mtime_ns,
+            sc_info.st_size,
+            sc_info.st_mtime_ns,
             _protection.Outcome(records=1),
         )
     return files
@@ -190,15 +213,20 @@ def write_archive_receipt(
     *,
     expected_sidecars: set[str] | None = None,
     include_siblings: list[SessionRef] | None = None,
+    expected_identities: dict[str, tuple[int, int, int, int]] | None = None,
 ) -> None:
     """Record a durable projection receipt for *ref* (and verified siblings) under *store*."""
     if not _protection.safe_member(ref.id):
         return
     entries = _archive_receipt_entries(
-        store, ref, expected_sidecars=expected_sidecars, include_siblings=include_siblings,
+        store,
+        ref,
+        expected_sidecars=expected_sidecars,
+        include_siblings=include_siblings,
+        expected_identities=expected_identities,
     )
     if entries is None:
-        raise ProtectedArchiveError(f"cannot stat archive artifacts for receipt: {ref.id}")
+        raise ProtectedArchiveError(f"cannot verify archive artifacts for receipt: {ref.id}")
     payload = _protection.encode_receipt(ref.id, settings.fingerprint(), entries)
     if payload is None:
         raise ProtectedArchiveError(f"archive receipt exceeds size cap: {ref.id}")

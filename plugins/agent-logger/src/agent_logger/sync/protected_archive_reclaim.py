@@ -526,7 +526,10 @@ def _commit_staged_windows(
                 return False, True
             size = (info.nFileSizeHigh << 32) | info.nFileSizeLow
             ft = (info.ftLastWriteTime.dwHighDateTime << 32) | info.ftLastWriteTime.dwLowDateTime
-            if size != verified[member][2] or (ft - 116444736000000000) * 100 != verified[member][3]:
+            mtime_ns = (ft - 116444736000000000) * 100
+            dev = int(info.dwVolumeSerialNumber)
+            ino = (int(info.nFileIndexHigh) << 32) | int(info.nFileIndexLow)
+            if dev != (verified[member][0] & 0xFFFFFFFF) or (ino, size, mtime_ns) != verified[member][1:4]:
                 return False, True
 
         mark_on = _DispositionInfo(1)

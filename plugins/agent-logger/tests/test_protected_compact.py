@@ -2200,3 +2200,81 @@ def test_linux_lease_post_acquire_stat_and_nonfinal_bak_error_recovery(
     assert '{"seg": 1}' in (rec / "events.1.jsonl").read_text(encoding="utf-8")
     assert '{"seg": "head"}' in (rec / "events.jsonl").read_text(encoding="utf-8")
 
+
+def test_receipt_rejects_artifact_replaced_between_promotion_and_receipt_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
+    settings = cfg.sync_protection
+    sess = _write_rotated_session(
+        src / "session-state", "late-replace", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    protected_archive.archive_protected_session(
+        sess, cfg.compact_archive_root, codec="zip", protection=settings,
+    )
+    real_write_receipt = protected_archive.write_archive_receipt
+
+    def _tamper_before_receipt(
+        store: Path,
+        ref: sessions.SessionRef,
+        prot: protection.ProtectionSettings,
+        *,
+        expected_sidecars: set[str] | None = None,
+        include_siblings: list[sessions.SessionRef] | None = None,
+        expected_identities: dict[str, tuple[int, int, int, int]] | None = None,
+    ) -> None:
+        # Simulate delayed OneDrive replacement with an unredacted sidecar (new inode).
+        sc = store / f"{ref.id}.workspace.yaml"
+        alt = store / f".alt-{ref.id}.workspace.yaml"
+        alt.write_text(f"id: {ref.id}\nsummary: {_gh()}\n", encoding="utf-8")
+        os.replace(alt, sc)
+        real_write_receipt(
+            store,
+            ref,
+            prot,
+            expected_sidecars=expected_sidecars,
+            include_siblings=include_siblings,
+            expected_identities=expected_identities,
+        )
+
+    monkeypatch.setattr(protected_archive, "write_archive_receipt", _tamper_before_receipt)
+    target = LocalTarget({"path": str(dest)})
+    target.protection = settings
+    res = target.push_archives(cfg.compact_archive_root, "box")
+    assert not res.ok
+    assert not (dest / "box" / "archived" / protection.RECEIPT_DIR / "late-replace.json").exists()
+
+
+def test_windows_exclusive_commit_rejects_same_size_same_mtime_replacement(
+    tmp_path: Path,
+) -> None:
+    from agent_logger.sync import protected_archive_reclaim
+
+    if os.name != "nt":
+        pytest.skip("Windows CreateFileW identity check test")
+
+    staged = tmp_path / "staged.winid.tmp"
+    verified_dir = tmp_path / "verified.winid.tmp"
+    staged.mkdir()
+    verified_dir.mkdir()
+    ev = staged / "events.jsonl"
+    ev.write_bytes(b'{"content": "OLD-BYTES"}\n')
+    st = ev.lstat()
+    snap = {"events.jsonl": (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)}
+
+    # Replace ev with a NEW inode having the EXACT same byte size and mtime!
+    replacement = staged / "events.replacement.tmp"
+    replacement.write_bytes(b'{"content": "NEW-BYTES"}\n')
+    os.utime(replacement, ns=(st.st_atime_ns, st.st_mtime_ns))
+    os.replace(replacement, ev)
+    assert ev.lstat().st_size == st.st_size
+    assert ev.lstat().st_mtime_ns == st.st_mtime_ns
+    assert ev.lstat().st_ino != st.st_ino
+
+    committed, mutated = protected_archive_reclaim._commit_staged_windows(
+        staged, verified_dir, snap, ["events.jsonl"],
+    )
+    assert (committed, mutated) == (False, True)
+    assert ev.is_file()
+    assert b"NEW-BYTES" in ev.read_bytes()
+

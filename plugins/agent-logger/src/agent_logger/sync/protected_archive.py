@@ -315,11 +315,13 @@ def archive_covers_live_essential(
     return _live_matches_archive_digests(arc_digests, live_dir, settings) is not None
 
 
-def _promote_file(src: Path, dst: Path) -> None:
+def _promote_file(src: Path, dst: Path) -> tuple[int, int, int, int]:
     temporary = dst.with_name(f".{dst.name}.{_fs.short_unique_id()}.tmp")
     try:
         _fs._copy_replace(src, temporary)
+        promoted_identity = _stat_identity(_fs._lstat(temporary))
         _atomic_replace_regular(temporary, dst)
+        return promoted_identity
     finally:
         _fs._unlink_replace_target(temporary)
 
@@ -419,15 +421,20 @@ def _archive_protected_session_with_snapshot(
             final_archive = admitted / archive_name
             existed_before = os.path.lexists(_fs._windows_extended_path(final_archive))
             created_sidecars: list[Path] = []
+            promoted_identities: dict[str, tuple[int, int, int, int]] = {}
             try:
-                _promote_file(staged_ref.path, final_archive)
+                promoted_identities[final_archive.name] = _promote_file(
+                    staged_ref.path, final_archive,
+                )
                 for member in sessions.SIDECAR_MEMBERS:
                     dst_sidecar = admitted / f"{session_id}.{member}"
                     if member in staged_sidecars:
                         sidecar_existed = os.path.lexists(
                             _fs._windows_extended_path(dst_sidecar)
                         )
-                        _promote_file(staging_store / f"{session_id}.{member}", dst_sidecar)
+                        promoted_identities[dst_sidecar.name] = _promote_file(
+                            staging_store / f"{session_id}.{member}", dst_sidecar,
+                        )
                         if not sidecar_existed:
                             created_sidecars.append(dst_sidecar)
                     elif not siblings and os.path.lexists(
@@ -450,6 +457,7 @@ def _archive_protected_session_with_snapshot(
                     protection,
                     expected_sidecars=staged_sidecars,
                     include_siblings=siblings,
+                    expected_identities=promoted_identities,
                 )
             except BaseException:
                 if not existed_before:
@@ -753,7 +761,8 @@ def push_protected_archives(
                 )
 
         existed_on_dest = os.path.lexists(_fs._windows_extended_path(dest_ref.path))
-        staged: list[tuple[Path, Path, int]] = []
+        staged: list[tuple[Path, Path, int, tuple[int, int, int, int]]] = []
+        promoted_identities: dict[str, tuple[int, int, int, int]] = {}
         try:
             for item in session_files:
                 dst_item = dest / item.name
@@ -763,22 +772,24 @@ def push_protected_archives(
                     )
                     try:
                         size = _stage_bound_copy(item, temporary, source_revisions[item.name])
+                        temp_id = _stat_identity(_fs._lstat(temporary))
                     except (ProtectedArchiveError, OSError) as exc:
                         _fs._unlink_replace_target(temporary)
                         return PushResult(ok=False, detail=f"copy failed: {exc}")
-                    staged.append((temporary, dst_item, size))
+                    staged.append((temporary, dst_item, size, temp_id))
 
             changed = False
-            for temporary, dst_item, size in staged:
+            for temporary, dst_item, size, temp_id in staged:
                 try:
                     _atomic_replace_regular(temporary, dst_item)
                 except (ProtectedArchiveError, OSError) as exc:
                     return PushResult(ok=False, detail=f"copy failed: {exc}")
+                promoted_identities[dst_item.name] = temp_id
                 copied += 1
                 nbytes += size
                 changed = True
         finally:
-            for temporary, _dst_item, _size in staged:
+            for temporary, _dst_item, _size, _temp_id in staged:
                 _fs._unlink_replace_target(temporary)
 
         for stale_sidecar in stale_dest_sidecars:
@@ -800,6 +811,7 @@ def push_protected_archives(
                     protection,
                     expected_sidecars=present_sidecars,
                     include_siblings=dest_siblings,
+                    expected_identities=promoted_identities or None,
                 )
             except (OSError, ValueError) as exc:
                 return PushResult(ok=False, detail=f"archive receipt write failed: {exc}")
