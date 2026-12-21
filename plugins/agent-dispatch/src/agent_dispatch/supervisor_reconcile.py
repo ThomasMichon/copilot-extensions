@@ -364,8 +364,9 @@ class BoundedReconciliation(SupervisorSources):
                         self._cycle_status_events.popleft()
                         if self._cycle_status_events else None
                     )
-                    if status_event is None and self._handoff_phase_latest is not None:
-                        handoff_update = self._handoff_phase_latest
+                    pending_handoff = getattr(self, "_handoff_phase_latest", None)
+                    if status_event is None and pending_handoff is not None:
+                        handoff_update = pending_handoff
                         self._handoff_phase_latest = None
                     else:
                         handoff_update = None
@@ -414,7 +415,14 @@ class BoundedReconciliation(SupervisorSources):
                         with self._progress_lock:
                             self._first_cycle_completed = True
                             self._first_cycle_failed = False
-        self._start_progress_worker()
+        with self._progress_lock:
+            has_progress = (
+                self._progress_latest is not None
+                or self._status_latest is not None
+                or self._status_start_latest is not None
+            )
+        if has_progress:
+            self._start_progress_worker()
 
     def _warn_progress_failure(self, reason: str, exc: Exception) -> None:
         now = time.monotonic()

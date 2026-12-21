@@ -930,29 +930,20 @@ def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -
     if daemon._managed_uncertain:
         return False
     state["phase"] = "withdrawing"
-    if any(not future.done() for future in tracked_work(daemon)):
-        if not state.get("withdrawing_published"):
-            from .supervisor_status_io import publish_handoff_phase
+    pending_before_publish = any(not future.done() for future in tracked_work(daemon))
+    if not state.get("withdrawing_published"):
+        from .supervisor_status_io import publish_handoff_phase
 
-            publish_handoff_phase(daemon, "withdrawing")
-            state["withdrawing_published"] = True
+        publish_handoff_phase(daemon, "withdrawing")
+        state["withdrawing_published"] = True
+    if pending_before_publish:
         return False
     pools = state.setdefault("pools", set())
     pools.update(owned_pools(daemon))
     if not daemon.shutdown() or daemon._units or daemon._managed_uncertain:
-        if not state.get("withdrawing_published"):
-            from .supervisor_status_io import publish_handoff_phase
-
-            publish_handoff_phase(daemon, "withdrawing")
-            state["withdrawing_published"] = True
         return False
     pools.update(owned_pools(daemon))
     if not retire_workers(pools, time.monotonic() + _SHUTDOWN_GRACE_SECONDS):
-        if not state.get("withdrawing_published"):
-            from .supervisor_status_io import publish_handoff_phase
-
-            publish_handoff_phase(daemon, "withdrawing")
-            state["withdrawing_published"] = True
         return False
     if any(not future.done() for future in tracked_work(daemon)):
         return False

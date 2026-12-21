@@ -1647,4 +1647,109 @@ def test_write_cycle_start_clears_inherited_handoff_phase_on_new_generation(
     )
 
 
+def test_advance_handoff_publishes_withdrawing_before_slow_successful_shutdown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no initially pending tracked futures, advance_handoff() must queue
+    handoff_phase='withdrawing' before potentially blocking daemon.shutdown()
+    so concurrent ensure_supervisor() sees the marker during slow companion
+    teardown, and must retain the status worker pool in drain accounting."""
+    import json
+    import os
+    from agent_dispatch import (
+        supervisor_daemon,
+        supervisor_retirement,
+        supervisor_source,
+        supervisor_status_io,
+    )
+    from agent_dispatch.supervisor_daemon import SupervisorDaemon
 
+    version = "1.2.3+source." + "a" * 40 + "." + "b" * 16 + ".profile." + "c" * 16
+    (tmp_path / "current-version").write_text(version, encoding="utf-8")
+
+    status_path = tmp_path / "supervisor-status.json"
+    pid = os.getpid()
+    status_path.write_text(
+        json.dumps({
+            "generation": {"pid": pid, "start_token": "live-birth"},
+            "runtime_version": "0.29.31-dev1",
+            "cycle_state": "completed",
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(supervisor_status_io, "runtime_status_path", lambda _scope: status_path)
+    monkeypatch.setattr(
+        supervisor_status_io, "status_process_start_token", lambda _pid: "live-birth",
+    )
+
+    class _Lock:
+        def __init__(self) -> None:
+            self.released = False
+
+        def acquire(self) -> bool:
+            return True
+
+        def release(self) -> None:
+            self.released = True
+
+    lock = _Lock()
+    daemon = SupervisorDaemon(
+        SimpleNamespace(),
+        "host",
+        lock=lock,
+        poll_interval=30.0,
+        clock=lambda: 100.0,
+        self_update_enabled=True,
+        self_update_argv=["supervise", "serve"],
+        self_update_install_dir=lambda: tmp_path,
+        self_update_stale_target=lambda *_a: tmp_path / "incoming-python",
+        self_update_running_version="0.29.31-dev1",
+    )
+    monkeypatch.setattr(daemon, "_recheck_governance", lambda _stage: None)
+    monkeypatch.setattr(supervisor_source, "is_profiled_application", lambda *_a: True)
+    monkeypatch.setattr(
+        supervisor_source, "read_prepared", lambda *_a, **_k: {"instance_id": "e" * 32},
+    )
+
+    assert supervisor_retirement._tracked_work(daemon) == set()
+
+    observed_during_shutdown: dict[str, Any] = {}
+    captured_status_pool: list[Any] = []
+
+    def slow_stop_all_units(*_args: Any, **_kwargs: Any) -> None:
+        state = daemon._source_handoff
+        assert state is not None
+        status_pool = daemon._cycle_status_executor
+        assert status_pool is not None
+        assert status_pool in state["pools"]
+        captured_status_pool.append(status_pool)
+        assert daemon._cycle_status_future is not None
+        assert daemon._cycle_status_future in daemon._probe_inflight
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            data = json.loads(status_path.read_text(encoding="utf-8"))
+            if data.get("handoff_phase") == "withdrawing":
+                observed_during_shutdown["status"] = data
+                break
+            time.sleep(0.01)
+
+    monkeypatch.setattr(supervisor_daemon, "stop_all_units", slow_stop_all_units)
+
+    assert (
+        supervisor_source.advance_handoff(
+            daemon, tmp_path, version, tmp_path / "incoming-python",
+        )
+        is True
+    )
+    assert lock.released is True
+    assert "status" in observed_during_shutdown
+    tracker = supervisor_status_io.OwnerSettleTracker(pre_status_probe_interval_s=5.0)
+    assert tracker.observe_withdrawing_predecessor(
+        holder_pid=pid,
+        status=observed_during_shutdown["status"],
+        get_start_token=lambda _pid: "live-birth",
+    ) is True
+    assert all(future.done() for future in supervisor_retirement._tracked_work(daemon))
+    assert len(captured_status_pool) == 1
+    for worker in tuple(getattr(captured_status_pool[0], "_threads", ())):
+        assert not worker.is_alive()
