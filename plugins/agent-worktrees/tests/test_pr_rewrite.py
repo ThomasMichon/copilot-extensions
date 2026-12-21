@@ -567,30 +567,68 @@ def test_explicit_rewrite_gitea_declared_ssh_binding(
         assert not pushes
 
 
-@pytest.mark.parametrize(("caller_url", "peer_identity"), [
-    ("https://forge.invalid/gitea/example/project.git", "forge.invalid/example/project"),
-    ("git@forge.invalid:example/project.git", "forge.invalid/gitea/example/project"),
-], ids=["gitea-https-caller-ssh-peer", "gitea-ssh-caller-https-peer"])
+@pytest.mark.parametrize(("caller_url", "caller_ssh", "peer_url", "peer_ssh", "peer_repo", "expect_conflict"), [
+    (
+        "https://forge.invalid/gitea/example/project.git",
+        "",
+        "git@forge.invalid:example/project.git",
+        "git@forge.invalid:example/project.git",
+        "example/project",
+        True,
+    ),
+    (
+        "git@forge.invalid:example/project.git",
+        "git@forge.invalid:example/project.git",
+        "https://forge.invalid/gitea/example/project.git",
+        "",
+        "example/project",
+        True,
+    ),
+    (
+        "git@ssh1.forge.invalid:example/project.git",
+        "git@ssh1.forge.invalid:example/project.git",
+        "git@ssh2.forge.invalid:example/project.git",
+        "git@ssh2.forge.invalid:example/project.git",
+        "example/project",
+        True,
+    ),
+    (
+        "https://forge.invalid/gitea/example/project.git",
+        "",
+        "git@forge.invalid:example/other-project.git",
+        "git@forge.invalid:example/other-project.git",
+        "example/other-project",
+        False,
+    ),
+], ids=[
+    "https-caller-inrepo-only-peer-ssh-binding",
+    "ssh-caller-https-peer",
+    "different-ssh-aliases-same-repo",
+    "peer-ssh-binding-different-repo-no-false-collision",
+])
 def test_explicit_rewrite_refuses_cross_ledger_gitea_declared_ssh_binding(
-    rebased_refspec_pr_repo: RebasedPRRepo, caller_url: str, peer_identity: str,
+    rebased_refspec_pr_repo: RebasedPRRepo, caller_url: str, caller_ssh: str,
+    peer_url: str, peer_ssh: str, peer_repo: str, expect_conflict: bool,
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     from agent_worktrees import installer
     from agent_worktrees.pr_publication_config import PublicationChecksConfig
 
     config, wid, wt, _remote, _old = rebased_refspec_pr_repo
-    policy = PublicationChecksConfig(
-        self_review=False, scope_report=False, ssh_url="git@forge.invalid:example/project.git",
+    caller_policy = (
+        PublicationChecksConfig(self_review=False, scope_report=False, ssh_url=caller_ssh)
+        if caller_ssh else None
     )
     repo = replace(
         config.default_repo,
         pr=replace(
             config.default_repo.pr, provider="gitea",
-            api_base="https://forge.invalid/gitea", publication_checks=policy,
+            api_base="https://forge.invalid/gitea", publication_checks=caller_policy,
         ),
     )
     config = replace(config, repos={config.repo_name: repo})
     caller_identity = pr_publish._identity(caller_url, str(wt))
+    peer_identity = pr_publish._identity(peer_url, str(wt))
     ledger = cfg.tracking_dir()
     root = ledger.parent / "runtime-gitea-alias"
     root.mkdir()
@@ -598,8 +636,27 @@ def test_explicit_rewrite_refuses_cross_ledger_gitea_declared_ssh_binding(
     registry.write_text("projects:\n  ext: {}\n  alias: {}\n", encoding="utf-8")
     other_ledger = ledger.parent / "gitea-alias-ledger"
     other_ledger.mkdir()
+    absent_peer_project_dir = ledger.parent / "absent-alias-project-dir"
+    assert not (absent_peer_project_dir / "config.yaml").exists()
+    peer_policy = (
+        PublicationChecksConfig(self_review=False, scope_report=False, ssh_url=peer_ssh)
+        if peer_ssh else None
+    )
+    peer_loaded = replace(
+        config,
+        repo_name="alias",
+        repos={"alias": replace(
+            config.default_repo,
+            pr=replace(
+                config.default_repo.pr, provider="gitea",
+                api_base="https://forge.invalid/gitea", publication_checks=peer_policy,
+            ),
+        )},
+    )
     monkeypatch.setattr(cfg, "install_dir", lambda: root)
     monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: other_ledger if name == "alias" else ledger)
+    monkeypatch.setattr(cfg, "project_dir", lambda name: absent_peer_project_dir if name == "alias" else root)
+    monkeypatch.setattr(cfg, "load_project_config", lambda name, **k: peer_loaded if name == "alias" else config)
     monkeypatch.setattr(installer, "projects_yaml_path", lambda: registry)
     rec = record_for(wid)
     pr = tracked_pr(rec)
@@ -618,7 +675,8 @@ def test_explicit_rewrite_refuses_cross_ledger_gitea_declared_ssh_binding(
         "alias", "test", "linux", other_ledger,
     )
     peer.prs = [replace(
-        pr, pr_id="peer-pr", head_identity=peer_identity, rewrite_identity=peer_identity,
+        pr, pr_id="peer-pr", repo=peer_repo, head_repo=peer_repo,
+        head_identity=peer_identity, rewrite_identity=peer_identity,
         rewrite_owner=f"peer-wt:{pr.branch}", state="open",
     )]
     tracking.save_record(peer)
@@ -640,15 +698,17 @@ def test_explicit_rewrite_refuses_cross_ledger_gitea_declared_ssh_binding(
     monkeypatch.setattr(pr_publish, "push_checked", fake_push)
     monkeypatch.setattr(pr_ops, "refresh_head_observation", lambda *a: "")
     monkeypatch.setattr(pr_ops, "refresh_source_attribution", lambda *a: "")
-    assert not finalize.push_changes(wid, config, rewrite_pr=True, dry_run=True)
-    assert "Another worktree tracks this PR head" in capsys.readouterr().out
-    assert not finalize.push_changes(wid, config, rewrite_pr=True)
-    assert "Another worktree tracks this PR head" in capsys.readouterr().out
-    assert not pushes
-    peer.prs[0].state = "merged"
-    tracking.save_record(peer)
-    assert finalize.push_changes(wid, config, rewrite_pr=True)
+    assert finalize.push_changes(wid, config, rewrite_pr=True, dry_run=True) is (not expect_conflict)
+    if expect_conflict:
+        assert "Another worktree tracks this PR head" in capsys.readouterr().out
+    assert finalize.push_changes(wid, config, rewrite_pr=True) is (not expect_conflict)
     head = git("rev-parse", "HEAD", cwd=wt)
+    if expect_conflict:
+        assert "Another worktree tracks this PR head" in capsys.readouterr().out
+        assert not pushes
+        peer.prs[0].state = "merged"
+        tracking.save_record(peer)
+        assert finalize.push_changes(wid, config, rewrite_pr=True)
     assert pushes == [(f"{head}:refs/heads/{pr.branch}", True)]
     assert tracked_pr(tracking.load_record(ledger / f"{wid}.yaml")).head_sha == head
 

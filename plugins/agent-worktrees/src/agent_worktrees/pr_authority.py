@@ -15,7 +15,7 @@ import yaml
 
 from . import config as cfg, pr_publication_state, pr_publish, publication_deadline, tracking
 from . import record_machine_identity
-from .providers.pr_source import same_destination
+from .providers.pr_source import canonical_destination
 
 _held = threading.local()
 _P = ParamSpec("_P")
@@ -241,6 +241,31 @@ def _live_prs(data: dict[str, Any], path: Path) -> list[dict[str, Any]]:
     return live
 
 
+def _repo_config(config: cfg.Config) -> cfg.RepoConfig | None:
+    return config.repos.get(config.repo_name) or (
+        next(iter(config.repos.values())) if len(config.repos) == 1 else None
+    )
+
+
+def _load_peer_repo_config(
+    project: str, caller_config: cfg.Config, cache: dict[str, cfg.RepoConfig | None],
+) -> cfg.RepoConfig | None:
+    if project == caller_config.repo_name:
+        return _repo_config(caller_config)
+    if project in cache:
+        return cache[project]
+    local_config = cfg.project_dir(project) / "config.yaml"
+    if _exists(local_config):
+        _read(local_config, context="project configuration")
+    try:
+        loaded = cfg.load_project_config(project, include_control_plane_related_pr=False)
+        repo_cfg = _repo_config(loaded)
+    except (OSError, KeyError, TypeError, ValueError):
+        repo_cfg = None
+    cache[project] = repo_cfg
+    return repo_cfg
+
+
 def assert_exclusive(
     config: cfg.Config, record: tracking.WorktreeRecord, pr: tracking.PRRecord,
     *, identity: str = "", recovery: bool = False, destination_identity: str | None = None,
@@ -251,6 +276,18 @@ def assert_exclusive(
     identity_expected = destination_identity or identity or pr.rewrite_identity or pr.head_identity
     if recovery and not identity_expected:
         raise ValueError("Recovery requires an observed, exact publication destination.")
+    caller_repo = _repo_config(config)
+    caller_provider = pr.provider or (caller_repo.pr.provider if caller_repo is not None else "")
+    caller_api_base = caller_repo.pr.api_base if caller_repo is not None else ""
+    caller_policy = caller_repo.pr.publication_checks if caller_repo is not None else None
+    caller_canonical = (
+        canonical_destination(
+            identity_expected, caller_provider, api_base=caller_api_base,
+            repo_slug=pr.repo, gitea_ssh_url=caller_policy.ssh_url if caller_policy is not None else "",
+        )
+        if identity_expected and caller_provider else identity_expected
+    )
+    peer_configs: dict[str, cfg.RepoConfig | None] = {}
     try:
         ledgers = _ledgers(config.repo_name)
     except ValueError as exc:
@@ -321,36 +358,41 @@ def assert_exclusive(
                         raise ValueError("Another tracking record has an unreadable PR destination; rewrite refused.")
                     waived.append(f"Historical PR destination unreadable: {path}")
                     continue
-                repo_cfg = config.repos.get(config.repo_name) or (
-                    next(iter(config.repos.values())) if len(config.repos) == 1 else None
-                )
-                provider_name = pr.provider or (repo_cfg.pr.provider if repo_cfg is not None else "")
-                api_base = repo_cfg.pr.api_base if repo_cfg is not None else ""
-                policy = repo_cfg.pr.publication_checks if repo_cfg is not None else None
-                gitea_ssh_url = policy.ssh_url if policy is not None else ""
-                if (provider_name == "gitea" and not gitea_ssh_url and api_base
-                        and candidate_identity != identity_expected and ledgers[ledger] != config.repo_name):
-                    project = ledgers[ledger]
+                same_dest = candidate_identity == identity_expected
+                if not same_dest and caller_canonical:
                     try:
-                        _read(cfg.project_dir(project) / "config.yaml", context="project configuration")
-                        peer_cfg = cfg.load_project_config(
-                            project, include_control_plane_related_pr=False,
-                        ).default_repo.pr
-                    except (OSError, KeyError, TypeError, ValueError):
-                        peer_cfg = None
-                    if (peer_cfg is not None and peer_cfg.provider == "gitea"
-                            and peer_cfg.api_base.rstrip("/") == api_base.rstrip("/")
-                            and peer_cfg.publication_checks is not None):
-                        gitea_ssh_url = peer_cfg.publication_checks.ssh_url
-                candidate_provider = str(candidate.get("provider") or "")
-                same_dest = candidate_identity == identity_expected or (
-                    bool(identity_expected) and bool(provider_name)
-                    and candidate_provider in ("", provider_name)
-                    and same_destination(
-                        candidate_identity, identity_expected, provider_name,
-                        api_base=api_base, repo_slug=pr.repo, gitea_ssh_url=gitea_ssh_url,
+                        peer_repo = _load_peer_repo_config(ledgers[ledger], config, peer_configs)
+                    except ValueError as exc:
+                        if not recovery:
+                            raise ValueError("Cannot resolve another project's PR destination; rewrite refused.") from exc
+                        waived.append(f"Historical project destination unavailable: {path}")
+                        peer_repo = None
+                    candidate_provider = str(candidate.get("provider") or "")
+                    peer_provider = (
+                        candidate_provider
+                        or (peer_repo.pr.provider if peer_repo is not None else "")
+                        or caller_provider
                     )
-                )
+                    peer_api_base = (
+                        peer_repo.pr.api_base if peer_repo is not None else (
+                            caller_api_base if peer_provider == caller_provider else ""
+                        )
+                    )
+                    peer_policy = peer_repo.pr.publication_checks if peer_repo is not None else None
+                    peer_ssh_url = peer_policy.ssh_url if peer_policy is not None else ""
+                    peer_repo_slug = str(candidate.get("repo") or "")
+                    candidate_canonical = (
+                        canonical_destination(
+                            candidate_identity, peer_provider, api_base=peer_api_base,
+                            repo_slug=peer_repo_slug, gitea_ssh_url=peer_ssh_url,
+                        )
+                        if peer_provider else candidate_identity
+                    )
+                    same_dest = (
+                        bool(candidate_canonical)
+                        and peer_provider == caller_provider
+                        and candidate_canonical == caller_canonical
+                    )
                 if same_dest:
                     raise ValueError("Another worktree tracks this PR head; shared history cannot be rewritten.")
     return tuple(sorted(set(waived)))
