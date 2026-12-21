@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 import json
 import subprocess
@@ -26,8 +26,12 @@ _ACTIVATION_ORDER: dict[str, tuple[str, ...]] = {
 def run_phase(
     applications: tuple[Application, ...], phase: str,
     prepare: Callable[[Application], _Callback],
+    *,
+    stream_output: bool = False,
+    streamed_streams: Collection[str] = (),
 ) -> None:
     """Keep admission and reporting on the request thread; workers own finite children."""
+    relayed_streams = set(streamed_streams) | ({"stdout", "stderr"} if stream_output else set())
     pending = {app.name: app for app in applications}
     present = set(pending)
     dependencies = {
@@ -82,6 +86,16 @@ def run_phase(
                             if stopped.is_set():
                                 report(app, "not-attempted", reason="request-interrupted")
                             else:
+                                if relayed_streams:
+                                    print(
+                                        json.dumps({
+                                            "application": app.name,
+                                            "version": app.version,
+                                            "phase": phase,
+                                            "outcome": "started",
+                                        }),
+                                        flush=True,
+                                    )
                                 running[pool.submit(invoke, callback)] = app
                     except Exception as error:
                         fatal = error
@@ -111,10 +125,15 @@ def run_phase(
                     continue
                 else:
                     report(app, "succeeded")
-                if result.stdout:
-                    print(result.stdout, end="" if result.stdout.endswith("\n") else "\n")
-                if result.stderr:
-                    print(result.stderr, end="" if result.stderr.endswith("\n") else "\n", file=sys.stderr)
+                if "stdout" not in relayed_streams and result.stdout:
+                    print(result.stdout, end="" if result.stdout.endswith("\n") else "\n", flush=True)
+                if "stderr" not in relayed_streams and result.stderr:
+                    print(
+                        result.stderr,
+                        end="" if result.stderr.endswith("\n") else "\n",
+                        file=sys.stderr,
+                        flush=True,
+                    )
     if fatal is not None:
         print(json.dumps({"state": "interrupted", "phase": phase, "applications": outcomes}), flush=True)
         raise fatal
