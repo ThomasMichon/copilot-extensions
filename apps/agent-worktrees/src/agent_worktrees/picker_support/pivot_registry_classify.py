@@ -13,6 +13,7 @@ from plugin_activation import ActivationReport, ActivePlugin
 
 from .pivot_actions import ManifestError, parse_config_sections, parse_worktree_actions
 from .pivot_manifest import (
+    _MANAGED_BRIDGE_KEYS,
     _MANAGED_POINTER_KEYS,
     _PLUGIN_SOURCE_RE,
     MANAGED_SCHEMA_VERSION,
@@ -178,167 +179,286 @@ def _classify_managed(
     *,
     activation: ActivationReport,
     legacy: bool = False,
+    bridge: bool = False,
 ) -> EntryDecision[PivotContribution]:
-    """Classify a managed-plugin (pointer) entry.
+    """Classify a managed-plugin registration bridge or legacy pointer entry.
 
-    ``legacy=True`` handles a superseded schema-v2 fully-baked entry through
-    the exact same activation/root/template identity verification as the
-    current pointer shape below -- it only relaxes the strict pointer
-    key-set check (a v2 payload still carries its old baked ``list``/
-    ``actions``/etc. alongside the attribution fields) and marks the result
-    advisory instead of plainly active, so a stale or tampered v2 entry is
-    deactivated exactly like a current one whenever the plugin is disabled or
-    its root no longer matches -- it is never a bypass of those checks.
+    ``bridge=True`` handles the single unversioned registration bridge
+    (``{plugin, template}``), resolving the live plugin root directly from
+    ``activation`` on every scan.
+
+    ``legacy=True`` handles a superseded schema-v2 fully-baked entry at its
+    canonical filename through the same activation/root/template identity
+    verification as a current entry, marked advisory with ``unknown-legacy``
+    precedence so it can never outrank a canonical managed entry. Hash-suffixed
+    or non-canonical filenames (``entry.name != template``) are retired as
+    inactive/prunable.
     """
+    effective_class = "unknown-legacy" if legacy else "managed-plugin"
     source = data.get("plugin")
-    raw_root = data.get("plugin_root")
     template_name = data.get("template")
-    if (
-        (not legacy and set(data) != _MANAGED_POINTER_KEYS)
-        or not isinstance(source, str)
-        or not _PLUGIN_SOURCE_RE.fullmatch(source)
-        or not isinstance(raw_root, str)
-        or not raw_root.strip()
-        or not isinstance(template_name, str)
-        or Path(template_name).name != template_name
-        or not template_name.endswith(".json")
-    ):
-        return EntryDecision.inactive(
-            _finding(
-                entry,
-                "invalid-entry",
-                entry_class="managed-plugin",
-                detail=(
-                    "managed pointer requires exactly schema_version, plugin, "
-                    "plugin_root, and template (schema_version="
-                    f"{MANAGED_SCHEMA_VERSION})"
-                ),
+    if bridge:
+        if (
+            set(data) != _MANAGED_BRIDGE_KEYS
+            or not isinstance(source, str)
+            or not _PLUGIN_SOURCE_RE.fullmatch(source)
+            or not isinstance(template_name, str)
+            or Path(template_name).name != template_name
+            or not template_name.endswith(".json")
+        ):
+            return EntryDecision.inactive(
+                _finding(
+                    entry,
+                    "invalid-entry",
+                    entry_class=effective_class,
+                    detail="managed registration bridge requires exactly plugin and template",
+                )
             )
-        )
-    stored_root = Path(raw_root).expanduser()
-    if not stored_root.is_absolute():
-        return EntryDecision.inactive(
-            _finding(
-                entry,
-                "invalid-entry",
-                target=stored_root,
-                entry_class="managed-plugin",
-                owner=source,
-                detail="plugin_root must be absolute",
+        if entry.name != template_name:
+            return EntryDecision.inactive(
+                _finding(
+                    entry,
+                    "identity-mismatch",
+                    entry_class=effective_class,
+                    owner=source,
+                    detail=(
+                        f"hashed or non-canonical pivot manifest filename {entry.name!r} "
+                        f"is retired; use {template_name!r}"
+                    ),
+                )
             )
-        )
-    active, verdict = _activation_decision(
-        entry,
-        source=source,
-        stored_root=stored_root,
-        entry_class="managed-plugin",
-        activation=activation,
-    )
-    if verdict is not None:
-        return verdict
-    active = cast(ActivePlugin, active)
-    try:
-        canonical_root = stored_root.resolve(strict=True)
-    except FileNotFoundError as exc:
-        return EntryDecision.inactive(
-            _finding(
-                entry,
-                "identity-mismatch",
-                target=stored_root,
-                entry_class="managed-plugin",
-                owner=source,
-                detail=str(exc),
-            )
-        )
-    except OSError as exc:
-        return EntryDecision.indeterminate(
-            _finding(
-                entry,
-                "entry-indeterminate",
-                status="indeterminate",
-                target=stored_root,
-                entry_class="managed-plugin",
-                owner=source,
-                detail=str(exc),
-            )
-        )
-    live_roots = {selected.root for selected in active.live_roots}
-    if canonical_root not in live_roots:
-        return EntryDecision.inactive(
-            _finding(
-                entry,
-                "identity-mismatch",
-                target=canonical_root,
-                entry_class="managed-plugin",
-                owner=source,
-                detail=(
-                    "manifest root differs from authoritative live plugin roots "
-                    + ", ".join(str(root) for root in sorted(live_roots))
-                ),
-            )
-        )
-
-    template_path = canonical_root / "pivots" / template_name
-    try:
-        template = _read_verified_template(canonical_root, template_name)
-        if not isinstance(template, dict):
-            raise ManifestError("plugin pivot template must be a JSON object")
-        expected = _managed_manifest_data(
-            template,
+        active, verdict = _activation_decision(
+            entry,
             source=source,
-            root=canonical_root,
-            template_name=template_name,
-            require_targets=True,
+            stored_root=None,
+            entry_class=effective_class,
+            activation=activation,
         )
-    except FileNotFoundError as exc:
+        if verdict is not None:
+            return verdict
+        active = cast(ActivePlugin, active)
+        candidate_roots = tuple(selected.root for selected in active.live_roots)
+    else:
+        raw_root = data.get("plugin_root")
+        if (
+            (not legacy and set(data) != _MANAGED_POINTER_KEYS)
+            or not isinstance(source, str)
+            or not _PLUGIN_SOURCE_RE.fullmatch(source)
+            or not isinstance(raw_root, str)
+            or not raw_root.strip()
+            or not isinstance(template_name, str)
+            or Path(template_name).name != template_name
+            or not template_name.endswith(".json")
+        ):
+            return EntryDecision.inactive(
+                _finding(
+                    entry,
+                    "invalid-entry",
+                    entry_class=effective_class,
+                    detail=(
+                        "managed pointer requires exactly schema_version, plugin, "
+                        "plugin_root, and template (schema_version="
+                        f"{MANAGED_SCHEMA_VERSION})"
+                    ),
+                )
+            )
+        stored_root = Path(raw_root).expanduser()
+        if not stored_root.is_absolute():
+            return EntryDecision.inactive(
+                _finding(
+                    entry,
+                    "invalid-entry",
+                    target=stored_root,
+                    entry_class=effective_class,
+                    owner=source,
+                    detail="plugin_root must be absolute",
+                )
+            )
+        active, verdict = _activation_decision(
+            entry,
+            source=source,
+            stored_root=stored_root,
+            entry_class=effective_class,
+            activation=activation,
+        )
+        if verdict is not None:
+            return verdict
+        active = cast(ActivePlugin, active)
+        try:
+            canonical_root = stored_root.resolve(strict=True)
+        except FileNotFoundError as exc:
+            return EntryDecision.inactive(
+                _finding(
+                    entry,
+                    "identity-mismatch",
+                    target=stored_root,
+                    entry_class=effective_class,
+                    owner=source,
+                    detail=str(exc),
+                )
+            )
+        except OSError as exc:
+            return EntryDecision.indeterminate(
+                _finding(
+                    entry,
+                    "entry-indeterminate",
+                    status="indeterminate",
+                    target=stored_root,
+                    entry_class=effective_class,
+                    owner=source,
+                    detail=str(exc),
+                )
+            )
+        live_roots = {selected.root for selected in active.live_roots}
+        if canonical_root not in live_roots:
+            return EntryDecision.inactive(
+                _finding(
+                    entry,
+                    "identity-mismatch",
+                    target=canonical_root,
+                    entry_class=effective_class,
+                    owner=source,
+                    detail=(
+                        "manifest root differs from authoritative live plugin roots "
+                        + ", ".join(str(root) for root in sorted(live_roots))
+                    ),
+                )
+            )
+        candidate_roots = (canonical_root,)
+
+    expected = None
+    last_missing: FileNotFoundError | None = None
+    seen_roots: set[Path] = set()
+    for canonical_root in candidate_roots:
+        if canonical_root in seen_roots:
+            continue
+        seen_roots.add(canonical_root)
+        template_path = canonical_root / "pivots" / template_name
+        try:
+            template = _read_verified_template(canonical_root, template_name)
+        except FileNotFoundError as exc:
+            last_missing = exc
+            continue
+        except (UnicodeDecodeError, json.JSONDecodeError, ManifestError) as exc:
+            return EntryDecision.inactive(
+                _finding(
+                    entry,
+                    "identity-mismatch",
+                    target=template_path,
+                    entry_class=effective_class,
+                    owner=source,
+                    detail=str(exc),
+                )
+            )
+        except TargetUnusableError as exc:
+            return EntryDecision.inactive(
+                _finding(
+                    entry,
+                    "target-unusable",
+                    target=template_path,
+                    entry_class=effective_class,
+                    owner=source,
+                    detail=str(exc),
+                )
+            )
+        except OSError as exc:
+            return EntryDecision.indeterminate(
+                _finding(
+                    entry,
+                    "target-unusable",
+                    status="indeterminate",
+                    target=template_path,
+                    entry_class=effective_class,
+                    owner=source,
+                    detail=str(exc),
+                )
+            )
+        try:
+            if not isinstance(template, dict):
+                raise ManifestError("plugin pivot template must be a JSON object")
+            expected = _managed_manifest_data(
+                template,
+                source=source,
+                root=canonical_root,
+                template_name=template_name,
+                require_targets=True,
+            )
+        except FileNotFoundError as exc:
+            return EntryDecision.inactive(
+                _finding(
+                    entry,
+                    "missing-target",
+                    target=str(exc.filename or exc),
+                    entry_class=effective_class,
+                    owner=source,
+                )
+            )
+        except ManifestError as exc:
+            return EntryDecision.inactive(
+                _finding(
+                    entry,
+                    "identity-mismatch",
+                    target=template_path,
+                    entry_class=effective_class,
+                    owner=source,
+                    detail=str(exc),
+                )
+            )
+        except TargetUnusableError as exc:
+            return EntryDecision.inactive(
+                _finding(
+                    entry,
+                    "target-unusable",
+                    target=template_path,
+                    entry_class=effective_class,
+                    owner=source,
+                    detail=str(exc),
+                )
+            )
+        except OSError as exc:
+            return EntryDecision.indeterminate(
+                _finding(
+                    entry,
+                    "target-unusable",
+                    status="indeterminate",
+                    target=template_path,
+                    entry_class=effective_class,
+                    owner=source,
+                    detail=str(exc),
+                )
+            )
+        break
+    if expected is None:
         return EntryDecision.inactive(
             _finding(
                 entry,
                 "missing-target",
-                target=str(exc.filename or exc),
-                entry_class="managed-plugin",
+                target=str(
+                    (last_missing.filename if last_missing and last_missing.filename else None)
+                    or template_name
+                ),
+                entry_class=effective_class,
                 owner=source,
             )
         )
-    except (UnicodeDecodeError, json.JSONDecodeError, ManifestError) as exc:
+    if entry.name != template_name:
         return EntryDecision.inactive(
             _finding(
                 entry,
                 "identity-mismatch",
-                target=template_path,
-                entry_class="managed-plugin",
+                entry_class=effective_class,
                 owner=source,
-                detail=str(exc),
-            )
-        )
-    except TargetUnusableError as exc:
-        return EntryDecision.inactive(
-            _finding(
-                entry,
-                "target-unusable",
-                target=template_path,
-                entry_class="managed-plugin",
-                owner=source,
-                detail=str(exc),
-            )
-        )
-    except OSError as exc:
-        return EntryDecision.indeterminate(
-            _finding(
-                entry,
-                "target-unusable",
-                status="indeterminate",
-                target=template_path,
-                entry_class="managed-plugin",
-                owner=source,
-                detail=str(exc),
+                detail=(
+                    f"non-canonical pivot manifest filename {entry.name!r} "
+                    f"is retired; use {template_name!r}"
+                ),
             )
         )
     try:
         contribution = _parse_contribution(
             expected,
             path=entry,
-            entry_class="managed-plugin",
+            entry_class=effective_class,
             owner=source,
         )
     except ManifestError as exc:
@@ -346,7 +466,7 @@ def _classify_managed(
             _finding(
                 entry,
                 "invalid-entry",
-                entry_class="managed-plugin",
+                entry_class=effective_class,
                 owner=source,
                 detail=str(exc),
             )
@@ -361,7 +481,7 @@ def _classify_managed(
                 owner=source,
                 remedy=_remedy(
                     entry,
-                    entry_class="managed-plugin",
+                    entry_class=effective_class,
                     owner=source,
                 ),
             )
@@ -373,7 +493,7 @@ def _classify_managed(
                     entry,
                     "legacy-unattributed",
                     status="active-with-advisory",
-                    entry_class="managed-plugin",
+                    entry_class=effective_class,
                     owner=source,
                     detail=(
                         "superseded schema-v2 (fully-baked) manifest remains "
@@ -391,7 +511,7 @@ def _classify_managed(
                 entry,
                 "legacy-unattributed",
                 status="active-with-advisory",
-                entry_class="managed-plugin",
+                entry_class=effective_class,
                 owner=source,
                 detail=(
                     "superseded schema-v2 (fully-baked) manifest remains "

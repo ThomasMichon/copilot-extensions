@@ -8,6 +8,7 @@ import os
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from dropin_registry import (
     EntryDecision,
@@ -159,6 +160,11 @@ def scan_pivot_registry(
                 advisory=True,
             )
         if schema is None:
+            if "plugin" in data or "template" in data:
+                entry_classes[str(entry)] = "managed-plugin"
+                return _classify_managed(
+                    entry, data, activation=activation, bridge=True
+                )
             entry_classes[str(entry)] = "operator"
             return _classify_unattributed(
                 entry,
@@ -428,7 +434,7 @@ def discover_pivots(base: str | os.PathLike[str] | None = None) -> list[Register
     ]
 
 
-def order_pivots(builtins: Sequence[str], registered: Sequence[RegisteredPivot]) -> list[dict]:
+def order_pivots(builtins: Sequence[str], registered: Sequence[RegisteredPivot]) -> list[dict[str, Any]]:
     """Weave registered pivots into the builtin order via their ``after`` hint.
 
     Returns a list of pivot descriptors (dicts) in final display order. Each is
@@ -437,7 +443,7 @@ def order_pivots(builtins: Sequence[str], registered: Sequence[RegisteredPivot])
     their :class:`RegisteredPivot`. A registered pivot whose ``after`` matches
     no builtin is appended at the end (still shown, never dropped).
     """
-    descriptors: list[dict] = [
+    descriptors: list[dict[str, Any]] = [
         {"label": b, "kind": b.strip().lower(), "pivot": None} for b in builtins
     ]
     for reg in registered:
