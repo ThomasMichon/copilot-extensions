@@ -2,25 +2,24 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 import subprocess
 import sys
 import time
+from pathlib import Path
 from types import ModuleType
 from typing import Any
 from unittest.mock import patch
 
 import pytest
-
 from worktree_manager import (
     application_footprints,
     bootstrap_harness,
-    harness_onboarding as onboarding,
     main_marketplace,
     promoted_footprint,
     registered_suite,
     runtime_identity,
 )
+from worktree_manager import harness_onboarding as onboarding
 from worktree_manager.runtime_source_update import _preparation_budget_seconds
 
 
@@ -512,3 +511,326 @@ def test_windows_retained_runner_partial_descriptors_match_replay_suppression(
     combined = relayed_text + replayed_out + replayed_err
     assert combined.count("retained-out-marker") == 1
     assert combined.count("retained-err-marker") == 1
+
+
+def _load_bootstrap_driver(name: str) -> ModuleType:
+    import importlib.util
+
+    kit = Path(__file__).resolve().parents[2]
+    driver_path = kit / "install" / "new-footprint" / "driver.py"
+    spec = importlib.util.spec_from_file_location(name, driver_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _write_onboarding_harness_fixture(
+    tmp_path: Path, producer_source: str,
+) -> tuple[Path, Path, str]:
+    commit = "c" * 40
+    root = tmp_path / "footprint"
+    (tmp_path / "install-footprint").write_bytes(b"new\n")
+    slot = root / "apps" / "worktree-manager" / "versions" / "slot"
+    slot.mkdir(parents=True)
+    (slot / "runtime-source.json").write_text(
+        json.dumps({"source_commit": commit}), encoding="utf-8",
+    )
+    producer = (
+        tmp_path
+        / "_runtime_assets"
+        / "scripts"
+        / "runtime-source-tools"
+        / "tools"
+        / "bootstrap_manager_release.py"
+    )
+    producer.parent.mkdir(parents=True)
+    producer.write_text(producer_source, encoding="utf-8")
+    return root, slot, commit
+
+
+def _onboarding_driver_child_script() -> str:
+    return (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from types import ModuleType\n"
+        "from unittest.mock import patch\n"
+        "from worktree_manager import (\n"
+        "    application_footprints, bootstrap_harness, harness_onboarding as onboarding,\n"
+        "    main_marketplace, promoted_footprint, registered_suite, runtime_identity,\n"
+        ")\n"
+        "base = Path(sys.argv[1])\n"
+        "root = Path(sys.argv[2])\n"
+        "slot = Path(sys.argv[3])\n"
+        "commit = sys.argv[4]\n"
+        "origin = 'https://github.com/example/suite.git'\n"
+        "roster = {f'app-{i}': ['control'] for i in range(4)}\n"
+        "def fake_git(_checkout, *args):\n"
+        "    return origin if args[:2] == ('remote', 'get-url') else commit\n"
+        "with patch.object(sys, 'prefix', str(base)), \\\n"
+        "        patch.object(onboarding, '__file__', str(base / 'harness_onboarding.py')), \\\n"
+        "        patch.object(application_footprints, '_selector_path', return_value=base / 'install-footprint'), \\\n"
+        "        patch.object(runtime_identity, 'running_application_slot', return_value=slot), \\\n"
+        "        patch.object(bootstrap_harness, '_anchor', side_effect=lambda p: p), \\\n"
+        "        patch.object(bootstrap_harness, '_git', side_effect=fake_git), \\\n"
+        "        patch.object(onboarding, '_asset', return_value=ModuleType('writer')), \\\n"
+        "        patch.object(registered_suite, 'registrations', return_value=('control', {})), \\\n"
+        "        patch.object(registered_suite, 'required_applications', return_value=roster), \\\n"
+        "        patch.object(registered_suite, 'registered_plan', return_value=()), \\\n"
+        "        patch.object(onboarding, 'install_prepared', return_value=0), \\\n"
+        "        patch.object(promoted_footprint, 'validate_promoted_commit'), \\\n"
+        "        patch.object(main_marketplace, 'sync_main_marketplace_from_checkout'):\n"
+        "    rc = onboarding.main([\n"
+        "        '--root', str(root), '--srcroot', str(base / 'src'),\n"
+        "        '--source-checkout', str(base / 'control'),\n"
+        "        '--source-commit', commit, '--stage',\n"
+        "    ])\n"
+        "raise SystemExit(rc)\n"
+    )
+
+
+def test_harness_onboarding_produce_and_install_stream_progress_under_no_window(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real produce() and install_prepared() subprocesses spawned with Windows
+    CREATE_NO_WINDOW must preserve inherited stdout/stderr pipes so live
+    [prepare] progress reaches driver.py past idle_timeout."""
+    import io
+
+    bootstrap_driver = _load_bootstrap_driver("_bootstrap_driver_produce_progress")
+    producer_source = (
+        "import sys, time\n"
+        "if '--marketplace' in sys.argv:\n"
+        "    raise SystemExit(0)\n"
+        "apps = [sys.argv[i + 1] for i, a in enumerate(sys.argv) if a == '--component']\n"
+        "for idx, name in enumerate(apps, start=1):\n"
+        "    print(f'[prepare] ({idx}/{len(apps)}) {name}', file=sys.stderr, flush=True)\n"
+        "    time.sleep(0.55)\n"
+        "    print(f'[prepare] ({idx}/{len(apps)}) {name}: ready', file=sys.stderr, flush=True)\n"
+        "print(f'[prepare] exporting footprint ({len(apps)} application(s))', "
+        "file=sys.stderr, flush=True)\n"
+    )
+    root, slot, commit = _write_onboarding_harness_fixture(tmp_path, producer_source)
+    out_stream = io.StringIO()
+    err_stream = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out_stream)
+    monkeypatch.setattr(sys, "stderr", err_stream)
+
+    started = time.monotonic()
+    bootstrap_driver.run(
+        sys.executable, "-I", "-B", "-c", _onboarding_driver_child_script(),
+        str(tmp_path), str(root), str(slot), commit,
+        stage="onboarding",
+        idle_timeout=1.4,
+        wall_timeout=15.0,
+        poll_interval=0.05,
+    )
+    elapsed = time.monotonic() - started
+    err_text = err_stream.getvalue()
+    out_text = out_stream.getvalue()
+    assert elapsed >= 2.0
+    assert "[onboarding] phase: preparation (4 application(s)" in out_text
+    for idx in range(1, 5):
+        assert f"[prepare] ({idx}/4) app-{idx - 1}" in err_text
+        assert f"[prepare] ({idx}/4) app-{idx - 1}: ready" in err_text
+    assert "[prepare] exporting footprint (4 application(s))" in err_text
+
+    # Also verify install_prepared() preserves redirected stdout under CREATE_NO_WINDOW.
+    install_out = io.StringIO()
+    install_err = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", install_out)
+    monkeypatch.setattr(sys, "stderr", install_err)
+    bootstrap_driver.run(
+        sys.executable, "-I", "-B", "-c",
+        "from worktree_manager import harness_onboarding as ho; "
+        "raise SystemExit(ho.install_prepared(['--help'], timeout=15.0))",
+        stage="onboarding",
+        idle_timeout=5.0,
+        wall_timeout=15.0,
+        poll_interval=0.05,
+    )
+    assert "--apps-root" in install_out.getvalue()
+
+
+def test_harness_onboarding_produce_silent_stall_triggers_timeout_and_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A genuinely stalled silent produce() child must still hit driver.py's
+    bounded idle_timeout and clean up owned grandchild processes."""
+    import io
+
+    from agent_procutil._daemon_instance_identity import birth_identity
+
+    bootstrap_driver = _load_bootstrap_driver("_bootstrap_driver_produce_stall")
+    pid_file = tmp_path / "grandchild.json"
+    producer_source = (
+        "import json, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        "from agent_procutil._daemon_instance_identity import birth_identity\n"
+        "if '--marketplace' in sys.argv:\n"
+        "    raise SystemExit(0)\n"
+        f"pid_file = Path({str(pid_file)!r})\n"
+        "grand = subprocess.Popen(\n"
+        "    [sys.executable, '-I', '-B', '-c', 'import time; time.sleep(120)'],\n"
+        "    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+        "    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),\n"
+        ")\n"
+        "pid_file.write_text(\n"
+        "    json.dumps({'pid': grand.pid, 'birth': birth_identity(grand.pid)}),\n"
+        "    encoding='utf-8',\n"
+        ")\n"
+        "time.sleep(120)\n"
+    )
+    root, slot, commit = _write_onboarding_harness_fixture(tmp_path, producer_source)
+    out_stream = io.StringIO()
+    err_stream = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out_stream)
+    monkeypatch.setattr(sys, "stderr", err_stream)
+
+    started = time.monotonic()
+    with pytest.raises(bootstrap_driver.BootstrapStageTimeout) as exc_info:
+        bootstrap_driver.run(
+            sys.executable, "-I", "-B", "-c", _onboarding_driver_child_script(),
+            str(tmp_path), str(root), str(slot), commit,
+            stage="onboarding",
+            idle_timeout=1.2,
+            wall_timeout=15.0,
+            poll_interval=0.05,
+        )
+    elapsed = time.monotonic() - started
+    assert exc_info.value.stage == "onboarding"
+    assert exc_info.value.reason == "stalled"
+    assert elapsed < 8.0
+    assert pid_file.is_file()
+    pid_info = json.loads(pid_file.read_text(encoding="utf-8"))
+    grand_pid = int(pid_info["pid"])
+    grand_birth = str(pid_info["birth"])
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        try:
+            current_birth = birth_identity(grand_pid)
+        except ProcessLookupError:
+            break
+        if current_birth != grand_birth:
+            break
+        time.sleep(0.05)
+    else:
+        pytest.fail(f"grandchild PID {grand_pid} survived stalled produce() cleanup")
+
+
+def test_frozen_prepare_profiles_relays_per_component_progress_past_driver_idle_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Frozen _prepare_profiles() captures the profile worker's stdout/stderr,
+    so it must relay real per-component milestones live to stderr across the
+    worker boundary while keeping JSON stdout intact past driver.py's idle_timeout."""
+    import io
+
+    kit = Path(__file__).resolve().parents[2]
+    tools_dir = str(kit / "tools")
+    bootstrap_driver = _load_bootstrap_driver("_bootstrap_driver_frozen_profiles")
+    worker_script = tmp_path / "fake_profile_worker.py"
+    worker_script.write_text(
+        "import json, sys, time\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "out = Path(args[args.index('--output') + 1])\n"
+        "components = json.loads(args[args.index('--application-components') + 1])\n"
+        "snapshots = {}\n"
+        "for name in components:\n"
+        "    comp_dir = out / name\n"
+        "    comp_dir.mkdir(parents=True, exist_ok=True)\n"
+        "    time.sleep(0.55)\n"
+        "    (comp_dir / 'pylock.toml').write_text('version = 1\\n', encoding='utf-8')\n"
+        "    time.sleep(0.55)\n"
+        "    snap = comp_dir / 'snapshot'\n"
+        "    snap.mkdir()\n"
+        "    (comp_dir / 'registry-lock.json').write_text('{}', encoding='utf-8')\n"
+        "    snapshots[name] = str(snap)\n"
+        "print(json.dumps(snapshots, sort_keys=True))\n",
+        encoding="utf-8",
+    )
+    child_script = (
+        "import json, sys, time\n"
+        "from pathlib import Path\n"
+        "from unittest.mock import patch\n"
+        f"sys.path.insert(0, {tools_dir!r})\n"
+        "import build_toolchain_lock, local_install_source, source_preparation_process\n"
+        "out = Path(sys.argv[1])\n"
+        "worker = sys.argv[2]\n"
+        "orig_run = source_preparation_process.run\n"
+        "def redirected_run(argv, **kwargs):\n"
+        "    patched = [argv[0], worker, *argv[2:]]\n"
+        "    return orig_run(patched, **kwargs)\n"
+        "print('[prepare] starting frozen profile batch', file=sys.stderr, flush=True)\n"
+        "with patch.object(build_toolchain_lock, '_query_marker_environment', return_value={}), \\\n"
+        "        patch.object(source_preparation_process, 'run', side_effect=redirected_run):\n"
+        "    snaps = local_install_source._prepare_profiles(\n"
+        "        out / 'built', {'projects': {}}, out, ('app-a', 'app-b', 'app-c'),\n"
+        "        {}, None, uv='uv', deadline=time.monotonic() + 20.0,\n"
+        "    )\n"
+        "print(json.dumps(snaps, sort_keys=True))\n"
+    )
+    out_stream = io.StringIO()
+    err_stream = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out_stream)
+    monkeypatch.setattr(sys, "stderr", err_stream)
+
+    started = time.monotonic()
+    bootstrap_driver.run(
+        sys.executable, "-I", "-B", "-c", child_script,
+        str(tmp_path / "frozen"), str(worker_script),
+        stage="onboarding",
+        idle_timeout=2.0,
+        wall_timeout=20.0,
+        poll_interval=0.05,
+    )
+    elapsed = time.monotonic() - started
+    assert elapsed >= 3.0
+    parsed = json.loads(out_stream.getvalue())
+    assert set(parsed) == {"app-a", "app-b", "app-c"}
+    err_text = err_stream.getvalue()
+    for idx, name in enumerate(("app-a", "app-b", "app-c"), start=1):
+        assert f"[prepare] ({idx}/3) {name}" in err_text
+        assert f"[prepare] ({idx}/3) {name}: lock resolved" in err_text
+        assert f"[prepare] ({idx}/3) {name}: ready" in err_text
+
+
+def test_harness_onboarding_produce_failure_streams_stderr_and_preserves_nonzero_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failing produce() child must stream its stderr diagnostic live through
+    Windows CREATE_NO_WINDOW and propagate a non-zero exit code."""
+    import io
+
+    bootstrap_driver = _load_bootstrap_driver("_bootstrap_driver_produce_fail")
+    producer_source = (
+        "import sys\n"
+        "if '--marketplace' in sys.argv:\n"
+        "    raise SystemExit(0)\n"
+        "print('synthetic-prepare-failure-detail', file=sys.stderr, flush=True)\n"
+        "raise SystemExit(7)\n"
+    )
+    root, slot, commit = _write_onboarding_harness_fixture(tmp_path, producer_source)
+    out_stream = io.StringIO()
+    err_stream = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out_stream)
+    monkeypatch.setattr(sys, "stderr", err_stream)
+
+    with pytest.raises(subprocess.CalledProcessError) as exc_info:
+        bootstrap_driver.run(
+            sys.executable, "-I", "-B", "-c", _onboarding_driver_child_script(),
+            str(tmp_path), str(root), str(slot), commit,
+            stage="onboarding",
+            idle_timeout=5.0,
+            wall_timeout=15.0,
+            poll_interval=0.05,
+        )
+    assert exc_info.value.returncode != 0
+    assert "synthetic-prepare-failure-detail" in err_stream.getvalue()
+

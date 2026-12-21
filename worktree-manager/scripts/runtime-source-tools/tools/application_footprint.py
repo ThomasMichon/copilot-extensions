@@ -76,14 +76,26 @@ def prepare_frozen(
             raise ValueError("Invalid frozen application roster")
         from standalone_python_artifacts import COMPONENTS
         projects = tuple("standalone:" + n if n in COMPONENTS else n for n in components)
+        print(
+            f"[prepare] composing frozen source ({len(components)} application(s))",
+            file=sys.stderr, flush=True,
+        )
         record = preparation.compose(
             repository, commit, main_head, built, projects=projects, deadline=deadline,
             **published,
+        )
+        print(
+            f"[prepare] building frozen packages ({len(components)} application(s))",
+            file=sys.stderr, flush=True,
         )
         with preparation._built_projects(
             built, record, projects=projects, source_policy=source_policy,
             uv=uv, deadline=deadline, retain_toolchain=True,
         ) as (_record, toolchain):
+            print(
+                f"[prepare] preparing frozen profiles ({len(components)} application(s))",
+                file=sys.stderr, flush=True,
+            )
             snapshots = preparation._prepare_profiles(
                 built, record, output, components, extras or {}, toolchain,
                 uv=uv, deadline=deadline,
@@ -94,6 +106,10 @@ def prepare_frozen(
         source._remaining(deadline)
         (output / "applications.json").write_text(
             json.dumps(completion, sort_keys=True) + "\n", encoding="utf-8",
+        )
+        print(
+            f"[prepare] frozen preparation complete ({len(components)} application(s))",
+            file=sys.stderr, flush=True,
         )
     return snapshots
 

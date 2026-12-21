@@ -105,9 +105,13 @@ def pull_payload(body: str) -> dict[str, Any]:
     try:
         data = json.loads(body)
     except (ValueError, TypeError) as exc:
-        raise ProviderError("Malformed pull-request response: expected JSON object.") from exc
+        raise ProviderError(
+            "Malformed pull-request response: expected JSON object.", error_kind="response_parse_failure",
+        ) from exc
     if not isinstance(data, dict):
-        raise ProviderError("Malformed pull-request response: expected JSON object.")
+        raise ProviderError(
+            "Malformed pull-request response: expected JSON object.", error_kind="response_parse_failure",
+        )
     return data
 
 

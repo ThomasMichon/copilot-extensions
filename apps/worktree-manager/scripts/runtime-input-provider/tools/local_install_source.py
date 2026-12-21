@@ -688,6 +688,7 @@ def _prepare_profiles(
         ],
         capture_output=True, text=True, env=sanitize_subprocess_env(),
         deadline=deadline,
+        profile_progress=(output / "profiles", components) if reuse_source is None else None,
     )
     preparation._remaining(deadline)
     if result.returncode == 3 and reuse_source is not None:
