@@ -89,10 +89,13 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
+_PAIR_CACHE_RELIABLE_CTIME = os.name != "nt"
+
+
 def _stat_token(path: Path) -> str:
     try:
-        st = path.stat()
-        return f"{st.st_size}:{st.st_mtime_ns}"
+        st = path.lstat()
+        return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
     except OSError:
         return "absent"
 
@@ -221,14 +224,20 @@ def _rate_card_signature(rate_card: RateCard | None) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
 
 
-def _archive_pair_stamp(cand_refs: list[sessions.SessionRef]) -> str:
+def _archive_pair_stamp(cand_refs: list[sessions.SessionRef]) -> str | None:
+    """Return a rewrite-detecting stamp for *cand_refs*, or ``None`` if unreliable.
+
+    POSIX ``st_ctime_ns`` advances on same-size in-place rewrites even when a
+    writer restores ``mtime``. Windows ``st_ctime_ns`` is creation time and
+    cannot detect in-place rewrites, so pair-agreement caching is disabled there.
+    """
+    if not _PAIR_CACHE_RELIABLE_CTIME:
+        return None
     parts: list[str] = []
     for ref in cand_refs:
-        try:
-            st = ref.path.lstat()
-            tok = f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
-        except OSError:
-            tok = "absent"
+        tok = _stat_token(ref.path)
+        if tok == "absent":
+            return None
         parts.append(f"{ref.path.name}={tok}")
     return "|".join(parts)
 
@@ -282,7 +291,7 @@ def _iter_source_sessions_analytics(
                 continue
             pair_key = f"pair::{source.key}::{sid}"
             pair_sig = _archive_pair_stamp(cand_refs)
-            if pair_cache is not None:
+            if pair_cache is not None and pair_sig is not None:
                 cached_choice = pair_cache.get(pair_key)
                 if cached_choice and cached_choice.startswith(f"{pair_sig}::"):
                     chosen_name = cached_choice[len(pair_sig) + 2 :]
@@ -312,7 +321,7 @@ def _iter_source_sessions_analytics(
                         f"{cand_refs[0].path} and {ref.path}"
                     )
             chosen = canonical_choice or cand_refs[0]
-            if pair_cache is not None:
+            if pair_cache is not None and pair_sig is not None:
                 pair_cache[pair_key] = f"{pair_sig}::{chosen.path.name}"
                 if pair_cache_dirty is not None:
                     pair_cache_dirty.append(True)

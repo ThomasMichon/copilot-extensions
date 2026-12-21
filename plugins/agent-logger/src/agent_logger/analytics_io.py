@@ -12,7 +12,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from agent_logger import sessions
 from agent_logger.journal_chain import (
@@ -28,9 +28,15 @@ from agent_logger.journal_chain import (
 )
 from agent_logger.session_codecs import (
     MAX_ARCHIVE_BYTES,
+    ArchiveMemberDigest,
     TarGzCodec,
+    _check_tar_trailer,
+    _copy_and_digest,
     _ExactSizeReader,
+    _open_bounded_tar,
     _open_zip,
+    _validate_member_name,
+    _validate_tar_entry,
     _zip_members,
 )
 
@@ -272,6 +278,74 @@ def _zip_segment_opener(
     return opener
 
 
+def audit_archive_single_pass(
+    archive: Path, session_id: str
+) -> tuple[dict[str, ArchiveMemberDigest], str, JournalChainStatus]:
+    """Compute member digests, wrapper prefix, and journal-chain status in ONE pass.
+
+    - ZIP: opens the archive once, validates ``_zip_members`` once, digests all
+      members, and inspects the journal chain on the same open ``ZipFile``.
+    - TAR.GZ: runs one bounded TAR pass that digests all members while staging
+      root/wrapped journal segments to a temporary directory for chain inspection.
+    - Other codecs: falls back to ``member_digests`` + bounded chain inspection.
+    """
+    codec = sessions.codec_for_archive(archive)
+    if codec.name == "zip":
+        with _open_zip(archive) as zf:
+            members = _zip_members(zf)
+            digests: dict[str, ArchiveMemberDigest] = {}
+            for name, info in members.items():
+                with zf.open(info) as source:
+                    digest = _copy_and_digest(source, None, info.file_size)
+                if digest.size != info.file_size:
+                    raise ValueError(f"truncated session ZIP member: {info.filename!r}")
+                digests[name] = digest
+            wrap_prefix = detect_archive_wrapper_prefix(digests.keys(), session_id)
+            chain = inspect_journal_chain(_zip_segment_opener(zf, members, wrap_prefix))
+            return digests, wrap_prefix, chain
+
+    if isinstance(codec, TarGzCodec):
+        wrap_candidate = f"{session_id}/"
+
+        def _journal_mapper(member: str) -> str | None:
+            if "/" not in member and _is_journal_segment_name(member):
+                return f"root/{member}"
+            if member.startswith(wrap_candidate):
+                logical = member[len(wrap_candidate) :]
+                if "/" not in logical and _is_journal_segment_name(logical):
+                    return f"wrapped/{logical}"
+            return None
+
+        tmp_dir = Path(tempfile.mkdtemp(prefix=f"agentlog-audit-{session_id}-"))
+        try:
+            staged: dict[str, Path] = {}
+            digests, _ = codec._scan_members(
+                archive,
+                max_bytes=MAX_ARCHIVE_BYTES,
+                stage_dir=tmp_dir,
+                stage_mapper=_journal_mapper,
+                staged=staged,
+                digest_all=True,
+            )
+            wrap_prefix = detect_archive_wrapper_prefix(digests.keys(), session_id)
+            journal_dir = tmp_dir / ("wrapped" if wrap_prefix else "root")
+            chain = (
+                inspect_journal_chain(live_segment_opener(journal_dir))
+                if journal_dir.is_dir()
+                else JournalChainStatus(segments=())
+            )
+            return digests, wrap_prefix, chain
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    digests = codec.member_digests(archive)
+    wrap_prefix = detect_archive_wrapper_prefix(digests.keys(), session_id)
+    chain = inspect_archive_journal_chain_bounded(
+        archive, session_id=session_id, wrapper_prefix=wrap_prefix
+    )
+    return digests, wrap_prefix, chain
+
+
 def inspect_archive_journal_chain_bounded(
     archive: Path,
     *,
@@ -426,6 +500,55 @@ class PreparedAnalyticsSession:
         return read_usage_evidence_fallback(self._ref, wrapper_prefix=self.wrapper_prefix)
 
 
+def peek_tar_first_member_name(archive: Path) -> str | None:
+    """Read only the first non-root TAR header under the codec's byte/header budgets."""
+    with _open_bounded_tar(archive) as tar:
+        for info in tar:
+            cleaned = info.name.replace("\\", "/").lstrip("./")
+            if cleaned or not info.isdir():
+                return info.name
+        return None
+
+
+@contextmanager
+def open_tar_member_bounded(archive: Path, member: str) -> Iterator[BinaryIO | None]:
+    """Stream *member* lazily while enforcing the codec's full TAR budgets and checks."""
+    target = _validate_member_name(member)
+    names: set[str] = set()
+    total = 0
+    yielded = False
+    with _open_bounded_tar(archive) as tar:
+        for info in tar:
+            name = _validate_tar_entry(info, names, total)
+            if name is None:
+                continue
+            if name == target:
+                source = tar.extractfile(info)
+                if source is None:
+                    raise ValueError(f"missing session archive member: {info.name!r}")
+                yielded = True
+                with source:
+                    reader = _ExactSizeReader(source, info.size, info.name)
+                    with io.BufferedReader(reader) as stream:
+                        yield stream
+                    consumed_all = reader._remaining == 0
+                if not consumed_all:
+                    return
+                total += info.size
+                continue
+            source = tar.extractfile(info)
+            if source is None:
+                raise ValueError(f"missing session archive member: {info.name!r}")
+            with source:
+                copied = _copy_and_digest(source, None, info.size, digest=False)
+            if copied.size != info.size:
+                raise ValueError(f"truncated session archive member: {info.name!r}")
+            total += copied.size
+        _check_tar_trailer(tar)
+    if not yielded:
+        yield None
+
+
 def _tar_looks_wrapped_fast(archive: Path, session_id: str) -> bool:
     """Peek only the first non-root TAR header under the codec's byte/header budgets.
 
@@ -436,7 +559,7 @@ def _tar_looks_wrapped_fast(archive: Path, session_id: str) -> bool:
     codec = sessions.codec_for_archive(archive)
     if not isinstance(codec, TarGzCodec):
         return False
-    first_name = codec.peek_first_member_name(archive)
+    first_name = peek_tar_first_member_name(archive)
     if first_name is None:
         return False
     cleaned = first_name.replace("\\", "/").lstrip("./").rstrip("/")
@@ -673,7 +796,12 @@ def iter_events_lines(
     rotated_prefix: str | None = None
     found_canonical = False
     if known_wrapper_prefix in (None, ""):
-        with codec.open_member(ref.path, HEAD_SEGMENT) as raw:
+        open_head = (
+            open_tar_member_bounded
+            if isinstance(codec, TarGzCodec)
+            else codec.open_member
+        )
+        with open_head(ref.path, HEAD_SEGMENT) as raw:
             if raw is not None:
                 found_canonical = True
                 if wrapper_prefix_sink is not None:
@@ -682,7 +810,9 @@ def iter_events_lines(
                     raw, encoding="utf-8", errors="replace", newline="\n"
                 ) as text:
                     first_prev, first_invalid, declared, _, first_oversized, pending = (
-                        _read_prefix_status(text, capture_pending=True)
+                        _read_prefix_status(
+                            text, capture_pending=True, full_checkpoint_filter=True
+                        )
                     )
                     if not declared or first_prev is None:
                         status = JournalChainStatus(

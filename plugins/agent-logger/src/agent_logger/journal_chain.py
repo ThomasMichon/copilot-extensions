@@ -315,14 +315,18 @@ def _read_prefix_status(
     lines: Iterable[str],
     *,
     capture_pending: bool = False,
+    full_checkpoint_filter: bool = False,
     max_line_chars: int = _MAX_PREFIX_LINE_CHARS,
 ) -> tuple[str | None, str | None, bool, int, bool, list[str]]:
     """Return ``(valid_prev, invalid_prev, declared_link, skip_count, oversized, pending)``.
 
-    Both the initial journal-link probe and subsequent checkpoint probe read at
-    most ``max_line_chars`` per line at the stream (matching :func:`history_start`).
-    Leading blank lines are discarded without buffering so prefix probes run in
-    bounded memory.
+    During read-only inspection (``full_checkpoint_filter=False``), both the
+    initial journal-link probe and subsequent checkpoint probe read at most
+    ``max_line_chars`` per line at the stream (matching :func:`history_start`)
+    and stop immediately on an oversized line, reporting ``oversized=True``.
+    During history replay (``full_checkpoint_filter=True``), oversized lines
+    are reassembled so oversized ``checkpoint: true`` records and any following
+    checkpoints continue to be filtered from original history.
     """
     stream: _TextLines | Iterator[str]
     if callable(getattr(lines, "readline", None)):
@@ -338,8 +342,10 @@ def _read_prefix_status(
             return None, None, False, 0, False, []
         count += 1
         if oversized:
-            pending = [_finish_line_for_replay(stream, line)] if capture_pending else []
-            return None, None, False, 0, True, pending
+            if not full_checkpoint_filter:
+                pending = [_finish_line_for_replay(stream, line)] if capture_pending else []
+                return None, None, False, 0, True, pending
+            line = _finish_line_for_replay(stream, line)
         stripped = line.strip().strip("\0")
         if stripped:
             first_raw = line
@@ -364,8 +370,10 @@ def _read_prefix_status(
         if line is None:
             return previous, None, True, skip, False, []
         if oversized:
-            pending = [_finish_line_for_replay(stream, line)] if capture_pending else []
-            return previous, None, True, skip, True, pending
+            if not full_checkpoint_filter:
+                pending = [_finish_line_for_replay(stream, line)] if capture_pending else []
+                return previous, None, True, skip, True, pending
+            line = _finish_line_for_replay(stream, line)
         event = _json_object(line.strip())
         if event is None or event.get("checkpoint") is not True:
             return previous, None, True, skip, False, ([line] if capture_pending else [])
@@ -454,7 +462,10 @@ def iter_history_lines_with_status(
             return
         head_lines = head if hasattr(head, "readline") else iter(head)
         previous, invalid_prev, declared, _, prefix_oversized, pending = _read_prefix_status(
-            head_lines, capture_pending=True, max_line_chars=max_line_chars
+            head_lines,
+            capture_pending=True,
+            full_checkpoint_filter=True,
+            max_line_chars=max_line_chars,
         )
         plan: list[tuple[str, int]] = []
         missing: str | None = None
@@ -478,7 +489,9 @@ def iter_history_lines_with_status(
                         missing = previous
                     break
                 next_prev, next_invalid, _, skip, seg_oversized, _ = _read_prefix_status(
-                    lines, max_line_chars=max_line_chars
+                    lines,
+                    full_checkpoint_filter=True,
+                    max_line_chars=max_line_chars,
                 )
                 if seg_oversized:
                     prefix_oversized = True

@@ -23,10 +23,8 @@ from pathlib import Path
 from typing import Any
 
 from agent_logger import sessions
-from agent_logger.analytics_io import (
-    detect_archive_wrapper_prefix,
-    inspect_archive_journal_chain_bounded,
-)
+from agent_logger.analytics_io import audit_archive_single_pass
+from agent_logger.chronicle.source import _has_active_replacement
 from agent_logger.journal_chain import (
     JournalChainStatus,
     inspect_journal_chain,
@@ -310,15 +308,16 @@ def _audit_source(
             "details": {"layout": source.layout},
         })
 
+    has_active_replacement = _has_active_replacement(source.path)
     replacement_dir = source.path / ".session-sync-replacement"
-    if replacement_dir.exists():
+    if replacement_dir.exists() or replacement_dir.is_symlink():
         findings.append({
             "kind": "leftover_replacement_dir",
             "source_key": source.key,
             "session_id": None,
             "path": str(replacement_dir),
             "action": None,
-            "details": {},
+            "details": {"active_replacement": has_active_replacement},
         })
 
     live_sessions: dict[str, Path] = {}
@@ -386,15 +385,16 @@ def _audit_source(
             info = entry.lstat()
             if is_link_or_reparse(entry, info.st_mode):
                 raise SourceLayoutError(f"linked entry in archived store: {entry}")
-            if not stat.S_ISREG(info.st_mode):
-                continue
             stem = sessions.archive_stem(entry)
+            parsed = _parse_sidecar_filename(entry.name) if stem is None else None
+            if not stat.S_ISREG(info.st_mode):
+                if stem is not None or parsed is not None:
+                    raise SourceLayoutError(f"session observation is not regular: {entry}")
+                continue
             if stem is not None:
                 archives_by_id.setdefault(stem, []).append(entry)
-            else:
-                parsed = _parse_sidecar_filename(entry.name)
-                if parsed is not None:
-                    sidecars_found.append((parsed[0], parsed[1], entry))
+            elif parsed is not None:
+                sidecars_found.append((parsed[0], parsed[1], entry))
 
     stats["archived_sessions"] = len(archives_by_id)
 
@@ -434,8 +434,7 @@ def _audit_source(
         for arc_path in arc_paths:
             try:
                 codec = sessions.codec_for_archive(arc_path)
-                digests = codec.member_digests(arc_path)
-                wrap_prefix = detect_archive_wrapper_prefix(digests.keys(), sid)
+                digests, wrap_prefix, chain = audit_archive_single_pass(arc_path, sid)
                 if wrap_prefix:
                     wrapped_paths[arc_path] = wrap_prefix
                     logical = {
@@ -457,9 +456,6 @@ def _audit_source(
                     wrapped_candidates.append(
                         (arc_path, codec.name, len(logical), can_repack, repack_reason)
                     )
-                    chain = inspect_archive_journal_chain_bounded(
-                        arc_path, session_id=sid, wrapper_prefix=wrap_prefix
-                    )
                     if _record_journal_finding(
                         findings,
                         source_key=source.key,
@@ -475,7 +471,6 @@ def _audit_source(
                     raise ValueError(f"session archive lacks {sessions.EVENTS_MEMBER}")
                 logical_digests_map[arc_path] = digests
 
-                chain = inspect_archive_journal_chain_bounded(arc_path, session_id=sid)
                 if _record_journal_finding(
                     findings,
                     source_key=source.key,
@@ -543,36 +538,48 @@ def _audit_source(
                 "details": {"archives": [p.name for p, _ in ordered_logical]},
             })
 
-        # Queue at most ONE shared sidecar repair per ID, only when EVERY
-        # representation for this ID is readable, canonical, and byte-identical.
-        if all_canonical_agree and archived_root is not None:
-            primary_arc, agreed_digests = ordered_logical[0]
+        # Report missing sidecars across any readable archive, but offer repair
+        # ONLY when every representation for this ID is canonical and identical.
+        if ordered_logical and archived_root is not None:
+            primary_arc = ordered_logical[0][0]
             missing_sc = [
                 m
                 for m in EXTRACTABLE_SIDECARS
-                if m in agreed_digests and _file_stamp(archived_root / f"{sid}.{m}") is None
+                if any(m in d for _, d in ordered_logical)
+                and _file_stamp(archived_root / f"{sid}.{m}") is None
             ]
             if missing_sc:
                 all_arcs_settled = all(
                     st[3] <= (now_ns - min_settle_ns) for st in arc_stamps_map.values()
                 ) and len(arc_stamps_map) == len(arc_paths)
-                can_repair = all_arcs_settled and writers_quiesced
-                repair_reason = (
-                    "recently_modified"
-                    if not all_arcs_settled
-                    else ("writers_not_quiesced" if not writers_quiesced else None)
-                )
+                if all_canonical_agree:
+                    can_repair = all_arcs_settled and writers_quiesced
+                    repair_reason = (
+                        "recently_modified"
+                        if not all_arcs_settled
+                        else ("writers_not_quiesced" if not writers_quiesced else None)
+                    )
+                    repair_action: str | None = "extract_missing_sidecars"
+                else:
+                    can_repair = False
+                    repair_reason = (
+                        "archive_requires_repack_first"
+                        if (all_logical_agree and wrapped_paths)
+                        else "archive_set_disagrees_or_unreadable"
+                    )
+                    repair_action = None
                 findings.append({
                     "kind": "missing_archive_sidecar",
                     "source_key": source.key,
                     "session_id": sid,
                     "path": str(primary_arc),
-                    "action": "extract_missing_sidecars",
+                    "action": repair_action,
                     "settled": can_repair,
                     "settle_reason": repair_reason,
                     "details": {
                         "missing_members": missing_sc,
                         "verified_archive_count": len(ordered_logical),
+                        "blocked_by_conflict": not all_logical_agree,
                     },
                 })
 
@@ -683,10 +690,17 @@ def _audit_source(
                     sidecars_settled = all(
                         st[3] <= cutoff_ns for st in sc_stamps.values()
                     )
-                    all_settled = settled and arcs_settled and sidecars_settled
+                    all_settled = (
+                        settled
+                        and arcs_settled
+                        and sidecars_settled
+                        and not has_active_replacement
+                    )
                     can_retire = all_settled and writers_quiesced
                     effective_reason = (
-                        settle_reason
+                        "pending_replacement_recovery"
+                        if has_active_replacement
+                        else settle_reason
                         if not settled
                         else "recently_modified_archive"
                         if not arcs_settled
@@ -799,6 +813,13 @@ def audit_corpus(
             one = _resolve_single_source(resolved, source_filter)
             if one is not None:
                 selected_sources.append(one)
+            else:
+                _on_error(
+                    source_filter,
+                    SourceLayoutError(
+                        f"archive source not found or not auditable: {source_filter}"
+                    ),
+                )
         except (OSError, ValueError) as exc:
             _on_error(source_filter, exc)
     else:

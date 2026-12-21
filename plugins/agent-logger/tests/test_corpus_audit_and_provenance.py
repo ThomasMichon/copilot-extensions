@@ -15,13 +15,13 @@ from typing import Any
 
 import pytest
 
-from agent_logger import analytics_io, session_codecs, sessions
+from agent_logger import analytics_daily, analytics_io, session_codecs, sessions
 from agent_logger.__main__ import main as cli_main
 from agent_logger.analytics import analyze_session
 from agent_logger.analytics_daily import compile_daily_analytics
 from agent_logger.analytics_report import build_report, render_markdown_report
 from agent_logger.corpus_audit import CORPUS_AUDIT_SCHEMA, audit_corpus
-from agent_logger.journal_chain import inspect_journal_chain
+from agent_logger.journal_chain import inspect_journal_chain, iter_history_lines_with_status
 
 
 def _write_jsonl(path: Path, events: list[dict[str, Any]]) -> None:
@@ -499,7 +499,9 @@ def test_audit_corpus_classifies_all_anomalies_read_only(tmp_path: Path) -> None
     counts = audit["finding_counts"]
     assert counts["live_archive_overlap_identical"] == 2
     assert counts["live_archive_overlap_divergent"] == 3  # div + disagree + stale-sc
-    assert counts["missing_archive_sidecar"] == 1  # only sess-missing-sc, NOT sess-disagree
+    # Missing sidecars reported for canonical (actionable) AND wrapped/conflicting (read-only)
+    assert counts["missing_archive_sidecar"] == 4
+    assert audit["actionable_counts"]["extract_missing_sidecars"] == 1
     assert counts["orphan_archive_sidecar"] == 1
     assert counts["orphan_evidence_sidecar"] == 2
     assert counts["wrapped_archive"] == 2
@@ -512,11 +514,33 @@ def test_audit_corpus_classifies_all_anomalies_read_only(tmp_path: Path) -> None
     by_sid = {
         (f["kind"], f["session_id"]): f for f in audit["findings"] if f.get("session_id")
     }
+    assert by_sid[("missing_archive_sidecar", "sess-missing-sc")]["action"] == (
+        "extract_missing_sidecars"
+    )
+    assert by_sid[("missing_archive_sidecar", "sess-disagree")]["action"] is None
+    assert by_sid[("missing_archive_sidecar", "sess-disagree")]["details"]["blocked_by_conflict"]
+    assert by_sid[("missing_archive_sidecar", "sess-wrap-zip")]["action"] is None
+    assert (
+        by_sid[("missing_archive_sidecar", "sess-wrap-zip")]["settle_reason"]
+        == "archive_requires_repack_first"
+    )
     assert by_sid[("live_archive_overlap_identical", "sess-same")]["settled"] is True
     assert by_sid[("live_archive_overlap_identical", "sess-fresh-arc")]["settled"] is False
     assert (
         by_sid[("live_archive_overlap_identical", "sess-fresh-arc")]["settle_reason"]
         == "recently_modified_archive"
+    )
+
+    # Pending sync replacement transaction keeps identical live overlaps unsettled!
+    ((host / ".session-sync-replacement") / "tx-pending.active").mkdir(parents=True)
+    audit_pending = audit_corpus(corpus, source_filter="host-a", writers_quiesced=True)
+    by_sid_p = {
+        (f["kind"], f["session_id"]): f for f in audit_pending["findings"] if f.get("session_id")
+    }
+    assert by_sid_p[("live_archive_overlap_identical", "sess-same")]["settled"] is False
+    assert (
+        by_sid_p[("live_archive_overlap_identical", "sess-same")]["settle_reason"]
+        == "pending_replacement_recovery"
     )
     # Audit never mutates anything on disk
     assert s_same.exists()
@@ -549,6 +573,14 @@ def test_cli_corpus_audit_bad_args_and_corrupt_archive(
     corrupt_out = json.loads(capsys.readouterr().out)
     assert corrupt_out["finding_counts"]["archive_read_error"] == 1
     assert corrupt_out["errors"]
+
+    # Unknown --source fails explicitly with source_error and exit code 1
+    rc_missing = cli_main(["corpus", "audit", "--root", str(corpus), "--source", "no-such-host"])
+    assert rc_missing == 1
+    missing_out = json.loads(capsys.readouterr().out)
+    assert missing_out["source_count"] == 0
+    assert missing_out["finding_counts"]["source_error"] == 1
+    assert missing_out["errors"]
 
 
 def test_rotated_wrapped_archives_mixed_daily_discovery_and_source_filter(
@@ -739,8 +771,9 @@ def test_single_scan_tar_dir_header_single_open_zip_and_pair_cache_identity(
     assert zip_cd_scans == 1
     assert doc_cz["usage"]["totals"]["total_tokens"] == 4500
 
-    # 3. Pair cache hit skips digest scans, and atomic same-size/same-mtime replacement
-    #    of the non-selected archive invalidates the pair cache and detects divergence!
+    # 3. Pair cache behavior: reliable POSIX ctime caches hits & invalidates on atomic
+    #    same-size/same-mtime replacement; unreliable Windows ctime disables reuse.
+    monkeypatch.setattr(analytics_daily, "_PAIR_CACHE_RELIABLE_CTIME", True)
     corpus = tmp_path / "corpus_pair"
     c_arc = corpus / "host-p" / "archived"
     stage = tmp_path / "_stage_p"
@@ -778,17 +811,51 @@ def test_single_scan_tar_dir_header_single_open_zip_and_pair_cache_identity(
     assert second["cache_hits"] == 1
     assert digest_calls == 0
 
+    # When ctime is unreliable (Windows), pair-cache reuse is disabled (always re-verifies!)
+    monkeypatch.setattr(analytics_daily, "_PAIR_CACHE_RELIABLE_CTIME", False)
+    second_win = compile_daily_analytics(out_dir=out_dir, corpus_root=corpus, machine="host-p")
+    assert second_win["errors"] == []
+    assert digest_calls == 2
+
+    # Atomically replace BOTH archives with a new matching pair preserving the selected
+    # archive's size & mtime -> analytics fingerprint MUST miss cache and recompute usage!
+    monkeypatch.setattr(analytics_daily, "_PAIR_CACHE_RELIABLE_CTIME", True)
+    sel_tar = c_arc / "sess-pair-cache.tar.gz"
+    sel_stat = sel_tar.stat()
+    v2_events = _sample_events("sess-pair-cache")
+    v2_events[3]["data"]["usage"]["outputTokens"] = 999
+    v2_events[3]["data"]["usage"]["copilotUsage"]["tokenDetails"][2]["tokenCount"] = 999
+    stage_v2 = tmp_path / "_stage_v2"
+    s_v2 = _make_live_session(stage_v2, "sess-pair-cache", v2_events)
+    tmp_arc_dir = tmp_path / "_tmp_arc_v2"
+    sessions.archive_session(s_v2, tmp_arc_dir, codec="targz")
+    new_tar = tmp_arc_dir / "sess-pair-cache.tar.gz"
+    # Match exact size if smaller via trailing gzip/tar padding or verify inode changes
+    os.utime(new_tar, ns=(sel_stat.st_atime_ns, sel_stat.st_mtime_ns))
+    os.replace(new_tar, sel_tar)
+    os.utime(sel_tar, ns=(sel_stat.st_atime_ns, sel_stat.st_mtime_ns))
+    _make_wrapped_zip(
+        c_arc / "sess-pair-cache.zip",
+        "sess-pair-cache",
+        {p.name: p.read_bytes() for p in s_v2.iterdir() if p.is_file()},
+    )
+    recomputed = compile_daily_analytics(out_dir=out_dir, corpus_root=corpus, machine="host-p")
+    assert recomputed["errors"] == []
+    assert recomputed["cache_hits"] == 0
+    idx_v2 = json.loads((out_dir / "rollups" / "sessions-index.json").read_text(encoding="utf-8"))
+    assert idx_v2["sessions"][0]["usage"]["totals"]["total_tokens"] == 4999
+
     # Atomically replace the non-selected .zip with a divergent .zip having identical
     # size and mtime (new inode via os.replace -> pair stamp MUST change!)
+    digest_calls = 0
     orig_zip_path = c_arc / "sess-pair-cache.zip"
     orig_stat = orig_zip_path.stat()
-    div_files = {p.name: p.read_bytes() for p in s_p.iterdir() if p.is_file()}
+    div_files = {p.name: p.read_bytes() for p in s_v2.iterdir() if p.is_file()}
     div_files["events.jsonl"] = div_files["events.jsonl"].replace(b'"hi"', b'"zz"')
     repl_zip = c_arc / ".replacement.tmp"
     with zipfile.ZipFile(repl_zip, "w", compression=zipfile.ZIP_STORED) as zf:
         for rel, data in div_files.items():
             zf.writestr(f"sess-pair-cache/{rel}", data)
-    # Match exact byte size using ZIP archive comment padding (if smaller) or stored/deflated
     if repl_zip.stat().st_size != orig_stat.st_size:
         with zipfile.ZipFile(repl_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for rel, data in div_files.items():
@@ -822,6 +889,11 @@ def test_daily_analytics_rejects_nonregular_and_dangling_archive_entries(tmp_pat
         out_dir=out_dir, corpus_root=corpus, machine="host-bad-entry"
     )
     assert any("not regular" in err for err in summary["errors"])
+
+    # corpus_audit MUST also reject non-regular archive candidates explicitly
+    audit_bad = audit_corpus(corpus, source_filter="host-bad-entry")
+    assert any("not regular" in err for err in audit_bad["errors"])
+    assert audit_bad["finding_counts"]["source_error"] == 1
 
     # Dangling symlink in archived/ (when platform permits symlinks) -> MUST also fail closed
     corpus2 = tmp_path / "corpus2"
@@ -899,6 +971,130 @@ def test_journal_prefix_probe_bounds_line_reads_and_reports_unknown(tmp_path: Pa
     try:
         session_codecs.MAX_TAR_METADATA_BYTES = 512
         with pytest.raises(ValueError, match="metadata byte budget"):
-            sessions.get_codec("targz").peek_first_member_name(tar_path)  # type: ignore[attr-defined]
+            analytics_io.peek_tar_first_member_name(tar_path)
     finally:
         session_codecs.MAX_TAR_METADATA_BYTES = orig_meta_limit
+
+
+def test_bounded_tar_limits_with_sidecars_single_pass_audit_and_oversized_checkpoint_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Canonical TAR with BOTH sidecars enforces the same TAR limits (duplicates, symlinks)
+    arc_dir = tmp_path / "arc_limits"
+    arc_dir.mkdir()
+    ev_bytes = "\n".join(json.dumps(e) for e in _sample_events("sess-tar-lim")).encode() + b"\n"
+    bad_tar = arc_dir / "sess-tar-lim.tar.gz"
+    with tarfile.open(bad_tar, "w:gz") as tf:
+        info = tarfile.TarInfo(name="events.jsonl")
+        info.size = len(ev_bytes)
+        tf.addfile(info, io.BytesIO(ev_bytes))
+        dup = tarfile.TarInfo(name="events.jsonl")
+        dup.size = len(ev_bytes)
+        tf.addfile(dup, io.BytesIO(ev_bytes))
+    # Rejected WITHOUT sidecars
+    with pytest.raises(ValueError, match="duplicate"):
+        analyze_session(bad_tar)
+    # Rejected IDENTICALLY WITH both sidecars present!
+    (arc_dir / "sess-tar-lim.workspace.yaml").write_text("id: sess-tar-lim\n", encoding="utf-8")
+    (arc_dir / "sess-tar-lim.origin.json").write_text('{"machine": "host-lim"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate"):
+        analyze_session(bad_tar)
+
+    # 2. Oversized checkpoint + normal checkpoint + real event in BOTH head and predecessor:
+    #    replay MUST filter every checkpoint and yield only real original events!
+    evs = _sample_events("sess-big-cp")
+    seg1_text = json.dumps(evs[0]) + "\n"
+    big_cp_prev = json.dumps(
+        {"type": "tool.execution_complete", "checkpoint": True, "data": {"blob": "x" * 300}}
+    )
+    norm_cp_prev = json.dumps({"type": "session.model_change", "checkpoint": True, "data": {}})
+    seg2_text = (
+        json.dumps({"type": "session.journal_link", "data": {"previousFile": "events.1.jsonl"}})
+        + "\n"
+        + big_cp_prev
+        + "\n"
+        + norm_cp_prev
+        + "\n"
+        + json.dumps(evs[1])
+        + "\n"
+    )
+    big_cp_head = json.dumps(
+        {"type": "tool.execution_complete", "checkpoint": True, "data": {"blob": "y" * 300}}
+    )
+    norm_cp_head = json.dumps({"type": "session.model_change", "checkpoint": True, "data": {}})
+    head_text = (
+        json.dumps({"type": "session.journal_link", "data": {"previousFile": "events.2.jsonl"}})
+        + "\n"
+        + big_cp_head
+        + "\n"
+        + norm_cp_head
+        + "\n"
+        + json.dumps(evs[2])
+        + "\n"
+    )
+    seg_map = {
+        "events.jsonl": head_text,
+        "events.2.jsonl": seg2_text,
+        "events.1.jsonl": seg1_text,
+    }
+
+    @contextmanager
+    def _open_mem(name: str) -> Iterator[Any]:
+        body = seg_map.get(name)
+        yield io.StringIO(body) if body is not None else None
+
+    sink: list[Any] = []
+    replayed = [
+        json.loads(line)
+        for line in iter_history_lines_with_status(_open_mem, sink, max_line_chars=128)
+        if line.strip()
+    ]
+    assert [e["type"] for e in replayed] == [
+        "session.start",
+        "user.message",
+        "assistant.turn_start",
+    ]
+    assert all(e.get("checkpoint") is not True for e in replayed)
+    assert sink and sink[0].complete is True
+
+    # 3. Single-pass corpus_audit: 1 ZIP CD scan per ZIP, 1 TAR decode per rotated TAR!
+    corpus_sp = tmp_path / "corpus_sp"
+    sp_arc = corpus_sp / "host-sp" / "archived"
+    sp_arc.mkdir(parents=True)
+    _make_wrapped_zip(
+        sp_arc / "sess-sp-zip.zip",
+        "sess-sp-zip",
+        {"events.jsonl": head_text.encode(), "events.1.jsonl": seg1_text.encode(),
+         "events.2.jsonl": seg2_text.encode()},
+    )
+    _make_wrapped_targz(
+        sp_arc / "sess-sp-tar.tar.gz",
+        "sess-sp-tar",
+        {"events.jsonl": head_text.encode(), "events.1.jsonl": seg1_text.encode(),
+         "events.2.jsonl": seg2_text.encode()},
+    )
+
+    zip_scans = 0
+    tar_scans = 0
+    orig_zm = session_codecs._zip_members
+    targz_codec = sessions.get_codec("targz")
+    orig_ts = targz_codec._scan_members  # type: ignore[attr-defined]
+
+    def _cnt_zm(*args: Any, **kwargs: Any) -> Any:
+        nonlocal zip_scans
+        zip_scans += 1
+        return orig_zm(*args, **kwargs)
+
+    def _cnt_ts(*args: Any, **kwargs: Any) -> Any:
+        nonlocal tar_scans
+        tar_scans += 1
+        return orig_ts(*args, **kwargs)
+
+    monkeypatch.setattr(analytics_io, "_zip_members", _cnt_zm)
+    monkeypatch.setattr(session_codecs, "_zip_members", _cnt_zm)
+    monkeypatch.setattr(targz_codec, "_scan_members", _cnt_ts)
+
+    sp_res = audit_corpus(corpus_sp, source_filter="host-sp")
+    assert sp_res["errors"] == []
+    assert zip_scans == 1
+    assert tar_scans == 1

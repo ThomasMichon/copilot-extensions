@@ -149,6 +149,65 @@ def _make_bounded_tarinfo() -> type[tarfile.TarInfo]:
     return BoundedTarInfo
 
 
+@contextmanager
+def _open_bounded_tar(archive: Path) -> Iterator[tarfile.TarFile]:
+    bounded_tarinfo = _make_bounded_tarinfo()
+    with _open_stable_archive(archive) as raw:
+        if os.fstat(raw.fileno()).st_size > MAX_ARCHIVE_INPUT_BYTES:
+            raise ValueError("session archive exceeds its compressed-input byte budget")
+        with (
+            _LimitedTarInput(raw.fileno()) as limited,
+            gzip.GzipFile(fileobj=limited, mode="rb") as decoded,
+            tarfile.open(
+                fileobj=cast(IO[bytes], _LimitedTarDecoded(decoded)),
+                mode="r|",
+                tarinfo=bounded_tarinfo,
+            ) as tar,
+        ):
+            yield tar
+
+
+def _validate_tar_entry(
+    info: tarfile.TarInfo, names: set[str], total: int
+) -> str | None:
+    """Validate one TAR header; return canonical name for regular files or ``None`` for dirs."""
+    name = _validate_member_name(info.name)
+    key = name.casefold() if _CASE_INSENSITIVE else name
+    if not name or key in names:
+        raise ValueError(f"duplicate or empty session archive member: {info.name!r}")
+    names.add(key)
+    if name != info.name:
+        raise ValueError(f"noncanonical session archive member: {info.name!r}")
+    if info.isdir():
+        if info.size:
+            raise ValueError(f"nonempty session tar directory: {info.name!r}")
+        return None
+    if not info.isfile():
+        raise ValueError(f"non-regular session archive member: {info.name!r}")
+    if info.size < 0 or info.size > MAX_ARCHIVE_MEMBER_BYTES:
+        raise ValueError("session archive member exceeds its byte budget")
+    if info.size > MAX_ARCHIVE_BYTES - total:
+        raise ValueError("session archive exceeds its total byte budget")
+    return name
+
+
+def _check_tar_trailer(tar: tarfile.TarFile) -> None:
+    stream = tar.fileobj
+    if stream is None:
+        raise ValueError("session tar stream closed before its trailer check")
+    container_bytes = stream.tell()
+    if container_bytes > MAX_TAR_CONTAINER_BYTES:
+        raise ValueError("session tar exceeds its decoded-container byte budget")
+    while trailing := stream.read(
+        min(1024 * 1024, MAX_TAR_CONTAINER_BYTES - container_bytes + 1)
+    ):
+        container_bytes += len(trailing)
+        if container_bytes > MAX_TAR_CONTAINER_BYTES:
+            raise ValueError("session tar exceeds its decoded-container byte budget")
+        if any(trailing):
+            raise ValueError("nonzero trailing data in session tar")
+
+
 def _validate_read_limit(max_bytes: int) -> None:
     if type(max_bytes) is not int or max_bytes < 0:
         raise ValueError("member byte limit must be a nonnegative integer")
@@ -490,124 +549,63 @@ class TarGzCodec(Codec):
         )
         return list(digests), staged
 
-    def peek_first_member_name(self, archive: Path) -> str | None:
-        """Read only the first non-root TAR header under the codec's byte/header budgets."""
-        bounded_tarinfo = _make_bounded_tarinfo()
-        with _open_stable_archive(archive) as raw:
-            if os.fstat(raw.fileno()).st_size > MAX_ARCHIVE_INPUT_BYTES:
-                raise ValueError("session archive exceeds its compressed-input byte budget")
-            with (
-                _LimitedTarInput(raw.fileno()) as limited,
-                gzip.GzipFile(fileobj=limited, mode="rb") as decoded,
-                tarfile.open(
-                    fileobj=cast(IO[bytes], _LimitedTarDecoded(decoded)),
-                    mode="r|",
-                    tarinfo=bounded_tarinfo,
-                ) as tar,
-            ):
-                for info in tar:
-                    cleaned = info.name.replace("\\", "/").lstrip("./")
-                    if cleaned or not info.isdir():
-                        return info.name
-                return None
-
     def _scan_members(
         self, archive: Path, *, wanted: Callable[[str], bool] | None = None,
         max_bytes: int = 0,
         stage_dir: Path | None = None,
         stage_mapper: Callable[[str], str | None] | None = None,
         staged: dict[str, Path] | None = None,
+        digest_all: bool = False,
     ) -> tuple[dict[str, ArchiveMemberDigest], dict[str, bytes]]:
         result: dict[str, ArchiveMemberDigest] = {}
         names: set[str] = set()
         selected: dict[str, bytes] = {}
         selected_total = 0
         total = 0
-        bounded_tarinfo = _make_bounded_tarinfo()
 
-        with _open_stable_archive(archive) as raw:
-            if os.fstat(raw.fileno()).st_size > MAX_ARCHIVE_INPUT_BYTES:
-                raise ValueError("session archive exceeds its compressed-input byte budget")
-            with (
-                _LimitedTarInput(raw.fileno()) as limited,
-                gzip.GzipFile(fileobj=limited, mode="rb") as decoded,
-                tarfile.open(
-                    fileobj=cast(IO[bytes], _LimitedTarDecoded(decoded)),
-                    mode="r|",
-                    tarinfo=bounded_tarinfo,
-                ) as tar,
-            ):
-                for info in tar:
-                    name = _validate_member_name(info.name)
-                    key = name.casefold() if _CASE_INSENSITIVE else name
-                    if not name or key in names:
-                        raise ValueError(
-                            f"duplicate or empty session archive member: {info.name!r}"
+        with _open_bounded_tar(archive) as tar:
+            for info in tar:
+                name = _validate_tar_entry(info, names, total)
+                if name is None:
+                    continue
+                keep = wanted is not None and wanted(name)
+                mapped_rel = stage_mapper(name) if stage_mapper is not None else None
+                if mapped_rel is not None:
+                    mapped_rel = _validate_member_name(mapped_rel)
+                want_any = keep or mapped_rel is not None
+                if want_any and info.size > max_bytes - selected_total:
+                    raise ValueError("session archive member exceeds its requested byte limit")
+                source = tar.extractfile(info)
+                if source is None:
+                    raise ValueError(f"missing session archive member: {info.name!r}")
+                if mapped_rel is not None and stage_dir is not None:
+                    out_path = stage_dir / mapped_rel
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    with source, out_path.open("xb") as out_fh:
+                        result[name] = _copy_and_digest(
+                            source, out_fh, info.size, digest=digest_all,
                         )
-                    names.add(key)
-                    if name != info.name:
-                        raise ValueError(f"noncanonical session archive member: {info.name!r}")
-                    if info.isdir():
-                        if info.size:
-                            raise ValueError(f"nonempty session tar directory: {info.name!r}")
-                        continue
-                    if not info.isfile():
-                        raise ValueError(f"non-regular session archive member: {info.name!r}")
-                    if info.size < 0 or info.size > MAX_ARCHIVE_MEMBER_BYTES:
-                        raise ValueError("session archive member exceeds its byte budget")
-                    if info.size > MAX_ARCHIVE_BYTES - total:
-                        raise ValueError("session archive exceeds its total byte budget")
-                    keep = wanted is not None and wanted(name)
-                    mapped_rel = stage_mapper(name) if stage_mapper is not None else None
-                    if mapped_rel is not None:
-                        mapped_rel = _validate_member_name(mapped_rel)
-                    want_any = keep or mapped_rel is not None
-                    if want_any and info.size > max_bytes - selected_total:
-                        raise ValueError("session archive member exceeds its requested byte limit")
-                    source = tar.extractfile(info)
-                    if source is None:
-                        raise ValueError(f"missing session archive member: {info.name!r}")
-                    if mapped_rel is not None and stage_dir is not None:
-                        out_path = stage_dir / mapped_rel
-                        out_path.parent.mkdir(parents=True, exist_ok=True)
-                        with source, out_path.open("xb") as out_fh:
-                            result[name] = _copy_and_digest(
-                                source, out_fh, info.size, digest=False,
-                            )
-                        selected_total += result[name].size
-                        if staged is not None:
-                            staged[name] = out_path
-                    else:
-                        destination = io.BytesIO() if keep else None
-                        # Bounded member reads only need the selected members' bytes;
-                        # draining the rest without hashing avoids SHA-256 cost
-                        # proportional to total archive content.
-                        with source:
-                            result[name] = _copy_and_digest(
-                                source, destination, info.size,
-                                digest=(wanted is None and stage_mapper is None) or keep,
-                            )
-                        if destination is not None:
-                            selected[name] = destination.getvalue()
-                            selected_total += len(selected[name])
-                            destination.close()
-                    if result[name].size != info.size:
-                        raise ValueError(f"truncated session archive member: {info.name!r}")
-                    total += result[name].size
-                stream = tar.fileobj
-                if stream is None:
-                    raise ValueError("session tar stream closed before its trailer check")
-                container_bytes = stream.tell()
-                if container_bytes > MAX_TAR_CONTAINER_BYTES:
-                    raise ValueError("session tar exceeds its decoded-container byte budget")
-                while trailing := stream.read(
-                    min(1024 * 1024, MAX_TAR_CONTAINER_BYTES - container_bytes + 1)
-                ):
-                    container_bytes += len(trailing)
-                    if container_bytes > MAX_TAR_CONTAINER_BYTES:
-                        raise ValueError("session tar exceeds its decoded-container byte budget")
-                    if any(trailing):
-                        raise ValueError("nonzero trailing data in session tar")
+                    selected_total += result[name].size
+                    if staged is not None:
+                        staged[name] = out_path
+                else:
+                    destination = io.BytesIO() if keep else None
+                    # Bounded member reads only need the selected members' bytes;
+                    # draining the rest without hashing avoids SHA-256 cost
+                    # proportional to total archive content.
+                    with source:
+                        result[name] = _copy_and_digest(
+                            source, destination, info.size,
+                            digest=digest_all or (wanted is None and stage_mapper is None) or keep,
+                        )
+                    if destination is not None:
+                        selected[name] = destination.getvalue()
+                        selected_total += len(selected[name])
+                        destination.close()
+                if result[name].size != info.size:
+                    raise ValueError(f"truncated session archive member: {info.name!r}")
+                total += result[name].size
+            _check_tar_trailer(tar)
         return result, selected
 
 
