@@ -349,17 +349,18 @@ def _plugin_manifest(root, marketplace, plugin, name, data):
     return path
 
 
-def test_ensure_pivots_restores_missing_manifest(tmp_path):
+def test_ensure_pivots_restores_missing_manifest(tmp_path, monkeypatch):
     src_root = tmp_path / "installed-plugins"
     dest = tmp_path / "pivots"
     manifest = {"label": "Tasks", "list": ["agent-dispatch", "inbox"]}
     _plugin_manifest(src_root, "copilot-extensions", "agent-dispatch", "agent-dispatch", manifest)
+    monkeypatch.setenv(pivots.PLUGINS_ROOT_ENV, str(src_root))
 
     restored = pivots.ensure_pivots(base=dest, plugins_root=src_root)
 
     assert restored == ["agent-dispatch.json"]
     assert (dest / "agent-dispatch.json").is_file()
-    # And the restored manifest is now discoverable as a real pivot.
+    # And the restored registration bridge is discoverable as a real pivot.
     [p] = pivots.discover_pivots(dest)
     assert p.label == "Tasks"
 
@@ -409,7 +410,7 @@ def test_ensure_pivots_is_idempotent(tmp_path):
     assert pivots.ensure_pivots(base=dest, plugins_root=src_root) == []
 
 
-def test_ensure_pivots_restores_multiple_plugins(tmp_path):
+def test_ensure_pivots_restores_multiple_plugins(tmp_path, monkeypatch):
     src_root = tmp_path / "installed-plugins"
     dest = tmp_path / "pivots"
     _plugin_manifest(
@@ -420,6 +421,7 @@ def test_ensure_pivots_restores_multiple_plugins(tmp_path):
         src_root, "copilot-extensions", "agent-bridge", "bridges",
         {"label": "Bridges", "list": ["agent-bridge", "list"]},
     )
+    monkeypatch.setenv(pivots.PLUGINS_ROOT_ENV, str(src_root))
 
     restored = pivots.ensure_pivots(base=dest, plugins_root=src_root)
 

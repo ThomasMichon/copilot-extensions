@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
 
 import pytest
 from dropin_registry import EntryDecision, ScanAuthority, ScanSnapshot
@@ -74,17 +73,15 @@ def test_materialize_publishes_a_pointer_not_baked_content(tmp_path):
     assert [pivot.label for pivot in report.pivots] == ["Sample"]
     payload = json.loads(entry.read_text(encoding="utf-8"))
     assert payload == {
-        "schema_version": pivot_manifest.MANAGED_SCHEMA_VERSION,
         "plugin": source,
-        "plugin_root": str(root.resolve()),
         "template": "sample.json",
     }
 
 
 def test_template_content_edit_needs_no_pointer_rewrite(tmp_path):
     """An ordinary template edit (no root/version change) resolves fresh at
-    read time and never touches the on-disk pointer -- no duplicate file, no
-    findings, byte-identical pointer across scans."""
+    read time and never touches the on-disk registration bridge -- no
+    duplicate file, no findings, byte-identical bridge across scans."""
     source = "sample@example-marketplace"
     root = tmp_path / "plugin"
     _command(root)
@@ -106,13 +103,13 @@ def test_template_content_edit_needs_no_pointer_rewrite(tmp_path):
     assert [pivot.label for pivot in updated.pivots] == ["Updated"]
     assert not updated.findings
     assert sorted(p.name for p in registry.glob("*.json")) == ["sample.json"]
-    assert entry.read_text(encoding="utf-8") == before  # pointer itself unchanged
+    assert entry.read_text(encoding="utf-8") == before  # bridge itself unchanged
 
 
-def test_plugin_root_change_refreshes_the_same_pointer_in_place(tmp_path):
-    """A reinstall/version bump (new root) is the one case that DOES need a
-    rewrite -- and it overwrites the same canonical file rather than forking
-    a fingerprinted duplicate."""
+def test_plugin_root_change_needs_no_bridge_rewrite(tmp_path):
+    """A reinstall, version bump, or footprint move resolves the new live root
+    dynamically through plugin_activation without rewriting the single
+    registration bridge or forking a hashed duplicate."""
     source = "sample@example-marketplace"
     old_root = tmp_path / "plugin-v1"
     new_root = tmp_path / "plugin-v2"
@@ -125,17 +122,65 @@ def test_plugin_root_change_refreshes_the_same_pointer_in_place(tmp_path):
     pivots.scan_pivot_registry(
         registry, activation_report=_active_report(source, old_root)
     )
+    entry = registry / "sample.json"
+    before = entry.read_text(encoding="utf-8")
+
     second = pivots.scan_pivot_registry(
         registry, activation_report=_active_report(source, new_root)
     )
 
     assert sorted(p.name for p in registry.glob("*.json")) == ["sample.json"]
     assert [pivot.label for pivot in second.pivots] == ["V2"]
-    payload = json.loads((registry / "sample.json").read_text(encoding="utf-8"))
-    assert Path(payload["plugin_root"]) == new_root.resolve()
+    assert entry.read_text(encoding="utf-8") == before
+    assert json.loads(entry.read_text(encoding="utf-8")) == {
+        "plugin": source,
+        "template": "sample.json",
+    }
 
 
-def test_tampered_plugin_root_is_identity_mismatch(tmp_path):
+def test_hashed_legacy_manifest_is_inactive_prunable_and_never_shadows_bridge(tmp_path):
+    """Hash-suffixed filenames (e.g. ``sample.95a04d7c2907.json``) are retired:
+    marked inactive/prunable and never allowed to shadow ``sample.json``."""
+    source = "sample@example-marketplace"
+    root = tmp_path / "plugin"
+    command = _command(root)
+    _template(root, label="Canonical")
+    registry = tmp_path / "pivots"
+    registry.mkdir()
+    hashed = registry / "sample.95a04d7c2907.json"
+    hashed.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "plugin": source,
+                "plugin_root": str(root.resolve()),
+                "template": "sample.json",
+                "label": "StaleHashed",
+                "list": [str(command.resolve()), "list"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    report = pivots.scan_pivot_registry(
+        registry, activation_report=_active_report(source, root)
+    )
+
+    assert [pivot.label for pivot in report.pivots] == ["Canonical"]
+    assert [item.entry.name for item in report.contributions] == ["sample.json"]
+    assert any(
+        finding.entry == str(hashed)
+        and finding.status == "inactive"
+        and finding.reason == "identity-mismatch"
+        for finding in report.findings
+    )
+    pruned = pivots.prune_stale_entries(report, base=registry, apply=True)
+    assert any(item["entry"] == str(hashed) and item["removed"] is True for item in pruned)
+    assert not hashed.exists()
+    assert (registry / "sample.json").exists()
+
+
+def test_tampered_bridge_and_legacy_v3_plugin_root_are_rejected(tmp_path):
     source = "sample@example-marketplace"
     root = tmp_path / "plugin"
     _command(root)
@@ -152,9 +197,27 @@ def test_tampered_plugin_root_is_identity_mismatch(tmp_path):
     tampered = pivots.scan_pivot_registry(
         registry, materialize=False, activation_report=activation
     )
-
     assert tampered.active_entries == {}
-    assert tampered.findings[0].reason == "identity-mismatch"
+    assert tampered.findings[0].reason == "invalid-entry"
+
+    # A legacy v3 pointer with a stale/tampered plugin_root still fails with
+    # identity-mismatch until migrated in place.
+    entry.write_text(
+        json.dumps(
+            {
+                "schema_version": pivot_manifest.MANAGED_SCHEMA_VERSION,
+                "plugin": source,
+                "plugin_root": str(tmp_path / "somewhere-else"),
+                "template": "sample.json",
+            }
+        ),
+        encoding="utf-8",
+    )
+    tampered_v3 = pivots.scan_pivot_registry(
+        registry, materialize=False, activation_report=activation
+    )
+    assert tampered_v3.active_entries == {}
+    assert tampered_v3.findings[0].reason == "identity-mismatch"
 
 
 def test_symlinked_template_is_target_unusable(tmp_path):

@@ -107,14 +107,11 @@ def test_active_plugin_materializes_attributed_absolute_command(tmp_path):
     assert [pivot.label for pivot in report.pivots] == ["Sample"]
     assert report.contributions[0].entry_class == "managed-plugin"
     payload = json.loads(entry.read_text(encoding="utf-8"))
-    # The persisted file is a small attributed pointer -- no baked `list`/
-    # `actions`; commands are resolved fresh from the live template on every
-    # scan (see report.pivots above, which already reflects the resolved
-    # absolute command).
+    # The persisted file is a single unversioned registration bridge -- no
+    # schema_version, no mutable plugin_root, no baked list/actions. Commands
+    # and live roots are always resolved fresh on every scan.
     assert payload == {
-        "schema_version": pivot_manifest.MANAGED_SCHEMA_VERSION,
         "plugin": source,
-        "plugin_root": str(root.resolve()),
         "template": "sample.json",
     }
 
@@ -200,9 +197,12 @@ def test_same_named_pivot_prefers_first_live_root(tmp_path, equivalent):
     assert [pivot.label for pivot in report.pivots] == [
         "Same" if equivalent else "Local"
     ]
+    assert Path(report.pivots[0].list_cmd[0]).resolve().is_relative_to(local.resolve())
     payload = json.loads((registry / "shared.json").read_text(encoding="utf-8"))
-    assert Path(payload["plugin_root"]) == local.resolve()
-    assert payload["template"] == "shared.json"
+    assert payload == {
+        "plugin": source,
+        "template": "shared.json",
+    }
 
 
 def test_same_named_pivot_from_different_plugins_is_rejected(tmp_path):
@@ -314,11 +314,74 @@ def test_materializer_refreshes_append_only_without_overwriting(tmp_path):
     assert [pivot.label for pivot in report.pivots] == ["Updated"]
     assert not report.findings
     assert json.loads(stray.read_text(encoding="utf-8")) == {
-        "schema_version": pivot_manifest.MANAGED_SCHEMA_VERSION,
         "plugin": source,
-        "plugin_root": str(root.resolve()),
         "template": "sample.json",
     }
+
+
+def test_hashed_legacy_manifest_is_inactive_and_never_shadows_bridge(tmp_path):
+    """Hash-suffixed filenames (e.g. ``sample.95a04d7c2907.json``) are retired:
+    marked inactive (identity-mismatch) and never allowed to shadow the single
+    canonical ``sample.json`` registration bridge."""
+    source = "sample@example-marketplace"
+    root = tmp_path / "plugin"
+    command = _command(root)
+    _template(root, label="Canonical")
+    registry = tmp_path / "pivots"
+    registry.mkdir()
+    hashed = registry / "sample.95a04d7c2907.json"
+    hashed.write_text(
+        json.dumps(
+            {
+                "schema_version": 2,
+                "plugin": source,
+                "plugin_root": str(root.resolve()),
+                "template": "sample.json",
+                "label": "StaleHashed",
+                "list": [str(command.resolve()), "list"],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    report = pivots.scan_pivot_registry(
+        registry, activation_report=_active_report(source, root)
+    )
+
+    assert [pivot.label for pivot in report.pivots] == ["Canonical"]
+    assert [item.entry.name for item in report.contributions] == ["sample.json"]
+    assert any(
+        finding.entry == str(hashed)
+        and finding.status == "inactive"
+        and finding.reason == "identity-mismatch"
+        for finding in report.findings
+    )
+
+
+def test_registration_bridge_is_unchanged_across_plugin_root_moves(tmp_path):
+    """A plugin root or version move resolves dynamically through
+    plugin_activation without rewriting the single registration bridge."""
+    source = "sample@example-marketplace"
+    old_root = tmp_path / "plugin-v1"
+    new_root = tmp_path / "plugin-v2"
+    _command(old_root)
+    _template(old_root, label="V1")
+    _command(new_root)
+    _template(new_root, label="V2")
+    registry = tmp_path / "pivots"
+
+    pivots.scan_pivot_registry(
+        registry, activation_report=_active_report(source, old_root)
+    )
+    entry = registry / "sample.json"
+    before = entry.read_text(encoding="utf-8")
+
+    second = pivots.scan_pivot_registry(
+        registry, activation_report=_active_report(source, new_root)
+    )
+    assert [pivot.label for pivot in second.pivots] == ["V2"]
+    assert entry.read_text(encoding="utf-8") == before
+    assert sorted(p.name for p in registry.glob("*.json")) == ["sample.json"]
 
 
 def test_operator_identity_wins_over_append_only_managed_sibling(tmp_path):
@@ -434,6 +497,25 @@ def test_missing_command_and_root_mismatch_are_inactive(tmp_path):
     payload = json.loads(active_entry.read_text(encoding="utf-8"))
     payload["plugin_root"] = str(tmp_path / "other")
     active_entry.write_text(json.dumps(payload), encoding="utf-8")
+    tampered = pivots.scan_pivot_registry(
+        registry,
+        materialize=False,
+        activation_report=_active_report(source, root),
+    )
+    assert tampered.active_entries == {}
+    assert tampered.findings[0].reason == "invalid-entry"
+
+    active_entry.write_text(
+        json.dumps(
+            {
+                "schema_version": pivot_manifest.MANAGED_SCHEMA_VERSION,
+                "plugin": source,
+                "plugin_root": str(tmp_path / "other"),
+                "template": "sample.json",
+            }
+        ),
+        encoding="utf-8",
+    )
     mismatch = pivots.scan_pivot_registry(
         registry,
         materialize=False,
@@ -534,7 +616,21 @@ def test_tampered_pointer_template_name_is_missing_target(tmp_path):
         activation_report=_active_report(source, root),
     )
     assert tampered.active_entries == {}
-    assert tampered.findings[0].reason == "missing-target"
+    assert tampered.findings[0].reason == "identity-mismatch"
+
+    missing = registry / "does-not-exist.json"
+    missing.write_text(
+        json.dumps({"plugin": source, "template": "does-not-exist.json"}),
+        encoding="utf-8",
+    )
+    entry.unlink()
+    missing_report = pivots.scan_pivot_registry(
+        registry,
+        materialize=False,
+        activation_report=_active_report(source, root),
+    )
+    assert missing_report.active_entries == {}
+    assert missing_report.findings[0].reason == "missing-target"
 
 
 def test_managed_relative_command_cannot_escape_plugin_root(tmp_path):

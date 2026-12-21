@@ -34,27 +34,21 @@ PIVOTS_DIR_ENV = "AGENT_WORKTREES_PIVOTS_DIR"
 PLUGINS_ROOT_ENV = "AGENT_WORKTREES_PLUGINS_DIR"
 
 REGISTRY_NAME = "pivots"
-#: v3 is the attributed-**pointer** shape ({schema_version, plugin,
-#: plugin_root, template} only -- no baked content). v2 was the superseded
-#: fully-baked-manifest shape (absolute commands written into the shared
-#: runtime file itself, re-diffed byte-for-byte on every scan); it is still
-#: recognized read-only as a migrating "unknown-legacy" entry (see
-#: ``classify`` below) so pre-existing v2 files decay gracefully instead of
-#: breaking outright.
+#: Single stable, unversioned registration bridge ({plugin, template} only --
+#: no schema_version, no mutable plugin_root, no baked content, no hashed
+#: filenames). The live plugin root is always resolved through
+#: ``plugin_activation`` on every scan, so the bridge file never needs changing
+#: across plugin updates, version bumps, or footprint moves.
+_MANAGED_BRIDGE_KEYS = frozenset({"plugin", "template"})
+#: Legacy v3 attributed-pointer shape ({schema_version, plugin, plugin_root,
+#: template}), still accepted read-only and migrated in place to the unversioned
+#: registration bridge above. Legacy v2 (fully-baked) entries at their canonical
+#: filename remain read-only advisory and migrate in place; hash-suffixed
+#: filenames (<name>.<hash>.json) are retired as inactive/prunable.
 MANAGED_SCHEMA_VERSION = 3
-#: Exact key set for a valid v3 managed pointer (mirrors
-#: ``agent_worktrees.config_dropins``'s ``_POINTER_KEYS``, with ``template``
-#: -- a bare filename resolved under ``plugin_root/pivots/`` -- standing in
-#: for that registry's absolute ``target``).
 _MANAGED_POINTER_KEYS = frozenset(
     {"schema_version", "plugin", "plugin_root", "template"}
 )
-#: Schema versions this materializer may safely overwrite when refreshing a
-#: prior artifact: the current pointer shape, plus the one superseded shape
-#: (v2, the fully-baked manifest) still migrated read-only in ``classify``
-#: below. Deliberately NOT "any int" -- a hypothetical future schema (written
-#: by a newer agent-worktrees) must never be silently downgraded by an older
-#: materializer that doesn't understand it yet.
 _MIGRATABLE_SCHEMA_VERSIONS = frozenset({2, MANAGED_SCHEMA_VERSION})
 _PLUGIN_SOURCE_RE = re.compile(r"^[^@/\\\s]+@[^@/\\\s]+$")
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
@@ -830,8 +824,39 @@ def _resolve_compat_document(
     to resolve on disk. A non-pointer document (an operator manifest, or a
     superseded fully-baked one) passes through unchanged.
     """
-    if not isinstance(data, dict) or set(data) != _MANAGED_POINTER_KEYS:
-        return data if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return None
+    if set(data) == _MANAGED_BRIDGE_KEYS:
+        source = data.get("plugin")
+        template_name = data.get("template")
+        if (
+            not isinstance(source, str)
+            or not _PLUGIN_SOURCE_RE.fullmatch(source)
+            or not isinstance(template_name, str)
+            or Path(template_name).name != template_name
+            or not template_name.endswith(".json")
+            or path.name != template_name
+        ):
+            return None
+        env_root = os.environ.get(PLUGINS_ROOT_ENV)
+        if env_root:
+            plugin_name, marketplace = source.split("@", 1)
+            roots = (Path(env_root) / marketplace / plugin_name,)
+        else:
+            from plugin_activation import resolve_active_plugins
+
+            active = resolve_active_plugins().active.get(source)
+            roots = tuple(s.root for s in active.live_roots) if active else ()
+        for root in roots:
+            try:
+                template = _read_json(root / "pivots" / template_name)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if isinstance(template, dict):
+                return template
+        return None
+    if set(data) != _MANAGED_POINTER_KEYS:
+        return data
     raw_root = data.get("plugin_root")
     template_name = data.get("template")
     if (

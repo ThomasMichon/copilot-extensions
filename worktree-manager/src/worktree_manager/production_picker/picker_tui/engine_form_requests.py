@@ -28,12 +28,18 @@ class RetainedResponsesMenu(TaskMenuScreen):
 
 def current_request_registrations():
     from . import pivots
+    from .task_category_filter import combine_task_categories
 
     report = pivots.scan_pivot_registry(materialize=False, previous={})
-    return [
+    attributed = [
         contribution.pivot for contribution in report.contributions
         if contribution.owner and contribution.pivot is not None
     ]
+    combined = combine_task_categories([
+        {"label": reg.label, "kind": "registered", "pivot": reg}
+        for reg in attributed
+    ])
+    return [item["pivot"] for item in combined if item.get("pivot") is not None]
 
 
 def current_request_action(contract):

@@ -159,6 +159,11 @@ def scan_pivot_registry(
                 advisory=True,
             )
         if schema is None:
+            if "plugin" in data or "template" in data:
+                entry_classes[str(entry)] = "managed-plugin"
+                return _classify_managed(
+                    entry, data, activation=activation, bridge=True
+                )
             entry_classes[str(entry)] = "operator"
             return _classify_unattributed(
                 entry,

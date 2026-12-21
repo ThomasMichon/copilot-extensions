@@ -158,6 +158,51 @@ def test_recovery_rescans_current_attributed_template_and_refuses_removed_or_man
     assert requests.current_request_registrations() == []
 
 
+def test_combined_dispatch_tasks_pivot_matches_current_request_action(tmp_path, monkeypatch):
+    """Tasks pivots combined via combine_task_categories (--category all
+    --limit-per-category) match current_request_action and resolve_request."""
+    from test_pivot_registry import _active_report, _command
+    from worktree_manager.production_picker.picker_tui import pivot_registry_scan
+    from worktree_manager.production_picker.picker_tui.task_category_filter import (
+        combine_task_categories,
+    )
+
+    root, registry = tmp_path / "agent-dispatch", tmp_path / "pivots"
+    _command(root, "agent-dispatch")
+    _command(root, "agent-dispatch-board")
+    (root / "pivots").mkdir(parents=True)
+    for filename, category, label in (
+        ("agent-dispatch.json", "work", "Tasks"),
+        ("agent-dispatch-maintenance.json", "maintenance", "Maintenance tasks"),
+    ):
+        raw = manifest()
+        raw["label"] = label
+        raw["list"] = ["agent-dispatch-board", "--machine", "{machine}", "--category", category]
+        raw["actions"][0]["run"] = ["agent-dispatch", "submit", "{json.prepared_request}"]
+        raw["actions"][0]["request"]["prepare"][0] = "agent-dispatch"
+        raw["actions"][0]["request"]["receipt"][0] = "agent-dispatch"
+        (root / "pivots" / filename).write_text(json.dumps(raw), encoding="utf-8")
+
+    activation = _active_report("agent-dispatch@copilot-extensions", root)
+    monkeypatch.setenv("AGENT_WORKTREES_PIVOTS_DIR", str(registry))
+    monkeypatch.setattr(pivot_registry_scan, "resolve_active_plugins", lambda: activation)
+
+    report = pivots.scan_pivot_registry(registry, activation_report=activation)
+    combined = combine_task_categories([
+        {"label": p.label, "kind": "registered", "pivot": p}
+        for p in report.pivots
+    ])
+    assert len(combined) == 1
+    reg = combined[0]["pivot"]
+    assert "--limit-per-category" in reg.list_cmd
+    action = form_action(reg)
+    contract = request_contract(reg, action)
+    matched_reg, matched_action = requests.current_request_action(contract)
+    assert matched_reg == reg and matched_action == action
+    record = original(reg)
+    assert resolve_request(record, requests.current_request_registrations())[0] == reg
+
+
 @pytest.mark.parametrize("uncertainty", ["registry", "entry", "template", "activation"])
 def test_indeterminate_reads_never_reuse_display_cache_as_execution_authority(
     tmp_path, monkeypatch, uncertainty,
