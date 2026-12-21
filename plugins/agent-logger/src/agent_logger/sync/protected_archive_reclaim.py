@@ -11,8 +11,10 @@ from __future__ import annotations
 import ctypes
 import errno
 import os
+import signal
 import stat
 import sys
+import threading
 from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
@@ -95,6 +97,18 @@ def _restore_quarantine(
             pass
 
 
+def _demote_to_hold(verified_path: Path, hold_path: Path) -> None:
+    """Demote ``verified.*`` back to ``hold.*`` without restoring to ``session-state/``."""
+    if os.path.lexists(_fs._windows_extended_path(verified_path)):
+        try:
+            os.rename(
+                _fs._windows_extended_path(verified_path),
+                _fs._windows_extended_path(hold_path),
+            )
+        except OSError:
+            pass
+
+
 def _demote_and_restore(
     verified_path: Path,
     hold_path: Path,
@@ -114,6 +128,90 @@ def _demote_and_restore(
         except OSError:
             target = verified_path
     _restore_quarantine(target, session_dir, required_members=required_members)
+
+
+def count_quarantined_reclaim_entries(dest: Path, budget: int) -> tuple[int, bool]:
+    """Count retained recovery trees under ``<dest>/.session-sync-reclaim/``."""
+    reclaim_root = dest / RECLAIM_QUARANTINE_DIR
+    if not os.path.lexists(_fs._windows_extended_path(reclaim_root)):
+        return 0, False
+    try:
+        real_root = existing_real_directory(reclaim_root)
+    except OSError:
+        return 1, False
+    if real_root is None:
+        return 1, False
+    count = 0
+    try:
+        with os.scandir(_fs._windows_extended_path(real_root)) as entries:
+            for entry in entries:
+                budget -= 1
+                if budget < 0:
+                    return count, True
+                name = entry.name
+                if name.startswith((_QUARANTINE_HOLD_PREFIX, _QUARANTINE_STAGED_PREFIX)):
+                    count += 1
+                elif name.startswith(_QUARANTINE_VERIFIED_PREFIX) and _has_any_essential_member(
+                    real_root / name
+                ):
+                    count += 1
+    except OSError:
+        return max(count, 1), False
+    return count, False
+
+
+def probe_exclusive_reclamation_supported(directory: Path) -> bool:
+    """Whether this platform/filesystem supports kernel-exclusive file reclamation.
+
+    - Windows: always ``True`` (``CreateFileW`` with ``dwShareMode=0``).
+    - Linux: ``True`` when on the main thread (so ``SIGIO`` lease-break
+      notifications can be handled safely) and ``F_SETLEASE(F_WRLCK)`` is
+      supported on *directory*'s filesystem.
+    - Other POSIX (e.g. macOS): ``False`` (archive-only idempotent path).
+    """
+    if os.name == "nt":
+        return True
+    if sys.platform != "linux":
+        return False
+    if threading.current_thread() is not threading.main_thread():
+        return False
+    import fcntl
+
+    f_setlease: int | None = getattr(fcntl, "F_SETLEASE", None)
+    f_wrlck: int | None = getattr(fcntl, "F_WRLCK", None)
+    sigio: int | None = getattr(signal, "SIGIO", None)
+    if f_setlease is None or f_wrlck is None or sigio is None:
+        return False
+    probe_dir = directory if directory.is_dir() else directory.parent
+    if not probe_dir.is_dir():
+        return False
+    probe_path = probe_dir / f".reclaim-lease-probe.{_fs.short_unique_id()}.tmp"
+    prev_handler = signal.getsignal(sigio)
+    try:
+        signal.signal(sigio, lambda _sig, _frame: None)
+    except (OSError, ValueError):
+        return False
+    fd = -1
+    try:
+        fd = os.open(probe_path, os.O_CREAT | os.O_EXCL | os.O_RDONLY, 0o600)
+        fcntl.fcntl(fd, f_setlease, f_wrlck)
+        return True
+    except OSError:
+        return False
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            probe_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            signal.signal(sigio, prev_handler)
+        except (OSError, ValueError):
+            pass
 
 
 def _has_any_essential_member(directory: Path) -> bool:
@@ -481,25 +579,53 @@ def _commit_staged_posix_with_leases(
     verified: SourceSnapshot,
     moved: list[str],
 ) -> tuple[bool, bool] | None:
-    """Kernel-exclusive commit via Linux ``F_SETLEASE(F_WRLCK)``.
+    """Kernel-exclusive commit via Linux ``F_SETLEASE(F_WRLCK)`` with ``SIGIO`` handling.
 
-    Returns ``None`` when the filesystem does not support leases so callers
-    can fall back safely; returns ``(False, True)`` immediately when an open
-    handle exists (``EAGAIN``) or any file mutated.
+    Installs a scoped ``SIGIO`` handler before taking any write lease so a
+    competing ``open()`` can never terminate the sync process; detects lease
+    revocation via both the signal flag and ``F_GETLEASE`` before unlinking.
+    Returns ``None`` when leases or signal handling are unavailable on this
+    thread/filesystem.
     """
     if sys.platform != "linux":
+        return None
+    if threading.current_thread() is not threading.main_thread():
         return None
     import fcntl
 
     f_setlease: int | None = getattr(fcntl, "F_SETLEASE", None)
     f_getlease: int | None = getattr(fcntl, "F_GETLEASE", None)
     f_wrlck: int | None = getattr(fcntl, "F_WRLCK", None)
-    if f_setlease is None or f_getlease is None or f_wrlck is None:
+    f_unlck: int | None = getattr(fcntl, "F_UNLCK", None)
+    sigio: int | None = getattr(signal, "SIGIO", None)
+    if (
+        f_setlease is None
+        or f_getlease is None
+        or f_wrlck is None
+        or f_unlck is None
+        or sigio is None
+    ):
+        return None
+
+    lease_broken = False
+
+    def _on_lease_break(_signum: int, _frame: object) -> None:
+        nonlocal lease_broken
+        lease_broken = True
+
+    prev_handler = signal.getsignal(sigio)
+    try:
+        signal.signal(sigio, _on_lease_break)
+    except (OSError, ValueError):
         return None
 
     fds: list[tuple[str, int]] = []
+    unlinked: list[str] = []
     try:
         for member in moved:
+            if lease_broken:
+                _restore_staged_essential_members(staged_root, verified_path, moved)
+                return False, True
             target = staged_root / member
             try:
                 fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
@@ -525,16 +651,37 @@ def _commit_staged_posix_with_leases(
                 _restore_staged_essential_members(staged_root, verified_path, moved)
                 return False, True
 
-        # All files hold exclusive kernel write leases (zero other open fds on
-        # any inode): unlink each while leases remain held.
-        for member, _fd in fds:
-            os.unlink(staged_root / member)
+        # Confirm every lease is still intact immediately before unlinking.
+        if lease_broken or any(fcntl.fcntl(fd, f_getlease) != f_wrlck for _m, fd in fds):
+            _restore_staged_essential_members(staged_root, verified_path, moved)
+            return False, True
+
+        for member, fd in fds:
+            if lease_broken or fcntl.fcntl(fd, f_getlease) != f_wrlck:
+                if not unlinked:
+                    _restore_staged_essential_members(staged_root, verified_path, moved)
+                return False, True
+            try:
+                os.unlink(staged_root / member)
+            except OSError:
+                if not unlinked:
+                    _restore_staged_essential_members(staged_root, verified_path, moved)
+                return False, True
+            unlinked.append(member)
     finally:
         for _member, fd in fds:
+            try:
+                fcntl.fcntl(fd, f_setlease, f_unlck)
+            except OSError:
+                pass
             try:
                 os.close(fd)
             except OSError:
                 pass
+        try:
+            signal.signal(sigio, prev_handler)
+        except (OSError, ValueError):
+            pass
     return _rmdir_empty_tree(staged_root), False
 
 
@@ -783,7 +930,10 @@ def reclaim_session_if_unchanged(
 
     if not _remove_nonessential_tree(verified_path):
         if _has_any_essential_member(verified_path):
-            _demote_and_restore(verified_path, hold_path, session_dir)
+            # Post-commit arrival: keep in recovery quarantine under hold.*
+            # rather than restoring a partial live directory that would shadow
+            # the complete archive during live-first readback.
+            _demote_to_hold(verified_path, hold_path)
         return False
     try:
         reclaim_root.rmdir()

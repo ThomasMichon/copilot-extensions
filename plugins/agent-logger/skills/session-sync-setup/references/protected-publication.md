@@ -66,7 +66,16 @@ sync:
   set): archives contain only verified projected (and, when enabled,
   redacted) essential members alongside uncompressed metadata sidecars, and
   any deferred/withheld essential member fails closed without reclaiming the
-  live copy. Combining `sync.redact_secrets: true` with `sync.session_files:
+  live copy. Exclusive live-copy reclamation uses OS-level writer exclusion
+  (`CreateFileW` with `dwShareMode=0` on Windows, `fcntl` `F_SETLEASE` write
+  leases with `SIGIO` handling on Linux); on platforms or filesystems where
+  exclusive writer exclusion is unavailable (such as macOS or non-lease FUSE
+  mounts), protected compaction runs an idempotent archive-only path and
+  retains live directories instead of deleting them without exclusion. If a
+  concurrent writer or interruption leaves a retained recovery tree under
+  `.session-sync-reclaim/` (`hold.*` or `staged.*`), `session-sync doctor`
+  warns so you can inspect and recover any newer events before removing that
+  quarantine directory. Combining `sync.redact_secrets: true` with `sync.session_files:
   all` still skips/refuses compaction because withheld binaries or databases
   would be lost on live-copy reclamation. With `redact_secrets` on,
   process-log publication and its reclamation are also skipped, because

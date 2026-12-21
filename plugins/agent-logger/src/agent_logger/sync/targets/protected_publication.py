@@ -271,16 +271,31 @@ def _protection_doctor_detail(
         if dest is None:
             return f"{detail}; nothing published for this machine yet"
         stale, truncated = _unprotected_destination_files(settings, dest)
+        from agent_logger.sync.protected_archive_reclaim import (
+            count_quarantined_reclaim_entries,
+        )
+
+        quarantined, q_truncated = count_quarantined_reclaim_entries(dest, _DOCTOR_SCAN_LIMIT)
     except (OSError, ValueError):
         return f"{detail}; warning: destination not inspected"
+    warnings: list[str] = []
     if stale:
         bound = "at least " if truncated else ""
-        return (
-            f"{detail}; warning: {bound}{stale} destination file(s) were not "
-            "produced under these settings and stay as previously published "
-            "(remove them manually if they must not be kept)"
+        warnings.append(
+            f"{bound}{stale} destination file(s) were not produced under these "
+            "settings and stay as previously published (remove them manually "
+            "if they must not be kept)"
         )
-    if truncated:
+    if quarantined:
+        q_bound = "at least " if q_truncated else ""
+        warnings.append(
+            f"{q_bound}{quarantined} session tree(s) retained in "
+            ".session-sync-reclaim/ after interrupted or conflicting "
+            "reclamation (inspect and recover any newer events before removing)"
+        )
+    if warnings:
+        return f"{detail}; warning: " + "; ".join(warnings)
+    if truncated or q_truncated:
         return (
             f"{detail}; warning: destination check stopped after "
             f"{_DOCTOR_SCAN_LIMIT} files"

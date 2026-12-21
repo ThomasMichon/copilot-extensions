@@ -1788,3 +1788,188 @@ def test_push_archives_checks_destination_sibling_compatibility_before_promoting
     assert (hub_archived / "sib-diverge.tar.gz").read_bytes() == incumbent_tar
     assert (hub_archived / "sib-diverge.workspace.yaml").read_bytes() == incumbent_ws
 
+
+def test_push_archives_recopies_same_size_sidecar_with_older_redacted_mtime(
+    tmp_path: Path,
+) -> None:
+    cfg, src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
+    settings = cfg.sync_protection
+    sess = _write_rotated_session(
+        src / "session-state", "older-sc", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    # Initial clean workspace.yaml (no secret -> mtime preserved).
+    (sess / "workspace.yaml").write_text(
+        f"id: older-sc\ncwd: C:/repo/gone\nupdated_at: {(NOW - timedelta(days=50)).isoformat()}\nsummary: AAAAAAAAAA\n",
+        encoding="utf-8",
+    )
+    protected_archive.archive_protected_session(
+        sess, cfg.compact_archive_root, codec="zip", protection=settings,
+    )
+    target = LocalTarget({"path": str(dest)})
+    target.protection = settings
+    assert target.push_archives(cfg.compact_archive_root, "box").ok
+    hub_ws = dest / "box" / "archived" / "older-sc.workspace.yaml"
+    assert "AAAAAAAAAA" in hub_ws.read_text(encoding="utf-8")
+
+    # Update workspace.yaml with a secret that redacts to the EXACT SAME byte size
+    # ("[REDACTED]" == 10 bytes == "AAAAAAAAAA"), and simulate the prior hub
+    # sidecar having a newer mtime (as when redaction stamps mtime 1s older).
+    (sess / "workspace.yaml").write_text(
+        f"id: older-sc\ncwd: C:/repo/gone\nupdated_at: {(NOW - timedelta(days=50)).isoformat()}\nsummary: {_aws()}\n",
+        encoding="utf-8",
+    )
+    protected_archive.archive_protected_session(
+        sess, cfg.compact_archive_root, codec="zip", protection=settings,
+    )
+    src_ws = cfg.compact_archive_root / "older-sc.workspace.yaml"
+    src_st = src_ws.stat()
+    os.utime(hub_ws, ns=(src_st.st_atime_ns, src_st.st_mtime_ns + 5_000_000_000))
+    assert src_ws.stat().st_size == hub_ws.stat().st_size
+    assert src_ws.stat().st_mtime_ns < hub_ws.stat().st_mtime_ns
+
+    res = target.push_archives(cfg.compact_archive_root, "box")
+    assert res.ok and res.file_count >= 2
+    assert MARKER in hub_ws.read_text(encoding="utf-8")
+
+
+def test_post_commit_arrival_stays_in_hold_quarantine_instead_of_shadowing_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_logger.sync import protected_archive_reclaim
+
+    cfg, _src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
+    hub_machine = dest / "box"
+    hub_state = hub_machine / "session-state"
+    hub_archived = hub_machine / "archived"
+    live = _write_rotated_session(
+        hub_state, "post-commit", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    protected_archive.archive_protected_session(
+        live, hub_archived, codec="zip", protection=cfg.sync_protection,
+    )
+
+    real_remove = protected_archive_reclaim._remove_nonessential_tree
+    arrived = False
+
+    def _arrive_after_commit(root: Path) -> bool:
+        nonlocal arrived
+        if not arrived and root.name.startswith("verified."):
+            arrived = True
+            # Simulate a new events.jsonl arriving AFTER archived essential files were committed.
+            (root / "events.jsonl").write_text(
+                '{"type":"user.message","data":{"content":"post-commit late event"}}\n',
+                encoding="utf-8",
+            )
+        return real_remove(root)
+
+    monkeypatch.setattr(protected_archive_reclaim, "_remove_nonessential_tree", _arrive_after_commit)
+    target = LocalTarget({"path": str(dest)})
+    target.protection = cfg.sync_protection
+    assert target.reconcile_hub("box") == 0
+
+    assert arrived
+    # Must NOT restore a partial live directory that shadows the complete archive!
+    assert not live.exists()
+    resolved = sessions.resolve_ref("post-commit", hub_state, hub_archived)
+    assert resolved is not None and resolved.kind == "archive"
+    # Late arrival stays preserved in .session-sync-reclaim/hold.* for recovery.
+    hold_events = list((hub_machine / ".session-sync-reclaim").glob("hold.*/events.jsonl"))
+    assert len(hold_events) == 1
+    assert "post-commit late event" in hold_events[0].read_text(encoding="utf-8")
+
+
+def test_doctor_warns_about_retained_reclaim_quarantine_entries(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg, src, dest = _make_cfg(tmp_path, codec="zip", redact=True, compact_enabled=False)
+    _write_rotated_session(
+        src / "session-state", "doc-q", updated=NOW - timedelta(days=5), cwd="C:/repo/gone",
+    )
+    assert engine.run_sync(cfg) == 0
+    _ = capsys.readouterr()
+
+    hold_dir = dest / "box" / ".session-sync-reclaim" / "hold.doc-q.abc.tmp"
+    hold_dir.mkdir(parents=True)
+    (hold_dir / "events.jsonl").write_text('{"late": true}\n', encoding="utf-8")
+
+    assert engine.do_doctor(cfg) == 0
+    rows = [line for line in capsys.readouterr().out.splitlines() if "session protection" in line]
+    assert len(rows) == 1
+    assert ".session-sync-reclaim/" in rows[0]
+    assert "1 session tree(s) retained" in rows[0]
+
+
+def test_unsupported_reclamation_filesystem_runs_idempotent_archive_only_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, src, _dest = _make_cfg(tmp_path, codec="zip", redact=True)
+    monkeypatch.setattr(compact_mod, "tracked_worktree_paths", lambda: set())
+    monkeypatch.setattr(protected_archive, "_probe_exclusive_reclamation_supported", lambda _d: False)
+
+    cold = _write_rotated_session(
+        src / "session-state", "no-lease", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    first = compact_mod.run_compact(cfg)
+    assert first.failed == []
+    assert first.compacted == 1
+    assert first.reclaimed_bytes == 0
+    assert cold.is_dir()
+    assert sessions.is_archived("no-lease", cfg.compact_archive_root, "zip")
+
+    # Warm second pass MUST NOT rebuild the already-current archive!
+    def _forbid_rebuild(*_args: object, **_kwargs: object) -> Any:
+        raise AssertionError("warm archive-only pass should not rebuild unchanged archive")
+
+    monkeypatch.setattr(sessions, "archive_session", _forbid_rebuild)
+    second = compact_mod.run_compact(cfg)
+    assert second.failed == []
+    assert second.compacted == 1
+    assert cold.is_dir()
+
+
+def test_linux_write_lease_break_does_not_terminate_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    import sys as _sys
+
+    from agent_logger.sync import protected_archive_reclaim
+
+    if _sys.platform != "linux":
+        pytest.skip("Linux F_SETLEASE/SIGIO test")
+    if not protected_archive_reclaim.probe_exclusive_reclamation_supported(tmp_path):
+        pytest.skip("filesystem does not support Linux F_SETLEASE")
+
+    staged = tmp_path / "staged.lease.tmp"
+    verified_dir = tmp_path / "verified.lease.tmp"
+    staged.mkdir()
+    verified_dir.mkdir()
+    ev = staged / "events.jsonl"
+    ev.write_text('{"type": "session.start"}\n', encoding="utf-8")
+    st = ev.lstat()
+    snap = {"events.jsonl": (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)}
+
+    real_unlink = os.unlink
+
+    def _competing_open_before_unlink(path: str | os.PathLike[str]) -> None:
+        # Spawn a competing non-blocking opener on the write-leased file,
+        # immediately triggering SIGIO on this process without blocking for
+        # Linux's 45s lease-break-time; our handler must catch SIGIO safely!
+        subprocess.run(
+            [
+                _sys.executable,
+                "-c",
+                f"import os\ntry:\n os.open({str(path)!r}, os.O_RDONLY | os.O_NONBLOCK)\nexcept OSError:\n pass",
+            ],
+            check=False,
+            timeout=5,
+        )
+        real_unlink(path)
+
+    monkeypatch.setattr(os, "unlink", _competing_open_before_unlink)
+    committed, mutated = protected_archive_reclaim._commit_staged_posix_with_leases(
+        staged, verified_dir, snap, ["events.jsonl"],
+    ) or (False, False)
+    # Process survived SIGIO without terminating!
+    assert isinstance(committed, bool) and isinstance(mutated, bool)
+

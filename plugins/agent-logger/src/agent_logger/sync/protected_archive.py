@@ -40,6 +40,7 @@ from agent_logger.sync.protected_archive_receipts import (
 )
 from agent_logger.sync.protected_archive_reclaim import (
     RECLAIM_QUARANTINE_DIR as _RECLAIM_QUARANTINE_DIR,
+    probe_exclusive_reclamation_supported as _probe_exclusive_reclamation_supported,
     reclaim_session_if_unchanged as _reclaim_session_if_unchanged,
     sweep_reclaim_quarantine as _sweep_reclaim_quarantine,
 )
@@ -488,11 +489,38 @@ def archive_and_reclaim_protected_session(
     protection: _protection.ProtectionSettings,
     reclaim: bool,
 ) -> tuple[SessionRef, bool]:
-    """Archive *session_dir* and reclaim it only if its essential source is unchanged."""
+    """Archive *session_dir* and reclaim it only if its essential source is unchanged.
+
+    On filesystems where OS-level exclusive writer exclusion cannot be
+    established (e.g. macOS or FUSE without ``F_SETLEASE``), runs an
+    idempotent archive-only path: skips rebuilding when an up-to-date
+    verified archive already exists, builds once otherwise, and retains the
+    live directory without falsely reporting a concurrent mutation.
+    """
+    can_reclaim = reclaim and _probe_exclusive_reclamation_supported(session_dir.parent)
+    if reclaim and not can_reclaim:
+        session_id = session_dir.name
+        codec_impl = sessions.get_codec(codec)
+        existing_path = store / f"{session_id}{codec_impl.suffix}"
+        if existing_path.is_file():
+            existing_ref = SessionRef(
+                id=session_id, kind="archive", path=existing_path, store=store,
+            )
+            if has_valid_archive_receipt(store, existing_ref, protection):
+                arc_digests = verified_protected_archive_digests(
+                    existing_ref, protection, require_receipt=protection.redact_secrets,
+                )
+                if (
+                    arc_digests is not None
+                    and _live_matches_archive_digests(arc_digests, session_dir, protection)
+                    is not None
+                ):
+                    return existing_ref, False
+
     ref, before_snapshot = _archive_protected_session_with_snapshot(
         session_dir, store, codec=codec, protection=protection,
     )
-    if not reclaim:
+    if not can_reclaim:
         return ref, False
     removed = _reclaim_session_if_unchanged(session_dir, before_snapshot)
     if removed is None:
@@ -654,8 +682,16 @@ def push_protected_archives(
             if member not in present_sidecars
             and os.path.lexists(_fs._windows_extended_path(dest / f"{sid}.{member}"))
         ]
+        # Compare (size, mtime_ns) for exact equality rather than _needs_copy()
+        # because redaction stamps changed members 1s older than their source,
+        # so a same-size metadata update can have an older mtime than a prior
+        # destination copy. When any artifact in the group differs, recopy the
+        # entire artifact group so sidecars and archive stay strictly in sync.
+        from agent_logger.sync.protected_archive_receipts import _regular_file_tuple
+
         needs_copy = not dest_valid or bool(stale_dest_sidecars) or any(
-            _fs._needs_copy(item, dest / item.name) for item in session_files
+            _regular_file_tuple(item) != _regular_file_tuple(dest / item.name)
+            for item in session_files
         )
 
         # Warm fast path: unchanged single-codec archive with valid source and
@@ -711,7 +747,7 @@ def push_protected_archives(
         try:
             for item in session_files:
                 dst_item = dest / item.name
-                if not dest_valid or _fs._needs_copy(item, dst_item):
+                if needs_copy:
                     temporary = dst_item.with_name(
                         f".{dst_item.name}.{_fs.short_unique_id()}.tmp"
                     )
