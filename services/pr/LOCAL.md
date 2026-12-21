@@ -131,6 +131,14 @@ top-level `stale_pending_cooldown_seconds` (`60`..`86400`, requiring
 `recoveries`, enforces `MAX_RECOVERIES`, and applies an explicit `secondary_until`
 backoff window before re-probing.
 
+When that history is full, the stopped-owner recovery API can explicitly
+archive it before recording a new `outcome-unknown` receipt. The archive is
+bounded, reread before replacement, and searchable by original recovery ID.
+It preserves the active ledger's existing schema and record limit for rollback.
+Neither automatic recovery nor ordinary explicit recovery archives history.
+An interrupted replacement may leave the original receipts in both places;
+only the identical retained archive may be reused on retry.
+
 ## Provision and foreground lifetime
 
 ```text
@@ -265,6 +273,15 @@ refuses to post if comment history is truncated, skips duplicates even after loc
 state loss, and persists a single-writer ledger at `<root>/stale-reminders.json`.
 The unfiltered `repository-local/v1` observer profile supports GitHub and Gitea
 targets (Azure DevOps repository-cache observation is tracked separately).
+
+### Observation during provider outages
+
+A cycle that reports unavailable or unbound work keeps readiness false.
+Webhook wakes still coalesce, but do
+not pull that cycle's retry forward from the configured poll interval.
+The foreground logger reports bounded cycle counters at most once per minute.
+The passive readiness command reads the same short-lived status without
+loading the service or its network clients.
 
 ### Original-request recovery
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
 import math
+import subprocess
 import time
 from typing import Any
 
@@ -73,6 +74,13 @@ def inventory(
     quota: Quota | None = None
     backoff: Backoff | None = None
     attempts = points = 0
+    launched = False
+
+    def invoke(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal launched
+        launched = True
+        return run_cli(*args, **kwargs)
+
     outcome, error = "partial", "page-limit"
     for _ in range(max_pages):
         if time.monotonic() >= deadline:
@@ -83,7 +91,7 @@ def inventory(
             attempts += 1
             reply = read_inventory_query(
                 repository, size, traversal.cursor,
-                credentials=credentials, deadline=deadline, invoke=run_cli,
+                credentials=credentials, deadline=deadline, invoke=invoke,
             )
             backoff = query_backoff(reply)
             if backoff is not None:
@@ -126,12 +134,12 @@ def inventory(
                 error = "pull-limit"
                 break
         except ObservationCredentialError:
-            error = "credential-or-transport-unavailable"
+            error = "credential-or-transport-unavailable" if launched else "no-query-launched"
             break
         except (ValueError, TypeError, AttributeError, KeyError):
             error = "invalid-provider-evidence"
             break
-    if time.monotonic() >= deadline:
+    if time.monotonic() >= deadline and error != "no-query-launched":
         outcome, error = "partial", "operation-budget-exhausted"
     if outcome != "complete" and not traversal.pages:
         outcome = "unavailable"
