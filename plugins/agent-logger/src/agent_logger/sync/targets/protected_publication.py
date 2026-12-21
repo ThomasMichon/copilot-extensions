@@ -250,35 +250,47 @@ def _unprotected_destination_files(
 
 
 def _protection_doctor_detail(
-    settings: _protection.ProtectionSettings, root: Path, machine: str | None = None,
+    settings: _protection.ProtectionSettings,
+    root: Path,
+    machine: str | None = None,
+    source: Path | None = None,
 ) -> str:
-    """Doctor detail for session protection, warning about earlier copies.
-
-    A settings change replaces only differing selected files of sessions that
-    are still synced and removes no copy, so a destination can still hold
-    files the current settings did not produce.
-    """
+    """Doctor detail for session protection, warning about earlier copies."""
     detail = settings.describe()
+    from agent_logger.sync.protected_archive_reclaim import (
+        count_quarantined_reclaim_entries,
+    )
+
+    warnings: list[str] = []
+    q_truncated = False
+    if source is not None:
+        src_q, src_trunc = count_quarantined_reclaim_entries(source, _DOCTOR_SCAN_LIMIT)
+        q_truncated = q_truncated or src_trunc
+        if src_q:
+            bound = "at least " if src_trunc else ""
+            warnings.append(
+                f"{bound}{src_q} local session tree(s) retained in "
+                "source/.session-sync-reclaim/ after interrupted or conflicting "
+                "reclamation (inspect and recover any newer events before removing)"
+            )
     if not machine:
-        return (
+        base_note = (
             f"{detail}; note: a settings change replaces only differing "
             "selected files of sessions still synced and removes no copy -- "
             "files outside session_files, withheld files and copies of "
             "sessions no longer synced stay as previously published"
         )
+        return f"{base_note}; warning: " + "; ".join(warnings) if warnings else base_note
     try:
         dest = _fs._existing_relative_directory(root, Path(machine))
         if dest is None:
-            return f"{detail}; nothing published for this machine yet"
+            base_note = f"{detail}; nothing published for this machine yet"
+            return f"{base_note}; warning: " + "; ".join(warnings) if warnings else base_note
         stale, truncated = _unprotected_destination_files(settings, dest)
-        from agent_logger.sync.protected_archive_reclaim import (
-            count_quarantined_reclaim_entries,
-        )
-
-        quarantined, q_truncated = count_quarantined_reclaim_entries(dest, _DOCTOR_SCAN_LIMIT)
+        quarantined, dst_trunc = count_quarantined_reclaim_entries(dest, _DOCTOR_SCAN_LIMIT)
+        q_truncated = q_truncated or dst_trunc
     except (OSError, ValueError):
         return f"{detail}; warning: destination not inspected"
-    warnings: list[str] = []
     if stale:
         bound = "at least " if truncated else ""
         warnings.append(
@@ -320,7 +332,12 @@ def add_doctor_row(target: FilesystemTarget, result: DoctorResult, root: Path) -
         result.add(
             "session protection",
             True,
-            _protection_doctor_detail(target.protection, root, target.doctor_machine),
+            _protection_doctor_detail(
+                target.protection,
+                root,
+                target.doctor_machine,
+                getattr(target, "doctor_source", None),
+            ),
         )
 
 

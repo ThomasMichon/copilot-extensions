@@ -262,14 +262,13 @@ def _rmdir_empty_tree(root: Path) -> bool:
 def _remove_nonessential_tree(root: Path) -> bool:
     """Remove only non-essential files and empty directories under *root*.
 
-    Uses link/reparse-aware ``os.scandir`` traversal so Windows directory
-    junctions and symlinks are never descended (only the link entry itself is
-    removed). Never unlinks an essential member, and removes directories only
-    with ``os.rmdir`` so any newly arrived essential file survives intact.
+    Preserves retained worktree-state namespaces, avoids traversing symlinks or
+    Windows directory junctions, and never unlinks essential members.
     """
     if not os.path.lexists(_fs._windows_extended_path(root)):
         return True
     try:
+        require_disposable_tree(root)
         root_mode = _fs._lstat(root).st_mode
     except OSError:
         return False
@@ -628,6 +627,21 @@ def _commit_staged_posix_with_leases(
         _restore_staged_essential_members(staged_root, verified_path, moved)
         return False, True
 
+    def _recover_from_fds() -> tuple[bool, bool]:
+        recovery_dir = staged_root.with_name(f"{_QUARANTINE_HOLD_PREFIX}{staged_root.name}")
+        recovery_dir.mkdir(parents=True, exist_ok=True)
+        for m, fd_item, orig_mode in fds:
+            with suppress(OSError):
+                os.fchmod(fd_item, orig_mode)
+            with suppress(OSError):
+                os.lseek(fd_item, 0, os.SEEK_SET)
+                dst = recovery_dir / m
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                with open(dst, "wb") as out:
+                    while chunk := os.read(fd_item, 1024 * 1024):
+                        out.write(chunk)
+        return False, True
+
     try:
         for member in moved:
             if lease_broken:
@@ -637,9 +651,8 @@ def _commit_staged_posix_with_leases(
                 fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
             except OSError:
                 return _rollback_leases()
-            info = os.fstat(fd)
-            orig_mode = stat.S_IMODE(info.st_mode)
-            fds.append((member, fd, orig_mode))
+            pre_mode = stat.S_IMODE(os.fstat(fd).st_mode)
+            fds.append((member, fd, pre_mode))
             try:
                 fcntl.fcntl(fd, f_setlease, f_wrlck)
             except OSError as exc:
@@ -650,6 +663,10 @@ def _commit_staged_posix_with_leases(
                 ):
                     return None
                 return _rollback_leases()
+            # Re-stat AFTER acquiring F_WRLCK so an append+close between
+            # os.open() and F_SETLEASE is always detected.
+            info = os.fstat(fd)
+            fds[-1] = (member, fd, stat.S_IMODE(info.st_mode))
             if not stat.S_ISREG(info.st_mode) or _stat_identity(info) != verified[member][:4]:
                 return _rollback_leases()
 
@@ -678,8 +695,6 @@ def _commit_staged_posix_with_leases(
         if lease_broken or any(fcntl.fcntl(fd, f_getlease) != f_wrlck for _m, fd, _md in fds):
             return _rollback_leases()
 
-        # Lock down every inode (mode 0o000) so non-root opens fail with EACCES
-        # before reaching break_lease(), then re-verify leases before unlinking backups.
         for _member, fd, _mode in fds:
             try:
                 os.fchmod(fd, 0)
@@ -688,32 +703,18 @@ def _commit_staged_posix_with_leases(
         if lease_broken or any(fcntl.fcntl(fd, f_getlease) != f_wrlck for _m, fd, _md in fds):
             return _rollback_leases()
 
+        bak_unlinked = False
         for member, fd, _mode in fds:
             if lease_broken or fcntl.fcntl(fd, f_getlease) != f_wrlck:
-                _restore_modes()
-                return False, True
+                return _recover_from_fds() if bak_unlinked else _rollback_leases()
             try:
                 os.unlink(backup_root / member)
             except OSError:
-                _restore_modes()
-                return False, True
+                return _recover_from_fds() if bak_unlinked else _rollback_leases()
+            bak_unlinked = True
 
-        # Post-backup-unlink lease check: never report success if a lease broke
-        # at the final unlink boundary; preserve recovery bytes from open fds.
         if lease_broken or any(fcntl.fcntl(fd, f_getlease) != f_wrlck for _m, fd, _md in fds):
-            recovery_dir = staged_root.with_name(f"{_QUARANTINE_HOLD_PREFIX}{staged_root.name}")
-            recovery_dir.mkdir(parents=True, exist_ok=True)
-            for member, fd, _mode in fds:
-                try:
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    dst = recovery_dir / member
-                    dst.parent.mkdir(parents=True, exist_ok=True)
-                    with open(dst, "wb") as out:
-                        while chunk := os.read(fd, 1024 * 1024):
-                            out.write(chunk)
-                except OSError:
-                    pass
-            return False, True
+            return _recover_from_fds()
     finally:
         for _member, fd, _mode in fds:
             with suppress(OSError):
@@ -849,15 +850,19 @@ def reclaim_session_if_unchanged(
     machine_root: Path | None = None,
     session_id: str | None = None,
     protection: _protection.ProtectionSettings | None = None,
+    archive_check: tuple[Path, tuple[int, int, int, int, int]] | None = None,
 ) -> bool | None:
-    """Isolate *session_dir* via two-phase quarantine rename, verify, then remove.
-
-    Returns ``None`` if any concurrent writer or mutation is detected (leaving
-    the live session intact with all essential members preserved, or retained
-    under ``hold.*``), ``True`` when the directory is fully removed, or
-    ``False`` when non-essential cleanup could not complete.
-    """
+    """Isolate *session_dir* via two-phase quarantine rename, verify, then remove."""
     from agent_logger.sync.protected_archive import verify_essential_snapshot
+
+    def _archive_still_matches() -> bool:
+        if archive_check is None:
+            return True
+        arc_path, expected_rev = archive_check
+        try:
+            return _stat_revision(_fs._lstat(arc_path)) == expected_rev
+        except OSError:
+            return False
 
     if not session_dir.exists():
         return True
@@ -941,6 +946,9 @@ def reclaim_session_if_unchanged(
                     machine_root, session_id, protection, session_dir=verified_path,
                 )
             ):
+                _demote_and_restore(verified_path, hold_path, session_dir)
+                return None
+            if not _archive_still_matches():
                 _demote_and_restore(verified_path, hold_path, session_dir)
                 return None
             required = set(verified)

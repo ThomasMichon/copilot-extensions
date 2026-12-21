@@ -2047,7 +2047,9 @@ def test_linux_backup_unlink_lease_break_does_not_report_success(
         p = Path(str(path))
         if not fired and p.name == "events.jsonl" and p.parent.name.endswith(".bak"):
             fired = True
-            os.kill(os.getpid(), _signal.SIGIO)
+            sigio: int | None = getattr(_signal, "SIGIO", None)
+            assert sigio is not None
+            os.kill(os.getpid(), sigio)
         real_unlink(path)
 
     monkeypatch.setattr(os, "unlink", _signal_during_bak_unlink)
@@ -2061,4 +2063,140 @@ def test_linux_backup_unlink_lease_break_does_not_report_success(
     recovery = tmp_path / f"hold.{staged.name}" / "events.jsonl"
     assert recovery.is_file()
     assert "session.start" in recovery.read_text(encoding="utf-8")
+
+
+def test_reconcile_hub_aborts_if_archive_replaced_after_digest_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, _src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
+    hub_state = dest / "box" / "session-state"
+    hub_archived = dest / "box" / "archived"
+    live = _write_rotated_session(
+        hub_state, "arc-replaced", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    arc_ref = protected_archive.archive_protected_session(
+        live, hub_archived, codec="zip", protection=cfg.sync_protection,
+    )
+    real_digests = protected_archive.verified_protected_archive_digests
+
+    def _replace_after_verify(
+        ref: sessions.SessionRef, prot: protection.ProtectionSettings, *, require_receipt: bool = False,
+    ) -> dict[str, Any] | None:
+        digests = real_digests(ref, prot, require_receipt=require_receipt)
+        # Simulate OneDrive replacing the hub archive with a different copy after verification.
+        st = arc_ref.path.stat()
+        os.utime(arc_ref.path, ns=(st.st_atime_ns, st.st_mtime_ns + 3_000_000_000))
+        return digests
+
+    monkeypatch.setattr(protected_archive, "verified_protected_archive_digests", _replace_after_verify)
+    target = LocalTarget({"path": str(dest)})
+    target.protection = cfg.sync_protection
+    assert target.reconcile_hub("box") == 0
+    assert live.is_dir()
+
+
+def test_quarantine_sweep_preserves_marked_worktree_state_namespace(tmp_path: Path) -> None:
+    from agent_logger.sync import protected_archive_reclaim
+
+    reclaim_root = tmp_path / ".session-sync-reclaim"
+    marked = reclaim_root / "verified.wt-evidence.123.tmp"
+    marked.mkdir(parents=True)
+    marker = marked / ".collection-namespace.json"
+    marker.write_text('{"schema": 1, "kind": "worktree-state"}\n', encoding="utf-8")
+    (marked / "state.db").write_bytes(b"precious-worktree-state")
+
+    protected_archive_reclaim.sweep_reclaim_quarantine(reclaim_root)
+    assert marker.is_file()
+    assert (marked / "state.db").read_bytes() == b"precious-worktree-state"
+
+
+def test_doctor_warns_about_source_side_reclaim_quarantine_entries(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg, src, _dest = _make_cfg(tmp_path, codec="zip", redact=True, compact_enabled=False)
+    _write_rotated_session(
+        src / "session-state", "src-q", updated=NOW - timedelta(days=5), cwd="C:/repo/gone",
+    )
+    assert engine.run_sync(cfg) == 0
+    _ = capsys.readouterr()
+
+    local_hold = src / ".session-sync-reclaim" / "hold.src-q.xyz.tmp"
+    local_hold.mkdir(parents=True)
+    (local_hold / "events.jsonl").write_text('{"local_late": true}\n', encoding="utf-8")
+
+    assert engine.do_doctor(cfg) == 0
+    rows = [line for line in capsys.readouterr().out.splitlines() if "session protection" in line]
+    assert len(rows) == 1
+    assert "source/.session-sync-reclaim/" in rows[0]
+
+
+def test_linux_lease_post_acquire_stat_and_nonfinal_bak_error_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys as _sys
+
+    from agent_logger.sync import protected_archive_reclaim
+
+    if _sys.platform != "linux":
+        pytest.skip("Linux F_SETLEASE test")
+    if not protected_archive_reclaim.probe_exclusive_reclamation_supported(tmp_path):
+        pytest.skip("filesystem does not support Linux F_SETLEASE")
+    import fcntl as _fcntl
+
+    # 1. Append+close between os.open and F_SETLEASE must be caught by post-lease fstat.
+    staged1 = tmp_path / "staged.prelease.tmp"
+    verified1 = tmp_path / "verified.prelease.tmp"
+    staged1.mkdir()
+    verified1.mkdir()
+    ev1 = staged1 / "events.jsonl"
+    ev1.write_text('{"type": "session.start"}\n', encoding="utf-8")
+    st1 = ev1.lstat()
+    snap1 = {"events.jsonl": (st1.st_dev, st1.st_ino, st1.st_size, st1.st_mtime_ns, st1.st_ctime_ns)}
+    real_fcntl: Any = getattr(_fcntl, "fcntl")
+    wrote = False
+
+    def _append_before_lease(fd: int, op: int, arg: int = 0) -> int:
+        nonlocal wrote
+        if not wrote and op == getattr(_fcntl, "F_SETLEASE", -1) and arg == getattr(_fcntl, "F_WRLCK", -1):
+            wrote = True
+            with ev1.open("ab") as fh:
+                fh.write(b'{"type":"pre-lease-append"}\n')
+        return int(real_fcntl(fd, op, arg))
+
+    monkeypatch.setattr(_fcntl, "fcntl", _append_before_lease)
+    res1 = protected_archive_reclaim._commit_staged_posix_with_leases(
+        staged1, verified1, snap1, ["events.jsonl"],
+    )
+    monkeypatch.setattr(_fcntl, "fcntl", real_fcntl)
+    assert wrote and res1 == (False, True)
+    assert "pre-lease-append" in (verified1 / "events.jsonl").read_text(encoding="utf-8")
+
+    # 2. Failure on second .bak unlink (after first .bak was unlinked) preserves BOTH via fd recovery.
+    staged2 = tmp_path / "staged.multi.tmp"
+    verified2 = tmp_path / "verified.multi.tmp"
+    staged2.mkdir()
+    verified2.mkdir()
+    (staged2 / "events.1.jsonl").write_text('{"seg": 1}\n', encoding="utf-8")
+    (staged2 / "events.jsonl").write_text('{"seg": "head"}\n', encoding="utf-8")
+    snap2 = {}
+    for name in ("events.1.jsonl", "events.jsonl"):
+        s = (staged2 / name).lstat()
+        snap2[name] = (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+    real_unlink = os.unlink
+
+    def _fail_second_bak(path: str | os.PathLike[str]) -> None:
+        p = Path(str(path))
+        if p.name == "events.jsonl" and p.parent.name.endswith(".bak"):
+            raise OSError("simulated second backup unlink failure")
+        real_unlink(path)
+
+    monkeypatch.setattr(os, "unlink", _fail_second_bak)
+    res2 = protected_archive_reclaim._commit_staged_posix_with_leases(
+        staged2, verified2, snap2, ["events.1.jsonl", "events.jsonl"],
+    )
+    monkeypatch.setattr(os, "unlink", real_unlink)
+    assert res2 == (False, True)
+    rec = tmp_path / f"hold.{staged2.name}"
+    assert '{"seg": 1}' in (rec / "events.1.jsonl").read_text(encoding="utf-8")
+    assert '{"seg": "head"}' in (rec / "events.jsonl").read_text(encoding="utf-8")
 

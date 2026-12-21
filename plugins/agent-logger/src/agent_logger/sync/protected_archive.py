@@ -555,11 +555,20 @@ def reconcile_protected_hub(
         if has_unresolved_live_projection(base, sid, protection):
             continue
         ref = SessionRef(id=sid, kind="archive", path=arc, store=archived)
+        try:
+            archive_rev = _stat_revision(_fs._lstat(arc))
+        except OSError:
+            continue
         # Single-pass verification + digest computation (reused for live coverage).
         arc_digests = verified_protected_archive_digests(
             ref, protection, require_receipt=protection.redact_secrets,
         )
         if arc_digests is None:
+            continue
+        try:
+            if _stat_revision(_fs._lstat(arc)) != archive_rev:
+                continue
+        except OSError:
             continue
         live_snapshot = _live_matches_archive_digests(arc_digests, live, protection)
         if live_snapshot is None:
@@ -574,6 +583,7 @@ def reconcile_protected_hub(
             machine_root=base,
             session_id=sid,
             protection=protection,
+            archive_check=(arc, archive_rev),
         )
         if removed:
             protected_publication.forget_receipt(receipts, sid)

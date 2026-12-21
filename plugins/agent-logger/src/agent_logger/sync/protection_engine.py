@@ -81,6 +81,7 @@ def doctor(cfg: Any, target: Any, machine: Callable[[Any], str]) -> DoctorResult
         return DoctorResult(ok=False, checks=[("session protection", False, refusal)])
     if cfg.sync_protection.enabled:
         target.doctor_machine = machine(cfg)
+        target.doctor_source = cfg.sync_source
     result: DoctorResult = target.doctor()
     return result
 
