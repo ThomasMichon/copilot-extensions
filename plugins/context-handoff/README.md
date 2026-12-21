@@ -990,7 +990,7 @@ predecessor and successor ids.
 
 ## Thresholds
 
-| Threshold | Behavior |
+| Threshold | Behavior in `mode: auto` without native context management |
 |-----------|----------|
 | 55% of window | Soft reminder: compose/store a baton at the next clean boundary and trigger directly if work still remains |
 | 70% of window | Urgent reminder: preserve the baton now and trigger directly; compaction remains at ~80% |
@@ -1018,9 +1018,10 @@ auto-trigger and `trigger_handoff`'s live-cutover wiring (the
 `handoff_requested` activity event agent-worktrees' resident status-monitor
 watches for, and the agent-bridge ping) are opt-in: a repo (or a user,
 via the home-directory layer) must explicitly set `mode: auto` in
-`.context-handoff/config.yaml` to enable them. The soft/hard context-pressure
-warnings above fire under `manual-only` too -- only the force tier's own
-automatic handoff and any live pickup signaling wait for `mode: auto`.
+`.context-handoff/config.yaml` to enable them. Without native context management,
+soft and hard notices in `manual-only` advise saving state if helpful and continuing
+in the same session. No successor starts automatically; host auto-compaction at
+~80% remains the fallback.
 `save_handoff_prompt`,
 `trigger_handoff`, and `consume_handoff` all keep working under
 `manual-only` -- `trigger_handoff` still stores/seeds/notes the handoff and
