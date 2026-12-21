@@ -1649,3 +1649,76 @@ def test_commit_point_open_handle_append_is_detected_and_recovered(
     assert (live / "events.1.jsonl").read_bytes() == seg1_original
     assert "commit-point append" in (live / "events.jsonl").read_text(encoding="utf-8")
 
+
+def test_commit_detects_append_that_closes_handle_before_unlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, _src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
+    hub_machine = dest / "box"
+    hub_state = hub_machine / "session-state"
+    hub_archived = hub_machine / "archived"
+    live = _write_rotated_session(
+        hub_state, "closed-append", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    seg1_original = (live / "events.1.jsonl").read_bytes()
+    protected_archive.archive_protected_session(
+        live, hub_archived, codec="zip", protection=cfg.sync_protection,
+    )
+
+    real_unlink = os.unlink
+    injected = False
+
+    def _append_close_then_unlink(path: str | os.PathLike[str]) -> None:
+        nonlocal injected
+        p = Path(str(path))
+        if not injected and p.name == "events.jsonl" and p.parent.name.startswith("staged.") and not p.parent.name.endswith(".bak"):
+            injected = True
+            # Writer appends and closes its handle AFTER the pre-unlink stat and
+            # BEFORE os.unlink, so os.unlink succeeds; post-unlink revalidation
+            # on the hardlink backup must detect the late append and restore it!
+            with open(path, "ab") as fh:
+                fh.write(b'{"type":"user.message","data":{"content":"closed-before-unlink"}}\n')
+            real_unlink(path)
+            return
+        real_unlink(path)
+
+    monkeypatch.setattr(os, "unlink", _append_close_then_unlink)
+    target = LocalTarget({"path": str(dest)})
+    target.protection = cfg.sync_protection
+    assert target.reconcile_hub("box") == 0
+    monkeypatch.setattr(os, "unlink", real_unlink)
+
+    assert injected
+    assert live.is_dir()
+    assert (live / "events.1.jsonl").read_bytes() == seg1_original
+    assert "closed-before-unlink" in (live / "events.jsonl").read_text(encoding="utf-8")
+
+
+def test_backup_preserved_when_rollback_restoration_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_logger.sync import protected_archive_reclaim
+
+    backup = tmp_path / "staged.s1.tmp.bak"
+    staged = tmp_path / "staged.s1.tmp"
+    backup.mkdir()
+    staged.mkdir()
+    (backup / "events.jsonl").write_text('{"late": true}\n', encoding="utf-8")
+    # Recreated staged destination blocks rename -> backup MUST remain intact.
+    (staged / "events.jsonl").write_text('{"new": true}\n', encoding="utf-8")
+
+    protected_archive_reclaim._restore_backups_to_staged(backup, staged, ["events.jsonl"])
+    assert (backup / "events.jsonl").is_file()
+    assert '"late": true' in (backup / "events.jsonl").read_text(encoding="utf-8")
+
+    # Rename error also leaves backup intact.
+    backup2 = tmp_path / "staged.s2.tmp.bak"
+    staged2 = tmp_path / "staged.s2.tmp"
+    backup2.mkdir()
+    staged2.mkdir()
+    (backup2 / "events.jsonl").write_text('{"late2": true}\n', encoding="utf-8")
+    monkeypatch.setattr(os, "rename", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("denied")))
+    protected_archive_reclaim._restore_backups_to_staged(backup2, staged2, ["events.jsonl"])
+    assert (backup2 / "events.jsonl").is_file()
+    assert '"late2": true' in (backup2 / "events.jsonl").read_text(encoding="utf-8")
+

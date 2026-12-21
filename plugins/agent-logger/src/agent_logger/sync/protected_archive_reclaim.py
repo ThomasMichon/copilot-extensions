@@ -12,7 +12,6 @@ import os
 import stat
 from contextlib import ExitStack
 from pathlib import Path
-from typing import BinaryIO
 
 from agent_logger import sessions
 from agent_logger.sync import protection as _protection
@@ -25,7 +24,6 @@ from agent_logger.sync.protected_archive_receipts import (
 from agent_logger.sync.provenance import (
     existing_real_directory,
     is_link_or_reparse,
-    open_regular_no_follow,
 )
 from agent_logger.sync.targets import filesystem as _fs
 from agent_logger.sync.worktree_state_preservation import require_disposable_tree
@@ -312,17 +310,25 @@ def _restore_staged_essential_members(
     _rmdir_empty_tree(staged_root)
 
 
-def _rematerialize_from_fd(stream: BinaryIO, dst: Path) -> None:
-    """Rewrite a still-open inode's full bytes back to *dst* (including late appends)."""
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    stream.seek(0)
-    tmp = dst.with_name(f".{dst.name}.{_fs.short_unique_id()}.recover.tmp")
-    with open(_fs._windows_extended_path(tmp), "xb") as out:
-        while chunk := stream.read(1024 * 1024):
-            out.write(chunk)
-        out.flush()
-        os.fsync(out.fileno())
-    os.rename(_fs._windows_extended_path(tmp), _fs._windows_extended_path(dst))
+def _restore_backups_to_staged(
+    backup_root: Path, staged_root: Path, members: list[str],
+) -> None:
+    """Restore hardlinked backups back to *staged_root*, never deleting unrestored copies."""
+    for member in reversed(members):
+        bak = backup_root / member
+        target = staged_root / member
+        if os.path.lexists(_fs._windows_extended_path(bak)) and not os.path.lexists(
+            _fs._windows_extended_path(target)
+        ):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.rename(
+                    _fs._windows_extended_path(bak),
+                    _fs._windows_extended_path(target),
+                )
+            except OSError:
+                pass
+    _rmdir_empty_tree(backup_root)
 
 
 def _commit_staged_essential_members(
@@ -331,132 +337,133 @@ def _commit_staged_essential_members(
     verified: SourceSnapshot,
     moved: list[str],
 ) -> tuple[bool, bool]:
-    """Unlink staged essential members with open-inode recovery on POSIX.
+    """Commit deletion of staged essential members via durable hardlink backups.
 
-    On POSIX, opens every staged member read-only BEFORE unlinking any of
-    them, unlinks each while keeping all descriptors open, and re-checks
-    ``os.fstat`` on every descriptor after all unlinks. If an open writer
-    appended to any inode across the commit point, every unlinked member
-    (including the late append) is rematerialized from its still-open
-    descriptor and restored back to *verified_path*.
+    Works identically on POSIX and Windows:
+    1. Hardlink every staged essential member into a sibling ``.bak`` folder
+       (O(1), zero extra disk space, keeping a durable on-disk link to every
+       inode even on a full filesystem).
+    2. Unlink every ``staged_root/<member>`` while the ``.bak`` links keep
+       each inode alive.
+    3. Revalidate every ``.bak`` member by ``_stat_identity`` (device, inode,
+       size, mtime -- ignoring unlink-induced ``ctime`` bumps on POSIX while
+       detecting any append that occurred before or during ``os.unlink``, even
+       if the writer closed its handle).
+    4. On any mutation or error, restore backups back to ``staged_root`` and
+       ``verified_path`` without deleting any unrestored backup.
+    5. Only when every post-unlink check passes, unlink each backup (re-checking
+       its identity right before unlinking) and prune empty directories.
     """
-    if os.name == "nt":
-        backup_root = staged_root.with_name(f"{staged_root.name}.bak")
-        backup_root.mkdir(parents=True, exist_ok=True)
-        backed_up: list[str] = []
-        try:
-            for member in moved:
-                target = staged_root / member
-                try:
-                    info = _fs._lstat(target)
-                except OSError:
-                    _restore_staged_essential_members(staged_root, verified_path, moved)
-                    return False, True
-                if _stat_identity(info) != verified[member][:4]:
-                    _restore_staged_essential_members(staged_root, verified_path, moved)
-                    return False, True
-                bak = backup_root / member
-                bak.parent.mkdir(parents=True, exist_ok=True)
-                try:
-                    os.link(_fs._windows_extended_path(target), _fs._windows_extended_path(bak))
-                except OSError:
-                    _restore_staged_essential_members(staged_root, verified_path, moved)
-                    return False, True
-                backed_up.append(member)
+    backup_root = staged_root.with_name(f"{staged_root.name}.bak")
+    backup_root.mkdir(parents=True, exist_ok=True)
+    backed_up: list[str] = []
+    unlinked: list[str] = []
 
-            unlinked: list[str] = []
-            mutated_nt = False
-            for member in moved:
-                target = staged_root / member
-                try:
-                    info = _fs._lstat(target)
-                except OSError:
-                    mutated_nt = True
-                    break
-                if _stat_identity(info) != verified[member][:4]:
-                    mutated_nt = True
-                    break
-                try:
-                    os.unlink(_fs._windows_extended_path(target))
-                except OSError:
-                    mutated_nt = True
-                    break
-                unlinked.append(member)
-
-            if mutated_nt:
-                for member in unlinked:
-                    bak = backup_root / member
-                    target = staged_root / member
-                    if os.path.lexists(_fs._windows_extended_path(bak)) and not os.path.lexists(
-                        _fs._windows_extended_path(target)
-                    ):
-                        try:
-                            os.rename(
-                                _fs._windows_extended_path(bak),
-                                _fs._windows_extended_path(target),
-                            )
-                        except OSError:
-                            pass
-                _restore_staged_essential_members(staged_root, verified_path, moved)
-                return False, True
-        finally:
-            for member in backed_up:
-                bak = backup_root / member
-                if os.path.lexists(_fs._windows_extended_path(bak)):
-                    try:
-                        os.unlink(_fs._windows_extended_path(bak))
-                    except OSError:
-                        pass
-            _rmdir_empty_tree(backup_root)
-        return _rmdir_empty_tree(staged_root), False
-
-    with ExitStack() as stack:
-        opened: dict[str, tuple[BinaryIO, tuple[int, int, int, int, int]]] = {}
+    try:
         for member in moved:
             target = staged_root / member
             try:
-                stream = stack.enter_context(open_regular_no_follow(target))
-                before = os.fstat(stream.fileno())
+                info = _fs._lstat(target)
             except OSError:
+                _restore_backups_to_staged(backup_root, staged_root, backed_up)
                 _restore_staged_essential_members(staged_root, verified_path, moved)
                 return False, True
-            if not stat.S_ISREG(before.st_mode) or _stat_identity(before) != verified[member][:4]:
+            if _stat_identity(info) != verified[member][:4]:
+                _restore_backups_to_staged(backup_root, staged_root, backed_up)
                 _restore_staged_essential_members(staged_root, verified_path, moved)
                 return False, True
-            opened[member] = (stream, _stat_revision(before))
+            bak = backup_root / member
+            bak.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.link(_fs._windows_extended_path(target), _fs._windows_extended_path(bak))
+            except OSError:
+                _restore_backups_to_staged(backup_root, staged_root, backed_up)
+                _restore_staged_essential_members(staged_root, verified_path, moved)
+                return False, True
+            backed_up.append(member)
 
-        unlinked_posix: list[str] = []
         mutated = False
         for member in moved:
             target = staged_root / member
+            try:
+                info = _fs._lstat(target)
+            except OSError:
+                mutated = True
+                break
+            if _stat_identity(info) != verified[member][:4]:
+                mutated = True
+                break
             try:
                 os.unlink(_fs._windows_extended_path(target))
             except OSError:
                 mutated = True
                 break
-            unlinked_posix.append(member)
+            unlinked.append(member)
 
+        # Post-unlink revalidation on the durable hardlink backups: catches any
+        # append that completed between the pre-unlink stat and os.unlink (even
+        # after the writer closed its handle) without false-positives on POSIX
+        # unlink-induced st_ctime_ns updates.
         if not mutated:
-            for member, (stream, before_rev) in opened.items():
+            for member in backed_up:
                 try:
-                    after_rev = _stat_revision(os.fstat(stream.fileno()))
+                    bak_info = _fs._lstat(backup_root / member)
                 except OSError:
                     mutated = True
                     break
-                if after_rev != before_rev:
+                if _stat_identity(bak_info) != verified[member][:4]:
                     mutated = True
                     break
 
         if mutated:
-            for member in unlinked_posix:
-                stream, _ = opened[member]
-                try:
-                    _rematerialize_from_fd(stream, staged_root / member)
-                except OSError:
-                    pass
+            # Restore already-unlinked members from backup_root; remove only
+            # redundant backups whose staged_root copy was never unlinked,
+            # preserving any unrestored backup intact for recovery.
+            unlinked_set = set(unlinked)
+            for member in backed_up:
+                if member not in unlinked_set:
+                    bak = backup_root / member
+                    if os.path.lexists(_fs._windows_extended_path(bak)):
+                        try:
+                            os.unlink(_fs._windows_extended_path(bak))
+                        except OSError:
+                            pass
+            _restore_backups_to_staged(backup_root, staged_root, unlinked)
             _restore_staged_essential_members(staged_root, verified_path, moved)
             return False, True
 
+        # Every post-unlink backup verified unchanged: remove backups one-by-one,
+        # re-checking identity right before unlinking so a late append keeps its
+        # durable backup intact instead of deleting it.
+        removed_backups: list[str] = []
+        for member in backed_up:
+            bak = backup_root / member
+            try:
+                bak_info = _fs._lstat(bak)
+            except OSError:
+                mutated = True
+                break
+            if _stat_identity(bak_info) != verified[member][:4]:
+                mutated = True
+                break
+            try:
+                os.unlink(_fs._windows_extended_path(bak))
+            except OSError:
+                mutated = True
+                break
+            removed_backups.append(member)
+
+        if mutated:
+            remaining = [m for m in backed_up if m not in set(removed_backups)]
+            _restore_backups_to_staged(backup_root, staged_root, remaining)
+            _restore_staged_essential_members(staged_root, verified_path, moved)
+            return False, True
+    except BaseException:
+        _restore_backups_to_staged(backup_root, staged_root, unlinked)
+        _restore_staged_essential_members(staged_root, verified_path, moved)
+        raise
+
+    _rmdir_empty_tree(backup_root)
     return _rmdir_empty_tree(staged_root), False
 
 
