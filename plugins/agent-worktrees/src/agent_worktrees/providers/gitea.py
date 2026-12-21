@@ -24,7 +24,7 @@ from .pr_source import gitea_source, pull_payload, source_object, source_text
 from .observation_credentials import (
     CredentialSource, ObservationCredentialError, ObservationCredentials,
 )
-from .gitea_curl import parse_response, transport_failure
+from .gitea_curl import parse_dated_response, parse_response, transport_failure
 from .gitea_pagination import COUNT_WRITE_OUT, counted_page
 
 # HTTP statuses (plus the synthetic 0 = curl-level failure) worth retrying when
@@ -491,21 +491,25 @@ class GiteaProvider:
             "-w", "\n%header{date}\n%{http_code}",
         ])
         if proc.returncode != 0:
-            raise transport_failure(proc, token)
-        parts = proc.stdout.rsplit("\n", 2)
-        if len(parts) != 3:
-            raise ProviderError(f"Gitea PR #{number} observation was malformed.")
-        body, date_header, status_text = parts
-        try:
-            status = int(status_text.strip())
-        except ValueError as exc:
-            raise ProviderError(
-                f"Gitea PR #{number} observation had no HTTP status."
-            ) from exc
-        if status == 0:
-            raise transport_failure(proc, token)
-        if status != 200:
-            raise ProviderError(f"Gitea PR #{number} lookup failed (HTTP {status}).")
+            recovered = parse_dated_response(proc)
+            if recovered is None:
+                raise transport_failure(proc, token)
+            status, date_header, body = recovered
+        else:
+            parts = proc.stdout.rsplit("\n", 2)
+            if len(parts) != 3:
+                raise ProviderError(f"Gitea PR #{number} observation was malformed.")
+            body, date_header, status_text = parts
+            try:
+                status = int(status_text.strip())
+            except ValueError as exc:
+                raise ProviderError(
+                    f"Gitea PR #{number} observation had no HTTP status."
+                ) from exc
+            if status == 0:
+                raise transport_failure(proc, token)
+            if status != 200:
+                raise ProviderError(f"Gitea PR #{number} lookup failed (HTTP {status}).")
         try:
             data = pull_payload(body)
             observed_at = parsedate_to_datetime(date_header.strip()).isoformat()

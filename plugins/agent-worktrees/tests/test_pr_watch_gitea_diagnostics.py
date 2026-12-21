@@ -359,6 +359,31 @@ def test_review_transport_exhaustion_preserves_diagnostics(
     assert requests == ["pull"] + ["reviews"] * gitea._LABEL_RETRIES
 
 
+def test_observe_head_recovers_complete_response_after_curl_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = json.dumps({"number": 9, "head": {"sha": "deadbeef"}})
+    stdout = f"{payload}\nMon, 21 Dec 2026 12:34:56 GMT\n200"
+    monkeypatch.setattr(gitea, "run_cli", lambda *a, **k: _proc(stdout=stdout, returncode=56, stderr="eof"))
+    result = gitea.GiteaProvider().observe_head("o/r", 9, api_base="https://h", token="t")
+    assert result.number == 9 and result.head_sha == "deadbeef"
+    assert result.observed_at == "2026-12-21T12:34:56+00:00"
+
+
+@pytest.mark.parametrize("stdout", [
+    '{"number":9,"head":{"sha":"deadbeef"}}\nnot-a-date\n200',
+    '{"number":9,"head":{"sha":"deadbeef"}}\n\n200',
+    '{"number":9\nMon, 21 Dec 2026 12:34:56 GMT\n200',
+    '{"error":"oops"}\nMon, 21 Dec 2026 12:34:56 GMT\n500',
+])
+def test_observe_head_rejects_incomplete_or_undated_curl_error(
+    monkeypatch: pytest.MonkeyPatch, stdout: str,
+) -> None:
+    monkeypatch.setattr(gitea, "run_cli", lambda *a, **k: _proc(stdout=stdout, returncode=56, stderr="reset"))
+    with pytest.raises(ProviderError) as error:
+        gitea.GiteaProvider().observe_head("o/r", 9, api_base="https://h", token="t")
+    assert error.value.error_kind == "transport_failure" and error.value.transient is True
+    assert error.value.details == {"exit_code": 56, "stderr": "reset"}
+
+
 @pytest.mark.parametrize("body", ["not JSON", "[]"])
 def test_http_success_with_malformed_pr_payload_is_permanent(
     monkeypatch: pytest.MonkeyPatch, body: str,
