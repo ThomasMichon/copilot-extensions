@@ -24,7 +24,8 @@ from .pr_source import gitea_source, pull_payload, source_object, source_text
 from .observation_credentials import (
     CredentialSource, ObservationCredentialError, ObservationCredentials,
 )
-from .gitea_pagination import COUNT_WRITE_OUT, counted_page, counted_response
+from .gitea_curl import parse_response, transport_failure
+from .gitea_pagination import COUNT_WRITE_OUT, counted_page
 
 # HTTP statuses (plus the synthetic 0 = curl-level failure) worth retrying when
 # resolving/attaching labels.  A label apply is a small, idempotent call against
@@ -139,25 +140,15 @@ class GiteaProvider:
         if counted:
             options["max_stdout_bytes"] = 1_048_584
         proc = run_cli(args, **options)
-        if proc.returncode != 0:
-            raise ProviderError(
-                f"curl failed talking to Gitea ({url}): "
-                f"{proc.stderr.strip() or proc.stdout.strip()}"
-            )
-        out = proc.stdout
-        nl = out.rfind("\n")
-        body, status_str = (out[:nl], out[nl + 1:]) if nl >= 0 else ("", out)
-        try:
-            status = int(status_str.strip())
-        except ValueError:
-            status = 0
-        return counted_response(status, body) if counted else (status, body)
+        if (response := parse_response(proc, counted=counted)) is None:
+            raise transport_failure(proc, token)
+        return response
 
     def create_pull(self, scope: PRScope, *, token: str | None = None) -> PullResult:
         if not token:
             raise ProviderError(
                 "Gitea provider needs a token. Set 'pr.token_command' (e.g. a "
-                "vault fetch) or 'pr.token_env' in the repo config."
+                "vault fetch) or 'pr.token_env' in the repo config.", error_kind="no_token_configured",
             )
         url = self._api(scope.api_base, f"/repos/{scope.repo}/pulls")
         # Gitea (<= 1.26) has no native draft flag: a WIP title prefix IS its
@@ -182,10 +173,7 @@ class GiteaProvider:
                 f"Gitea PR creation failed (HTTP {status}) for "
                 f"{scope.repo} {scope.head}->{scope.base}: {body.strip()[:300]}"
             )
-        try:
-            data = json.loads(body)
-        except json.JSONDecodeError as e:
-            raise ProviderError(f"Gitea returned non-JSON PR response: {e}") from e
+        data = pull_payload(body)
         result = PullResult(
             url=str(data.get("html_url", "")),
             number=int(data["number"]) if data.get("number") is not None else None,
@@ -455,7 +443,7 @@ class GiteaProvider:
         self, repo: str, number: int, *, api_base: str = "", token: str | None = None
     ) -> PullResult:
         if not token:
-            raise ProviderError("Gitea provider needs a token to query a PR.")
+            raise ProviderError("Gitea provider needs a token to query a PR.", error_kind="no_token_configured")
         status, body = self._curl(
             "GET", self._api(api_base, f"/repos/{repo}/pulls/{number}"), token,
         )
@@ -492,7 +480,7 @@ class GiteaProvider:
     ) -> PullResult:
         """Read the exact head and the Gitea server's HTTP ``Date`` together."""
         if not token:
-            raise ProviderError("Gitea provider needs a token to observe a PR head.")
+            raise ProviderError("Gitea provider needs a token to observe a PR head.", error_kind="no_token_configured")
         url = self._api(api_base, f"/repos/{repo}/pulls/{number}")
         proc = run_cli([
             "curl", "-sS", "-X", "GET", url,
@@ -501,10 +489,7 @@ class GiteaProvider:
             "-w", "\n%header{date}\n%{http_code}",
         ])
         if proc.returncode != 0:
-            raise ProviderError(
-                f"curl failed observing Gitea PR #{number}: "
-                f"{proc.stderr.strip() or proc.stdout.strip()}"
-            )
+            raise transport_failure(proc, token)
         parts = proc.stdout.rsplit("\n", 2)
         if len(parts) != 3:
             raise ProviderError(f"Gitea PR #{number} observation was malformed.")
@@ -515,10 +500,12 @@ class GiteaProvider:
             raise ProviderError(
                 f"Gitea PR #{number} observation had no HTTP status."
             ) from exc
+        if status == 0:
+            raise transport_failure(proc, token)
         if status != 200:
             raise ProviderError(f"Gitea PR #{number} lookup failed (HTTP {status}).")
         try:
-            data = json.loads(body)
+            data = pull_payload(body)
             observed_at = parsedate_to_datetime(date_header.strip()).isoformat()
         except (json.JSONDecodeError, TypeError, ValueError) as exc:
             raise ProviderError(
@@ -691,7 +678,7 @@ class GiteaProvider:
         + classified individually, so this returns just the identifiers.
         """
         if not token:
-            raise ProviderError("Gitea provider needs a token to list PRs.")
+            raise ProviderError("Gitea provider needs a token to list PRs.", error_kind="no_token_configured")
         scope = PRScope(repo=repo, head="", base="", title="", api_base=api_base)
         numbers: list[int] = []
         page = 1
@@ -712,7 +699,7 @@ class GiteaProvider:
             try:
                 batch = json.loads(body)
             except json.JSONDecodeError as exc:
-                raise ProviderError(f"Gitea returned non-JSON PR list: {exc}") from exc
+                raise ProviderError("Gitea returned non-JSON PR list.", error_kind="response_parse_failure") from exc
             if not isinstance(batch, list) or not batch:
                 break
             for p in batch:
@@ -742,7 +729,8 @@ class GiteaProvider:
         default), or ``None`` when nothing matches.
         """
         if not token:
-            raise ProviderError("Gitea provider needs a token to find a PR by head.")
+            raise ProviderError("Gitea provider needs a token to find a PR by head.",
+                                error_kind="no_token_configured")
         page_size = 50
         for page in range(1, self._HEAD_SEARCH_MAX_PAGES + 1):
             status, body = self._curl_with_retry(
@@ -760,7 +748,7 @@ class GiteaProvider:
             try:
                 batch = json.loads(body)
             except json.JSONDecodeError as exc:
-                raise ProviderError(f"Gitea returned non-JSON PR list: {exc}") from exc
+                raise ProviderError("Gitea returned non-JSON PR list.", error_kind="response_parse_failure") from exc
             if not isinstance(batch, list) or not batch:
                 break
             for p in batch:

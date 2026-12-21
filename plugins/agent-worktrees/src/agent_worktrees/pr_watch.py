@@ -23,6 +23,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from typing import Any, cast
 
 from . import pr_contract as pc
 from .pr_checks import checks_payload
@@ -36,11 +37,12 @@ from .providers.observation_credentials import CredentialSource
 @dataclass
 class WaitResult:
     matched: bool
-    payload: dict = field(default_factory=dict)
+    payload: dict[str, Any] = field(default_factory=dict)
+    poll_error: ProviderError | None = None
 
 
 def decorate_events(
-    events: list[dict], repo: str, pr: int, snap: pc.PRSnapshot,
+    events: list[dict[str, Any]], repo: str, pr: int, snap: pc.PRSnapshot,
     *,
     automerge_label: str = "",
     hold_labels: tuple[str, ...] = (),
@@ -52,7 +54,7 @@ def decorate_events(
     review_blocking: bool = True,
     dismiss_stale_reviews: bool | None = None,
     flow_profile: str = pc.PROFILE_PR_AGENT_MERGE,
-) -> dict:
+) -> dict[str, Any]:
     """Wrap the raw transition list into the final result payload.
 
     The base keys are field-for-field identical to the multi-machine system
@@ -173,7 +175,7 @@ def run_wait(
     acknowledged = baseline.consent_update if baseline is not None else ""
     observation_cursor = baseline.observation_cursor if baseline is not None else ""
 
-    def _decorate(events: list[dict], snap: pc.PRSnapshot) -> dict:
+    def _decorate(events: list[dict[str, Any]], snap: pc.PRSnapshot) -> dict[str, Any]:
         nonlocal acknowledged, observation_cursor
         payload = decorate_events(
             events, repo, pr, snap,
@@ -213,11 +215,13 @@ def run_wait(
     base = baseline
     last_snap: pc.PRSnapshot | None = None
     while True:
+        poll_error = None
         try:
             snap: pc.PRSnapshot | None = fetch()
         except ProviderError as exc:
             if not exc.transient:
                 raise
+            poll_error = exc
             if on_error is not None:
                 on_error(exc)
             snap = None
@@ -294,8 +298,8 @@ def run_wait(
             if last_snap is not None:
                 payload = _decorate([], last_snap)
                 payload["timed_out"] = True
-                return WaitResult(False, payload)
-            return WaitResult(False, {"repo": repo, "pr": pr, "timed_out": True})
+                return WaitResult(False, payload, poll_error)
+            return WaitResult(False, {"repo": repo, "pr": pr, "timed_out": True}, poll_error)
         if deadline is not None:
             sleep(max(0.0, min(interval, deadline - now())))
         else:
@@ -303,7 +307,7 @@ def run_wait(
 
 
 def build_fetch(
-    prcfg,
+    prcfg: Any,
     repo: str,
     number: int,
     *,
@@ -329,12 +333,17 @@ def build_fetch(
         return lambda: configured_snapshot(
             provider, repo, number, prcfg=prcfg, api_base=base, credential_source=credential_source,
         )
-    refresh_binding = token is None and getattr(prcfg, "provider", "") == "azure-devops"
+    refresh_binding = token is None and (
+        getattr(prcfg, "provider", "") == "azure-devops"
+        or bool((getattr(prcfg, "token_command", "") or "").strip())
+    )
     tok = token if token is not None or refresh_binding else account_token_for_slug(repo, prcfg)
 
     def _fetch() -> pc.PRSnapshot:
         current_token = account_token_for_slug(repo, prcfg) if refresh_binding else tok
-        return configured_snapshot(provider, repo, number, prcfg=prcfg, api_base=base, token=current_token)
+        return cast(pc.PRSnapshot, configured_snapshot(
+            provider, repo, number, prcfg=prcfg, api_base=base, token=current_token,
+        ))
 
     return _fetch
 

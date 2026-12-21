@@ -123,6 +123,15 @@ aliases rather than inheriting another account's material.
 
 Tracked status remains available; `--no-live` deliberately skips live evidence.
 A failed provider read is a visible `live_error`, not an empty live success.
+For `pr-watch wait`, `snapshot`, and `status` with `--json`, exit 3 reports
+`ok: false`, `error`, `error_kind`, and `transient`. Gitea distinguishes
+`no_token_configured`, `token_command_failed`, `transport_failure`, and
+`response_parse_failure`. Command and transport failures may also report
+`exit_code` and a bounded, redacted `stderr` tail. Invalid arguments report
+`invalid_argument` with exit 2. A wait that times out after a failed final
+poll still exits 124 and includes that failure in `poll_error`. Explicit
+`pr-status --repo ... --pr ... --json` uses the same one-shot error output;
+tracked status includes the provider fields alongside `live_error`.
 One-shot reads do not acquire durable responsibility and can run in the shared
 owner's non-checkout process context. An explicit target resolves through its
 registered control-plane configuration; no project or target is guessed.
