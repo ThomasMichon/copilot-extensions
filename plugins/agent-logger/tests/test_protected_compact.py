@@ -2278,3 +2278,115 @@ def test_windows_exclusive_commit_rejects_same_size_same_mtime_replacement(
     assert ev.is_file()
     assert b"NEW-BYTES" in ev.read_bytes()
 
+
+def test_local_reclamation_aborts_if_archive_disappears_during_disposal_prep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if not _reclaim_supported(tmp_path):
+        pytest.skip("exclusive reclamation unsupported on this filesystem")
+    from agent_logger.sync import protected_archive_reclaim
+    from agent_logger.sync.worktree_state_preservation import (
+        require_disposable_tree as real_disposable,
+    )
+
+    cfg, src, _dest = _make_cfg(tmp_path, codec="zip", redact=False)
+    live = _write_rotated_session(
+        src / "session-state", "local-arc-gone", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    removed_once = False
+
+    def _delete_archive_on_prep(path: Path) -> None:
+        nonlocal removed_once
+        real_disposable(path)
+        arc = cfg.compact_archive_root / "local-arc-gone.zip"
+        if not removed_once and arc.is_file():
+            removed_once = True
+            arc.unlink()
+
+    monkeypatch.setattr(protected_archive_reclaim, "require_disposable_tree", _delete_archive_on_prep)
+    with pytest.raises(protected_archive.ProtectedArchiveError, match="changed before reclamation"):
+        compact_mod.compact_session(
+            sessions.SessionRef("local-arc-gone", "live", live),
+            cfg.compact_archive_root,
+            codec="zip",
+            reclaim=True,
+            protection=cfg.sync_protection,
+        )
+    assert removed_once and live.is_dir()
+
+
+def test_reconcile_hub_without_redaction_requires_valid_receipt_after_sidecar_failure(
+    tmp_path: Path,
+) -> None:
+    cfg, _src, dest = _make_cfg(tmp_path, codec="zip", redact=False)
+    hub_state = dest / "box" / "session-state"
+    hub_archived = dest / "box" / "archived"
+    live = _write_rotated_session(
+        hub_state, "stale-sc-norec", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    protected_archive.archive_protected_session(
+        live, hub_archived, codec="zip", protection=cfg.sync_protection,
+    )
+    # Simulate stale sidecar mismatching the receipt (e.g. failed sidecar replacement).
+    (hub_archived / "stale-sc-norec.workspace.yaml").write_text(
+        "id: stale-sc-norec\nsummary: stale-old-metadata\n", encoding="utf-8",
+    )
+    target = LocalTarget({"path": str(dest)})
+    target.protection = cfg.sync_protection
+    assert target.reconcile_hub("box") == 0
+    assert live.is_dir()
+
+
+def test_warm_push_archives_detects_divergent_destination_sibling(tmp_path: Path) -> None:
+    cfg, src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
+    settings = cfg.sync_protection
+    sess = _write_rotated_session(
+        src / "session-state", "warm-div", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    protected_archive.archive_protected_session(
+        sess, cfg.compact_archive_root, codec="zip", protection=settings,
+    )
+    target = LocalTarget({"path": str(dest)})
+    target.protection = settings
+    assert target.push_archives(cfg.compact_archive_root, "box").ok
+
+    # Simulate OneDrive delivering a divergent same-ID tar.gz alongside the receipted hub ZIP.
+    other = _write_rotated_session(
+        tmp_path / "other" / "session-state", "warm-div", updated=NOW - timedelta(days=50), cwd="C:/repo/other",
+    )
+    sessions.get_codec("targz").archive_dir(other, dest / "box" / "archived" / "warm-div.tar.gz")
+
+    res = target.push_archives(cfg.compact_archive_root, "box")
+    assert not res.ok
+    assert "divergent destination archive representation" in res.detail
+
+
+def test_linux_reclamation_preserves_permissions_on_external_hard_link(tmp_path: Path) -> None:
+    import stat as _stat
+    import sys as _sys
+
+    from agent_logger.sync import protected_archive_reclaim
+
+    if _sys.platform != "linux":
+        pytest.skip("Linux external hardlink fchmod test")
+    if not protected_archive_reclaim.probe_exclusive_reclamation_supported(tmp_path):
+        pytest.skip("filesystem does not support Linux F_SETLEASE")
+
+    staged = tmp_path / "staged.hlink.tmp"
+    verified_dir = tmp_path / "verified.hlink.tmp"
+    staged.mkdir()
+    verified_dir.mkdir()
+    ev = staged / "events.jsonl"
+    ev.write_text('{"type": "session.start"}\n', encoding="utf-8")
+    os.chmod(ev, 0o640)
+    external = tmp_path / "external-hardlink.jsonl"
+    os.link(ev, external)
+    st = ev.lstat()
+    snap = {"events.jsonl": (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)}
+
+    result = protected_archive_reclaim._commit_staged_posix_with_leases(
+        staged, verified_dir, snap, ["events.jsonl"],
+    )
+    assert result == (False, True)
+    assert _stat.S_IMODE(external.stat().st_mode) == 0o640
+

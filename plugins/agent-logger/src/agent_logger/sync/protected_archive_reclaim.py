@@ -700,6 +700,11 @@ def _commit_staged_posix_with_leases(
 
         for _member, fd, _mode in fds:
             try:
+                # staged_root/<member> is already unlinked, so st_nlink > 1
+                # means an external hard link exists outside the session tree:
+                # refuse to fchmod(0) so external link permissions stay intact.
+                if os.fstat(fd).st_nlink > 1:
+                    return _rollback_leases()
                 os.fchmod(fd, 0)
             except OSError:
                 return _rollback_leases()

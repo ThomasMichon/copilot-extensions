@@ -530,7 +530,15 @@ def archive_and_reclaim_protected_session(
     )
     if not can_reclaim:
         return ref, False
-    removed = _reclaim_session_if_unchanged(session_dir, before_snapshot)
+    try:
+        archive_rev = _stat_revision(_fs._lstat(ref.path))
+    except OSError as exc:
+        raise ProtectedArchiveError(
+            f"verified archive unavailable before reclamation for {ref.id}: {exc}"
+        ) from exc
+    removed = _reclaim_session_if_unchanged(
+        session_dir, before_snapshot, archive_check=(ref.path, archive_rev),
+    )
     if removed is None:
         raise ProtectedArchiveError(
             f"live session changed before reclamation; retaining live directory for {ref.id}"
@@ -568,8 +576,10 @@ def reconcile_protected_hub(
         except OSError:
             continue
         # Single-pass verification + digest computation (reused for live coverage).
+        # Require a current artifact-group receipt even when redaction is off so
+        # a partial archive/sidecar replacement never authorizes reclamation.
         arc_digests = verified_protected_archive_digests(
-            ref, protection, require_receipt=protection.redact_secrets,
+            ref, protection, require_receipt=True,
         )
         if arc_digests is None:
             continue
@@ -712,9 +722,10 @@ def push_protected_archives(
             for item in session_files
         )
 
-        # Warm fast path: unchanged single-codec archive with valid source and
-        # destination receipts needs no decompression or rehashing.
-        if src_receipt_ok and len(overlaps) == 1 and not needs_copy:
+        # Warm fast path: unchanged single-codec archive (on both source AND
+        # destination) with valid receipts needs no decompression or rehashing.
+        dest_overlaps = sessions._archive_refs_for_id(sid, dest)
+        if src_receipt_ok and len(overlaps) == 1 and len(dest_overlaps) == 1 and not needs_copy:
             continue
 
         # Cold, changed, unreceipted, or multi-codec path: full verification.
