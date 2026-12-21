@@ -190,30 +190,32 @@ class GiteaProvider:
         token: str | ObservationCredentials,
         *,
         payload: dict[str, Any] | None = None,
+        raise_on_transport_error: bool = False,
     ) -> tuple[int, str]:
-        """``_curl`` with bounded retry on transient failures.
-        Returns ``(status, body)``; ``status == 0`` means a curl-level failure
-        persisted across all attempts.  A *transient* status (5xx / 408 / 429 /
-        curl error) is retried with exponential backoff; a permanent status
-        (2xx success or a 4xx) returns immediately.  This is the linchpin of the
-        label-apply reliability fix: the required ``source:<machine>`` labels
-        live on label-list **page 2**, so any single un-retried blip on that
-        page used to silently drop them (see ``_all_labels``).
+        """Retry transient responses with bounded exponential backoff.
+
+        A final curl error returns ``(0, "")`` unless the caller opts in to
+        raising it with its original diagnostics.
         """
         delay = _LABEL_BACKOFF
         response: tuple[int, str] = (0, "")
+        last_error: ProviderError | None = None
         for attempt in range(1, _LABEL_RETRIES + 1):
             try:
                 response = self._curl(method, url, token, payload=payload)
+                last_error = None
             except ObservationCredentialError:
                 raise
-            except ProviderError:
+            except ProviderError as error:
                 response = (0, "")
+                last_error = error
             status, _body = response
             if status not in _TRANSIENT_LABEL_HTTP or attempt == _LABEL_RETRIES:
-                return response
+                break
             time.sleep(delay)
             delay *= 2
+        if raise_on_transport_error and last_error is not None:
+            raise last_error
         return response
 
     def _all_labels(self, scope: PRScope, token: str) -> dict[str, int]:

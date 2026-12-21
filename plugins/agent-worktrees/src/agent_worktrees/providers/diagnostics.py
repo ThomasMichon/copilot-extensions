@@ -5,8 +5,7 @@ from __future__ import annotations
 import re
 
 _SECRET_FIELD = re.compile(
-    r"(?i)\b([\w-]*(?:token|password|secret|api[_-]?key)\b['\"]?\s*[:=]\s*)"
-    r"""(?:"[^"\r\n]*"|'[^'\r\n]*'|[^&,\s]+)""",
+    r"(?i)\b([\w-]*(?:token|password|secret|api[_-]?key)\b['\"]?\s*[:=]\s*)[^\r\n]*",
 )
 
 

@@ -7,6 +7,7 @@ import json
 import subprocess
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import NoReturn
 
 import pytest
@@ -51,6 +52,26 @@ def test_command_failure_reports_redacted_stderr_without_stdout(monkeypatch: pyt
     assert exc.details["stderr"].endswith("Authorization: ***\ncache offline")
     for secret in (token, "synthetic-private-argument"):
         assert secret not in str(exc) + str(exc.details)
+
+
+@pytest.mark.parametrize("secret_field", [
+    "password=fixture-prefix&fixture-suffix",
+    "password=fixture-prefix,fixture-suffix",
+    r'"password": "fixture-prefix\"fixture-suffix"',
+    r"'password': 'fixture-prefix\'fixture-suffix'",
+])
+def test_empty_stdout_failure_masks_entire_secret_field(
+    monkeypatch: pytest.MonkeyPatch, secret_field: str,
+) -> None:
+    monkeypatch.delenv("FIXTURE_TOKEN", raising=False)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k:
+                        _proc(returncode=7, stderr=f"{secret_field}\ncache offline"))
+    with pytest.raises(ProviderError, match="exited with code 7") as error:
+        base.resolve_token(cfg.PRConfig(token_command="credential-helper", token_env="FIXTURE_TOKEN"))
+    exc = error.value
+    assert exc.details["stderr"].endswith("***\ncache offline")
+    for diagnostic in (str(exc), exc.details["stderr"]):
+        assert "fixture-prefix" not in diagnostic and "fixture-suffix" not in diagnostic
 
 
 @pytest.mark.parametrize("failure,reason", [
@@ -113,21 +134,41 @@ def test_tracked_json_status_reports_classified_provider_error(
     assert payload["live_error"] == "Gitea observation failed"
 
 
-def test_wait_recovers_when_token_command_comes_back(monkeypatch: pytest.MonkeyPatch) -> None:
-    results = iter([_proc(returncode=1, stderr="cache unavailable"), _proc(stdout="renewed")])
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: next(results))
-    monkeypatch.setattr(
-        gitea.GiteaProvider, "get_snapshot",
-        lambda self, repo, number, *, api_base, token: pc.PRSnapshot(merged=token == "renewed"),
+@pytest.mark.parametrize("first_poll_fails", [False, True])
+def test_wait_resolves_token_command_lazily_and_caches_success(
+    monkeypatch: pytest.MonkeyPatch, first_poll_fails: bool,
+) -> None:
+    command_calls = 0
+    snapshot_tokens: list[str] = []
+    successful_polls = 2 if first_poll_fails else 3
+
+    def run(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        nonlocal command_calls
+        command_calls += 1
+        if first_poll_fails and command_calls == 1:
+            return _proc(returncode=1, stderr="cache unavailable")
+        return _proc(stdout="renewed")
+
+    def snapshot(*args: object, token: str, **kwargs: object) -> pc.PRSnapshot:
+        snapshot_tokens.append(token)
+        return pc.PRSnapshot(merged=len(snapshot_tokens) == successful_polls)
+
+    monkeypatch.delenv("FIXTURE_TOKEN", raising=False)
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(gitea.GiteaProvider, "get_snapshot", snapshot)
+    fetch = prw.build_fetch(
+        cfg.PRConfig(provider="gitea", token_command="credential-helper", token_env="FIXTURE_TOKEN"), "o/r", 5,
     )
+    assert command_calls == 0
     errors: list[ProviderError] = []
     result = prw.run_wait(
-        repo="o/r", pr=5, until=["merged"], baseline=None,
-        fetch=prw.build_fetch(cfg.PRConfig(provider="gitea", token_command="credential-helper"), "o/r", 5),
+        repo="o/r", pr=5, until=["merged"], baseline=None, fetch=fetch,
         timeout=10, interval=1, now=_Clock().now, sleep=lambda _: None, on_error=errors.append,
     )
     assert result.matched
-    assert [error.error_kind for error in errors] == ["token_command_failed"]
+    assert snapshot_tokens == ["renewed"] * successful_polls
+    assert command_calls == (2 if first_poll_fails else 1)
+    assert [error.error_kind for error in errors] == (["token_command_failed"] if first_poll_fails else [])
 
 
 @pytest.fixture
@@ -267,6 +308,55 @@ def test_curl_transport_failure_does_not_report_stdout(
     assert exc.error_kind == "transport_failure" and exc.transient
     assert exc.details == {"exit_code": return_code, "stderr": "connection closed"}
     assert str(exc).endswith("connection closed")
+
+
+@pytest.mark.parametrize("surface", ["provider", "snapshot", "wait"])
+def test_review_transport_exhaustion_preserves_diagnostics(
+    surface: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    watch_binding: dict[str, str],
+) -> None:
+    requests: list[str] = []
+
+    def run(args: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if any("/pulls/42/reviews?" in arg for arg in args):
+            requests.append("reviews")
+            return _proc(returncode=56, stderr="connection reset\npassword=fixture-secret&fixture-suffix")
+        assert any(arg.endswith("/pulls/42") for arg in args)
+        requests.append("pull")
+        return _proc(stdout='{"state":"open","head":{"sha":"deadbeef"}}\n200')
+
+    monkeypatch.setattr(gitea, "run_cli", run)
+    monkeypatch.setattr(gitea, "time", SimpleNamespace(sleep=lambda _: None))
+    expected_details = {"exit_code": 56, "stderr": "connection reset\npassword=***"}
+    if surface == "provider":
+        with pytest.raises(ProviderError) as error:
+            gitea.GiteaProvider().get_snapshot("owner/repository", 42, api_base="https://forge.example", token="t")
+        exc = error.value
+        assert exc.error_kind == "transport_failure" and exc.transient is True
+        assert exc.details == expected_details
+        assert "fixture-suffix" not in str(exc)
+    else:
+        args = [surface, "owner/repository", "42", "--json", "--token", "t"]
+        if surface == "wait":
+            monkeypatch.setattr(pr_cli, "_tracked_pr_head_evidence", lambda *args: ("", ""))
+            run_wait = prw.run_wait
+            monkeypatch.setattr(prw, "run_wait", lambda **kwargs: run_wait(
+                **kwargs, now=_Clock().now, sleep=lambda _: None,
+            ))
+            args += ["--foreground-only", "--timeout", "1"]
+        assert pr_cli.cmd_pr_watch_dispatch(args) == (124 if surface == "wait" else 3)
+        captured = capsys.readouterr()
+        payload = json.loads(captured.out)
+        if surface == "wait":
+            assert payload["timed_out"] is True
+            payload = payload["poll_error"]
+        else:
+            assert payload["ok"] is False
+        assert payload["error_kind"] == "transport_failure" and payload["transient"] is True
+        for key, value in expected_details.items():
+            assert payload[key] == value
+        assert "fixture-suffix" not in captured.out + captured.err
+    assert requests == ["pull"] + ["reviews"] * gitea._LABEL_RETRIES
 
 
 @pytest.mark.parametrize("body", ["not JSON", "[]"])

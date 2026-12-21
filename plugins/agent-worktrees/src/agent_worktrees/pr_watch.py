@@ -322,6 +322,8 @@ def build_fetch(
     ``token`` override else ``resolve_token(prcfg)`` -- the vault/env binding).
     The provider's ``get_snapshot`` does the actual read; an unsupported provider
     raises :class:`ProviderError` here (fail fast), never a hang.
+    Azure DevOps refreshes its binding on each poll. Other token commands are
+    resolved on demand and cached after success.
     A selected ``credential_source`` bypasses legacy token resolution and renews
     at each native request, not at this fetcher's construction or polling cycle.
     """
@@ -333,14 +335,20 @@ def build_fetch(
         return lambda: configured_snapshot(
             provider, repo, number, prcfg=prcfg, api_base=base, credential_source=credential_source,
         )
-    refresh_binding = token is None and (
-        getattr(prcfg, "provider", "") == "azure-devops"
-        or bool((getattr(prcfg, "token_command", "") or "").strip())
-    )
-    tok = token if token is not None or refresh_binding else account_token_for_slug(repo, prcfg)
+    refresh_binding = token is None and getattr(prcfg, "provider", "") == "azure-devops"
+    lazy_binding = token is None and bool((getattr(prcfg, "token_command", "") or "").strip())
+    cached_token = token
+    if token is None and not (refresh_binding or lazy_binding):
+        cached_token = account_token_for_slug(repo, prcfg)
 
     def _fetch() -> pc.PRSnapshot:
-        current_token = account_token_for_slug(repo, prcfg) if refresh_binding else tok
+        nonlocal cached_token
+        if refresh_binding:
+            current_token = account_token_for_slug(repo, prcfg)
+        else:
+            if lazy_binding and cached_token is None:
+                cached_token = account_token_for_slug(repo, prcfg)
+            current_token = cached_token
         return cast(pc.PRSnapshot, configured_snapshot(
             provider, repo, number, prcfg=prcfg, api_base=base, token=current_token,
         ))
