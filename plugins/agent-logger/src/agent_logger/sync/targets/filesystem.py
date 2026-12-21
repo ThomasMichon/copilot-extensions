@@ -39,10 +39,8 @@ from agent_logger.sync.lock import sync_lock as sync_lock
 from agent_logger.sync.log_archive_readback import ProcessLogReadback, filesystem_log_readback
 from agent_logger.sync.publication_directory import PublicationDirectory, publication_directory
 from agent_logger.sync.meta import (
-    heartbeat_sync_meta,
-    read_sync_meta,
-    write_process_log_meta,
-    write_sync_meta as write_sync_meta,
+    heartbeat_sync_meta, read_sync_meta, write_pass_outcome_meta,
+    write_process_log_meta, write_sync_meta as write_sync_meta,
 )
 from agent_logger.sync.provenance import (
     MAX_PROVENANCE_BYTES,
@@ -1872,6 +1870,7 @@ class FilesystemTarget(Target):
                 excluded_measurement_complete=detritus.measurement_complete,
                 deferred_sessions=_deferred_session_ids(locked_paths),
                 index_deferred=_index_deferred(locked_paths),
+                deferred_files=tuple(str(path) for path in locked_paths),
             )
 
     def _record_process_log_health(
@@ -1945,22 +1944,12 @@ class FilesystemTarget(Target):
         try:
             copied, nbytes, locked_paths = _copy_process_logs(log_root, dest, source_identity)
         except (OSError, ValueError) as exc:
-            # ValueError surfaces here only from the root-pinning open
-            # itself (e.g. the configured root was replaced with a symlink
-            # between this method's own validation above and the copy) --
-            # a genuinely unsafe root, not the benign per-file skip
-            # `_copy_process_logs` already handles internally.
-            self._record_process_log_health(
-                machine, "partial", reason="process-log copy failed", root=root,
-            )
+            self._record_process_log_health(machine, "partial", reason="process-log copy failed", root=root)
             return PushResult(ok=False, detail=f"process-log copy failed: {exc}")
         detail = f"-> {dest}"
         if locked_paths:
             examples = ", ".join(path.name for path in locked_paths[:3])
             detail += f" (skipped {len(locked_paths)} locked file(s), will retry: {examples})"
-            # ok=True here means "the pass ran," not "every file landed" --
-            # at least one log was deferred (locked/rotated), so persisted
-            # health must reflect that, exactly like an outright failure.
         self._record_process_log_health(
             machine, "partial" if locked_paths else "ok",
             tuple(path.name for path in locked_paths), root=root,
@@ -1974,14 +1963,26 @@ class FilesystemTarget(Target):
     def sync_status(self, machine: str) -> SyncStatus:
         try:
             machine_root = _existing_relative_directory(self._root(), Path(machine))
-            metadata = (
-                read_sync_meta(machine_root)
-                if machine_root is not None
-                else None
-            )
+            metadata = read_sync_meta(machine_root) if machine_root is not None else None
             return SyncStatus(supported=True, metadata=metadata)
         except (OSError, ValueError) as exc:
             return SyncStatus(supported=True, error=str(exc))
+
+    def record_pass_outcome(
+        self, machine: str, pass_outcome: dict[str, Any], accounting: dict[str, Any],
+        *, session_deferrals: tuple[str, ...] | None = None, prior_session_streak: int | None = None,
+    ) -> dict[str, Any]:
+        try:
+            with self._machine_publication(machine, readonly=True) as root:
+                machine_root = _existing_relative_directory(root, Path(machine))
+        except OSError:
+            return dict(pass_outcome)
+        if machine_root is None:
+            return dict(pass_outcome)
+        return write_pass_outcome_meta(
+            machine_root, pass_outcome, accounting,
+            session_deferrals=session_deferrals, prior_session_streak=prior_session_streak,
+        )
 
     def heartbeat(self, machine: str) -> None:
         """Re-stamp destination health metadata, no transfer -- see
