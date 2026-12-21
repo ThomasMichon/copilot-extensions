@@ -263,6 +263,41 @@ def matches_requested_profile(
     )
 
 
+def matches_lock_owner(
+    status: dict[str, Any] | None,
+    *,
+    current_owner: bool,
+    pid: int,
+    start_token: str,
+    expected_binding: dict[str, str] | None,
+    expected_settings: dict[str, Any],
+    read_prepared_for_pid: Callable[[], dict[str, Any] | None],
+) -> bool:
+    """True when a live lock-holding PID matches the requested supervisor plan."""
+    if current_owner and isinstance(status, dict):
+        return matches_requested_profile(
+            status, expected_binding, expected_settings, pid, read_prepared_for_pid,
+        )
+    prepared = read_prepared_for_pid()
+    if not isinstance(prepared, dict):
+        return False
+    generation = prepared.get("generation")
+    if not isinstance(generation, dict) or generation.get("pid") != pid:
+        return False
+    recorded_token = generation.get("start_token")
+    if recorded_token is not None and recorded_token != start_token:
+        return False
+    if prepared.get("settings") != expected_settings:
+        return False
+    if (
+        expected_binding is not None
+        and "profile_binding" in prepared
+        and prepared["profile_binding"] != expected_binding
+    ):
+        return False
+    return True
+
+
 def write_cycle_failure(
     scope: str, expected_cycle_id: int, *, start_token: str | None = None,
 ) -> None:

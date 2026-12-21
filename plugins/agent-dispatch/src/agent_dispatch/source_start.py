@@ -664,7 +664,7 @@ def ensure_supervisor(
     from .install_paths import capture_supervisor_environment, temporary_environment
     from .single_instance import is_locked, lock_path_for, read_holder_pid
     from .supervisor_status_io import (
-        completed_cycle_ready, first_cycle_pending, matches_requested_profile,
+        completed_cycle_ready, first_cycle_pending, matches_lock_owner,
         read_status, runtime_status_path,
     )
     from .supervisor_source import (
@@ -822,6 +822,25 @@ def ensure_supervisor(
             raise RuntimeError(f"supervisor readiness observation is unavailable: {error}")
         if not spawned and time.monotonic() >= next_discovery_check:
             _maybe_spawn_candidate(status)
+        holder_pid = read_holder_pid(lock) if is_locked(lock) else None
+        holder_birth = process_start_token(holder_pid) if type(holder_pid) is int and holder_pid > 0 else None
+        generation = status.get("generation") if isinstance(status, dict) else None
+        current_owner = (
+            isinstance(status, dict) and isinstance(generation, dict)
+            and type(holder_pid) is int and bool(holder_birth)
+            and generation.get("pid") == holder_pid
+            and generation.get("start_token") == holder_birth
+            and status.get("runtime_version") == __version__
+        )
+        if owner_observed_at is None and type(holder_pid) is int and isinstance(holder_birth, str) and holder_birth and checked_owner != (holder_pid, holder_birth):
+            checked_owner = (holder_pid, holder_birth)
+            if matches_lock_owner(
+                status, current_owner=current_owner, pid=holder_pid, start_token=holder_birth,
+                expected_binding=expected_binding, expected_settings=expected_settings,
+                read_prepared_for_pid=lambda: _read_prepared(holder_pid),
+            ):
+                owner_observed_at = time.monotonic()
+                deadline = max(deadline, owner_observed_at + min(_SUPERVISOR_OWNER_SETTLE_GRACE_S, _SUPERVISOR_READINESS_TIMEOUT_S))
         if status is None:
             if time.monotonic() >= deadline:
                 detail = unconfirmed_readiness_detail(
@@ -833,35 +852,22 @@ def ensure_supervisor(
                 )
             time.sleep(0.1)
             continue
-        generation = status.get("generation")
-        if isinstance(generation, dict):
-            pid = generation.get("pid")
-            birth = process_start_token(pid) if type(pid) is int and pid > 0 else None
-            current_owner = (
-                birth and generation.get("start_token") == birth
-                and status.get("runtime_version") == __version__
-                and is_locked(lock) and read_holder_pid(lock) == pid
-            )
-            if current_owner:
-                assert isinstance(pid, int) and isinstance(birth, str)
-                if owner_observed_at is None and checked_owner != (pid, birth):
-                    checked_owner = (pid, birth)
-                    if matches_requested_profile(status, expected_binding, expected_settings, pid, lambda: _read_prepared(pid)):
-                        owner_observed_at = time.monotonic()
-                        deadline = max(deadline, owner_observed_at + min(_SUPERVISOR_OWNER_SETTLE_GRACE_S, _SUPERVISOR_READINESS_TIMEOUT_S))
-                ready = completed_cycle_ready(status)
-                pending = pending_on_timeout and first_cycle_pending(status)
-                if ready or (time.monotonic() >= deadline and pending):
-                    prepared = _read_prepared(pid)
-                    if prepared is not None and prepared["generation"]["pid"] == pid:
-                        if prepared.get("settings") != expected_settings:
-                            raise RuntimeError("selected supervisor effective settings do not match startup plan")
-                        if ready:
-                            return {"status": "ready", "pid": pid}
-                        print("WARNING: The supervisor is running, but its first cycle is not complete yet.", file=sys.stderr)
-                        return {"status": "first-cycle-pending", "pid": pid}
-                if time.monotonic() >= deadline and status.get("first_cycle_failed") is True and "completed_cycle" not in status:
-                    raise RuntimeError("Source supervisor's first cycle failed before readiness was confirmed")
+        if current_owner:
+            assert isinstance(holder_pid, int)
+            pid = holder_pid
+            ready = completed_cycle_ready(status)
+            pending = pending_on_timeout and first_cycle_pending(status)
+            if ready or (time.monotonic() >= deadline and pending):
+                prepared = _read_prepared(pid)
+                if prepared is not None and prepared["generation"]["pid"] == pid:
+                    if prepared.get("settings") != expected_settings:
+                        raise RuntimeError("selected supervisor effective settings do not match startup plan")
+                    if ready:
+                        return {"status": "ready", "pid": pid}
+                    print("WARNING: The supervisor is running, but its first cycle is not complete yet.", file=sys.stderr)
+                    return {"status": "first-cycle-pending", "pid": pid}
+            if time.monotonic() >= deadline and status.get("first_cycle_failed") is True and "completed_cycle" not in status:
+                raise RuntimeError("Source supervisor's first cycle failed before readiness was confirmed")
         if time.monotonic() >= deadline:
             detail = unconfirmed_readiness_detail(
                 elapsed=time.monotonic() - started, lock=lock, status=status,

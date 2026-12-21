@@ -644,3 +644,230 @@ def test_ensure_supervisor_preserves_settle_grace_across_same_version_profile_ha
     assert len(prepared_scans) <= 3
 
 
+def test_ensure_supervisor_grants_settle_grace_when_peer_candidate_wins_lock_before_status_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When an earlier same-version peer candidate (holder_pid != candidate_pid)
+    acquires the singleton lock late in the 60s window while status.json still
+    shows the retiring predecessor, ensure_supervisor must verify the lock holder
+    via read_prepared(holder_pid) and grant the one-time 30s settle grace."""
+    from agent_dispatch import __version__, companion, config, single_instance, source_start
+    from agent_dispatch import supervisor_source, supervisor_status_io
+
+    plan = _configured_plan(monkeypatch, tmp_path)
+    settings: dict[str, Any] = {"fixture": "settings"}
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    monkeypatch.setattr(config, "run_dir", lambda: tmp_path / "control")
+    monkeypatch.setattr(single_instance, "is_locked", lambda _: True)
+
+    prepared_scans: list[tuple[float, int | None]] = []
+
+    def peer_read_prepared(
+        _root: Path, *_a: Any, pid: int | None = None, **_k: Any,
+    ) -> dict[str, Any] | None:
+        prepared_scans.append((clock[0], pid))
+        if pid is None:
+            # Simulates ensure_supervisor's own candidate sorting ahead of the peer.
+            return {
+                "generation": {"pid": 3596, "start_token": "cand-birth"},
+                "settings": settings,
+            } if clock[0] >= 1.0 else None
+        if pid == 10920:
+            return {
+                "generation": {"pid": 10920, "start_token": "peer-birth"},
+                "settings": settings,
+            }
+        if pid == 3596 and clock[0] >= 1.0:
+            return {
+                "generation": {"pid": 3596, "start_token": "cand-birth"},
+                "settings": settings,
+            }
+        return None
+
+    monkeypatch.setattr(supervisor_source, "read_prepared", peer_read_prepared)
+    monkeypatch.setattr(
+        supervisor_source, "spawn_candidate",
+        lambda *_a, **_k: SimpleNamespace(pid=3596, poll=lambda: None),
+    )
+    clock = [0.0]
+    monkeypatch.setattr(
+        single_instance, "read_holder_pid",
+        lambda _lock: 10920 if clock[0] >= 51.0 else 700,
+    )
+    monkeypatch.setattr(
+        companion, "process_start_token",
+        lambda pid: {700: "old-birth", 10920: "peer-birth", 3596: "cand-birth"}.get(pid),
+    )
+    monkeypatch.setattr(
+        source_start, "time",
+        SimpleNamespace(
+            monotonic=lambda: clock[0],
+            sleep=lambda duration: clock.__setitem__(0, round(clock[0] + duration, 6)),
+        ),
+    )
+
+    def read_status(_path: Path) -> tuple[dict[str, Any], None]:
+        # status.json stays on predecessor 0.29.27-dev1 past the 60s window until peer converges.
+        if clock[0] < 78.0:
+            return {
+                "generation": {"pid": 700, "start_token": "old-birth"},
+                "runtime_version": "0.29.27-dev1",
+                "cycle_state": "completed",
+            }, None
+        return {
+            "generation": {"pid": 10920, "start_token": "peer-birth"},
+            "runtime_version": __version__,
+            "cycle_id": 5,
+            "cycle_started_at": 75.0,
+            "updated_at": 78.0,
+            "cycle_state": "completed",
+            "first_cycle_failed": False,
+            "completed_cycle": {
+                "generation": {"pid": 10920, "start_token": "peer-birth"},
+                "runtime_version": __version__,
+                "cycle_id": 5,
+                "started_at": 75.0,
+                "completed_at": 78.0,
+            },
+        }, None
+
+    monkeypatch.setattr(supervisor_status_io, "read_status", read_status)
+    assert source_start.ensure_supervisor(tmp_path, plan=plan, pending_on_timeout=True) == {
+        "status": "ready", "pid": 10920,
+    }
+    assert 78.0 <= clock[0] < 81.5
+    # Must not poll read_prepared on every 100ms tick (once per holder + initial/spawn/ready).
+    assert len(prepared_scans) <= 6
+
+
+@pytest.mark.parametrize("stale_status", ["predecessor", "absent"])
+def test_ensure_supervisor_fails_closed_when_peer_candidate_stalls_before_status_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale_status: str,
+) -> None:
+    """A verified peer candidate that holds the lock without ever updating status.json
+    gets only the one-time bounded 30s settle grace and then fails closed."""
+    from agent_dispatch import companion, config, single_instance, source_start
+    from agent_dispatch import supervisor_source, supervisor_status_io
+
+    plan = _configured_plan(monkeypatch, tmp_path)
+    settings: dict[str, Any] = {"fixture": "settings"}
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    monkeypatch.setattr(config, "run_dir", lambda: tmp_path / "control")
+    monkeypatch.setattr(single_instance, "is_locked", lambda _: True)
+    monkeypatch.setattr(
+        supervisor_source, "read_prepared",
+        lambda _root, *_a, pid=None, **_k: (
+            {"generation": {"pid": 10920, "start_token": "peer-birth"}, "settings": settings}
+            if pid in {None, 10920} else None
+        ),
+    )
+    clock = [0.0]
+    monkeypatch.setattr(
+        single_instance, "read_holder_pid",
+        lambda _lock: 10920 if clock[0] >= 51.0 else 700,
+    )
+    monkeypatch.setattr(
+        companion, "process_start_token",
+        lambda pid: "peer-birth" if pid == 10920 else "old-birth",
+    )
+    monkeypatch.setattr(
+        source_start, "time",
+        SimpleNamespace(
+            monotonic=lambda: clock[0],
+            sleep=lambda duration: clock.__setitem__(0, round(clock[0] + duration, 6)),
+        ),
+    )
+    monkeypatch.setattr(
+        supervisor_status_io, "read_status",
+        lambda _path: (
+            (None, None) if stale_status == "absent" else (
+                {
+                    "generation": {"pid": 700, "start_token": "old-birth"},
+                    "runtime_version": "0.29.27-dev1",
+                    "cycle_state": "completed",
+                },
+                None,
+            )
+        ),
+    )
+    with pytest.raises(RuntimeError, match="native application readiness remains unconfirmed"):
+        source_start.ensure_supervisor(tmp_path, plan=plan, pending_on_timeout=True)
+    assert clock[0] == pytest.approx(81.0)
+
+
+def test_ensure_supervisor_denies_pre_status_settle_grace_for_mismatched_prepared_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lock holder whose prepared record does not match the requested profile
+    must not receive pre-status settle grace and fails closed at the 60s deadline."""
+    import hashlib
+    from agent_dispatch import companion, config, single_instance, source_start
+    from agent_dispatch import supervisor_source, supervisor_status_io
+    from agent_dispatch.supervisor_profile import MasterProfile
+
+    base_plan = _configured_plan(monkeypatch, tmp_path)
+    profile = tmp_path / "custom-supervisor.env"
+    profile_bytes = b"AGENT_DISPATCH_SUPERVISE_MODE=serve\n"
+    profile.write_bytes(profile_bytes)
+    profile_gen = hashlib.sha256(profile_bytes).hexdigest()
+    plan = source_start.SupervisorStartupPlan(
+        base_plan.root, base_plan.args, base_plan.machine, base_plan.env,
+        base_plan.scope, base_plan.argv, profile, profile_gen, {},
+    )
+    settings: dict[str, Any] = {"fixture": "settings"}
+    new_binding = MasterProfile(
+        profile, profile_gen, list(plan.argv), source_primary=True, profile_values={},
+    ).preparation()
+    wrong_binding = {**new_binding, "generation": "0" * 64}
+
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    monkeypatch.setattr(config, "run_dir", lambda: tmp_path / "control")
+    monkeypatch.setattr(single_instance, "is_locked", lambda _: True)
+    monkeypatch.setattr(
+        supervisor_source, "read_prepared",
+        lambda _root, *_a, pid=None, **_k: (
+            {
+                "generation": {"pid": 10920, "start_token": "peer-birth"},
+                "settings": settings,
+                "profile_binding": wrong_binding,
+            }
+            if pid == 10920 else None
+        ),
+    )
+    monkeypatch.setattr(
+        supervisor_source, "spawn_candidate",
+        lambda *_a, **_k: SimpleNamespace(pid=3596, poll=lambda: None),
+    )
+    clock = [0.0]
+    monkeypatch.setattr(
+        single_instance, "read_holder_pid",
+        lambda _lock: 10920 if clock[0] >= 51.0 else 700,
+    )
+    monkeypatch.setattr(
+        companion, "process_start_token",
+        lambda pid: "peer-birth" if pid == 10920 else "old-birth",
+    )
+    monkeypatch.setattr(
+        source_start, "time",
+        SimpleNamespace(
+            monotonic=lambda: clock[0],
+            sleep=lambda duration: clock.__setitem__(0, round(clock[0] + duration, 6)),
+        ),
+    )
+    monkeypatch.setattr(
+        supervisor_status_io, "read_status",
+        lambda _path: (
+            {
+                "generation": {"pid": 700, "start_token": "old-birth"},
+                "runtime_version": "0.29.27-dev1",
+                "cycle_state": "completed",
+            },
+            None,
+        ),
+    )
+    with pytest.raises(RuntimeError, match="native application readiness remains unconfirmed"):
+        source_start.ensure_supervisor(tmp_path, plan=plan, pending_on_timeout=True)
+    assert clock[0] == pytest.approx(60.0)
+
+
+
