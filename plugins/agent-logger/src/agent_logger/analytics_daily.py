@@ -90,13 +90,31 @@ def _stat_token(path: Path) -> str:
         return "absent"
 
 
-def _session_fingerprint(ref: sessions.SessionRef) -> str | None:
-    """Fingerprint every file consumed by ``analyze_session`` (including absent markers)."""
-    parts = [f"v{SESSION_ANALYTICS_VERSION}", ref.kind]
+def _session_fingerprint(
+    ref: sessions.SessionRef,
+    *,
+    source_layout: str | None = None,
+    venue_kind: str | None = None,
+    source_marker_token: str | None = None,
+) -> str | None:
+    """Fingerprint every file and provenance input consumed by ``analyze_session``."""
+    parts = [
+        f"v{SESSION_ANALYTICS_VERSION}",
+        ref.kind,
+        f"layout={source_layout or 'unknown'}",
+        f"venue={venue_kind or 'unknown'}",
+    ]
+    if source_marker_token is not None:
+        parts.append(f"marker={source_marker_token}")
     if ref.is_archive:
         arc_tok = _stat_token(ref.path)
         if arc_tok == "absent":
             return None
+        try:
+            codec_name = sessions.codec_for_archive(ref.path).name
+        except ValueError:
+            codec_name = "unknown"
+        parts.append(f"codec={codec_name}")
         parts.append(f"archive={arc_tok}")
         if ref.store is not None:
             for sidecar in _CONSUMED_ARCHIVE_SIDECARS:
@@ -371,7 +389,9 @@ def compile_daily_analytics(
     for source_key, source_layout, venue_kind, refs in sources:
         for ref in refs:
             cache_key = f"{source_key}::{ref.id}::{since or 'all'}"
-            fp = _session_fingerprint(ref)
+            fp = _session_fingerprint(
+                ref, source_layout=source_layout, venue_kind=venue_kind
+            )
             cached = cache_entries.get(cache_key) if fp and use_cache else None
             if (
                 isinstance(cached, dict)

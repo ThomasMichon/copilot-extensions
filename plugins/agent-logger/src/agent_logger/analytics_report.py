@@ -198,8 +198,10 @@ def build_report(
     accounting_counts: Counter[str] = Counter()
     broken_journal_chains = 0
     rotated_sessions = 0
+    unknown_journal_status = 0
     for d in filtered:
-        prov = d.get("provenance") if isinstance(d.get("provenance"), dict) else {}
+        raw_prov = d.get("provenance")
+        prov: dict[str, Any] = raw_prov if isinstance(raw_prov, dict) else {}
         storage_counts[str(prov.get("storage_kind") or d.get("source_kind") or "unknown")] += 1
         codec_val = prov.get("archive_codec")
         if codec_val:
@@ -207,9 +209,12 @@ def build_report(
         layout_counts[str(prov.get("source_layout") or "unknown")] += 1
         venue_counts[str(prov.get("venue_kind") or "unknown")] += 1
         accounting_counts[str(d.get("accounting_source") or "unknown")] += 1
-        if prov.get("journal_chain_complete") is False:
+        chain_complete = prov.get("journal_chain_complete")
+        if chain_complete is None:
+            unknown_journal_status += 1
+        elif chain_complete is False:
             broken_journal_chains += 1
-        if int(prov.get("journal_segments") or 0) > 1:
+        if prov.get("journal_rotated") is True or int(prov.get("journal_segments") or 0) > 1:
             rotated_sessions += 1
 
     coverage = {
@@ -220,6 +225,7 @@ def build_report(
         "by_accounting_source": dict(sorted(accounting_counts.items())),
         "rotated_sessions": rotated_sessions,
         "broken_journal_chains": broken_journal_chains,
+        "unknown_journal_status": unknown_journal_status,
     }
 
     comparison: dict[str, Any] | None = None
@@ -549,7 +555,8 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             lines.append(f"- **Accounting sources:** {acct_bits}")
         lines.append(
             f"- **Rotated journals:** {int(cov.get('rotated_sessions') or 0):,} "
-            f"| **Broken journal chains:** {int(cov.get('broken_journal_chains') or 0):,}"
+            f"| **Broken journal chains:** {int(cov.get('broken_journal_chains') or 0):,} "
+            f"| **Unknown journal status:** {int(cov.get('unknown_journal_status') or 0):,}"
         )
         lines.append("")
 

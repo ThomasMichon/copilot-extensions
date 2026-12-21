@@ -31,6 +31,9 @@ class JournalChainStatus:
 
     segments: tuple[str, ...]
     missing_predecessor: str | None = None
+    invalid_predecessor: str | None = None
+    limit_exceeded: bool = False
+    declared_rotation: bool = False
 
     @property
     def segment_count(self) -> int:
@@ -38,7 +41,11 @@ class JournalChainStatus:
 
     @property
     def complete(self) -> bool:
-        return self.missing_predecessor is None
+        return (
+            self.missing_predecessor is None
+            and self.invalid_predecessor is None
+            and not self.limit_exceeded
+        )
 
 
 def segment_number(name: str) -> int | None:
@@ -261,36 +268,147 @@ def live_segment_opener(session_dir: Path) -> OpenSegment:
     return opener
 
 
+def _read_prefix_status(
+    lines: Iterator[str],
+) -> tuple[str | None, str | None, bool, int, list[str]]:
+    """Return ``(valid_prev, invalid_prev, declared_link, skip_count, pending)``."""
+    count = 0
+    consumed: list[str] = []
+    first = ""
+    for line in lines:
+        count += 1
+        consumed.append(line)
+        first = line.strip().strip("\0")
+        if first:
+            break
+    if not first:
+        return None, None, False, 0, consumed
+    link = _json_object(first)
+    if (
+        link is None
+        or link.get("type") != "session.journal_link"
+        or link.get("checkpoint") is True
+    ):
+        return None, None, False, 0, consumed
+    data = link.get("data")
+    previous = data.get("previousFile") if isinstance(data, dict) else None
+    if not isinstance(previous, str) or segment_number(previous) is None:
+        return None, str(previous) if previous is not None else "<missing>", True, 0, consumed
+    skip = count
+    for line in lines:
+        event = _json_object(line.strip())
+        if event is None or event.get("checkpoint") is not True:
+            return previous, None, True, skip, [line]
+        skip += 1
+    return previous, None, True, skip, []
+
+
 def inspect_journal_chain(open_segment: OpenSegment) -> JournalChainStatus:
-    """Inspect a session's journal chain and detect a missing rotated predecessor.
+    """Inspect a session's journal chain and detect missing, cyclic, or invalid links.
 
     Reads only the link-and-checkpoint prefix of each segment in the chain
     (oldest-first order in ``segments``). When ``events.jsonl`` is absent,
-    returns an empty status with ``missing_predecessor=None``.
+    returns an empty status with ``complete=True``.
     """
     with open_segment(HEAD_SEGMENT) as head:
         if head is None:
-            return JournalChainStatus(segments=(), missing_predecessor=None)
-        previous, _, _ = _read_prefix(iter(head))
+            return JournalChainStatus(segments=())
+        previous, invalid_prev, declared, _, _ = _read_prefix_status(iter(head))
 
     predecessors: list[str] = []
     missing: str | None = None
+    invalid: str | None = invalid_prev
+    limit_exceeded = False
     current: int | None = None
-    while previous is not None and len(predecessors) < _MAX_SEGMENTS:
+    while previous is not None:
+        if len(predecessors) >= _MAX_SEGMENTS:
+            limit_exceeded = True
+            break
         number = segment_number(previous)
         if number is None or (current is not None and number >= current):
+            invalid = previous
             break
         with open_segment(previous) as lines:
             if lines is None:
                 missing = previous
                 break
-            next_prev, _, _ = _read_prefix(iter(lines))
+            next_prev, next_invalid, _, _, _ = _read_prefix_status(iter(lines))
         predecessors.append(previous)
         current = number
+        if next_invalid is not None:
+            invalid = next_invalid
+            break
         previous = next_prev
     predecessors.reverse()
     predecessors.append(HEAD_SEGMENT)
-    return JournalChainStatus(segments=tuple(predecessors), missing_predecessor=missing)
+    return JournalChainStatus(
+        segments=tuple(predecessors),
+        missing_predecessor=missing,
+        invalid_predecessor=invalid,
+        limit_exceeded=limit_exceeded,
+        declared_rotation=declared,
+    )
+
+
+def iter_history_lines_with_status(
+    open_segment: OpenSegment,
+    status_sink: list[JournalChainStatus],
+) -> Generator[str, None, None]:
+    """Yield original history lines and append one :class:`JournalChainStatus` to *status_sink*.
+
+    Uses the same single head-open traversal as :func:`iter_history_lines` so
+    analytics captures journal provenance without reopening segments.
+    """
+    with ExitStack() as stack:
+        head = stack.enter_context(open_segment(HEAD_SEGMENT))
+        if head is None:
+            status_sink.append(JournalChainStatus(segments=()))
+            return
+        head_lines = iter(head)
+        previous, invalid_prev, declared, _, pending = _read_prefix_status(head_lines)
+        plan: list[tuple[str, int]] = []
+        missing: str | None = None
+        invalid: str | None = invalid_prev
+        limit_exceeded = False
+        current: int | None = None
+        while previous is not None:
+            if len(plan) >= _MAX_SEGMENTS:
+                limit_exceeded = True
+                break
+            number = segment_number(previous)
+            if number is None or (current is not None and number >= current):
+                invalid = previous
+                break
+            with open_segment(previous) as lines:
+                if lines is None:
+                    missing = previous
+                    break
+                next_prev, next_invalid, _, skip, _ = _read_prefix_status(iter(lines))
+            plan.append((previous, skip))
+            current = number
+            if next_invalid is not None:
+                invalid = next_invalid
+                break
+            previous = next_prev
+        segs = (*(name for name, _ in reversed(plan)), HEAD_SEGMENT)
+        status_sink.append(
+            JournalChainStatus(
+                segments=segs,
+                missing_predecessor=missing,
+                invalid_predecessor=invalid,
+                limit_exceeded=limit_exceeded,
+                declared_rotation=declared,
+            )
+        )
+        for name, skip in reversed(plan):
+            with open_segment(name) as lines:
+                if lines is None:
+                    continue
+                for index, line in enumerate(lines):
+                    if index >= skip:
+                        yield line
+        yield from pending
+        yield from head_lines
 
 
 def iter_session_history(session_dir: Path) -> Iterator[str]:

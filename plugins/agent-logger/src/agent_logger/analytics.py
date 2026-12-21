@@ -265,7 +265,10 @@ def analyze_session(
             tool_stats[name] = entry
         return entry
 
-    for raw_line in iter_events_lines(ref, since_cutoff_epoch=since_cutoff_epoch):
+    chain_status_sink: list[Any] = []
+    for raw_line in iter_events_lines(
+        ref, since_cutoff_epoch=since_cutoff_epoch, chain_status_sink=chain_status_sink
+    ):
         line = raw_line.strip()
         if not line:
             continue
@@ -885,6 +888,7 @@ def analyze_session(
         accounting_source=accounting_source,
         source_layout=source_layout,
         venue_kind=venue_kind,
+        chain_status=chain_status_sink[-1] if chain_status_sink else None,
     )
 
     return {

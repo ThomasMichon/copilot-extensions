@@ -55,6 +55,7 @@ def _cmd_corpus_audit(args: argparse.Namespace) -> int:
             source_filter=args.source,
             min_settle_hours=args.min_settle_hours,
             ignore_stale_locks=args.ignore_stale_locks,
+            writers_quiesced=args.writers_quiesced,
         )
     except (OSError, ValueError) as exc:
         print(f"agent-logger corpus audit: {exc}", file=sys.stderr)
@@ -81,13 +82,16 @@ def _cmd_corpus_normalize(args: argparse.Namespace) -> int:
             actions=actions,
             min_settle_hours=args.min_settle_hours,
             ignore_stale_locks=args.ignore_stale_locks,
+            writers_quiesced=args.writers_quiesced,
             journal_path=Path(args.journal) if args.journal else None,
         )
     except (OSError, ValueError) as exc:
         print(f"agent-logger corpus normalize: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(result, indent=2, sort_keys=True, ensure_ascii=True))
-    had_errors = bool(result["errors"]) or result["outcome_counts"].get("error", 0) > 0
+    had_errors = bool(result["errors"]) or any(
+        k.startswith("error") and v > 0 for k, v in result["outcome_counts"].items()
+    )
     return 1 if had_errors else 0
 
 
@@ -703,6 +707,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="allow settled synced sessions carrying old inuse.*.lock copies",
     )
+    corpus_audit.add_argument(
+        "--writers-quiesced",
+        action="store_true",
+        help="attest that remote/local sync writers are quiesced for live-overlap retirement",
+    )
     corpus_audit.add_argument("--json", action="store_true", help="output JSON (default)")
     corpus_audit.set_defaults(func=_cmd_corpus_audit)
 
@@ -731,6 +740,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--ignore-stale-locks",
         action="store_true",
         help="allow retiring settled live overlaps carrying old inuse.*.lock copies",
+    )
+    corpus_norm.add_argument(
+        "--writers-quiesced",
+        action="store_true",
+        help="attest that remote/local sync writers are quiesced before retiring live overlaps",
     )
     corpus_norm.add_argument(
         "--journal",
