@@ -960,15 +960,23 @@ The accepted dispositions are:
    see below).
 5. Run repo-local modules third.
 
-`plan`, `validate`, and `restore` default to the adopted project containing CWD
-plus its directly required supplemental repository. This relationship-aware
-scope is one hop and requires an explicit active binding to a canonically
-registered repository. `--repo` selects exactly one physical repository;
-`--all-projects` explicitly selects the full machine union. Entering a
-supplemental repository directly does not pull its requiring project back into
-scope. `agent-machines restore` runs the validator over the selected scope
-before both dry-runs and applies. If a required supplement is unavailable or
-the validator reports any error, restore refuses to continue.
+Inside a Git repository, `plan`, `validate`, and `restore` default to the
+adopted project containing the working directory plus its directly required
+supplemental repository, or just the current repository if it is not an
+adopted project. This relationship is one hop and requires an explicit, active
+binding to a canonically registered repository. Entering a supplemental
+repository directly does not include the project that requires it.
+
+Outside a Git repository, with no `--repo` selector, the default is
+`all-projects`. This is the same package set selected by `--all-projects`:
+registered adopted projects, their required supplemental repositories, and
+user-scoped packages. `--repo` selects exactly one physical repository.
+Automatic fallback requires Git to confirm the working directory is outside
+a repository. Other Git probe failures stop scope selection.
+`validate` checks the entire selected package set for conflicts, including
+conflicts between repositories. `restore` runs the same check before both
+dry-runs and applies. If a required supplement is unavailable or the validator
+reports any error, restore refuses to continue.
 
 The read-only plan's `managed_keys["copilot.settings"]` is derived through the
 same contribution collector used by settings restore, after package gating and

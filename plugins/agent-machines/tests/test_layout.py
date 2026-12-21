@@ -13,6 +13,8 @@ import pytest
 from agent_machines import __main__ as cli
 from agent_machines import cli_fleet_update
 from agent_machines.layout import (
+    GitProbeError,
+    NotGitRepositoryError,
     inspect_layouts,
     inspect_repo_layout,
     migrate_repo_layout,
@@ -435,7 +437,101 @@ def test_resolve_cwd_repo_standalone_falls_back_to_top_level(tmp_path: Path) -> 
 
 @pytest.mark.skipif(GIT is None, reason="git is required for repository fixture")
 def test_resolve_cwd_repo_outside_git_fails(tmp_path: Path) -> None:
-    with pytest.raises(ManifestError, match=r"pass --repo.*or --all-projects"):
+    with pytest.raises(NotGitRepositoryError, match=r"pass --repo.*or --all-projects"):
+        resolve_cwd_repo(tmp_path, {}, {})
+
+
+@pytest.mark.parametrize(
+    ("result", "diagnostic"),
+    [
+        pytest.param(subprocess.TimeoutExpired("git", 5), "timed out", id="timeout"),
+        pytest.param(OSError("Git could not start"), "Git could not start", id="os-error"),
+        pytest.param(
+            subprocess.CompletedProcess(
+                "git", 128, "", "fatal: detected dubious ownership in repository at '/repo'\n",
+            ),
+            "exit 128.*detected dubious ownership",
+            id="dubious-ownership",
+        ),
+        pytest.param(
+            subprocess.CompletedProcess("git", 128, "", "fatal: this operation must be run in a work tree\n"),
+            "exit 128.*must be run in a work tree",
+            id="bare-repository",
+        ),
+        pytest.param(
+            subprocess.CompletedProcess("git", 128, "", "fatal: cannot change to 'not a git repository'\n"),
+            "exit 128.*cannot change",
+            id="diagnostic-contains-misleading-path",
+        ),
+        pytest.param(
+            subprocess.CompletedProcess("git", 128, "", "fatal: not a git repository: 'invalid-git-dir'\n"),
+            "exit 128.*invalid-git-dir",
+            id="invalid-git-dir",
+        ),
+        pytest.param(
+            subprocess.CompletedProcess("git", 1, "", "fatal: not a git repository\n"),
+            "exit 1.*not a git repository",
+            id="unexpected-exit-code",
+        ),
+        pytest.param(
+            subprocess.CompletedProcess("git", 0, " \n", ""),
+            "returned an empty path",
+            id="empty-path",
+        ),
+    ],
+)
+def test_resolve_cwd_repo_refuses_failed_git_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    result: subprocess.CompletedProcess[str] | Exception, diagnostic: str,
+) -> None:
+    def run(*_args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(shutil, "which", lambda _name: "git")
+    monkeypatch.setattr(subprocess, "run", run)
+
+    with pytest.raises(GitProbeError, match=diagnostic) as exc_info:
+        resolve_cwd_repo(tmp_path, {}, {})
+
+    assert str(tmp_path.resolve()) in str(exc_info.value)
+    assert "--repo <name-or-path> or --all-projects" in str(exc_info.value)
+
+
+def test_resolve_cwd_repo_confirms_non_repository_with_c_locale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def run(args: list[str], *, env: dict[str, str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert args == ["git", "-C", str(tmp_path.resolve()), "rev-parse", "--show-toplevel"]
+        assert all(env[key] == "C" for key in ("LC_ALL", "LANG", "LANGUAGE"))
+        assert env["GIT_CEILING_DIRECTORIES"] == str(tmp_path.parent)
+        return subprocess.CompletedProcess(
+            args, 128, "", "fatal: not a git repository (or any of the parent directories): .git\n",
+        )
+
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+    for key in ("LC_ALL", "LANG", "LANGUAGE"):
+        monkeypatch.setenv(key, "fr_FR")
+    monkeypatch.setattr(shutil, "which", lambda _name: "git")
+    monkeypatch.setattr(subprocess, "run", run)
+
+    with pytest.raises(NotGitRepositoryError):
+        resolve_cwd_repo(tmp_path, {}, {})
+
+
+def test_resolve_cwd_repo_refuses_failed_common_directory_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def run(args: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if args[-1] == "--show-toplevel":
+            return subprocess.CompletedProcess(args, 0, str(tmp_path), "")
+        return subprocess.CompletedProcess(args, 128, "", "fatal: not a git repository\n")
+
+    monkeypatch.setattr(shutil, "which", lambda _name: "git")
+    monkeypatch.setattr(subprocess, "run", run)
+
+    with pytest.raises(GitProbeError, match="--git-common-dir.*exit 128"):
         resolve_cwd_repo(tmp_path, {}, {})
 
 

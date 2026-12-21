@@ -3,14 +3,21 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import shutil
+import subprocess
 from types import ModuleType
 from typing import Any
 
 import pytest
+from agent_procutil import no_window_kwargs
+from configuration_context import RepositoryContextRequired
+from configuration_layers import ConfigurationError
 
 from agent_machines import __main__ as cli
-from agent_machines import cli_fleet_update
+from agent_machines import cli_fleet_update, configuration
 from agent_machines.manifest import ManifestError, RequirementPackage
+
+from ._helpers import base_package, write_package
 
 
 def _args(*, repo: str | None = None, all_projects: bool = False) -> argparse.Namespace:
@@ -142,38 +149,45 @@ def test_reconcile_all_projects_is_explicit(monkeypatch: pytest.MonkeyPatch) -> 
     assert scope == "all-projects"
 
 
-def test_reconcile_all_projects_succeeds_without_cwd_repository_context(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from configuration_context import RepositoryContextRequired
-    from agent_machines import configuration
+def _raise_not_git_repository() -> None:
+    raise cli._layout.NotGitRepositoryError("not inside a Git repository")
 
+
+@pytest.mark.parametrize("all_projects", [False, True])
+def test_reconcile_machine_union_succeeds_without_cwd_repository_context(
+    monkeypatch: pytest.MonkeyPatch, all_projects: bool,
+) -> None:
     package = RequirementPackage(name="example", schema_version=4, manage={})
-    monkeypatch.setattr(
-        cli,
-        "_collect_all_packages",
-        lambda machine, accepted_machines=None: [package],
-    )
+    accepted_machines = ("box", "box-alias")
+
+    def collect(machine: str, accepted: tuple[str, ...]) -> list[RequirementPackage]:
+        assert machine == "box"
+        assert accepted == accepted_machines
+        return [package]
+
+    monkeypatch.setattr(cli._layout, "resolve_cwd_repo", _raise_not_git_repository)
+    monkeypatch.setattr(cli, "_collect_all_packages", collect)
     monkeypatch.setattr(
         configuration,
         "owner_report",
         lambda _root: (_ for _ in ()).throw(RepositoryContextRequired()),
     )
 
-    packages, scope = cli._collect_reconcile_packages(_args(all_projects=True), "box")
+    packages, scope = cli._collect_reconcile_packages(
+        _args(all_projects=all_projects), "box", accepted_machines,
+    )
 
     assert packages == [package]
     assert packages[0].ordinary_defaults is None
     assert scope == "all-projects"
 
 
-def test_reconcile_all_projects_still_fails_closed_on_other_configuration_errors(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("all_projects", [False, True])
+def test_reconcile_machine_union_still_fails_closed_on_other_configuration_errors(
+    monkeypatch: pytest.MonkeyPatch, all_projects: bool,
 ) -> None:
-    from configuration_layers import ConfigurationError
-    from agent_machines import configuration
-
     package = RequirementPackage(name="example", schema_version=4, manage={})
+    monkeypatch.setattr(cli._layout, "resolve_cwd_repo", _raise_not_git_repository)
     monkeypatch.setattr(
         cli,
         "_collect_all_packages",
@@ -186,14 +200,127 @@ def test_reconcile_all_projects_still_fails_closed_on_other_configuration_errors
     )
 
     with pytest.raises(ConfigurationError, match="owner refused context"):
-        cli._collect_reconcile_packages(_args(all_projects=True), "box")
+        cli._collect_reconcile_packages(_args(all_projects=all_projects), "box")
+
+
+def test_reconcile_does_not_fall_back_when_git_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def raise_git_unavailable() -> None:
+        raise cli._layout.GitUnavailableError("git is required to infer repository scope")
+
+    monkeypatch.setattr(cli._layout, "resolve_cwd_repo", raise_git_unavailable)
+    monkeypatch.setattr(
+        cli, "_collect_all_packages",
+        lambda *args: pytest.fail("missing Git must not select the machine union"),
+    )
+
+    with pytest.raises(cli._layout.GitUnavailableError, match="git is required"):
+        cli._collect_reconcile_packages(_args(), "box")
+
+
+def test_restore_refuses_implicit_machine_union_after_git_probe_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    git = shutil.which("git")
+    assert git is not None
+    subprocess.run(
+        [git, "init", "--quiet", str(tmp_path)],
+        capture_output=True, check=True, timeout=10, **no_window_kwargs(),
+    )
+    run = subprocess.run
+    detail = "fatal: detected dubious ownership in repository"
+
+    def probe(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if args == [git, "-C", str(tmp_path.resolve()), "rev-parse", "--show-toplevel"]:
+            return subprocess.CompletedProcess(args, 128, "", f"{detail}\n")
+        return run(args, **kwargs)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(subprocess, "run", probe)
+    monkeypatch.setattr(cli._discover, "candidate_repos", lambda: [])
+    monkeypatch.setattr(
+        cli, "_collect_all_packages",
+        lambda *args: pytest.fail("a Git probe failure must not select the machine union"),
+    )
+
+    with pytest.raises(cli._layout.GitProbeError, match=detail):
+        cli._collect_reconcile_packages(_args(), "box")
+
+    assert cli.main(["restore", "--dry-run", "--machine", "fixture"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert detail in captured.err
+
+
+@pytest.mark.parametrize("conflict", [False, True], ids=["compatible", "conflict"])
+def test_reconcile_cli_uses_machine_union_outside_git(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    conflict: bool,
+) -> None:
+    repos = ("first", "second")
+    for name in repos:
+        repo = tmp_path / name
+        subprocess.run(
+            ["git", "init", "--quiet", str(repo)],
+            capture_output=True, check=True, timeout=10, **no_window_kwargs(),
+        )
+        model = "other" if conflict and name == "second" else "example"
+        write_package(repo, "settings.yaml", base_package(
+            name=f"{name}/settings", schema_version=4, gate=["fixture"],
+            manage={"copilot.settings": {"disposition": "enforce", "values": {"model": model}}},
+        ))
+
+    registry_dir = tmp_path / "registry"
+    registry_dir.mkdir()
+    platform = cli._discover.current_platform()
+    registry = {"repos": {name: {platform: str(tmp_path / name)} for name in repos}}
+    (registry_dir / "repos.yaml").write_text(json.dumps(registry), encoding="utf-8")
+    (registry_dir / "projects.yaml").write_text(
+        json.dumps({"projects": {name: {} for name in repos}}), encoding="utf-8",
+    )
+    monkeypatch.setattr(cli._discover, "_registry_dir", lambda _home: registry_dir)
+    monkeypatch.setattr(
+        cli._discover, "user_package_root", lambda _home=None: tmp_path / "user-packages",
+    )
+    monkeypatch.setattr(
+        configuration, "owner_report",
+        lambda _root: (_ for _ in ()).throw(RepositoryContextRequired()),
+    )
+    cwd = tmp_path / "outside"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    monkeypatch.setenv("COPILOT_HOME", str(tmp_path / "copilot"))
+
+    options = ["--json", "--machine", "fixture"]
+    expected_names = ["first/settings", "second/settings"]
+    if not conflict:
+        assert cli.main(["plan", *options]) == 0
+        plan = json.loads(capsys.readouterr().out)
+        assert plan["scope"] == "all-projects"
+        assert plan["packages"] == expected_names
+
+    expected_exit = 1 if conflict else 0
+    assert cli.main(["validate", *options]) == expected_exit
+    findings = json.loads(capsys.readouterr().out)
+    assert cli.main(["restore", "--dry-run", *options]) == expected_exit
+    restored = capsys.readouterr()
+
+    if conflict:
+        assert any(finding["code"] == "enforce-conflict" for finding in findings)
+        assert "restore refused: validator reported errors" in restored.err
+        assert "enforce-conflict" in restored.err
+    else:
+        assert findings == []
+        restore = json.loads(restored.out)
+        assert restore["scope"] == "all-projects"
+        assert restore["plan"]["packages"] == expected_names
 
 
 def test_reconcile_explicit_repo_queries_owner_report_for_selected_repo_root(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    from agent_machines import configuration
-
     seen_roots: list[Path] = []
     package = RequirementPackage(name="example", schema_version=4, manage={})
     monkeypatch.setattr(
@@ -221,9 +348,6 @@ def test_reconcile_explicit_repo_queries_owner_report_for_selected_repo_root(
 def test_reconcile_standalone_repo_succeeds_when_owner_reports_no_adopted_context(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    from configuration_context import RepositoryContextRequired
-    from agent_machines import configuration
-
     package = RequirementPackage(name="example", schema_version=4, manage={})
     monkeypatch.setattr(cli._layout, "resolve_cwd_repo", lambda: ("current", tmp_path, tmp_path))
     monkeypatch.setattr(cli._discover, "project_scope_repos", lambda *a, **k: None)
@@ -378,6 +502,31 @@ def test_machine_identity_uses_registered_anchor_not_worktree(
     assert identity.canonical == "fixture"
     assert identity.execution_platform == "linux"
     assert identity.topology_path == anchor / ".agent-worktrees" / "machines.yaml"
+
+
+@pytest.mark.parametrize("entrypoint", [cli, cli_fleet_update])
+def test_machine_identity_uses_registered_topology_when_cwd_probe_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, entrypoint: ModuleType,
+) -> None:
+    topology = tmp_path / "machines.yaml"
+    topology.write_text(
+        "machines:\n  fixture:\n    execution_platform: linux\n", encoding="utf-8"
+    )
+
+    def fail_probe() -> None:
+        raise cli._layout.GitProbeError("Git probe timed out")
+
+    monkeypatch.setattr(
+        entrypoint._discover, "candidate_repos",
+        lambda: [entrypoint._discover.RepoCandidate(name="registered", path=tmp_path)],
+    )
+    monkeypatch.setattr(entrypoint._layout, "resolve_cwd_repo", fail_probe)
+
+    identity = entrypoint._resolve_machine_identity(
+        argparse.Namespace(repo=None, machine="fixture")
+    )
+
+    assert identity.topology_path == topology
 
 
 @pytest.mark.parametrize("entrypoint", [cli, cli_fleet_update])
