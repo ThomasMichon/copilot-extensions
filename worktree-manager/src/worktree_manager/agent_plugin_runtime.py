@@ -483,7 +483,9 @@ def _policy_is_invalid(environment: dict[str, str] | None = None) -> bool:
 
 
 def resolve_installed_plugin_slot(
-    plugin_id: str, *, environment: dict[str, str] | None = None,
+    plugin_id: str, *,
+    environment: dict[str, str] | None = None,
+    allow_shared_application: bool = False,
 ) -> Path | None:
     """The exact marker-selected immutable runtime slot for ``plugin_id``.
 
@@ -507,7 +509,9 @@ def resolve_installed_plugin_slot(
     resolution entirely, fail-closed, rather than silently degrading to
     legacy.
     An explicitly supplied environment with a context never falls back to a
-    shared slot when that context cannot select a valid cell.
+    shared slot when that context cannot select a valid cell. Read-only
+    consumers may opt in to a selected shared source-form application without
+    a migration map; a missing or unverified selected app fails closed.
     """
     _validate_plugin_id(plugin_id)
     if _policy_is_invalid(environment):
@@ -515,7 +519,8 @@ def resolve_installed_plugin_slot(
     namespaced_root = _namespaced_plugin_root(plugin_id, environment=environment)
     if namespaced_root is not None:
         return _select_complete_slot(namespaced_root)
-    if environment is not None and environment.get("COPILOT_EXTENSIONS_CONTEXT"):
+    env = os.environ if environment is None else environment
+    if (environment is not None or allow_shared_application) and env.get("COPILOT_EXTENSIONS_CONTEXT"):
         return None
     if _namespaced_transition_blocks_legacy(plugin_id, environment=environment):
         return None
@@ -527,6 +532,29 @@ def resolve_installed_plugin_slot(
         # ``footprint migrate`` moved this application: its selected root
         # serves, and an incomplete one fails closed, never the outgoing slot.
         return _select_complete_slot(followed)
+    if allow_shared_application:
+        from ._dual_layout_fs import check_ordinary_path
+        from .application_footprints import install_footprint
+        from .footprint_follow import recovery_hold
+
+        home = _state_home(environment)
+        try:
+            if recovery_hold(home) is not None:
+                return None
+            if install_footprint(home) == "new":
+                suite = home / ".copilot-extensions"
+                if os.path.lexists(suite / "marketplaces"):
+                    return None
+                app = suite / "apps" / plugin_id
+                check_ordinary_path(app / "deploy-manifest.json", root=suite)
+                if _validated_legacy_root(app, plugin_id) is None:
+                    return None
+                slot = _select_complete_slot(app)
+                if slot is not None:
+                    check_ordinary_path(slot, root=app)
+                return slot
+        except (OSError, ValueError):
+            return None
     if _validated_legacy_root(legacy_root, plugin_id) is not None:
         slot = _select_complete_slot(legacy_root)
         if slot is not None:

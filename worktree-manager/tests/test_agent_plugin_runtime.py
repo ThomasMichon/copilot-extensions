@@ -61,6 +61,37 @@ def _write_policy(profile: Path, *, enabled: bool) -> None:
     )
 
 
+@pytest.mark.parametrize("case", ["ready", "missing", "foreign-cell", "invalid-selector"])
+def test_terminal_monitor_resolves_selected_shared_app_without_migration_map(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    from worktree_manager import terminal_bridge
+
+    monkeypatch.setenv("AGENT_HOME", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("AGENT_WORKTREES_HOME", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    suite = tmp_path / ".copilot-extensions"
+    app = suite / "apps" / "agent-worktrees"
+    legacy = tmp_path / ".agent-worktrees"
+    manifest = json.dumps({
+        "service": "agent-worktrees", "source": {"plugin": "agent-worktrees"},
+    })
+    for root in (legacy,) if case == "missing" else (legacy, app):
+        slot = root / "versions" / "1.2.3"
+        _write_slot(slot)
+        (root / "current-version").write_text(slot.name, encoding="utf-8")
+        (root / "deploy-manifest.json").write_text(manifest, encoding="utf-8")
+    suite.mkdir(exist_ok=True)
+    (suite / "install-footprint").write_text(
+        "invalid" if case == "invalid-selector" else "new", encoding="utf-8",
+    )
+    if case == "foreign-cell":
+        monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(suite / "unproven-cell.json"))
+    assert terminal_bridge._default_runtime_home() == (app if case == "ready" else None)
+
+
 @pytest.mark.parametrize("layout", ["flat", "application"])
 def test_resolved_installed_engine_caches_outside_selected_slot(monkeypatch, tmp_path, layout):
     from worktree_manager import engine_client

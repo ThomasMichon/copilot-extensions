@@ -94,7 +94,9 @@ def _default_runtime_home() -> Path | None:
     override = os.environ.get("AGENT_WORKTREES_HOME", "").strip()
     if override:
         return Path(override).expanduser()
-    slot = agent_plugin_runtime.resolve_installed_plugin_slot("agent-worktrees")
+    slot = agent_plugin_runtime.resolve_installed_plugin_slot(
+        "agent-worktrees", allow_shared_application=True,
+    )
     if slot is None:
         return None
     return slot.parent.parent
