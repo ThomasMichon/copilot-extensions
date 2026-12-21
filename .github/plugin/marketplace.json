@@ -68,7 +68,7 @@
     {
       "name": "context-handoff",
       "description": "Native-first continuity rules and a Copilot CLI extension for context pressure, handoff storage and manual continuation. Automatic triggering and live pickup signaling require auto mode.",
-      "version": "0.9.6-dev1",
+      "version": "0.9.7-dev1",
       "source": "plugins/context-handoff"
     },
     {
