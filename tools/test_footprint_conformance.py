@@ -20,6 +20,7 @@ import footprint_conformance as conformance  # noqa: E402
 import footprint_conformance_guard as guard  # noqa: E402
 import footprint_conformance_producer as producer  # noqa: E402
 import footprint_conformance_roster as roster  # noqa: E402
+from runtime_application_project import install_callbacks  # noqa: E402
 
 SOURCES = {
     "worktree-manager": roster.Source("worktree-manager", "worktree-manager", "worktree-manager"),
@@ -760,6 +761,13 @@ def test_health_accepts_a_configuration_gated_service_only_while_it_stays_inacti
     with pytest.raises(AssertionError, match="declares start but no service is live"):
         conformance.service_note("agent-remote-driver", gated, [])
     assert conformance.service_note("agent-remote-driver", gated, [41]).endswith("live pids=[41]")
+
+
+def test_health_accepts_agent_containers_without_a_live_service() -> None:
+    name = "agent-containers"
+    setup, start = install_callbacks(name)
+
+    assert conformance.service_note(name, {"setup": setup, "start": start}, []).endswith("live pids=[]")
 
 
 def test_gate_refuses_unrouted_lifecycle_unless_the_host_is_disposable() -> None:
