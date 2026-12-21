@@ -72,6 +72,11 @@ def test_top_level_narrative_prose_cannot_spoof_or_conflict_with_counts() -> Non
     "```markdown\n**No open issues** 🎉\n```",
     "~~~\nNo open issues\n~~~",
     "    No open issues",
+    "### Example output\n    No open issues",
+    "```\nfoo\n```\n    No open issues",
+    "---\n    <details><summary>No open issues</summary></details>",
+    "> **No open issues** 🎉",
+    "> <details><summary>No open issues</summary></details>",
     "    <details><summary>No open issues</summary></details>",
     "\t<details><summary><strong>No open issues</strong></summary></details>",
     "`No open issues`",
@@ -90,6 +95,8 @@ def test_code_examples_cannot_spoof_clean_review(example: str) -> None:
     "```html\n<details open>\n```\n",
     "Example:\n\n    <details open>",
     "Example:\n\n    <details><summary>No open issues</summary></details>",
+    "### Example\n    <details><summary>No open issues</summary></details>",
+    "```\nfoo\n```\n    <details><summary>No open issues</summary></details>",
     "<code><details></code>",
     "<pre><code><details><summary>No open issues</summary></code></pre>",
 ])
@@ -108,6 +115,20 @@ def test_no_effective_reviews_returns_unknown_exit_12() -> None:
     result = pr_rounds.evaluate(snap)
     assert result.verdict == "unknown" and result.round == 0
     assert pr_rounds.EXIT[result.verdict] == 12
+
+
+def test_delayed_older_head_review_cannot_hide_unparseable_current_head() -> None:
+    reviews: list[dict[str, Any]] = [
+        {"author": REVIEWER, "state": "COMMENTED", "commit": "h2", "at": "2026-10-07T01:00:00Z",
+         "body": _overview("Summary unavailable"), "id": 1},
+        {"author": REVIEWER, "state": "COMMENTED", "commit": "h1", "at": "2026-10-07T02:00:00Z",
+         "body": _overview(_details("2 open issues")), "id": 2},
+    ]
+    snap = pr_bar.Snapshot(repo="example/widgets", number=1, head="h2", reviews=reviews)
+    for cap in (1, 6):
+        result = pr_rounds.evaluate(snap, max_rounds=cap)
+        assert result.verdict == "unknown" and pr_rounds.EXIT[result.verdict] == 12
+        assert "could not parse" in result.reason
 
 
 @pytest.mark.parametrize("content", [

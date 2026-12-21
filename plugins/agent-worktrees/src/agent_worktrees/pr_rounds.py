@@ -106,13 +106,18 @@ def guard(rounds: list[Round], *, max_rounds: int = DEFAULT_MAX_ROUNDS,
     measured = _measured(rounds)
     if not rounds:
         return "unknown", "no effective reviews by the selected reviewer to measure"
-    if rounds[-1].metric == 0:
-        if not head or rounds[-1].head == head:
+    current = next((r for r in reversed(rounds) if r.head == head), None) if head else rounds[-1]
+    if current is not None:
+        if current.metric is None:
+            return "unknown", "could not parse the reviewer's summary for finding counts"
+        if current.metric == 0:
             return "done", f"round {n} reported nothing left to fix"
-        return "continue", (f"the last review (round {n}, on {pr_bar._short(rounds[-1].head)}) was clean, "
-                            f"but the head {pr_bar._short(head)} hasn't been reviewed yet")
-    if not measured or (rounds[-1].metric is None and (not head or rounds[-1].head == head)):
-        return "unknown", "could not parse the reviewer's summary for finding counts"
+    else:
+        if not measured:
+            return "unknown", "could not parse the reviewer's summary for finding counts"
+        if rounds[-1].metric == 0:
+            return "continue", (f"the last review (round {n}, on {pr_bar._short(rounds[-1].head)}) was clean, "
+                                f"but the head {pr_bar._short(head)} hasn't been reviewed yet")
     # A clean round ends its fix loop; new findings cannot improve on an earlier zero.
     last_clean = next((i for i in reversed(range(len(measured))) if measured[i] == 0), -1)
     active = measured[last_clean + 1:]

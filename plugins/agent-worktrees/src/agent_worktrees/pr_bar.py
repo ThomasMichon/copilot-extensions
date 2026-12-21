@@ -171,10 +171,20 @@ _BLOCK_TAGS = frozenset({"br", "div", "h1", "h2", "h3", "h4", "h5", "h6", "li", 
 _LITERAL_TAGS = frozenset({"code", "pre", "script", "style", "textarea", "xmp"})
 _FENCE_OPEN = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})")
 _INDENTED_CODE = re.compile(r"^(?: {4}| {0,3}\t)")
+_BLOCK_BOUNDARY = re.compile(
+    r"^[ \t]{0,3}(?:"
+    r"#{1,6}(?:[ \t]|$)"
+    r"|(?:\*[ \t]*){3,}$|(?:-[ \t]*){3,}$|(?:_[ \t]*){3,}$"
+    r"|<!--.*-->[ \t]*$"
+    r"|</details>[ \t]*$"
+    r")",
+    re.IGNORECASE,
+)
+_BLOCKQUOTE = re.compile(r"^[ \t]{0,3}>")
 
 
 def _strip_markdown_code(body: str) -> str:
-    """Remove Markdown fenced, indented, and inline code before HTML/marker parsing."""
+    """Remove Markdown fenced, indented, quoted, and inline code before HTML/marker parsing."""
     lines: list[str] = []
     fence_char = ""
     fence_len = 0
@@ -184,7 +194,7 @@ def _strip_markdown_code(body: str) -> str:
             if re.match(rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*\r?\n?$", line):
                 fence_char = ""
                 fence_len = 0
-                can_start_indented = False
+                can_start_indented = True
             lines.append("\n")
             continue
         if not line.strip():
@@ -192,6 +202,10 @@ def _strip_markdown_code(body: str) -> str:
             lines.append("\n")
             continue
         if can_start_indented and _INDENTED_CODE.match(line):
+            lines.append("\n")
+            continue
+        if _BLOCKQUOTE.match(line):
+            can_start_indented = True
             lines.append("\n")
             continue
         if match := _FENCE_OPEN.match(line):
@@ -206,7 +220,7 @@ def _strip_markdown_code(body: str) -> str:
                 can_start_indented = False
                 lines.append("\n")
             continue
-        can_start_indented = False
+        can_start_indented = bool(_BLOCK_BOUNDARY.match(line))
         lines.append(line)
     text = "".join(lines)
     out: list[str] = []
