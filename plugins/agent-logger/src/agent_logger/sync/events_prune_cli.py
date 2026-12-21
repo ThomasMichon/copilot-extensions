@@ -102,8 +102,11 @@ def register_prune_subparser(sub: argparse._SubParsersAction[argparse.ArgumentPa
 
 def run_compact_command(cfg: Config, args: argparse.Namespace) -> int:
     """Dispatch ``session-sync compact`` including optional ``--finalized-worktrees``."""
+    from agent_logger.sync import protection_engine as _pe
     from agent_logger.sync.compact import run_compact
 
+    if _pe.refuse_compact(cfg):
+        return 1
     result = run_compact(cfg, dry_run=args.dry_run, verbose=args.verbose)
     rc = 0
     if not args.dry_run:

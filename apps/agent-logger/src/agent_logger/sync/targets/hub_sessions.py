@@ -10,9 +10,13 @@ from __future__ import annotations
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from agent_logger import sessions
 from agent_logger.sync.worktree_state_preservation import require_disposable_tree
+
+if TYPE_CHECKING:
+    from agent_logger.sync.protection import ProtectionSettings
 
 
 def _parse_iso(ts: str) -> datetime | None:
@@ -67,11 +71,18 @@ def _hub_session_cwd(session_dir: Path) -> str:
 
 
 def compact_hub_sessions(
-    state: Path, archived: Path, min_age_days: int, codec: str,
-    *, tracked_paths: set[str] | None, dry_run: bool,
+    state: Path,
+    archived: Path,
+    min_age_days: int,
+    codec: str,
+    *,
+    tracked_paths: set[str] | None,
+    dry_run: bool,
+    protection: ProtectionSettings | None = None,
 ) -> int:
     now = datetime.now(timezone.utc)
     compacted = 0
+    protected = protection is not None and protection.enabled
     for directory in state.iterdir():
         if not directory.is_dir() or not (directory / sessions.EVENTS_MEMBER).exists():
             continue
@@ -84,6 +95,27 @@ def compact_hub_sessions(
         age = _hub_session_age_days(directory, now)
         if age is None or age < min_age_days:
             continue
+        if protected and protection is not None:
+            from agent_logger.sync.protected_archive import (
+                ProtectedArchiveError,
+                archive_protected_session,
+                has_unresolved_live_projection,
+            )
+
+            if has_unresolved_live_projection(state.parent, directory.name, protection):
+                continue
+            if dry_run:
+                require_disposable_tree(directory)
+                compacted += 1
+                continue
+            try:
+                archive_protected_session(
+                    directory, archived, codec=codec, protection=protection,
+                )
+            except (ProtectedArchiveError, OSError, ValueError):
+                continue
+            compacted += 1
+            continue
         if dry_run:
             require_disposable_tree(directory)
             compacted += 1
@@ -94,3 +126,37 @@ def compact_hub_sessions(
         else:
             sessions.remove_archive(ref)
     return compacted
+
+
+def reconcile_hub_sessions(
+    base: Path,
+    archived: Path,
+    state: Path,
+    *,
+    dry_run: bool,
+    protection: ProtectionSettings | None = None,
+) -> int:
+    """Remove uncompressed hub sessions once a verified archive covers them."""
+    if protection is not None and protection.enabled:
+        from agent_logger.sync.protected_archive import reconcile_protected_hub
+
+        return reconcile_protected_hub(base, archived, state, protection, dry_run=dry_run)
+    removed_ids: set[str] = set()
+    for arc in archived.iterdir():
+        if not arc.is_file() or not any(
+            arc.name.endswith(s) for s in sessions._ARCHIVE_SUFFIXES
+        ):
+            continue
+        sid = sessions._archive_stem(arc)
+        live = state / sid
+        if sid in removed_ids or not live.is_dir():
+            continue
+        ref = sessions.SessionRef(id=sid, kind="archive", path=arc, store=archived)
+        if not sessions.verify_archive(ref):
+            continue
+        if dry_run:
+            require_disposable_tree(live)
+        if dry_run or sessions.force_rmtree(live):
+            # Count successful removes only; OneDrive placeholders can defeat rmtree.
+            removed_ids.add(sid)
+    return len(removed_ids)
