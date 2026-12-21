@@ -241,7 +241,8 @@ def prepare_local(
             resolved_pairs.append((resolved_component, component_extras))
         output.mkdir(parents=True, exist_ok=False)
         snapshots: dict[str, str] = {}
-        for name, component_extras in resolved_pairs:
+        for index, (name, component_extras) in enumerate(resolved_pairs, start=1):
+            print(f"[prepare] ({index}/{len(resolved_pairs)}) {name}", file=sys.stderr, flush=True)
             profile_dir = output / name / "profile" if len(resolved_pairs) > 1 else output / "profile"
             profile_dir.parent.mkdir(parents=True, exist_ok=True)
             result = profiles.prepare_registry_lock(
@@ -587,9 +588,13 @@ def main(argv: list[str] | None = None) -> int:
             )
         else:
             output.mkdir()
-            snapshots = {name: str(prepare_snapshot(checkout, args.commit, args.repository,
-                             output / name, Path(uv), deadline, component=name,
-                             extras=extras.get(name, ()))) for name in components}
+            snapshots = {}
+            for index, name in enumerate(components, start=1):
+                print(f"[prepare] ({index}/{len(components)}) {name}", file=sys.stderr, flush=True)
+                snapshots[name] = str(prepare_snapshot(
+                    checkout, args.commit, args.repository, output / name, Path(uv),
+                    deadline, component=name, extras=extras.get(name, ()),
+                ))
         print(application_footprint.export_prepared(
             snapshots, output, published_applications=args.published_applications, deadline=deadline,
         ))

@@ -244,13 +244,22 @@ def _refresh_onboarded_overlays(
         pass
 
 
-def install_prepared(command: list[str]) -> int:
+ONBOARDING_CEILING_S = 7200.0
+FINALIZATION_SYNC_BUDGET_S = 300.0
+
+
+def install_prepared(command: list[str], *, timeout: float = 1800.0) -> int:
     setup_env = {k: v for k, v in os.environ.items()
                  if k.upper() not in {"GH_TOKEN", "GITHUB_TOKEN", "ARTIFACT_VERIFY_TOKEN"}}
     setup_env.update(UV_OFFLINE="1", UV_PYTHON_DOWNLOADS="never")
+    effective_command = (
+        list(command)
+        if any(arg == "--timeout" or arg.startswith("--timeout=") for arg in command)
+        else [*command, "--timeout", str(timeout)]
+    )
     return subprocess.run(
-        [sys.executable, "-I", "-B", "-m", "worktree_manager.application_footprints", *command],
-        executable=sys.executable, env=setup_env, timeout=1800, check=False,
+        [sys.executable, "-I", "-B", "-m", "worktree_manager.application_footprints", *effective_command],
+        executable=sys.executable, env=setup_env, timeout=timeout, check=False,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     ).returncode
 
@@ -282,7 +291,9 @@ def main(argv: list[str] | None = None) -> int:
             or not Path(__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
             or json.loads((slot / "runtime-source.json").read_bytes())["source_commit"] != commit):
         raise ValueError("Onboarding requires the incoming Manager at the registered suite commit")
-    deadline = time.monotonic() + 1500
+    onboarding_started = time.monotonic()
+    onboarding_ceiling = onboarding_started + ONBOARDING_CEILING_S
+    deadline = onboarding_started + 1500
     checkout: Path | None = None
     origin = ""
     local_promoted_folder: Path | None = None
@@ -349,7 +360,7 @@ def main(argv: list[str] | None = None) -> int:
                 ):
                     raise ValueError("Leased local promoted-footprint generation differs from incoming Manager commit")
 
-        def produce(output: Path, *options: str) -> None:
+        def produce(output: Path, *options: str, phase_deadline: float | None = None) -> None:
             script = (kit / "tools/bootstrap_manager_release.py").resolve(strict=True)
             if not script.is_relative_to(Path(__file__).resolve().parent / "_runtime_assets"):
                 raise ValueError("Producer must belong to this Manager")
@@ -361,12 +372,14 @@ def main(argv: list[str] | None = None) -> int:
                     "--checkout", str(checkout), "--commit", commit, "--repository",
                     origin.removeprefix("https://github.com/"),
                 ]
+            effective_deadline = deadline if phase_deadline is None else phase_deadline
             subprocess.run(
                 [sys.executable, "-I", "-B", "-c",
                  "import runpy,sys;from pathlib import Path;p=Path(sys.argv.pop(1));"
                  "sys.path.insert(0,str(p.parent));runpy.run_path(str(p),run_name='__main__')",
-                 str(script), *source_args, "--output", str(output), *options],
-                executable=sys.executable, check=True, timeout=max(0.0, deadline - time.monotonic()),
+                 str(script), *source_args, "--deadline", str(effective_deadline),
+                 "--output", str(output), *options],
+                executable=sys.executable, check=True, timeout=max(0.0, effective_deadline - time.monotonic()),
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         workspace = Path(lease_stack.enter_context(tempfile.TemporaryDirectory(prefix="ce-suite-")))
@@ -426,8 +439,10 @@ def main(argv: list[str] | None = None) -> int:
                                                   fleet_target=target if fleet and fleet.exists() else None, activation=activation)
 
         market = workspace / "marketplace"
+        print("[onboarding] phase: marketplace", flush=True)
         with phase(root, "marketplace"):
             produce(market, "--marketplace")
+        print("[onboarding] phase: roster", flush=True)
         with phase(root, "roster"):
             required = registered_suite.required_applications(anchors, market, commit, observe)
         options = [arg for component in sorted(required) for arg in ("--component", component)]
@@ -439,9 +454,18 @@ def main(argv: list[str] | None = None) -> int:
                 options.append("--published-applications")
         elif active_local_folder is not None and published_applications:
             options.append("--published-applications")
+        from .runtime_source_update import _preparation_budget_seconds
+
+        prep_budget = _preparation_budget_seconds(len(required))
+        prep_deadline = min(onboarding_ceiling, max(deadline, time.monotonic() + prep_budget))
+        print(
+            f"[onboarding] phase: preparation ({len(required)} application(s), budget {int(prep_budget)}s)",
+            flush=True,
+        )
         with phase(root, "preparation"):
-            produce(workspace / "suite", *options)
+            produce(workspace / "suite", *options, phase_deadline=prep_deadline)
         footprint = workspace / "suite/footprint"
+        print("[onboarding] phase: planning", flush=True)
         with phase(root, "planning"):
             plan = registered_suite.registered_plan(
                 root, resolve=lambda *_: registered_suite.PreparedSuite(commit, market, footprint), observe=observe)
@@ -450,9 +474,11 @@ def main(argv: list[str] | None = None) -> int:
             command.extend(["--app", app.name])
         if args.stage:
             command.append("--stage")
+        install_timeout = min(5400.0, max(1800.0, 600.0 + 360.0 * max(1, len(plan))))
+        print(f"[onboarding] phase: installation ({len(plan)} application(s))", flush=True)
         try:
             with phase(root, "installation"):
-                code = install_prepared(command)
+                code = install_prepared(command, timeout=install_timeout)
                 if code:
                     raise subprocess.CalledProcessError(code, "application installation")
                 if published_applications and not args.stage:
@@ -463,8 +489,9 @@ def main(argv: list[str] | None = None) -> int:
                         and os.environ.get(promoted_footprint.OVERRIDE_DISABLE_ENV) != "1"
                         and promoted_footprint.resolve_promoted_footprint_override_path(root=root) is None
                     ):
+                        sync_deadline = min(onboarding_ceiling, time.monotonic() + FINALIZATION_SYNC_BUDGET_S)
                         main_marketplace.sync_main_marketplace_from_checkout(
-                            checkout, commit, suite_root=root, deadline=deadline,
+                            checkout, commit, suite_root=root, deadline=sync_deadline,
                         )
                     if any(app.name == "agent-worktrees" for app in plan):
                         _refresh_onboarded_overlays(
