@@ -1092,12 +1092,12 @@ def test_push_archives_fails_closed_when_source_replaced_after_validation(
     ref = protected_archive.archive_protected_session(
         sess, cfg.compact_archive_root, codec="zip", protection=settings,
     )
-    real_verify = protected_archive.verify_protected_archive
+    real_verify = protected_archive.verified_protected_archive_digests
 
     def _swap_after_verify(
         arc_ref: sessions.SessionRef, prot: protection.ProtectionSettings, *, require_receipt: bool = False,
-    ) -> bool:
-        ok = real_verify(arc_ref, prot, require_receipt=require_receipt)
+    ) -> dict[str, Any] | None:
+        digests = real_verify(arc_ref, prot, require_receipt=require_receipt)
         if swap_kind == "archive":
             # Replace archive with unredacted copy after validation succeeded.
             sessions.get_codec("zip").archive_dir(sess, ref.path)
@@ -1105,9 +1105,9 @@ def test_push_archives_fails_closed_when_source_replaced_after_validation(
             (cfg.compact_archive_root / "swap-src.workspace.yaml").write_text(
                 f"id: swap-src\nsummary: {_gh()}\n", encoding="utf-8",
             )
-        return ok
+        return digests
 
-    monkeypatch.setattr(protected_archive, "verify_protected_archive", _swap_after_verify)
+    monkeypatch.setattr(protected_archive, "verified_protected_archive_digests", _swap_after_verify)
     target = LocalTarget({"path": str(dest)})
     target.protection = settings
     res = target.push_archives(cfg.compact_archive_root, "box")
@@ -1542,19 +1542,22 @@ def test_standalone_run_compact_captures_usage_evidence_and_requires_completenes
 def test_nonessential_cleanup_does_not_descend_directory_junction_or_symlink(
     tmp_path: Path,
 ) -> None:
+    import stat as _stat
     import subprocess
-    from agent_logger.sync import protected_archive_reclaim
 
     outside = tmp_path / "outside-target"
     outside.mkdir()
     victim = outside / "keep-me.txt"
     victim.write_text("must not be deleted", encoding="utf-8")
+    os.chmod(victim, _stat.S_IREAD)
 
-    tree = tmp_path / "verified-tree"
-    (tree / "files").mkdir(parents=True)
-    (tree / "files" / "junk.txt").write_text("disposable", encoding="utf-8")
-    link_dir = tree / "files" / "redirected"
-
+    cfg, _src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
+    hub_state = dest / "box" / "session-state"
+    hub_archived = dest / "box" / "archived"
+    live = _write_rotated_session(
+        hub_state, "junc-sess", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    link_dir = live / "files" / "redirected"
     if os.name == "nt":
         proc = subprocess.run(
             ["cmd", "/c", "mklink", "/J", str(link_dir), str(outside)],
@@ -1562,15 +1565,27 @@ def test_nonessential_cleanup_does_not_descend_directory_junction_or_symlink(
             check=False,
         )
         if proc.returncode != 0:
+            os.chmod(victim, _stat.S_IWRITE | _stat.S_IREAD)
             pytest.skip("directory junction creation unavailable")
     else:
         link_dir.symlink_to(outside, target_is_directory=True)
 
-    assert protected_archive_reclaim._remove_nonessential_tree(tree)
-    assert not tree.exists()
-    # Target outside the session MUST remain completely untouched!
-    assert victim.is_file()
-    assert victim.read_text(encoding="utf-8") == "must not be deleted"
+    protected_archive.archive_protected_session(
+        live, hub_archived, codec="zip", protection=cfg.sync_protection,
+    )
+    target = LocalTarget({"path": str(dest)})
+    target.protection = cfg.sync_protection
+    try:
+        # Exercise full reclamation (including _prepare_removable_and_track_snapshot
+        # AND _remove_nonessential_tree): must not touch outside files or their attributes!
+        assert target.reconcile_hub("box") == 1
+        assert not live.exists()
+        assert victim.is_file()
+        assert victim.read_text(encoding="utf-8") == "must not be deleted"
+        assert not (victim.stat().st_mode & _stat.S_IWUSR)
+    finally:
+        if victim.exists():
+            os.chmod(victim, _stat.S_IWRITE | _stat.S_IREAD)
 
 
 def test_restore_staged_preserves_unrestored_members_on_recreated_dest_or_rename_error(
@@ -1607,6 +1622,8 @@ def test_restore_staged_preserves_unrestored_members_on_recreated_dest_or_rename
 def test_commit_point_open_handle_append_is_detected_and_recovered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from agent_logger.sync import protected_archive_reclaim
+
     cfg, _src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
     hub_machine = dest / "box"
     hub_state = hub_machine / "session-state"
@@ -1619,40 +1636,54 @@ def test_commit_point_open_handle_append_is_detected_and_recovered(
         live, hub_archived, codec="zip", protection=cfg.sync_protection,
     )
 
-    real_unlink = os.unlink
+    real_commit = protected_archive_reclaim._commit_staged_essential_members
     injected = False
 
-    def _append_at_commit_unlink(path: str | os.PathLike[str]) -> None:
+    def _commit_with_open_writer(
+        staged_root: Path,
+        verified_path: Path,
+        verified: protected_archive_reclaim.SourceSnapshot,
+        moved: list[str],
+    ) -> tuple[bool, bool]:
         nonlocal injected
-        p = Path(str(path))
-        if not injected and p.name == "events.jsonl" and p.parent.name.startswith("staged."):
-            injected = True
-            with open(path, "ab") as open_handle:
-                open_handle.write(b'{"type":"user.message","data":{"content":"commit-point append"}}\n')
-                open_handle.flush()
-                if os.name == "nt":
-                    # On Windows, holding the open handle across unlink rejects deletion.
-                    real_unlink(path)
-                    return
-            real_unlink(path)
-            return
-        real_unlink(path)
+        injected = True
+        # Hold an open writer handle to staged events.jsonl right through the
+        # kernel-exclusive commit (dwShareMode=0 on Windows, F_SETLEASE on Linux).
+        with (staged_root / "events.jsonl").open("ab") as open_handle:
+            open_handle.write(b'{"type":"user.message","data":{"content":"commit-point append"}}\n')
+            open_handle.flush()
+            return real_commit(staged_root, verified_path, verified, moved)
 
-    monkeypatch.setattr(os, "unlink", _append_at_commit_unlink)
+    monkeypatch.setattr(
+        protected_archive_reclaim, "_commit_staged_essential_members", _commit_with_open_writer,
+    )
     target = LocalTarget({"path": str(dest)})
     target.protection = cfg.sync_protection
     assert target.reconcile_hub("box") == 0
-    monkeypatch.setattr(os, "unlink", real_unlink)
 
     assert injected
-    assert live.is_dir()
-    assert (live / "events.1.jsonl").read_bytes() == seg1_original
-    assert "commit-point append" in (live / "events.jsonl").read_text(encoding="utf-8")
+    # On Linux, os.rename restores all files back to live; on Windows, holding
+    # open_handle across rollback prevents moving events.jsonl out of staged.*,
+    # so the incomplete directory stays under hold.* and events.jsonl stays
+    # preserved in staged.* (zero bytes lost, no partial live shadowing archive).
+    if live.is_dir():
+        assert (live / "events.1.jsonl").read_bytes() == seg1_original
+        assert "commit-point append" in (live / "events.jsonl").read_text(encoding="utf-8")
+    else:
+        reclaim_root = hub_machine / ".session-sync-reclaim"
+        staged_events = list(reclaim_root.glob("staged.*/events.jsonl"))
+        hold_seg1 = list(reclaim_root.glob("hold.*/events.1.jsonl"))
+        assert len(staged_events) == 1
+        assert "commit-point append" in staged_events[0].read_text(encoding="utf-8")
+        assert len(hold_seg1) == 1
+        assert hold_seg1[0].read_bytes() == seg1_original
 
 
 def test_commit_detects_append_that_closes_handle_before_unlink(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from agent_logger.sync import protected_archive_reclaim
+
     cfg, _src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
     hub_machine = dest / "box"
     hub_state = hub_machine / "session-state"
@@ -1665,60 +1696,95 @@ def test_commit_detects_append_that_closes_handle_before_unlink(
         live, hub_archived, codec="zip", protection=cfg.sync_protection,
     )
 
-    real_unlink = os.unlink
+    real_commit = protected_archive_reclaim._commit_staged_essential_members
     injected = False
 
-    def _append_close_then_unlink(path: str | os.PathLike[str]) -> None:
+    def _append_close_then_commit(
+        staged_root: Path,
+        verified_path: Path,
+        verified: protected_archive_reclaim.SourceSnapshot,
+        moved: list[str],
+    ) -> tuple[bool, bool]:
         nonlocal injected
-        p = Path(str(path))
-        if not injected and p.name == "events.jsonl" and p.parent.name.startswith("staged.") and not p.parent.name.endswith(".bak"):
-            injected = True
-            # Writer appends and closes its handle AFTER the pre-unlink stat and
-            # BEFORE os.unlink, so os.unlink succeeds; post-unlink revalidation
-            # on the hardlink backup must detect the late append and restore it!
-            with open(path, "ab") as fh:
-                fh.write(b'{"type":"user.message","data":{"content":"closed-before-unlink"}}\n')
-            real_unlink(path)
-            return
-        real_unlink(path)
+        injected = True
+        # Writer appends and closes its handle right before kernel-exclusive commit.
+        with (staged_root / "events.jsonl").open("ab") as fh:
+            fh.write(b'{"type":"user.message","data":{"content":"closed-before-commit"}}\n')
+        return real_commit(staged_root, verified_path, verified, moved)
 
-    monkeypatch.setattr(os, "unlink", _append_close_then_unlink)
+    monkeypatch.setattr(
+        protected_archive_reclaim, "_commit_staged_essential_members", _append_close_then_commit,
+    )
     target = LocalTarget({"path": str(dest)})
     target.protection = cfg.sync_protection
     assert target.reconcile_hub("box") == 0
-    monkeypatch.setattr(os, "unlink", real_unlink)
 
     assert injected
     assert live.is_dir()
     assert (live / "events.1.jsonl").read_bytes() == seg1_original
-    assert "closed-before-unlink" in (live / "events.jsonl").read_text(encoding="utf-8")
+    assert "closed-before-commit" in (live / "events.jsonl").read_text(encoding="utf-8")
 
 
-def test_backup_preserved_when_rollback_restoration_fails(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+def test_restore_quarantine_refuses_incomplete_inventory_to_avoid_shadowing_archive(
+    tmp_path: Path,
 ) -> None:
     from agent_logger.sync import protected_archive_reclaim
 
-    backup = tmp_path / "staged.s1.tmp.bak"
-    staged = tmp_path / "staged.s1.tmp"
-    backup.mkdir()
-    staged.mkdir()
-    (backup / "events.jsonl").write_text('{"late": true}\n', encoding="utf-8")
-    # Recreated staged destination blocks rename -> backup MUST remain intact.
-    (staged / "events.jsonl").write_text('{"new": true}\n', encoding="utf-8")
+    hold = tmp_path / ".session-sync-reclaim" / "hold.partial.123.tmp"
+    hold.mkdir(parents=True)
+    # Missing events.1.jsonl -> must NOT restore partial live directory.
+    (hold / "events.jsonl").write_text('{"type": "session.start"}\n', encoding="utf-8")
+    live_path = tmp_path / "session-state" / "partial"
+    live_path.parent.mkdir(parents=True)
 
-    protected_archive_reclaim._restore_backups_to_staged(backup, staged, ["events.jsonl"])
-    assert (backup / "events.jsonl").is_file()
-    assert '"late": true' in (backup / "events.jsonl").read_text(encoding="utf-8")
+    protected_archive_reclaim._restore_quarantine(
+        hold, live_path, required_members={"events.jsonl", "events.1.jsonl"},
+    )
+    assert not live_path.exists()
+    assert hold.is_dir()
 
-    # Rename error also leaves backup intact.
-    backup2 = tmp_path / "staged.s2.tmp.bak"
-    staged2 = tmp_path / "staged.s2.tmp"
-    backup2.mkdir()
-    staged2.mkdir()
-    (backup2 / "events.jsonl").write_text('{"late2": true}\n', encoding="utf-8")
-    monkeypatch.setattr(os, "rename", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("denied")))
-    protected_archive_reclaim._restore_backups_to_staged(backup2, staged2, ["events.jsonl"])
-    assert (backup2 / "events.jsonl").is_file()
-    assert '"late2": true' in (backup2 / "events.jsonl").read_text(encoding="utf-8")
+
+def test_push_archives_checks_destination_sibling_compatibility_before_promoting(
+    tmp_path: Path,
+) -> None:
+    cfg, src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
+    settings = cfg.sync_protection
+    sess = _write_rotated_session(
+        src / "session-state", "sib-diverge", updated=NOW - timedelta(days=50), cwd="C:/repo/gone",
+    )
+    # Publish matching initial ZIP and tar.gz on hub.
+    protected_archive.archive_protected_session(
+        sess, cfg.compact_archive_root, codec="targz", protection=settings,
+    )
+    protected_archive.archive_protected_session(
+        sess, cfg.compact_archive_root, codec="zip", protection=settings,
+    )
+    target = LocalTarget({"path": str(dest)})
+    target.protection = settings
+    assert target.push_archives(cfg.compact_archive_root, "box").ok
+
+    hub_archived = dest / "box" / "archived"
+    incumbent_zip = (hub_archived / "sib-diverge.zip").read_bytes()
+    incumbent_tar = (hub_archived / "sib-diverge.tar.gz").read_bytes()
+    incumbent_ws = (hub_archived / "sib-diverge.workspace.yaml").read_bytes()
+
+    # Source now contains ONLY an updated ZIP (tar.gz removed locally).
+    (cfg.compact_archive_root / "sib-diverge.tar.gz").unlink()
+    with (sess / "events.jsonl").open("ab") as fh:
+        fh.write(b'{"type":"user.message","data":{"content":"newer zip only"}}\n')
+    (sess / "workspace.yaml").write_text(
+        f"id: sib-diverge\ncwd: C:/repo/gone\nupdated_at: {NOW.isoformat()}\nsummary: updated\n",
+        encoding="utf-8",
+    )
+    protected_archive.archive_protected_session(
+        sess, cfg.compact_archive_root, codec="zip", protection=settings,
+    )
+
+    # Push MUST fail closed BEFORE replacing the hub ZIP or sidecars!
+    res = target.push_archives(cfg.compact_archive_root, "box")
+    assert not res.ok
+    assert "divergent destination archive representation" in res.detail
+    assert (hub_archived / "sib-diverge.zip").read_bytes() == incumbent_zip
+    assert (hub_archived / "sib-diverge.tar.gz").read_bytes() == incumbent_tar
+    assert (hub_archived / "sib-diverge.workspace.yaml").read_bytes() == incumbent_ws
 

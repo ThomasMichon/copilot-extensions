@@ -664,9 +664,10 @@ def push_protected_archives(
             continue
 
         # Cold, changed, unreceipted, or multi-codec path: full verification.
-        if not verify_protected_archive(
+        src_digests = verified_protected_archive_digests(
             src_ref, protection, require_receipt=protection.redact_secrets,
-        ):
+        )
+        if src_digests is None:
             skipped += 1
             continue
         # Confirm source revisions still match the validated archive/receipt.
@@ -679,6 +680,33 @@ def push_protected_archives(
                 ok=False, detail=f"source archive artifacts changed during verification for {sid}",
             )
 
+        # Verify destination sibling codec compatibility BEFORE modifying any
+        # incumbent archive or sidecar on dest, preserving incumbents on divergence.
+        dest_siblings = [
+            candidate
+            for candidate in sessions._archive_refs_for_id(sid, dest)
+            if candidate.path.name != dest_ref.path.name
+        ]
+        for sibling in dest_siblings:
+            try:
+                sibling_digests = sessions.codec_for_archive(sibling.path).member_digests(
+                    sibling.path
+                )
+            except ARCHIVE_FORMAT_ERRORS as exc:
+                return PushResult(
+                    ok=False,
+                    detail=f"destination sibling archive unreadable for {sid}: {exc}",
+                )
+            if sibling_digests != src_digests:
+                return PushResult(
+                    ok=False,
+                    detail=(
+                        f"divergent destination archive representation for {sid}: "
+                        f"{sibling.path.name}"
+                    ),
+                )
+
+        existed_on_dest = os.path.lexists(_fs._windows_extended_path(dest_ref.path))
         staged: list[tuple[Path, Path, int]] = []
         try:
             for item in session_files:
@@ -713,16 +741,12 @@ def push_protected_archives(
 
         if changed or not dest_valid:
             if not sessions.verify_archive(dest_ref, member_filter=protection.member_included):
-                sessions.remove_archive(dest_ref)
+                if not existed_on_dest:
+                    sessions.remove_archive(dest_ref)
                 return PushResult(
                     ok=False,
                     detail=f"destination archive verification failed for {sid}",
                 )
-            dest_siblings = [
-                candidate
-                for candidate in sessions._archive_refs_for_id(sid, dest)
-                if candidate.path.name != dest_ref.path.name
-            ]
             try:
                 write_archive_receipt(
                     dest,

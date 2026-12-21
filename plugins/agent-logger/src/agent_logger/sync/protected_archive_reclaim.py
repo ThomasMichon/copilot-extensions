@@ -8,10 +8,14 @@ event appends or review-annotation updates are never lost.
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import os
 import stat
+import sys
 from contextlib import ExitStack
 from pathlib import Path
+from typing import Any
 
 from agent_logger import sessions
 from agent_logger.sync import protection as _protection
@@ -60,8 +64,27 @@ def _try_acquire_annotation_lock(session_dir: Path) -> bool:
         return False
 
 
-def _restore_quarantine(quarantine: Path, session_dir: Path) -> None:
-    """Move a quarantined session back to *session_dir* if no replacement appeared."""
+def _restore_quarantine(
+    quarantine: Path,
+    session_dir: Path,
+    *,
+    required_members: set[str] | None = None,
+) -> None:
+    """Move a quarantined session back to *session_dir* only if complete and safe.
+
+    Never restores an incomplete live directory that lacks expected essential
+    members (which would shadow the complete verified archive under live-first
+    readback); any incomplete tree stays safely under ``hold.*`` for recovery.
+    """
+    if required_members is not None:
+        for member in required_members:
+            candidate = quarantine / member
+            try:
+                mode = _fs._lstat(candidate).st_mode
+            except OSError:
+                return
+            if is_link_or_reparse(candidate, mode) or not stat.S_ISREG(mode):
+                return
     if not os.path.lexists(_fs._windows_extended_path(session_dir)):
         try:
             os.rename(
@@ -72,8 +95,14 @@ def _restore_quarantine(quarantine: Path, session_dir: Path) -> None:
             pass
 
 
-def _demote_and_restore(verified_path: Path, hold_path: Path, session_dir: Path) -> None:
-    """Demote ``verified.*`` back to ``hold.*`` (never swept) and restore when safe."""
+def _demote_and_restore(
+    verified_path: Path,
+    hold_path: Path,
+    session_dir: Path,
+    *,
+    required_members: set[str] | None = None,
+) -> None:
+    """Demote ``verified.*`` back to ``hold.*`` (never swept) and restore when complete."""
     target = verified_path
     if os.path.lexists(_fs._windows_extended_path(verified_path)):
         try:
@@ -84,7 +113,7 @@ def _demote_and_restore(verified_path: Path, hold_path: Path, session_dir: Path)
             target = hold_path
         except OSError:
             target = verified_path
-    _restore_quarantine(target, session_dir)
+    _restore_quarantine(target, session_dir, required_members=required_members)
 
 
 def _has_any_essential_member(directory: Path) -> bool:
@@ -240,7 +269,7 @@ def sweep_reclaim_quarantine(reclaim_root: Path) -> None:
 def _prepare_removable_and_track_snapshot(
     session_dir: Path, expected: SourceSnapshot,
 ) -> SourceSnapshot | None:
-    """Clear read-only bits before deletion while detecting any live mutation."""
+    """Clear read-only bits without traversing symlinks or Windows junctions."""
     from agent_logger.sync.protected_archive import verify_essential_snapshot
 
     require_disposable_tree(session_dir)
@@ -249,11 +278,11 @@ def _prepare_removable_and_track_snapshot(
     updated = dict(expected)
 
     def _clear_readonly(path: Path, rel_member: str | None) -> bool:
-        if path.is_symlink():
-            return True
         try:
             before = _fs._lstat(path)
         except OSError:
+            return rel_member is None
+        if is_link_or_reparse(path, before.st_mode):
             return rel_member is None
         add = stat.S_IWUSR | stat.S_IRUSR | (stat.S_IXUSR if stat.S_ISDIR(before.st_mode) else 0)
         if (before.st_mode | add) == before.st_mode:
@@ -276,11 +305,34 @@ def _prepare_removable_and_track_snapshot(
 
     if not _clear_readonly(session_dir, None):
         return None
-    for path in session_dir.rglob("*"):
-        rel = path.relative_to(session_dir).as_posix()
-        rel_member = rel if rel in updated else None
-        if not _clear_readonly(path, rel_member):
+    pending: list[tuple[Path, str]] = [(session_dir, "")]
+    while pending:
+        current, prefix = pending.pop()
+        try:
+            with os.scandir(_fs._windows_extended_path(current)) as entries:
+                names = [entry.name for entry in entries]
+        except OSError:
             return None
+        for name in names:
+            rel = f"{prefix}/{name}" if prefix else name
+            child = current / name
+            try:
+                child_mode = _fs._lstat(child).st_mode
+            except FileNotFoundError:
+                if rel in updated:
+                    return None
+                continue
+            except OSError:
+                return None
+            if is_link_or_reparse(child, child_mode):
+                if rel in updated:
+                    return None
+                continue
+            rel_member = rel if rel in updated else None
+            if not _clear_readonly(child, rel_member):
+                return None
+            if stat.S_ISDIR(child_mode):
+                pending.append((child, rel))
     return updated if verify_essential_snapshot(session_dir, updated) else None
 
 
@@ -310,25 +362,180 @@ def _restore_staged_essential_members(
     _rmdir_empty_tree(staged_root)
 
 
-def _restore_backups_to_staged(
-    backup_root: Path, staged_root: Path, members: list[str],
-) -> None:
-    """Restore hardlinked backups back to *staged_root*, never deleting unrestored copies."""
-    for member in reversed(members):
-        bak = backup_root / member
-        target = staged_root / member
-        if os.path.lexists(_fs._windows_extended_path(bak)) and not os.path.lexists(
-            _fs._windows_extended_path(target)
-        ):
-            target.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                os.rename(
-                    _fs._windows_extended_path(bak),
+def _commit_staged_windows(
+    staged_root: Path,
+    verified_path: Path,
+    verified: SourceSnapshot,
+    moved: list[str],
+) -> tuple[bool, bool]:
+    """All-or-nothing kernel-exclusive commit on Windows (``dwShareMode=0``).
+
+    Acquires an exclusive handle (``dwShareMode=0``) on every staged essential
+    file simultaneously before marking any file for deletion with
+    ``FileDispositionInfo``. Any open writer handle blocks open immediately
+    with zero files deleted; if marking fails mid-way, every prior disposition
+    flag is cleared before closing handles so rollback is 100% lossless.
+    """
+    from ctypes import wintypes
+
+    win_dll: Any = getattr(ctypes, "WinDLL")
+    kernel32: Any = win_dll("kernel32", use_last_error=True)
+    generic_read = 0x80000000
+    delete_access = 0x00010000
+    open_existing = 3
+    file_attribute_normal = 0x80
+    file_attribute_directory = 0x10
+    file_attribute_reparse_point = 0x400
+    file_flag_open_reparse_point = 0x00200000
+    file_disposition_info = 4
+    invalid_handle = wintypes.HANDLE(-1).value
+
+    class _FileTime(ctypes.Structure):
+        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+    class _ByHandleFileInfo(ctypes.Structure):
+        _fields_ = [
+            ("dwFileAttributes", wintypes.DWORD),
+            ("ftCreationTime", _FileTime),
+            ("ftLastAccessTime", _FileTime),
+            ("ftLastWriteTime", _FileTime),
+            ("dwVolumeSerialNumber", wintypes.DWORD),
+            ("nFileSizeHigh", wintypes.DWORD),
+            ("nFileSizeLow", wintypes.DWORD),
+            ("nNumberOfLinks", wintypes.DWORD),
+            ("nFileIndexHigh", wintypes.DWORD),
+            ("nFileIndexLow", wintypes.DWORD),
+        ]
+
+    class _DispositionInfo(ctypes.Structure):
+        _fields_ = [("DeleteFile", ctypes.c_ubyte)]
+
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    create_file.restype = wintypes.HANDLE
+    get_info = kernel32.GetFileInformationByHandle
+    get_info.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ByHandleFileInfo)]
+    get_info.restype = wintypes.BOOL
+    set_info = kernel32.SetFileInformationByHandle
+    set_info.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+    set_info.restype = wintypes.BOOL
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+
+    handles: list[int] = []
+    marked: list[int] = []
+    try:
+        for member in moved:
+            target = staged_root / member
+            handle = int(
+                create_file(
                     _fs._windows_extended_path(target),
+                    generic_read | delete_access,
+                    0,  # dwShareMode=0: exclusive kernel writer exclusion
+                    None,
+                    open_existing,
+                    file_attribute_normal | file_flag_open_reparse_point,
+                    None,
                 )
+            )
+            if handle == invalid_handle:
+                return False, True
+            handles.append(handle)
+            info = _ByHandleFileInfo()
+            if not get_info(handle, ctypes.byref(info)):
+                return False, True
+            if info.dwFileAttributes & (file_attribute_directory | file_attribute_reparse_point):
+                return False, True
+            size = (info.nFileSizeHigh << 32) | info.nFileSizeLow
+            ft = (info.ftLastWriteTime.dwHighDateTime << 32) | info.ftLastWriteTime.dwLowDateTime
+            mtime_ns = (ft - 116444736000000000) * 100
+            expected_size, expected_mtime_ns = verified[member][2], verified[member][3]
+            if size != expected_size or mtime_ns != expected_mtime_ns:
+                return False, True
+
+        mark_on = _DispositionInfo(1)
+        for handle in handles:
+            if not set_info(handle, file_disposition_info, ctypes.byref(mark_on), ctypes.sizeof(mark_on)):
+                mark_off = _DispositionInfo(0)
+                for prev in marked:
+                    set_info(prev, file_disposition_info, ctypes.byref(mark_off), ctypes.sizeof(mark_off))
+                return False, True
+            marked.append(handle)
+    finally:
+        for handle in handles:
+            close_handle(handle)
+
+    if len(marked) != len(moved):
+        _restore_staged_essential_members(staged_root, verified_path, moved)
+        return False, True
+    return _rmdir_empty_tree(staged_root), False
+
+
+def _commit_staged_posix_with_leases(
+    staged_root: Path,
+    verified_path: Path,
+    verified: SourceSnapshot,
+    moved: list[str],
+) -> tuple[bool, bool] | None:
+    """Kernel-exclusive commit via Linux ``F_SETLEASE(F_WRLCK)``.
+
+    Returns ``None`` when the filesystem does not support leases so callers
+    can fall back safely; returns ``(False, True)`` immediately when an open
+    handle exists (``EAGAIN``) or any file mutated.
+    """
+    if sys.platform != "linux":
+        return None
+    import fcntl
+
+    f_setlease: int | None = getattr(fcntl, "F_SETLEASE", None)
+    f_getlease: int | None = getattr(fcntl, "F_GETLEASE", None)
+    f_wrlck: int | None = getattr(fcntl, "F_WRLCK", None)
+    if f_setlease is None or f_getlease is None or f_wrlck is None:
+        return None
+
+    fds: list[tuple[str, int]] = []
+    try:
+        for member in moved:
+            target = staged_root / member
+            try:
+                fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            except OSError:
+                _restore_staged_essential_members(staged_root, verified_path, moved)
+                return False, True
+            fds.append((member, fd))
+            try:
+                fcntl.fcntl(fd, f_setlease, f_wrlck)
+            except OSError as exc:
+                if exc.errno == errno.EAGAIN:
+                    # EAGAIN means another open file descriptor exists on this inode!
+                    _restore_staged_essential_members(staged_root, verified_path, moved)
+                    return False, True
+                if exc.errno in (
+                    errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.EPERM, errno.EACCES,
+                ):
+                    return None
+                _restore_staged_essential_members(staged_root, verified_path, moved)
+                return False, True
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or _stat_identity(info) != verified[member][:4]:
+                _restore_staged_essential_members(staged_root, verified_path, moved)
+                return False, True
+
+        # All files hold exclusive kernel write leases (zero other open fds on
+        # any inode): unlink each while leases remain held.
+        for member, _fd in fds:
+            os.unlink(staged_root / member)
+    finally:
+        for _member, fd in fds:
+            try:
+                os.close(fd)
             except OSError:
                 pass
-    _rmdir_empty_tree(backup_root)
+    return _rmdir_empty_tree(staged_root), False
 
 
 def _commit_staged_essential_members(
@@ -337,134 +544,32 @@ def _commit_staged_essential_members(
     verified: SourceSnapshot,
     moved: list[str],
 ) -> tuple[bool, bool]:
-    """Commit deletion of staged essential members via durable hardlink backups.
+    """Commit deletion of staged essential members with OS writer exclusion.
 
-    Works identically on POSIX and Windows:
-    1. Hardlink every staged essential member into a sibling ``.bak`` folder
-       (O(1), zero extra disk space, keeping a durable on-disk link to every
-       inode even on a full filesystem).
-    2. Unlink every ``staged_root/<member>`` while the ``.bak`` links keep
-       each inode alive.
-    3. Revalidate every ``.bak`` member by ``_stat_identity`` (device, inode,
-       size, mtime -- ignoring unlink-induced ``ctime`` bumps on POSIX while
-       detecting any append that occurred before or during ``os.unlink``, even
-       if the writer closed its handle).
-    4. On any mutation or error, restore backups back to ``staged_root`` and
-       ``verified_path`` without deleting any unrestored backup.
-    5. Only when every post-unlink check passes, unlink each backup (re-checking
-       its identity right before unlinking) and prune empty directories.
+    - Windows: exclusive ``CreateFileW(dwShareMode=0)`` + all-or-nothing
+      ``FileDispositionInfo`` (zero files deleted if any handle is open or
+      any member changed).
+    - Linux: exclusive ``fcntl(F_SETLEASE, F_WRLCK)`` across every staged
+      essential inode (immediately rejects any open reader/writer handle
+      with ``EAGAIN`` before unlinking anything).
+    - Other POSIX / non-lease filesystems where kernel writer exclusion cannot
+      be established: fail closed and retain the live session intact rather
+      than risking an unexcluded open-handle append race.
     """
-    backup_root = staged_root.with_name(f"{staged_root.name}.bak")
-    backup_root.mkdir(parents=True, exist_ok=True)
-    backed_up: list[str] = []
-    unlinked: list[str] = []
-
-    try:
-        for member in moved:
-            target = staged_root / member
-            try:
-                info = _fs._lstat(target)
-            except OSError:
-                _restore_backups_to_staged(backup_root, staged_root, backed_up)
-                _restore_staged_essential_members(staged_root, verified_path, moved)
-                return False, True
-            if _stat_identity(info) != verified[member][:4]:
-                _restore_backups_to_staged(backup_root, staged_root, backed_up)
-                _restore_staged_essential_members(staged_root, verified_path, moved)
-                return False, True
-            bak = backup_root / member
-            bak.parent.mkdir(parents=True, exist_ok=True)
-            try:
-                os.link(_fs._windows_extended_path(target), _fs._windows_extended_path(bak))
-            except OSError:
-                _restore_backups_to_staged(backup_root, staged_root, backed_up)
-                _restore_staged_essential_members(staged_root, verified_path, moved)
-                return False, True
-            backed_up.append(member)
-
-        mutated = False
-        for member in moved:
-            target = staged_root / member
-            try:
-                info = _fs._lstat(target)
-            except OSError:
-                mutated = True
-                break
-            if _stat_identity(info) != verified[member][:4]:
-                mutated = True
-                break
-            try:
-                os.unlink(_fs._windows_extended_path(target))
-            except OSError:
-                mutated = True
-                break
-            unlinked.append(member)
-
-        # Post-unlink revalidation on the durable hardlink backups: catches any
-        # append that completed between the pre-unlink stat and os.unlink (even
-        # after the writer closed its handle) without false-positives on POSIX
-        # unlink-induced st_ctime_ns updates.
-        if not mutated:
-            for member in backed_up:
-                try:
-                    bak_info = _fs._lstat(backup_root / member)
-                except OSError:
-                    mutated = True
-                    break
-                if _stat_identity(bak_info) != verified[member][:4]:
-                    mutated = True
-                    break
-
+    if os.name == "nt":
+        committed, mutated = _commit_staged_windows(staged_root, verified_path, verified, moved)
         if mutated:
-            # Restore already-unlinked members from backup_root; remove only
-            # redundant backups whose staged_root copy was never unlinked,
-            # preserving any unrestored backup intact for recovery.
-            unlinked_set = set(unlinked)
-            for member in backed_up:
-                if member not in unlinked_set:
-                    bak = backup_root / member
-                    if os.path.lexists(_fs._windows_extended_path(bak)):
-                        try:
-                            os.unlink(_fs._windows_extended_path(bak))
-                        except OSError:
-                            pass
-            _restore_backups_to_staged(backup_root, staged_root, unlinked)
             _restore_staged_essential_members(staged_root, verified_path, moved)
-            return False, True
+        return committed, mutated
 
-        # Every post-unlink backup verified unchanged: remove backups one-by-one,
-        # re-checking identity right before unlinking so a late append keeps its
-        # durable backup intact instead of deleting it.
-        removed_backups: list[str] = []
-        for member in backed_up:
-            bak = backup_root / member
-            try:
-                bak_info = _fs._lstat(bak)
-            except OSError:
-                mutated = True
-                break
-            if _stat_identity(bak_info) != verified[member][:4]:
-                mutated = True
-                break
-            try:
-                os.unlink(_fs._windows_extended_path(bak))
-            except OSError:
-                mutated = True
-                break
-            removed_backups.append(member)
+    lease_result = _commit_staged_posix_with_leases(staged_root, verified_path, verified, moved)
+    if lease_result is not None:
+        return lease_result
 
-        if mutated:
-            remaining = [m for m in backed_up if m not in set(removed_backups)]
-            _restore_backups_to_staged(backup_root, staged_root, remaining)
-            _restore_staged_essential_members(staged_root, verified_path, moved)
-            return False, True
-    except BaseException:
-        _restore_backups_to_staged(backup_root, staged_root, unlinked)
-        _restore_staged_essential_members(staged_root, verified_path, moved)
-        raise
-
-    _rmdir_empty_tree(backup_root)
-    return _rmdir_empty_tree(staged_root), False
+    # Kernel open-writer exclusion could not be established on this filesystem:
+    # restore every staged member losslessly and retain the live directory.
+    _restore_staged_essential_members(staged_root, verified_path, moved)
+    return False, True
 
 
 def _stage_and_commit_essential_removal(
@@ -650,21 +755,30 @@ def reclaim_session_if_unchanged(
             ):
                 _demote_and_restore(verified_path, hold_path, session_dir)
                 return None
+            required = set(verified)
             removed_essential, mutated = _stage_and_commit_essential_removal(
                 verified_path, staged_path, verified,
             )
             if mutated:
-                _demote_and_restore(verified_path, hold_path, session_dir)
+                _demote_and_restore(
+                    verified_path, hold_path, session_dir, required_members=required,
+                )
                 return None
             if not removed_essential:
                 if verify_essential_snapshot(verified_path, verified):
-                    _demote_and_restore(verified_path, hold_path, session_dir)
+                    _demote_and_restore(
+                        verified_path, hold_path, session_dir, required_members=required,
+                    )
                 return False
         except BaseException:
             if os.path.lexists(_fs._windows_extended_path(verified_path)):
-                _demote_and_restore(verified_path, hold_path, session_dir)
+                _demote_and_restore(
+                    verified_path, hold_path, session_dir, required_members=set(expected),
+                )
             elif os.path.lexists(_fs._windows_extended_path(hold_path)):
-                _restore_quarantine(hold_path, session_dir)
+                _restore_quarantine(
+                    hold_path, session_dir, required_members=set(expected),
+                )
             raise
 
     if not _remove_nonessential_tree(verified_path):
