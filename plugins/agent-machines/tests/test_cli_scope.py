@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import shutil
 import subprocess
 from types import ModuleType
 from typing import Any
@@ -216,6 +217,40 @@ def test_reconcile_does_not_fall_back_when_git_is_unavailable(
 
     with pytest.raises(cli._layout.GitUnavailableError, match="git is required"):
         cli._collect_reconcile_packages(_args(), "box")
+
+
+def test_restore_refuses_implicit_machine_union_after_git_probe_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    git = shutil.which("git")
+    assert git is not None
+    subprocess.run(
+        [git, "init", "--quiet", str(tmp_path)],
+        capture_output=True, check=True, timeout=10, **no_window_kwargs(),
+    )
+    run = subprocess.run
+    detail = "fatal: detected dubious ownership in repository"
+
+    def probe(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if args == [git, "-C", str(tmp_path.resolve()), "rev-parse", "--show-toplevel"]:
+            return subprocess.CompletedProcess(args, 128, "", f"{detail}\n")
+        return run(args, **kwargs)
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(subprocess, "run", probe)
+    monkeypatch.setattr(cli._discover, "candidate_repos", lambda: [])
+    monkeypatch.setattr(
+        cli, "_collect_all_packages",
+        lambda *args: pytest.fail("a Git probe failure must not select the machine union"),
+    )
+
+    with pytest.raises(cli._layout.GitProbeError, match=detail):
+        cli._collect_reconcile_packages(_args(), "box")
+
+    assert cli.main(["restore", "--dry-run", "--machine", "fixture"]) == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert detail in captured.err
 
 
 @pytest.mark.parametrize("conflict", [False, True], ids=["compatible", "conflict"])
@@ -467,6 +502,31 @@ def test_machine_identity_uses_registered_anchor_not_worktree(
     assert identity.canonical == "fixture"
     assert identity.execution_platform == "linux"
     assert identity.topology_path == anchor / ".agent-worktrees" / "machines.yaml"
+
+
+@pytest.mark.parametrize("entrypoint", [cli, cli_fleet_update])
+def test_machine_identity_uses_registered_topology_when_cwd_probe_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, entrypoint: ModuleType,
+) -> None:
+    topology = tmp_path / "machines.yaml"
+    topology.write_text(
+        "machines:\n  fixture:\n    execution_platform: linux\n", encoding="utf-8"
+    )
+
+    def fail_probe() -> None:
+        raise cli._layout.GitProbeError("Git probe timed out")
+
+    monkeypatch.setattr(
+        entrypoint._discover, "candidate_repos",
+        lambda: [entrypoint._discover.RepoCandidate(name="registered", path=tmp_path)],
+    )
+    monkeypatch.setattr(entrypoint._layout, "resolve_cwd_repo", fail_probe)
+
+    identity = entrypoint._resolve_machine_identity(
+        argparse.Namespace(repo=None, machine="fixture")
+    )
+
+    assert identity.topology_path == topology
 
 
 @pytest.mark.parametrize("entrypoint", [cli, cli_fleet_update])

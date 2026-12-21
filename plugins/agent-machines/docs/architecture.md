@@ -971,6 +971,8 @@ Outside a Git repository, with no `--repo` selector, the default is
 `all-projects`. This is the same package set selected by `--all-projects`:
 registered adopted projects, their required supplemental repositories, and
 user-scoped packages. `--repo` selects exactly one physical repository.
+Automatic fallback requires Git to confirm the working directory is outside
+a repository. Other Git probe failures stop scope selection.
 `validate` checks the entire selected package set for conflicts, including
 conflicts between repositories. `restore` runs the same check before both
 dry-runs and applies. If a required supplement is unavailable or the validator

@@ -723,6 +723,8 @@ Outside a Git repository, these commands default to `all-projects`: the full
 package set from registered adopted projects, their required supplemental
 repositories, and user-scoped packages. Use `--all-projects` to select this
 scope from anywhere, or `--repo <name-or-path>` to select exactly one repository.
+If Git cannot determine the working directory's repository, these commands
+report an error instead of defaulting to `all-projects`.
 `validate` checks the combined package set for conflicts, and `restore`
 refuses to proceed if validation finds errors.
 
