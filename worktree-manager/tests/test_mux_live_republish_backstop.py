@@ -293,6 +293,33 @@ def test_republish_retirement_fences_same_revision_binary_only_replacement(
     assert published == []
 
 
+def test_republish_retirement_fences_same_revision_session_name_only_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A same-revision replacement changing only mux_session (same mux_bin and
+    incarnation) must not be tombstoned based on absence of the old session name."""
+    registry = mux_mapping_registry.MuxMappingRegistry(tmp_path / "mux-mapping.json")
+    assert registry.register(
+        _entry("wt-1", mux_session="wt-old", mux_bin="tmux", session_incarnation="sess:1", mapping_revision=1)
+    )["applied"]
+
+    def fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        assert registry.register(
+            _entry("wt-1", mux_session="wt-new", mux_bin="tmux", session_incarnation="sess:1", mapping_revision=1)
+        )["applied"]
+        return subprocess.CompletedProcess(argv, 0, stdout="wt-new\t$9:900\n", stderr="")
+
+    monkeypatch.setattr(mux_discovery, "run_mux_child", fake_run)
+    published: list[tuple[str, bool]] = []
+    assert mux_daemon_live.republish_live_mappings(
+        registry, ensure_monitor=False, publish=_recording_publish(published),
+    )
+    stored = _require_entry(registry, "proj", "wt-1")
+    assert stored["live"] is True
+    assert stored["mux_session"] == "wt-new"
+    assert published == []
+
+
 def test_republish_continues_live_heartbeats_and_other_retries_when_one_tombstone_fails(
     tmp_path: Path,
 ) -> None:

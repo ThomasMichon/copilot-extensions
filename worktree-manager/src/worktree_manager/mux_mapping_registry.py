@@ -493,8 +493,16 @@ class MuxMappingRegistry:
                     mismatch = current["mux_session"] != mux_session
                 else:
                     mismatch = False
+                if not mismatch and mux_session is not None:
+                    mismatch = current["mux_session"] != mux_session
                 if not mismatch and mux_bin is not None:
-                    mismatch = current["mux_bin"] != mux_bin
+                    mismatch = (
+                        current["mux_bin"] != mux_bin
+                        or (
+                            session_incarnation is not None
+                            and current.get("session_incarnation") != session_incarnation
+                        )
+                    )
                 if mismatch:
                     return {
                         "applied": False,
