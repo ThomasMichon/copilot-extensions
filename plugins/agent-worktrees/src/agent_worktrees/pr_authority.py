@@ -326,13 +326,29 @@ def assert_exclusive(
                 )
                 provider_name = pr.provider or (repo_cfg.pr.provider if repo_cfg is not None else "")
                 api_base = repo_cfg.pr.api_base if repo_cfg is not None else ""
+                policy = repo_cfg.pr.publication_checks if repo_cfg is not None else None
+                gitea_ssh_url = policy.ssh_url if policy is not None else ""
+                if (provider_name == "gitea" and not gitea_ssh_url and api_base
+                        and candidate_identity != identity_expected and ledgers[ledger] != config.repo_name):
+                    project = ledgers[ledger]
+                    try:
+                        _read(cfg.project_dir(project) / "config.yaml", context="project configuration")
+                        peer_cfg = cfg.load_project_config(
+                            project, include_control_plane_related_pr=False,
+                        ).default_repo.pr
+                    except (OSError, KeyError, TypeError, ValueError):
+                        peer_cfg = None
+                    if (peer_cfg is not None and peer_cfg.provider == "gitea"
+                            and peer_cfg.api_base.rstrip("/") == api_base.rstrip("/")
+                            and peer_cfg.publication_checks is not None):
+                        gitea_ssh_url = peer_cfg.publication_checks.ssh_url
                 candidate_provider = str(candidate.get("provider") or "")
                 same_dest = candidate_identity == identity_expected or (
                     bool(identity_expected) and bool(provider_name)
                     and candidate_provider in ("", provider_name)
                     and same_destination(
                         candidate_identity, identity_expected, provider_name,
-                        api_base=api_base,
+                        api_base=api_base, repo_slug=pr.repo, gitea_ssh_url=gitea_ssh_url,
                     )
                 )
                 if same_dest:

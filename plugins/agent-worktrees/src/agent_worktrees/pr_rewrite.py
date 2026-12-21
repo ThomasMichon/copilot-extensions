@@ -41,11 +41,15 @@ def _provider_destination_matches(
     observed_head_url: str, destination_identity: str, destination_url: str,
     config: Config, pr: tracking.PRRecord, cwd: str,
 ) -> bool:
-    """Match provider head URLs while preserving public GitHub's ssh.github.com:443 alias."""
-    provider_name = pr.provider or config.default_repo.pr.provider
+    """Match provider head URLs while preserving supported endpoint-bound SSH/HTTPS aliases."""
+    prcfg = config.default_repo.pr
+    provider_name = pr.provider or prcfg.provider
+    policy = prcfg.publication_checks
+    gitea_ssh_url = policy.ssh_url if policy is not None else ""
     return same_destination(
         pr_publish._identity(observed_head_url, cwd), destination_identity, provider_name,
-        api_base=config.default_repo.pr.api_base, right_url=destination_url,
+        api_base=prcfg.api_base, right_url=destination_url,
+        repo_slug=pr.repo, gitea_ssh_url=gitea_ssh_url,
     )
 
 

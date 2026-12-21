@@ -39,8 +39,25 @@ def same_repository(source_identity: str, destination_identity: str, provider: s
 def same_destination(
     left_identity: str, right_identity: str, provider: str, *,
     api_base: str = "", left_url: str = "", right_url: str = "",
+    repo_slug: str = "", gitea_ssh_url: str = "",
 ) -> bool:
     """Match destination identities, preserving supported endpoint-bound SSH/HTTPS aliases."""
+    gitea_http = ""
+    gitea_ssh = ""
+    if provider == "gitea" and gitea_ssh_url and repo_slug and api_base:
+        from ..pr_publication_config import _ssh_url
+        from ..pr_publish import _identity
+        from . import get_provider
+
+        try:
+            _ssh_url(gitea_ssh_url)
+        except ValueError:
+            pass
+        else:
+            endpoint = get_provider(provider).authority_endpoint(api_base)
+            gitea_http = _identity(f"{endpoint.rstrip('/')}/{repo_slug}", "")
+            gitea_ssh = _identity(gitea_ssh_url, "")
+
     def normalize(identity: str, url: str) -> str:
         if provider == "github":
             from . import get_provider
@@ -56,6 +73,16 @@ def same_destination(
                         return f"github.com/{path[:-4] if path.endswith('.git') else path}".lower()
                 elif identity.startswith("ssh.github.com:443/"):
                     return "github.com/" + identity[len("ssh.github.com:443/"):]
+        if gitea_http and gitea_ssh and identity == gitea_ssh:
+            if not url:
+                return gitea_http
+            from ..pr_publication_config import _ssh_url
+
+            try:
+                _ssh_url(url)
+            except ValueError:
+                return identity
+            return gitea_http
         return identity
 
     return same_repository(

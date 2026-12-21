@@ -504,6 +504,155 @@ def test_explicit_rewrite_refuses_cross_ledger_github_ssh_https_alias(
     assert tracked_pr(tracking.load_record(ledger / f"{wid}.yaml")).head_sha == head
 
 
+@pytest.mark.parametrize(("remote_url", "ssh_url", "expected"), [
+    ("git@forge.invalid:example/project.git", "git@forge.invalid:example/project.git", True),
+    ("git@forge.invalid:example/project.git", "", False),
+    ("https://forge.invalid/example/project.git", "git@forge.invalid:example/project.git", False),
+    ("git@forge.invalid:other/project.git", "git@forge.invalid:example/project.git", False),
+], ids=["declared-ssh-binding", "undeclared-ssh", "https-non-ssh-remote", "other-repo"])
+def test_explicit_rewrite_gitea_declared_ssh_binding(
+    rebased_refspec_pr_repo: RebasedPRRepo, remote_url: str, ssh_url: str, expected: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees.pr_publication_config import PublicationChecksConfig
+
+    config, wid, wt, _remote, _old = rebased_refspec_pr_repo
+    policy = PublicationChecksConfig(self_review=False, scope_report=False, ssh_url=ssh_url) if ssh_url else None
+    repo = replace(
+        config.default_repo,
+        pr=replace(
+            config.default_repo.pr, provider="gitea",
+            api_base="https://forge.invalid/gitea", publication_checks=policy,
+        ),
+    )
+    config = replace(config, repos={config.repo_name: repo})
+    identity = pr_publish._identity(remote_url, str(wt))
+    rec = record_for(wid)
+    pr = tracked_pr(rec)
+    pr.provider = "gitea"
+    pr.repo = "example/project"
+    pr.number = 42
+    pr.remote = "origin"
+    pr.head_repo = "example/project"
+    pr.head_identity = identity
+    pr.rewrite_identity = identity
+    pr.pr_revision += 1
+    tracking.save_record(rec)
+    url_proc = subprocess.CompletedProcess(["git"], 0, stdout=remote_url + "\n", stderr="")
+    target = pr_publish.PushTarget("origin", "example/project", identity)
+    monkeypatch.setattr(git_ops, "remote_slug", lambda *a, **k: "example/project")
+    monkeypatch.setattr(pr_publish, "push_target", lambda *a, **k: target)
+    monkeypatch.setattr(pr_publish, "_remote_snapshot", lambda *a, **k: (url_proc, url_proc, target))
+    monkeypatch.setattr(pr_rewrite, "observe_pr", lambda *a: PullResult(
+        number=42, head_sha="b" * 40, head_ref=pr.branch,
+        head_url="https://forge.invalid/gitea/example/project.git",
+    ))
+    pushes: list[tuple[str, bool]] = []
+
+    def fake_push(_rec: object, _rem: str, refspec: str, **kw: object) -> git_ops.PushResult:
+        pushes.append((refspec, bool(kw.get("force"))))
+        return git_ops.PushResult(ok=True)
+
+    monkeypatch.setattr(pr_publish, "push_checked", fake_push)
+    monkeypatch.setattr(pr_ops, "refresh_head_observation", lambda *a: "")
+    monkeypatch.setattr(pr_ops, "refresh_source_attribution", lambda *a: "")
+    assert finalize.push_changes(wid, config, rewrite_pr=True, dry_run=True) is expected
+    assert not pushes
+    assert finalize.push_changes(wid, config, rewrite_pr=True) is expected
+    head = git("rev-parse", "HEAD", cwd=wt)
+    if expected:
+        assert pushes == [(f"{head}:refs/heads/{pr.branch}", True)]
+        assert tracked_pr(record_for(wid)).head_sha == head
+    else:
+        assert not pushes
+
+
+@pytest.mark.parametrize(("caller_url", "peer_identity"), [
+    ("https://forge.invalid/gitea/example/project.git", "forge.invalid/example/project"),
+    ("git@forge.invalid:example/project.git", "forge.invalid/gitea/example/project"),
+], ids=["gitea-https-caller-ssh-peer", "gitea-ssh-caller-https-peer"])
+def test_explicit_rewrite_refuses_cross_ledger_gitea_declared_ssh_binding(
+    rebased_refspec_pr_repo: RebasedPRRepo, caller_url: str, peer_identity: str,
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_worktrees import installer
+    from agent_worktrees.pr_publication_config import PublicationChecksConfig
+
+    config, wid, wt, _remote, _old = rebased_refspec_pr_repo
+    policy = PublicationChecksConfig(
+        self_review=False, scope_report=False, ssh_url="git@forge.invalid:example/project.git",
+    )
+    repo = replace(
+        config.default_repo,
+        pr=replace(
+            config.default_repo.pr, provider="gitea",
+            api_base="https://forge.invalid/gitea", publication_checks=policy,
+        ),
+    )
+    config = replace(config, repos={config.repo_name: repo})
+    caller_identity = pr_publish._identity(caller_url, str(wt))
+    ledger = cfg.tracking_dir()
+    root = ledger.parent / "runtime-gitea-alias"
+    root.mkdir()
+    registry = root / "projects.yaml"
+    registry.write_text("projects:\n  ext: {}\n  alias: {}\n", encoding="utf-8")
+    other_ledger = ledger.parent / "gitea-alias-ledger"
+    other_ledger.mkdir()
+    monkeypatch.setattr(cfg, "install_dir", lambda: root)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: other_ledger if name == "alias" else ledger)
+    monkeypatch.setattr(installer, "projects_yaml_path", lambda: registry)
+    rec = record_for(wid)
+    pr = tracked_pr(rec)
+    pr.provider = "gitea"
+    pr.repo = "example/project"
+    pr.number = 42
+    pr.remote = "origin"
+    pr.head_repo = "example/project"
+    pr.head_identity = caller_identity
+    pr.rewrite_identity = caller_identity
+    pr.head_sha = ""
+    pr.pr_revision += 1
+    tracking.save_record(rec)
+    peer = tracking.create_new_record(
+        "peer-wt", "worktree/peer-wt", str(wt.parent / "peer-wt"),
+        "alias", "test", "linux", other_ledger,
+    )
+    peer.prs = [replace(
+        pr, pr_id="peer-pr", head_identity=peer_identity, rewrite_identity=peer_identity,
+        rewrite_owner=f"peer-wt:{pr.branch}", state="open",
+    )]
+    tracking.save_record(peer)
+    url_proc = subprocess.CompletedProcess(["git"], 0, stdout=caller_url + "\n", stderr="")
+    target = pr_publish.PushTarget("origin", "example/project", caller_identity)
+    monkeypatch.setattr(git_ops, "remote_slug", lambda *a, **k: "example/project")
+    monkeypatch.setattr(pr_publish, "push_target", lambda *a, **k: target)
+    monkeypatch.setattr(pr_publish, "_remote_snapshot", lambda *a, **k: (url_proc, url_proc, target))
+    monkeypatch.setattr(pr_rewrite, "observe_pr", lambda *a: PullResult(
+        number=42, head_sha="b" * 40, head_ref=pr.branch,
+        head_url="https://forge.invalid/gitea/example/project.git",
+    ))
+    pushes: list[tuple[str, bool]] = []
+
+    def fake_push(_rec: object, _rem: str, refspec: str, **kw: object) -> git_ops.PushResult:
+        pushes.append((refspec, bool(kw.get("force"))))
+        return git_ops.PushResult(ok=True)
+
+    monkeypatch.setattr(pr_publish, "push_checked", fake_push)
+    monkeypatch.setattr(pr_ops, "refresh_head_observation", lambda *a: "")
+    monkeypatch.setattr(pr_ops, "refresh_source_attribution", lambda *a: "")
+    assert not finalize.push_changes(wid, config, rewrite_pr=True, dry_run=True)
+    assert "Another worktree tracks this PR head" in capsys.readouterr().out
+    assert not finalize.push_changes(wid, config, rewrite_pr=True)
+    assert "Another worktree tracks this PR head" in capsys.readouterr().out
+    assert not pushes
+    peer.prs[0].state = "merged"
+    tracking.save_record(peer)
+    assert finalize.push_changes(wid, config, rewrite_pr=True)
+    head = git("rev-parse", "HEAD", cwd=wt)
+    assert pushes == [(f"{head}:refs/heads/{pr.branch}", True)]
+    assert tracked_pr(tracking.load_record(ledger / f"{wid}.yaml")).head_sha == head
+
+
 def test_explicit_rewrite_preserves_hook_rejection_and_dry_run(
     rebased_snapshot_pr_repo: RebasedPRRepo, capsys: pytest.CaptureFixture[str],
 ) -> None:
