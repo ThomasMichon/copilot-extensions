@@ -29,7 +29,9 @@ sync:
   redact_secrets: false         # true => [REDACTED] known secret shapes in
                                  # each pushed copy (source bytes untouched);
                                  # unreadable JSONL is deferred, never raw
-  session_files: all            # all | essential (events.jsonl, workspace.yaml,
+  session_files: all            # all | essential (events.jsonl, canonical
+                                 # rotated events.<n>.jsonl segments,
+                                 # usage-evidence.json, workspace.yaml,
                                  # origin.json, context.json,
                                  # agent-worktrees.json, checkpoints/index.md,
                                  # review-annotations.json only)
