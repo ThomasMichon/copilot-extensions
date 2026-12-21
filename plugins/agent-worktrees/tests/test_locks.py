@@ -216,3 +216,129 @@ def test_crashed_owner_leaves_detectably_stale_lock(tmp_path):
                "start_time": "555", "created_at": 1.0, "worktree_id": "crashed"}
     p.write_text(json.dumps(payload), encoding="utf-8")
     assert locks.lock_live(p) is False
+
+
+# ── Windows atomic lock replacement and concurrent readers ──
+
+def _win_sharing_error(code: int = 32) -> OSError:
+    err = PermissionError(f"sharing violation ({code})")
+    err.winerror = code  # type: ignore[attr-defined]
+    return err
+
+
+def test_write_lock_windows_falls_back_to_replace_file_on_contention(tmp_path, monkeypatch):
+    p = tmp_path / "status-monitor.lock"
+    real_replace = os.replace
+    replace_calls = []
+    win_replace_calls = []
+
+    def fail_os_replace(src, dst):
+        replace_calls.append((src, dst))
+        raise _win_sharing_error(5)
+
+    def fake_windows_replace(source, target):
+        win_replace_calls.append((source, target))
+        real_replace(str(source), str(target))
+        return 0
+
+    monkeypatch.setattr(locks.os, "name", "nt")
+    monkeypatch.setattr(locks.os, "replace", fail_os_replace)
+    monkeypatch.setattr(locks, "_windows_replace_file", fake_windows_replace)
+
+    assert locks.write_lock(p, extra={"v": 7}) is True
+    assert len(replace_calls) == 1
+    assert len(win_replace_calls) == 1
+    data = json.loads(p.read_text(encoding="utf-8"))
+    assert data["v"] == 7
+    assert [f.name for f in tmp_path.iterdir()] == ["status-monitor.lock"]
+
+
+def test_write_lock_windows_retries_transient_sharing_violation(tmp_path, monkeypatch):
+    p = tmp_path / "status-monitor.lock"
+    real_replace = os.replace
+    attempts = {"count": 0}
+    sleeps = []
+
+    def flaky_replace(src, dst):
+        attempts["count"] += 1
+        if attempts["count"] < 3:
+            raise _win_sharing_error(32)
+        real_replace(src, dst)
+
+    monkeypatch.setattr(locks.os, "name", "nt")
+    monkeypatch.setattr(locks.os, "replace", flaky_replace)
+    monkeypatch.setattr(locks, "_windows_replace_file", lambda _s, _t: 32)
+    monkeypatch.setattr(locks.time, "sleep", sleeps.append)
+
+    assert locks.write_lock(p, extra={"v": 9}) is True
+    assert attempts["count"] == 3
+    assert len(sleeps) == 2
+    assert json.loads(p.read_text(encoding="utf-8"))["v"] == 9
+
+
+def test_write_lock_windows_cleans_up_temp_when_retries_exhausted(tmp_path, monkeypatch):
+    import ctypes
+
+    p = tmp_path / "status-monitor.lock"
+    monkeypatch.setattr(locks.os, "name", "nt")
+    monkeypatch.setattr(locks, "_WINDOWS_REPLACE_ATTEMPTS", 3)
+    monkeypatch.setattr(locks.os, "replace", lambda _s, _d: (_ for _ in ()).throw(_win_sharing_error(32)))
+    monkeypatch.setattr(locks, "_windows_replace_file", lambda _s, _t: 32)
+    monkeypatch.setattr(locks.time, "sleep", lambda _d: None)
+    monkeypatch.setattr(ctypes, "WinError", lambda code: _win_sharing_error(code), raising=False)
+
+    assert locks.write_lock(p, extra={"v": 1}) is False
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_write_lock_windows_does_not_retry_non_sharing_error(tmp_path, monkeypatch):
+    p = tmp_path / "status-monitor.lock"
+    calls = []
+
+    def fail_other(src, dst):
+        calls.append((src, dst))
+        err = OSError("disk full")
+        err.winerror = 112  # type: ignore[attr-defined]
+        raise err
+
+    monkeypatch.setattr(locks.os, "name", "nt")
+    monkeypatch.setattr(locks.os, "replace", fail_other)
+    monkeypatch.setattr(
+        locks,
+        "_windows_replace_file",
+        lambda _s, _t: pytest.fail("non-sharing error should not invoke ReplaceFileW"),
+    )
+
+    assert locks.write_lock(p, extra={"v": 1}) is False
+    assert len(calls) == 1
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_write_lock_succeeds_under_concurrent_readers(tmp_path):
+    """Concurrent lock reads (including non-delete-sharing legacy readers) must
+    not break atomic lock publication."""
+    import threading
+
+    p = tmp_path / "status-monitor.lock"
+    assert locks.write_lock(p, extra={"v": 0}) is True
+    stop = threading.Event()
+
+    def reader() -> None:
+        while not stop.is_set():
+            locks.read_lock(p)
+            try:
+                p.read_text(encoding="utf-8")
+            except OSError:
+                pass
+
+    thread = threading.Thread(target=reader, daemon=True)
+    thread.start()
+    try:
+        for idx in range(1, 51):
+            assert locks.write_lock(p, extra={"v": idx}) is True
+    finally:
+        stop.set()
+        thread.join(timeout=5)
+    data = locks.read_lock(p)
+    assert data is not None and data["v"] == 50
+    assert [f.name for f in tmp_path.iterdir()] == ["status-monitor.lock"]
