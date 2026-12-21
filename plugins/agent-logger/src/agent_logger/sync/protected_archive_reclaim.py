@@ -15,7 +15,7 @@ import signal
 import stat
 import sys
 import threading
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from pathlib import Path
 from typing import Any
 
@@ -476,49 +476,32 @@ def _commit_staged_windows(
     """
     from ctypes import wintypes
 
-    win_dll: Any = getattr(ctypes, "WinDLL")
-    kernel32: Any = win_dll("kernel32", use_last_error=True)
-    generic_read = 0x80000000
-    delete_access = 0x00010000
-    open_existing = 3
-    file_attribute_normal = 0x80
-    file_attribute_directory = 0x10
-    file_attribute_reparse_point = 0x400
-    file_flag_open_reparse_point = 0x00200000
-    file_disposition_info = 4
+    kernel32: Any = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
+    dw = wintypes.DWORD
     invalid_handle = wintypes.HANDLE(-1).value
 
     class _FileTime(ctypes.Structure):
-        _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+        _fields_ = [("dwLowDateTime", dw), ("dwHighDateTime", dw)]
 
     class _ByHandleFileInfo(ctypes.Structure):
         _fields_ = [
-            ("dwFileAttributes", wintypes.DWORD),
-            ("ftCreationTime", _FileTime),
-            ("ftLastAccessTime", _FileTime),
-            ("ftLastWriteTime", _FileTime),
-            ("dwVolumeSerialNumber", wintypes.DWORD),
-            ("nFileSizeHigh", wintypes.DWORD),
-            ("nFileSizeLow", wintypes.DWORD),
-            ("nNumberOfLinks", wintypes.DWORD),
-            ("nFileIndexHigh", wintypes.DWORD),
-            ("nFileIndexLow", wintypes.DWORD),
+            ("dwFileAttributes", dw), ("ftCreationTime", _FileTime),
+            ("ftLastAccessTime", _FileTime), ("ftLastWriteTime", _FileTime),
+            ("dwVolumeSerialNumber", dw), ("nFileSizeHigh", dw), ("nFileSizeLow", dw),
+            ("nNumberOfLinks", dw), ("nFileIndexHigh", dw), ("nFileIndexLow", dw),
         ]
 
     class _DispositionInfo(ctypes.Structure):
         _fields_ = [("DeleteFile", ctypes.c_ubyte)]
 
     create_file = kernel32.CreateFileW
-    create_file.argtypes = [
-        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
-        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
-    ]
+    create_file.argtypes = [wintypes.LPCWSTR, dw, dw, wintypes.LPVOID, dw, dw, wintypes.HANDLE]
     create_file.restype = wintypes.HANDLE
     get_info = kernel32.GetFileInformationByHandle
     get_info.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ByHandleFileInfo)]
     get_info.restype = wintypes.BOOL
     set_info = kernel32.SetFileInformationByHandle
-    set_info.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+    set_info.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, dw]
     set_info.restype = wintypes.BOOL
     close_handle = kernel32.CloseHandle
     close_handle.argtypes = [wintypes.HANDLE]
@@ -528,39 +511,31 @@ def _commit_staged_windows(
     marked: list[int] = []
     try:
         for member in moved:
-            target = staged_root / member
             handle = int(
                 create_file(
-                    _fs._windows_extended_path(target),
-                    generic_read | delete_access,
+                    _fs._windows_extended_path(staged_root / member),
+                    0x80000000 | 0x00010000,  # GENERIC_READ | DELETE
                     0,  # dwShareMode=0: exclusive kernel writer exclusion
-                    None,
-                    open_existing,
-                    file_attribute_normal | file_flag_open_reparse_point,
-                    None,
+                    None, 3, 0x80 | 0x00200000, None,  # OPEN_EXISTING, NORMAL|OPEN_REPARSE
                 )
             )
             if handle == invalid_handle:
                 return False, True
             handles.append(handle)
             info = _ByHandleFileInfo()
-            if not get_info(handle, ctypes.byref(info)):
-                return False, True
-            if info.dwFileAttributes & (file_attribute_directory | file_attribute_reparse_point):
+            if not get_info(handle, ctypes.byref(info)) or (info.dwFileAttributes & (0x10 | 0x400)):
                 return False, True
             size = (info.nFileSizeHigh << 32) | info.nFileSizeLow
             ft = (info.ftLastWriteTime.dwHighDateTime << 32) | info.ftLastWriteTime.dwLowDateTime
-            mtime_ns = (ft - 116444736000000000) * 100
-            expected_size, expected_mtime_ns = verified[member][2], verified[member][3]
-            if size != expected_size or mtime_ns != expected_mtime_ns:
+            if size != verified[member][2] or (ft - 116444736000000000) * 100 != verified[member][3]:
                 return False, True
 
         mark_on = _DispositionInfo(1)
         for handle in handles:
-            if not set_info(handle, file_disposition_info, ctypes.byref(mark_on), ctypes.sizeof(mark_on)):
+            if not set_info(handle, 4, ctypes.byref(mark_on), ctypes.sizeof(mark_on)):
                 mark_off = _DispositionInfo(0)
                 for prev in marked:
-                    set_info(prev, file_disposition_info, ctypes.byref(mark_off), ctypes.sizeof(mark_off))
+                    set_info(prev, 4, ctypes.byref(mark_off), ctypes.sizeof(mark_off))
                 return False, True
             marked.append(handle)
     finally:
@@ -619,85 +594,79 @@ def _commit_staged_posix_with_leases(
     except (OSError, ValueError):
         return None
 
-    fds: list[tuple[str, int]] = []
+    fds: list[tuple[str, int, int]] = []
     backup_root = staged_root.with_name(f"{staged_root.name}.bak")
     backed_up: list[str] = []
     unlinked: list[str] = []
+
+    def _restore_modes() -> None:
+        for _m, fd_item, orig_mode in fds:
+            try:
+                os.fchmod(fd_item, orig_mode)
+            except OSError:
+                pass
+
+    def _rollback_leases() -> tuple[bool, bool]:
+        _restore_modes()
+        unlinked_set = set(unlinked)
+        for m in reversed(backed_up):
+            bak_p = backup_root / m
+            tgt_p = staged_root / m
+            if m in unlinked_set:
+                if os.path.lexists(bak_p) and not os.path.lexists(tgt_p):
+                    tgt_p.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        os.rename(bak_p, tgt_p)
+                    except OSError:
+                        pass
+            elif os.path.lexists(bak_p):
+                try:
+                    os.unlink(bak_p)
+                except OSError:
+                    pass
+        _rmdir_empty_tree(backup_root)
+        _restore_staged_essential_members(staged_root, verified_path, moved)
+        return False, True
+
     try:
         for member in moved:
             if lease_broken:
-                _restore_staged_essential_members(staged_root, verified_path, moved)
-                return False, True
+                return _rollback_leases()
             target = staged_root / member
             try:
                 fd = os.open(target, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
             except OSError:
-                _restore_staged_essential_members(staged_root, verified_path, moved)
-                return False, True
-            fds.append((member, fd))
+                return _rollback_leases()
+            info = os.fstat(fd)
+            orig_mode = stat.S_IMODE(info.st_mode)
+            fds.append((member, fd, orig_mode))
             try:
                 fcntl.fcntl(fd, f_setlease, f_wrlck)
             except OSError as exc:
                 if exc.errno == errno.EAGAIN:
-                    # EAGAIN means another open file descriptor exists on this inode!
-                    _restore_staged_essential_members(staged_root, verified_path, moved)
-                    return False, True
+                    return _rollback_leases()
                 if exc.errno in (
                     errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.EPERM, errno.EACCES,
                 ):
                     return None
-                _restore_staged_essential_members(staged_root, verified_path, moved)
-                return False, True
-            info = os.fstat(fd)
+                return _rollback_leases()
             if not stat.S_ISREG(info.st_mode) or _stat_identity(info) != verified[member][:4]:
-                _restore_staged_essential_members(staged_root, verified_path, moved)
-                return False, True
+                return _rollback_leases()
 
-        # Keep a durable hardlink in backup_root while unlinking staged_root so
-        # if a writer blocks on our lease across os.unlink, we restore the path
-        # BEFORE releasing F_UNLCK and the writer's bytes land on disk intact.
         backup_root.mkdir(parents=True, exist_ok=True)
-        for member, _fd in fds:
+        for member, _fd, _mode in fds:
             bak = backup_root / member
             bak.parent.mkdir(parents=True, exist_ok=True)
             try:
                 os.link(staged_root / member, bak)
             except OSError:
-                for prev in backed_up:
-                    try:
-                        os.unlink(backup_root / prev)
-                    except OSError:
-                        pass
-                _rmdir_empty_tree(backup_root)
-                _restore_staged_essential_members(staged_root, verified_path, moved)
-                return False, True
+                return _rollback_leases()
             backed_up.append(member)
 
-        def _rollback_leases() -> tuple[bool, bool]:
-            unlinked_set = set(unlinked)
-            for m in reversed(backed_up):
-                bak_p = backup_root / m
-                tgt_p = staged_root / m
-                if m in unlinked_set:
-                    if os.path.lexists(bak_p) and not os.path.lexists(tgt_p):
-                        tgt_p.parent.mkdir(parents=True, exist_ok=True)
-                        try:
-                            os.rename(bak_p, tgt_p)
-                        except OSError:
-                            pass
-                elif os.path.lexists(bak_p):
-                    try:
-                        os.unlink(bak_p)
-                    except OSError:
-                        pass
-            _rmdir_empty_tree(backup_root)
-            _restore_staged_essential_members(staged_root, verified_path, moved)
-            return False, True
-
-        if lease_broken or any(fcntl.fcntl(fd, f_getlease) != f_wrlck for _m, fd in fds):
+        if lease_broken or any(fcntl.fcntl(fd, f_getlease) != f_wrlck for _m, fd, _md in fds):
             return _rollback_leases()
 
-        for member, fd in fds:
+        for member, fd, _mode in fds:
             if lease_broken or fcntl.fcntl(fd, f_getlease) != f_wrlck:
                 return _rollback_leases()
             try:
@@ -706,37 +675,53 @@ def _commit_staged_posix_with_leases(
                 return _rollback_leases()
             unlinked.append(member)
 
-        # Post-unlink lease check: if a competing opener blocked on our lease
-        # right across os.unlink, restore every pathname from backup_root BEFORE
-        # finally releases F_UNLCK so the opener's writes remain recoverable.
-        if lease_broken or any(fcntl.fcntl(fd, f_getlease) != f_wrlck for _m, fd in fds):
+        if lease_broken or any(fcntl.fcntl(fd, f_getlease) != f_wrlck for _m, fd, _md in fds):
             return _rollback_leases()
 
-        # Every staged pathname is gone and every lease remained unbroken: now
-        # remove backup hardlinks while leases stay held.
-        for member, fd in fds:
+        # Lock down every inode (mode 0o000) so non-root opens fail with EACCES
+        # before reaching break_lease(), then re-verify leases before unlinking backups.
+        for _member, fd, _mode in fds:
+            try:
+                os.fchmod(fd, 0)
+            except OSError:
+                return _rollback_leases()
+        if lease_broken or any(fcntl.fcntl(fd, f_getlease) != f_wrlck for _m, fd, _md in fds):
+            return _rollback_leases()
+
+        for member, fd, _mode in fds:
             if lease_broken or fcntl.fcntl(fd, f_getlease) != f_wrlck:
-                # Preserve remaining backups in backup_root for recovery rather
-                # than deleting an inode a blocked opener is about to write to.
+                _restore_modes()
                 return False, True
             try:
                 os.unlink(backup_root / member)
             except OSError:
+                _restore_modes()
                 return False, True
+
+        # Post-backup-unlink lease check: never report success if a lease broke
+        # at the final unlink boundary; preserve recovery bytes from open fds.
+        if lease_broken or any(fcntl.fcntl(fd, f_getlease) != f_wrlck for _m, fd, _md in fds):
+            recovery_dir = staged_root.with_name(f"{_QUARANTINE_HOLD_PREFIX}{staged_root.name}")
+            recovery_dir.mkdir(parents=True, exist_ok=True)
+            for member, fd, _mode in fds:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    dst = recovery_dir / member
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    with open(dst, "wb") as out:
+                        while chunk := os.read(fd, 1024 * 1024):
+                            out.write(chunk)
+                except OSError:
+                    pass
+            return False, True
     finally:
-        for _member, fd in fds:
-            try:
+        for _member, fd, _mode in fds:
+            with suppress(OSError):
                 fcntl.fcntl(fd, f_setlease, f_unlck)
-            except OSError:
-                pass
-            try:
+            with suppress(OSError):
                 os.close(fd)
-            except OSError:
-                pass
-        try:
+        with suppress(OSError, ValueError):
             signal.signal(sigio, prev_handler)
-        except (OSError, ValueError):
-            pass
     _rmdir_empty_tree(backup_root)
     return _rmdir_empty_tree(staged_root), False
 

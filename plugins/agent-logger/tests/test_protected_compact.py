@@ -1862,6 +1862,8 @@ def test_push_archives_recopies_same_size_sidecar_with_older_redacted_mtime(
 def test_post_commit_arrival_stays_in_hold_quarantine_instead_of_shadowing_archive(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if not _reclaim_supported(tmp_path):
+        pytest.skip("exclusive reclamation unsupported on this filesystem")
     from agent_logger.sync import protected_archive_reclaim
 
     cfg, _src, dest = _make_cfg(tmp_path, codec="zip", redact=True)
@@ -2013,4 +2015,50 @@ def test_linux_write_lease_break_does_not_terminate_sync(
     restored = verified_dir / "events.jsonl"
     assert restored.is_file()
     assert "late-blocked-writer" in restored.read_text(encoding="utf-8")
+
+
+def test_linux_backup_unlink_lease_break_does_not_report_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import signal as _signal
+    import sys as _sys
+
+    from agent_logger.sync import protected_archive_reclaim
+
+    if _sys.platform != "linux":
+        pytest.skip("Linux F_SETLEASE/SIGIO test")
+    if not protected_archive_reclaim.probe_exclusive_reclamation_supported(tmp_path):
+        pytest.skip("filesystem does not support Linux F_SETLEASE")
+
+    staged = tmp_path / "staged.bakbreak.tmp"
+    verified_dir = tmp_path / "verified.bakbreak.tmp"
+    staged.mkdir()
+    verified_dir.mkdir()
+    ev = staged / "events.jsonl"
+    ev.write_text('{"type": "session.start"}\n', encoding="utf-8")
+    st = ev.lstat()
+    snap = {"events.jsonl": (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)}
+
+    real_unlink = os.unlink
+    fired = False
+
+    def _signal_during_bak_unlink(path: str | os.PathLike[str]) -> None:
+        nonlocal fired
+        p = Path(str(path))
+        if not fired and p.name == "events.jsonl" and p.parent.name.endswith(".bak"):
+            fired = True
+            os.kill(os.getpid(), _signal.SIGIO)
+        real_unlink(path)
+
+    monkeypatch.setattr(os, "unlink", _signal_during_bak_unlink)
+    result = protected_archive_reclaim._commit_staged_posix_with_leases(
+        staged, verified_dir, snap, ["events.jsonl"],
+    )
+    monkeypatch.setattr(os, "unlink", real_unlink)
+    assert fired
+    assert result == (False, True)
+    # Recovery copy preserved under hold.* rather than silently reporting success.
+    recovery = tmp_path / f"hold.{staged.name}" / "events.jsonl"
+    assert recovery.is_file()
+    assert "session.start" in recovery.read_text(encoding="utf-8")
 
