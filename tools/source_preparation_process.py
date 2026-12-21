@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import io
 from pathlib import Path
 import subprocess
@@ -150,6 +150,7 @@ def run(
     text: bool = False, encoding: str = "utf-8", errors: str = "strict",
     stdout: BinaryIO | None = None, capture_output: bool = True, stderr: int | None = None,
     timeout: float | None = None, check: bool = False, creationflags: int = 0,
+    profile_progress: tuple[Path, tuple[str, ...]] | None = None,
 ) -> subprocess.CompletedProcess[Any]:
     """Reserve native settlement inside, never after, the caller's deadline."""
     from math import isfinite
@@ -164,14 +165,22 @@ def run(
     if remaining <= 0:
         raise subprocess.TimeoutExpired(argv, 0)
     out_fd = _direct_binary_fd(stdout) if stdout is not None else None
-    result: subprocess.CompletedProcess[Any] = owner.run_caller_owned(
-        list(argv), cwd=cwd, env=env, timeout=remaining, binary=True,
-        input_bytes=input.encode(encoding) if isinstance(input, str) else input,
-        max_stdout_bytes=1 if out_fd is not None else (1 << 30),
-        max_stderr_bytes=16 << 20,
-        budget=budgets.OwnedExecutionBudget(end, min(5, remaining / 5)),
-        stdout_fd=out_fd,
+    observer = (
+        observe_profile_progress(profile_progress[0], profile_progress[1], enabled=True)
+        if profile_progress is not None
+        else nullcontext(lambda: None)
     )
+    with observer as flush_progress:
+        result: subprocess.CompletedProcess[Any] = owner.run_caller_owned(
+            list(argv), cwd=cwd, env=env, timeout=remaining, binary=True,
+            input_bytes=input.encode(encoding) if isinstance(input, str) else input,
+            max_stdout_bytes=1 if out_fd is not None else (1 << 30),
+            max_stderr_bytes=16 << 20,
+            budget=budgets.OwnedExecutionBudget(end, min(5, remaining / 5)),
+            stdout_fd=out_fd,
+        )
+        if result.returncode == 0:
+            flush_progress()
     if stdout is not None and out_fd is None:
         view = memoryview(result.stdout)
         for offset in range(0, len(view), 1 << 20):
