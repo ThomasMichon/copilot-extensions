@@ -771,6 +771,10 @@ def _retarget_handoff(daemon: Any, state: dict[str, Any]) -> bool:
     if not _settle_handoff_candidate(daemon, state):
         return False
     if _restore_admission(daemon, state):
+        if state.pop("withdrawing_published", False):
+            from .supervisor_status_io import publish_handoff_phase
+
+            publish_handoff_phase(daemon, None)
         daemon._source_handoff = None
     return False
 
@@ -780,6 +784,10 @@ def _pause_handoff(daemon: Any) -> bool:
     if state is not None:
         settled = _settle_handoff_candidate(daemon, state)
         if _restore_admission(daemon, state):
+            if state.pop("withdrawing_published", False):
+                from .supervisor_status_io import publish_handoff_phase
+
+                publish_handoff_phase(daemon, None)
             if settled:
                 daemon._source_handoff = None
             else:
@@ -922,6 +930,11 @@ def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -
     if daemon._managed_uncertain:
         return False
     state["phase"] = "withdrawing"
+    if not state.get("withdrawing_published"):
+        from .supervisor_status_io import publish_handoff_phase
+
+        publish_handoff_phase(daemon, "withdrawing")
+        state["withdrawing_published"] = True
     if any(not future.done() for future in tracked_work(daemon)):
         return False
     pools = state.setdefault("pools", set())
@@ -955,32 +968,9 @@ def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -
     return True
 
 
-def unconfirmed_readiness_detail(
-    *,
-    elapsed: float,
-    lock: Path,
-    status: dict[str, Any] | None,
-    child: Any,
-    read_prepared_pid: Callable[[], int | None],
-) -> str:
-    from .single_instance import is_locked, read_holder_pid
-
-    locked = is_locked(lock)
-    holder_pid = read_holder_pid(lock) if locked else None
-    status_version = status.get("runtime_version") if isinstance(status, dict) else None
-    cycle_state = status.get("cycle_state") if isinstance(status, dict) else None
-    try:
-        prepared_pid = read_prepared_pid()
-    except Exception:
-        prepared_pid = None
-    candidate_pid = getattr(child, "pid", None) if child is not None else None
-    candidate_exit = child.poll() if child is not None else None
-    return (
-        f"elapsed={elapsed:.1f}s, locked={locked}, holder_pid={holder_pid}, "
-        f"status_version={status_version}, cycle_state={cycle_state}, "
-        f"prepared_pid={prepared_pid}, candidate_pid={candidate_pid}, "
-        f"candidate_exit={candidate_exit}"
-    )
+from .supervisor_status_io import (  # noqa: E402
+    unconfirmed_readiness_detail as unconfirmed_readiness_detail,
+)
 
 
 def entry(args: Any) -> int:

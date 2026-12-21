@@ -93,6 +93,75 @@ def write_runtime_status(
         _atomic_write_text(path, json.dumps(payload), pid=os.getpid())
 
 
+def write_handoff_phase(scope: str, handoff_phase: str | None) -> None:
+    """Tag or clear ``handoff_phase`` on this process's own live status record."""
+    path = runtime_status_path(scope)
+    pid = os.getpid()
+    token = status_process_start_token(pid)
+    if not token:
+        return
+    with serialized_status_write():
+        previous, error = read_status(path)
+        if error is not None or not isinstance(previous, dict):
+            return
+        generation = previous.get("generation")
+        if (
+            not isinstance(generation, dict)
+            or generation.get("pid") != pid
+            or generation.get("start_token") != token
+        ):
+            return
+        if handoff_phase is None:
+            if "handoff_phase" not in previous:
+                return
+            payload = {k: v for k, v in previous.items() if k != "handoff_phase"}
+        else:
+            if previous.get("handoff_phase") == handoff_phase:
+                return
+            payload = {**previous, "handoff_phase": handoff_phase}
+        _atomic_write_text(path, json.dumps(payload), pid=pid)
+
+
+def publish_handoff_phase(daemon: Any, phase_value: str | None) -> None:
+    """Best-effort publish or clear ``handoff_phase`` for ``daemon``'s lease scope."""
+    from .supervisor_registration import supervisor_lease_scope
+
+    try:
+        write_handoff_phase(supervisor_lease_scope(daemon.machine, daemon.env), phase_value)
+    except (OSError, RuntimeError, ValueError):
+        pass
+
+
+def unconfirmed_readiness_detail(
+    *,
+    elapsed: float,
+    lock: Path,
+    status: dict[str, Any] | None,
+    child: Any,
+    read_prepared_pid: Callable[[], int | None],
+) -> str:
+    from .single_instance import is_locked, read_holder_pid
+
+    locked = is_locked(lock)
+    holder_pid = read_holder_pid(lock) if locked else None
+    status_version = status.get("runtime_version") if isinstance(status, dict) else None
+    cycle_state = status.get("cycle_state") if isinstance(status, dict) else None
+    try:
+        prepared_pid = read_prepared_pid()
+    except Exception:
+        prepared_pid = None
+    candidate_pid = getattr(child, "pid", None) if child is not None else None
+    candidate_exit = child.poll() if child is not None else None
+    handoff_phase = status.get("handoff_phase") if isinstance(status, dict) else None
+    handoff_suffix = f", handoff_phase={handoff_phase}" if isinstance(handoff_phase, str) else ""
+    return (
+        f"elapsed={elapsed:.1f}s, locked={locked}, holder_pid={holder_pid}, "
+        f"status_version={status_version}, cycle_state={cycle_state}, "
+        f"prepared_pid={prepared_pid}, candidate_pid={candidate_pid}, "
+        f"candidate_exit={candidate_exit}{handoff_suffix}"
+    )
+
+
 def status_process_start_token(pid: int) -> str | None:
     from .companion import process_start_token
 
@@ -304,10 +373,63 @@ class OwnerSettleTracker:
     def __init__(self, *, pre_status_probe_interval_s: float) -> None:
         self._interval_s = pre_status_probe_interval_s
         self.owner_observed_at: float | None = None
+        self.withdrawing_predecessor_observed: bool = False
         self._checked_status_owner: tuple[int, str] | None = None
         self._checked_pre_status_owner: tuple[int, str] | None = None
         self._checked_pre_status_pid: int | None = None
+        self._checked_withdrawing_predecessor: tuple[int, str] | None = None
         self._next_pre_status_probe: float = 0.0
+
+    def observe_withdrawing_predecessor(
+        self,
+        *,
+        holder_pid: int | None,
+        status: dict[str, Any] | None,
+        get_start_token: Callable[[int], str | None],
+    ) -> bool:
+        """One-time, identity-verified gate for an actively withdrawing lock holder."""
+        if self.withdrawing_predecessor_observed:
+            return True
+        if (
+            holder_pid is None
+            or not isinstance(status, dict)
+            or status.get("handoff_phase") != "withdrawing"
+        ):
+            return False
+        generation = status.get("generation")
+        if not isinstance(generation, dict) or generation.get("pid") != holder_pid:
+            return False
+        recorded_token = generation.get("start_token")
+        if not isinstance(recorded_token, str) or not recorded_token:
+            return False
+        key = (holder_pid, recorded_token)
+        if self._checked_withdrawing_predecessor == key:
+            return False
+        self._checked_withdrawing_predecessor = key
+        if get_start_token(holder_pid) == recorded_token:
+            self.withdrawing_predecessor_observed = True
+            return True
+        return False
+
+    def apply_grace(
+        self,
+        *,
+        deadline: float,
+        started: float,
+        observed_at: float | None,
+        holder_pid: int | None,
+        status: dict[str, Any] | None,
+        get_start_token: Callable[[int], str | None],
+        settle_grace_s: float,
+        withdrawing_timeout_s: float,
+    ) -> float:
+        if observed_at is not None:
+            return max(deadline, observed_at + settle_grace_s)
+        if self.observe_withdrawing_predecessor(
+            holder_pid=holder_pid, status=status, get_start_token=get_start_token,
+        ):
+            return max(deadline, started + withdrawing_timeout_s)
+        return deadline
 
     def observe(
         self,

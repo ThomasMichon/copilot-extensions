@@ -1311,3 +1311,221 @@ def test_ensure_supervisor_converges_within_60s_settle_grace_after_late_handoff(
     }
     assert 98.2 <= clock[0] < 111.0
 
+
+def test_ensure_supervisor_extends_deadline_for_withdrawing_predecessor_and_converges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a confirmed live predecessor publishes handoff_phase='withdrawing'
+    and holds the lock for 83.8s draining delayed discovery futures + parallel
+    shutdown before releasing to an incoming owner that converges 47.6s later
+    (t=131.4s), ensure_supervisor() waits within the 150s withdrawing ceiling
+    and succeeds without per-tick identity probe spam."""
+    from agent_dispatch import (
+        __version__,
+        companion,
+        config,
+        single_instance,
+        source_start,
+        supervisor_source,
+        supervisor_status_io,
+    )
+
+    plan = _configured_plan(monkeypatch, tmp_path)
+    settings: dict[str, Any] = {"fixture": "settings"}
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    monkeypatch.setattr(config, "run_dir", lambda: tmp_path / "control")
+    monkeypatch.setattr(single_instance, "is_locked", lambda _: True)
+    monkeypatch.setattr(
+        supervisor_source, "read_prepared",
+        lambda _root, *_a, pid=None, **_k: (
+            {"generation": {"pid": 10028, "start_token": "new-birth"}, "settings": settings}
+            if pid in {None, 10028} else None
+        ),
+    )
+    clock = [0.0]
+    monkeypatch.setattr(
+        single_instance, "read_holder_pid",
+        lambda _lock: 10028 if clock[0] >= 83.8 else 34116,
+    )
+    predecessor_probes: list[float] = []
+
+    def start_token(pid: int) -> str:
+        if pid == 34116:
+            predecessor_probes.append(clock[0])
+            return "old-birth"
+        return "new-birth"
+
+    monkeypatch.setattr(companion, "process_start_token", start_token)
+    monkeypatch.setattr(
+        source_start, "time",
+        SimpleNamespace(
+            monotonic=lambda: clock[0],
+            sleep=lambda duration: clock.__setitem__(0, round(clock[0] + duration, 6)),
+        ),
+    )
+
+    def read_status(_path: Path) -> tuple[dict[str, Any], None]:
+        if clock[0] < 83.8:
+            return {
+                "generation": {"pid": 34116, "start_token": "old-birth"},
+                "runtime_version": "0.29.31-dev1",
+                "cycle_state": "completed",
+                "handoff_phase": "withdrawing",
+            }, None
+        if clock[0] < 131.4:
+            return {
+                "generation": {"pid": 10028, "start_token": "new-birth"},
+                "runtime_version": __version__,
+                "cycle_id": 5,
+                "cycle_started_at": 118.0,
+                "updated_at": None,
+                "cycle_state": "running",
+                "first_cycle_failed": True,
+            }, None
+        return {
+            "generation": {"pid": 10028, "start_token": "new-birth"},
+            "runtime_version": __version__,
+            "cycle_id": 6,
+            "cycle_started_at": 130.5,
+            "updated_at": 131.4,
+            "cycle_state": "completed",
+            "first_cycle_failed": False,
+            "completed_cycle": {
+                "generation": {"pid": 10028, "start_token": "new-birth"},
+                "runtime_version": __version__,
+                "cycle_id": 6,
+                "started_at": 130.5,
+                "completed_at": 131.4,
+            },
+        }, None
+
+    monkeypatch.setattr(supervisor_status_io, "read_status", read_status)
+    assert source_start.ensure_supervisor(tmp_path, plan=plan, pending_on_timeout=True) == {
+        "status": "ready", "pid": 10028,
+    }
+    assert 131.4 <= clock[0] < 150.0
+    # Cached per-(pid, start_token) check: no per-100ms-tick probe storm.
+    assert len(predecessor_probes) <= 20
+
+
+def test_ensure_supervisor_fails_closed_at_150s_when_withdrawing_predecessor_stalls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Withdrawing-predecessor grace is strictly bounded at 150s and fails closed
+    with handoff_phase=withdrawing in diagnostics if the predecessor never releases."""
+    from agent_dispatch import (
+        companion,
+        config,
+        single_instance,
+        source_start,
+        supervisor_source,
+        supervisor_status_io,
+    )
+
+    plan = _configured_plan(monkeypatch, tmp_path)
+    settings: dict[str, Any] = {"fixture": "settings"}
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    monkeypatch.setattr(config, "run_dir", lambda: tmp_path / "control")
+    monkeypatch.setattr(single_instance, "is_locked", lambda _: True)
+    monkeypatch.setattr(single_instance, "read_holder_pid", lambda _: 34116)
+    monkeypatch.setattr(companion, "process_start_token", lambda _: "old-birth")
+    monkeypatch.setattr(
+        supervisor_source, "read_prepared",
+        lambda _root, *_a, **_k: {"generation": {"pid": 10028}, "settings": settings},
+    )
+    clock = [0.0]
+    monkeypatch.setattr(
+        source_start, "time",
+        SimpleNamespace(
+            monotonic=lambda: clock[0],
+            sleep=lambda duration: clock.__setitem__(0, round(clock[0] + duration, 6)),
+        ),
+    )
+    monkeypatch.setattr(supervisor_status_io, "read_status", lambda _path: ({
+        "generation": {"pid": 34116, "start_token": "old-birth"},
+        "runtime_version": "0.29.31-dev1",
+        "cycle_state": "completed",
+        "handoff_phase": "withdrawing",
+    }, None))
+
+    with pytest.raises(RuntimeError, match="native application readiness remains unconfirmed") as exc:
+        source_start.ensure_supervisor(tmp_path, plan=plan, pending_on_timeout=True)
+    assert clock[0] == pytest.approx(150.0)
+    assert "handoff_phase=withdrawing" in str(exc.value)
+
+
+def test_ensure_supervisor_denies_withdrawing_grace_for_mismatched_holder_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stale or mismatched status claiming handoff_phase='withdrawing' must not
+    extend the 60s readiness deadline when the live lock holder's identity differs."""
+    from agent_dispatch import (
+        companion,
+        config,
+        single_instance,
+        source_start,
+        supervisor_source,
+        supervisor_status_io,
+    )
+
+    plan = _configured_plan(monkeypatch, tmp_path)
+    settings: dict[str, Any] = {"fixture": "settings"}
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    monkeypatch.setattr(config, "run_dir", lambda: tmp_path / "control")
+    monkeypatch.setattr(single_instance, "is_locked", lambda _: True)
+    monkeypatch.setattr(single_instance, "read_holder_pid", lambda _: 34116)
+    monkeypatch.setattr(companion, "process_start_token", lambda _: "different-live-birth")
+    monkeypatch.setattr(
+        supervisor_source, "read_prepared",
+        lambda _root, *_a, **_k: {"generation": {"pid": 10028}, "settings": settings},
+    )
+    clock = [0.0]
+    monkeypatch.setattr(
+        source_start, "time",
+        SimpleNamespace(
+            monotonic=lambda: clock[0],
+            sleep=lambda duration: clock.__setitem__(0, round(clock[0] + duration, 6)),
+        ),
+    )
+    monkeypatch.setattr(supervisor_status_io, "read_status", lambda _path: ({
+        "generation": {"pid": 34116, "start_token": "stale-old-birth"},
+        "runtime_version": "0.29.31-dev1",
+        "cycle_state": "completed",
+        "handoff_phase": "withdrawing",
+    }, None))
+
+    with pytest.raises(RuntimeError, match="native application readiness remains unconfirmed"):
+        source_start.ensure_supervisor(tmp_path, plan=plan, pending_on_timeout=True)
+    assert clock[0] == pytest.approx(60.0)
+
+
+def test_write_handoff_phase_fences_to_live_owner_and_clears_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """write_handoff_phase() tags and clears handoff_phase only on this process's
+    own live generation and refuses to mutate a foreign owner's status record."""
+    import json
+    import os
+    from agent_dispatch import supervisor_status_io
+
+    status_path = tmp_path / "supervisor-status.json"
+    monkeypatch.setattr(supervisor_status_io, "runtime_status_path", lambda _scope: status_path)
+    monkeypatch.setattr(supervisor_status_io, "status_process_start_token", lambda _pid: "own-token")
+
+    # Foreign PID record must remain untouched.
+    foreign = {"generation": {"pid": os.getpid() + 1, "start_token": "foreign-token"}, "cycle_state": "completed"}
+    status_path.write_text(json.dumps(foreign), encoding="utf-8")
+    supervisor_status_io.write_handoff_phase("scope", "withdrawing")
+    assert json.loads(status_path.read_text(encoding="utf-8")) == foreign
+
+    # Own live generation is tagged and then cleared cleanly.
+    own = {"generation": {"pid": os.getpid(), "start_token": "own-token"}, "cycle_state": "completed"}
+    status_path.write_text(json.dumps(own), encoding="utf-8")
+    supervisor_status_io.write_handoff_phase("scope", "withdrawing")
+    tagged = json.loads(status_path.read_text(encoding="utf-8"))
+    assert tagged["handoff_phase"] == "withdrawing"
+    supervisor_status_io.write_handoff_phase("scope", None)
+    cleared = json.loads(status_path.read_text(encoding="utf-8"))
+    assert "handoff_phase" not in cleared
+
+
