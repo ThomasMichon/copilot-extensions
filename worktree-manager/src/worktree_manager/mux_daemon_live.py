@@ -19,7 +19,9 @@ from typing import Any, Callable
 
 from work_coalescing_singleton import client as wcs_client
 
+from . import mux_discovery
 from .mux_mapping_registry import (
+    LIVE_MAPPING_BACKSTOP_INTERVAL_S,
     MuxMappingRegistry,
     get_mapping,
     register_next_mapping,
@@ -331,20 +333,207 @@ def remove_managed_mapping(
     return result
 
 
+_EntryIdentity = tuple[int, str, str, str]
+
+
+def _entry_identity(entry: dict[str, Any]) -> _EntryIdentity:
+    return (
+        int(entry["mapping_revision"]),
+        str(entry["mux_session"]),
+        str(entry.get("session_incarnation") or ""),
+        str(entry["mux_bin"]),
+    )
+
+
+def _same_published_identity(current: dict[str, Any], expected: dict[str, Any]) -> bool:
+    return (
+        current["mapping_revision"] == expected["mapping_revision"]
+        and current["mux_session"] == expected["mux_session"]
+        and current.get("session_incarnation") == expected.get("session_incarnation")
+        and current.get("mux_bin") == expected.get("mux_bin")
+    )
+
+
+def _registry_file_signature(registry: MuxMappingRegistry) -> tuple[int, int, int, int] | None:
+    path = getattr(registry, "_path", None)
+    if not isinstance(path, Path):
+        return None
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
+def _enumerate_by_mux_bin(
+    live_entries: list[dict[str, Any]],
+    enumerate_sessions: Callable[[str], dict[str, str | None] | None],
+) -> dict[str, dict[str, str | None] | None]:
+    enumerated: dict[str, dict[str, str | None] | None] = {}
+    psmux_cache: tuple[dict[str, str | None] | None] | None = None
+    for entry in live_entries:
+        mux_bin = entry["mux_bin"]
+        if mux_bin in enumerated:
+            continue
+        if (
+            enumerate_sessions is mux_discovery.list_live_sessions
+            and not mux_discovery.passive_cli_supported(mux_bin)
+        ):
+            if psmux_cache is None:
+                psmux_cache = (enumerate_sessions(mux_bin),)
+            enumerated[mux_bin] = psmux_cache[0]
+        else:
+            enumerated[mux_bin] = enumerate_sessions(mux_bin)
+    return enumerated
+
+
+class LiveMappingRepublisher:
+    """Periodic live-mapping verification and tombstone retry state.
+
+    Verification keeps its own per-identity cadence independent of monitor
+    publication failures so a monitor outage does not trigger batch mux
+    enumeration on every 1-second poll tick. Failed tombstone deliveries are
+    retained and retried on subsequent passes even after no live mappings
+    remain in ``mux-mapping.json``.
+    """
+
+    def __init__(
+        self,
+        *,
+        verify_interval_s: float = LIVE_MAPPING_BACKSTOP_INTERVAL_S,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._verify_interval_s = verify_interval_s
+        self._clock = clock
+        self._verified: dict[tuple[str, str], tuple[_EntryIdentity, float]] = {}
+        self._pending_tombstones: dict[tuple[str, str], dict[str, Any]] = {}
+
+    @property
+    def has_pending_tombstones(self) -> bool:
+        return bool(self._pending_tombstones)
+
+    def has_pending_work(self, registry: MuxMappingRegistry) -> bool:
+        return bool(self._pending_tombstones) or registry.has_any_live()
+
+    def _retry_pending_tombstones(
+        self,
+        snapshot: dict[tuple[str, str], dict[str, Any]],
+        *,
+        ensure_monitor: bool,
+        publish: Callable[..., dict[str, Any]],
+    ) -> bool:
+        all_delivered = True
+        for key, tombstone in list(self._pending_tombstones.items()):
+            current = snapshot.get(key)
+            if (
+                current is None
+                or current.get("live")
+                or not _same_published_identity(current, tombstone)
+            ):
+                self._pending_tombstones.pop(key, None)
+                continue
+            result = publish(current, ensure_monitor=ensure_monitor)
+            if isinstance(result, dict) and result.get("applied"):
+                self._pending_tombstones.pop(key, None)
+            else:
+                all_delivered = False
+        return all_delivered
+
+    def republish(
+        self,
+        registry: MuxMappingRegistry,
+        *,
+        ensure_monitor: bool,
+        publish: Callable[..., dict[str, Any]] | None = None,
+        enumerate_sessions: Callable[[str], dict[str, str | None] | None] | None = None,
+    ) -> bool:
+        publish = publish if publish is not None else publish_live_observation
+        enumerate_fn = (
+            enumerate_sessions
+            if enumerate_sessions is not None
+            else mux_discovery.list_live_sessions
+        )
+        before_sig = _registry_file_signature(registry)
+        snapshot = registry.snapshot()
+        tombstone_delivery_failed = not self._retry_pending_tombstones(
+            snapshot, ensure_monitor=ensure_monitor, publish=publish,
+        )
+
+        live_items = [
+            (key, entry) for key, entry in snapshot.items() if entry.get("live")
+        ]
+        live_keys = {key for key, _ in live_items}
+        for key in list(self._verified):
+            if key not in live_keys:
+                self._verified.pop(key, None)
+        if not live_items:
+            return not tombstone_delivery_failed
+
+        now = self._clock()
+        to_verify: list[tuple[tuple[str, str], dict[str, Any]]] = []
+        still_live: list[tuple[tuple[str, str], dict[str, Any]]] = []
+        for key, entry in live_items:
+            cached = self._verified.get(key)
+            if (
+                cached is not None
+                and cached[0] == _entry_identity(entry)
+                and now - cached[1] < self._verify_interval_s
+            ):
+                still_live.append((key, entry))
+            else:
+                to_verify.append((key, entry))
+
+        if to_verify:
+            live_by_bin = _enumerate_by_mux_bin(
+                [entry for _, entry in to_verify], enumerate_fn,
+            )
+            verified_at = self._clock()
+            for key, entry in to_verify:
+                observed = live_by_bin[entry["mux_bin"]]
+                if observed is not None and mux_discovery.mapping_confirmed_absent(entry, observed):
+                    self._verified.pop(key, None)
+                    tombstone, published = mux_discovery.retire_missing_mapping_with_status(
+                        registry, entry, publish=publish, ensure_monitor=ensure_monitor,
+                    )
+                    if tombstone is not None and not published:
+                        self._pending_tombstones[key] = tombstone
+                        tombstone_delivery_failed = True
+                else:
+                    self._verified[key] = (_entry_identity(entry), verified_at)
+                    still_live.append((key, entry))
+
+        after_sig = _registry_file_signature(registry)
+        if still_live and (before_sig is None or after_sig != before_sig):
+            latest = registry.snapshot()
+            refreshed_live: list[tuple[tuple[str, str], dict[str, Any]]] = []
+            for key, entry in still_live:
+                current = latest.get(key)
+                if (
+                    current is not None
+                    and current.get("live")
+                    and _same_published_identity(current, entry)
+                ):
+                    refreshed_live.append((key, current))
+                else:
+                    self._verified.pop(key, None)
+            still_live = refreshed_live
+        for _, entry in still_live:
+            result = publish(entry, ensure_monitor=ensure_monitor)
+            if not (isinstance(result, dict) and result.get("applied")):
+                return False
+        return not tombstone_delivery_failed
+
+
 def republish_live_mappings(
     registry: MuxMappingRegistry,
     *,
     ensure_monitor: bool,
     publish: Callable[..., dict[str, Any]] | None = None,
+    enumerate_sessions: Callable[[str], dict[str, str | None] | None] | None = None,
 ) -> bool:
-    publish = publish if publish is not None else publish_live_observation
-    published_any = False
-    for entry in registry.snapshot().values():
-        if not entry.get("live"):
-            continue
-        result = publish(entry, ensure_monitor=ensure_monitor)
-        if result.get("applied"):
-            published_any = True
-        else:
-            return False
-    return published_any or not registry.has_any_live()
+    return LiveMappingRepublisher().republish(
+        registry,
+        ensure_monitor=ensure_monitor,
+        publish=publish,
+        enumerate_sessions=enumerate_sessions,
+    )
