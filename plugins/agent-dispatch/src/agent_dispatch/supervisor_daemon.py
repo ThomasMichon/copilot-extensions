@@ -81,7 +81,7 @@ from .supervisor_registration import (  # noqa: F401 -- re-exported below
     ProcHandle,
     ReconcileSummary,
     SELF_UPDATE_EXIT_CODE,
-    SubprocessLauncher, UnsupportedKind, settle_exited_registration_instance,
+    SubprocessLauncher, UnsupportedKind,
     _SELF_UPDATE_DEFAULT_COOLDOWN_S,
     _SELF_UPDATE_DEFAULT_POLL_S,
     _is_connection_error, _is_coordinator_demoted,
@@ -96,6 +96,11 @@ from .supervisor_registration import (  # noqa: F401 -- re-exported below
     registration_override_ids,
     registration_override_logical_ids,
     supervisor_lease_scope,
+)
+from .supervisor_shutdown import (
+    UNIT_STOP_TIMEOUT_SECONDS as _UNIT_STOP_TIMEOUT_SECONDS,
+    stop_all_units,
+    stop_unit,
 )
 
 log = logging.getLogger("agent-dispatch.supervisor-daemon")
@@ -334,7 +339,7 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
         #: Set by ``_maybe_self_update`` the tick it triggers a handoff; read by
         #: ``serve`` to break its loop and pick the distinct return code.
         self.self_update_triggered = False
-        self._source_handoff = None
+        self._source_handoff: dict[str, Any] | None = None
         self._governance = LoopGovernance()
         #: Cached canonical interpreter for spawning registration children --
         #: resolved once (not per-registration/per-tick) since the current-version
@@ -1573,51 +1578,7 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
         return result
 
     def _stop(self, rid: str) -> bool:
-        unit = self._units.get(rid)
-        if unit is None:
-            return False
-        proc = unit.proc
-        source_withdrawing = self._source_handoff is not None and self._source_handoff["phase"] == "withdrawing"
-        if proc is not None and unit.kind == RegistrationKind.PLUGIN_COMPANION:
-            resolution = unit.companion_resolution
-            if resolution is None:
-                log.error("cannot confirm retirement of companion %s without its resolution", rid)
-                return False
-            companion_process = _companion_process(proc)
-            try:
-                self._companion().stop(resolution, companion_process)
-            except (CompanionError, CompanionIndeterminate, OSError, subprocess.SubprocessError):
-                if source_withdrawing:
-                    return False
-                if resolution.managed_snapshot is not None:
-                    log.exception("cannot confirm retirement of managed companion %s", rid)
-                    return False
-                log.exception("error stopping companion %s; forcing retirement", rid)
-                with contextlib.suppress(
-                    CompanionError,
-                    CompanionIndeterminate,
-                    OSError,
-                    subprocess.SubprocessError,
-                ):
-                    self._companion().retire_crashed(resolution, companion_process)
-        elif proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=10)
-            except Exception:  # pragma: no cover -- best-effort teardown
-                log.exception("error stopping registration %s", rid)
-                if source_withdrawing:
-                    return False
-        if source_withdrawing and proc is not None and proc.poll() is None:
-            return False
-        if proc is not None and proc.poll() is not None:
-            settle_exited_registration_instance(proc)
-        self._units.pop(rid, None)
-        self._unmanaged_health_futures.pop(rid, None)
-        self._managed_health_futures.pop(rid, None)
-        self._managed_validate_futures.pop(rid, None)
-        self._managed_recovery_validate_futures.pop(rid, None)
-        return True
+        return stop_unit(self, rid, log=log, timeout=_UNIT_STOP_TIMEOUT_SECONDS)
 
     # -- reconcile -----------------------------------------------------------
 
@@ -1702,8 +1663,7 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
         can otherwise delay actual process exit for as long as that
         operation's own ceiling allows.
         """
-        for rid in list(self._units):
-            self._stop(rid)
+        stop_all_units(self, log=log, timeout=_UNIT_STOP_TIMEOUT_SECONDS)
         # Give any in-flight materialize()/cleanup() task -- and any
         # in-flight health/validate probe, whether it belongs to the
         # current owned executor or one a previous failed self-update
