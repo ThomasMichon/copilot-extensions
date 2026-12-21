@@ -84,7 +84,7 @@ def test_headless_updater_requests_successor_while_predecessor_is_running(
     monkeypatch.setattr(service_generation, "selected", lambda: True)
     monkeypatch.setattr(launch, "spawn_service", lambda *args: pytest.fail("spawned from updater"))
     monkeypatch.delenv(config.TASK_NAME_ENV, raising=False)
-    monkeypatch.setattr(serving_context, "_task_installation_root", lambda: PureWindowsPath(TASK_ROOT))
+    monkeypatch.setattr(serving_context, "_task_installation_root", lambda _task: PureWindowsPath(TASK_ROOT))
     monkeypatch.setattr(serving_context, "no_window_kwargs", lambda: {"creationflags": 0x08000000})
     health = {
         "ok": True, "pid": 2, "generation_protocol": service_generation.PROTOCOL,
@@ -168,7 +168,7 @@ def test_headless_start_never_runs_foreign_or_ambiguous_tasks(
     monkeypatch: pytest.MonkeyPatch, actions: str,
 ) -> None:
     monkeypatch.setattr(config, "IS_WINDOWS", True)
-    monkeypatch.setattr(serving_context, "_task_installation_root", lambda: PureWindowsPath(TASK_ROOT))
+    monkeypatch.setattr(serving_context, "_task_installation_root", lambda _task: PureWindowsPath(TASK_ROOT))
     monkeypatch.setattr(serving_context, "_windows_interactive", lambda: False)
     monkeypatch.setattr(serving_context, "cache_enabled_state", lambda: True)
 
@@ -179,6 +179,41 @@ def test_headless_start_never_runs_foreign_or_ambiguous_tasks(
     monkeypatch.setattr(subprocess, "run", run)
     with pytest.raises(serving_context.ServingContextError, match="installation's managed service.ps1"):
         launch.request_interactive_owner()
+
+
+@pytest.mark.parametrize("stable_launcher", [True, False])
+def test_redirected_runtime_uses_its_default_task_at_the_stable_installation_root(
+    monkeypatch: pytest.MonkeyPatch, stable_launcher: bool,
+) -> None:
+    profile = PureWindowsPath(r"C:\Users\Vault Owner")
+    stable = profile / ".agent-vault"
+    selected = profile / ".copilot-extensions" / "apps" / "agent-vault"
+    monkeypatch.setenv("USERPROFILE", str(profile))
+    monkeypatch.delenv(config.TASK_NAME_ENV, raising=False)
+    monkeypatch.setattr(config, "IS_WINDOWS", True)
+    monkeypatch.setattr(config, "home_dir", lambda: Path(str(selected)))
+    monkeypatch.setattr(serving_context, "_windows_interactive", lambda: False)
+    monkeypatch.setattr(serving_context, "cache_enabled_state", lambda: True)
+    registered_root = stable if stable_launcher else selected
+    arguments = f'--headless powershell.exe -NoProfile -File "{registered_root / "service.ps1"}"'
+    invocations: list[str] = []
+
+    def run(argv: list[str], **_kwargs: object) -> SimpleNamespace:
+        invocations.append(argv[1])
+        assert argv[3] == "AgentVault"
+        action = _exec("conhost.exe", arguments).replace(
+            "</Exec>", f"<WorkingDirectory>{registered_root}</WorkingDirectory></Exec>",
+        )
+        return SimpleNamespace(returncode=0, stdout=_task_xml(action))
+
+    monkeypatch.setattr(subprocess, "run", run)
+    if stable_launcher:
+        assert launch.request_interactive_owner()
+        assert invocations == ["/Query", "/Run"]
+    else:
+        with pytest.raises(serving_context.ServingContextError, match="installation's managed service.ps1"):
+            launch.request_interactive_owner()
+        assert invocations == ["/Query"]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix filesystem and UID checks")

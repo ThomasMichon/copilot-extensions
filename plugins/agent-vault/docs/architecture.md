@@ -334,7 +334,8 @@ remain explicit; no resident cache collector is added.
 
 The Windows installer can register an `AgentVault` scheduled task, triggered at
 logon with a 15-second delay. Its stable `service.ps1` launcher resolves the
-selected version slot at each start.
+selected version slot at each start. The default task keeps its registered
+launcher when the install-footprint selector redirects the runtime.
 The Vault task does not inherit the machine's S4U preference. A headless
 `start` or selected-generation activation may ask the registered task to run;
 it first requires an enabled, limited interactive task whose only action runs

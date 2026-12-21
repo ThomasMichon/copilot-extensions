@@ -12,6 +12,7 @@ import sys
 from xml.etree import ElementTree
 
 from agent_procutil import no_window_kwargs
+from agent_procutil.footprint import APPS_DIRNAME, SUITE_DIRNAME
 
 from . import config
 from .cache import cache_enabled_state, get_cache
@@ -189,11 +190,16 @@ def _task_executable(command: str) -> str:
     return ""
 
 
-def _task_installation_root() -> PureWindowsPath:
-    return PureWindowsPath(config.home_dir())
+def _task_installation_root(task: str) -> PureWindowsPath:
+    selected = PureWindowsPath(config.home_dir())
+    profile = PureWindowsPath(os.environ.get("USERPROFILE") or Path.home())
+    if task.casefold() == "agentvault" and selected == profile / SUITE_DIRNAME / APPS_DIRNAME / "agent-vault":
+        # The default task is registered at the original root; its script follows the runtime selector.
+        return profile / ".agent-vault"  # footprint-path: allow stable Windows task registration
+    return selected
 
 
-def _owned_task_action(definition: ElementTree.Element) -> bool:
+def _owned_task_action(definition: ElementTree.Element, task: str) -> bool:
     actions = definition.findall("./{*}Actions")
     if len(actions) != 1 or len(actions[0]) != 1:
         return False
@@ -202,7 +208,7 @@ def _owned_task_action(definition: ElementTree.Element) -> bool:
         "Command", "Arguments", "WorkingDirectory",
     )):
         return False
-    root = _task_installation_root()
+    root = _task_installation_root(task)
     if not root.is_absolute() or ".." in root.parts or any(char in str(root) for char in '%"'):
         return False
     working_directory = action.findtext("{*}WorkingDirectory", "")
@@ -259,7 +265,7 @@ def use_interactive_task(error: ServingContextError) -> bool:
             error.code, f"{error}; the AgentVault task cannot start a successor while its predecessor "
             "is running. Update the managed task or start from the interactive desktop",
         )
-    if not _owned_task_action(definition):
+    if not _owned_task_action(definition, task):
         raise ServingContextError(
             error.code, f"{error}; the registered AgentVault task does not exclusively launch "
             "this installation's managed service.ps1",
