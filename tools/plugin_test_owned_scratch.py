@@ -86,6 +86,12 @@ def ensure_preparation(
         ))
 
 
+def bind_prepared_test_inputs(name: str, environment: dict[str, str], retained: Path) -> None:
+    environment["COPILOT_EXTENSIONS_TEST_VENV_ROOT"] = str(retained)
+    if name == "agent-vault" and sys.platform == "linux":
+        environment["UV_PYTHON_INSTALL_DIR"] = str((retained / ".python").resolve())
+
+
 def prepare_vault_test_python(
     uv: str, repository: Path, environment: dict[str, str], *,
     deadline: float, limits: Limits, sandbox: Path,
