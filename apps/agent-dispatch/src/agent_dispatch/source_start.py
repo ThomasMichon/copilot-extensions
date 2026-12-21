@@ -648,10 +648,8 @@ def supervisor_plan(
 
 
 _SUPERVISOR_READINESS_TIMEOUT_S = 60.0
-# Match the fresh-start readiness window once the requested owner acquires the
-# singleton lock late in handoff (e.g. 5 exponential-backoff discovery retries
-# under heavy CPU contention take ~47s); remains strictly one-time and fail-closed.
 _SUPERVISOR_OWNER_SETTLE_GRACE_S = 60.0
+_SUPERVISOR_WITHDRAWING_HANDOFF_TIMEOUT_S = 150.0
 _SUPERVISOR_CANDIDATE_REDISCOVERY_S = 5.0
 
 
@@ -830,8 +828,13 @@ def ensure_supervisor(
             get_start_token=process_start_token,
             read_prepared_for_pid=_read_prepared,
         )
-        if observed_at is not None:
-            deadline = max(deadline, observed_at + min(_SUPERVISOR_OWNER_SETTLE_GRACE_S, _SUPERVISOR_READINESS_TIMEOUT_S))
+        deadline = settle_tracker.apply_grace(
+            deadline=deadline, started=started, observed_at=observed_at,
+            holder_pid=holder_pid, status=None if error is not None else status,
+            get_start_token=process_start_token,
+            settle_grace_s=min(_SUPERVISOR_OWNER_SETTLE_GRACE_S, _SUPERVISOR_READINESS_TIMEOUT_S),
+            withdrawing_timeout_s=_SUPERVISOR_WITHDRAWING_HANDOFF_TIMEOUT_S,
+        )
         if error is not None:
             if time.monotonic() < deadline:
                 time.sleep(0.1)

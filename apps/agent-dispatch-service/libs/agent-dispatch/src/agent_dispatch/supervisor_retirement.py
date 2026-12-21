@@ -7,18 +7,24 @@ import logging
 import os
 import sys
 import time
-from concurrent.futures import wait
+from collections.abc import Iterable
+from concurrent.futures import Executor, Future, wait
+from typing import Any
 
 from .supervisor_registration import SELF_UPDATE_EXIT_CODE
 
 log = logging.getLogger("agent-dispatch.supervisor-daemon")
 
 
-def _owned_pools(daemon):
-    pools = set(daemon._retired_runtime_executors) | set(daemon._retired_bounded_executors)
+def _owned_pools(daemon: Any) -> set[Executor]:
+    pools: set[Executor] = (
+        set(daemon._retired_runtime_executors)
+        | set(daemon._retired_bounded_executors)
+    )
     for field in (
         "_receipt_executor", "_read_executor", "_publication_executor",
         "_provider_executor", "_inventory_executor", "_progress_executor",
+        "_cycle_status_executor",
     ):
         pool = getattr(daemon, field)
         if pool is not None:
@@ -28,8 +34,8 @@ def _owned_pools(daemon):
     return pools
 
 
-def _tracked_work(daemon):
-    pending = (
+def _tracked_work(daemon: Any) -> set[Future[Any]]:
+    pending: set[Future[Any]] = (
         daemon._shutdown_waited_futures
         | daemon._managed_runtime_inflight
         | daemon._probe_inflight
@@ -39,7 +45,7 @@ def _tracked_work(daemon):
     return pending
 
 
-def _retire_owned_workers(pools, deadline):
+def _retire_owned_workers(pools: Iterable[Executor], deadline: float) -> bool:
     retired = True
     for pool in pools:
         pool.shutdown(wait=False, cancel_futures=True)
@@ -55,7 +61,12 @@ def _retire_owned_workers(pools, deadline):
     return retired
 
 
-def _settle_local_work(daemon, interrupted=None, *, pools=None):
+def _settle_local_work(
+    daemon: Any,
+    interrupted: BaseException | None = None,
+    *,
+    pools: set[Executor] | None = None,
+) -> BaseException | None:
     pools = set() if pools is None else pools
     retry = False
     while True:
@@ -81,9 +92,9 @@ def _settle_local_work(daemon, interrupted=None, *, pools=None):
         retry = True
 
 
-def finish_serving(daemon, *, single_instance: bool) -> None:
+def finish_serving(daemon: Any, *, single_instance: bool) -> None:
     interrupted = sys.exc_info()[1]
-    pools = set()
+    pools: set[Executor] = set()
     if daemon.self_update_triggered:
         from .supervisor_daemon import _SHUTDOWN_GRACE_SECONDS
 
