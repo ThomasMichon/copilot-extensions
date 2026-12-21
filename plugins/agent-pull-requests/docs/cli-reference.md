@@ -225,7 +225,7 @@ For closed systems using `pr.source_attribution: true`, the opening body
 must carry a plaintext worktree, machine and opening commit, plus session
 when available. Native private creation requires a matching registered
 destination, positive repository privacy evidence from GitHub or Gitea,
-managed source and verified checkout head; `--no-attribution` is not a
+uniquely tracked source and verified checkout head; `--no-attribution` is not a
 substitute. A reused PR keeps its original marker. If the source cannot be
 verified, reconcile through its owner or use the explicitly bound
 `--worktrees-command` route, including for delegated `--head` creation.

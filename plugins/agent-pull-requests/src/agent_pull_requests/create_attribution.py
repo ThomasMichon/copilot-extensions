@@ -84,10 +84,15 @@ def attributed_body(
         raise ValueError("source attribution requires a managed checkout; use --worktrees-command for delegated creation")
 
     root = _find_git_root(cwd)
-    found = find_local_worktree_record(cwd, project=config.project or None)
-    recorded = found[1].get("worktree_path") if found else None
+    found = find_local_worktree_record(cwd, project=config.project or None, require_unique=True)
+    if found is None:
+        raise ValueError("cannot uniquely confirm the managed source root for PR attribution")
+    record_path, record = found
+    recorded = record.get("worktree_path")
+    recorded_id = record.get("worktree_id") or record.get("id") or record_path.stem
     if (root is None or not isinstance(recorded, str) or not Path(recorded).is_absolute()
-            or Path(recorded).resolve() != root):
+            or Path(recorded).resolve() != root
+            or not isinstance(recorded_id, str) or recorded_id.strip() != worktree_id):
         raise ValueError("cannot confirm the managed source root for PR attribution")
     if mode is True:
         # A provider override or a same-slug checkout on another host is not
@@ -101,7 +106,8 @@ def attributed_body(
             matches = protocol == config.protocol and canonical_provider_authority(
                 config.protocol, api,
             ) == canonical_provider_authority(config.protocol, config.api_base)
-        if (config.source not in {"project", "inrepo-committed", "global"}
+        # A settings layer describes where policy came from, not which repository matched.
+        if (config.source == "inferred"
                 or not config.project or not slug or slug.casefold() != config.repo.casefold()
                 or not matches):
             raise ValueError("private attribution needs a matching registered destination; use --worktrees-command")

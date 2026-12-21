@@ -167,6 +167,33 @@ def test_private_policy_does_not_authorize_public_destination(
     assert cli.main(["create", "--title", "Change", "--json"]) == 2
 
 
+def test_ambiguous_tracking_root_refuses_private_attribution(
+    checkout: _FakeDriver, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tracking = tmp_path / "home/.app/worktrees"
+    (tracking / "foreign.yaml").write_text(json.dumps({
+        "worktree_path": str(Path.cwd()), "worktree_id": "foreign", "repo": "app",
+    }))
+    _prepare(monkeypatch, RAW)
+    monkeypatch.setattr(standalone_create_merge, "git_push_branch", lambda *a, **kw: pytest.fail("pushed"))
+    assert cli.main(["create", "--title", "Change", "--json"]) == 2
+    assert not any(op == "create_pull" for op, _ in checkout.calls)
+
+
+def test_private_policy_may_come_from_matching_registry_entry(
+    checkout: _FakeDriver, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    (home / ".app/config.yaml").write_text("{}")
+    (home / ".agent-worktrees/repos.yaml").write_text(
+        "repos:\n  app:\n    remote: https://gitea.example.test/org/app.git\n"
+        "    pr:\n      source_attribution: true\n",
+    )
+    _prepare(monkeypatch, RAW)
+    assert cli.main(["create", "--title", "Change", "--json"]) == 0
+    assert [call["body"] for op, call in checkout.calls if op == "create_pull"] == [RAW + "\n"]
+
+
 @pytest.mark.parametrize("body", ["```text\nstill open", "<!-- still open", "~~~"])
 def test_hidden_opening_marker_refuses_before_push(
     checkout: _FakeDriver, monkeypatch: pytest.MonkeyPatch, body: str,
