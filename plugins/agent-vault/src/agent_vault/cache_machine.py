@@ -82,6 +82,7 @@ def _directory(cache: PersistentCache, security: WindowsSecurity) -> Path:
 def write_copy(cache: PersistentCache, store: dict[str, Any], primary: bytes) -> None:
     """Publish a matching candidate before its primary atomic replacement."""
     from .cache import _path_exists
+    from .central_read_backup import COLLECTION as OWNER_ONLY_COLLECTION
 
     if not enabled(cache):
         return
@@ -93,7 +94,8 @@ def write_copy(cache: PersistentCache, store: dict[str, Any], primary: bytes) ->
     if _path_exists(target):
         _require(target, security, directory=False)
     envelope = json.dumps({
-        "v": 1, "source": _source(cache, primary), "store": store,
+        "v": 1, "source": _source(cache, primary),
+        "store": {key: value for key, value in store.items() if key != OWNER_ONLY_COLLECTION},
     }, separators=(",", ":")).encode()
     ciphertext = MAGIC + kek._dpapi(True, envelope, machine=True)
     if len(ciphertext) > MAX_BYTES:
