@@ -1,14 +1,71 @@
 """Adapt source preparation to the existing native process and permission owners."""
 from __future__ import annotations
 
-from contextlib import contextmanager
+from collections.abc import Callable
+from contextlib import contextmanager, nullcontext
 import io
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import time
 from types import ModuleType
 from typing import Any, BinaryIO, Iterator
+
+
+@contextmanager
+def observe_profile_progress(
+    profiles_root: Path, components: tuple[str, ...], *, enabled: bool,
+    poll_interval: float | None = 0.1,
+) -> Iterator[Callable[[], None]]:
+    """Relay real per-component profile milestones to stderr across captured workers."""
+    if not enabled or not components:
+        yield lambda: None
+        return
+    total = len(components)
+    milestones: list[tuple[Path, bool, str]] = []
+    for index, name in enumerate(components, start=1):
+        base = profiles_root / name
+        milestones.extend((
+            (base, True, f"({index}/{total}) {name}"),
+            (base / "pylock.toml", False, f"({index}/{total}) {name}: lock resolved"),
+            (base / "registry-lock.json", False, f"({index}/{total}) {name}: ready"),
+        ))
+    cursor = 0
+    lock = threading.Lock()
+    stop = threading.Event()
+
+    def scan() -> None:
+        nonlocal cursor
+        with lock:
+            while cursor < len(milestones):
+                target, is_dir, label = milestones[cursor]
+                try:
+                    present = target.is_dir() if is_dir else target.is_file()
+                except OSError:
+                    present = False
+                if not present:
+                    return
+                cursor += 1
+                print(f"[prepare] {label}", file=sys.stderr, flush=True)
+
+    if poll_interval is None:
+        yield scan
+        return
+
+    interval = poll_interval
+
+    def poll() -> None:
+        while not stop.wait(interval):
+            scan()
+
+    watcher = threading.Thread(target=poll, daemon=True)
+    watcher.start()
+    try:
+        yield scan
+    finally:
+        stop.set()
+        watcher.join(timeout=1.0)
 
 
 @contextmanager
@@ -102,6 +159,7 @@ def run(
     text: bool = False, encoding: str = "utf-8", errors: str = "strict",
     stdout: BinaryIO | None = None, capture_output: bool = True, stderr: int | None = None,
     timeout: float | None = None, check: bool = False, creationflags: int = 0,
+    profile_progress: tuple[Path, tuple[str, ...]] | None = None,
 ) -> subprocess.CompletedProcess[Any]:
     """Reserve native settlement inside, never after, the caller's deadline."""
     from math import isfinite
@@ -116,14 +174,22 @@ def run(
     if remaining <= 0:
         raise subprocess.TimeoutExpired(argv, 0)
     out_fd = _direct_binary_fd(stdout) if stdout is not None else None
-    result: subprocess.CompletedProcess[Any] = owner.run_caller_owned(
-        list(argv), cwd=cwd, env=env, timeout=remaining, binary=True,
-        input_bytes=input.encode(encoding) if isinstance(input, str) else input,
-        max_stdout_bytes=1 if out_fd is not None else (1 << 30),
-        max_stderr_bytes=16 << 20,
-        budget=budgets.OwnedExecutionBudget(end, min(5, remaining / 5)),
-        stdout_fd=out_fd,
+    observer = (
+        observe_profile_progress(profile_progress[0], profile_progress[1], enabled=True)
+        if profile_progress is not None
+        else nullcontext(lambda: None)
     )
+    with observer as flush_progress:
+        result: subprocess.CompletedProcess[Any] = owner.run_caller_owned(
+            list(argv), cwd=cwd, env=env, timeout=remaining, binary=True,
+            input_bytes=input.encode(encoding) if isinstance(input, str) else input,
+            max_stdout_bytes=1 if out_fd is not None else (1 << 30),
+            max_stderr_bytes=16 << 20,
+            budget=budgets.OwnedExecutionBudget(end, min(5, remaining / 5)),
+            stdout_fd=out_fd,
+        )
+        if result.returncode == 0:
+            flush_progress()
     if stdout is not None and out_fd is None:
         view = memoryview(result.stdout)
         for offset in range(0, len(view), 1 << 20):

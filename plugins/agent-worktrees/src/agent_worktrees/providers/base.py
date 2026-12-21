@@ -22,6 +22,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, cast, runtime_checkable
 
+from agent_procutil import no_window_kwargs
+
+from .diagnostics import stderr_tail
+
 if TYPE_CHECKING:
     from ..pr_bar import Snapshot
     from ..pr_contract import PRDiff, PRSnapshot, RepoPolicy, ReviewNudgeResult, ThreadsResult
@@ -97,9 +101,14 @@ class ProviderError(RuntimeError):
     Defaults to ``False`` (permanent) so existing raise sites are unchanged.
     """
 
-    def __init__(self, message: str, *, transient: bool = False) -> None:
+    def __init__(
+        self, message: str, *, transient: bool = False,
+        error_kind: str = "", details: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.transient = transient
+        self.error_kind = error_kind
+        self.details: dict[str, Any] = dict(details) if details else {}
 
 
 @dataclass
@@ -678,26 +687,40 @@ def resolve_token(prcfg: object) -> str | None:
     """Resolve a provider token from config.
 
     Order: ``token_command`` (shell, stdout = token) > ``token_env`` (env-var
-    name).  Returns None when neither is configured or both yield nothing --
-    providers that can fall back to their own CLI auth (e.g. ``gh``) treat
-    None as "use the CLI's ambient auth".
+    name). An unsuccessful command raises if the environment cannot supply a
+    fallback. Without a command or environment value, return None so providers
+    such as ``gh`` can use ambient authentication.
     """
     cmd = (getattr(prcfg, "token_command", "") or "").strip()
-    if cmd:
-        try:
-            r = subprocess.run(
-                cmd, shell=True, capture_output=True, text=True, timeout=30,
-            )
-        except (OSError, subprocess.SubprocessError):
-            r = None
-        if r is not None and r.returncode == 0:
-            tok = r.stdout.strip()
-            if tok:
-                return tok
     env = (getattr(prcfg, "token_env", "") or "").strip()
-    if env:
-        return os.environ.get(env) or None
-    return None
+    if cmd:
+        exit_code: int | None = None
+        stderr: str | bytes | None
+        stdout: str | bytes | None
+        try:
+            r: subprocess.CompletedProcess[str] = subprocess.run(
+                cmd, shell=True, capture_output=True, text=True, timeout=30,
+                **no_window_kwargs(),
+            )
+        except subprocess.TimeoutExpired as exc:
+            reason, stderr, stdout = "timed out", exc.stderr, exc.stdout
+        except (OSError, subprocess.SubprocessError, UnicodeError) as exc:
+            reason, stderr, stdout = f"could not run ({type(exc).__name__})", None, None
+        else:
+            exit_code = r.returncode
+            if exit_code == 0 and (token := r.stdout.strip()):
+                return token
+            reason = f"exited with code {exit_code}" if exit_code else "exited with code 0 but returned no token"
+            stderr, stdout = r.stderr, r.stdout
+        if fallback := os.environ.get(env):
+            return fallback
+        tail = stderr_tail(stderr, cmd, stdout)
+        raise ProviderError(
+            f"Token command {reason}" + (f": {tail}" if tail else "."),
+            transient=True, error_kind="token_command_failed",
+            details={"exit_code": exit_code, "stderr": tail},
+        )
+    return os.environ.get(env) or None
 
 
 def account_token_for_slug(slug: str | None, prcfg: object) -> str | None:

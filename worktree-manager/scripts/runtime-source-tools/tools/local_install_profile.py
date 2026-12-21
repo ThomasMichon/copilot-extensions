@@ -774,8 +774,9 @@ def prepare_applications(
         for name in components
     }
     snapshots = {}
-    for component in components:
+    for index, component in enumerate(components, start=1):
         preparation._remaining(deadline)
+        print(f"[prepare] ({index}/{len(components)}) {component}", file=sys.stderr, flush=True)
         profile_output = output / component
         prepared = prepare_registry_lock(
             snapshot, profile_output, uv=uv, deadline=deadline, prepare_profile=True,
@@ -790,6 +791,7 @@ def prepare_applications(
         if prepared.get("source") != record["projects"][projects[component]]["source"]:
             raise ProfileError("prepared application differs from the selected source")
         snapshots[component] = str(path)
+        print(f"[prepare] ({index}/{len(components)}) {component}: ready", file=sys.stderr, flush=True)
     for component, snapshot_path in snapshots.items():
         prepared_snapshot = Path(snapshot_path)
         with source_inputs.project_inputs(prepared_snapshot, component, deadline=deadline) as (selected, inputs):
