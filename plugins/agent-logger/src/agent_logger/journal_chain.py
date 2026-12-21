@@ -403,26 +403,31 @@ def iter_history_lines_with_status(
                 invalid = next_invalid
                 break
             previous = next_prev
-        segs = (*(name for name, _ in reversed(plan)), HEAD_SEGMENT)
-        status_sink.append(
-            JournalChainStatus(
-                segments=segs,
-                missing_predecessor=missing,
-                invalid_predecessor=invalid,
-                limit_exceeded=limit_exceeded,
-                declared_rotation=declared,
-                cutoff_pruned=cutoff_pruned,
+        replayed: list[str] = []
+        try:
+            for name, skip in reversed(plan):
+                with open_segment(name) as lines:
+                    if lines is None:
+                        if missing is None:
+                            missing = name
+                        continue
+                    replayed.append(name)
+                    for index, line in enumerate(lines):
+                        if index >= skip:
+                            yield line
+            yield from pending
+            yield from head_lines
+        finally:
+            status_sink.append(
+                JournalChainStatus(
+                    segments=(*replayed, HEAD_SEGMENT),
+                    missing_predecessor=missing,
+                    invalid_predecessor=invalid,
+                    limit_exceeded=limit_exceeded,
+                    declared_rotation=declared,
+                    cutoff_pruned=cutoff_pruned,
+                )
             )
-        )
-        for name, skip in reversed(plan):
-            with open_segment(name) as lines:
-                if lines is None:
-                    continue
-                for index, line in enumerate(lines):
-                    if index >= skip:
-                        yield line
-        yield from pending
-        yield from head_lines
 
 
 def iter_session_history(session_dir: Path) -> Iterator[str]:

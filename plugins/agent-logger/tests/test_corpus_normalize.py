@@ -740,3 +740,133 @@ def test_cli_corpus_audit_normalize_bad_args_and_corrupt_archive(
     corrupt_out = json.loads(capsys.readouterr().out)
     assert corrupt_out["finding_counts"]["archive_read_error"] == 1
     assert corrupt_out["errors"]
+
+    # Explicit --dry-run (-n) works and is mutually exclusive with --apply
+    rc_n = cli_main(["corpus", "normalize", "--root", str(corpus), "-n"])
+    assert rc_n == 1  # corrupt archive present
+    n_out = json.loads(capsys.readouterr().out)
+    assert n_out["mode"] == "dry-run"
+    with pytest.raises(SystemExit) as exc_info:
+        cli_main(["corpus", "normalize", "--root", str(corpus), "--dry-run", "--apply"])
+    assert exc_info.value.code == 2
+
+
+def test_rotated_wrapped_archives_mixed_daily_discovery_and_source_filter(
+    tmp_path: Path,
+) -> None:
+    corpus = tmp_path / "corpus"
+    arc = corpus / "host-good" / "archived"
+    arc.mkdir(parents=True)
+
+    # 1. Complete rotated wrapped .zip AND .tar.gz
+    evs = _sample_events("sess-wrap-rot")
+    seg1 = "\n".join(json.dumps(e) for e in evs[:2]).encode() + b"\n"
+    head = (
+        "\n".join(
+            json.dumps(e)
+            for e in [
+                {"type": "session.journal_link", "data": {"previousFile": "events.1.jsonl"}},
+                *evs[2:],
+            ]
+        ).encode()
+        + b"\n"
+    )
+    _make_wrapped_zip(
+        arc / "sess-wrap-rot.zip",
+        "sess-wrap-rot",
+        {"events.1.jsonl": seg1, "events.jsonl": head, "workspace.yaml": b"id: sess-wrap-rot\n"},
+    )
+    before = analyze_session(arc / "sess-wrap-rot.zip")
+    assert before["usage"]["totals"]["calls"] == 1
+    assert before["provenance"]["journal_segments"] == 2
+    assert before["provenance"]["journal_chain_complete"] is True
+
+    # 2. Broken rotated wrapped .tar.gz (missing events.1.jsonl)
+    _make_wrapped_targz(
+        arc / "sess-wrap-brk.tar.gz",
+        "sess-wrap-brk",
+        {"events.jsonl": head, "workspace.yaml": b"id: sess-wrap-brk\n"},
+    )
+    # 3. Logically identical canonical .tar.gz + wrapped .zip pair -> daily discovery accepts!
+    stage = tmp_path / "_stage"
+    s_mix = _make_live_session(stage, "sess-mix", _sample_events("sess-mix"))
+    sessions.archive_session(s_mix, arc, codec="targz")
+    mix_files = {
+        p.name: p.read_bytes() for p in s_mix.iterdir() if p.is_file()
+    }
+    _make_wrapped_zip(arc / "sess-mix.zip", "sess-mix", mix_files)
+
+    # 4. Unrelated broken sibling host with invalid .archive-source.json
+    bad_host = corpus / "host-bad"
+    bad_host.mkdir()
+    (bad_host / ".archive-source.json").write_text("{not-json", encoding="utf-8")
+
+    # --source host-good ignores host-bad discovery errors
+    scoped = audit_corpus(corpus, source_filter="host-good", writers_quiesced=True)
+    assert scoped["errors"] == []
+    assert scoped["finding_counts"]["broken_journal_chain"] == 1
+    assert scoped["finding_counts"]["same_store_format_overlap_identical"] == 1
+
+    # Daily analytics discovers host-good with mixed canonical+wrapped pair cleanly!
+    out_dir = tmp_path / "analytics"
+    daily = compile_daily_analytics(out_dir=out_dir, corpus_root=corpus, machine="host-good")
+    assert daily["errors"] == []
+    assert daily["sessions_included"] == 3
+
+    # Repack rotated wrapped zip and verify exact parity
+    repack = normalize_corpus(
+        corpus,
+        apply=True,
+        source_filter="host-good",
+        actions=["repack_wrapped_archive"],
+        writers_quiesced=True,
+    )
+    assert repack["outcome_counts"]["applied"] >= 1
+    after = analyze_session(arc / "sess-wrap-rot.zip")
+    assert after["usage"]["totals"] == before["usage"]["totals"]
+    assert after["provenance"]["journal_segments"] == 2
+    assert after["provenance"]["journal_chain_complete"] is True
+
+
+def test_bidirectional_overlap_unterminated_journal_and_archive_worktree_guard(
+    tmp_path: Path,
+) -> None:
+    corpus = tmp_path / "corpus"
+    host = corpus / "host-d"
+    ss = host / "session-state"
+    arc = host / "archived"
+
+    # 1. Archive has extra rotated segment not present in live -> MUST NOT retire live!
+    s_extra = _make_live_session(
+        ss,
+        "sess-extra-arc",
+        _sample_events("sess-extra-arc"),
+        age_hours=72,
+        extra_files={"events.1.jsonl": '{"type":"old"}\n'},
+    )
+    sessions.archive_session(s_extra, arc, codec="targz")
+    (s_extra / "events.1.jsonl").unlink()
+    _set_tree_age(s_extra, age_hours=72)
+
+    audit = audit_corpus(corpus, writers_quiesced=True)
+    assert audit["finding_counts"]["live_archive_overlap_divergent"] == 1
+    assert audit["finding_counts"].get("live_archive_overlap_identical", 0) == 0
+
+    # 2. Unterminated existing journal (missing trailing \n) rejected BEFORE any mutation!
+    j_no_nl = tmp_path / "unterminated.jsonl"
+    j_no_nl.write_text(
+        json.dumps({"schema": "agent-logger.corpus-normalize-journal", "phase": "intent"}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="trailing newline"):
+        normalize_corpus(corpus, apply=True, writers_quiesced=True, journal_path=j_no_nl)
+
+    # 3. ordinary_publication guards sidecar repair inside a marked archived/ store
+    (arc / "sess-extra-arc.workspace.yaml").unlink()
+    (arc / WORKTREE_STATE_MARKER).write_text('{"schema_version": 1}', encoding="utf-8")
+    res = normalize_corpus(
+        corpus, apply=True, actions=["extract_missing_sidecars"], writers_quiesced=True
+    )
+    ops = [op for op in res["operations"] if op["action"] == "extract_missing_sidecars"]
+    assert ops and ops[0]["outcome"] == "skipped_worktree_state_protected"
+    assert not (arc / "sess-extra-arc.workspace.yaml").exists()

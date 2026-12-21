@@ -237,6 +237,13 @@ def _discover_sources(
         root = corpus_root.expanduser().resolve()
 
         def _on_error(key: str, exc: OSError | ValueError) -> None:
+            if (
+                machine
+                and key != machine
+                and _slugify_machine(key) != machine
+                and not machine.startswith(f"{key}/")
+            ):
+                return
             errors.append(f"{key}: {exc}")
 
         for source in iter_archive_sources(root, on_error=_on_error):

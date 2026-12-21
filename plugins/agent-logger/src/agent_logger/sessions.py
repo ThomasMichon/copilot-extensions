@@ -236,13 +236,32 @@ def _iter_live_refs(state_root: Path) -> Iterator[SessionRef]:
             yield SessionRef(id=d.name, kind="live", path=d)
 
 
+def _logical_archive_digests(
+    digests: dict[str, ArchiveMemberDigest], session_id: str
+) -> dict[str, ArchiveMemberDigest]:
+    """Normalize a validated ``<session_id>/`` wrapper prefix for overlap comparison."""
+    if EVENTS_MEMBER in digests or not digests:
+        return digests
+    prefix = f"{session_id}/"
+    if not all(name.startswith(prefix) and len(name) > len(prefix) for name in digests):
+        return digests
+    stripped = {name[len(prefix) :]: digest for name, digest in digests.items()}
+    if EVENTS_MEMBER not in stripped or len(stripped) != len(digests):
+        return digests
+    return stripped
+
+
 def _matching_archive_digests(refs: list[SessionRef]) -> dict[str, ArchiveMemberDigest]:
     first = refs[0]
-    expected = _codec_for_archive(first.path).member_digests(first.path)
+    expected = _logical_archive_digests(
+        _codec_for_archive(first.path).member_digests(first.path), first.id
+    )
     if EVENTS_MEMBER not in expected:
         raise ValueError(f"session archive lacks {EVENTS_MEMBER}: {first.path}")
     for ref in refs[1:]:
-        observed = _codec_for_archive(ref.path).member_digests(ref.path)
+        observed = _logical_archive_digests(
+            _codec_for_archive(ref.path).member_digests(ref.path), ref.id
+        )
         if observed != expected:
             raise ValueError(
                 f"divergent session archive representations: {first.path} and {ref.path}"

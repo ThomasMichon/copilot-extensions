@@ -109,17 +109,25 @@ def read_usage_evidence_fallback(ref: sessions.SessionRef) -> list[dict[str, Any
     return by_source.get("transcript", [])
 
 
-def _peek_archive_head_link(
-    archive: Path, head_member: str
-) -> tuple[bool, str | None, str | None]:
-    """Lazily read only the head's link prefix without buffering the full transcript."""
+def _stage_archive_journals(
+    archive: Path,
+    dest_dir: Path,
+    *,
+    wrapper_prefix: str = "",
+) -> Path:
+    """Stage journal segments from a canonical or wrapped archive on disk (bounded).
+
+    Canonical archives use ``codec.extract_members`` (single pass, top-level
+    journal files only). Wrapped ``<id>/`` archives use the codec's bounded
+    ``extract_all`` and return the validated ``<dest_dir>/<id>`` subtree,
+    since ``extract_members`` intentionally skips nested member paths.
+    """
     codec = sessions.codec_for_archive(archive)
-    with codec.open_member(archive, head_member) as raw:
-        if raw is None:
-            return False, None, None
-        with io.TextIOWrapper(raw, encoding="utf-8", errors="replace", newline="\n") as text:
-            previous, invalid_prev, declared, _, _ = _read_prefix_status(iter(text))
-            return True, previous if declared else None, invalid_prev
+    if not wrapper_prefix:
+        codec.extract_members(archive, dest_dir, _is_journal_segment_name)
+        return dest_dir
+    codec.extract_all(archive, dest_dir)
+    return dest_dir / Path(*wrapper_prefix.rstrip("/").split("/"))
 
 
 def inspect_archive_journal_chain_bounded(
@@ -128,36 +136,25 @@ def inspect_archive_journal_chain_bounded(
     wrapper_prefix: str = "",
 ) -> JournalChainStatus:
     """Inspect an archive's journal chain with bounded memory (disk-backed on rotation)."""
+    codec = sessions.codec_for_archive(archive)
     head_member = f"{wrapper_prefix}{HEAD_SEGMENT}"
-    exists, first_prev, first_invalid = _peek_archive_head_link(archive, head_member)
-    if not exists:
-        return JournalChainStatus(segments=())
+    with codec.open_member(archive, head_member) as raw:
+        if raw is None:
+            return JournalChainStatus(segments=())
+        with io.TextIOWrapper(raw, encoding="utf-8", errors="replace", newline="\n") as text:
+            first_prev, first_invalid, declared, _, _ = _read_prefix_status(iter(text))
     if first_invalid is not None:
         return JournalChainStatus(
             segments=(HEAD_SEGMENT,),
             invalid_predecessor=first_invalid,
             declared_rotation=True,
         )
-    if first_prev is None:
+    if not declared or first_prev is None:
         return JournalChainStatus(segments=(HEAD_SEGMENT,), declared_rotation=False)
 
-    # Only rotated archives extract rotated segment files to disk (one bounded pass).
-    codec = sessions.codec_for_archive(archive)
     tmp_dir = Path(tempfile.mkdtemp(prefix="agentlog-jchain-"))
     try:
-        def _wanted(name: str) -> bool:
-            if wrapper_prefix:
-                return name.startswith(wrapper_prefix) and _is_journal_segment_name(
-                    name[len(wrapper_prefix) :]
-                )
-            return _is_journal_segment_name(name)
-
-        codec.extract_members(archive, tmp_dir, _wanted)
-        seg_root = (
-            tmp_dir / Path(*wrapper_prefix.rstrip("/").split("/"))
-            if wrapper_prefix
-            else tmp_dir
-        )
+        seg_root = _stage_archive_journals(archive, tmp_dir, wrapper_prefix=wrapper_prefix)
         return inspect_journal_chain(live_segment_opener(seg_root))
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -169,7 +166,13 @@ def iter_events_lines(
     since_cutoff_epoch: float | None = None,
     chain_status_sink: list[Any] | None = None,
 ) -> Iterator[str]:
-    """Stream original history lines for live or archived (canonical/wrapped) sessions."""
+    """Stream original history lines for live or archived (canonical/wrapped) sessions.
+
+    Probes the canonical ``events.jsonl`` head first and reuses the open stream
+    directly for non-rotated sessions without rescanning the archive. Checks
+    for a validated ``<session_id>/`` wrapper only when the canonical head is
+    absent.
+    """
     sink: list[JournalChainStatus] = []
 
     if ref.kind == "live":
@@ -204,48 +207,65 @@ def iter_events_lines(
         return
 
     codec = sessions.codec_for_archive(ref.path)
-    wrap_prefix = _archive_wrapper_prefix(ref)
-    head_member = f"{wrap_prefix}{HEAD_SEGMENT}"
 
-    # Fast, bounded-memory path for non-rotated archives: stream head directly!
-    exists, first_prev, first_invalid = _peek_archive_head_link(ref.path, head_member)
-    if not exists:
-        if chain_status_sink is not None:
-            chain_status_sink.append(JournalChainStatus(segments=()))
-        return
-    if first_prev is None:
-        if chain_status_sink is not None:
-            chain_status_sink.append(
-                JournalChainStatus(
-                    segments=(HEAD_SEGMENT,),
-                    invalid_predecessor=first_invalid,
-                    declared_rotation=first_invalid is not None,
-                )
-            )
-        with codec.open_member(ref.path, head_member) as raw:
+    # Canonical-first single-open stream: zero upfront list_members() scan!
+    rotated_prefix: str | None = None
+    found_canonical = False
+    with codec.open_member(ref.path, HEAD_SEGMENT) as raw:
+        if raw is not None:
+            found_canonical = True
+            with io.TextIOWrapper(
+                raw, encoding="utf-8", errors="replace", newline="\n"
+            ) as text:
+                head_iter = iter(text)
+                first_prev, first_invalid, declared, _, pending = _read_prefix_status(head_iter)
+                if not declared or first_prev is None:
+                    status = JournalChainStatus(
+                        segments=(HEAD_SEGMENT,),
+                        invalid_predecessor=first_invalid,
+                        declared_rotation=declared,
+                    )
+                    if chain_status_sink is not None:
+                        chain_status_sink.append(status)
+                    yield from pending
+                    yield from head_iter
+                    return
+                rotated_prefix = ""
+
+    if not found_canonical:
+        wrap = _archive_wrapper_prefix(ref)
+        if not wrap:
+            if chain_status_sink is not None:
+                chain_status_sink.append(JournalChainStatus(segments=()))
+            return
+        with codec.open_member(ref.path, f"{wrap}{HEAD_SEGMENT}") as raw:
             if raw is None:
+                if chain_status_sink is not None:
+                    chain_status_sink.append(JournalChainStatus(segments=()))
                 return
             with io.TextIOWrapper(
                 raw, encoding="utf-8", errors="replace", newline="\n"
             ) as text:
-                yield from text
-        return
+                head_iter = iter(text)
+                first_prev, first_invalid, declared, _, pending = _read_prefix_status(head_iter)
+                if not declared or first_prev is None:
+                    status = JournalChainStatus(
+                        segments=(HEAD_SEGMENT,),
+                        invalid_predecessor=first_invalid,
+                        declared_rotation=declared,
+                    )
+                    if chain_status_sink is not None:
+                        chain_status_sink.append(status)
+                    yield from pending
+                    yield from head_iter
+                    return
+                rotated_prefix = wrap
 
-    # Rotated archive: stage journal segments on disk in one bounded pass and stream.
+    # Rotated archive (canonical or wrapped): stage journal segments on disk and replay.
     tmp_dir = Path(tempfile.mkdtemp(prefix=f"agentlog-rot-{ref.id}-"))
     try:
-        def _wanted(name: str) -> bool:
-            if wrap_prefix:
-                return name.startswith(wrap_prefix) and _is_journal_segment_name(
-                    name[len(wrap_prefix) :]
-                )
-            return _is_journal_segment_name(name)
-
-        codec.extract_members(ref.path, tmp_dir, _wanted)
-        seg_root = (
-            tmp_dir / Path(*wrap_prefix.rstrip("/").split("/"))
-            if wrap_prefix
-            else tmp_dir
+        seg_root = _stage_archive_journals(
+            ref.path, tmp_dir, wrapper_prefix=rotated_prefix or ""
         )
         yield from iter_history_lines_with_status(live_segment_opener(seg_root), sink)
         if chain_status_sink is not None and sink:

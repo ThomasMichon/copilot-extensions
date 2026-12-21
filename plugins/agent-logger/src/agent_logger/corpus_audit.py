@@ -46,8 +46,13 @@ DEFAULT_MIN_SETTLE_HOURS = 24.0
 MAX_MIN_SETTLE_HOURS = 876_000.0  # 100 years
 DEFAULT_JOURNAL_FILENAME = ".corpus-normalize-journal.jsonl"
 
-#: Archive sidecars that may be materialized beside an archive for fast lookup.
-EXTRACTABLE_SIDECARS: tuple[str, ...] = (
+#: Archive sidecars recognized by :func:`agent_logger.sessions.read_member`
+#: that may be materialized beside an archive for fast lookup.
+EXTRACTABLE_SIDECARS: tuple[str, ...] = sessions.SIDECAR_MEMBERS
+
+#: Sidecar filenames recognized during orphan detection (includes
+#: ``usage-evidence.json`` so orphaned accounting evidence is reported).
+RECOGNIZED_SIDECARS: tuple[str, ...] = (
     *sessions.SIDECAR_MEMBERS,
     "usage-evidence.json",
 )
@@ -192,7 +197,7 @@ def _hash_live_tree(root: Path, stamps: dict[str, FileStamp]) -> dict[str, Archi
 
 
 def _parse_sidecar_filename(name: str) -> tuple[str, str] | None:
-    for member in EXTRACTABLE_SIDECARS:
+    for member in RECOGNIZED_SIDECARS:
         suffix = f".{member}"
         if name.endswith(suffix) and len(name) > len(suffix):
             return name[: -len(suffix)], member
@@ -210,7 +215,7 @@ def _archive_set_for_id(archived_root: Path, session_id: str) -> list[Path]:
 
 
 def _snapshot_and_verify_archives(
-    archived_root: Path, session_id: str
+    archived_root: Path, session_id: str, *, allow_wrapped: bool = False
 ) -> tuple[bool, list[Path], dict[Path, FileStamp], dict[str, ArchiveMemberDigest]]:
     """Capture archive paths and stamps BEFORE hashing, then verify agreement and stability."""
     arc_paths = _archive_set_for_id(archived_root, session_id)
@@ -226,7 +231,20 @@ def _snapshot_and_verify_archives(
     expected: dict[str, ArchiveMemberDigest] | None = None
     for arc_path in arc_paths:
         codec = sessions.codec_for_archive(arc_path)
-        digests = codec.member_digests(arc_path)
+        raw_digests = codec.member_digests(arc_path)
+        if allow_wrapped:
+            wrap = detect_archive_wrapper_prefix(raw_digests.keys(), session_id)
+            digests = (
+                {
+                    k[len(wrap) :]: v
+                    for k, v in raw_digests.items()
+                    if k.startswith(wrap)
+                }
+                if wrap
+                else raw_digests
+            )
+        else:
+            digests = raw_digests
         if sessions.EVENTS_MEMBER not in digests:
             return False, arc_paths, before_stamps, {}
         if expected is None:
@@ -654,13 +672,24 @@ def _audit_source(
                 for k, v in live_digests.items()
                 if not (ignore_stale_locks and _is_inuse_lock(k))
             }
-            extra_in_live = sorted(k for k in comparable_live if k not in arc_digests)
+            comparable_archive = {
+                k: v
+                for k, v in arc_digests.items()
+                if not (ignore_stale_locks and _is_inuse_lock(k))
+            }
+            extra_in_live = sorted(k for k in comparable_live if k not in comparable_archive)
+            extra_in_archive = sorted(k for k in comparable_archive if k not in comparable_live)
             mismatched = sorted(
                 k
                 for k, v in comparable_live.items()
-                if k in arc_digests and arc_digests[k] != v
+                if k in comparable_archive and comparable_archive[k] != v
             )
-            if not extra_in_live and not mismatched and sessions.EVENTS_MEMBER in comparable_live:
+            if (
+                not extra_in_live
+                and not extra_in_archive
+                and not mismatched
+                and sessions.EVENTS_MEMBER in comparable_live
+            ):
                 # Only canonical archives permit live retirement; wrapped
                 # archives still classify accurately as identical overlaps.
                 if wrapped_paths:
@@ -710,6 +739,7 @@ def _audit_source(
                     "details": {
                         "archive_path": str(primary_arc),
                         "extra_in_live": extra_in_live[:20],
+                        "extra_in_archive": extra_in_archive[:20],
                         "mismatched": mismatched[:20],
                     },
                 })
@@ -736,6 +766,8 @@ def audit_corpus(
     errors: list[str] = []
 
     def _on_error(key: str, exc: OSError | ValueError) -> None:
+        if source_filter and key != source_filter and not source_filter.startswith(f"{key}/"):
+            return
         errors.append(f"{key}: {exc}")
         all_findings.append({
             "kind": "source_error",

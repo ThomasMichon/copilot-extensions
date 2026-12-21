@@ -724,10 +724,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="dry-run by default; --apply runs settled-source, verified normalization",
     )
     corpus_norm.add_argument("--root", required=True, help="synced corpus source root")
-    corpus_norm.add_argument(
+    norm_mode = corpus_norm.add_mutually_exclusive_group()
+    norm_mode.add_argument(
+        "-n",
+        "--dry-run",
+        action="store_true",
+        help="preview normalization actions without mutating storage (default)",
+    )
+    norm_mode.add_argument(
         "--apply",
         action="store_true",
-        help="apply safe normalization actions (default is dry-run)",
+        help="apply safe normalization actions (mutually exclusive with --dry-run)",
     )
     corpus_norm.add_argument("--source", help="filter to a single source key")
     corpus_norm.add_argument(
