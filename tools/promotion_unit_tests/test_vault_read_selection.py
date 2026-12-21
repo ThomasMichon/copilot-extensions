@@ -135,7 +135,8 @@ def peer(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         rendezvous=SimpleNamespace(EndpointUnavailable=EndpointUnavailable),
     )
     production_functions(
-        "cli", {"ensure_service", "_ready_for_work", "_startup_ping"}, cli.__dict__,
+        "cli", {"ensure_service", "_ready_for_work", "_startup_ping", "_unverified_windows_owner"},
+        cli.__dict__,
     )
     reads = {
         "__name__": f"{PACKAGE}.credential_reads", "__package__": PACKAGE,
