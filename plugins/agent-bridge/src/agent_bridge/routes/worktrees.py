@@ -763,21 +763,13 @@ async def _exec_ex(
     """Like :func:`_exec`, also returning stderr (empty string on success
     or when unavailable) so a caller can distinguish a timeout/crash from
     a rejected flag."""
+    from ._worktree_exec_cleanup import spawn_exec_process
+
     proc: asyncio.subprocess.Process | None = None
+    job: Any = None
     eff_timeout = _CMD_TIMEOUT if timeout is None else timeout
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            # Run the child in its OWN session/process group so a timeout can
-            # reap the WHOLE subtree, not just the direct child. The discovery
-            # command (``<project> list --json --mux-details``) may shell out to
-            # per-worktree mux probes; if it ever spins again (#4439), killing
-            # only the top process would orphan those grandchildren and leave
-            # them pinning cores. POSIX-only; a no-op on Windows.
-            start_new_session=True,
-        )
+        proc, job = await spawn_exec_process(cmd)
         stdout, stderr = await asyncio.wait_for(
             proc.communicate(), timeout=eff_timeout,
         )
@@ -792,6 +784,9 @@ async def _exec_ex(
         return stdout.decode(), stderr_text
     except (TimeoutError, asyncio.TimeoutError):
         log.error("Command timed out after %.0fs: %s", eff_timeout, " ".join(cmd))
+        if job is not None:
+            job.close()
+            job = None
         _kill_process_tree(proc)
         if proc:
             try:
@@ -800,22 +795,29 @@ async def _exec_ex(
                 pass
         return None, WORKTREE_TIMEOUT_SENTINEL
     except asyncio.CancelledError:
+        if job is not None:
+            job.close()
+            job = None
         if proc and proc.returncode is None:
             _kill_process_tree(proc)
             try:
-                await proc.communicate()
+                await asyncio.wait_for(proc.communicate(), timeout=5)
             except Exception:
                 pass
         raise
     except Exception:
         log.exception("Failed to run: %s", " ".join(cmd))
         return None, ""
+    finally:
+        if job is not None:
+            job.close()
 
 
 def _kill_process_tree(proc: asyncio.subprocess.Process | None) -> None:
-    """SIGKILL the child *and its process group* so no grandchild (e.g. a
-    mux probe) orphans and keeps pinning a core (#4439). Falls back to
-    the child alone where process groups aren't available. Never raises.
+    """Terminate the child *and its owned subtree* so no grandchild (e.g. a
+    venv worker or mux probe) orphans on timeout (#4439). Uses process-group
+    SIGKILL on POSIX and identity-bound leaf-first termination on Windows.
+    Never raises.
     """
     if proc is None or proc.returncode is not None:
         return
@@ -828,6 +830,10 @@ def _kill_process_tree(proc: asyncio.subprocess.Process | None) -> None:
             return
         except OSError:
             pass  # group unavailable -- fall through to a direct child kill
+    if sys.platform == "win32":
+        from ._worktree_exec_cleanup import kill_windows_process_tree
+
+        kill_windows_process_tree(pid)
     try:
         proc.kill()
     except (ProcessLookupError, OSError):

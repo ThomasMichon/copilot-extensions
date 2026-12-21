@@ -678,7 +678,6 @@
       "b:core_v2/local_driver_transport.py::LocalDriverVenueTransport._run_bundle::create_subprocess_exec": 1,
       "b:procgroup.py::terminate_windows_tree::create_subprocess_exec": 1,
       "b:reader_command.py::OwnedReaderCommand.run::Popen": 1,
-      "b:routes/worktrees.py::_exec_ex::create_subprocess_exec": 1,
       "b:session_host/codespace_transport.py::CodeSpaceTransport.push_file::create_subprocess_exec": 1,
       "b:session_host/codespace_transport.py::_refresh_checkout_metadata::create_subprocess_exec": 1,
       "b:session_host/container_transport.py::_run_provider::create_subprocess_exec": 1,
