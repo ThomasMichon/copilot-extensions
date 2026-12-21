@@ -60,7 +60,7 @@ def write_sync_meta(
     excluded_measurement_complete: bool = True,
     *,
     reason: str | None = None,
-    protection: dict | None = None,
+    protection: dict[str, Any] | None = None,
 ) -> None:
     """Atomically write ``sync-meta.json`` into *dest* (best-effort).
 
@@ -163,20 +163,20 @@ def write_pass_outcome_meta(
         if previous is None:
             return dict(pass_outcome)
         if "sync_legs" in previous:
-            legs = validate_recorded_health(previous)
+            validate_recorded_health(previous)
+            aggregate_transfer = str(previous["status"])
         else:
             migrated = dict(previous)
             migrate_legacy_health(migrated)
-            legs = migrated["sync_legs"]
+            aggregate_transfer = str(migrated["status"])
     except OSError as exc:
         log.warning("cannot update pass outcome metadata at %s: %s", dest, exc)
         return dict(pass_outcome)
 
     resolved = dict(pass_outcome)
-    recorded_transfer = legs["session-state"]["status"]
     if resolved.get("transfer_status") == "unchanged":
-        resolved["transfer_status"] = recorded_transfer
-    elif resolved.get("transfer_status") == "ok" and recorded_transfer == "partial":
+        resolved["transfer_status"] = aggregate_transfer
+    elif resolved.get("transfer_status") == "ok" and aggregate_transfer == "partial":
         resolved["transfer_status"] = "partial"
     resolved["status"] = derive_pass_status(
         transfer_status=str(resolved.get("transfer_status", "ok")),
@@ -197,7 +197,7 @@ def write_pass_outcome_meta(
     return resolved
 
 
-def _write_metadata(dest: Path, metadata: dict) -> None:
+def _write_metadata(dest: Path, metadata: dict[str, Any]) -> None:
     meta = json.dumps(metadata, indent=2)
     meta_file = dest / "sync-meta.json"
     tmp = meta_file.with_name(f".sync-meta.{uuid.uuid4().hex}.tmp")
@@ -278,7 +278,7 @@ def heartbeat_sync_meta(
             log.warning("cannot remove sync metadata temporary file at %s: %s", tmp, exc)
 
 
-def read_sync_meta(dest: Path) -> dict | None:
+def read_sync_meta(dest: Path) -> dict[str, Any] | None:
     """Read one bounded machine sync metadata object."""
     meta_file = dest / "sync-meta.json"
     try:

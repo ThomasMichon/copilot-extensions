@@ -131,8 +131,11 @@ def validate_pass_outcome(
     process_logs_failed = po.get("process_logs_failed")
     worktree_state_failed = po.get("worktree_state_failed")
     if (
-        status not in VALID_PASS_STATUSES
+        not isinstance(status, str)
+        or status not in VALID_PASS_STATUSES
+        or not isinstance(transfer_status, str)
         or transfer_status not in VALID_TRANSFER_STATUSES
+        or not isinstance(accounting_status, str)
         or accounting_status not in VALID_ACCOUNTING_STATUSES
         or type(exit_code) is not int
         or exit_code < 0

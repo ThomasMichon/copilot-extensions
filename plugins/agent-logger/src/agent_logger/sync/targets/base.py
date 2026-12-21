@@ -41,7 +41,7 @@ if TYPE_CHECKING:
 # suppresses that allocation. No-op on POSIX, where the flag does not exist and
 # no console is spawned. Spread into every external-tool subprocess call as
 # ``**NO_WINDOW_KWARGS``.
-NO_WINDOW_KWARGS: dict = no_window_kwargs()
+NO_WINDOW_KWARGS: dict[str, Any] = no_window_kwargs()
 
 _IS_WINDOWS = platform.system() == "Windows"
 _WSL_PROBE_TIMEOUT = 15
@@ -112,7 +112,7 @@ def wsl_posix_path(path: Path) -> str | None:
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    converted = proc.stdout.strip()
+    converted = str(proc.stdout).strip()
     if proc.returncode != 0 or not converted:
         return None
     return converted
@@ -159,7 +159,7 @@ def stage_wsl_secret_file(path: str) -> str | None:
         return None
     if mk.returncode != 0:
         return None
-    staged = mk.stdout.decode("utf-8", errors="replace").strip()
+    staged = bytes(mk.stdout).decode("utf-8", errors="replace").strip()
     if not staged:
         return None
     try:
@@ -278,7 +278,7 @@ class PushResult:
     #: holding a token shape), as sanitized relative names.
     withheld_files: tuple[str, ...] = ()
     #: Bounded, metadata-only protection summary (``None`` when protection is off).
-    protection_summary: dict | None = None
+    protection_summary: dict[str, Any] | None = None
 
 
 @dataclass
@@ -286,7 +286,7 @@ class SyncStatus:
     """Latest persisted result exposed by a sync target."""
 
     supported: bool
-    metadata: dict | None = None
+    metadata: dict[str, Any] | None = None
     error: str = ""
 
 
@@ -445,7 +445,7 @@ class Target(ABC):
     #: inspect what it already published for this machine.
     doctor_machine: str | None = None
 
-    def __init__(self, options: dict | None = None) -> None:
+    def __init__(self, options: dict[str, Any] | None = None) -> None:
         self.options = options or {}
 
     @abstractmethod

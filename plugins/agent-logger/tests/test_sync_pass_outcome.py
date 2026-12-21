@@ -441,3 +441,101 @@ def test_pass_outcome_validation_fails_closed_and_heartbeat_preserves_partial_tr
     )
     assert classified2.health == "unhealthy"
     assert classified2.reason == "invalid_pass_outcome"
+
+
+def test_process_log_only_partial_leg_prevents_false_ok_pass_outcome(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    data = _cfg(tmp_path).as_dict()
+    data["sync"]["process_logs"] = {
+        "enabled": True,
+        "source": str(tmp_path / "missing-logs"),
+    }
+    cfg = Config(data, tmp_path / "home")
+    _write_session(cfg.sync_source, "s1")
+    _write_store(cfg.sync_source, {"s1": 1})
+
+    # Session transfer and accounting both succeed, while the process-log leg
+    # records a partial transfer (missing log source, no hard failure).
+    assert engine.run_sync(cfg) == 0
+    out = capsys.readouterr().out
+    assert "session-sync: summary pass=partial transfer=partial accounting=ok (updated=1)" in out
+
+    recorded = meta.read_sync_meta(tmp_path / "dest" / "synthetic")
+    assert recorded is not None
+    assert recorded["status"] == "partial"
+    assert recorded["sync_legs"]["session-state"]["status"] == "ok"
+    assert recorded["sync_legs"]["process-logs"]["status"] == "partial"
+    assert recorded["pass_outcome"]["status"] == "partial"
+    assert recorded["pass_outcome"]["transfer_status"] == "partial"
+
+    assert engine.do_status(cfg) == 0
+    status_out = capsys.readouterr().out
+    assert "latest_status:  partial" in status_out
+    assert "transfer_status: partial" in status_out
+
+    assert engine.do_health(
+        cfg, fleet=False, machines=[], max_age_hours=12, partial_threshold=3, json_output=False,
+    ) == 0
+    assert "synthetic: degraded (transient_partial)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("field", "bad_value"),
+    [
+        ("status", ["ok"]),
+        ("transfer_status", {"status": "ok"}),
+        ("accounting_status", ["ok"]),
+    ],
+)
+def test_fleet_health_handles_unhashable_pass_outcome_status_fields(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    field: str,
+    bad_value: object,
+) -> None:
+    cfg = _cfg(tmp_path)
+    dest = tmp_path / "dest"
+    meta.write_sync_meta(dest / "healthy-box", "healthy-box", "local", "ok", 2)
+    meta.write_sync_meta(dest / "corrupt-box", "corrupt-box", "local", "ok", 1)
+    corrupt = meta.read_sync_meta(dest / "corrupt-box")
+    assert corrupt is not None
+    corrupt["pass_outcome"] = {
+        "status": "ok",
+        "exit_code": 0,
+        "recorded_utc": "2026-01-01T00:00:00Z",
+        "transfer_status": "ok",
+        "accounting_status": "ok",
+        "process_logs_failed": False,
+        "worktree_state_failed": False,
+    }
+    corrupt["pass_outcome"][field] = bad_value
+    corrupt["accounting"] = {
+        "status": "ok",
+        "complete": True,
+        "updated_sessions": 0,
+        "deferred_count": 0,
+        "missing_transcript_count": 0,
+        "missing_store": False,
+        "missing_source": False,
+        "row_budget_exceeded_count": 0,
+        "time_budget_exceeded_count": 0,
+        "budget_exceeded_count": 0,
+        "failure_count": 0,
+        "other_failure_count": 0,
+        "gap_count": 0,
+        "rebuilt_count": 0,
+    }
+    (dest / "corrupt-box" / "sync-meta.json").write_text(
+        json.dumps(corrupt), encoding="utf-8",
+    )
+
+    assert engine.do_health(
+        cfg, fleet=True, machines=[], max_age_hours=12, partial_threshold=3, json_output=True,
+    ) == 1
+    payload = json.loads(capsys.readouterr().out)
+    by_machine = {entry["machine"]: entry for entry in payload["machines"]}
+    assert by_machine["healthy-box"]["health"] == "healthy"
+    assert by_machine["corrupt-box"]["health"] == "unhealthy"
+    assert by_machine["corrupt-box"]["reason"] == "invalid_pass_outcome"
+

@@ -28,7 +28,7 @@ class SyncHealth:
     accounting_status: str | None = None
     accounting: dict[str, Any] | None = None
 
-    def as_dict(self) -> dict:
+    def as_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
@@ -267,7 +267,7 @@ def classify_sync_health(
         pass_outcome is not None
         and legs is not None
         and pass_outcome["transfer_status"] == "ok"
-        and legs["session-state"]["status"] != "ok"
+        and metadata.get("status") != "ok"
     ):
         return SyncHealth(
             machine,
