@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import shutil
@@ -20,18 +19,51 @@ from .pivot_actions import ManifestError, _as_argv
 from .pivot_manifest import (
     MANAGED_SCHEMA_VERSION,
     _FILE_ATTRIBUTE_REPARSE_POINT,
+    _KNOWN_LEGACY_PIVOTS,
+    _MANAGED_BRIDGE_KEYS,
     _MIGRATABLE_SCHEMA_VERSIONS,
     _read_json,
-    _KNOWN_LEGACY_PIVOTS,
 )
 
-# Exact canonical schema-v1 Tasks template before category-specific presentation.
-# Recognition is scoped to the existing canonical provider, never filename alone.
-_KNOWN_LEGACY_TEMPLATE_HASHES = {
-    "agent-dispatch.json": frozenset(
-        {"ef0c01ef40c70500ec4ce4910abfea0927cb37ccdc6f69b8fec8f7ac18d527ef"}
-    ),
-}
+
+def _prior_dispatch_tasks_template(
+    current_template: Mapping[str, object],
+) -> dict[str, object] | None:
+    """Reconstruct the exact canonical pre-category schema-v1 Tasks manifest."""
+    list_cmd = current_template.get("list")
+    actions = current_template.get("actions")
+    if (
+        not isinstance(list_cmd, list)
+        or len(list_cmd) < 2
+        or list_cmd[-2:] != ["--category", "work"]
+        or not isinstance(actions, list)
+    ):
+        return None
+    prior: dict[str, object] = deepcopy(dict(current_template))
+    prior.pop("view_actions", None)
+    prior["list"] = list(list_cmd[:-2])
+    prior_actions: list[object] = []
+    saw_steer = False
+    for item in actions:
+        if not isinstance(item, dict):
+            return None
+        if item.get("key") == "inspect-evidence":
+            continue
+        entry = deepcopy(item)
+        if entry.get("key") == "steer":
+            saw_steer = True
+            entry.pop("result_view", None)
+            entry.pop("draft", None)
+            entry.pop("request", None)
+            entry["run"] = [
+                "agent-dispatch", "steer", "submit", "{task_id}", "{fields}",
+                "--expected-status", "{status}",
+            ]
+        prior_actions.append(entry)
+    if not saw_steer:
+        return None
+    prior["actions"] = prior_actions
+    return prior
 
 
 def _known_legacy_owned(
@@ -49,16 +81,12 @@ def _known_legacy_owned(
         or _KNOWN_LEGACY_PIVOTS.get(template_name) != source
     ):
         return False
-    fingerprint = hashlib.sha256(
-        json.dumps(existing, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    current_fingerprint = hashlib.sha256(
-        json.dumps(dict(current_template), sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    return (
-        fingerprint == current_fingerprint
-        or fingerprint in _KNOWN_LEGACY_TEMPLATE_HASHES.get(template_name, ())
-    )
+    if existing == dict(current_template):
+        return True
+    if template_name == "agent-dispatch.json":
+        expected_prior = _prior_dispatch_tasks_template(current_template)
+        return expected_prior is not None and existing == expected_prior
+    return False
 
 class TargetUnusableError(ValueError):
     """A manifest command exists but cannot be executed safely."""
@@ -136,6 +164,7 @@ def _resolve_command(command: Sequence[str], *, root: Path | None = None) -> lis
     payload = _payload_command(root, first)
     candidate = Path(first).expanduser()
     has_path = candidate.is_absolute() or "/" in first or "\\" in first
+    resolved: str | None
     if payload is not None:
         resolved = str(payload)
     elif has_path:
@@ -316,9 +345,7 @@ def _managed_manifest_data(
         root=root,
         require_targets=require_targets,
     )
-    data["schema_version"] = MANAGED_SCHEMA_VERSION
     data["plugin"] = source
-    data["plugin_root"] = str(root)
     data["template"] = template_name
     return data
 
@@ -326,15 +353,12 @@ def _managed_manifest_data(
 def _managed_pointer_data(
     *, source: str, root: Path, template_name: str
 ) -> dict[str, object]:
-    """The small attributed pointer actually persisted for a managed pivot.
+    """Attributed pointer persisted during Phase 1 reader-first bridge rollout.
 
-    Deliberately carries none of the template's baked content (no ``list``/
-    ``actions``) -- only enough to relocate the identity-verified template at
-    read time (see ``_classify_managed``, which always re-resolves commands
-    fresh via :func:`_managed_manifest_data`). Because this is a pure function
-    of ``(source, root, template_name)``, it is stable across ordinary
-    template-content edits and only changes when the plugin's active root
-    itself changes (reinstall/version bump).
+    Both readers already accept the unversioned ``{plugin, template}``
+    registration bridge and preserve an existing bridge in place; writers
+    continue emitting the schema-v3 pointer until Phase 2 cutover so mixed-
+    version updates and rollbacks to older readers never lose pivots.
     """
     return {
         "schema_version": MANAGED_SCHEMA_VERSION,
@@ -399,28 +423,24 @@ def _exclusive_create_text(target: Path, content: str) -> bool:
 
 
 def _owned_pointer_identity(existing: object) -> tuple[str, str] | None:
-    """``(plugin, template)`` if ``existing`` self-declares as our own pointer.
+    """``(plugin, template)`` if ``existing`` is our own bridge or prior pointer.
 
-    An operator-authored file never carries a ``schema_version`` (see the
-    "operator" entry class); any file that does, **and whose schema_version
-    is one this materializer actually knows how to migrate**
-    (:data:`_MIGRATABLE_SCHEMA_VERSIONS` -- the current pointer shape plus the
-    one superseded baked shape), is unambiguously something a plugin
-    materializer previously wrote for itself, so it is safe for this same
-    materializer to refresh in place. A schema version outside that set --
-    e.g. one a *newer* agent-worktrees introduced that this build doesn't
-    understand yet -- is deliberately left untouched rather than silently
-    downgraded. Exact known schema-v1 recognition is a separate, provider-scoped migration
-    check in the publisher. Operator, foreign and future artifacts remain untouched.
+    Recognizes both the single unversioned registration bridge
+    (``{plugin, template}``) and legacy v2/v3 managed artifacts so prior
+    pointers migrate in place without touching operator, foreign, or future
+    schema entries.
     """
     if (
         not isinstance(existing, dict)
-        or existing.get("schema_version") not in _MIGRATABLE_SCHEMA_VERSIONS
         or not isinstance(existing.get("plugin"), str)
         or not isinstance(existing.get("template"), str)
     ):
         return None
-    return existing["plugin"], existing["template"]
+    if set(existing) == _MANAGED_BRIDGE_KEYS:
+        return existing["plugin"], existing["template"]
+    if existing.get("schema_version") in _MIGRATABLE_SCHEMA_VERSIONS:
+        return existing["plugin"], existing["template"]
+    return None
 
 
 def _publish_managed_pointer(
@@ -460,6 +480,16 @@ def _publish_managed_pointer(
             existing = json.loads(existing_raw)
         except (UnicodeDecodeError, json.JSONDecodeError):
             return False
+        if (
+            isinstance(existing, dict)
+            and set(existing) == _MANAGED_BRIDGE_KEYS
+            and existing.get("plugin") == source
+            and existing.get("template") == template_name
+        ):
+            # Already a valid unversioned registration bridge for this
+            # (plugin, template); preserve it unchanged rather than
+            # downgrading back to a v3 pointer.
+            return None
         return (
             _owned_pointer_identity(existing) == (source, template_name)
             or _known_legacy_owned(

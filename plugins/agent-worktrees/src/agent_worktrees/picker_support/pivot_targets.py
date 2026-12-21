@@ -17,9 +17,10 @@ from plugin_activation import ActivationReport, ActivePlugin
 
 from .pivot_actions import ManifestError
 from .pivot_manifest import (
-    _FILE_ATTRIBUTE_REPARSE_POINT,
-    _MIGRATABLE_SCHEMA_VERSIONS,
     MANAGED_SCHEMA_VERSION,
+    _FILE_ATTRIBUTE_REPARSE_POINT,
+    _MANAGED_BRIDGE_KEYS,
+    _MIGRATABLE_SCHEMA_VERSIONS,
 )
 
 
@@ -89,6 +90,7 @@ def _resolve_command(command: Sequence[str], *, root: Path | None = None) -> lis
     payload = _payload_command(root, first)
     candidate = Path(first).expanduser()
     has_path = candidate.is_absolute() or "/" in first or "\\" in first
+    resolved: str | None
     if payload is not None:
         resolved = str(payload)
     elif has_path:
@@ -176,9 +178,7 @@ def _managed_manifest_data(
         root=root,
         require_targets=require_targets,
     )
-    data["schema_version"] = MANAGED_SCHEMA_VERSION
     data["plugin"] = source
-    data["plugin_root"] = str(root)
     data["template"] = template_name
     return data
 
@@ -186,15 +186,12 @@ def _managed_manifest_data(
 def _managed_pointer_data(
     *, source: str, root: Path, template_name: str
 ) -> dict[str, object]:
-    """The small attributed pointer actually persisted for a managed pivot.
+    """Attributed pointer persisted during Phase 1 reader-first bridge rollout.
 
-    Deliberately carries none of the template's baked content (no ``list``/
-    ``actions``) -- only enough to relocate the identity-verified template at
-    read time (see ``_classify_managed``, which always re-resolves commands
-    fresh via :func:`_managed_manifest_data`). Because this is a pure function
-    of ``(source, root, template_name)``, it is stable across ordinary
-    template-content edits and only changes when the plugin's active root
-    itself changes (reinstall/version bump).
+    Both readers already accept the unversioned ``{plugin, template}``
+    registration bridge and preserve an existing bridge in place; writers
+    continue emitting the schema-v3 pointer until Phase 2 cutover so mixed-
+    version updates and rollbacks to older readers never lose pivots.
     """
     return {
         "schema_version": MANAGED_SCHEMA_VERSION,
@@ -263,29 +260,24 @@ def _exclusive_create_text(target: Path, content: str) -> bool:
 
 
 def _owned_pointer_identity(existing: object) -> tuple[str, str] | None:
-    """``(plugin, template)`` if ``existing`` self-declares as our own pointer.
+    """``(plugin, template)`` if ``existing`` is our own bridge or prior pointer.
 
-    An operator-authored file never carries a ``schema_version`` (see the
-    "operator" entry class); any file that does, **and whose schema_version
-    is one this materializer actually knows how to migrate**
-    (:data:`_MIGRATABLE_SCHEMA_VERSIONS` -- the current pointer shape plus the
-    one superseded baked shape), is unambiguously something a plugin
-    materializer previously wrote for itself, so it is safe for this same
-    materializer to refresh in place. A schema version outside that set --
-    e.g. one a *newer* agent-worktrees introduced that this build doesn't
-    understand yet -- is deliberately left untouched rather than silently
-    downgraded. This is the only thing that licenses overwriting an existing
-    file: refreshing our own prior, recognized artifact, never an operator's,
-    a different plugin's, or an unrecognized future one.
+    Recognizes both the single unversioned registration bridge
+    (``{plugin, template}``) and legacy v2/v3 managed artifacts so prior
+    pointers migrate in place without touching operator, foreign, or future
+    schema entries.
     """
     if (
         not isinstance(existing, dict)
-        or existing.get("schema_version") not in _MIGRATABLE_SCHEMA_VERSIONS
         or not isinstance(existing.get("plugin"), str)
         or not isinstance(existing.get("template"), str)
     ):
         return None
-    return existing["plugin"], existing["template"]
+    if set(existing) == _MANAGED_BRIDGE_KEYS:
+        return existing["plugin"], existing["template"]
+    if existing.get("schema_version") in _MIGRATABLE_SCHEMA_VERSIONS:
+        return existing["plugin"], existing["template"]
+    return None
 
 
 def _publish_managed_pointer(
@@ -320,6 +312,14 @@ def _publish_managed_pointer(
             existing = json.loads(existing_raw)
         except (UnicodeDecodeError, json.JSONDecodeError):
             return False
+        if (
+            isinstance(existing, dict)
+            and set(existing) == _MANAGED_BRIDGE_KEYS
+            and existing.get("plugin") == source
+            and existing.get("template") == template_name
+        ):
+            # Already a valid unversioned registration bridge; preserve it.
+            return None
         return _owned_pointer_identity(existing) == (source, template_name)
 
     if _owned_and_stale() is not True:
