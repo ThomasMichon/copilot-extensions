@@ -118,55 +118,21 @@ Removing one archive representation retains the ID's shared selector sidecars
 while any other registered representation remains, even if that sibling is
 unreadable. Removing the last representation also removes its sidecars.
 
-## Corpus audit and settled-source normalization
+## Corpus audit
 
-`agent-logger corpus audit --root <corpus>` performs a read-only inspection
-across all discovered sources and reports historical corpus anomalies: missing
-or orphan uncompressed selector sidecars, legacy `<id>/`-wrapped `.zip`/`.tar.gz`
-archives, live-vs-archive overlaps (distinguishing byte-identical overlaps from
-divergent conflicts), same-store format overlaps, broken rotated
-`events.<n>.jsonl` journal chains, evidence-only live directories
+`agent-logger corpus audit --root <corpus>` performs a strictly read-only
+inspection across all discovered sources and reports historical corpus
+anomalies: missing or orphan uncompressed selector and evidence sidecars,
+legacy `<id>/`-wrapped `.zip`/`.tar.gz` archives, live-vs-archive overlaps
+(distinguishing byte-identical overlaps from divergent conflicts, including
+reader-preferred sidecar mismatches), same-store format overlaps, broken
+rotated `events.<n>.jsonl` journal chains, evidence-only live directories
 (`usage-evidence.json` without `events.jsonl`), stub/staging remnants,
 housekeeping lock directories inside `session-state/`, leftover
 `.session-sync-replacement` directories, and legacy `.codespaces` namespaces.
-
-`agent-logger corpus normalize --root <corpus>` defaults to dry-run planning
-and requires explicit `--apply` to mutate storage. Every destructive or
-in-place operation enforces:
-
-- **Pre-opened durable audit journal:** The dedicated append-only JSONL journal
-  (`<root>/.corpus-normalize-journal.jsonl`, or `--journal` outside managed
-  session stores) is validated, opened, and directory-synced before any
-  mutation, recording durable `"intent"` before each operation and `"outcome"`
-  afterward.
-- **Writer coordination & settled-source verification:** Mutations acquire the
-  source's `.session-sync-rescue.lock`; destructive or replacing actions
-  (`retire_identical_live_overlap`, `repack_wrapped_archive`) additionally
-  require explicit `--writers-quiesced`, every file older than
-  `--min-settle-hours` (default `24`, finite non-negative), and (for live
-  retirement) no `inuse.*.lock` files unless `--ignore-stale-locks` is passed.
-- **All-archive & sidecar agreement:** Archive sets and file stamps are
-  captured before hashing; shared sidecar repair and live retirement require
-  every registered archive for the session ID to be readable, canonical, and
-  byte-identical, and live retirement additionally requires adjacent reader-
-  preferred sidecars (`workspace.yaml`, `origin.json`, `review-annotations.json`)
-  to agree with the verified archive. Sidecars publish exclusively without
-  overwriting concurrent sync files. Wrapped repacks build inside a private
-  staging directory, preserve original permissions/DACLs, inspect both source
-  and staged destination for POSIX ACLs, and `fsync` before replace; platforms
-  without ACL inspection (such as macOS, where Python lacks `os.listxattr`)
-  report wrapped repacks as unsupported in both dry-run and apply rather than
-  risking ACL loss.
-- **Audit-to-apply & pre/post snapshot race guard:** Audit-time file stamps
-  (including POSIX `ctime` and Windows final content verification) are carried
-  into apply and re-checked under the source lock and immediately before
-  retiring or replacing any source; an append, rotation, in-place rewrite, or
-  audit-to-apply replacement aborts retirement without losing evidence.
-- **Evidence, orphan, lock, conflict, and worktree-state preservation:**
-  Divergent overlaps, orphan sidecars (both selector and evidence), and
-  housekeeping/lock directories inside `session-state/` are reported read-only
-  without auto-deletion, and typed `worktree-state` collections are refused via
-  `require_disposable_tree`.
+Readiness fields (`settled`, `settle_reason`, `action`) classify whether
+sources meet `--min-settle-hours` (default `24`), lock, and
+`--writers-quiesced` prerequisites without mutating storage.
 
 ZIP descriptor mutation checks include size, mtime, and ctime. POSIX ctime
 detects same-size in-place rewrites even if the writer restores mtime; Windows

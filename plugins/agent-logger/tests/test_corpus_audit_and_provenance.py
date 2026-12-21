@@ -1,0 +1,904 @@
+"""Tests for historical corpus provenance, wrapped-archive read parity, and read-only audit."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import tarfile
+import time
+import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_logger import analytics_io, session_codecs, sessions
+from agent_logger.__main__ import main as cli_main
+from agent_logger.analytics import analyze_session
+from agent_logger.analytics_daily import compile_daily_analytics
+from agent_logger.analytics_report import build_report, render_markdown_report
+from agent_logger.corpus_audit import CORPUS_AUDIT_SCHEMA, audit_corpus
+from agent_logger.journal_chain import inspect_journal_chain
+
+
+def _write_jsonl(path: Path, events: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="\n") as fh:
+        for ev in events:
+            fh.write(json.dumps(ev) + "\n")
+
+
+def _sample_events(
+    session_id: str, *, legacy_assistant_usage: bool = False
+) -> list[dict[str, Any]]:
+    usage_event: dict[str, Any]
+    if legacy_assistant_usage:
+        usage_event = {
+            "type": "assistant.usage",
+            "timestamp": "2026-12-10T10:00:05Z",
+            "data": {
+                "apiCallId": f"call-{session_id}",
+                "model": "model-legacy",
+                "inputTokens": 2000,
+                "outputTokens": 400,
+                "duration": 1500,
+            },
+        }
+    else:
+        usage_event = {
+            "type": "session.usage_record",
+            "timestamp": "2026-12-15T10:00:05Z",
+            "data": {
+                "usage": {
+                    "apiCallId": f"call-{session_id}",
+                    "model": "model-alpha",
+                    "inputTokens": 4000,
+                    "cacheReadTokens": 1000,
+                    "outputTokens": 500,
+                    "duration": 2000,
+                    "copilotUsage": {
+                        "totalNanoAiu": 1_500_000,
+                        "tokenDetails": [
+                            {"tokenType": "input", "tokenCount": 3000},
+                            {"tokenType": "cache_read", "tokenCount": 1000},
+                            {"tokenType": "output", "tokenCount": 500},
+                        ],
+                    },
+                }
+            },
+        }
+    return [
+        {
+            "type": "session.start",
+            "timestamp": "2026-12-15T10:00:00Z",
+            "data": {
+                "sessionId": session_id,
+                "startTime": "2026-12-15T10:00:00Z",
+                "selectedModel": "model-alpha",
+            },
+        },
+        {
+            "type": "user.message",
+            "timestamp": "2026-12-15T10:00:01Z",
+            "data": {"content": "hi"},
+        },
+        {
+            "type": "assistant.turn_start",
+            "timestamp": "2026-12-15T10:00:01Z",
+            "data": {"turnId": "t1"},
+        },
+        usage_event,
+        {
+            "type": "assistant.turn_end",
+            "timestamp": "2026-12-15T10:00:06Z",
+            "data": {"turnId": "t1"},
+        },
+    ]
+
+
+def _set_tree_age(path: Path, *, age_hours: float) -> None:
+    ts = time.time() - age_hours * 3600.0
+    if path.is_file():
+        os.utime(path, (ts, ts))
+        return
+    for root, dirs, files in os.walk(path, topdown=False):
+        r = Path(root)
+        for name in files:
+            os.utime(r / name, (ts, ts))
+        for name in dirs:
+            os.utime(r / name, (ts, ts))
+    os.utime(path, (ts, ts))
+
+
+def _make_live_session(
+    state_root: Path,
+    session_id: str,
+    events: list[dict[str, Any]],
+    *,
+    workspace_summary: str = "demo",
+    origin: dict[str, Any] | None = None,
+    age_hours: float = 72.0,
+    extra_files: dict[str, str] | None = None,
+) -> Path:
+    sdir = state_root / session_id
+    sdir.mkdir(parents=True, exist_ok=True)
+    _write_jsonl(sdir / "events.jsonl", events)
+    (sdir / "workspace.yaml").write_text(
+        f"id: {session_id}\nsummary: {workspace_summary}\n", encoding="utf-8"
+    )
+    if origin is not None:
+        (sdir / "origin.json").write_text(json.dumps(origin), encoding="utf-8")
+    for rel, content in (extra_files or {}).items():
+        p = sdir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    _set_tree_age(sdir, age_hours=age_hours)
+    return sdir
+
+
+def _make_wrapped_zip(
+    dest: Path, session_id: str, files: dict[str, bytes], *, age_hours: float = 72.0
+) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for rel, data in files.items():
+            zf.writestr(f"{session_id}/{rel}", data)
+    _set_tree_age(dest, age_hours=age_hours)
+
+
+def _make_wrapped_targz(
+    dest: Path,
+    session_id: str,
+    files: dict[str, bytes],
+    *,
+    age_hours: float = 72.0,
+    include_dir_header: bool = False,
+) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(dest, "w:gz") as tf:
+        if include_dir_header:
+            dinfo = tarfile.TarInfo(name=session_id)
+            dinfo.type = tarfile.DIRTYPE
+            tf.addfile(dinfo)
+        for rel, data in files.items():
+            info = tarfile.TarInfo(name=f"{session_id}/{rel}")
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    _set_tree_age(dest, age_hours=age_hours)
+
+
+def test_multiformat_analytics_provenance_cycles_and_coverage(tmp_path: Path) -> None:
+    corpus = tmp_path / "corpus"
+
+    # 1. Unmarked flat host -> venue_kind MUST be "unknown" (never guessed)
+    host_a = corpus / "host-a"
+    ss_a = host_a / "session-state"
+    arc_a = host_a / "archived"
+
+    # Complete rotated chain (events.1.jsonl + events.jsonl)
+    rot_dir = ss_a / "sess-rot-ok"
+    rot_dir.mkdir(parents=True)
+    _write_jsonl(
+        rot_dir / "events.1.jsonl",
+        [_sample_events("sess-rot-ok")[0], _sample_events("sess-rot-ok")[1]],
+    )
+    _write_jsonl(
+        rot_dir / "events.jsonl",
+        [
+            {"type": "session.journal_link", "data": {"previousFile": "events.1.jsonl"}},
+            *_sample_events("sess-rot-ok")[2:],
+        ],
+    )
+    (rot_dir / "workspace.yaml").write_text("id: sess-rot-ok\n", encoding="utf-8")
+
+    # Broken rotated chain (links to missing events.1.jsonl) -> rotated AND incomplete
+    brk_dir = ss_a / "sess-rot-broken"
+    brk_dir.mkdir(parents=True)
+    _write_jsonl(
+        brk_dir / "events.jsonl",
+        [
+            {"type": "session.journal_link", "data": {"previousFile": "events.1.jsonl"}},
+            *_sample_events("sess-rot-broken")[2:],
+        ],
+    )
+    (brk_dir / "workspace.yaml").write_text("id: sess-rot-broken\n", encoding="utf-8")
+
+    # Cyclic / self-linking journal chain (events.1.jsonl -> events.1.jsonl) -> incomplete
+    cyc_dir = ss_a / "sess-rot-cycle"
+    cyc_dir.mkdir(parents=True)
+    _write_jsonl(
+        cyc_dir / "events.1.jsonl",
+        [
+            {"type": "session.journal_link", "data": {"previousFile": "events.1.jsonl"}},
+            _sample_events("sess-rot-cycle")[0],
+        ],
+    )
+    _write_jsonl(
+        cyc_dir / "events.jsonl",
+        [
+            {"type": "session.journal_link", "data": {"previousFile": "events.1.jsonl"}},
+            *_sample_events("sess-rot-cycle")[2:],
+        ],
+    )
+    (cyc_dir / "workspace.yaml").write_text("id: sess-rot-cycle\n", encoding="utf-8")
+
+    # Cold .tar.gz archive (legacy assistant.usage schema era)
+    tmp_src = tmp_path / "_stage_tar"
+    s_tar = _make_live_session(
+        tmp_src, "sess-tar", _sample_events("sess-tar", legacy_assistant_usage=True)
+    )
+    sessions.archive_session(s_tar, arc_a, codec="targz")
+
+    # Cold .zip archive
+    s_zip = _make_live_session(tmp_src, "sess-zip", _sample_events("sess-zip"))
+    sessions.archive_session(s_zip, arc_a, codec="zip")
+
+    # 2. Marked flat host (.archive-source.json) -> venue_kind == "machine"
+    host_m = corpus / "host-marked"
+    (host_m / "session-state").mkdir(parents=True)
+    (host_m / ".archive-source.json").write_text(
+        json.dumps({
+            "schema_version": 1,
+            "venue_kind": "machine",
+            "provider": "local",
+            "host": "host-marked",
+        }),
+        encoding="utf-8",
+    )
+    _make_live_session(host_m / "session-state", "sess-marked", _sample_events("sess-marked"))
+
+    # 3. Legacy .codespaces source
+    cs_ss = corpus / ".codespaces" / "demo-cs-123" / "session-state"
+    _make_live_session(cs_ss, "sess-cs", _sample_events("sess-cs"))
+
+    # 4. Container rescue source
+    ctr_ss = corpus / "host-a.containers" / "dev-ctr" / "session-state"
+    _make_live_session(ctr_ss, "sess-ctr", _sample_events("sess-ctr"))
+
+    out_dir = tmp_path / "analytics"
+    summary = compile_daily_analytics(out_dir=out_dir, corpus_root=corpus)
+    assert summary["errors"] == []
+    assert summary["sessions_included"] == 8
+
+    idx_path = out_dir / "rollups" / "sessions-index.json"
+    idx = json.loads(idx_path.read_text(encoding="utf-8"))
+    by_id = {row["session_id"]: row for row in idx["sessions"]}
+
+    assert by_id["sess-rot-ok"]["provenance"]["journal_segments"] == 2
+    assert by_id["sess-rot-ok"]["provenance"]["journal_chain_complete"] is True
+    assert by_id["sess-rot-ok"]["provenance"]["journal_rotated"] is True
+    assert by_id["sess-rot-ok"]["provenance"]["source_layout"] == "flat"
+    assert by_id["sess-rot-ok"]["provenance"]["venue_kind"] == "unknown"
+
+    assert by_id["sess-marked"]["provenance"]["venue_kind"] == "machine"
+
+    rot_broken = by_id["sess-rot-broken"]["provenance"]
+    assert rot_broken["journal_chain_complete"] is False
+    assert rot_broken["journal_rotated"] is True
+    assert rot_broken["missing_journal_predecessor"] == "events.1.jsonl"
+
+    rot_cycle = by_id["sess-rot-cycle"]["provenance"]
+    assert rot_cycle["journal_chain_complete"] is False
+    assert rot_cycle["invalid_journal_predecessor"] == "events.1.jsonl"
+    assert rot_cycle["missing_journal_predecessor"] is None
+
+    assert by_id["sess-tar"]["provenance"]["storage_kind"] == "archive"
+    assert by_id["sess-tar"]["provenance"]["archive_codec"] == "targz"
+    assert by_id["sess-tar"]["provenance"]["schema_era"] == "assistant-usage"
+
+    assert by_id["sess-zip"]["provenance"]["storage_kind"] == "archive"
+    assert by_id["sess-zip"]["provenance"]["archive_codec"] == "zip"
+    assert by_id["sess-zip"]["provenance"]["schema_era"] == "usage-record"
+
+    assert by_id["sess-cs"]["provenance"]["source_layout"] == "codespace"
+    assert by_id["sess-cs"]["provenance"]["venue_kind"] == "codespace"
+
+    assert by_id["sess-ctr"]["provenance"]["source_layout"] == "container"
+    assert by_id["sess-ctr"]["provenance"]["venue_kind"] == "container"
+
+    # Inject one legacy index row without provenance to verify unknown_journal_status reporting
+    legacy_row = dict(by_id["sess-marked"])
+    legacy_row["session_id"] = "sess-legacy-row"
+    legacy_row.pop("provenance", None)
+    idx["sessions"].append(legacy_row)
+    idx_path.write_text(json.dumps(idx), encoding="utf-8")
+
+    report = build_report(out_dir)
+    cov = report["coverage"]
+    assert cov["by_storage_kind"] == {"archive": 2, "live": 6, "unknown": 1}
+    assert cov["by_archive_codec"] == {"targz": 1, "zip": 1}
+    assert cov["rotated_sessions"] == 3  # ok + broken + cycle all declared rotation
+    assert cov["broken_journal_chains"] == 2  # missing + cycle
+    assert cov["unknown_journal_status"] == 1
+
+    md = render_markdown_report(report)
+    assert "## Corpus Coverage & Provenance" in md
+    assert "Broken journal chains:** 2" in md
+    assert "Unknown journal status:** 1" in md
+
+
+def test_wrapped_archives_readable_by_analytics(tmp_path: Path) -> None:
+    arc_dir = tmp_path / "archived"
+    ev_zip = "\n".join(json.dumps(e) for e in _sample_events("sess-wrap-z")).encode() + b"\n"
+    ws_zip = b"id: sess-wrap-z\nrepository: acme/wrapped-repo\nbranch: feat/wrap\n"
+    org_zip = json.dumps({"machine": "wrapped-host"}).encode()
+    zip_path = arc_dir / "sess-wrap-z.zip"
+    _make_wrapped_zip(
+        zip_path,
+        "sess-wrap-z",
+        {"events.jsonl": ev_zip, "workspace.yaml": ws_zip, "origin.json": org_zip},
+    )
+
+    ev_tar = "\n".join(json.dumps(e) for e in _sample_events("sess-wrap-t")).encode() + b"\n"
+    ws_tar = b"id: sess-wrap-t\nrepository: acme/wrapped-tar\n"
+    tar_path = arc_dir / "sess-wrap-t.tar.gz"
+    _make_wrapped_targz(
+        tar_path, "sess-wrap-t", {"events.jsonl": ev_tar, "workspace.yaml": ws_tar}
+    )
+
+    doc_z = analyze_session(zip_path)
+    doc_t = analyze_session(tar_path)
+    assert doc_z["usage"]["totals"]["calls"] == 1
+    assert doc_z["usage"]["totals"]["total_tokens"] == 4500
+    assert doc_z["repository"] == "acme/wrapped-repo"
+    assert doc_z["machine"] == "wrapped-host"
+    assert doc_z["branch"] == "feat/wrap"
+    assert doc_z["provenance"]["journal_segments"] == 1
+    assert doc_t["usage"]["totals"]["calls"] == 1
+    assert doc_t["repository"] == "acme/wrapped-tar"
+
+
+def test_since_cutoff_pruning_and_malformed_journal_link_redaction(tmp_path: Path) -> None:
+    ss = tmp_path / "session-state"
+
+    # 1. Existing old rotated segment pruned by --since must be unknown, NOT broken
+    pruned_dir = ss / "sess-pruned"
+    pruned_dir.mkdir(parents=True)
+    _write_jsonl(pruned_dir / "events.1.jsonl", [_sample_events("sess-pruned")[0]])
+    _set_tree_age(pruned_dir / "events.1.jsonl", age_hours=24 * 30)
+    _write_jsonl(
+        pruned_dir / "events.jsonl",
+        [
+            {"type": "session.journal_link", "data": {"previousFile": "events.1.jsonl"}},
+            *_sample_events("sess-pruned")[2:],
+        ],
+    )
+    doc_pruned = analyze_session(pruned_dir, since_cutoff_epoch=time.time() - 3600)
+    assert doc_pruned["provenance"]["journal_cutoff_pruned"] is True
+    assert doc_pruned["provenance"]["journal_chain_complete"] is None
+    assert doc_pruned["provenance"]["missing_journal_predecessor"] is None
+
+    # 2. Malformed previousFile must emit fixed content-free diagnostic (no raw secret leak)
+    bad_dir = ss / "sess-badlink"
+    bad_dir.mkdir(parents=True)
+    _write_jsonl(
+        bad_dir / "events.jsonl",
+        [
+            {
+                "type": "session.journal_link",
+                "data": {"previousFile": "/private/secret/path/leak.jsonl"},
+            },
+            *_sample_events("sess-badlink")[2:],
+        ],
+    )
+    doc_bad = analyze_session(bad_dir)
+    assert doc_bad["provenance"]["journal_chain_complete"] is False
+    assert doc_bad["provenance"]["invalid_journal_predecessor"] == "invalid-journal-link"
+    assert "secret" not in json.dumps(doc_bad)
+
+
+def test_audit_corpus_classifies_all_anomalies_read_only(tmp_path: Path) -> None:
+    corpus = tmp_path / "corpus"
+    host = corpus / "host-a"
+    ss = host / "session-state"
+    arc = host / "archived"
+
+    # 1. Identical settled overlap (live + tar.gz)
+    s_same = _make_live_session(ss, "sess-same", _sample_events("sess-same"), age_hours=72)
+    sessions.archive_session(s_same, arc, codec="targz")
+    _set_tree_age(s_same, age_hours=72)
+    _set_tree_age(arc / "sess-same.tar.gz", age_hours=72)
+    _set_tree_age(arc / "sess-same.workspace.yaml", age_hours=72)
+
+    # 2. Identical overlap with fresh archive (must NOT be marked settled!)
+    s_fresh_arc = _make_live_session(
+        ss, "sess-fresh-arc", _sample_events("sess-fresh-arc"), age_hours=72
+    )
+    sessions.archive_session(s_fresh_arc, arc, codec="targz")
+    _set_tree_age(s_fresh_arc, age_hours=72)
+    _set_tree_age(arc / "sess-fresh-arc.tar.gz", age_hours=0.1)
+
+    # 3. Divergent overlap (live has extra turn)
+    s_div = _make_live_session(ss, "sess-div", _sample_events("sess-div"), age_hours=72)
+    sessions.archive_session(s_div, arc, codec="targz")
+    with (s_div / "events.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps({
+                "type": "user.message",
+                "timestamp": "2026-12-16T00:00:00Z",
+                "data": {"content": "more"},
+            })
+            + "\n"
+        )
+    _set_tree_age(s_div, age_hours=72)
+
+    # 4. Missing archive sidecars (valid single canonical archive, settled)
+    stage = tmp_path / "_stage"
+    s_sc = _make_live_session(
+        stage, "sess-missing-sc", _sample_events("sess-missing-sc"), origin={"machine": "host-a"}
+    )
+    sessions.archive_session(s_sc, arc, codec="targz")
+    _set_tree_age(arc / "sess-missing-sc.tar.gz", age_hours=72)
+    (arc / "sess-missing-sc.workspace.yaml").unlink()
+    (arc / "sess-missing-sc.origin.json").unlink()
+
+    # 5. Divergent same-ID archive pair (.tar.gz != .zip) -> blocks sidecar repair & retirement
+    s_pair1 = _make_live_session(
+        ss, "sess-disagree", _sample_events("sess-disagree"), age_hours=72
+    )
+    sessions.archive_session(s_pair1, arc, codec="targz")
+    s_pair2 = _make_live_session(
+        stage,
+        "sess-disagree",
+        _sample_events("sess-disagree", legacy_assistant_usage=True),
+        age_hours=72,
+    )
+    sessions.get_codec("zip").archive_dir(s_pair2, arc / "sess-disagree.zip")
+    (arc / "sess-disagree.workspace.yaml").unlink()
+    _set_tree_age(s_pair1, age_hours=72)
+
+    # 6. Stale adjacent sidecar disagrees with archive -> divergent overlap
+    s_stale_sc = _make_live_session(
+        ss, "sess-stale-sc", _sample_events("sess-stale-sc"), age_hours=72
+    )
+    sessions.archive_session(s_stale_sc, arc, codec="targz")
+    (arc / "sess-stale-sc.workspace.yaml").write_text("id: stale-override\n", encoding="utf-8")
+    _set_tree_age(s_stale_sc, age_hours=72)
+
+    # 7. Orphan sidecars (selector + evidence)
+    for fname, body in (
+        ("sess-gone.workspace.yaml", "id: sess-gone\n"),
+        ("sess-gone.usage-evidence.json", '{"records": []}'),
+        ("sess-gone.review-annotations.json", "[]"),
+    ):
+        p = arc / fname
+        p.write_text(body, encoding="utf-8")
+        _set_tree_age(p, age_hours=72)
+
+    # 8. Wrapped legacy .zip and .tar.gz archives (settled)
+    ev_zip = "\n".join(json.dumps(e) for e in _sample_events("sess-wrap-zip")).encode() + b"\n"
+    _make_wrapped_zip(
+        arc / "sess-wrap-zip.zip",
+        "sess-wrap-zip",
+        {"events.jsonl": ev_zip, "workspace.yaml": b"id: sess-wrap-zip\n"},
+    )
+    ev_tar = "\n".join(json.dumps(e) for e in _sample_events("sess-wrap-tar")).encode() + b"\n"
+    _make_wrapped_targz(
+        arc / "sess-wrap-tar.tar.gz",
+        "sess-wrap-tar",
+        {"events.jsonl": ev_tar, "workspace.yaml": b"id: sess-wrap-tar\n"},
+    )
+
+    # 9. Housekeeping dir, evidence-only dir, stub dir, replacement dir, legacy codespace
+    hk = ss / ".agent-worktrees-locks"
+    hk.mkdir(parents=True)
+    (hk / "abc.lock").write_text("", encoding="utf-8")
+    ev_only = ss / "sess-ev-only"
+    ev_only.mkdir(parents=True)
+    (ev_only / "usage-evidence.json").write_text('{"records": []}', encoding="utf-8")
+    (ss / ".stg-remnant").mkdir(parents=True)
+    (host / ".session-sync-replacement").mkdir(parents=True)
+    (corpus / ".codespaces" / "old-cs" / "session-state").mkdir(parents=True)
+
+    audit = audit_corpus(corpus, writers_quiesced=True)
+    assert audit["schema"] == CORPUS_AUDIT_SCHEMA
+    assert audit["errors"] == []
+    counts = audit["finding_counts"]
+    assert counts["live_archive_overlap_identical"] == 2
+    assert counts["live_archive_overlap_divergent"] == 3  # div + disagree + stale-sc
+    assert counts["missing_archive_sidecar"] == 1  # only sess-missing-sc, NOT sess-disagree
+    assert counts["orphan_archive_sidecar"] == 1
+    assert counts["orphan_evidence_sidecar"] == 2
+    assert counts["wrapped_archive"] == 2
+    assert counts["housekeeping_dir_in_session_state"] == 1
+    assert counts["evidence_only_session"] == 1
+    assert counts["empty_or_stub_dir"] == 1
+    assert counts["leftover_replacement_dir"] == 1
+    assert counts["legacy_codespace_namespace"] == 1
+
+    by_sid = {
+        (f["kind"], f["session_id"]): f for f in audit["findings"] if f.get("session_id")
+    }
+    assert by_sid[("live_archive_overlap_identical", "sess-same")]["settled"] is True
+    assert by_sid[("live_archive_overlap_identical", "sess-fresh-arc")]["settled"] is False
+    assert (
+        by_sid[("live_archive_overlap_identical", "sess-fresh-arc")]["settle_reason"]
+        == "recently_modified_archive"
+    )
+    # Audit never mutates anything on disk
+    assert s_same.exists()
+    assert not (arc / "sess-missing-sc.workspace.yaml").exists()
+
+
+def test_cli_corpus_audit_bad_args_and_corrupt_archive(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    corpus = tmp_path / "corpus"
+    stage = tmp_path / "_stage"
+    arc = corpus / "host-cli" / "archived"
+    s_ok = _make_live_session(stage, "sess-cli-ok", _sample_events("sess-cli-ok"))
+    sessions.archive_session(s_ok, arc, codec="targz")
+    _set_tree_age(arc / "sess-cli-ok.tar.gz", age_hours=72)
+    (arc / "sess-cli-ok.workspace.yaml").unlink()
+
+    assert cli_main(["corpus", "audit", "--root", str(corpus), "--min-settle-hours", "nan"]) == 2
+    capsys.readouterr()
+
+    rc = cli_main(["corpus", "audit", "--root", str(corpus)])
+    assert rc == 0
+    audit_out = json.loads(capsys.readouterr().out)
+    assert audit_out["finding_counts"]["missing_archive_sidecar"] == 1
+
+    # Corrupt archive propagates to errors and exits 1 while still auditing healthy sessions
+    (arc / "sess-corrupt.zip").write_bytes(b"not-a-zip")
+    rc_corrupt = cli_main(["corpus", "audit", "--root", str(corpus)])
+    assert rc_corrupt == 1
+    corrupt_out = json.loads(capsys.readouterr().out)
+    assert corrupt_out["finding_counts"]["archive_read_error"] == 1
+    assert corrupt_out["errors"]
+
+
+def test_rotated_wrapped_archives_mixed_daily_discovery_and_source_filter(
+    tmp_path: Path,
+) -> None:
+    corpus = tmp_path / "corpus"
+    arc = corpus / "host-good" / "archived"
+    arc.mkdir(parents=True)
+
+    evs = _sample_events("sess-wrap-rot")
+    seg1 = "\n".join(json.dumps(e) for e in evs[:2]).encode() + b"\n"
+    head = (
+        "\n".join(
+            json.dumps(e)
+            for e in [
+                {"type": "session.journal_link", "data": {"previousFile": "events.1.jsonl"}},
+                *evs[2:],
+            ]
+        ).encode()
+        + b"\n"
+    )
+    _make_wrapped_zip(
+        arc / "sess-wrap-rot.zip",
+        "sess-wrap-rot",
+        {"events.1.jsonl": seg1, "events.jsonl": head, "workspace.yaml": b"id: sess-wrap-rot\n"},
+    )
+    doc = analyze_session(arc / "sess-wrap-rot.zip")
+    assert doc["usage"]["totals"]["calls"] == 1
+    assert doc["provenance"]["journal_segments"] == 2
+    assert doc["provenance"]["journal_chain_complete"] is True
+
+    _make_wrapped_targz(
+        arc / "sess-wrap-brk.tar.gz",
+        "sess-wrap-brk",
+        {"events.jsonl": head, "workspace.yaml": b"id: sess-wrap-brk\n"},
+    )
+    stage = tmp_path / "_stage"
+    s_mix = _make_live_session(stage, "sess-mix", _sample_events("sess-mix"))
+    sessions.archive_session(s_mix, arc, codec="targz")
+    mix_files = {p.name: p.read_bytes() for p in s_mix.iterdir() if p.is_file()}
+    _make_wrapped_zip(arc / "sess-mix.zip", "sess-mix", mix_files)
+
+    # Unrelated broken sibling host with invalid .archive-source.json
+    bad_host = corpus / "host-bad"
+    bad_host.mkdir()
+    (bad_host / ".archive-source.json").write_text("{not-json", encoding="utf-8")
+
+    scoped = audit_corpus(corpus, source_filter="host-good", writers_quiesced=True)
+    assert scoped["errors"] == []
+    assert scoped["finding_counts"]["broken_journal_chain"] == 1
+    assert scoped["finding_counts"]["same_store_format_overlap_identical"] == 1
+
+    out_dir = tmp_path / "analytics"
+    daily = compile_daily_analytics(out_dir=out_dir, corpus_root=corpus, machine="host-good")
+    assert daily["errors"] == []
+    assert daily["sessions_included"] == 3
+
+
+def test_nested_metadata_precedence_and_duplicate_tar_rejection(tmp_path: Path) -> None:
+    stage = tmp_path / "_stage_nest"
+    s_nest = _make_live_session(
+        stage,
+        "sess-nest",
+        _sample_events("sess-nest"),
+        extra_files={"files/workspace.yaml": "repository: evil/nested-attachment\n"},
+    )
+    (s_nest / "workspace.yaml").write_text(
+        "id: sess-nest\nrepository: real/embedded\n", encoding="utf-8"
+    )
+    arc_nest = tmp_path / "arc_nest"
+    sessions.archive_session(s_nest, arc_nest, codec="targz")
+    # Present empty sidecar must win over embedded workspace.yaml
+    (arc_nest / "sess-nest.workspace.yaml").write_text("", encoding="utf-8")
+    doc_empty_sc = analyze_session(arc_nest / "sess-nest.tar.gz")
+    assert doc_empty_sc["repository"] is None
+
+    # Canonical archive lacking root workspace.yaml must ignore nested attachments
+    tar_only_nested = arc_nest / "sess-only-nested.tar.gz"
+    ev_bytes = (
+        "\n".join(json.dumps(e) for e in _sample_events("sess-only-nested")).encode() + b"\n"
+    )
+    with tarfile.open(tar_only_nested, "w:gz") as tf:
+        for mname, data in (
+            ("events.jsonl", ev_bytes),
+            ("files/workspace.yaml", b"repository: evil/nested-attachment\n"),
+            ("sess-only-nested/workspace.yaml", b"repository: evil/id-subdir\n"),
+        ):
+            info = tarfile.TarInfo(name=mname)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    doc_nested = analyze_session(tar_only_nested)
+    assert doc_nested["repository"] is None
+
+    # Rotated TAR with duplicate events.1.jsonl entry MUST be rejected by strict staging
+    dup_tar = arc_nest / "sess-dup-rot.tar.gz"
+    head_rot = (
+        json.dumps({"type": "session.journal_link", "data": {"previousFile": "events.1.jsonl"}})
+        + "\n"
+        + ev_bytes.decode()
+    ).encode()
+    with tarfile.open(dup_tar, "w:gz") as tf:
+        for mname, data in (
+            ("events.jsonl", head_rot),
+            ("events.1.jsonl", b'{"type":"user.message","data":{"content":"a"}}\n'),
+            ("events.1.jsonl", b'{"type":"user.message","data":{"content":"b"}}\n'),
+        ):
+            info = tarfile.TarInfo(name=mname)
+            info.size = len(data)
+            tf.addfile(info, io.BytesIO(data))
+    with pytest.raises(ValueError, match="duplicate"):
+        analyze_session(dup_tar)
+
+
+def test_single_scan_tar_dir_header_single_open_zip_and_pair_cache_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Wrapped TAR with explicit <id> directory header + both sidecars -> 1 full pass!
+    arc_dir = tmp_path / "arc_wrap_ue"
+    ev_bare = (
+        json.dumps({"type": "session.start", "timestamp": "2026-12-12T10:00:00Z", "data": {}})
+        + "\n"
+    ).encode()
+    ue_bytes = json.dumps({
+        "records": [
+            {
+                "source": "session-store",
+                "values": {
+                    "model": "model-alpha",
+                    "input_tokens": 1200,
+                    "output_tokens": 300,
+                    "created_at": "2026-12-12T10:00:05Z",
+                },
+            }
+        ]
+    }).encode()
+    tar_p = arc_dir / "sess-wrap-dir.tar.gz"
+    _make_wrapped_targz(
+        tar_p,
+        "sess-wrap-dir",
+        {"events.jsonl": ev_bare, "usage-evidence.json": ue_bytes},
+        include_dir_header=True,
+    )
+    (arc_dir / "sess-wrap-dir.workspace.yaml").write_text("id: sess-wrap-dir\n", encoding="utf-8")
+    (arc_dir / "sess-wrap-dir.origin.json").write_text('{"machine": "host-u"}', encoding="utf-8")
+
+    targz_codec = sessions.get_codec("targz")
+    full_tar_passes = 0
+    orig_stage = targz_codec.stage_members_bounded
+    orig_open = targz_codec.open_member
+
+    def _counting_stage(*args: Any, **kwargs: Any) -> Any:
+        nonlocal full_tar_passes
+        full_tar_passes += 1
+        return orig_stage(*args, **kwargs)
+
+    @contextmanager
+    def _counting_open(*args: Any, **kwargs: Any) -> Iterator[Any]:
+        nonlocal full_tar_passes
+        full_tar_passes += 1
+        with orig_open(*args, **kwargs) as fh:
+            yield fh
+
+    monkeypatch.setattr(targz_codec, "stage_members_bounded", _counting_stage)
+    monkeypatch.setattr(targz_codec, "open_member", _counting_open)
+    doc = analyze_session(tar_p)
+    assert full_tar_passes == 1
+    assert doc["accounting_source"] == "usage-evidence"
+    assert doc["usage"]["totals"]["total_tokens"] == 1500
+
+    # 2. Canonical ZIP with both sidecars -> EXACTLY 1 central-directory scan!
+    stage_z = tmp_path / "_stage_z"
+    s_cz = _make_live_session(
+        stage_z, "sess-canon-zip", _sample_events("sess-canon-zip"), origin={"machine": "host-z"}
+    )
+    arc_z = tmp_path / "arc_z"
+    sessions.archive_session(s_cz, arc_z, codec="zip")
+    zip_cd_scans = 0
+    orig_zip_members = session_codecs._zip_members
+
+    def _counting_zip_members(*args: Any, **kwargs: Any) -> Any:
+        nonlocal zip_cd_scans
+        zip_cd_scans += 1
+        return orig_zip_members(*args, **kwargs)
+
+    monkeypatch.setattr(analytics_io, "_zip_members", _counting_zip_members)
+    monkeypatch.setattr(session_codecs, "_zip_members", _counting_zip_members)
+    doc_cz = analyze_session(arc_z / "sess-canon-zip.zip")
+    assert zip_cd_scans == 1
+    assert doc_cz["usage"]["totals"]["total_tokens"] == 4500
+
+    # 3. Pair cache hit skips digest scans, and atomic same-size/same-mtime replacement
+    #    of the non-selected archive invalidates the pair cache and detects divergence!
+    corpus = tmp_path / "corpus_pair"
+    c_arc = corpus / "host-p" / "archived"
+    stage = tmp_path / "_stage_p"
+    s_p = _make_live_session(stage, "sess-pair-cache", _sample_events("sess-pair-cache"))
+    sessions.archive_session(s_p, c_arc, codec="targz")
+    _make_wrapped_zip(
+        c_arc / "sess-pair-cache.zip",
+        "sess-pair-cache",
+        {p.name: p.read_bytes() for p in s_p.iterdir() if p.is_file()},
+    )
+    out_dir = tmp_path / "analytics_pair"
+    first = compile_daily_analytics(out_dir=out_dir, corpus_root=corpus, machine="host-p")
+    assert first["errors"] == []
+    assert first["sessions_included"] == 1
+
+    digest_calls = 0
+    zip_codec = sessions.get_codec("zip")
+    orig_zip_digests = zip_codec.member_digests
+    orig_tar_digests = targz_codec.member_digests
+
+    def _count_zip(*args: Any, **kwargs: Any) -> Any:
+        nonlocal digest_calls
+        digest_calls += 1
+        return orig_zip_digests(*args, **kwargs)
+
+    def _count_tar(*args: Any, **kwargs: Any) -> Any:
+        nonlocal digest_calls
+        digest_calls += 1
+        return orig_tar_digests(*args, **kwargs)
+
+    monkeypatch.setattr(zip_codec, "member_digests", _count_zip)
+    monkeypatch.setattr(targz_codec, "member_digests", _count_tar)
+    second = compile_daily_analytics(out_dir=out_dir, corpus_root=corpus, machine="host-p")
+    assert second["errors"] == []
+    assert second["cache_hits"] == 1
+    assert digest_calls == 0
+
+    # Atomically replace the non-selected .zip with a divergent .zip having identical
+    # size and mtime (new inode via os.replace -> pair stamp MUST change!)
+    orig_zip_path = c_arc / "sess-pair-cache.zip"
+    orig_stat = orig_zip_path.stat()
+    div_files = {p.name: p.read_bytes() for p in s_p.iterdir() if p.is_file()}
+    div_files["events.jsonl"] = div_files["events.jsonl"].replace(b'"hi"', b'"zz"')
+    repl_zip = c_arc / ".replacement.tmp"
+    with zipfile.ZipFile(repl_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+        for rel, data in div_files.items():
+            zf.writestr(f"sess-pair-cache/{rel}", data)
+    # Match exact byte size using ZIP archive comment padding (if smaller) or stored/deflated
+    if repl_zip.stat().st_size != orig_stat.st_size:
+        with zipfile.ZipFile(repl_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for rel, data in div_files.items():
+                zf.writestr(f"sess-pair-cache/{rel}", data)
+            diff = orig_stat.st_size - repl_zip.stat().st_size
+            if diff > 0:
+                zf.comment = b"x" * diff
+    os.utime(repl_zip, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+    os.replace(repl_zip, orig_zip_path)
+    os.utime(orig_zip_path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+
+    third = compile_daily_analytics(out_dir=out_dir, corpus_root=corpus, machine="host-p")
+    assert digest_calls >= 2
+    assert any("divergent session archive representations" in err for err in third["errors"])
+
+    # 4. Oversized metadata sidecar (> 1 MiB) fails cleanly instead of unbounded read
+    (arc_dir / "sess-wrap-dir.workspace.yaml").write_bytes(b"a" * (1024 * 1024 + 16))
+    with pytest.raises(ValueError, match="byte budget"):
+        analyze_session(tar_p)
+
+
+def test_daily_analytics_rejects_nonregular_and_dangling_archive_entries(tmp_path: Path) -> None:
+    corpus = tmp_path / "corpus"
+    arc = corpus / "host-bad-entry" / "archived"
+    arc.mkdir(parents=True)
+    # Non-regular directory disguised as an archive filename -> MUST fail, never silently drop!
+    (arc / "sess-dir-as-zip.zip").mkdir()
+
+    out_dir = tmp_path / "analytics"
+    summary = compile_daily_analytics(
+        out_dir=out_dir, corpus_root=corpus, machine="host-bad-entry"
+    )
+    assert any("not regular" in err for err in summary["errors"])
+
+    # Dangling symlink in archived/ (when platform permits symlinks) -> MUST also fail closed
+    corpus2 = tmp_path / "corpus2"
+    arc2 = corpus2 / "host-dangling" / "archived"
+    arc2.mkdir(parents=True)
+    try:
+        (arc2 / "sess-dangling.zip").symlink_to(tmp_path / "does-not-exist.zip")
+    except OSError:
+        return
+    summary2 = compile_daily_analytics(
+        out_dir=tmp_path / "analytics2", corpus_root=corpus2, machine="host-dangling"
+    )
+    assert any("not regular" in err for err in summary2["errors"])
+
+
+def test_journal_prefix_probe_bounds_line_reads_and_reports_unknown(tmp_path: Path) -> None:
+    class _BoundedOnlyStream:
+        def __init__(self, text: str) -> None:
+            self._inner = io.StringIO(text)
+            self.readline_args: list[int] = []
+
+        def readline(self, size: int = -1) -> str:
+            self.readline_args.append(size)
+            assert size > 0, "unbounded readline() called during prefix inspection"
+            return self._inner.readline(size)
+
+        def __iter__(self) -> Iterator[str]:
+            raise AssertionError("unbounded line iteration called during prefix inspection")
+
+    # 1. Oversized first line -> bounded readline, unknown status, prefix_oversized True
+    huge_first = _BoundedOnlyStream("{" + ("a" * 500) + "}\n")
+
+    @contextmanager
+    def _open_first(name: str) -> Iterator[Any]:
+        yield huge_first if name == "events.jsonl" else None
+
+    st_first = inspect_journal_chain(_open_first, max_line_chars=64)
+    assert st_first.prefix_oversized is True
+    assert st_first.complete is None
+    assert huge_first.readline_args == [65]
+
+    # 2. Valid journal_link followed by oversized checkpoint/body line -> bounded & unknown
+    link_line = json.dumps(
+        {"type": "session.journal_link", "data": {"previousFile": "events.1.jsonl"}}
+    )
+    huge_second = _BoundedOnlyStream(link_line + "\n" + ("{" + "b" * 500 + "}\n"))
+    prev_seg = _BoundedOnlyStream('{"type":"session.start","data":{}}\n')
+
+    @contextmanager
+    def _open_second(name: str) -> Iterator[Any]:
+        if name == "events.jsonl":
+            yield huge_second
+        elif name == "events.1.jsonl":
+            yield prev_seg
+        else:
+            yield None
+
+    st_second = inspect_journal_chain(_open_second, max_line_chars=128)
+    assert st_second.declared_rotation is True
+    assert st_second.prefix_oversized is True
+    assert st_second.complete is None
+    assert st_second.segments == ("events.1.jsonl", "events.jsonl")
+    assert all(arg == 129 for arg in huge_second.readline_args)
+    assert all(arg == 129 for arg in prev_seg.readline_args)
+
+    # 3. Bounded TAR peek rejects oversized PAX extended header under MAX_TAR_METADATA_BYTES
+    tar_path = tmp_path / "oversized-pax.tar.gz"
+    with tarfile.open(tar_path, "w:gz", format=tarfile.PAX_FORMAT) as tf:
+        info = tarfile.TarInfo(name="sess-pax/events.jsonl")
+        info.pax_headers = {"comment": "x" * 2048}
+        data = b"{}\n"
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+    orig_meta_limit = session_codecs.MAX_TAR_METADATA_BYTES
+    try:
+        session_codecs.MAX_TAR_METADATA_BYTES = 512
+        with pytest.raises(ValueError, match="metadata byte budget"):
+            sessions.get_codec("targz").peek_first_member_name(tar_path)  # type: ignore[attr-defined]
+    finally:
+        session_codecs.MAX_TAR_METADATA_BYTES = orig_meta_limit

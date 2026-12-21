@@ -21,6 +21,7 @@ from typing import Protocol
 
 HEAD_SEGMENT = "events.jsonl"
 _MAX_SEGMENTS = 100_000
+_MAX_PREFIX_LINE_CHARS = 1024 * 1024  # 1 MiB cap for bounded journal prefix probes
 
 OpenSegment = Callable[[str], AbstractContextManager[Iterable[str] | None]]
 
@@ -35,6 +36,7 @@ class JournalChainStatus:
     limit_exceeded: bool = False
     declared_rotation: bool = False
     cutoff_pruned: bool = False
+    prefix_oversized: bool = False
 
     @property
     def segment_count(self) -> int:
@@ -42,13 +44,15 @@ class JournalChainStatus:
 
     @property
     def complete(self) -> bool | None:
-        if self.segment_count == 0 or self.cutoff_pruned:
+        if (
+            self.missing_predecessor is not None
+            or self.invalid_predecessor is not None
+            or self.limit_exceeded
+        ):
+            return False
+        if self.segment_count == 0 or self.cutoff_pruned or self.prefix_oversized:
             return None
-        return (
-            self.missing_predecessor is None
-            and self.invalid_predecessor is None
-            and not self.limit_exceeded
-        )
+        return True
 
 
 def segment_number(name: str) -> int | None:
@@ -271,28 +275,76 @@ def live_segment_opener(session_dir: Path) -> OpenSegment:
     return opener
 
 
+class _TextLines(Protocol):
+    def readline(self, size: int = -1, /) -> str: ...
+
+
+def _next_bounded_line(
+    stream: _TextLines | Iterator[str], max_chars: int
+) -> tuple[str | None, bool]:
+    """Read at most ``max_chars + 1`` characters from *stream* without unbounded allocation."""
+    readline = getattr(stream, "readline", None)
+    if callable(readline):
+        chunk = readline(max_chars + 1)
+        if not isinstance(chunk, str) or not chunk:
+            return None, False
+        if len(chunk) > max_chars:
+            return chunk, True
+        return chunk, False
+    line = next(stream, None)  # type: ignore[arg-type]
+    if line is None:
+        return None, False
+    if len(line) > max_chars:
+        return line, True
+    return line, False
+
+
+def _finish_line_for_replay(stream: _TextLines | Iterator[str], chunk: str) -> str:
+    """Reassemble a line that exceeded the prefix bound only when replaying history."""
+    if chunk.endswith("\n"):
+        return chunk
+    readline = getattr(stream, "readline", None)
+    if callable(readline):
+        rest = readline()
+        if isinstance(rest, str):
+            return chunk + rest
+    return chunk
+
+
 def _read_prefix_status(
-    lines: Iterator[str],
+    lines: Iterable[str],
     *,
     capture_pending: bool = False,
-) -> tuple[str | None, str | None, bool, int, list[str]]:
-    """Return ``(valid_prev, invalid_prev, declared_link, skip_count, pending)``.
+    max_line_chars: int = _MAX_PREFIX_LINE_CHARS,
+) -> tuple[str | None, str | None, bool, int, bool, list[str]]:
+    """Return ``(valid_prev, invalid_prev, declared_link, skip_count, oversized, pending)``.
 
+    Both the initial journal-link probe and subsequent checkpoint probe read at
+    most ``max_line_chars`` per line at the stream (matching :func:`history_start`).
     Leading blank lines are discarded without buffering so prefix probes run in
-    O(1) memory even on blank-padded segments.
+    bounded memory.
     """
+    stream: _TextLines | Iterator[str]
+    if callable(getattr(lines, "readline", None)):
+        stream = lines  # type: ignore[assignment]
+    else:
+        stream = iter(lines)
     count = 0
     first_raw = ""
     first = ""
-    for line in lines:
+    while True:
+        line, oversized = _next_bounded_line(stream, max_line_chars)
+        if line is None:
+            return None, None, False, 0, False, []
         count += 1
+        if oversized:
+            pending = [_finish_line_for_replay(stream, line)] if capture_pending else []
+            return None, None, False, 0, True, pending
         stripped = line.strip().strip("\0")
         if stripped:
             first_raw = line
             first = stripped
             break
-    if not first:
-        return None, None, False, 0, []
     pending_first = [first_raw] if capture_pending else []
     link = _json_object(first)
     if (
@@ -300,32 +352,45 @@ def _read_prefix_status(
         or link.get("type") != "session.journal_link"
         or link.get("checkpoint") is True
     ):
-        return None, None, False, 0, pending_first
+        return None, None, False, 0, False, pending_first
     data = link.get("data")
     previous = data.get("previousFile") if isinstance(data, dict) else None
     if not isinstance(previous, str) or segment_number(previous) is None:
         # Fixed content-free diagnostic: never copy raw/arbitrary previousFile values.
-        return None, "invalid-journal-link", True, 0, pending_first
+        return None, "invalid-journal-link", True, 0, False, pending_first
     skip = count
-    for line in lines:
+    while True:
+        line, oversized = _next_bounded_line(stream, max_line_chars)
+        if line is None:
+            return previous, None, True, skip, False, []
+        if oversized:
+            pending = [_finish_line_for_replay(stream, line)] if capture_pending else []
+            return previous, None, True, skip, True, pending
         event = _json_object(line.strip())
         if event is None or event.get("checkpoint") is not True:
-            return previous, None, True, skip, ([line] if capture_pending else [])
+            return previous, None, True, skip, False, ([line] if capture_pending else [])
         skip += 1
-    return previous, None, True, skip, []
 
 
-def inspect_journal_chain(open_segment: OpenSegment) -> JournalChainStatus:
+def inspect_journal_chain(
+    open_segment: OpenSegment,
+    *,
+    max_line_chars: int = _MAX_PREFIX_LINE_CHARS,
+) -> JournalChainStatus:
     """Inspect a session's journal chain and detect missing, cyclic, or invalid links.
 
-    Reads only the link-and-checkpoint prefix of each segment in the chain
-    (oldest-first order in ``segments``). When ``events.jsonl`` is absent,
-    returns an empty status with ``complete=True``.
+    Reads only the bounded link-and-checkpoint prefix of each segment in the
+    chain (oldest-first order in ``segments``). When ``events.jsonl`` is absent,
+    returns an empty status with ``complete=None``. An oversized prefix line is
+    reported as unknown (``prefix_oversized=True``, ``complete=None``) without
+    allocating unbounded line memory.
     """
     with open_segment(HEAD_SEGMENT) as head:
         if head is None:
             return JournalChainStatus(segments=())
-        previous, invalid_prev, declared, _, _ = _read_prefix_status(iter(head))
+        previous, invalid_prev, declared, _, prefix_oversized, _ = _read_prefix_status(
+            head, max_line_chars=max_line_chars
+        )
 
     predecessors: list[str] = []
     missing: str | None = None
@@ -344,7 +409,11 @@ def inspect_journal_chain(open_segment: OpenSegment) -> JournalChainStatus:
             if lines is None:
                 missing = previous
                 break
-            next_prev, next_invalid, _, _, _ = _read_prefix_status(iter(lines))
+            next_prev, next_invalid, _, _, seg_oversized, _ = _read_prefix_status(
+                lines, max_line_chars=max_line_chars
+            )
+            if seg_oversized:
+                prefix_oversized = True
         predecessors.append(previous)
         current = number
         if next_invalid is not None:
@@ -359,6 +428,7 @@ def inspect_journal_chain(open_segment: OpenSegment) -> JournalChainStatus:
         invalid_predecessor=invalid,
         limit_exceeded=limit_exceeded,
         declared_rotation=declared,
+        prefix_oversized=prefix_oversized,
     )
 
 
@@ -367,6 +437,7 @@ def iter_history_lines_with_status(
     status_sink: list[JournalChainStatus],
     *,
     is_cutoff_pruned: Callable[[str], bool] | None = None,
+    max_line_chars: int = _MAX_PREFIX_LINE_CHARS,
 ) -> Generator[str, None, None]:
     """Yield original history lines and append one :class:`JournalChainStatus` to *status_sink*.
 
@@ -381,9 +452,9 @@ def iter_history_lines_with_status(
         if head is None:
             status_sink.append(JournalChainStatus(segments=()))
             return
-        head_lines = iter(head)
-        previous, invalid_prev, declared, _, pending = _read_prefix_status(
-            head_lines, capture_pending=True
+        head_lines = head if hasattr(head, "readline") else iter(head)
+        previous, invalid_prev, declared, _, prefix_oversized, pending = _read_prefix_status(
+            head_lines, capture_pending=True, max_line_chars=max_line_chars
         )
         plan: list[tuple[str, int]] = []
         missing: str | None = None
@@ -406,7 +477,11 @@ def iter_history_lines_with_status(
                     else:
                         missing = previous
                     break
-                next_prev, next_invalid, _, skip, _ = _read_prefix_status(iter(lines))
+                next_prev, next_invalid, _, skip, seg_oversized, _ = _read_prefix_status(
+                    lines, max_line_chars=max_line_chars
+                )
+                if seg_oversized:
+                    prefix_oversized = True
             plan.append((previous, skip))
             current = number
             if next_invalid is not None:
@@ -436,6 +511,7 @@ def iter_history_lines_with_status(
                     limit_exceeded=limit_exceeded,
                     declared_rotation=declared,
                     cutoff_pruned=cutoff_pruned,
+                    prefix_oversized=prefix_oversized,
                 )
             )
 

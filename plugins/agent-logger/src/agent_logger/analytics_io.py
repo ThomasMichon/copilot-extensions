@@ -6,8 +6,9 @@ import io
 import json
 import shutil
 import tempfile
+import zipfile
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +18,7 @@ from agent_logger import sessions
 from agent_logger.journal_chain import (
     HEAD_SEGMENT,
     JournalChainStatus,
+    OpenSegment,
     _read_prefix_status,
     inspect_journal_chain,
     is_plain_segment,
@@ -24,7 +26,13 @@ from agent_logger.journal_chain import (
     live_segment_opener,
     segment_number,
 )
-from agent_logger.session_codecs import MAX_ARCHIVE_BYTES
+from agent_logger.session_codecs import (
+    MAX_ARCHIVE_BYTES,
+    TarGzCodec,
+    _ExactSizeReader,
+    _open_zip,
+    _zip_members,
+)
 
 _SCHEMA_ERA_BY_SOURCE: dict[str, str] = {
     "transcript-usage-record": "usage-record",
@@ -221,6 +229,49 @@ def _stage_archive_selected(
     return resolved, chosen_subdir, staged_logical
 
 
+def _zip_read_member_bounded(
+    zf: zipfile.ZipFile,
+    members: dict[str, zipfile.ZipInfo],
+    name: str,
+    *,
+    max_bytes: int,
+) -> bytes | None:
+    info = members.get(name)
+    if info is None:
+        return None
+    if info.file_size > max_bytes:
+        raise ValueError(f"session ZIP member exceeds its requested byte limit: {name!r}")
+    with zf.open(info) as source:
+        data = source.read(info.file_size + 1)
+    if len(data) != info.file_size:
+        raise ValueError(f"truncated session ZIP member: {info.filename!r}")
+    return data
+
+
+def _zip_segment_opener(
+    zf: zipfile.ZipFile,
+    members: dict[str, zipfile.ZipInfo],
+    wrapper_prefix: str,
+) -> OpenSegment:
+    """Open journal segments directly from an already-validated ``ZipFile``."""
+
+    @contextmanager
+    def opener(name: str) -> Iterator[Iterable[str] | None]:
+        info = members.get(f"{wrapper_prefix}{name}")
+        if info is None:
+            yield None
+            return
+        with zf.open(info) as source:
+            reader = _ExactSizeReader(source, info.file_size, info.filename)
+            with io.BufferedReader(reader) as raw:
+                with io.TextIOWrapper(
+                    raw, encoding="utf-8", errors="replace", newline="\n"
+                ) as text:
+                    yield text
+
+    return opener
+
+
 def inspect_archive_journal_chain_bounded(
     archive: Path,
     *,
@@ -229,20 +280,30 @@ def inspect_archive_journal_chain_bounded(
 ) -> JournalChainStatus:
     """Inspect an archive's journal chain with bounded memory via strict codec staging."""
     codec = sessions.codec_for_archive(archive)
+    if codec.name == "zip":
+        with _open_zip(archive) as zf:
+            members = _zip_members(zf)
+            return inspect_journal_chain(_zip_segment_opener(zf, members, wrapper_prefix))
+
     head_member = f"{wrapper_prefix}{HEAD_SEGMENT}"
     with codec.open_member(archive, head_member) as raw:
         if raw is None:
             return JournalChainStatus(segments=())
         with io.TextIOWrapper(raw, encoding="utf-8", errors="replace", newline="\n") as text:
-            first_prev, first_invalid, declared, _, _ = _read_prefix_status(iter(text))
+            first_prev, first_invalid, declared, _, first_oversized, _ = _read_prefix_status(text)
     if first_invalid is not None:
         return JournalChainStatus(
             segments=(HEAD_SEGMENT,),
             invalid_predecessor=first_invalid,
             declared_rotation=True,
+            prefix_oversized=first_oversized,
         )
     if not declared or first_prev is None:
-        return JournalChainStatus(segments=(HEAD_SEGMENT,), declared_rotation=False)
+        return JournalChainStatus(
+            segments=(HEAD_SEGMENT,),
+            declared_rotation=False,
+            prefix_oversized=first_oversized,
+        )
 
     sid = session_id or sessions.archive_stem(archive) or archive.stem
     tmp_dir = Path(tempfile.mkdtemp(prefix="agentlog-jchain-"))
@@ -344,11 +405,14 @@ class PreparedAnalyticsSession:
     _lines_factory: Any
     _usage_evidence_path: Path | None
     _ref: sessions.SessionRef
+    _usage_evidence_loader: Callable[[], list[dict[str, Any]]] | None = None
 
     def iter_lines(self) -> Iterator[str]:
         return self._lines_factory()  # type: ignore[no-any-return]
 
     def read_usage_evidence(self) -> list[dict[str, Any]]:
+        if self._usage_evidence_loader is not None:
+            return self._usage_evidence_loader()
         if self._usage_evidence_path is not None:
             if self._usage_evidence_path.is_file():
                 return _parse_usage_evidence_bytes(
@@ -362,30 +426,21 @@ class PreparedAnalyticsSession:
         return read_usage_evidence_fallback(self._ref, wrapper_prefix=self.wrapper_prefix)
 
 
-def _archive_looks_wrapped_fast(archive: Path, session_id: str) -> bool:
-    """Peek ONLY the first TAR header or ZIP directory to detect a ``<id>/`` wrapper.
+def _tar_looks_wrapped_fast(archive: Path, session_id: str) -> bool:
+    """Peek only the first non-root TAR header under the codec's byte/header budgets.
 
-    Avoids decompressing a wrapped ``.tar.gz`` twice when both metadata sidecars
-    are present (stopping after the first 512-byte TAR header instead of walking
-    to EOF looking for a root ``events.jsonl``).
+    Recognizes both explicit ``<id>`` / ``<id>/`` directory headers and
+    ``<id>/<member>`` file headers so wrapped ``.tar.gz`` archives with both
+    metadata sidecars go directly to single-pass bounded staging.
     """
-    import tarfile
-
     codec = sessions.codec_for_archive(archive)
-    prefix = f"{session_id}/"
-    if codec.name == "targz":
-        try:
-            with tarfile.open(archive, "r|gz") as tf:
-                first = tf.next()
-                return first is not None and first.name.lstrip("./").startswith(prefix)
-        except (OSError, tarfile.TarError):
-            return False
-    if codec.name == "zip":
-        try:
-            return bool(detect_archive_wrapper_prefix(codec.list_members(archive), session_id))
-        except (OSError, ValueError):
-            return False
-    return False
+    if not isinstance(codec, TarGzCodec):
+        return False
+    first_name = codec.peek_first_member_name(archive)
+    if first_name is None:
+        return False
+    cleaned = first_name.replace("\\", "/").lstrip("./").rstrip("/")
+    return cleaned == session_id or cleaned.startswith(f"{session_id}/")
 
 
 @contextmanager
@@ -398,11 +453,12 @@ def open_analytics_session(
 
     Scan counts:
     - Live session: 0 archive scans (direct file streaming).
-    - Canonical archive with both sidecars (non-rotated): 1 lazy stream pass.
-    - Canonical archive missing either sidecar, or any wrapped archive: 1 strict
-      bounded pass staging journals and missing metadata simultaneously (layout
-      resolved from the validated archive member list, never nested files, and
-      present sidecars are never overridden even when empty).
+    - ZIP archive (canonical or wrapped, with or without sidecars, rotated or not):
+      1 central-directory scan and 1 open handle, zero temp staging.
+    - Canonical ``.tar.gz`` with both sidecars (non-rotated): 1 bounded header
+      peek + 1 lazy stream pass.
+    - Canonical ``.tar.gz`` missing either sidecar, or any wrapped ``.tar.gz``:
+      1 strict bounded pass staging journals and missing metadata simultaneously.
     """
     chain_sink: list[JournalChainStatus] = []
     workspace, has_ws, origin, has_org = _read_sidecars_presence(ref)
@@ -424,8 +480,68 @@ def open_analytics_session(
         )
         return
 
-    # Fast path when both sidecars exist AND archive is not wrapped: stream canonical head.
-    if has_ws and has_org and not _archive_looks_wrapped_fast(ref.path, ref.id):
+    codec = sessions.codec_for_archive(ref.path)
+    if codec.name == "zip":
+        with _open_zip(ref.path) as zf:
+            members = _zip_members(zf)
+            resolved_wrap = detect_archive_wrapper_prefix(members.keys(), ref.id)
+            if not has_ws:
+                ws_raw = _zip_read_member_bounded(
+                    zf,
+                    members,
+                    f"{resolved_wrap}workspace.yaml",
+                    max_bytes=_MAX_META_SIDECAR_BYTES,
+                )
+                if ws_raw is not None:
+                    workspace = sessions.parse_workspace_text(
+                        ws_raw.decode("utf-8", errors="replace")
+                    )
+            if not has_org:
+                org_raw = _zip_read_member_bounded(
+                    zf,
+                    members,
+                    f"{resolved_wrap}origin.json",
+                    max_bytes=_MAX_META_SIDECAR_BYTES,
+                )
+                if org_raw is not None:
+                    origin = _parse_origin_bytes(org_raw)
+
+            def _zip_lines() -> Iterator[str]:
+                yield from iter_history_lines_with_status(
+                    _zip_segment_opener(zf, members, resolved_wrap),
+                    chain_sink,
+                )
+
+            def _zip_usage_evidence() -> list[dict[str, Any]]:
+                ue_sidecar = ref._sidecar("usage-evidence.json")
+                if ue_sidecar is not None and ue_sidecar.is_file():
+                    return _parse_usage_evidence_bytes(
+                        _read_file_bounded(
+                            ue_sidecar, _MAX_USAGE_EVIDENCE_BYTES, "usage-evidence.json"
+                        )
+                    )
+                ue_raw = _zip_read_member_bounded(
+                    zf,
+                    members,
+                    f"{resolved_wrap}usage-evidence.json",
+                    max_bytes=_MAX_USAGE_EVIDENCE_BYTES,
+                )
+                return _parse_usage_evidence_bytes(ue_raw)
+
+            yield PreparedAnalyticsSession(
+                workspace=workspace,
+                origin=origin,
+                wrapper_prefix=resolved_wrap,
+                chain_status_sink=chain_sink,
+                _lines_factory=_zip_lines,
+                _usage_evidence_path=None,
+                _ref=ref,
+                _usage_evidence_loader=_zip_usage_evidence,
+            )
+            return
+
+    # Fast path when both sidecars exist AND TAR archive is not wrapped: stream canonical head.
+    if has_ws and has_org and not _tar_looks_wrapped_fast(ref.path, ref.id):
         wrap_sink: list[str] = []
 
         def _fast_archive_lines() -> Iterator[str]:
@@ -537,6 +653,22 @@ def iter_events_lines(
         return
 
     codec = sessions.codec_for_archive(ref.path)
+    if codec.name == "zip":
+        with _open_zip(ref.path) as zf:
+            members = _zip_members(zf)
+            resolved_wrap = (
+                known_wrapper_prefix
+                if known_wrapper_prefix is not None
+                else detect_archive_wrapper_prefix(members.keys(), ref.id)
+            )
+            if wrapper_prefix_sink is not None:
+                wrapper_prefix_sink.append(resolved_wrap)
+            yield from iter_history_lines_with_status(
+                _zip_segment_opener(zf, members, resolved_wrap), sink
+            )
+            if chain_status_sink is not None and sink:
+                chain_status_sink.append(sink[-1])
+        return
 
     rotated_prefix: str | None = None
     found_canonical = False
@@ -549,20 +681,20 @@ def iter_events_lines(
                 with io.TextIOWrapper(
                     raw, encoding="utf-8", errors="replace", newline="\n"
                 ) as text:
-                    head_iter = iter(text)
-                    first_prev, first_invalid, declared, _, pending = _read_prefix_status(
-                        head_iter, capture_pending=True
+                    first_prev, first_invalid, declared, _, first_oversized, pending = (
+                        _read_prefix_status(text, capture_pending=True)
                     )
                     if not declared or first_prev is None:
                         status = JournalChainStatus(
                             segments=(HEAD_SEGMENT,),
                             invalid_predecessor=first_invalid,
                             declared_rotation=declared,
+                            prefix_oversized=first_oversized,
                         )
                         if chain_status_sink is not None:
                             chain_status_sink.append(status)
                         yield from pending
-                        yield from head_iter
+                        yield from text
                         return
                     rotated_prefix = ""
 
@@ -636,6 +768,7 @@ def build_session_provenance(
         "journal_segments": chain_status.segment_count,
         "journal_rotated": chain_status.declared_rotation,
         "journal_cutoff_pruned": chain_status.cutoff_pruned,
+        "journal_prefix_oversized": chain_status.prefix_oversized,
         "missing_journal_predecessor": chain_status.missing_predecessor,
         "invalid_journal_predecessor": chain_status.invalid_predecessor,
         "journal_limit_exceeded": chain_status.limit_exceeded,

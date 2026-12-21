@@ -97,6 +97,58 @@ class _LimitedTarDecoded:
         return data
 
 
+def _make_bounded_tarinfo() -> type[tarfile.TarInfo]:
+    headers = 0
+    metadata_bytes = 0
+
+    class BoundedTarInfo(tarfile.TarInfo):
+        def _reject_sparse(self, *args: object, **kwargs: object) -> NoReturn:
+            raise ValueError("sparse session tar members are unsupported")
+
+        # Sparse parsers consume extent metadata outside the header budgets.
+        _proc_sparse = _reject_sparse
+        _proc_gnusparse_00 = _reject_sparse
+        _proc_gnusparse_01 = _reject_sparse
+        _proc_gnusparse_10 = _reject_sparse
+
+        @classmethod
+        def frombuf(cls, buf: bytes | bytearray, encoding: str, errors: str) -> Self:
+            return cls._frombuf(buf, encoding, errors)
+
+        @classmethod
+        def _frombuf(
+            cls, buf: bytes | bytearray, encoding: str, errors: str, **kwargs: bool
+        ) -> Self:
+            nonlocal headers, metadata_bytes
+            # Patched Python readers bypass frombuf, including for extended headers.
+            parser = getattr(super(), "_frombuf", None)
+            try:
+                info = (
+                    parser(buf, encoding, errors, **kwargs)
+                    if parser is not None
+                    else super().frombuf(buf, encoding, errors)
+                )
+            except _TAR_HEADER_ERRORS as exc:
+                # TarFile.next otherwise treats a later corrupt header as EOF.
+                raise ValueError("invalid session tar member header") from exc
+            headers += 1
+            if headers > MAX_ARCHIVE_MEMBERS:
+                raise ValueError("session archive exceeds its member budget")
+            if info.type in (
+                tarfile.XHDTYPE,
+                tarfile.XGLTYPE,
+                tarfile.SOLARIS_XHDTYPE,
+                tarfile.GNUTYPE_LONGNAME,
+                tarfile.GNUTYPE_LONGLINK,
+            ):
+                metadata_bytes += info.size
+                if info.size < 0 or metadata_bytes > MAX_TAR_METADATA_BYTES:
+                    raise ValueError("session tar exceeds its metadata byte budget")
+            return info
+
+    return BoundedTarInfo
+
+
 def _validate_read_limit(max_bytes: int) -> None:
     if type(max_bytes) is not int or max_bytes < 0:
         raise ValueError("member byte limit must be a nonnegative integer")
@@ -438,6 +490,27 @@ class TarGzCodec(Codec):
         )
         return list(digests), staged
 
+    def peek_first_member_name(self, archive: Path) -> str | None:
+        """Read only the first non-root TAR header under the codec's byte/header budgets."""
+        bounded_tarinfo = _make_bounded_tarinfo()
+        with _open_stable_archive(archive) as raw:
+            if os.fstat(raw.fileno()).st_size > MAX_ARCHIVE_INPUT_BYTES:
+                raise ValueError("session archive exceeds its compressed-input byte budget")
+            with (
+                _LimitedTarInput(raw.fileno()) as limited,
+                gzip.GzipFile(fileobj=limited, mode="rb") as decoded,
+                tarfile.open(
+                    fileobj=cast(IO[bytes], _LimitedTarDecoded(decoded)),
+                    mode="r|",
+                    tarinfo=bounded_tarinfo,
+                ) as tar,
+            ):
+                for info in tar:
+                    cleaned = info.name.replace("\\", "/").lstrip("./")
+                    if cleaned or not info.isdir():
+                        return info.name
+                return None
+
     def _scan_members(
         self, archive: Path, *, wanted: Callable[[str], bool] | None = None,
         max_bytes: int = 0,
@@ -450,53 +523,7 @@ class TarGzCodec(Codec):
         selected: dict[str, bytes] = {}
         selected_total = 0
         total = 0
-        headers = 0
-        metadata_bytes = 0
-
-        class BoundedTarInfo(tarfile.TarInfo):
-            def _reject_sparse(self, *args: object, **kwargs: object) -> NoReturn:
-                raise ValueError("sparse session tar members are unsupported")
-
-            # Sparse parsers consume extent metadata outside the header budgets.
-            _proc_sparse = _reject_sparse
-            _proc_gnusparse_00 = _reject_sparse
-            _proc_gnusparse_01 = _reject_sparse
-            _proc_gnusparse_10 = _reject_sparse
-
-            @classmethod
-            def frombuf(cls, buf: bytes | bytearray, encoding: str, errors: str) -> Self:
-                return cls._frombuf(buf, encoding, errors)
-
-            @classmethod
-            def _frombuf(
-                cls, buf: bytes | bytearray, encoding: str, errors: str, **kwargs: bool
-            ) -> Self:
-                nonlocal headers, metadata_bytes
-                # Patched Python readers bypass frombuf, including for extended headers.
-                parser = getattr(super(), "_frombuf", None)
-                try:
-                    info = (
-                        parser(buf, encoding, errors, **kwargs)
-                        if parser is not None
-                        else super().frombuf(buf, encoding, errors)
-                    )
-                except _TAR_HEADER_ERRORS as exc:
-                    # TarFile.next otherwise treats a later corrupt header as EOF.
-                    raise ValueError("invalid session tar member header") from exc
-                headers += 1
-                if headers > MAX_ARCHIVE_MEMBERS:
-                    raise ValueError("session archive exceeds its member budget")
-                if info.type in (
-                    tarfile.XHDTYPE,
-                    tarfile.XGLTYPE,
-                    tarfile.SOLARIS_XHDTYPE,
-                    tarfile.GNUTYPE_LONGNAME,
-                    tarfile.GNUTYPE_LONGLINK,
-                ):
-                    metadata_bytes += info.size
-                    if info.size < 0 or metadata_bytes > MAX_TAR_METADATA_BYTES:
-                        raise ValueError("session tar exceeds its metadata byte budget")
-                return info
+        bounded_tarinfo = _make_bounded_tarinfo()
 
         with _open_stable_archive(archive) as raw:
             if os.fstat(raw.fileno()).st_size > MAX_ARCHIVE_INPUT_BYTES:
@@ -507,7 +534,7 @@ class TarGzCodec(Codec):
                 tarfile.open(
                     fileobj=cast(IO[bytes], _LimitedTarDecoded(decoded)),
                     mode="r|",
-                    tarinfo=BoundedTarInfo,
+                    tarinfo=bounded_tarinfo,
                 ) as tar,
             ):
                 for info in tar:

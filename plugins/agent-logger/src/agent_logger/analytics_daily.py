@@ -29,7 +29,13 @@ from agent_logger.analytics_pricing import (
     resolve_timezone,
 )
 from agent_logger.journal_chain import segment_number
-from agent_logger.source_roots import ArchiveSource, iter_archive_sources, validate_session_ref
+from agent_logger.source_roots import (
+    ArchiveSource,
+    _optional_directory,
+    _validate_session_entries,
+    iter_archive_sources,
+    validate_session_ref,
+)
 from agent_logger.sync.lock import sync_lock
 
 DAILY_MACHINE_SCHEMA = "agent-logger.daily-machine-analytics"
@@ -216,7 +222,15 @@ def _rate_card_signature(rate_card: RateCard | None) -> str:
 
 
 def _archive_pair_stamp(cand_refs: list[sessions.SessionRef]) -> str:
-    return "|".join(f"{r.path.name}={_stat_token(r.path)}" for r in cand_refs)
+    parts: list[str] = []
+    for ref in cand_refs:
+        try:
+            st = ref.path.lstat()
+            tok = f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
+        except OSError:
+            tok = "absent"
+        parts.append(f"{ref.path.name}={tok}")
+    return "|".join(parts)
 
 
 def _iter_source_sessions_analytics(
@@ -227,27 +241,32 @@ def _iter_source_sessions_analytics(
 ) -> list[sessions.SessionRef]:
     """Discover sessions for analytics with opt-in wrapper-aware archive matching.
 
-    Reuses cached archive-pair agreement when every file name and stat token in
-    a multi-format same-ID set is unchanged, so incremental cache hits perform
-    zero redundant archive digest scans.
+    Reuses ``ArchiveSource`` store and entry validation so linked stores,
+    dangling archive links, and non-regular entries fail closed identically to
+    :meth:`ArchiveSource.iter_sessions`. Caches archive-pair agreement keyed by
+    full file identity ``(st_dev, st_ino, st_size, st_mtime_ns, st_ctime_ns)``.
     """
     source.validate()
-    live_root = source.path / "session-state"
-    archived_root = source.path / "archived"
+    live_root = _optional_directory(source.path / "session-state")
+    archived_root = _optional_directory(source.path / "archived")
+    if live_root is not None:
+        _validate_session_entries(live_root, archived=False)
+    if archived_root is not None:
+        _validate_session_entries(archived_root, archived=True)
+
     refs: list[sessions.SessionRef] = []
     seen: set[str] = set()
 
-    if live_root.is_dir():
+    if live_root is not None:
         for ref in sessions.iter_session_refs(live_root):
+            source.validate()
             validate_session_ref(ref)
             seen.add(ref.id)
             refs.append(ref)
 
-    if archived_root.is_dir():
+    if archived_root is not None:
         by_id: dict[str, list[sessions.SessionRef]] = defaultdict(list)
         for entry in sorted(archived_root.iterdir(), key=lambda p: p.name):
-            if not entry.is_file():
-                continue
             stem = sessions.archive_stem(entry)
             if stem is None or stem in seen:
                 continue
@@ -255,6 +274,7 @@ def _iter_source_sessions_analytics(
                 sessions.SessionRef(id=stem, kind="archive", path=entry, store=archived_root)
             )
         for sid, cand_refs in sorted(by_id.items()):
+            source.validate()
             for ref in cand_refs:
                 validate_session_ref(ref)
             if len(cand_refs) == 1:

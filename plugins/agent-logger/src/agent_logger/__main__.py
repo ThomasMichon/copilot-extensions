@@ -47,7 +47,7 @@ def _cmd_corpus_inventory(args: argparse.Namespace) -> int:
 def _cmd_corpus_audit(args: argparse.Namespace) -> int:
     from pathlib import Path
 
-    from agent_logger.corpus_normalize import audit_corpus
+    from agent_logger.corpus_audit import audit_corpus
 
     try:
         result = audit_corpus(
@@ -62,41 +62,6 @@ def _cmd_corpus_audit(args: argparse.Namespace) -> int:
         return 2
     print(json.dumps(result, indent=2, sort_keys=True, ensure_ascii=True))
     return 0 if not result["errors"] else 1
-
-
-def _cmd_corpus_normalize(args: argparse.Namespace) -> int:
-    from pathlib import Path
-
-    from agent_logger.corpus_normalize import normalize_corpus
-
-    actions: list[str] | None = None
-    if args.actions is not None:
-        actions = [a.strip() for a in args.actions.split(",") if a.strip()]
-        if not actions:
-            print(
-                "agent-logger corpus normalize: --actions requires at least one action name",
-                file=sys.stderr,
-            )
-            return 2
-    try:
-        result = normalize_corpus(
-            Path(args.root),
-            apply=args.apply,
-            source_filter=args.source,
-            actions=actions,
-            min_settle_hours=args.min_settle_hours,
-            ignore_stale_locks=args.ignore_stale_locks,
-            writers_quiesced=args.writers_quiesced,
-            journal_path=Path(args.journal) if args.journal else None,
-        )
-    except (OSError, ValueError) as exc:
-        print(f"agent-logger corpus normalize: {exc}", file=sys.stderr)
-        return 2
-    print(json.dumps(result, indent=2, sort_keys=True, ensure_ascii=True))
-    had_errors = bool(result["errors"]) or any(
-        k.startswith("error") and v > 0 for k, v in result["outcome_counts"].items()
-    )
-    return 1 if had_errors else 0
 
 
 def _load_aggregate_plan() -> ResolvedPlan:
@@ -682,7 +647,7 @@ def build_parser() -> argparse.ArgumentParser:
     o_corpus.set_defaults(func=_cmd_origin_backfill_corpus)
 
     p_corpus = sub.add_parser(
-        "corpus", help="synced-corpus inspection, audit, and safe normalization"
+        "corpus", help="synced-corpus inspection and read-only audit"
     )
     corpus_sub = p_corpus.add_subparsers(dest="corpus_command", required=True)
     corpus_inventory = corpus_sub.add_parser(
@@ -718,54 +683,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     corpus_audit.add_argument("--json", action="store_true", help="output JSON (default)")
     corpus_audit.set_defaults(func=_cmd_corpus_audit)
-
-    corpus_norm = corpus_sub.add_parser(
-        "normalize",
-        help="dry-run by default; --apply runs settled-source, verified normalization",
-    )
-    corpus_norm.add_argument("--root", required=True, help="synced corpus source root")
-    norm_mode = corpus_norm.add_mutually_exclusive_group()
-    norm_mode.add_argument(
-        "-n",
-        "--dry-run",
-        action="store_true",
-        help="preview normalization actions without mutating storage (default)",
-    )
-    norm_mode.add_argument(
-        "--apply",
-        action="store_true",
-        help="apply safe normalization actions (mutually exclusive with --dry-run)",
-    )
-    corpus_norm.add_argument("--source", help="filter to a single source key")
-    corpus_norm.add_argument(
-        "--actions",
-        help="comma-separated action subset (default: all safe actions)",
-    )
-    corpus_norm.add_argument(
-        "--min-settle-hours",
-        type=float,
-        default=24.0,
-        help="minimum age in hours for a live source to be considered settled (default 24)",
-    )
-    corpus_norm.add_argument(
-        "--ignore-stale-locks",
-        action="store_true",
-        help="allow retiring settled live overlaps carrying old inuse.*.lock copies",
-    )
-    corpus_norm.add_argument(
-        "--writers-quiesced",
-        action="store_true",
-        help="attest that remote/local sync writers are quiesced before retiring live overlaps",
-    )
-    corpus_norm.add_argument(
-        "--journal",
-        help=(
-            "append-only JSONL normalization journal path "
-            "(default: <root>/.corpus-normalize-journal.jsonl)"
-        ),
-    )
-    corpus_norm.add_argument("--json", action="store_true", help="output JSON (default)")
-    corpus_norm.set_defaults(func=_cmd_corpus_normalize)
 
     p_chronicle = sub.add_parser(
         "chronicle", help="background chronicling -- the orchestrator daemon"
