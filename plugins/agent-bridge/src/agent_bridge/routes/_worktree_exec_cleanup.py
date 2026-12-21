@@ -15,25 +15,17 @@ _TH32CS_SNAPPROCESS = 0x00000002
 async def spawn_exec_process(
     cmd: list[str],
 ) -> tuple[asyncio.subprocess.Process, Any]:
-    """Spawn *cmd* inside a Windows kill-on-close Job Object when on Windows."""
-    if sys.platform == "win32":
-        from agent_procutil import no_window_kwargs, spawn_in_kill_on_close_job
+    """Spawn *cmd* inside a Windows kill-on-close Job Object (plain exec on POSIX)."""
+    from agent_procutil import no_window_kwargs, spawn_in_kill_on_close_job
 
-        return await spawn_in_kill_on_close_job(
-            *cmd,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-            **no_window_kwargs(),
-        )
-    proc = await asyncio.create_subprocess_exec(
+    return await spawn_in_kill_on_close_job(
         *cmd,
+        stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
+        **no_window_kwargs(),
     )
-    return proc, None
 
 
 def _windows_ppid_snapshot() -> dict[int, int]:
