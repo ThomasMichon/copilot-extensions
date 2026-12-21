@@ -75,12 +75,7 @@ def _collect_native_reconcile_packages(
 ) -> tuple[list[RequirementPackage], str]:
     """Select the package scope shared by plan, validate, and restore."""
     if getattr(args, "all_projects", False):
-        packages = (
-            _collect_all_packages(machine, accepted_machines)
-            if accepted_machines is not None
-            else _collect_all_packages(machine)
-        )
-        return packages, "all-projects"
+        return _collect_all_packages(machine, accepted_machines), "all-projects"
     selector = getattr(args, "repo", None)
     if selector:
         candidate = _discover.resolve_registered_repo(selector)
@@ -100,7 +95,10 @@ def _collect_native_reconcile_packages(
             except _layout.NotGitRepositoryError as exc:
                 raise ManifestError(f"repo path {selector!r} is not a Git repository") from exc
     else:
-        repo_name, repo_path, repo_anchor = _layout.resolve_cwd_repo()
+        try:
+            repo_name, repo_path, repo_anchor = _layout.resolve_cwd_repo()
+        except _layout.NotGitRepositoryError:
+            return _collect_all_packages(machine, accepted_machines), "all-projects"
         project_repos = _discover.project_scope_repos(
             repo_name,
             repo_path,
@@ -174,7 +172,8 @@ def _resolve_machine_identity(args: argparse.Namespace) -> _identity.MachineIden
         topology_repos.extend(candidate.path for candidate in _discover.candidate_repos())
         try:
             topology_repos.append(_layout.resolve_cwd_repo()[2])
-        except _layout.NotGitRepositoryError:
+        except (_layout.NotGitRepositoryError, _layout.GitProbeError):
+            # CWD topology is optional; package scope is resolved separately.
             pass
     return _identity.resolve_machine(
         getattr(args, "machine", None),
@@ -817,17 +816,20 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     def add_reconcile_scope(command: argparse.ArgumentParser) -> None:
+        command.description = (
+            "By default, use the adopted project and its directly required supplemental "
+            "repository, or just the current Git repository if it is not an adopted "
+            "project. Outside Git, use all projects."
+        )
         scope = command.add_mutually_exclusive_group()
         scope.add_argument(
             "--repo",
-            help="reconcile exactly one registered repo name or repository path "
-            "(default: adopted project containing CWD plus its required "
-            "supplemental repositories)",
+            help="reconcile exactly one repository by registered name or path",
         )
         scope.add_argument(
             "--all-projects",
             action="store_true",
-            help="reconcile the full machine-scoped adopted-project union",
+            help="reconcile all projects even from inside a Git repository",
         )
 
     plan = add("plan", _cmd_plan)

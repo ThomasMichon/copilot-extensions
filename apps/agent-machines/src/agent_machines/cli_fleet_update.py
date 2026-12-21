@@ -49,7 +49,7 @@ def _resolve_machine_identity(args: argparse.Namespace) -> _identity.MachineIden
         topology_repos.extend(candidate.path for candidate in _discover.candidate_repos())
         try:
             topology_repos.append(_layout.resolve_cwd_repo()[2])
-        except _layout.NotGitRepositoryError:
+        except (_layout.NotGitRepositoryError, _layout.GitProbeError):
             pass
     return _identity.resolve_machine(
         getattr(args, "machine", None),
