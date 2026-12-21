@@ -25,7 +25,7 @@ from agent_logger.analytics_io import (
     iter_events_lines as iter_events_lines,
 )
 from agent_logger.analytics_io import (
-    read_archive_metadata_if_missing as read_archive_metadata_if_missing,
+    read_archive_metadata_early as read_archive_metadata_early,
 )
 from agent_logger.analytics_io import (
     read_origin_compat as read_origin_compat,

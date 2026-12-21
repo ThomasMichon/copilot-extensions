@@ -367,21 +367,23 @@ def _source_root_for_target(corpus_root: Path, source_key: str) -> Path:
 
 
 def _preserve_posix_access(source: Path, dest: Path) -> bool:
-    """Preserve POSIX mode, owner/group, and refuse if extended ACLs cannot be preserved."""
+    """Preserve POSIX mode/owner/group and fail closed when ACL safety cannot be proven."""
     if sys.platform == "win32":
         return True
     listxattr = getattr(os, "listxattr", None)
-    if callable(listxattr):
-        try:
-            xattrs = listxattr(source, follow_symlinks=False)
-        except OSError:
-            xattrs = []
-        if any(
-            x in ("system.posix_acl_access", "system.posix_acl_default")
-            or x.startswith("system.posix_acl_")
-            for x in xattrs
-        ):
-            return False
+    if not callable(listxattr):
+        # Cannot prove absence of extended ACLs (e.g. macOS): fail closed.
+        return False
+    try:
+        xattrs = listxattr(source, follow_symlinks=False)
+    except OSError:
+        return False
+    if any(
+        x in ("system.posix_acl_access", "system.posix_acl_default")
+        or x.startswith("system.posix_acl_")
+        for x in xattrs
+    ):
+        return False
     orig_stat = source.lstat()
     dest_stat = dest.lstat()
     if orig_stat.st_uid != dest_stat.st_uid or orig_stat.st_gid != dest_stat.st_gid:
@@ -489,10 +491,12 @@ def _repack_wrapped_archive_apply(
         publish_name = f".{archive_path.name}.repack.{nonce}.tmp"
         stage_parent = admitted / stage_name
         publish_tmp = admitted / publish_name
+        created_stage = False
         created_tmp = False
+        with publication_directory(admitted, create=False) as pub:
+            pub.mkdir(stage_name, private=True)
+            created_stage = True
         try:
-            with publication_directory(admitted, create=False) as pub:
-                pub.mkdir(stage_name, private=True)
             extract_dir = stage_parent / "extract"
             extract_dir.mkdir(mode=0o700)
             codec.extract_all(archive_path, extract_dir)
@@ -541,7 +545,8 @@ def _repack_wrapped_archive_apply(
             if created_tmp:
                 with suppress(OSError):
                     publish_tmp.unlink()
-            shutil.rmtree(stage_parent, ignore_errors=True)
+            if created_stage:
+                shutil.rmtree(stage_parent, ignore_errors=True)
 
 
 def _remove_retired_tree(tree: Path) -> None:
@@ -653,20 +658,27 @@ def _retire_identical_live_overlap_apply(
     ):
         return "skipped_source_changed", {}
 
-    # Atomically rename live_dir out of session-state/ into a private same-FS
-    # retirement area before removing it, so an interrupted or read-only removal
-    # can never leave a half-deleted live session shadowing the archive.
-    retire_area = source_root / ".corpus-retire-staging"
-    if not retire_area.exists():
-        with publication_directory(source_root, create=False) as pub:
-            with suppress(FileExistsError):
-                pub.mkdir(".corpus-retire-staging", private=True)
-    moved_target = retire_area / f"{session_id}-{secrets.token_hex(6)}"
-    os.rename(live_dir, moved_target)
-    _sync_directory_durable(live_dir.parent)
-    _remove_retired_tree(moved_target)
-    with suppress(OSError):
-        retire_area.rmdir()
+    # Atomically rename live_dir out of session-state/ into an exclusive private
+    # per-operation retirement directory within the ordinary_publication boundary
+    # before removing it (never reusing an unverified pre-existing directory).
+    retire_name = f".corpus-retire-{secrets.token_hex(8)}"
+    with ordinary_publication(source_root, retire_name) as retire_root:
+        if retire_root is None:
+            return "skipped_worktree_state_protected", {
+                "reason": "retirement staging overlaps retained worktree-state collection"
+            }
+        retire_dir = retire_root / retire_name
+        with publication_directory(retire_root, create=False) as pub:
+            pub.mkdir(retire_name, private=True)
+        try:
+            moved_target = retire_dir / session_id
+            os.rename(live_dir, moved_target)
+            _sync_directory_durable(live_dir.parent)
+            _remove_retired_tree(moved_target)
+        finally:
+            with publication_directory(retire_root, create=False) as pub:
+                with suppress(OSError):
+                    pub.rmdir(retire_name)
     return "applied", {
         "verified_archives": [p.name for p in arc_paths],
         "retired_files": len(before_stamps),

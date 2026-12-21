@@ -10,7 +10,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import IO, Any, cast
 
 from agent_logger import sessions
 from agent_logger.journal_chain import (
@@ -113,19 +113,72 @@ def read_sidecar_metadata_fast(ref: sessions.SessionRef) -> tuple[dict[str, str]
     return workspace, origin
 
 
-def read_archive_metadata_if_missing(
+def read_archive_metadata_early(
     ref: sessions.SessionRef,
-    workspace: dict[str, str],
-    origin: dict[str, Any],
-    *,
-    wrapper_prefix: str,
-) -> tuple[dict[str, str], dict[str, Any]]:
-    """Fill missing ``workspace`` / ``origin`` from an archive using one layout decision."""
-    if not ref.is_archive:
-        return workspace, origin
-    ws = workspace or read_workspace_compat(ref, wrapper_prefix=wrapper_prefix)
-    org = origin or read_origin_compat(ref, wrapper_prefix=wrapper_prefix)
-    return ws, org
+) -> tuple[dict[str, str], dict[str, Any], str | None]:
+    """Read ``workspace.yaml`` & ``origin.json`` before event replay without redundant scans.
+
+    When uncompressed sidecars are present (or for live dirs), no archive
+    decompression occurs and ``wrapper_prefix`` stays ``None`` so journal
+    streaming resolves layout once. When an archive lacks a sidecar, reads
+    both canonical and ``<id>/``-wrapped metadata in one bounded pass so
+    ``workspace.yaml`` timestamps are available before aggregating events.
+    """
+    workspace, origin = read_sidecar_metadata_fast(ref)
+    if ref.kind == "live" or (workspace and origin):
+        return workspace, origin, None
+
+    codec = sessions.codec_for_archive(ref.path)
+    prefix = f"{ref.id}/"
+    meta_names = {"workspace.yaml", "origin.json"}
+
+    def _want_meta(name: str) -> bool:
+        if name in meta_names or name == HEAD_SEGMENT:
+            return name in meta_names
+        return name.startswith(prefix) and name[len(prefix) :] in meta_names
+
+    try:
+        found = codec.read_members_bounded(ref.path, _want_meta, max_bytes=16 * 1024 * 1024)
+    except ValueError as exc:
+        if "bounded member reads" not in str(exc):
+            raise
+        found = {}
+        for m in ("workspace.yaml", "origin.json"):
+            raw = codec.read_member(ref.path, m)
+            if raw is not None:
+                found[m] = raw
+        if not found:
+            wrap = _archive_wrapper_prefix(ref)
+            if wrap:
+                for m in ("workspace.yaml", "origin.json"):
+                    raw = codec.read_member(ref.path, f"{wrap}{m}")
+                    if raw is not None:
+                        found[f"{wrap}{m}"] = raw
+
+    if not workspace:
+        ws_raw = found.get("workspace.yaml")
+        if ws_raw is None:
+            ws_raw = found.get(f"{prefix}workspace.yaml")
+        if ws_raw is not None:
+            workspace = sessions.parse_workspace_text(ws_raw.decode("utf-8", errors="replace"))
+    if not origin:
+        org_raw = found.get("origin.json")
+        if org_raw is None:
+            org_raw = found.get(f"{prefix}origin.json")
+        if org_raw is not None:
+            try:
+                parsed = json.loads(org_raw.decode("utf-8", errors="replace"))
+                if isinstance(parsed, dict):
+                    origin = parsed
+            except json.JSONDecodeError:
+                origin = {}
+
+    if any(k in meta_names for k in found):
+        return workspace, origin, ""
+    if any(k.startswith(prefix) for k in found):
+        wrap = _archive_wrapper_prefix(ref)
+        return workspace, origin, wrap
+    return workspace, origin, None
 
 
 def read_workspace_compat(
@@ -180,41 +233,115 @@ def _stage_archive_journals(
     *,
     wrapper_prefix: str = "",
 ) -> Path:
-    """Selectively stage ONLY journal files from a canonical or wrapped archive on disk.
+    """Stream ONLY journal files to *dest_dir* in ONE bounded pass for both layouts.
 
-    Never extracts non-journal attachments; enforces member-count and total
-    byte budgets (``MAX_ARCHIVE_MEMBERS``, ``MAX_ARCHIVE_MEMBER_BYTES``,
-    ``MAX_ARCHIVE_BYTES``) for wrapped archives just as canonical extraction does.
+    Enforces ``MAX_ARCHIVE_MEMBERS``, ``MAX_ARCHIVE_MEMBER_BYTES``, and
+    ``MAX_ARCHIVE_BYTES`` for both canonical and validated ``<id>/``-wrapped
+    ``.tar.gz`` and ``.zip`` archives without decompressing the archive once
+    per segment or extracting unrelated attachments.
     """
+    import gzip
+    import tarfile
+
+    from agent_logger.session_codecs import (
+        MAX_ARCHIVE_INPUT_BYTES,
+        MAX_TAR_CONTAINER_BYTES,
+        _LimitedTarDecoded,
+        _LimitedTarInput,
+        _open_stable_archive,
+        _open_zip,
+        _validate_member_name,
+        _zip_members,
+    )
+
     codec = sessions.codec_for_archive(archive)
-    if not wrapper_prefix:
-        codec.extract_members(archive, dest_dir, _is_journal_segment_name)
+
+    def _logical_journal(raw_name: str) -> str | None:
+        norm = _validate_member_name(raw_name)
+        if wrapper_prefix:
+            if not norm.startswith(wrapper_prefix):
+                return None
+            stripped = norm[len(wrapper_prefix) :]
+        else:
+            stripped = norm
+        return stripped if _is_journal_segment_name(stripped) else None
+
+    def _copy_bounded(src: Any, out_path: Path, total_so_far: int) -> int:
+        written = 0
+        with out_path.open("wb") as dst:
+            while chunk := src.read(1024 * 1024):
+                written += len(chunk)
+                total_so_far += len(chunk)
+                if written > MAX_ARCHIVE_MEMBER_BYTES or total_so_far > MAX_ARCHIVE_BYTES:
+                    raise ValueError("session journal exceeds bounded extraction byte budget")
+                dst.write(chunk)
+        return total_so_far
+
+    total_bytes = 0
+    extracted_count = 0
+
+    if codec.name == "zip":
+        with _open_zip(archive) as zf:
+            members = _zip_members(zf)
+            for name, info in members.items():
+                logical = _logical_journal(name)
+                if logical is None:
+                    continue
+                extracted_count += 1
+                if extracted_count > MAX_ARCHIVE_MEMBERS:
+                    raise ValueError("session journal exceeds member budget")
+                with zf.open(info, "r") as src:
+                    total_bytes = _copy_bounded(src, dest_dir / logical, total_bytes)
         return dest_dir
 
-    # Wrapped archive: selectively stream ONLY <wrapper_prefix>events[.n].jsonl
-    # into dest_dir (stripped to root-relative filenames) under strict byte caps.
-    members = [
-        m
-        for m in codec.list_members(archive)
-        if m.startswith(wrapper_prefix) and _is_journal_segment_name(m[len(wrapper_prefix) :])
-    ]
-    if len(members) > MAX_ARCHIVE_MEMBERS:
-        raise ValueError("wrapped session archive exceeds journal member budget")
-    total_bytes = 0
-    for member in members:
-        stripped = member[len(wrapper_prefix) :]
-        out_path = dest_dir / stripped
-        member_bytes = 0
-        with codec.open_member(archive, member) as src:
-            if src is None:
-                continue
-            with out_path.open("wb") as dst:
-                while chunk := src.read(1024 * 1024):
-                    member_bytes += len(chunk)
-                    total_bytes += len(chunk)
-                    if member_bytes > MAX_ARCHIVE_MEMBER_BYTES or total_bytes > MAX_ARCHIVE_BYTES:
-                        raise ValueError("wrapped session journal exceeds extraction byte budget")
-                    dst.write(chunk)
+    if codec.name == "targz":
+        with _open_stable_archive(archive) as raw:
+            if raw.seek(0, 2) > MAX_ARCHIVE_INPUT_BYTES:
+                raise ValueError("session archive exceeds compressed-input byte budget")
+            raw.seek(0)
+            with (
+                _LimitedTarInput(raw.fileno()) as limited,
+                gzip.GzipFile(fileobj=limited, mode="rb") as decoded,
+                tarfile.open(
+                    fileobj=cast(IO[bytes], _LimitedTarDecoded(decoded)),
+                    mode="r|",
+                ) as tf,
+            ):
+                seen_headers = 0
+                for member in tf:
+                    seen_headers += 1
+                    if seen_headers > MAX_ARCHIVE_MEMBERS:
+                        raise ValueError("session archive exceeds member budget")
+                    if not member.isfile():
+                        continue
+                    logical = _logical_journal(member.name)
+                    if logical is None:
+                        continue
+                    if member.size < 0 or member.size > MAX_ARCHIVE_MEMBER_BYTES:
+                        raise ValueError("session journal member exceeds byte budget")
+                    if member.size > MAX_TAR_CONTAINER_BYTES:
+                        raise ValueError("session journal member exceeds container budget")
+                    extracted_count += 1
+                    if extracted_count > MAX_ARCHIVE_MEMBERS:
+                        raise ValueError("session journal exceeds member budget")
+                    src_stream = tf.extractfile(member)
+                    if src_stream is None:
+                        continue
+                    with src_stream:
+                        total_bytes = _copy_bounded(src_stream, dest_dir / logical, total_bytes)
+        return dest_dir
+
+    # Fallback for custom third-party codecs
+    for member_name in codec.list_members(archive):
+        logical = _logical_journal(member_name)
+        if logical is None:
+            continue
+        extracted_count += 1
+        if extracted_count > MAX_ARCHIVE_MEMBERS:
+            raise ValueError("session journal exceeds member budget")
+        with codec.open_member(archive, member_name) as src_stream:
+            if src_stream is not None:
+                total_bytes = _copy_bounded(src_stream, dest_dir / logical, total_bytes)
     return dest_dir
 
 
@@ -254,6 +381,7 @@ def iter_events_lines(
     since_cutoff_epoch: float | None = None,
     chain_status_sink: list[Any] | None = None,
     wrapper_prefix_sink: list[str] | None = None,
+    known_wrapper_prefix: str | None = None,
 ) -> Iterator[str]:
     """Stream original history lines for live or archived (canonical/wrapped) sessions.
 
@@ -301,31 +429,38 @@ def iter_events_lines(
 
     rotated_prefix: str | None = None
     found_canonical = False
-    with codec.open_member(ref.path, HEAD_SEGMENT) as raw:
-        if raw is not None:
-            found_canonical = True
-            if wrapper_prefix_sink is not None:
-                wrapper_prefix_sink.append("")
-            with io.TextIOWrapper(
-                raw, encoding="utf-8", errors="replace", newline="\n"
-            ) as text:
-                head_iter = iter(text)
-                first_prev, first_invalid, declared, _, pending = _read_prefix_status(head_iter)
-                if not declared or first_prev is None:
-                    status = JournalChainStatus(
-                        segments=(HEAD_SEGMENT,),
-                        invalid_predecessor=first_invalid,
-                        declared_rotation=declared,
+    if known_wrapper_prefix in (None, ""):
+        with codec.open_member(ref.path, HEAD_SEGMENT) as raw:
+            if raw is not None:
+                found_canonical = True
+                if wrapper_prefix_sink is not None:
+                    wrapper_prefix_sink.append("")
+                with io.TextIOWrapper(
+                    raw, encoding="utf-8", errors="replace", newline="\n"
+                ) as text:
+                    head_iter = iter(text)
+                    first_prev, first_invalid, declared, _, pending = _read_prefix_status(
+                        head_iter
                     )
-                    if chain_status_sink is not None:
-                        chain_status_sink.append(status)
-                    yield from pending
-                    yield from head_iter
-                    return
-                rotated_prefix = ""
+                    if not declared or first_prev is None:
+                        status = JournalChainStatus(
+                            segments=(HEAD_SEGMENT,),
+                            invalid_predecessor=first_invalid,
+                            declared_rotation=declared,
+                        )
+                        if chain_status_sink is not None:
+                            chain_status_sink.append(status)
+                        yield from pending
+                        yield from head_iter
+                        return
+                    rotated_prefix = ""
 
     if not found_canonical:
-        wrap = _archive_wrapper_prefix(ref)
+        wrap = (
+            known_wrapper_prefix
+            if known_wrapper_prefix is not None
+            else _archive_wrapper_prefix(ref)
+        )
         if wrapper_prefix_sink is not None:
             wrapper_prefix_sink.append(wrap)
         if not wrap:

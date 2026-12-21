@@ -45,8 +45,7 @@ from agent_logger.analytics_pricing import (
     parse_iso_timestamp,
     path_to_ref,
     percentile,
-    read_archive_metadata_if_missing,
-    read_sidecar_metadata_fast,
+    read_archive_metadata_early,
     read_usage_evidence_fallback,
     resolve_timezone,
     safe_float,
@@ -124,7 +123,7 @@ def analyze_session(
     """
     ref = session if isinstance(session, sessions.SessionRef) else path_to_ref(session)
     tz = resolve_timezone(tz_name)
-    workspace, origin = read_sidecar_metadata_fast(ref)
+    workspace, origin, pre_resolved_wrap = read_archive_metadata_early(ref)
     session_id = ref.id
     effective_machine = machine or origin.get("machine") or origin.get("host") or "unknown"
     cwd = workspace.get("cwd") or ""
@@ -272,6 +271,7 @@ def analyze_session(
         since_cutoff_epoch=since_cutoff_epoch,
         chain_status_sink=chain_status_sink,
         wrapper_prefix_sink=wrapper_prefix_sink,
+        known_wrapper_prefix=pre_resolved_wrap,
     ):
         line = raw_line.strip()
         if not line:
@@ -661,19 +661,11 @@ def analyze_session(
                 shutdown_snapshot = snap
                 shutdown_ts = ts
 
-    resolved_wrap = wrapper_prefix_sink[-1] if wrapper_prefix_sink else ""
-    workspace, origin = read_archive_metadata_if_missing(
-        ref, workspace, origin, wrapper_prefix=resolved_wrap
+    resolved_wrap = (
+        wrapper_prefix_sink[-1]
+        if wrapper_prefix_sink
+        else (pre_resolved_wrap or "")
     )
-    cwd = cwd or workspace.get("cwd") or ""
-    git_root = git_root or workspace.get("git_root") or ""
-    branch = branch or workspace.get("branch") or ""
-    repository = repository or workspace.get("repository") or ""
-    raw_summary = raw_summary or workspace.get("summary") or ""
-    first_ts = first_ts or parse_iso_timestamp(workspace.get("created_at"))
-    last_ts = last_ts or parse_iso_timestamp(workspace.get("updated_at"))
-    if not machine and origin:
-        effective_machine = origin.get("machine") or origin.get("host") or effective_machine
 
     # Choose the single preferred accounting source after scanning (never mix).
     first_turn_input_tokens: int | None = None

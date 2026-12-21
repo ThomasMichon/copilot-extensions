@@ -932,3 +932,35 @@ def test_same_size_same_mtime_replacement_and_grouped_source_isolation(tmp_path:
         corpus, apply=False, source_filter="host-win", writers_quiesced=True
     )
     assert all(op["session_id"] != "sess-wconf" for op in dry_wc["operations"])
+
+    # 4. Archive without workspace.yaml sidecar yields identical day buckets as with sidecar
+    stage_ws = tmp_path / "_stage_ws"
+    ev_nots = [
+        {
+            "type": "session.usage_record",
+            "data": {
+                "usage": {
+                    "apiCallId": "c-nots",
+                    "model": "model-alpha",
+                    "inputTokens": 1000,
+                    "outputTokens": 200,
+                    "duration": 500,
+                }
+            },
+        }
+    ]
+    s_nots = _make_live_session(stage_ws, "sess-nots", ev_nots)
+    (s_nots / "workspace.yaml").write_text(
+        "id: sess-nots\ncreated_at: 2026-12-11T09:00:00Z\nupdated_at: 2026-12-11T09:10:00Z\n",
+        encoding="utf-8",
+    )
+    arc_ws = tmp_path / "arc_ws"
+    sessions.archive_session(s_nots, arc_ws, codec="targz")
+    with_sidecar = analyze_session(arc_ws / "sess-nots.tar.gz")
+    (arc_ws / "sess-nots.workspace.yaml").unlink()
+    without_sidecar = analyze_session(arc_ws / "sess-nots.tar.gz")
+    assert without_sidecar["start_day"] == with_sidecar["start_day"] == "2026-12-11"
+    assert without_sidecar["by_day"] == with_sidecar["by_day"]
+    assert (
+        without_sidecar["turns"]["wall_duration_ms"] == with_sidecar["turns"]["wall_duration_ms"]
+    )
