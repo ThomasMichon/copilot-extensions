@@ -845,6 +845,136 @@ def test_explicit_rewrite_gitea_peer_config_failure_and_fork_head_repo(
     assert tracked_pr(tracking.load_record(ledger / f"{wid}.yaml")).head_sha == head
 
 
+def test_explicit_rewrite_real_layered_loader_rejects_malformed_peer_policy(
+    rebased_refspec_pr_repo: RebasedPRRepo, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_worktrees import installer, pr_authority, registry_paths, repos, repos_registry_writer
+
+    config, wid, wt, _remote, _old = rebased_refspec_pr_repo
+    https_url = "https://forge.invalid/gitea/example/project.git"
+    ssh_url = "git@forge.invalid:example/project.git"
+    repo = replace(
+        config.default_repo,
+        pr=replace(
+            config.default_repo.pr, provider="gitea",
+            api_base="https://forge.invalid/gitea", publication_checks=None,
+        ),
+    )
+    config = replace(config, repos={config.repo_name: repo})
+    caller_identity = pr_publish._identity(https_url, str(wt))
+    peer_identity = pr_publish._identity(ssh_url, str(wt))
+    ledger = cfg.tracking_dir()
+    root = ledger.parent / "runtime-real-layered"
+    root.mkdir()
+    registry = root / "projects.yaml"
+    registry.write_text("projects:\n  ext: {}\n  alias: {}\n", encoding="utf-8")
+    other_ledger = ledger.parent / "real-layered-alias-ledger"
+    other_ledger.mkdir()
+    peer_anchor = root / "peer-anchor"
+    peer_inrepo = peer_anchor / ".copilot-extensions" / "agent-worktrees" / "config.yaml"
+    peer_inrepo.parent.mkdir(parents=True)
+    valid_inrepo = (
+        "pr:\n"
+        "  enabled: true\n"
+        "  provider: gitea\n"
+        "  api_base: https://forge.invalid/gitea\n"
+        "  publication_checks:\n"
+        "    ssh_url: git@forge.invalid:example/project.git\n"
+    )
+    peer_inrepo.write_text(valid_inrepo, encoding="utf-8")
+    reg = repos.ReposRegistry(
+        srcroot={"windows": root.as_posix(), "linux": root.as_posix(), "macos": root.as_posix()},
+        repos={"alias": repos.RepoEntry(
+            name="alias",
+            remote="https://forge.invalid/gitea/example/project.git",
+            repo_class="worktree",
+            paths={"windows": peer_anchor.as_posix(), "linux": peer_anchor.as_posix(), "macos": peer_anchor.as_posix()},
+        )},
+    )
+    (root / "repos.yaml").write_text(repos_registry_writer.render_registry(reg), encoding="utf-8")
+    global_cfg = root / "global-config.yaml"
+    global_cfg.write_text(f"srcroot: {root.as_posix()}\n", encoding="utf-8")
+    absent_peer_project = root / "absent-alias-project"
+    assert not (absent_peer_project / "config.yaml").exists()
+    monkeypatch.setattr(cfg, "load_project_config", pr_authority._REAL_LOAD_PROJECT_CONFIG)
+    monkeypatch.setattr(cfg, "load_config", pr_authority._REAL_LOAD_CONFIG)
+    monkeypatch.setattr(cfg, "install_dir", lambda: root)
+    monkeypatch.setattr(cfg, "global_config_path", lambda: global_cfg)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda name=None: other_ledger if name == "alias" else ledger)
+    monkeypatch.setattr(cfg, "project_dir", lambda name: absent_peer_project if name == "alias" else root / name)
+    monkeypatch.setattr(registry_paths, "registry_path", lambda name, **k: root / name)
+    monkeypatch.setattr(installer, "projects_yaml_path", lambda: registry)
+    rec = record_for(wid)
+    pr = tracked_pr(rec)
+    pr.provider = "gitea"
+    pr.repo = "example/project"
+    pr.number = 42
+    pr.remote = "origin"
+    pr.head_repo = "example/project"
+    pr.head_identity = caller_identity
+    pr.rewrite_identity = caller_identity
+    pr.head_sha = ""
+    pr.pr_revision += 1
+    tracking.save_record(rec)
+    peer = tracking.create_new_record(
+        "peer-wt", "worktree/peer-wt", str(wt.parent / "peer-wt"),
+        "alias", "test", "linux", other_ledger,
+    )
+    peer.prs = [replace(
+        pr, pr_id="peer-pr", number=99,
+        head_identity=peer_identity, rewrite_identity=peer_identity,
+        rewrite_owner=f"peer-wt:{pr.branch}", state="open",
+    )]
+    tracking.save_record(peer)
+    url_proc = subprocess.CompletedProcess(["git"], 0, stdout=https_url + "\n", stderr="")
+    target = pr_publish.PushTarget("origin", "example/project", caller_identity)
+    monkeypatch.setattr(git_ops, "remote_slug", lambda *a, **k: "example/project")
+    monkeypatch.setattr(pr_publish, "push_target", lambda *a, **k: target)
+    monkeypatch.setattr(pr_publish, "_remote_snapshot", lambda *a, **k: (url_proc, url_proc, target))
+    monkeypatch.setattr(pr_rewrite, "observe_pr", lambda *a: PullResult(
+        number=42, head_sha="b" * 40, head_ref=pr.branch, head_url=https_url,
+    ))
+    pushes: list[tuple[str, bool]] = []
+
+    def fake_push(_rec: object, _rem: str, refspec: str, **kw: object) -> git_ops.PushResult:
+        pushes.append((refspec, bool(kw.get("force"))))
+        return git_ops.PushResult(ok=True)
+
+    monkeypatch.setattr(pr_publish, "push_checked", fake_push)
+    monkeypatch.setattr(pr_ops, "refresh_head_observation", lambda *a: "")
+    monkeypatch.setattr(pr_ops, "refresh_source_attribution", lambda *a: "")
+
+    # 1. Valid in-repo peer SSH binding (no machine-local config.yaml) detects shared destination.
+    assert not finalize.push_changes(wid, config, rewrite_pr=True)
+    assert "Another worktree tracks this PR head" in capsys.readouterr().out
+    assert not pushes
+
+    # 2. Malformed in-repo peer policy is rejected fail-closed (normal refuses, recovery waives).
+    peer_inrepo.write_text("pr: [unclosed\n", encoding="utf-8")
+    assert not finalize.push_changes(wid, config, rewrite_pr=True)
+    assert "Cannot resolve another project's PR destination" in capsys.readouterr().out
+    assert not pushes
+    with pr_authority.guard():
+        waived = pr_authority.assert_exclusive(
+            config, record_for(wid), tracked_pr(record_for(wid)),
+            recovery=True, destination_identity=caller_identity,
+        )
+    assert any("Historical project destination unavailable" in item for item in waived)
+
+    # 3. Malformed peer config.d drop-in (dropped by load_config rather than raising) is also rejected.
+    peer_inrepo.write_text(
+        "pr:\n  enabled: true\n  provider: gitea\n  api_base: https://forge.invalid/gitea\n",
+        encoding="utf-8",
+    )
+    dropin = absent_peer_project / "config.d" / "01-ssh-binding.yaml"
+    dropin.parent.mkdir(parents=True)
+    dropin.write_text("pr: [unclosed\n", encoding="utf-8")
+    assert not finalize.push_changes(wid, config, rewrite_pr=True)
+    assert "Cannot resolve another project's PR destination" in capsys.readouterr().out
+    assert not pushes
+
+
 def test_explicit_rewrite_preserves_hook_rejection_and_dry_run(
     rebased_snapshot_pr_repo: RebasedPRRepo, capsys: pytest.CaptureFixture[str],
 ) -> None:

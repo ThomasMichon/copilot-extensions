@@ -11,15 +11,34 @@ from functools import wraps
 from pathlib import Path
 from typing import Any, ParamSpec, TypeVar
 
+from dropin_registry import ScanAuthority
 import yaml
 
-from . import config as cfg, pr_publication_state, pr_publish, publication_deadline, tracking
+from . import config as cfg, config_acquisition, pr_publication_state, pr_publish, publication_deadline, tracking
 from . import record_machine_identity
+from .acquisition_report import SourceObservation
 from .providers.pr_source import canonical_destination
 
 _held = threading.local()
 _P = ParamSpec("_P")
 _R = TypeVar("_R")
+_REAL_LOAD_PROJECT_CONFIG = cfg.load_project_config
+_REAL_LOAD_CONFIG = cfg.load_config
+_POLICY_FAILED_STAGES = frozenset({
+    "config-yaml", "config-dropins", "config-dropin-entry",
+    "inrepo-file", "inrepo-yaml", "committed-decoding", "related-file",
+})
+_POLICY_FAILED_REASONS = frozenset({
+    "unreadable-source", "invalid-yaml", "invalid-shape", "invalid-entry",
+    "invalid-composition", "invalid-registry-source", "registry-helper-unavailable",
+    "migration-failed", "control-plane-related-pr-failed",
+    "source-selection-failed", "committed-source-unavailable", "source-disappeared",
+})
+_PROVENANCE_ONLY = frozenset({
+    "owner-coverage-unavailable", "presence-provenance-unavailable",
+    "cached-config-unattributed", "membership-unobserved",
+    "activation-unobserved", "activation-scope-incomplete", "migration-unavailable",
+})
 
 
 class PublicationAuthorityBusy(TimeoutError):
@@ -247,6 +266,24 @@ def _repo_config(config: cfg.Config) -> cfg.RepoConfig | None:
     )
 
 
+def _incomplete_policy_acquisition(observations: list[SourceObservation]) -> bool:
+    """Fail closed on dropped/malformed policy sources; tolerate provenance-only gaps."""
+    for observation in observations:
+        indeterminate = observation.authority is ScanAuthority.INDETERMINATE
+        if indeterminate and observation.stage in _POLICY_FAILED_STAGES:
+            return True
+        if any(finding.reason in _POLICY_FAILED_REASONS for finding in observation.findings):
+            return True
+        reasons = {
+            finding.reason
+            for finding in observation.findings
+            if indeterminate or finding.status == "indeterminate"
+        }
+        if (indeterminate and not reasons) or reasons - _PROVENANCE_ONLY:
+            return True
+    return False
+
+
 def _load_peer_repo_config(
     project: str, caller_config: cfg.Config, cache: dict[str, cfg.RepoConfig | None],
     *, strict: bool = False,
@@ -262,7 +299,23 @@ def _load_peer_repo_config(
     if _exists(local_config):
         _read(local_config, context="project configuration")
     try:
-        loaded = cfg.load_project_config(project)
+        with config_acquisition.capture_config_observations() as observations:
+            if strict and cfg.load_project_config is _REAL_LOAD_PROJECT_CONFIG:
+                previous = cfg.active_project()
+                cfg.set_active_project(project)
+                try:
+                    loaded = cfg.load_config(
+                        local_config,
+                        project=project,
+                        include_control_plane_related_pr=True,
+                        strict_inrepo_config=True,
+                    )
+                finally:
+                    cfg.set_active_project(previous)
+            else:
+                loaded = cfg.load_project_config(project)
+        if strict and _incomplete_policy_acquisition(observations):
+            raise ValueError(f"Incomplete layered configuration for peer project '{project}'.")
         repo_cfg = _repo_config(loaded)
     except (OSError, KeyError, TypeError, ValueError) as exc:
         if strict:
