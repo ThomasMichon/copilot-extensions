@@ -58,6 +58,7 @@ class PushTarget:
 
 class _RewriteOptions(TypedDict, total=False):
     allow_history_rewrite: bool
+    force: bool
 
 
 def _fork_remotes(repo: RepoConfig) -> list[str]:
@@ -491,6 +492,7 @@ def push_checked(record: tracking.WorktreeRecord | None, remote: str, refspec: s
                  expected_head_repo: str = "", expected_head_identity: str = "",
                  force_with_lease: bool = False,
                  force_with_lease_expect: str | None = None,
+                 force: bool = False,
                  timeout: float = push_timeout.DEFAULT_PUSH_TIMEOUT,
                  allow_history_rewrite: bool = False, repo: RepoConfig | None = None,
                  strict_lease: bool = False,
@@ -503,6 +505,10 @@ def push_checked(record: tracking.WorktreeRecord | None, remote: str, refspec: s
     repointed it since it was chosen. Optional local source validation runs
     under that short lock and may acquire metadata after publication; it
     must not perform remote I/O or retain a lock through transport."""
+    invalid_force = "Unleased force pushes require explicit rewrite authorization and are incompatible with leases."
+    if force and (not allow_history_rewrite or strict_lease or force_with_lease
+                  or force_with_lease_expect is not None):
+        return git_ops.PushResult(ok=False, stderr=invalid_force)
     timeout = publication_deadline.validate(timeout)
     checked_policy = getattr(getattr(repo, "pr", None), "publication_checks", None)
     if checked_policy is not None:
@@ -537,6 +543,8 @@ def push_checked(record: tracking.WorktreeRecord | None, remote: str, refspec: s
             if pr is not None and pr.rewrite_identity and pr.rewrite_identity != identity:
                 return git_ops.PushResult(ok=False, stderr=REPOINTED)
             rewrite_args: _RewriteOptions = {"allow_history_rewrite": True} if allow_history_rewrite else {}
+            if allow_history_rewrite and force:
+                rewrite_args["force"] = True
             # get-url expands insteadOf/pushInsteadOf before the snapshot leaves
             # the lock. A later remote-name repoint cannot redirect transport or auth.
             destination_rows = urls.stdout.splitlines() if urls.returncode == 0 else []
@@ -577,6 +585,8 @@ def push_checked(record: tracking.WorktreeRecord | None, remote: str, refspec: s
                     refspec = f"{prepared_pr.creation['push_head']}:{destination}"
             except ValueError as exc:
                 return git_ops.PushResult(ok=False, stderr=str(exc))
+            if force and strict_lease:
+                return git_ops.PushResult(ok=False, stderr=invalid_force)
             result = git_ops.push(remote, refspec, cwd=cwd, force_with_lease=force_with_lease,
                                   force_with_lease_expect=force_with_lease_expect, timeout=timeout, **rewrite_args)
             if (

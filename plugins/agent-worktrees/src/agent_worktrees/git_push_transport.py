@@ -90,9 +90,11 @@ def _hook_identity(remote: str, cwd: str | Path) -> Iterator[list[str]]:
 def push(
     remote: str, branch: str, *, cwd: str | Path,
     force_with_lease: bool = False, force_with_lease_expect: str | None = None,
+    force: bool = False,
     timeout: float | None = push_timeout.DEFAULT_PUSH_TIMEOUT,
 ) -> git_ops.PushResult:
-    extra = ([f"--force-with-lease={branch.rsplit(':', 1)[-1]}:{force_with_lease_expect}"]
+    extra = (["--force"] if force else
+             [f"--force-with-lease={branch.rsplit(':', 1)[-1]}:{force_with_lease_expect}"]
              if force_with_lease_expect is not None else
              ["--force-with-lease"] if force_with_lease else [])
     pinned = _destination.get()
@@ -141,7 +143,7 @@ def push(
             if pinned and pinned[0] == remote:
                 try:
                     _refresh_tracking(remote, destinations, branch, cwd, timeout,
-                                      force_with_lease_expect)
+                                      force_with_lease_expect, force=force)
                 except (OSError, git_ops.GitError, TimeoutError, subprocess.TimeoutExpired) as exc:
                     if isinstance(exc, subprocess.TimeoutExpired):
                         detail = f"remote-ref probe timed out after {exc.timeout:g} seconds"
@@ -198,12 +200,13 @@ def published_ref(remote: str, destinations: tuple[str, ...], target: str,
 
 
 def _refresh_tracking(remote: str, destinations: tuple[str, ...], refspec: str, cwd: str | Path,
-                      timeout: float | None, expected: str | None = None) -> None:
+                      timeout: float | None, expected: str | None = None, *, force: bool = False) -> None:
     """Preserve Git's named-remote tracking update only for the still-matching remote."""
     from . import pr_publish
 
-    _, separator, target = refspec.partition(":")
+    source, separator, target = refspec.partition(":")
     if not separator:
+        source = ""
         target = "refs/heads/" + refspec.removeprefix("refs/heads/")
     if not target.startswith("refs/heads/"):
         return
@@ -247,7 +250,8 @@ def _refresh_tracking(remote: str, destinations: tuple[str, ...], refspec: str, 
                 continue
             previous = git_ops.git("rev-parse", "--verify", tracked, cwd=cwd,
                                    check=False, isolated_repository=True).stdout.strip()
-            if previous and previous != expected and not git_ops.is_commit_ancestor(previous, sha, cwd=cwd):
+            if (previous and not (force and source == sha) and previous != expected
+                    and not git_ops.is_commit_ancestor(previous, sha, cwd=cwd)):
                 # Another completed publication may already have advanced this
                 # tracking ref. Never roll it back to an older successful push.
                 return

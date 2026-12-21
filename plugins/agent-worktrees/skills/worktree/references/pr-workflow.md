@@ -1116,10 +1116,13 @@ does not inherit that permission. To publish an **intentional local rebase
 or squash** outside that proof, run
 `agent-worktrees push-changes --rewrite-pr`.
 This is not an automatic rebase: it publishes your current committed tip
-as-is, under either head scheme, using the **previously recorded full head
-SHA** as an exact remote lease. It never fetches a new lease to overwrite
-someone else's newer work. A moved/deleted remote head requires inspection
-and reconciliation, not blind retry.
+as-is, under either head scheme. For a verified, exclusively owned
+worktree-scoped PR branch (ending in the worktree's canonical creation suffix),
+it force-pushes directly without requiring a saved-head or remote-head lease,
+after proving the owning worktree, installation-wide exclusivity, exact
+destination, and an open provider PR when numbered. Unattested legacy records
+and custom heads without the worktree suffix retain their exact saved-head
+lease check.
 
 If a verified rebased publication reached the remote before its transport
 acknowledgement was recorded, a later update can recover without rewriting
@@ -1149,10 +1152,11 @@ Suffix-free `feature/*` remains the coordinated shared-branch namespace and
 never qualifies for this exception, even when its host opened an attested PR.
 
 Legacy feature-branch checkouts, unowned `set-pr` associations, shared/default
-and release branches, missing leases, changed destinations and dirty trees
-are refused. Normal pre-push hooks, attribution and head tracking remain
-active. Rewrite authorization strictly scans every adopted project in the
-selected installation, matching the full destination and head ref rather than
+and release branches, missing leases on unattested legacy or custom-head PRs,
+changed destinations and dirty trees are refused. Normal pre-push hooks,
+attribution and head tracking remain active. Rewrite authorization strictly
+scans every adopted project in the selected installation, matching the full
+destination and head ref rather than
 project names. Malformed or unreadable registry/record state and an ambiguous
 same-ref destination refuse the rewrite. Legacy destinations are resolved
 against each owning project's remote configuration, not the caller's remote
@@ -1233,10 +1237,14 @@ Missing acknowledgement or a missing old replay checkpoint alone is not a
 reason to ask for "publication recovery" or "exact-head recovery" approval. See
 [routine publication reconciliation](../../../docs/cli-reference.md#routine-publication-reconciliation)
 for the admission, retention, non-forcing transport and refusal contract.
-For an intentional rebase or squash of the host's own private PR, the existing
-`push-changes --rewrite-pr` command is the host's intent confirmation under its
-normal delegated task, not a request for another operator approval. Its owning
-worktree, exact saved/live lease and exclusive-destination checks must still pass.
+For an intentional rebase or squash of the host's own private PR,
+`push-changes --rewrite-pr` confirms the intent without another operator
+approval. The command uses an unleased force-push only from the verified
+owning worktree to its attested, exclusively owned PR branch with the
+worktree suffix. It still checks the exact destination and that the provider
+PR is open when it is numbered. Legacy records without ownership attestation
+and custom heads without the suffix keep their existing ownership and
+exact-lease checks. Routine publication does not gain unleased authority.
 
 Plain `push-changes` also accepts the owner's own rewrite when replay proof is
 unavailable: after the ordinary ownership checks pass it pushes under an exact
@@ -1278,8 +1286,9 @@ provider/ref-agreed head. Confirmation then settles only local bookkeeping:
 no push, PR attribution edit or publication of later local work. Equal SHAs or
 patches without that checkpoint are not proof. Otherwise `rewrite` binds the
 exact source and agreed live CAS lease. The original saved lease is retained as
-evidence, never silently replaced in this override flow; outside routine backed reconciliation, normal
-publication and ordinary `--rewrite-pr` still refuse it.
+evidence, never silently replaced in this override flow. Outside routine backed
+reconciliation, normal publication and explicit rewrites that still require a
+saved lease refuse a changed head.
 Corrupt, unreadable or dangling optional checkpoints mark settlement evidence
 `unusable` in the preview and audit. They disable settlement, not an explicit
 rewrite preview; their bytes/available file identity and referenced-ref state

@@ -1,4 +1,4 @@
-"""Exact-lease intentional rewrites through the public push-changes contract."""
+"""Intentional rewrites through the public push-changes contract."""
 
 from dataclasses import replace
 import contextlib
@@ -119,7 +119,7 @@ def test_create_pr_cli_reports_authority_timeout_as_json(pr_repo, monkeypatch, c
     assert "PR rewrite authority" in payload["error"]
 
 
-def publish_and_rebase(pr_repo, scheme):
+def publish_and_rebase(pr_repo, scheme, *, before_rebase=None):
     config, wid, wt, remote = pr_repo
     repo = config.default_repo
     config = replace(config, repos={"ext": replace(repo, pr=replace(repo.pr, head_scheme=scheme))})
@@ -127,6 +127,8 @@ def publish_and_rebase(pr_repo, scheme):
     assert result["success"], result
     rec = record_for(wid)
     old = rec.pr.head_sha
+    if before_rebase is not None:
+        before_rebase(wt, rec.pr)
     anchor = Path(repo.anchor)
     git("checkout", "master", cwd=anchor)
     (anchor / "upstream.txt").write_text("advance\n")
@@ -141,14 +143,25 @@ def publish_and_rebase(pr_repo, scheme):
 
 
 @pytest.mark.parametrize("scheme", ["snapshot", "refspec"])
-def test_explicit_rewrite_public_cli_real_rebase(rebased_pr_repo, scheme, monkeypatch):
-    config, wid, wt, remote, old = rebased_pr_repo
+def test_explicit_rewrite_public_cli_real_rebase(pr_repo, scheme, monkeypatch, capsys):
+    def author_push(wt, pr):
+        (wt / "author.txt").write_text("author update\n")
+        git("add", "author.txt", cwd=wt)
+        git("commit", "-m", "author update", cwd=wt)
+        git("push", "origin", f"HEAD:refs/heads/{pr.branch}", cwd=wt)
+
+    config, wid, wt, remote, old = publish_and_rebase(pr_repo, scheme, before_rebase=author_push)
     monkeypatch.setattr(cfg, "load_config", lambda *a, **k: config)
     rec = record_for(wid)
     rec.pr.number = 42
     tracking.save_record(rec)
-    monkeypatch.setattr(pr_rewrite, "observe_pr",
-                        lambda config, pr: PullResult(head_sha=pr_publish._tip("origin", pr.branch, str(wt))))
+    target = f"refs/heads/{rec.pr.branch}"
+    tracked = f"refs/remotes/origin/{rec.pr.branch}"
+    author_head = git("rev-parse", target, cwd=remote)
+    assert author_head != old and git("rev-parse", tracked, cwd=wt) == author_head
+    monkeypatch.setattr(pr_rewrite, "observe_pr", lambda *a: PullResult(
+        number=42, head_sha=author_head, head_ref=rec.pr.branch, head_url=str(remote),
+    ))
     attribution = []
     monkeypatch.setattr(pr_ops, "refresh_head_observation", lambda *a: "")
     monkeypatch.setattr(pr_ops, "refresh_source_attribution",
@@ -159,15 +172,44 @@ def test_explicit_rewrite_public_cli_real_rebase(rebased_pr_repo, scheme, monkey
     git("commit", "-m", "prepare intentional squash", cwd=wt)
     squashed, reason = git_ops.squash_branch("origin/master", "intentional squash", cwd=str(wt))
     assert squashed, reason
+    assert not git_ops.is_commit_ancestor(author_head, "HEAD", cwd=str(wt))
+    pushes = []
+    real_git = git_ops.git
+
+    def capture_push(*args, **kwargs):
+        if "push" in args:
+            pushes.append(args[args.index("push") + 2:])
+        return real_git(*args, **kwargs)
+
+    monkeypatch.setattr(git_ops, "git", capture_push)
     assert not finalize.push_changes(wid, config)
     assert record_for(wid).pr.head_sha == old
-    before = git("rev-parse", "HEAD", cwd=wt)
-    args = cli.build_parser().parse_args(["push-changes", wid, "--rewrite-pr"])
-    assert finalize_cli.cmd_push_changes(args) == 0
+    assert git("rev-parse", target, cwd=remote) == author_head
+    assert all("--force" not in args for args in pushes)
+    pushes.clear()
+    before_record = rec.yaml_path.read_bytes()
+    with monkeypatch.context() as rewrite:
+        def unexpected_lease_probe(*args, **kwargs):
+            pytest.fail("Explicit owner rewrite must not probe for a lease.")
+
+        rewrite.setattr(pr_publish, "_tip", unexpected_lease_probe)
+        args = cli.build_parser().parse_args(["push-changes", wid, "--rewrite-pr", "--dry-run"])
+        assert finalize_cli.cmd_push_changes(args) == 0
+        assert "without a lease" in capsys.readouterr().out
+        assert not pushes
+        assert git("rev-parse", target, cwd=remote) == author_head
+        assert git("rev-parse", tracked, cwd=wt) == author_head
+        assert rec.yaml_path.read_bytes() == before_record
+        assert not attribution
+        before = git("rev-parse", "HEAD", cwd=wt)
+        args = cli.build_parser().parse_args(["push-changes", wid, "--rewrite-pr"])
+        assert finalize_cli.cmd_push_changes(args) == 0
+        assert pushes == [(f"{before}:{target}", "--force", "--quiet")]
     rec = record_for(wid)
     assert rec.pr.head_sha == before
     assert attribution == [before]
-    assert pr_publish._tip("origin", rec.pr.branch, str(wt)) == before
+    assert git("rev-parse", target, cwd=remote) == before
+    assert git("rev-parse", tracked, cwd=wt) == before
     if scheme == "snapshot":
         assert git("rev-parse", rec.pr.branch, cwd=wt) == before
     assert git("rev-parse", "HEAD", cwd=wt) == before
@@ -182,45 +224,47 @@ def test_explicit_rewrite_public_cli_real_rebase(rebased_pr_repo, scheme, monkey
 
 
 @pytest.mark.parametrize("scheme", ["snapshot", "refspec"])
-@pytest.mark.parametrize("during_push", [False, True])
-def test_explicit_rewrite_refuses_moved_remote(rebased_pr_repo, scheme, during_push, monkeypatch):
+def test_explicit_rewrite_accepts_remote_tip_moved_before_transport(rebased_pr_repo, scheme, monkeypatch):
     config, wid, wt, remote, old = rebased_pr_repo
     pr = record_for(wid).pr
     moved = git("rev-parse", "origin/master", cwd=wt)
     real_push = git_ops.push
 
-    def advance():
+    def raced_push(*args, **kwargs):
         git("update-ref", f"refs/heads/{pr.branch}", moved, old, cwd=remote)
+        return real_push(*args, **kwargs)
 
-    if during_push:
-        def raced_push(*a, **k):
-            advance()
-            return real_push(*a, **k)
-        monkeypatch.setattr(git_ops, "push", raced_push)
-    else:
-        advance()
-    assert not finalize.push_changes(wid, config, rewrite_pr=True)
-    assert pr_publish._tip("origin", pr.branch, str(wt)) == moved
-    assert record_for(wid).pr.head_sha == old
+    monkeypatch.setattr(git_ops, "push", raced_push)
+    assert finalize.push_changes(wid, config, rewrite_pr=True)
+    head = git("rev-parse", "HEAD", cwd=wt)
+    assert git("rev-parse", f"refs/heads/{pr.branch}", cwd=remote) == head
+    assert git("rev-parse", f"refs/remotes/origin/{pr.branch}", cwd=wt) == head
+    assert record_for(wid).pr.head_sha == head
 
 
 @pytest.mark.parametrize("defect", [
-    "missing-lease", "wrong-branch", "wrong-path", "wrong-record-branch",
-    "shared-head", "default-head", "closed", "untracked", "pushurl",
-    "wrong-repo", "wrong-provider-pr", "closed-provider-pr", "merged-provider-pr",
+    "wrong-branch", "wrong-path", "wrong-record-branch", "missing-owner", "foreign-owner",
+    "missing-identity", "shared-head", "feature/shared", "master", "main", "dev", "release/1.0",
+    "configured-protected", "closed", "untracked", "pushurl", "wrong-repo",
+    "wrong-provider-number", "wrong-provider-head-ref", "wrong-provider-head-url",
+    "closed-provider-pr", "merged-provider-pr",
 ])
 def test_explicit_rewrite_ownership_and_destination_guards(rebased_refspec_pr_repo, defect, monkeypatch):
     config, wid, wt, remote, old = rebased_refspec_pr_repo
     rec = record_for(wid)
     feature = rec.pr.branch
-    if defect == "missing-lease":
-        rec.pr.head_sha = ""
-    elif defect == "wrong-branch":
+    if defect == "wrong-branch":
         git("checkout", "-b", "unrelated", cwd=wt)
     elif defect == "wrong-path":
         rec.worktree_path = str(remote)
     elif defect == "wrong-record-branch":
         rec.branch = "worktree/other"
+    elif defect == "missing-owner":
+        rec.pr.rewrite_owner = rec.pr.rewrite_identity = ""
+    elif defect == "foreign-owner":
+        rec.pr.rewrite_owner = f"other:{feature}"
+    elif defect == "missing-identity":
+        rec.pr.rewrite_identity = ""
     elif defect == "shared-head":
         other = tracking.create_new_record(
             "other", "worktree/other", str(wt.parent / "other"),
@@ -228,8 +272,11 @@ def test_explicit_rewrite_ownership_and_destination_guards(rebased_refspec_pr_re
         )
         other.prs = [replace(rec.pr)]
         tracking.save_record(other)
-    elif defect == "default-head":
-        rec.pr.branch = "master"
+    elif defect in ("feature/shared", "master", "main", "dev", "release/1.0"):
+        rec.pr.branch = defect
+        rec.pr.rewrite_owner = f"{wid}:{defect}"
+    elif defect == "configured-protected":
+        monkeypatch.setattr(pr_rewrite.hooks, "_protected_branches", lambda cwd: [feature])
     elif defect == "closed":
         rec.pr.state = "closed"
     elif defect == "untracked":
@@ -238,20 +285,48 @@ def test_explicit_rewrite_ownership_and_destination_guards(rebased_refspec_pr_re
         git("config", "remote.origin.pushurl", str(remote.parent / "wrong.git"), cwd=wt)
     elif defect == "wrong-repo":
         rec.pr.repo = "other/project"
-        rec.pr.pr_revision += 1
-    elif defect == "wrong-provider-pr":
+    elif defect.startswith("wrong-provider-") or defect.endswith("-provider-pr"):
         rec.pr.number = 42
-        monkeypatch.setattr(pr_rewrite, "observe_pr", lambda *a: PullResult(head_sha="a" * 40))
-    elif defect in ("closed-provider-pr", "merged-provider-pr"):
-        rec.pr.number = 42
-        monkeypatch.setattr(pr_rewrite, "observe_pr", lambda *a: PullResult(
-            head_sha=old, state="closed", merged=defect == "merged-provider-pr"))
+        observed = PullResult(
+            number=99 if defect == "wrong-provider-number" else 42,
+            head_ref="pr/other-aaaa" if defect == "wrong-provider-head-ref" else feature,
+            head_url=str(remote.parent / "other.git") if defect == "wrong-provider-head-url" else str(remote),
+            head_sha=old, state="closed" if defect == "closed-provider-pr" else "open",
+            merged=defect == "merged-provider-pr",
+        )
+        monkeypatch.setattr(pr_rewrite, "observe_pr", lambda *a: observed)
     if defect == "untracked":
         (cfg.tracking_dir() / f"{wid}.yaml").unlink()
     else:
+        rec.pr.pr_revision += 1
         tracking.save_record(rec)
+    refs = git("for-each-ref", "refs/heads", cwd=remote)
     assert not finalize.push_changes(wid, config, rewrite_pr=True)
-    assert git("rev-parse", f"refs/heads/{feature}", cwd=remote) == old
+    assert git("for-each-ref", "refs/heads", cwd=remote) == refs
+
+
+@pytest.mark.parametrize("attested", [True, False], ids=["exclusive", "legacy"])
+def test_explicit_rewrite_without_saved_head(rebased_refspec_pr_repo, attested, monkeypatch, capsys):
+    config, wid, wt, remote, old = rebased_refspec_pr_repo
+    rec = record_for(wid)
+    rec.pr.number = 42
+    rec.pr.head_sha = ""
+    if not attested:
+        rec.pr.head_identity = rec.pr.rewrite_identity
+        rec.pr.url = "https://forge.example/project/repo/pulls/42"
+        rec.pr.rewrite_owner = rec.pr.rewrite_identity = ""
+    rec.pr.pr_revision += 1
+    tracking.save_record(rec)
+    assert not record_for(wid).pr.head_sha
+    monkeypatch.setattr(pr_rewrite, "observe_pr", lambda *a: PullResult(head_sha=old))
+    monkeypatch.setattr(pr_ops, "refresh_head_observation", lambda *a: "")
+    monkeypatch.setattr(pr_ops, "refresh_source_attribution", lambda *a: "")
+    assert finalize.push_changes(wid, config, rewrite_pr=True) is attested
+    if not attested:
+        assert "previously recorded full expected-head SHA" in capsys.readouterr().out
+    expected = git("rev-parse", "HEAD", cwd=wt) if attested else old
+    assert git("rev-parse", f"refs/heads/{rec.pr.branch}", cwd=remote) == expected
+    assert record_for(wid).pr.head_sha == (expected if attested else "")
 
 
 def test_explicit_rewrite_preserves_hook_rejection_and_dry_run(rebased_snapshot_pr_repo, capsys):

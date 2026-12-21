@@ -1274,6 +1274,28 @@ class TestCrossAccountAuth:
         assert seen == {"expect": "deadbeef", "ref": "worktree/x"}
         assert any("--force-with-lease=refs/heads/pr/head:deadbeef" in a for a in git_calls[0])
 
+    @pytest.mark.parametrize(("refspec", "options"), [
+        ("HEAD:refs/heads/pr/head", {}),
+        ("HEAD:refs/heads/pr/head", {"allow_history_rewrite": True, "force_with_lease": True}),
+        ("HEAD:refs/heads/pr/head", {"allow_history_rewrite": True, "force_with_lease_expect": "deadbeef"}),
+        *[(refspec, {"allow_history_rewrite": True}) for refspec in (
+            "main", "pr/x", "HEAD:pr/x", ":refs/heads/pr/x", "+HEAD:refs/heads/pr/x",
+            "HEAD:refs/tags/pr/x",
+            "HEAD:refs/heads/main", "HEAD:refs/heads/master", "HEAD:refs/heads/dev",
+            "HEAD:refs/heads/worktree/foo", "HEAD:refs/heads/release/1.0",
+        )],
+    ])
+    def test_force_push_requires_private_explicitly_authorized_refspec(
+        self, refspec: str, options: dict[str, typing.Any], monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        def unexpected_git(*args: typing.Any, **kwargs: typing.Any) -> typing.NoReturn:
+            pytest.fail("Invalid force request must not reach Git.")
+
+        monkeypatch.setattr(go, "git", unexpected_git)
+        result = go.push("origin", refspec, cwd=".", force=True, **options)
+        assert not result
+        assert "explicit rewrite authorization" in result.stderr
+
     def test_push_success_returns_truthy_no_stderr(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(go, "_auth_config_args", lambda remote, *, cwd: [])
         monkeypatch.setattr(go, "git", lambda *a, **k: _GitResult(

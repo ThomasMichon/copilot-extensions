@@ -267,7 +267,7 @@ def test_native_push_does_not_update_tracking_before_guarded_refresh(tmp_path, m
     root, _remote = repository(tmp_path)
     observed = []
 
-    def refresh(*args):
+    def refresh(*args, **kwargs):
         ref = git_ops.git("rev-parse", "--verify", "refs/remotes/origin/check",
                           cwd=root, check=False)
         observed.append(ref.returncode)
@@ -322,9 +322,9 @@ def test_tracking_uses_remote_result_when_local_source_moves(tmp_path, monkeypat
     published = git(root, "rev-parse", "HEAD")
     original = git_push_transport._refresh_tracking
 
-    def advance_source_then_refresh(*args):
+    def advance_source_then_refresh(*args, **kwargs):
         git(root, "commit", "--allow-empty", "-qm", "not published")
-        return original(*args)
+        return original(*args, **kwargs)
 
     monkeypatch.setattr(git_push_transport, "_refresh_tracking", advance_source_then_refresh)
     assert pr_publish.push_checked(None, "origin", "HEAD:refs/heads/observed", cwd=str(root))
