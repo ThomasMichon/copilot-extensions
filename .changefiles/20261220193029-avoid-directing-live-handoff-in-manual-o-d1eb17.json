@@ -1,0 +1,9 @@
+{
+  "comment": "Avoid directing live handoff in manual-only mode pressure nudges",
+  "changes": [
+    {
+      "plugin": "context-handoff",
+      "type": "patch"
+    }
+  ]
+}

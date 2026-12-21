@@ -152,6 +152,56 @@ test("session.idle revalidates queued nudges and drops stale high-usage nudges a
   }
 });
 
+for (const [mode, nativeTools] of [["manual-only", false], ["auto", false], ["manual-only", true]]) {
+  test(`soft and hard pressure guidance uses ${nativeTools ? "native" : mode} recovery`, async () => {
+    const { root } = makeRepo(
+      `mode: ${mode}\nnative_pressure: nudge\n` +
+      "thresholds:\n  soft_percent: 55\n  hard_percent: 70\n  force_percent: 79\n",
+    );
+    try {
+      const { emit, logs, sends } = makeHarness({ cwd: root, nativeTools });
+      for (const [level, currentTokens] of [["soft", 560], ["hard", 710]]) {
+        const logCount = logs.length;
+        const sendCount = sends.length;
+        await emit("session.usage_info", { currentTokens, tokenLimit: 1000, messagesLength: 5 });
+        await emit("session.idle");
+
+        const pressureLogs = logs.slice(logCount).filter(({ message }) =>
+          /Context utilization|Native checkpoint/.test(message));
+        assert.equal(pressureLogs.length, 1, `${level} warning`);
+        assert.equal(sends.length, sendCount + 1, `${level} nudge`);
+        const { message, options } = pressureLogs[0];
+        const { prompt, source } = sends.at(-1);
+        assert.equal(options.level, "warning");
+        assert.equal(source, "system");
+
+        if (nativeTools) {
+          assert.match(message, level === "hard"
+            ? /Native checkpoint boundary reached.*custom force\/cutover is suppressed/
+            : /Native checkpoint preparation boundary reached/);
+          assert.match(prompt, new RegExp(`\\[Context Handoff -- native\\].*${level} checkpoint boundary reached`));
+          assert.match(prompt, /session_artifacts checkpoint/);
+        } else if (mode === "auto") {
+          assert.match(message, level === "hard" ? /Hand off NOW/ : /trigger the handoff directly/);
+          assert.match(prompt, level === "hard"
+            ? /trigger_handoff directly without asking first/
+            : /trigger_handoff directly before the window gets tighter/);
+        } else {
+          for (const notice of [message, prompt]) {
+            assert.match(notice, /save durable state or write a checkpoint if helpful/i);
+            assert.match(notice, /keep working in the same session/);
+            assert.match(notice, /manual-only does not start a successor/);
+            assert.match(notice, /host auto-compaction at ~80% remains the fallback/);
+            assert.doesNotMatch(notice, /Hand off NOW|trigger(?:_handoff| the handoff) directly/);
+          }
+        }
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
 test("autoForceHandoff sends manualInstructions as a system message when pickup is unconfirmed", async () => {
   const { root } = makeRepo("mode: auto\n");
   try {

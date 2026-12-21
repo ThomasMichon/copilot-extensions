@@ -52,6 +52,9 @@ import {
 const FORCE_TIER_SYNC_ARM_TIMEOUT_MS = 15000;
 const FORCE_TIER_SYNC_START_GRACE_MS = 2000;
 const INVALID_CONFIG_PREFIX = /^Invalid context-handoff config; using defaults \([^)]*\): /;
+const MANUAL_ONLY_PRESSURE_GUIDANCE =
+  "Save durable state or write a checkpoint if helpful, then keep working in the same session. " +
+  "Mode manual-only does not start a successor; host auto-compaction at ~80% remains the fallback.";
 
 export function createPressureMonitor({
   state,
@@ -618,9 +621,11 @@ export function createPressureMonitor({
             `system ${(d.systemTokens ?? 0).toLocaleString()}, ` +
             `tool-defs ${(d.toolDefinitionsTokens ?? 0).toLocaleString()}). ` +
             `Configured ${formatConfiguredThreshold(pressure, "hard")} hard threshold ` +
-            `${Math.round(pressure.hardThreshold).toLocaleString()} tokens reached; ` +
-            "auto-compaction still triggers at ~80%. Hand off NOW -- invoke the " +
-            "context-handoff skill and trigger the handoff directly without asking first.",
+            `${Math.round(pressure.hardThreshold).toLocaleString()} tokens reached` +
+            (automaticHandoffEnabled(handoffConfig.mode)
+              ? "; auto-compaction still triggers at ~80%. Hand off NOW -- invoke the " +
+                "context-handoff skill and trigger the handoff directly without asking first."
+              : `. ${MANUAL_ONLY_PRESSURE_GUIDANCE}`),
         { level: "warning" },
       );
     } else if (pressure.soft && !state.softLogShown && !state.handoffGenerated) {
@@ -634,8 +639,10 @@ export function createPressureMonitor({
             `tool-defs ${(d.toolDefinitionsTokens ?? 0).toLocaleString()}). ` +
             `Configured ${formatConfiguredThreshold(pressure, "soft")} threshold ` +
             `${Math.round(pressure.softThreshold).toLocaleString()} tokens reached. ` +
-            "Preserve the baton at the next clean boundary and, if work still remains, " +
-            "trigger the handoff directly (invoke the context-handoff skill).",
+            (automaticHandoffEnabled(handoffConfig.mode)
+              ? "Preserve the baton at the next clean boundary and, if work still remains, " +
+                "trigger the handoff directly (invoke the context-handoff skill)."
+              : MANUAL_ONLY_PRESSURE_GUIDANCE),
         { level: "warning" },
       );
     }
@@ -693,15 +700,16 @@ export function createPressureMonitor({
       const usage = formatContextUsage(state.currentTokens, state.tokenLimit);
       const msg = observation.native
         ? nativePressurePrompt(usage, level, observation)
-        : level === "hard"
-          ? `[Context Handoff] Context utilization is ${usage.utilization} (${usage.tokens}); ` +
-            "hard handoff threshold reached. Invoke the context-handoff skill NOW to " +
-            "quiesce owned background work, sync the worktree, preserve the baton, and " +
-            "trigger_handoff directly without asking first."
-          : `[Context Handoff] Context utilization is ${usage.utilization} (${usage.tokens}); ` +
-            "soft handoff threshold reached. At your next clean boundary, invoke the " +
-            "context-handoff skill to preserve the baton and, if work still remains, " +
-            "trigger_handoff directly before the window gets tighter.";
+        : `[Context Handoff] Context utilization is ${usage.utilization} (${usage.tokens}); ` +
+          (!automaticHandoffEnabled(handoffConfig.mode)
+            ? `${level} pressure threshold reached. ${MANUAL_ONLY_PRESSURE_GUIDANCE}`
+            : level === "hard"
+              ? "hard handoff threshold reached. Invoke the context-handoff skill NOW to " +
+                "quiesce owned background work, sync the worktree, preserve the baton, and " +
+                "trigger_handoff directly without asking first."
+              : "soft handoff threshold reached. At your next clean boundary, invoke the " +
+                "context-handoff skill to preserve the baton and, if work still remains, " +
+                "trigger_handoff directly before the window gets tighter.");
       session.send({ prompt: msg, source: "system" }).catch((error) =>
         warnOnce("nudge-send-failed", `[Context Handoff] nudge send failed: ${error.message}`));
     });
