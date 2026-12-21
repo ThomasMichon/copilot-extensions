@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import signal
 import sys
 from pathlib import Path
 
@@ -256,7 +255,6 @@ def test_describe_contract_drain_timeout_fails_without_downgrade_or_cache_poison
 ) -> None:
     observed = tmp_path / "observed-phases.jsonl"
     backend_marker = tmp_path / "backend-started"
-    holder_pid_file = tmp_path / "holder.pid"
     setup_log = tmp_path / "drain-timeout.log"
     bootstrap = tmp_path / "drain-provider.py"
     bootstrap.write_text(
@@ -264,15 +262,13 @@ def test_describe_contract_drain_timeout_fails_without_downgrade_or_cache_poison
         f"with Path({str(observed)!r}).open('a',encoding='utf-8') as out:\n"
         "    out.write(json.dumps(sys.argv[1:])+'\\n')\n"
         "if '--describe-contract' in sys.argv:\n"
-        "    child = subprocess.Popen(\n"
+        "    subprocess.Popen(\n"
         "        [sys.executable, '-c', 'import time; time.sleep(15)'],\n"
         "        stdout=sys.stdout,\n"
         "        stderr=sys.stderr,\n"
         "        close_fds=False,\n"
         "        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),\n"
         "    )\n"
-        f"    with Path({str(holder_pid_file)!r}).open('a', encoding='utf-8') as out:\n"
-        "        out.write(f'{child.pid}\\n')\n"
         "    raise SystemExit(0)\n"
         "raise SystemExit(99)\n",
         encoding="utf-8",
@@ -301,23 +297,12 @@ def test_describe_contract_drain_timeout_fails_without_downgrade_or_cache_poison
         "cached_after_backend=$cachedAfterBackend} | ConvertTo-Json -Compress -Depth 5\n",
         encoding="utf-8",
     )
-    holder_pids: list[int] = []
-    try:
-        result = run_caller_owned(
-            [_pwsh(), "-NoProfile", "-NoLogo", "-File", str(driver)],
-            cwd=tmp_path, timeout=30, max_stdout_bytes=65536, max_stderr_bytes=65536,
-        )
-    finally:
-        if holder_pid_file.exists():
-            for line in holder_pid_file.read_text(encoding="utf-8").splitlines():
-                raw = line.strip()
-                if raw.isdigit():
-                    holder_pids.append(int(raw))
-        for pid in holder_pids:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
+    # run_caller_owned retires its Windows Job before returning, cleaning up any
+    # remaining bounded fixture descendants without touching historical PIDs.
+    result = run_caller_owned(
+        [_pwsh(), "-NoProfile", "-NoLogo", "-File", str(driver)],
+        cwd=tmp_path, timeout=30, max_stdout_bytes=65536, max_stderr_bytes=65536,
+    )
     assert result.returncode == 0, result.stdout + result.stderr
     payload = json.loads(result.stdout)
     assert payload["direct_supported"] is False
@@ -411,6 +396,63 @@ def test_copied_no_seed_setup_refuses_direct_copilot_execution_on_contract_probe
     assert observed_phases == ["setup", "describe-contract", "returned"]
     returned_call = calls[-1]
     assert returned_call[returned_call.index("--exit-code") + 1] == "3"
+    assert (
+        "Native backend contract probe timed out after 1 seconds; "
+        "cannot determine headed preparation support; no backend started; "
+        "do not automatically retry."
+    ) in result.stderr
+    assert setup_log.read_text(encoding="utf-8") == result.stderr
+
+
+def test_describe_contract_timeout_survives_cleanup_exception(tmp_path: Path) -> None:
+    observed = tmp_path / "observed-phases.jsonl"
+    backend_marker = tmp_path / "backend-started"
+    setup_log = tmp_path / "cleanup-error.log"
+    bootstrap = tmp_path / "stalled-provider.py"
+    bootstrap.write_text(
+        "import json,sys,time\nfrom pathlib import Path\n"
+        f"with Path({str(observed)!r}).open('a',encoding='utf-8') as out:\n"
+        "    out.write(json.dumps(sys.argv[1:])+'\\n')\n"
+        "if '--describe-contract' in sys.argv:\n"
+        "    time.sleep(10)\n"
+        "raise SystemExit(99)\n",
+        encoding="utf-8",
+    )
+    marker_code = (
+        f"from pathlib import Path; Path({str(backend_marker)!r}).write_text('ran')"
+    )
+    driver = tmp_path / "cleanup-error.ps1"
+    driver.write_text(
+        f". {_literal(SCRIPT)}\n"
+        f"$env:WORKTREE_SETUP_LOG={_literal(setup_log)}\n"
+        "function Get-AwNativeSeedPhaseTimeout { param([string[]]$Arguments) return 1000 }\n"
+        "function Stop-AwNativeSeedPhaseProcess { param([Diagnostics.Process]$Process)\n"
+        "  try { if (-not $Process.HasExited) { $Process.Kill($true) } } catch {}\n"
+        "  throw [ComponentModel.Win32Exception]::new(5, 'fixture cleanup failure')\n"
+        "}\n"
+        "function Get-AwNativeSeedRuntime { param([string]$Root)\n"
+        f"  return @{{Python={_literal(sys.executable)};Bootstrap={_literal(bootstrap)}}}\n"
+        "}\n"
+        f"$code=Invoke-AwNativeSeedBackend -Root {_literal(tmp_path)} "
+        f"-Record {_literal(tmp_path / 'record.yaml')} "
+        f"-Command @({_literal(sys.executable)},'-c',{_literal(marker_code)})\n"
+        "$cached=$script:AwNativeSeedContracts.Count\n"
+        "@{code=$code;cached=$cached} | ConvertTo-Json -Compress\n",
+        encoding="utf-8",
+    )
+    result = run_caller_owned(
+        [_pwsh(), "-NoProfile", "-NoLogo", "-File", str(driver)],
+        cwd=tmp_path, timeout=30, max_stdout_bytes=65536, max_stderr_bytes=65536,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["code"] == 3
+    assert payload["cached"] == 0
+    assert not backend_marker.exists()
+    calls = [json.loads(line) for line in observed.read_text(encoding="utf-8").splitlines()]
+    assert len(calls) == 1
+    assert "--describe-contract" in calls[0] and "--phase" not in calls[0]
+    assert "Native backend phase timed out after 1 seconds" in result.stderr
     assert (
         "Native backend contract probe timed out after 1 seconds; "
         "cannot determine headed preparation support; no backend started; "

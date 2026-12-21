@@ -115,6 +115,12 @@ function Write-AwNativeSeedPhaseDiagnostic {
     try { [Console]::Error.Write($Message) } catch {}
 }
 
+function Stop-AwNativeSeedPhaseProcess {
+    param([Diagnostics.Process]$Process)
+    $Process.Kill($true)
+    $null = $Process.WaitForExit(1000)
+}
+
 function Invoke-AwNativeSeedPhase {
     param([string]$Root, [string[]]$Arguments, [hashtable]$Runtime, [hashtable]$Environment, [hashtable]$Diagnostics)
     if ($null -ne $Diagnostics) {
@@ -149,8 +155,6 @@ function Invoke-AwNativeSeedPhase {
         $stdout = $process.StandardOutput.ReadToEndAsync()
         $stderr = $process.StandardError.ReadToEndAsync()
         if (-not $process.WaitForExit($timeoutMilliseconds)) {
-            $process.Kill($true)
-            $null = $process.WaitForExit(1000)
             if ($null -ne $Diagnostics) {
                 $Diagnostics['timed_out'] = $true
                 $Diagnostics['timeout_seconds'] = $timeoutMilliseconds / 1000
@@ -159,6 +163,7 @@ function Invoke-AwNativeSeedPhase {
                 "Native backend phase timed out after $($timeoutMilliseconds / 1000) seconds; " +
                 "handoff is unconfirmed; do not automatically retry.`n"
             )
+            Stop-AwNativeSeedPhaseProcess -Process $process
             return $null
         }
         if (-not [Threading.Tasks.Task]::WaitAll(
