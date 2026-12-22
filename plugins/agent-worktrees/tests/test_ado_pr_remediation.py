@@ -697,3 +697,262 @@ def test_cli_binding_account_input_and_partial_exit(setup: tuple[Remediator, Fak
     text.write_text("x" * 65537, encoding="utf-8")
     assert dispatch(args, state_dir=tmp_path, remediator_factory=factory) == 2
     assert "64 KiB" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("verb", ["reply", "requeue"])
+def test_cli_explicit_worker_config_ignores_control_plane_collision(
+    setup: tuple[Remediator, Fake, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    verb: str,
+) -> None:
+    from agent_worktrees import config as cfg, providers, repos
+    from agent_worktrees.pr_remediation_cli import dispatch
+
+    op, fake, _ = setup
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("AGENT_HOME", str(home))
+    worker_cfg = tmp_path / "pr-worker.json"
+    worker_cfg.write_text(
+        json.dumps({
+            "repo_name": "pr-worker",
+            "repos": {
+                "pr-worker": {
+                    "anchor": str(tmp_path / "workspace"),
+                    "remote": "origin",
+                    "default_branch": "main",
+                    "pr": {
+                        "provider": "azure-devops",
+                        "repository": "Project/repository",
+                        "api_base": "https://dev.azure.com/example",
+                    },
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    ambient_calls: list[bool] = []
+
+    def ambient_related() -> dict[str, dict[str, str]]:
+        ambient_calls.append(True)
+        return {
+            "product-repo": {
+                "provider": "azure-devops",
+                "repository": "Project/repository",
+                "api_base": "https://dev.azure.com/example",
+            },
+        }
+
+    monkeypatch.setattr(cfg, "_control_plane_related_pr_map", ambient_related)
+    monkeypatch.setattr(repos, "list_repos", lambda *a, **k: [])
+    monkeypatch.setattr(providers, "get_provider", lambda provider: "native-provider")
+    monkeypatch.setattr(providers, "account_token_for_slug", lambda slug, pr: "memory-only")
+
+    def factory(provider: object, repo: str, number: int, **kwargs: Any) -> Remediator:
+        assert provider == "native-provider"
+        assert repo == "Project/repository" and number == 42
+        assert kwargs["api_base"] == "https://dev.azure.com/example"
+        return op
+
+    if verb == "reply":
+        text = tmp_path / "reply.txt"
+        text.write_text("Clarified in explicit worker config.", encoding="utf-8")
+        argv = [
+            "reply", "Project/repository", "42", "--thread", "7",
+            "--text-file", str(text),
+            "--expected-thread", thread_fingerprint(fake.discussions[0]),
+            "--idempotency-key", "worker-cfg-reply",
+            "--config", str(worker_cfg), "--json",
+        ]
+    else:
+        argv = [
+            "requeue", "Project/repository", "42", "--policy", "12",
+            "--reason", "expired", "--expected-head", HEAD,
+            "--config", str(worker_cfg), "--json",
+        ]
+    assert dispatch(argv, state_dir=tmp_path, remediator_factory=factory) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "verified"
+    assert not ambient_calls
+
+
+def test_cli_explicit_worker_config_rejects_mismatched_target_without_ambient_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    from agent_worktrees import config as cfg, providers, repos
+    from agent_worktrees.pr_remediation_cli import dispatch
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("AGENT_HOME", str(home))
+    worker_cfg = tmp_path / "pr-worker.json"
+    worker_cfg.write_text(
+        json.dumps({
+            "repo_name": "pr-worker",
+            "repos": {
+                "pr-worker": {
+                    "anchor": str(tmp_path / "workspace"),
+                    "remote": "origin",
+                    "default_branch": "main",
+                    "pr": {
+                        "provider": "azure-devops",
+                        "repository": "Project/repository",
+                        "api_base": "https://dev.azure.com/example",
+                    },
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        cfg,
+        "_control_plane_related_pr_map",
+        lambda: {
+            "other-repo": {
+                "provider": "azure-devops",
+                "repository": "Other/repository",
+                "api_base": "https://dev.azure.com/other",
+            },
+        },
+    )
+    monkeypatch.setattr(repos, "list_repos", lambda *a, **k: [])
+    monkeypatch.setattr(
+        providers, "account_token_for_slug",
+        lambda *a, **k: pytest.fail("mismatched worker config must not acquire credentials"),
+    )
+    text = tmp_path / "reply.txt"
+    text.write_text("Should be refused.", encoding="utf-8")
+    code = dispatch([
+        "reply", "Other/repository", "42", "--thread", "7",
+        "--text-file", str(text), "--expected-thread", "sha256:" + "a" * 64,
+        "--idempotency-key", "mismatch", "--config", str(worker_cfg), "--json",
+    ])
+    assert code == 2
+    assert "Explicit worker policy addresses another PR target" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_cli_explicit_config_preserves_internal_duplicate_refusal_and_ignores_ambient(
+    setup: tuple[Remediator, Fake, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    from agent_worktrees import config as cfg, providers, repos
+    from agent_worktrees.pr_remediation_cli import dispatch
+
+    op, fake, _ = setup
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("AGENT_HOME", str(home))
+    pr_entry = {
+        "provider": "azure-devops",
+        "repository": "Project/repository",
+        "api_base": "https://dev.azure.com/example",
+    }
+    monkeypatch.setattr(cfg, "_control_plane_related_pr_map", lambda: {"ambient-repo": pr_entry})
+    monkeypatch.setattr(repos, "list_repos", lambda *a, **k: [])
+    monkeypatch.setattr(providers, "get_provider", lambda provider: "native-provider")
+    monkeypatch.setattr(providers, "account_token_for_slug", lambda slug, pr: "memory-only")
+
+    dup_cfg = tmp_path / "duplicate.json"
+    dup_cfg.write_text(
+        json.dumps({
+            "repo_name": "controller",
+            "repos": {
+                "controller": {"anchor": str(tmp_path / "controller")},
+                "first": {"pr": pr_entry},
+                "second": {"pr": pr_entry},
+            },
+        }),
+        encoding="utf-8",
+    )
+    text = tmp_path / "reply.txt"
+    text.write_text("Clarified.", encoding="utf-8")
+    code = dispatch([
+        "reply", "Project/repository", "42", "--thread", "7",
+        "--text-file", str(text), "--expected-thread", thread_fingerprint(fake.discussions[0]),
+        "--idempotency-key", "dup", "--config", str(dup_cfg), "--json",
+    ])
+    assert code == 2
+    assert "Multiple related definitions claim the same PR repository" in json.loads(capsys.readouterr().out)["error"]
+
+    single_cfg = tmp_path / "single.json"
+    single_cfg.write_text(
+        json.dumps({
+            "repo_name": "controller",
+            "repos": {
+                "controller": {"anchor": str(tmp_path / "controller")},
+                "target": {"pr": pr_entry},
+            },
+        }),
+        encoding="utf-8",
+    )
+    assert dispatch(
+        [
+            "reply", "Project/repository", "42", "--thread", "7",
+            "--text-file", str(text), "--expected-thread", thread_fingerprint(fake.discussions[0]),
+            "--idempotency-key", "single-explicit", "--config", str(single_cfg), "--json",
+        ],
+        state_dir=tmp_path,
+        remediator_factory=lambda *a, **k: op,
+    ) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "verified"
+
+
+def test_pr_watch_wait_explicit_worker_config_ignores_control_plane_collision(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    from agent_worktrees import config as cfg, pr_cli, pr_watch, repos
+    from agent_worktrees.pr_snapshot import PRSnapshot
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("AGENT_HOME", str(home))
+    worker_cfg = tmp_path / "pr-worker.json"
+    worker_cfg.write_text(
+        json.dumps({
+            "repo_name": "pr-worker",
+            "repos": {
+                "pr-worker": {
+                    "anchor": str(tmp_path / "workspace"),
+                    "remote": "origin",
+                    "default_branch": "main",
+                    "pr": {
+                        "provider": "azure-devops",
+                        "repository": "Project/repository",
+                        "api_base": "https://dev.azure.com/example",
+                    },
+                },
+            },
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        cfg,
+        "_control_plane_related_pr_map",
+        lambda: {
+            "product-repo": {
+                "provider": "azure-devops",
+                "repository": "Project/repository",
+                "api_base": "https://dev.azure.com/example",
+            },
+        },
+    )
+    monkeypatch.setattr(repos, "list_repos", lambda *a, **k: [])
+    monkeypatch.setattr(pr_cli, "_tracked_pr_head_evidence", lambda *a: ("", ""))
+    monkeypatch.setattr(
+        pr_watch, "build_fetch",
+        lambda *a, **k: lambda: PRSnapshot(pr_state="closed", merged=True),
+    )
+    code = pr_cli.cmd_pr_watch_dispatch([
+        "wait", "Project/repository", "42", "--foreground-only", "--timeout", "1",
+        "--config", str(worker_cfg), "--json",
+    ])
+    assert code == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["repo"] == "Project/repository" and out["pr"] == 42

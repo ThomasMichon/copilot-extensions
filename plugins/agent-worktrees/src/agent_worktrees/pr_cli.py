@@ -551,7 +551,7 @@ def cmd_pr_watch_dispatch(argv: list[str]) -> int:
                     "project; pass an explicit repo slug"
                 )
         from . import pr_config
-        if read_only and args.config:
+        if args.config:
             from .pr_read_context import resolve_read_repo_config
             resolution = resolve_read_repo_config(config, args.repo, explicit=True)
         else:
