@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -14,6 +15,7 @@ from urllib.parse import urlparse
 from ..pr_checks import MAX_FAILURES as MAX_FAILURES, MAX_TEXT_CHARS as MAX_TEXT_CHARS
 from ..pr_checks import CheckFailure, ChecksReport, diagnostic_text as _text
 from .github_check_pages import check_run_evidence_from_pages
+from .observation_credentials import ObservationCredentialError
 
 FAILED_CONCLUSIONS = frozenset({
     "failure", "timed_out", "action_required", "cancelled", "startup_failure", "stale",
@@ -22,6 +24,21 @@ _CONCLUSIONS = FAILED_CONCLUSIONS | {"success", "neutral", "skipped"}
 _RUN_STATES = frozenset({"queued", "in_progress", "completed", "waiting", "requested", "pending"})
 _ACTIONS_APP_ID = 15368
 _ACTIONS_RUN_URL = re.compile(r"/actions/runs/([1-9][0-9]*)(?:/job/[1-9][0-9]*)?(?:[/?#]|$)")
+_LINEAGE_MAX_REPOS = 64
+_LINEAGE_MAX_ENTRIES = 512
+_LINEAGE_BACKOFF_SECONDS = 60.0
+_WorkflowIdentity = tuple[int, str]
+_LineageKey = tuple[str, int] | tuple[str, int, str]
+_WORKFLOW_RUN_CACHE: dict[tuple[str, str], dict[int, _WorkflowIdentity]] = {}
+_WORKFLOW_SUITE_CACHE: dict[tuple[str, str], dict[int, _WorkflowIdentity]] = {}
+_WORKFLOW_BACKOFF: dict[tuple[str, str, str], float] = {}
+
+
+def clear_workflow_lineage_cache() -> None:
+    """Clear cached Actions workflow-lineage lookups and failure backoffs."""
+    _WORKFLOW_RUN_CACHE.clear()
+    _WORKFLOW_SUITE_CACHE.clear()
+    _WORKFLOW_BACKOFF.clear()
 _TIMESTAMP = re.compile(
     r"(?P<clock>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-5][0-9](?::[0-5][0-9])?)"
     r"(?:[.,](?P<fraction>[0-9]{1,6}))?(?P<offset>Z|[+-][0-9]{2}(?::?[0-5][0-9])?)"
@@ -47,6 +64,8 @@ class _Attempt:
     run_id: int
     started: datetime
     finished: datetime | None
+    actions_run_id: int | None = None
+    suite_id: int | None = None
 
 
 def _time(value: object) -> datetime | None:
@@ -96,29 +115,32 @@ def _suite_id(run: Mapping[str, object]) -> int | None:
 def _run_lineage(
     run: Mapping[str, object],
     app_id: int,
-    workflow_by_run: Mapping[int, int],
-    workflow_by_suite: Mapping[int, int],
-) -> tuple[str, int] | None:
+    workflow_by_run: Mapping[int, _WorkflowIdentity],
+    workflow_by_suite: Mapping[int, _WorkflowIdentity],
+) -> _LineageKey | None:
     suite_id = _suite_id(run)
     if "check_suite" in run and suite_id is None:
         return None
     if _is_actions_run(run, app_id):
         actions_id = _actions_run_id(run)
-        wf_from_run = workflow_by_run.get(actions_id) if actions_id is not None else None
+        # Actions runs require proven workflow + event lineage across distinct
+        # workflow runs; never fall back to same-run/same-suite keys because
+        # sequential matrix jobs in one run share both run_id and check_suite.
+        if actions_id is None:
+            return None
+        wf_from_run = workflow_by_run.get(actions_id)
         wf_from_suite = workflow_by_suite.get(suite_id) if suite_id is not None else None
         if wf_from_run is not None and wf_from_suite is not None and wf_from_run != wf_from_suite:
             return None
-        wf_id = wf_from_run if wf_from_run is not None else wf_from_suite
-        if wf_id is not None:
-            return ("workflow", wf_id)
-        if actions_id is not None:
-            return ("actions-run", actions_id)
-        return ("suite", suite_id) if suite_id is not None else None
+        wf = wf_from_run if wf_from_run is not None else wf_from_suite
+        if wf is None:
+            return None
+        return ("workflow", wf[0], wf[1])
     return ("suite", suite_id) if suite_id is not None else None
 
 
-def _needs_actions_workflow_lineage(runs: Sequence[object]) -> bool:
-    by_key: dict[tuple[str, int], list[tuple[bool, int | None]]] = {}
+def _candidate_actions_ids(runs: Sequence[object]) -> tuple[set[int], set[int]]:
+    by_key: dict[tuple[str, int], list[tuple[bool, int | None, int | None]]] = {}
     for run in runs:
         if not isinstance(run, dict):
             continue
@@ -132,73 +154,149 @@ def _needs_actions_workflow_lineage(runs: Sequence[object]) -> bool:
             str(run.get("status", "")).strip().lower() == "completed"
             and str(run.get("conclusion", "")).strip().lower() in FAILED_CONCLUSIONS
         )
-        by_key.setdefault((name.casefold(), app_id), []).append((failed, _actions_run_id(run)))
+        by_key.setdefault((name.casefold(), app_id), []).append(
+            (failed, _actions_run_id(run), _suite_id(run)),
+        )
+    need_runs: set[int] = set()
+    need_suites: set[int] = set()
     for entries in by_key.values():
-        if len(entries) >= 2 and any(failed for failed, _ in entries):
-            run_ids = {run_id for _, run_id in entries if run_id is not None}
-            if len(run_ids) >= 2 or any(run_id is None for _, run_id in entries):
-                return True
-    return False
+        if len(entries) >= 2 and any(failed for failed, _, _ in entries):
+            run_ids = {run_id for _, run_id, _ in entries if run_id is not None}
+            # Only distinct workflow runs can supersede each other; skip lookup
+            # when all runs share one actions_run_id (e.g. same-run matrix jobs).
+            if len(run_ids) >= 2:
+                need_runs.update(run_ids)
+                need_suites.update(suite_id for _, _, suite_id in entries if suite_id is not None)
+    return need_runs, need_suites
+
+
+def _cache_store(
+    cache_key: tuple[str, str],
+    by_run: Mapping[int, _WorkflowIdentity],
+    by_suite: Mapping[int, _WorkflowIdentity],
+) -> None:
+    if cache_key not in _WORKFLOW_RUN_CACHE and len(_WORKFLOW_RUN_CACHE) >= _LINEAGE_MAX_REPOS:
+        oldest = next(iter(_WORKFLOW_RUN_CACHE))
+        _WORKFLOW_RUN_CACHE.pop(oldest, None)
+        _WORKFLOW_SUITE_CACHE.pop(oldest, None)
+    run_map = _WORKFLOW_RUN_CACHE.setdefault(cache_key, {})
+    suite_map = _WORKFLOW_SUITE_CACHE.setdefault(cache_key, {})
+    run_map.update(by_run)
+    suite_map.update(by_suite)
+    while len(run_map) > _LINEAGE_MAX_ENTRIES:
+        run_map.pop(next(iter(run_map)))
+    while len(suite_map) > _LINEAGE_MAX_ENTRIES:
+        suite_map.pop(next(iter(suite_map)))
+
+
+def _record_backoff(backoff_key: tuple[str, str, str], now: float) -> None:
+    if len(_WORKFLOW_BACKOFF) >= _LINEAGE_MAX_REPOS * 4:
+        expired = [k for k, deadline in _WORKFLOW_BACKOFF.items() if deadline <= now]
+        for k in expired:
+            _WORKFLOW_BACKOFF.pop(k, None)
+        if len(_WORKFLOW_BACKOFF) >= _LINEAGE_MAX_REPOS * 4:
+            _WORKFLOW_BACKOFF.pop(next(iter(_WORKFLOW_BACKOFF)))
+    _WORKFLOW_BACKOFF[backoff_key] = now + _LINEAGE_BACKOFF_SECONDS
 
 
 def _read_workflow_lineage(
     repo: str, sha: str, *, host: str,
     invoke: Callable[[list[str]], subprocess.CompletedProcess[str]],
-) -> tuple[dict[int, int], dict[int, int]]:
-    workflow_by_run: dict[int, int] = {}
-    workflow_by_suite: dict[int, int] = {}
+    need_runs: set[int],
+    need_suites: set[int],
+    clock: Callable[[], float] = time.monotonic,
+) -> tuple[dict[int, _WorkflowIdentity], dict[int, _WorkflowIdentity]]:
+    cache_key = (host.casefold(), repo.casefold())
+    backoff_key = (cache_key[0], cache_key[1], sha)
+    cached_runs = dict(_WORKFLOW_RUN_CACHE.get(cache_key, ()))
+    cached_suites = dict(_WORKFLOW_SUITE_CACHE.get(cache_key, ()))
+    if need_runs.issubset(cached_runs) and need_suites.issubset(cached_suites):
+        return cached_runs, cached_suites
+    now = clock()
+    if _WORKFLOW_BACKOFF.get(backoff_key, 0.0) > now:
+        return cached_runs, cached_suites
+
+    workflow_by_run: dict[int, _WorkflowIdentity] = {}
+    workflow_by_suite: dict[int, _WorkflowIdentity] = {}
     seen_runs: set[int] = set()
     records = 0
     for page in range(1, 22):
-        proc = invoke([
-            "gh", "api", "--hostname", host,
-            f"/repos/{repo}/actions/runs?head_sha={sha}&per_page=100&page={page}",
-        ])
+        try:
+            proc = invoke([
+                "gh", "api", "--hostname", host,
+                f"/repos/{repo}/actions/runs?head_sha={sha}&per_page=100&page={page}",
+            ])
+        except ObservationCredentialError as exc:
+            if (exc.details or {}).get("http_status") == 403:
+                _record_backoff(backoff_key, now)
+                return cached_runs, cached_suites
+            raise
         if proc.returncode != 0:
-            return {}, {}
+            _record_backoff(backoff_key, now)
+            return cached_runs, cached_suites
         try:
             body = json.loads(proc.stdout or "")
         except (ValueError, TypeError):
-            return {}, {}
+            _record_backoff(backoff_key, now)
+            return cached_runs, cached_suites
         batch = body.get("workflow_runs") if isinstance(body, dict) else None
         total = body.get("total_count") if isinstance(body, dict) else None
         if (
             not isinstance(batch, list) or type(total) is not int
             or not 0 <= total <= 2_000 or len(batch) > 100
         ):
-            return {}, {}
+            _record_backoff(backoff_key, now)
+            return cached_runs, cached_suites
         for item in batch:
             if not isinstance(item, dict) or item.get("head_sha") != sha:
-                return {}, {}
+                _record_backoff(backoff_key, now)
+                return cached_runs, cached_suites
             run_id = item.get("id")
             wf_id = item.get("workflow_id")
             suite_id = item.get("check_suite_id")
-            if type(run_id) is not int or run_id <= 0 or type(wf_id) is not int or wf_id <= 0:
-                return {}, {}
+            raw_event = item.get("event")
+            event = raw_event.strip().lower() if isinstance(raw_event, str) else ""
+            if (
+                type(run_id) is not int or run_id <= 0
+                or type(wf_id) is not int or wf_id <= 0
+                or not event
+            ):
+                _record_backoff(backoff_key, now)
+                return cached_runs, cached_suites
             if run_id in seen_runs:
                 continue
             seen_runs.add(run_id)
-            workflow_by_run[run_id] = wf_id
+            identity = (wf_id, event)
+            workflow_by_run[run_id] = identity
             if type(suite_id) is int and suite_id > 0:
                 prev = workflow_by_suite.get(suite_id)
-                if prev is not None and prev != wf_id:
-                    return {}, {}
-                workflow_by_suite[suite_id] = wf_id
+                if prev is not None and prev != identity:
+                    _record_backoff(backoff_key, now)
+                    return cached_runs, cached_suites
+                workflow_by_suite[suite_id] = identity
         records += len(batch)
         if records >= total or len(batch) < 100:
-            return (workflow_by_run, workflow_by_suite) if len(seen_runs) == total else ({}, {})
-    return {}, {}
+            if len(seen_runs) == total:
+                _cache_store(cache_key, workflow_by_run, workflow_by_suite)
+                _WORKFLOW_BACKOFF.pop(backoff_key, None)
+                cached_runs.update(workflow_by_run)
+                cached_suites.update(workflow_by_suite)
+                return cached_runs, cached_suites
+            _record_backoff(backoff_key, now)
+            return cached_runs, cached_suites
+    _record_backoff(backoff_key, now)
+    return cached_runs, cached_suites
 
 
 def _superseded_runs(
     runs: Sequence[object],
     *,
     expected_head: str = "",
-    workflow_by_run: Mapping[int, int] = {},
-    workflow_by_suite: Mapping[int, int] = {},
+    workflow_by_run: Mapping[int, _WorkflowIdentity] = {},
+    workflow_by_suite: Mapping[int, _WorkflowIdentity] = {},
 ) -> set[int]:
-    series: dict[tuple[str, int, tuple[str, int]], list[_Attempt]] = {}
-    poisoned_series: set[tuple[str, int, tuple[str, int]]] = set()
+    series: dict[tuple[str, int, _LineageKey], list[_Attempt]] = {}
+    poisoned_series: set[tuple[str, int, _LineageKey]] = set()
     poisoned_app_name: set[tuple[str, int]] = set()
     for index, run in enumerate(runs):
         if not isinstance(run, dict):
@@ -233,13 +331,40 @@ def _superseded_runs(
         ):
             poisoned_series.add(key)
             continue
-        series.setdefault(key, []).append(_Attempt(index, run_id, started, finished))
+        actions_id = _actions_run_id(run) if lineage[0] == "workflow" else None
+        suite_id = _suite_id(run)
+        series.setdefault(key, []).append(
+            _Attempt(index, run_id, started, finished, actions_id, suite_id),
+        )
 
     superseded: set[int] = set()
     for key, attempts in series.items():
         if key in poisoned_series or (key[0], key[1]) in poisoned_app_name or len(attempts) < 2:
             continue
         attempts.sort(key=lambda attempt: attempt.run_id)
+        if key[2][0] == "workflow":
+            # In GitHub Actions, multiple same-name check runs sharing one
+            # workflow run or check suite (e.g. sequential max-parallel: 1
+            # matrix jobs) are independent sibling jobs, not retries.
+            seen_actions_runs: set[int] = set()
+            seen_suites: set[int] = set()
+            ambiguous_workflow = False
+            for attempt in attempts:
+                if (
+                    attempt.actions_run_id is None
+                    or attempt.actions_run_id in seen_actions_runs
+                    or (attempt.suite_id is not None and attempt.suite_id in seen_suites)
+                ):
+                    ambiguous_workflow = True
+                    break
+                seen_actions_runs.add(attempt.actions_run_id)
+                if attempt.suite_id is not None:
+                    seen_suites.add(attempt.suite_id)
+            if ambiguous_workflow or any(
+                (a.actions_run_id or 0) >= (b.actions_run_id or 0)
+                for a, b in pairwise(attempts)
+            ):
+                continue
         # Every consecutive pair must be strictly sequential (a finished before b
         # started). Any overlapping pair proves concurrent same-name jobs exist,
         # so a later third run cannot unambiguously supersede either of them.
@@ -319,12 +444,15 @@ def read_checks(
     proc = _read_pages(argv, invoke) if renew_per_page else invoke(argv)
     evidence = check_run_evidence_from_pages(proc.stdout or "")
     runs_complete = evidence.complete and proc.returncode == 0
-    workflow_by_run: dict[int, int] = {}
-    workflow_by_suite: dict[int, int] = {}
-    if runs_complete and _needs_actions_workflow_lineage(evidence.runs):
-        workflow_by_run, workflow_by_suite = _read_workflow_lineage(
-            repo, sha, host=host, invoke=invoke,
-        )
+    workflow_by_run: dict[int, _WorkflowIdentity] = {}
+    workflow_by_suite: dict[int, _WorkflowIdentity] = {}
+    if runs_complete:
+        need_runs, need_suites = _candidate_actions_ids(evidence.runs)
+        if need_runs:
+            workflow_by_run, workflow_by_suite = _read_workflow_lineage(
+                repo, sha, host=host, invoke=invoke,
+                need_runs=need_runs, need_suites=need_suites,
+            )
     return checks_from_data(
         data, evidence.runs, runs_complete=runs_complete,
         expected_head=sha, workflow_by_run=workflow_by_run,
@@ -334,8 +462,8 @@ def read_checks(
 
 def checks_from_data(
     data: object, runs: Sequence[object], *, runs_complete: bool, expected_head: str = "",
-    workflow_by_run: Mapping[int, int] | None = None,
-    workflow_by_suite: Mapping[int, int] | None = None,
+    workflow_by_run: Mapping[int, _WorkflowIdentity] | None = None,
+    workflow_by_suite: Mapping[int, _WorkflowIdentity] | None = None,
 ) -> ChecksReport:
     """Normalize native REST evidence and equivalent typed query evidence alike."""
     failures: list[CheckFailure] = []

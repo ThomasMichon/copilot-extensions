@@ -386,10 +386,16 @@ def test_github_three_run_overlap_refuses_supersession() -> None:
     assert report.superseded_failures == ()
 
 
-@pytest.mark.parametrize("case", ["same-workflow", "independent-workflows", "workflow-lookup-unavailable"])
+@pytest.mark.parametrize("case", [
+    "same-workflow",
+    "independent-workflows",
+    "different-event",
+    "workflow-lookup-unavailable",
+])
 def test_github_actions_requires_stable_workflow_lineage(case: str) -> None:
-    from agent_worktrees.providers.github_checks import read_checks
+    from agent_worktrees.providers.github_checks import clear_workflow_lineage_cache, read_checks
 
+    clear_workflow_lineage_cache()
     old_actions = {
         **_run(100, "10:00:00Z", "10:01:00Z", "failure", app=15368, suite=1001),
         "app": {"id": 15368, "slug": "github-actions"},
@@ -417,12 +423,13 @@ def test_github_actions_requires_stable_workflow_lineage(case: str) -> None:
         assert "/actions/runs?" in endpoint
         if case == "workflow-lookup-unavailable":
             return subprocess.CompletedProcess(args, 1, "", "unavailable")
-        wf_new = 777 if case == "same-workflow" else 888
+        wf_new = 888 if case == "independent-workflows" else 777
+        event_new = "push" if case == "different-event" else "pull_request_target"
         payload = {
             "total_count": 2,
             "workflow_runs": [
-                {"id": 44100, "workflow_id": 777, "check_suite_id": 1001, "head_sha": HEAD},
-                {"id": 44200, "workflow_id": wf_new, "check_suite_id": 1002, "head_sha": HEAD},
+                {"id": 44100, "workflow_id": 777, "event": "pull_request_target", "check_suite_id": 1001, "head_sha": HEAD},
+                {"id": 44200, "workflow_id": wf_new, "event": event_new, "check_suite_id": 1002, "head_sha": HEAD},
             ],
         }
         return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
@@ -437,3 +444,184 @@ def test_github_actions_requires_stable_workflow_lineage(case: str) -> None:
         assert report.state == "failure"
         assert report.failures == (expected_history,)
         assert report.superseded_failures == ()
+
+
+@pytest.mark.parametrize("mode", ["same-run-matrix", "multi-job-workflow"])
+def test_github_actions_same_name_matrix_jobs_are_not_retries(mode: str) -> None:
+    """Sequential same-name matrix jobs in one Actions run (or a workflow run
+    that emits multiple same-name jobs) must never hide an earlier failure."""
+    from agent_worktrees.providers.github_checks import clear_workflow_lineage_cache, read_checks
+
+    clear_workflow_lineage_cache()
+    matrix_fail = {
+        **_run(100, "10:00:00Z", "10:01:00Z", "failure", app=15368, suite=1001),
+        "app": {"id": 15368, "slug": "github-actions"},
+        "details_url": f"https://github.com/{REPO}/actions/runs/44100/job/100",
+        "html_url": f"https://github.com/{REPO}/actions/runs/44100/job/100",
+    }
+    matrix_pass = {
+        **_run(101, "10:02:00Z", "10:03:00Z", "success", app=15368, suite=1001),
+        "app": {"id": 15368, "slug": "github-actions"},
+        "details_url": f"https://github.com/{REPO}/actions/runs/44100/job/101",
+        "html_url": f"https://github.com/{REPO}/actions/runs/44100/job/101",
+    }
+    later_pass = {
+        **_run(200, "10:05:00Z", "10:06:00Z", "success", app=15368, suite=1002),
+        "app": {"id": 15368, "slug": "github-actions"},
+        "details_url": f"https://github.com/{REPO}/actions/runs/44200/job/200",
+        "html_url": f"https://github.com/{REPO}/actions/runs/44200/job/200",
+    }
+    runs = [matrix_fail, matrix_pass] if mode == "same-run-matrix" else [matrix_fail, matrix_pass, later_pass]
+    actions_calls = 0
+
+    def invoke(args: list[str]) -> subprocess.CompletedProcess[str]:
+        nonlocal actions_calls
+        endpoint = args[-1]
+        if endpoint.endswith("/status"):
+            return subprocess.CompletedProcess(args, 0, '{"statuses":[]}', "")
+        if endpoint.endswith("/check-runs"):
+            return subprocess.CompletedProcess(args, 0, json.dumps({"check_runs": runs, "total_count": len(runs)}), "")
+        actions_calls += 1
+        payload = {
+            "total_count": 2,
+            "workflow_runs": [
+                {"id": 44100, "workflow_id": 777, "event": "pull_request", "check_suite_id": 1001, "head_sha": HEAD},
+                {"id": 44200, "workflow_id": 777, "event": "pull_request", "check_suite_id": 1002, "head_sha": HEAD},
+            ],
+        }
+        return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
+
+    report = read_checks(REPO, HEAD, host="github.com", invoke=invoke)
+    assert report.complete is True
+    assert report.state == "failure"
+    assert len(report.failures) == 1 and report.failures[0].url.endswith("/job/100")
+    assert report.superseded_failures == ()
+    if mode == "same-run-matrix":
+        assert actions_calls == 0
+
+
+def test_github_actions_lineage_caches_and_backs_off_repeated_polls() -> None:
+    from agent_worktrees.providers.github_checks import clear_workflow_lineage_cache, read_checks
+
+    old_actions = {
+        **_run(100, "10:00:00Z", "10:01:00Z", "failure", app=15368, suite=1001),
+        "app": {"id": 15368, "slug": "github-actions"},
+        "details_url": f"https://github.com/{REPO}/actions/runs/44100/job/100",
+        "html_url": f"https://github.com/{REPO}/actions/runs/44100/job/100",
+    }
+    new_actions = {
+        **_run(200, "10:05:00Z", "10:06:00Z", "success", app=15368, suite=1002),
+        "app": {"id": 15368, "slug": "github-actions"},
+        "details_url": f"https://github.com/{REPO}/actions/runs/44200/job/200",
+        "html_url": f"https://github.com/{REPO}/actions/runs/44200/job/200",
+    }
+
+    # 1. Success path: second unchanged-head poll reuses cached lineage (0 extra calls).
+    clear_workflow_lineage_cache()
+    actions_calls = 0
+
+    def invoke_ok(args: list[str]) -> subprocess.CompletedProcess[str]:
+        nonlocal actions_calls
+        endpoint = args[-1]
+        if endpoint.endswith("/status"):
+            return subprocess.CompletedProcess(args, 0, '{"statuses":[]}', "")
+        if endpoint.endswith("/check-runs"):
+            return subprocess.CompletedProcess(
+                args, 0, json.dumps({"check_runs": [old_actions, new_actions], "total_count": 2}), "",
+            )
+        actions_calls += 1
+        return subprocess.CompletedProcess(args, 0, json.dumps({
+            "total_count": 2,
+            "workflow_runs": [
+                {"id": 44100, "workflow_id": 777, "event": "pull_request", "check_suite_id": 1001, "head_sha": HEAD},
+                {"id": 44200, "workflow_id": 777, "event": "pull_request", "check_suite_id": 1002, "head_sha": HEAD},
+            ],
+        }), "")
+
+    first = read_checks(REPO, HEAD, host="github.com", invoke=invoke_ok)
+    second = read_checks(REPO, HEAD, host="github.com", invoke=invoke_ok)
+    assert first == second and first.state == "success" and actions_calls == 1
+
+    # 2. Failure backoff path: repeated poll after failure makes 0 extra /actions/runs calls.
+    clear_workflow_lineage_cache()
+    fail_calls = 0
+
+    def invoke_fail(args: list[str]) -> subprocess.CompletedProcess[str]:
+        nonlocal fail_calls
+        endpoint = args[-1]
+        if endpoint.endswith("/status"):
+            return subprocess.CompletedProcess(args, 0, '{"statuses":[]}', "")
+        if endpoint.endswith("/check-runs"):
+            return subprocess.CompletedProcess(
+                args, 0, json.dumps({"check_runs": [old_actions, new_actions], "total_count": 2}), "",
+            )
+        fail_calls += 1
+        return subprocess.CompletedProcess(args, 1, "", "HTTP 403 Forbidden")
+
+    r1 = read_checks(REPO, HEAD, host="github.com", invoke=invoke_fail)
+    r2 = read_checks(REPO, HEAD, host="github.com", invoke=invoke_fail)
+    assert r1.state == "failure" and r2.state == "failure" and fail_calls == 1
+
+
+@pytest.mark.parametrize("transport", ["cli-renewable", "direct-http"])
+def test_github_actions_optional_403_degrades_without_aborting_snapshot(transport: str) -> None:
+    from agent_worktrees.providers.github_checks import clear_workflow_lineage_cache
+
+    clear_workflow_lineage_cache()
+    old_actions = {
+        **_run(100, "10:00:00Z", "10:01:00Z", "failure", app=15368, suite=1001),
+        "app": {"id": 15368, "slug": "github-actions"},
+        "details_url": f"https://github.com/{REPO}/actions/runs/44100/job/100",
+        "html_url": f"https://github.com/{REPO}/actions/runs/44100/job/100",
+    }
+    new_actions = {
+        **_run(200, "10:05:00Z", "10:06:00Z", "success", app=15368, suite=1002),
+        "app": {"id": 15368, "slug": "github-actions"},
+        "details_url": f"https://github.com/{REPO}/actions/runs/44200/job/200",
+        "html_url": f"https://github.com/{REPO}/actions/runs/44200/job/200",
+    }
+
+    def native_read(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        endpoint = argv[-1]
+        if endpoint.endswith("/status"):
+            return subprocess.CompletedProcess(argv, 0, '{"statuses":[]}', "")
+        if "/check-runs" in endpoint:
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({"check_runs": [old_actions, new_actions], "total_count": 2}), "",
+            )
+        assert "/actions/runs?" in endpoint
+        if transport == "direct-http":
+            raise ObservationCredentialError(
+                "observation authorization lost", transient=True, details={"http_status": 403},
+            )
+        return subprocess.CompletedProcess(argv, 1, "", "gh: Resource not accessible by integration (HTTP 403)")
+
+    selected = github.GitHubProvider()
+    report = selected._checks_report(
+        REPO, HEAD, None, host="github.com",
+        credential_env=lambda: {"GH_TOKEN": "tok"},
+        native_read=native_read,
+    )
+    assert report.complete is True
+    assert report.state == "failure"
+    assert len(report.failures) == 1 and report.failures[0].url.endswith("/job/100")
+    assert report.superseded_failures == ()
+
+    # HTTP 401 and credential-source failures still abort the observation.
+    clear_workflow_lineage_cache()
+
+    def native_read_401(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        if "/actions/runs?" in argv[-1]:
+            if transport == "direct-http":
+                raise ObservationCredentialError(
+                    "observation authorization lost", transient=True, details={"http_status": 401},
+                )
+            return subprocess.CompletedProcess(argv, 1, "", "gh: Bad credentials (HTTP 401)")
+        return native_read(argv)
+
+    with pytest.raises(ObservationCredentialError):
+        selected._checks_report(
+            REPO, HEAD, None, host="github.com",
+            credential_env=lambda: {"GH_TOKEN": "tok"},
+            native_read=native_read_401,
+        )

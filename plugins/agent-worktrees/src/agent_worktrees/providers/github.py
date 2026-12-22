@@ -451,12 +451,12 @@ class GitHubProvider:
                 env=credential_env() if credential_env is not None else self._env(token, host=host),
                 **({"max_stdout_bytes": 1_048_576} if credential_env is not None else {}),
             )
-            if (
-                credential_env is not None and proc.returncode
-                and any(code in (proc.stderr or proc.stdout or "").lower()
-                        for code in ("http 401", "http 403"))
-            ):
-                raise ObservationCredentialError("GitHub observation authorization lost", transient=True)
+            lower = (proc.stderr or proc.stdout or "").lower()
+            if credential_env is not None and proc.returncode and ("http 401" in lower or "http 403" in lower):
+                raise ObservationCredentialError(
+                    "GitHub observation authorization lost", transient=True,
+                    details={"http_status": 401 if "http 401" in lower else 403},
+                )
             return proc
 
         return read_checks(
