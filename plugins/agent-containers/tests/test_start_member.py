@@ -247,3 +247,99 @@ def test_start_single_member_refuses_external_owner_and_drifted_restricted_polic
     )
     assert fleet.start(restricted_cfg, "sandbox-1") == ["sandbox-1"]
     assert started == ["sandbox-1"]
+
+
+def test_start_single_driver_member_ignores_unrelated_hung_driver(
+    fake: SimpleNamespace,
+    no_docker: None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hung_script = tmp_path / "hung_driver.py"
+    hung_marker = tmp_path / "hung-invoked"
+    hung_script.write_text(
+        "import pathlib, time\n"
+        f"pathlib.Path({str(hung_marker)!r}).write_text('called', encoding='utf-8')\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    (fake.drivers / "hung-driver.json").write_text(
+        json.dumps({
+            "schema_version": 1,
+            "name": "hung-driver",
+            "command": [sys.executable, str(hung_script)],
+        }),
+        encoding="utf-8",
+    )
+    path = tmp_path / "containers.yaml"
+    path.write_text(
+        "fleets:\n"
+        "  example:\n"
+        "    size: 2\n"
+        "    driver: example-driver\n"
+        "  stalled:\n"
+        "    size: 1\n"
+        "    driver: hung-driver\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGENT_CONTAINERS_CONFIG", str(path))
+    cfg = config_mod.load_config(strict=True)
+
+    fleet.reconcile_up(cfg, "example")
+    # Stop example-2 via direct driver dispatch (without full inventory).
+    assert runtime_drivers.dispatch("example-2", "stop")[0]
+
+    assert fleet.start(cfg, "example-2") == ["example-2"]
+    assert not hung_marker.exists()
+    # A missing member inside the healthy driver's namespace also stays scoped.
+    with pytest.raises(RuntimeError, match="example-99.*not defined"):
+        fleet.start(cfg, "example-99")
+    assert not hung_marker.exists()
+
+
+def test_start_unknown_or_unfiltered_docker_target_scans_inventory_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = ContainersConfig(
+        fleets={
+            "docker-fleet": FleetConfig(size=1),
+            "driver-fleet": FleetConfig(size=1, driver="example-driver"),
+        },
+    )
+    list_calls = 0
+
+    def fake_list(_cfg: ContainersConfig, **_kw: object) -> list[DockerContainerInfo]:
+        nonlocal list_calls
+        list_calls += 1
+        return []
+
+    monkeypatch.setattr(runtime_drivers, "scoped_member", lambda *_a, **_kw: (False, None))
+    monkeypatch.setattr(lifecycle, "list_containers", fake_list)
+    monkeypatch.setattr(
+        lifecycle,
+        "inspect_container",
+        lambda name: (_ for _ in ()).throw(lifecycle.ContainerNotFoundError(name)),
+    )
+
+    with pytest.raises(RuntimeError, match="ghost-box.*not defined"):
+        fleet.start(cfg, "ghost-box")
+    assert list_calls == 1
+
+    # Unfiltered Docker container resolved via direct inspect still scans inventory once.
+    list_calls = 0
+    started: list[str] = []
+    monkeypatch.setattr(fleet, "start_container", lambda name: started.append(name))
+    monkeypatch.setattr(
+        lifecycle,
+        "inspect_container",
+        lambda name: {
+            "Id": "b" * 64,
+            "Name": f"/{name}",
+            "State": {"Status": "exited"},
+            "Config": {"Image": "custom:latest", "Labels": {}},
+        },
+    )
+    assert fleet.start(cfg, "legacy-box") == ["legacy-box"]
+    assert started == ["legacy-box"]
+    assert list_calls == 1
+
