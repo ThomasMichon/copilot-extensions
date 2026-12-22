@@ -267,9 +267,10 @@ class Server:
                     await self._run_session(req, reader, writer)
                     return
                 resp = await self._dispatch(req)
-                if not (isinstance(req, dict) and req.get("op") == "ping"):
-                    resp = self._bound_reply(resp)
-                await self._send(writer, resp)
+                if isinstance(req, dict) and req.get("op") == "ping":
+                    await self._send(writer, resp)
+                else:
+                    await self._send_bounded(writer, resp)
                 self._busy_connections.discard(owner)
                 if req.get("op") == "shutdown" and resp.get("ok"):
                     self._stop.set()
@@ -359,17 +360,19 @@ class Server:
         active = self._frame_limit if limit is None else limit
         return f"response exceeds IPC frame limit ({active} bytes)"
 
-    def _bound_reply(self, obj: dict[str, Any]) -> dict[str, Any]:
-        if len((json.dumps(obj) + "\n").encode()) > self._frame_limit:
-            return {"ok": False, "error": self._response_limit_error()}
-        return obj
-
-    async def _send(self, writer: asyncio.StreamWriter, obj: dict[str, Any]) -> None:
+    async def _send_with_limit(self, writer: asyncio.StreamWriter,
+                               obj: dict[str, Any], limit: int) -> None:
         data = (json.dumps(obj) + "\n").encode()
-        if len(data) > MAX_FRAME:
-            data = (json.dumps({"ok": False, "error": self._response_limit_error(MAX_FRAME)}) + "\n").encode()
+        if len(data) > limit:
+            data = (json.dumps({"ok": False, "error": self._response_limit_error(limit)}) + "\n").encode()
         writer.write(data)
         await writer.drain()
+
+    async def _send(self, writer: asyncio.StreamWriter, obj: dict[str, Any]) -> None:
+        await self._send_with_limit(writer, obj, MAX_FRAME)
+
+    async def _send_bounded(self, writer: asyncio.StreamWriter, obj: dict[str, Any]) -> None:
+        await self._send_with_limit(writer, obj, self._frame_limit)
 
     async def _run_session(self, req: dict[str, Any], reader: asyncio.StreamReader,
                            writer: asyncio.StreamWriter) -> None:
