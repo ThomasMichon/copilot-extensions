@@ -319,6 +319,18 @@ async def test_custody_backend_retains_max_frame_when_ipc_limit_is_lowered(
     output: list[dict[str, Any]] = []
     cfg = load_config(str(bridge))
     connector = BackendConnector(sock, str(bridge), root, cfg, timeout=5)
+    orig_exchange = connector._exchange
+
+    async def padded_exchange(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+        token: str | None, request: dict[str, Any],
+    ) -> dict[str, Any]:
+        if request.get("op") == "backend":
+            request = {**request, "padding": "p" * (_LIMIT + 512)}
+            assert len(_wire(request)) > _LIMIT
+        return await orig_exchange(reader, writer, token, request)
+
+    monkeypatch.setattr(connector, "_exchange", padded_exchange)
     owner: Any = cast(Any, CustodySession)(cfg, output.append)
     try:
         await asyncio.wait_for(ready(), 5)

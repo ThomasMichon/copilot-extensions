@@ -221,16 +221,23 @@ class Server:
         self._connections.add(owner)
         try:
             while not self._closing and not reader.at_eof():
-                line = await _read_frame(reader, self._frame_limit, "request")
+                line = await _read_frame(reader, MAX_FRAME, "request")
                 if not line:
                     break
                 try:
                     req = json.loads(line)
                 except (ValueError, TypeError):
+                    if len(line) > self._frame_limit:
+                        raise IpcFrameTooLarge(
+                            f"request exceeds IPC frame limit ({self._frame_limit} bytes)")
                     await self._send(writer, {"ok": False, "error": "invalid JSON"})
                     continue
+                is_backend = isinstance(req, dict) and req.get("op") == "backend"
+                if not is_backend and len(line) > self._frame_limit:
+                    raise IpcFrameTooLarge(
+                        f"request exceeds IPC frame limit ({self._frame_limit} bytes)")
                 self._busy_connections.add(owner)
-                if isinstance(req, dict) and req.get("op") == "backend":
+                if is_backend:
                     try:
                         await backend.run_backend(self, req, reader, writer)
                     except (asyncio.LimitOverrunError, ValueError) as exc:
