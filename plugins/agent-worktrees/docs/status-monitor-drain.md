@@ -27,6 +27,11 @@ reported without rolling back the healthy incoming monitor. Runtime-reference an
 dev-claim settlement remains with the existing retirement lifecycle, not a new
 reaper. Unknown native identity, changed routes and unsupported incoming
 capabilities still refuse their respective operation.
+On Windows, if opening the predecessor for a native wait is denied, the monitor
+tries a query-only process handle. It checks the same birth token and reads exit
+evidence from that handle, including for a same-user elevated predecessor.
+If the query also fails, reconciliation reports unavailable native identity and
+keeps retirement pending and runtime references intact.
 Deferral requires `status-monitor-retirement-grace-v1` in the incoming
 preparation health. Restoring an older, pre-grace runtime retains the existing
 bounded native cleanup after successor publication instead of assigning that

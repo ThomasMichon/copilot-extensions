@@ -9,6 +9,7 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from . import diagnostic_exit, diagnostics
 
@@ -95,11 +96,11 @@ def _open_linux(pid: int, token: str, *, allow_exited: bool = False) -> ProcessE
         raise
 
 
-def _windows_process(pid: int) -> tuple:
+def _windows_process(pid: int) -> tuple[Any, Any, str, Callable[[], None], bool]:
     import ctypes
     from ctypes import wintypes
 
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -116,15 +117,21 @@ def _windows_process(pid: int) -> tuple:
         diagnostic_exit.PROCESS_QUERY_LIMITED_INFORMATION | diagnostic_exit.SYNCHRONIZE,
         False, pid,
     )
+    can_synchronize = bool(handle)
     if not handle:
-        error = ctypes.get_last_error()
-        if error == 87:
-            raise ProcessLookupError(errno.ESRCH, "native process no longer exists")
-        raise ctypes.WinError(error)
+        error = diagnostic_exit._windows_last_error()
+        if error == diagnostic_exit.ERROR_ACCESS_DENIED:
+            handle = kernel32.OpenProcess(diagnostic_exit.PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            if not handle:
+                error = diagnostic_exit._windows_last_error()
+        if not handle:
+            if error == 87:
+                raise ProcessLookupError(errno.ESRCH, "native process no longer exists")
+            raise diagnostic_exit._windows_error(error)
 
     def close() -> None:
         if not kernel32.CloseHandle(handle):
-            raise ctypes.WinError(ctypes.get_last_error())
+            raise diagnostic_exit._windows_error(diagnostic_exit._windows_last_error())
 
     try:
         creation, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
@@ -132,18 +139,19 @@ def _windows_process(pid: int) -> tuple:
             handle, ctypes.byref(creation), ctypes.byref(exited),
             ctypes.byref(kernel), ctypes.byref(user),
         ):
-            raise ctypes.WinError(ctypes.get_last_error())
+            raise diagnostic_exit._windows_error(diagnostic_exit._windows_last_error())
         actual = str((creation.dwHighDateTime << 32) | creation.dwLowDateTime)
-        return kernel32, handle, actual, close
+        return kernel32, handle, actual, close, can_synchronize
     except BaseException:
         close()
         raise
 
 
 def _open_windows(pid: int, token: str, *, allow_exited: bool = False) -> ProcessExitReference:
-    kernel32, handle, actual, close = _windows_process(pid)
+    kernel32, handle, actual, close, can_synchronize = _windows_process(pid)
+    wait = diagnostic_exit.wait_windows if can_synchronize else diagnostic_exit.wait_windows_query
     reference = ProcessExitReference(
-        pid, token, lambda timeout: diagnostic_exit.wait_windows(kernel32, handle, timeout), close,
+        pid, token, lambda timeout: wait(kernel32, handle, timeout), close,
     )
     try:
         if actual != token:
@@ -176,6 +184,8 @@ def _open_darwin(pid: int, token: str, *, allow_exited: bool = False) -> Process
     if not hasattr(select, "kqueue"):
         raise NotImplementedError("native Darwin process exit references require kqueue")
     queue = select.kqueue()
+    proc_filter = getattr(select, "KQ_FILTER_PROC")
+    exit_note = getattr(select, "KQ_NOTE_EXIT")
     exited = False
 
     def wait(timeout: float) -> bool:
@@ -186,11 +196,11 @@ def _open_darwin(pid: int, token: str, *, allow_exited: bool = False) -> Process
         if not events:
             return False
         event = events[0]
-        if event.flags & select.KQ_EV_ERROR:
+        if event.flags & getattr(select, "KQ_EV_ERROR"):
             raise OSError(event.data, "native Darwin process exit observation failed")
         if (
-            len(events) != 1 or event.ident != pid or event.filter != select.KQ_FILTER_PROC
-            or not event.fflags & select.KQ_NOTE_EXIT
+            len(events) != 1 or event.ident != pid or event.filter != proc_filter
+            or not event.fflags & exit_note
         ):
             raise ValueError("native Darwin process exit evidence is malformed")
         exited = True
@@ -205,10 +215,10 @@ def _open_darwin(pid: int, token: str, *, allow_exited: bool = False) -> Process
 
     try:
         require_birth_match()
-        event = select.kevent(
-            pid, filter=select.KQ_FILTER_PROC,
-            flags=select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
-            fflags=select.KQ_NOTE_EXIT,
+        event = getattr(select, "kevent")(
+            pid, filter=proc_filter,
+            flags=getattr(select, "KQ_EV_ADD") | getattr(select, "KQ_EV_ONESHOT"),
+            fflags=exit_note,
         )
         # Bracket registration with exact native birth checks. Otherwise an
         # old watch's exit could be misattributed to a newer PID incarnation
@@ -278,11 +288,12 @@ def _observe_linux(pid: int, token: str) -> bool:
 
 def _observe_windows(pid: int, token: str) -> bool:
     try:
-        kernel32, handle, actual, close = _windows_process(pid)
+        kernel32, handle, actual, close, can_synchronize = _windows_process(pid)
     except ProcessLookupError:
         return True
     try:
-        return actual != token or diagnostic_exit.wait_windows(kernel32, handle, 0)
+        wait = diagnostic_exit.wait_windows if can_synchronize else diagnostic_exit.wait_windows_query
+        return actual != token or wait(kernel32, handle, 0)
     finally:
         close()
 

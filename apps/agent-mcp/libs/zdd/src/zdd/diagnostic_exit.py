@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import math
 import select
+import time
+from typing import Any, cast
 
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_TERMINATE = 0x0001
 SYNCHRONIZE = 0x00100000
+STILL_ACTIVE = 259
+ERROR_ACCESS_DENIED = 5
 
 log = logging.getLogger("zdd")
 
@@ -22,41 +27,78 @@ def validate_timeout(timeout: float | None) -> None:
 
 
 def wait_posix(fd: int, timeout: float) -> bool:
-    poller = select.poll()
-    poller.register(fd, select.POLLIN)
+    poller = getattr(select, "poll")()
+    pollin = getattr(select, "POLLIN")
+    poller.register(fd, pollin)
     events = poller.poll(int(timeout * 1000))
-    if any(flags & (select.POLLERR | select.POLLNVAL) for _, flags in events):
+    if any(flags & (getattr(select, "POLLERR") | getattr(select, "POLLNVAL")) for _, flags in events):
         raise OSError("native process exit wait failed")
-    return any(flags & (select.POLLIN | select.POLLHUP) for _, flags in events)
+    return any(flags & (pollin | getattr(select, "POLLHUP")) for _, flags in events)
 
 
-def wait_windows(kernel32, handle, timeout: float) -> bool:
+def _windows_last_error() -> int:
+    return int(getattr(ctypes, "get_last_error")())
+
+
+def _windows_error(code: int) -> OSError:
+    return cast(OSError, getattr(ctypes, "WinError")(code))
+
+
+def wait_windows(kernel32: Any, handle: Any, timeout: float) -> bool:
     from ctypes import wintypes
 
     kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     kernel32.WaitForSingleObject.restype = wintypes.DWORD
-    result = kernel32.WaitForSingleObject(handle, int(timeout * 1000))
+    result = int(kernel32.WaitForSingleObject(handle, int(timeout * 1000)))
     if result not in (0, 0x102):
         raise OSError("native process exit wait failed")
     return result == 0
 
 
+def wait_windows_query(kernel32: Any, handle: Any, timeout: float) -> bool:
+    """Observe exit on a handle that lacks SYNCHRONIZE access."""
+    from ctypes import wintypes
+
+    deadline = time.monotonic() + timeout
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+    exit_code = wintypes.DWORD()
+    while True:
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            raise _windows_error(_windows_last_error())
+        # GetProcessTimes leaves lpExitTime undefined while running, so retain
+        # liveness when STILL_ACTIVE (259) is ambiguous without SYNCHRONIZE.
+        if exit_code.value != STILL_ACTIVE:
+            return True
+        remaining = deadline - time.monotonic()
+        if timeout <= 0 or remaining <= 0:
+            return False
+        time.sleep(min(0.05, remaining))
+
+
 def pid_alive_windows(pid: int) -> bool:
-    import ctypes
     from ctypes import wintypes
 
     try:
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32 = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
         kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         kernel32.OpenProcess.restype = wintypes.HANDLE
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         kernel32.CloseHandle.restype = wintypes.BOOL
         handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, pid)
-        if handle:
-            try:
-                return not wait_windows(kernel32, handle, 0)
-            finally:
-                kernel32.CloseHandle(handle)
-        return ctypes.get_last_error() != 87  # ERROR_INVALID_PARAMETER proves no such PID.
+        wait = wait_windows
+        if not handle:
+            error = _windows_last_error()
+            if error == ERROR_ACCESS_DENIED:
+                handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+                wait = wait_windows_query
+                if not handle:
+                    error = _windows_last_error()
+            if not handle:
+                return error != 87  # ERROR_INVALID_PARAMETER proves no such PID.
+        try:
+            return not wait(kernel32, handle, 0)
+        finally:
+            kernel32.CloseHandle(handle)
     except (OSError, ctypes.ArgumentError):
         return True
