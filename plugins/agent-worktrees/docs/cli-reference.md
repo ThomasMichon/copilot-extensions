@@ -1442,12 +1442,9 @@ The legacy `refs/pre-complete-backup` is left untouched. JSON reports the exact
 
 ### Observed check failure diagnostics
 
-GitHub `pr-watch` results (including timeouts and `checks_failed` events) and
-the `pr-status --json` live block include `check_failures`: the failing check's
-`name`, `state` (provider conclusion), `source` (`check-run` or `commit-status`),
-`url` and available `description`. Human output prints the same names and links.
-The data comes from the existing REST status/check-run reads, so it can include
-an optional automated-review check omitted by `gh pr checks`.
+GitHub and Gitea `pr-watch` results (including timeouts and `checks_failed` events) and the `pr-status --json` live block include `check_failures`: the failing check's `name`, `state` (provider conclusion), `source` (`check-run` or `commit-status`), `url` and available `description`. Human output prints the same names and links. Gitea reports the latest observed commit status per context and resolves safe server-relative links against the Gitea server. GitHub results can include optional checks omitted by `gh pr checks`.
+
+The GitHub REST reader treats a run as superseded only when complete check-run pages prove a newer run with the same name and GitHub App on the observed head. A newer run must have a higher run ID and start after the earlier completed run finishes. Failed attempts proven to be historical appear separately as `superseded_check_failures` and do not keep the current rollup failed; `superseded_check_failures_omitted` counts additional historical failures. Concurrent runs and runs without enough identity evidence still count as current.
 
 `checks_scope: "observed"` is intentional: this rollup includes optional checks,
 not just required CI. A reviewer runner failure does not mean the required CI
@@ -1468,14 +1465,9 @@ retains that exact pin for completion readback; unavailable discovery refuses.
 Completion lookup failures expose the exception type, not raw exception values.
 Merge-attempt receipts retain `merged` and `completion_verified` across providers.
 The latter is null when independent completion verification is unsupported.
-`checks_complete` reports whether both observed sources were readable/complete,
-or is null for providers that do not supply diagnostic coverage. An empty
-failure list from an unsupported provider is not proof that no failure exists.
-Known decoded failures survive missing or malformed later pages and a failed
-paginated command, with `checks_complete: false`; incomplete evidence cannot
-produce a success/none rollup.
+`checks_complete` reports whether the provider's observed check evidence was readable and complete, or is null for providers that do not supply diagnostic coverage. An empty failure list from an unsupported provider is not proof that no failure exists. Known failures survive missing or malformed pages and are reported with `checks_complete: false`; incomplete evidence cannot produce a success or none rollup.
 
-Diagnostics retain at most 64 failures per snapshot and 2,048 characters per
+Diagnostics retain at most 64 current failures and 64 superseded failures per snapshot, and 2,048 characters per
 text field. `check_failures_omitted` reports any additional failures; shortened
 text is marked `[truncated]`. Only HTTP(S) diagnostic links without embedded
 credentials are emitted. Raw annotations and job logs are not fetched on each

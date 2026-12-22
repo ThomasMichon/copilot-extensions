@@ -32,4 +32,11 @@ def snapshot_payload(snapshot: PRSnapshot, repo: str, number: int, provider: str
     }
     if snapshot.commit_shas:
         payload["commit_shas"] = list(snapshot.commit_shas)
+    if snapshot.check_failures_omitted:
+        payload["check_failures_omitted"] = snapshot.check_failures_omitted
+    if snapshot.superseded_check_failures or snapshot.superseded_check_failures_omitted:
+        payload["superseded_check_failures"] = [
+            asdict(failure) for failure in snapshot.superseded_check_failures
+        ]
+        payload["superseded_check_failures_omitted"] = snapshot.superseded_check_failures_omitted
     return payload

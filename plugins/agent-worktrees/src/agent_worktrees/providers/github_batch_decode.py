@@ -444,6 +444,8 @@ class Member:
             labels=tuple(_text(node.get("name")) for node in self._nodes("labels")),
             checks_state=checks.state, checks_complete=checks.complete,
             check_failures=checks.failures, check_failures_omitted=checks.omitted,
+            superseded_check_failures=checks.superseded_failures,
+            superseded_check_failures_omitted=checks.superseded_failures_omitted,
         )
 
 

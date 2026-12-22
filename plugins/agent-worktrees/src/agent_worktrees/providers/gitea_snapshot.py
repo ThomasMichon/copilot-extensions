@@ -8,6 +8,7 @@ import json
 import re
 from typing import Any
 
+from ..pr_checks import ChecksReport
 from ..pr_contract import PRSnapshot
 from ..pr_review_policy import normalized_review_time
 from .base import ProviderError
@@ -197,6 +198,13 @@ def snapshot(
         _commit_ancestry(owner, repo, number, head_sha, api_base, token, targets=ancestry_targets)
         if ancestry_targets else ()
     )
+    checks: ChecksReport | None = None
+    if "_combined_status_state" in getattr(owner, "__dict__", {}):
+        checks_state = owner._combined_status_state(repo, head_sha, api_base, token)
+    else:
+        checks = owner._combined_status_report(repo, head_sha, api_base, token)
+        assert checks is not None
+        checks_state = checks.state
     return PRSnapshot(
         pr_state=str(pr.get("state", "")) or "open", endpoint=owner.authority_endpoint(api_base),
         merged=bool(pr.get("merged", False)), head_sha=head_sha,
@@ -206,7 +214,9 @@ def snapshot(
         reviews_complete=reviews.complete if isinstance(reviews, ReviewCollection) else None,
         author=str((pr.get("user") or {}).get("login", "")),
         mergeable=mergeable if isinstance(mergeable, bool) else None,
-        checks_state=owner._combined_status_state(repo, head_sha, api_base, token),
+        checks_state=checks_state, checks_complete=checks.complete if checks is not None else None,
+        check_failures=checks.failures if checks is not None else (),
+        check_failures_omitted=checks.omitted if checks is not None else 0,
         labels=labels, title=str(pr.get("title", "")), draft=bool(pr.get("draft", False)),
         commit_shas=commit_shas,
     )
