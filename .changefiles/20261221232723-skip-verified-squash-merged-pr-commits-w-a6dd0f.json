@@ -1,0 +1,9 @@
+{
+  "comment": "Skip verified squash-merged PR commits when syncing a worktree or publishing a fresh PR",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
