@@ -2333,6 +2333,17 @@ def test_native_restart_preserves_bounded_exit_when_progress_holds_status_lock(
             assert release_lock.wait(5.0)
 
     try:
+        from agent_dispatch import supervisor_retirement
+        from agent_dispatch.supervisor_registration import SELF_UPDATE_EXIT_CODE
+
+        forced_exit: list[tuple[int, bool]] = []
+
+        def fake_force_exit(code: int) -> None:
+            forced_exit.append((code, lock.released))
+            release_lock.set()
+
+        monkeypatch.setattr(os, "_exit", fake_force_exit)
+
         with ThreadPoolExecutor(max_workers=1) as holder:
             lock_future = holder.submit(hold_status_lock)
             assert lock_acquired.wait(2.0)
@@ -2341,10 +2352,17 @@ def test_native_restart_preserves_bounded_exit_when_progress_holds_status_lock(
             assert daemon._maybe_self_update() is True
             elapsed = time.monotonic() - started
             assert elapsed < 1.0
-            assert lock.released is True
             assert restarted == ["agent-dispatch-supervisor.service"]
+            # Status writer is still blocked behind the lock: singleton lock
+            # must stay held until the writer stops or os._exit terminates.
+            assert lock.released is False
 
-            release_lock.set()
+            daemon.self_update_triggered = True
+            supervisor_retirement.finish_serving(daemon, single_instance=True)
+            assert forced_exit == [(SELF_UPDATE_EXIT_CODE, False)]
+            assert lock.released is True
+            assert daemon._cycle_status_future is not None
+            assert daemon._cycle_status_future.done()
             lock_future.result(timeout=2.0)
     finally:
         release_lock.set()
@@ -2533,5 +2551,240 @@ def test_write_cycle_start_preserves_existing_snapshot_on_read_unavailable(
     assert err is None and fresh is not None
     assert fresh["cycle_id"] == 1
     assert fresh["generation"] == {"pid": pid, "start_token": "live-birth"}
+
+
+def test_non_profiled_self_update_rechecks_current_version_after_withdrawing_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If current-version changes during the withdrawing status write wait,
+    detached _maybe_self_update() must not stop the incumbent or launch the
+    previously selected interpreter, and must clear withdrawing."""
+    import json
+    import os
+    from agent_dispatch import supervisor_daemon, supervisor_status_io
+    from agent_dispatch.supervisor_daemon import SupervisorDaemon
+
+    v1 = "0.29.32-dev1@ce92b51efa"
+    v2 = "0.29.33-dev1@abcdef1234"
+    (tmp_path / "current-version").write_text(v1, encoding="utf-8")
+    target_v1 = tmp_path / "versions" / v1 / ".venv" / "Scripts" / "python.exe"
+
+    status_path = tmp_path / "supervisor-status.json"
+    pid = os.getpid()
+    status_path.write_text(
+        json.dumps({
+            "generation": {"pid": pid, "start_token": "live-birth"},
+            "runtime_version": "0.29.32-dev1@8595b89ec9",
+            "cycle_state": "completed",
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(supervisor_status_io, "runtime_status_path", lambda _scope: status_path)
+    monkeypatch.setattr(
+        supervisor_status_io, "status_process_start_token", lambda _pid: "live-birth",
+    )
+
+    real_atomic = supervisor_status_io._atomic_write_text
+    flipped = [False]
+
+    def flip_version_during_write(path: Path, text: str, *, pid: int) -> None:
+        real_atomic(path, text, pid=pid)
+        if not flipped[0] and '"handoff_phase": "withdrawing"' in text:
+            flipped[0] = True
+            (tmp_path / "current-version").write_text(v2, encoding="utf-8")
+
+    monkeypatch.setattr(supervisor_status_io, "_atomic_write_text", flip_version_during_write)
+
+    class _Lock:
+        def __init__(self) -> None:
+            self.released = False
+
+        def acquire(self) -> bool:
+            return True
+
+        def release(self) -> None:
+            self.released = True
+
+    spawned: list[tuple[Any, list[str]]] = []
+    units_stopped = [False]
+    lock = _Lock()
+    daemon = SupervisorDaemon(
+        SimpleNamespace(),
+        "host",
+        lock=lock,
+        poll_interval=30.0,
+        clock=lambda: 100.0,
+        self_update_enabled=True,
+        self_update_poll_interval=0.0,
+        self_update_argv=["supervise", "serve"],
+        self_update_install_dir=lambda: tmp_path,
+        self_update_running_version="0.29.32-dev1@8595b89ec9",
+        self_update_stale_target=lambda *_a: target_v1,
+        self_update_spawn=lambda exe, argv: spawned.append((exe, argv)),
+    )
+    monkeypatch.setattr(daemon, "_recheck_governance", lambda _stage: None)
+    monkeypatch.setattr(supervisor_daemon, "native_restart_unit", lambda: None)
+    monkeypatch.setattr(
+        supervisor_daemon, "stop_all_units",
+        lambda *_a, **_k: units_stopped.__setitem__(0, True),
+    )
+
+    try:
+        assert daemon._maybe_self_update() is False
+        assert flipped[0] is True
+        assert lock.released is False
+        assert units_stopped[0] is False
+        assert spawned == []
+        assert daemon._cycle_status_future is not None
+        daemon._cycle_status_future.result(timeout=2.0)
+        written, err = supervisor_status_io.read_status(status_path)
+        assert err is None and written is not None
+        assert "handoff_phase" not in written
+    finally:
+        daemon.shutdown()
+
+
+def test_write_handoff_phase_returns_false_for_missing_or_foreign_record_when_tagging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Missing or foreign status records must report False when publishing
+    handoff_phase='withdrawing', and True only when clearing."""
+    import json
+    from agent_dispatch import supervisor_status_io
+
+    status_path = tmp_path / "missing-status.json"
+    monkeypatch.setattr(supervisor_status_io, "runtime_status_path", lambda _scope: status_path)
+    monkeypatch.setattr(
+        supervisor_status_io, "status_process_start_token", lambda _pid: "live-birth",
+    )
+
+    assert supervisor_status_io.write_handoff_phase("scope", "withdrawing") is False
+    assert supervisor_status_io.write_handoff_phase("scope", None) is True
+
+    status_path.write_text(
+        json.dumps({
+            "generation": {"pid": 999999, "start_token": "other-birth"},
+            "cycle_state": "completed",
+        }),
+        encoding="utf-8",
+    )
+    assert supervisor_status_io.write_handoff_phase("scope", "withdrawing") is False
+    assert supervisor_status_io.write_handoff_phase("scope", None) is True
+
+
+def test_settle_withdrawing_phase_never_writes_on_master_loop_when_worker_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """When queue_handoff_phase cannot submit a worker, settle_withdrawing_phase()
+    must not fall back to a synchronous write on the supervisor loop."""
+    import logging
+    from agent_dispatch import supervisor_status_io
+    from agent_dispatch.supervisor_daemon import SupervisorDaemon
+
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    daemon = SupervisorDaemon(SimpleNamespace(), "host")
+    queued = [0]
+
+    def unavailable_queue(_phase: str | None, _cb: Any) -> None:
+        queued[0] += 1
+
+    monkeypatch.setattr(daemon, "queue_handoff_phase", unavailable_queue)
+    monkeypatch.setattr(
+        supervisor_status_io, "write_handoff_phase",
+        lambda *_a, **_k: pytest.fail("must not write status.json on supervisor loop"),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="agent-dispatch.supervisor-daemon"):
+        assert supervisor_status_io.settle_withdrawing_phase(
+            daemon, timeout=1.0, native_restart=False,
+        ) is True
+    assert queued[0] == supervisor_status_io._WITHDRAWING_PUBLISH_ATTEMPTS
+    assert any("withdrawing handoff_phase publication unconfirmed" in rec.message for rec in caplog.records)
+
+
+def test_failed_cycle_start_replays_before_completion_on_successor_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If a successor's cycle-start write exhausts read retries (leaving the
+    predecessor's status.json intact) and reads recover before completion, the
+    status worker must replay cycle-start before write_runtime_status() so
+    completion is published under the successor's own process identity."""
+    import json
+    import os
+    from agent_dispatch import __version__, supervisor_status_io
+    from agent_dispatch.supervisor_daemon import SupervisorDaemon
+
+    status_path = tmp_path / "supervisor-status.json"
+    own_pid = os.getpid()
+    predecessor_pid = own_pid + 12345
+    status_path.write_text(
+        json.dumps({
+            "generation": {"pid": predecessor_pid, "start_token": "old-birth"},
+            "runtime_version": "0.29.31-dev1",
+            "cycle_id": 99,
+            "cycle_started_at": 1.0,
+            "updated_at": 2.0,
+            "cycle_state": "completed",
+            "handoff_phase": "withdrawing",
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(supervisor_status_io, "runtime_status_path", lambda _scope: status_path)
+    monkeypatch.setattr(
+        supervisor_status_io, "status_process_start_token", lambda _pid: "new-birth",
+    )
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+    real_read = supervisor_status_io.read_status
+    fail_reads = [True]
+
+    def gated_read(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+        if fail_reads[0]:
+            return None, "status-read-unavailable"
+        return real_read(path)
+
+    monkeypatch.setattr(supervisor_status_io, "read_status", gated_read)
+
+    daemon = SupervisorDaemon(SimpleNamespace(), "host", clock=lambda: 25.0)
+    daemon._cycle_count = 1
+    try:
+        daemon.queue_cycle_start(
+            1, 20.0,
+            lambda cycle_id, started_at: supervisor_status_io.write_cycle_start(
+                status_path, cycle_id, started_at,
+                runtime_version=__version__, pid=own_pid, start_token="new-birth",
+            ),
+        )
+        assert daemon._cycle_status_future is not None
+        daemon._cycle_status_future.result(timeout=2.0)
+
+        # Predecessor snapshot stayed intact while reads were unavailable.
+        fail_reads[0] = False
+        pre_complete, err = supervisor_status_io.read_status(status_path)
+        assert err is None and pre_complete is not None
+        assert pre_complete["generation"]["pid"] == predecessor_pid
+
+        # Reads recover before completion: cycle-start replays before completion.
+        summary = SimpleNamespace(
+            completed_at=25.0, progress={"phase": "complete"},
+            running=[], backing_off=[], dead=[],
+        )
+        daemon.queue_final_runtime_status(
+            summary,
+            lambda completed, cycle_id, started_at: supervisor_status_io.write_runtime_status(
+                "scope", completed, cycle_id=cycle_id, started_at=started_at,
+            ),
+        )
+        assert daemon._cycle_status_future is not None
+        daemon._cycle_status_future.result(timeout=2.0)
+
+        final, err = supervisor_status_io.read_status(status_path)
+        assert err is None and final is not None
+        assert final["generation"] == {"pid": own_pid, "start_token": "new-birth"}
+        assert final["cycle_state"] == "completed"
+        assert final["completed_cycle"]["generation"] == {"pid": own_pid, "start_token": "new-birth"}
+        assert "handoff_phase" not in final
+    finally:
+        daemon.shutdown()
 
 

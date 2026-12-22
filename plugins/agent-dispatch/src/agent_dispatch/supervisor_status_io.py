@@ -100,12 +100,19 @@ def write_runtime_status(
         previous, error = _read_status_with_retry(path)
         if error is not None:
             raise RuntimeError("supervisor completion status is unavailable")
+        prev_gen = (previous or {}).get("generation")
+        if (
+            previous is None
+            or not isinstance(prev_gen, dict)
+            or prev_gen.get("pid") != pid
+        ):
+            raise RuntimeError("supervisor completion status requires matching cycle-start")
         clear_pending = clear_key is not None and clear_key in _PENDING_HANDOFF_PHASE_CLEARS
         published_cycle_id = (
-            cycle_id if cycle_id is not None else (previous or {}).get("cycle_id")
+            cycle_id if cycle_id is not None else previous.get("cycle_id")
         )
         published_started_at = (
-            started_at if started_at is not None else (previous or {}).get("cycle_started_at")
+            started_at if started_at is not None else previous.get("cycle_started_at")
         )
         payload = {
             "runtime_version": __version__,
@@ -114,22 +121,18 @@ def write_runtime_status(
             "first_cycle_failed": False,
             "cycle_started_at": published_started_at,
             "cycle_id": published_cycle_id,
-            "generation": (previous or {}).get("generation"),
+            "generation": prev_gen,
             "progress": getattr(summary, "progress", None),
             "running": summary.running,
             "backing_off": summary.backing_off,
             "dead": getattr(summary, "dead", []),
         }
         for key in ("owner", "lane_readiness", "profile_binding"):
-            if previous is not None and key in previous:
+            if key in previous:
                 payload[key] = previous[key]
-        prev_gen = (previous or {}).get("generation")
         if (
             not clear_pending
-            and previous is not None
             and "handoff_phase" in previous
-            and isinstance(prev_gen, dict)
-            and prev_gen.get("pid") == pid
             and prev_gen.get("start_token") == token
         ):
             payload["handoff_phase"] = previous["handoff_phase"]
@@ -146,9 +149,9 @@ def write_runtime_status(
 def write_handoff_phase(scope: str, handoff_phase: str | None) -> bool:
     """Tag or clear ``handoff_phase`` on this process's own live status record.
 
-    Returns ``True`` when the status record reflects ``handoff_phase`` (or no
-    live own-generation record exists to update), and ``False`` when status
-    reads remain unavailable or process identity cannot be confirmed.
+    Returns ``True`` when the status record reflects ``handoff_phase`` (or when
+    clearing and no live own-generation record exists), and ``False`` when the
+    marker could not be published on this process's own live record.
     """
     path = runtime_status_path(scope)
     pid = os.getpid()
@@ -167,7 +170,8 @@ def write_handoff_phase(scope: str, handoff_phase: str | None) -> bool:
         if not isinstance(previous, dict):
             if handoff_phase is None:
                 _PENDING_HANDOFF_PHASE_CLEARS.discard(clear_key)
-            return True
+                return True
+            return False
         generation = previous.get("generation")
         if (
             not isinstance(generation, dict)
@@ -176,7 +180,8 @@ def write_handoff_phase(scope: str, handoff_phase: str | None) -> bool:
         ):
             if handoff_phase is None:
                 _PENDING_HANDOFF_PHASE_CLEARS.discard(clear_key)
-            return True
+                return True
+            return False
         if handoff_phase is None:
             if "handoff_phase" not in previous:
                 _PENDING_HANDOFF_PHASE_CLEARS.discard(clear_key)
@@ -254,11 +259,6 @@ def settle_withdrawing_phase(
                 if not future.done():
                     publish_handoff_phase(daemon, None)
                     return False
-            if not outcome:
-                try:
-                    outcome.append(write_handoff_phase(scope, "withdrawing"))
-                except (OSError, RuntimeError, ValueError):
-                    outcome.append(False)
         else:
             try:
                 outcome.append(write_handoff_phase(scope, "withdrawing"))
@@ -269,7 +269,9 @@ def settle_withdrawing_phase(
             published = True
             break
         remaining = deadline - time.monotonic()
-        if attempt < _WITHDRAWING_PUBLISH_ATTEMPTS - 1 and remaining > 0.0:
+        if remaining <= 0.0:
+            break
+        if attempt < _WITHDRAWING_PUBLISH_ATTEMPTS - 1:
             time.sleep(min(_STATUS_REPLACE_BACKOFF_SECONDS, remaining))
 
     if not published:

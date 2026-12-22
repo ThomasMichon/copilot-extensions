@@ -65,6 +65,8 @@ class BoundedReconciliation(SupervisorSources):
             tuple[int, Literal["start", "failure"], Callable[[int], None]]
         ] = deque(maxlen=2)
         self._cycle_start_latest: tuple[int, float] | None = None
+        self._cycle_start_replay: tuple[int, Callable[[int], None]] | None = None
+        self._last_cycle_start_replay: tuple[int, Callable[[int], None]] | None = None
         self._first_cycle_failed = False
         self._first_cycle_completed = False
         self._progress_lock = threading.Lock()
@@ -219,6 +221,8 @@ class BoundedReconciliation(SupervisorSources):
 
         with self._progress_lock:
             self._cycle_start_latest = (cycle_id, started_at)
+            self._cycle_start_replay = (cycle_id, publish_start)
+            self._last_cycle_start_replay = (cycle_id, publish_start)
             self._queue_cycle_status_event(cycle_id, "start", publish_start)
             self._progress_latest = {"phase": "starting", "observed_at": started_at, "cycle_id": cycle_id}
         self._start_cycle_status_worker()
@@ -404,17 +408,61 @@ class BoundedReconciliation(SupervisorSources):
                         )
                 except (ValueError, TypeError, RuntimeError) as exc:
                     self._warn_progress_failure("publication-unavailable", exc)
-            if status is not None:
-                try:
-                    summary, status_callback, cycle_id = status
-                    status_callback(summary)
-                except (OSError, ValueError, TypeError, RuntimeError) as exc:
-                    self._warn_progress_failure("publication-unavailable", exc)
                 else:
-                    if cycle_id > 0:
+                    if event_kind == "start":
                         with self._progress_lock:
-                            self._first_cycle_completed = True
-                            self._first_cycle_failed = False
+                            if (
+                                self._cycle_start_replay is not None
+                                and self._cycle_start_replay[0] == event_cycle_id
+                            ):
+                                self._cycle_start_replay = None
+            if status is not None:
+                summary, status_callback, cycle_id = status
+                with self._progress_lock:
+                    pending_replay = (
+                        self._cycle_start_replay
+                        if self._cycle_start_replay is not None
+                        and self._cycle_start_replay[0] == cycle_id
+                        else None
+                    )
+                    fallback_replay = (
+                        self._last_cycle_start_replay
+                        if self._last_cycle_start_replay is not None
+                        and self._last_cycle_start_replay[0] == cycle_id
+                        else None
+                    )
+                if pending_replay is not None:
+                    try:
+                        pending_replay[1](cycle_id)
+                    except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                        self._warn_progress_failure("publication-unavailable", exc)
+                        continue
+                    with self._progress_lock:
+                        if self._cycle_start_replay is pending_replay:
+                            self._cycle_start_replay = None
+                try:
+                    status_callback(summary)
+                except RuntimeError as exc:
+                    if (
+                        "matching cycle-start" in str(exc)
+                        and fallback_replay is not None
+                    ):
+                        try:
+                            fallback_replay[1](cycle_id)
+                            status_callback(summary)
+                        except (OSError, ValueError, TypeError, RuntimeError) as retry_exc:
+                            self._warn_progress_failure("publication-unavailable", retry_exc)
+                            continue
+                    else:
+                        self._warn_progress_failure("publication-unavailable", exc)
+                        continue
+                except (OSError, ValueError, TypeError) as exc:
+                    self._warn_progress_failure("publication-unavailable", exc)
+                    continue
+                if cycle_id > 0:
+                    with self._progress_lock:
+                        self._first_cycle_completed = True
+                        self._first_cycle_failed = False
         with self._progress_lock:
             has_progress = (
                 self._progress_latest is not None

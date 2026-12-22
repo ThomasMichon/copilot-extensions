@@ -1863,13 +1863,22 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
         ):
             publish_handoff_phase(self, None)
             return False
+        if native_unit is None and read_current_version(root) != selected:
+            publish_handoff_phase(self, None)
+            return False
         daemon_audit(self, "handoff", "new-slot-selected")
         drained = self.shutdown()
         self._self_update_last_spawn = now
-        self.release_singleton()
         if native_unit is not None:
+            status_pending = (
+                (self._cycle_status_future is not None and not self._cycle_status_future.done())
+                or (self._progress_future is not None and not self._progress_future.done())
+            )
+            if drained and not status_pending:
+                self.release_singleton()
             request_native_restart(self, native_unit)
             return True
+        self.release_singleton()
         assert self_update_spawn is not None and self_update_argv is not None
         try:
             self_update_spawn(target, self_update_argv)
