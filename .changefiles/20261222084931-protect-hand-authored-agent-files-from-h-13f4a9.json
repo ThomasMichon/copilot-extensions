@@ -1,0 +1,9 @@
+{
+  "comment": "Protect hand-authored agent files from hoisting conflicts and stale cleanup.",
+  "changes": [
+    {
+      "plugin": "customizing-copilot",
+      "type": "patch"
+    }
+  ]
+}
