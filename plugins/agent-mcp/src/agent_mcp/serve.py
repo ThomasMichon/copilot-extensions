@@ -267,8 +267,9 @@ class Server:
                     await self._run_session(req, reader, writer)
                     return
                 resp = await self._dispatch(req)
-                reply_limit = MAX_FRAME if isinstance(req, dict) and req.get("op") == "ping" else self._frame_limit
-                await self._send(writer, resp, limit=reply_limit)
+                if not (isinstance(req, dict) and req.get("op") == "ping"):
+                    resp = self._bound_reply(resp)
+                await self._send(writer, resp)
                 self._busy_connections.discard(owner)
                 if req.get("op") == "shutdown" and resp.get("ok"):
                     self._stop.set()
@@ -358,11 +359,15 @@ class Server:
         active = self._frame_limit if limit is None else limit
         return f"response exceeds IPC frame limit ({active} bytes)"
 
-    async def _send(self, writer: asyncio.StreamWriter, obj: dict[str, Any],
-                    *, limit: int = MAX_FRAME) -> None:
+    def _bound_reply(self, obj: dict[str, Any]) -> dict[str, Any]:
+        if len((json.dumps(obj) + "\n").encode()) > self._frame_limit:
+            return {"ok": False, "error": self._response_limit_error()}
+        return obj
+
+    async def _send(self, writer: asyncio.StreamWriter, obj: dict[str, Any]) -> None:
         data = (json.dumps(obj) + "\n").encode()
-        if len(data) > limit:
-            data = (json.dumps({"ok": False, "error": self._response_limit_error(limit)}) + "\n").encode()
+        if len(data) > MAX_FRAME:
+            data = (json.dumps({"ok": False, "error": self._response_limit_error(MAX_FRAME)}) + "\n").encode()
         writer.write(data)
         await writer.drain()
 
