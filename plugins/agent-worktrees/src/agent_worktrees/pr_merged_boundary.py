@@ -123,17 +123,20 @@ def _matches_upstream_squash(
 def verified_merged_pr_head(
     worktree_id: str, branch: str, upstream: str, *, cwd: str,
     record: tracking.WorktreeRecord | None = None,
+    require_provider_confirmed: bool = True,
 ) -> tuple[str, int] | None:
     """Return the tipmost verified merged PR head and its distance from ``branch``."""
     return _verified_merged_pr_head(
         worktree_id, branch, upstream, cwd=cwd, record=record,
         count=lambda revspec: _rev_count_checked(revspec, cwd=cwd),
+        require_provider_confirmed=require_provider_confirmed,
     )
 
 
 def _verified_merged_pr_head(
     worktree_id: str, branch: str, upstream: str, *, cwd: str,
     count: Callable[[str], int | None], record: tracking.WorktreeRecord | None = None,
+    require_provider_confirmed: bool = False,
 ) -> tuple[str, int] | None:
     if record is None:
         record = tracking.load_record_by_id(worktree_id)
@@ -146,6 +149,7 @@ def _verified_merged_pr_head(
         head = pr.head_sha
         if (
             pr.state != "merged"
+            or (require_provider_confirmed and not pr.provider_confirmed_terminal)
             or not _COMMIT_SHA_RE.fullmatch(head)
             or not git_ops.is_commit_ancestor(head, branch, cwd=cwd)
             or git_ops.is_commit_ancestor(head, upstream, cwd=cwd)

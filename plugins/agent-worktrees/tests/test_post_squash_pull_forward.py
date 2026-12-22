@@ -8,7 +8,7 @@ import pytest
 from agent_worktrees import finalize_open_pr_gate, git_collab, git_ops, pr_ops, providers, tracking
 from agent_worktrees.config import Config, PRConfig
 from agent_worktrees.pr_merged_boundary import _is_exact_squash_result
-from agent_worktrees.providers.base import PullResult
+from agent_worktrees.providers.base import ProviderError, PullResult
 
 UPSTREAM = "origin/master"
 HEADING = "### State model"
@@ -67,9 +67,16 @@ def squash_history(pr_repo: tuple[Config, str, Path, Path]) -> SquashCase:
     return SquashCase(config, worktree_id, path, anchor, base, head, squash)
 
 
-def _track_boundary(case: SquashCase, head: str, *, state: str) -> None:
+def _track_boundary(
+    case: SquashCase, head: str, *, state: str, provider_confirmed: bool = True,
+) -> None:
     record = _record(case)
-    record.prs.append(tracking.PRRecord(state=state, head_sha=head, base_sha=case.base))
+    record.prs.append(tracking.PRRecord(
+        state=state,
+        head_sha=head,
+        base_sha=case.base,
+        provider_confirmed_terminal=provider_confirmed,
+    ))
     tracking.save_record(record)
 
 
@@ -307,7 +314,12 @@ def test_ordinary_rebase_when_merged_head_is_already_upstream_ancestor(
 
     record = tracking.load_record_by_id(worktree_id)
     assert record is not None
-    record.prs.append(tracking.PRRecord(state="merged", head_sha=merged_head, base_sha=base))
+    record.prs.append(tracking.PRRecord(
+        state="merged",
+        head_sha=merged_head,
+        base_sha=base,
+        provider_confirmed_terminal=True,
+    ))
     tracking.save_record(record)
 
     boundaries = _rebase_boundaries(monkeypatch)
@@ -326,3 +338,66 @@ def test_ordinary_rebase_when_merged_head_is_already_upstream_ancestor(
         assert set(_git("diff", "--name-only", UPSTREAM, published, cwd=path).splitlines()) == STATUS_FILES
     expected_shared = "line from B\nline from C" if diverged else "line from B"
     assert _git("show", "HEAD:shared.txt", cwd=path) == expected_shared
+
+
+@pytest.mark.parametrize("provider_outcome", ["open", "unavailable"])
+def test_direct_publish_does_not_trust_missing_branch_inference_when_unconfirmed(
+    squash_history: SquashCase,
+    monkeypatch: pytest.MonkeyPatch,
+    provider_outcome: str,
+) -> None:
+    """Missing-branch fallback (#1984) retires a deleted branch without provider
+    confirmation. Even when an older upstream squash commit matches, create_pr
+    must not exclude those commits (e.g., when the squash was reverted)."""
+    case = squash_history
+    # Upstream reverts the earlier squash so re-applying the branch's work is intended.
+    _git("revert", "--no-edit", case.squash, cwd=case.anchor)
+    _git("push", "origin", "master", cwd=case.anchor)
+
+    remote_branch = _track_live_pr(case, case.head)
+    # Delete the remote PR head branch so create_pr's #1984 missing-branch fallback runs.
+    _git("push", "origin", "--delete", remote_branch, cwd=case.path)
+
+    class Provider:
+        def get_pull(
+            self, repo: str, number: int | None, *, api_base: str, token: str,
+        ) -> PullResult:
+            assert repo == "example/project"
+            if provider_outcome == "unavailable":
+                raise ProviderError("provider unavailable")
+            return PullResult(state="open", merged=False)
+
+    def trusted_target(
+        pr: tracking.PRRecord, policy: PRConfig, fallback: str,
+    ) -> tuple[Provider, str]:
+        return Provider(), pr.repo
+
+    monkeypatch.setattr(finalize_open_pr_gate, "trusted_target", trusted_target)
+    monkeypatch.setattr(providers, "account_token_for_slug", lambda *_: "")
+    boundaries = _rebase_boundaries(monkeypatch)
+
+    result = pr_ops.create_pr(case.worktree_id, case.config, title="Reapply state model")
+    assert result["success"], result
+    assert boundaries == [None]
+
+    retired = _record(case).prs[0]
+    assert retired.state == "merged"
+    assert retired.provider_confirmed_terminal is False
+    # The reverted work was preserved in the new PR instead of being silently dropped.
+    published = f"origin/{result['branch']}"
+    assert _git("show", f"{published}:README.md", cwd=case.path).count(PARAGRAPH) == 1
+
+
+def test_sync_does_not_exclude_unconfirmed_inferred_merged_record(
+    squash_history: SquashCase, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A persisted state='merged' record lacking provider_confirmed_terminal
+    (such as one written by #1984 branch-retirement inference) is never trusted
+    as an --onto exclusion boundary."""
+    case = squash_history
+    _track_boundary(case, case.head, state="merged", provider_confirmed=False)
+    boundaries = _rebase_boundaries(monkeypatch)
+
+    assert git_collab.sync_forward(case.worktree_id, case.config)
+    assert boundaries == [None]
+    assert _git("rev-list", "--count", f"{UPSTREAM}..HEAD", cwd=case.path) == "2"

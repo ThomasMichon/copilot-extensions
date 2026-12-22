@@ -575,6 +575,7 @@ def create_pr(
             if not pr_publish.head_branch_gone(repo, active, worktree_path):
                 break
             active.state = "merged"
+            active.provider_confirmed_terminal = False
             if not active.closed_at:
                 active.closed_at = tracking._now_iso()
             if record is not None:
