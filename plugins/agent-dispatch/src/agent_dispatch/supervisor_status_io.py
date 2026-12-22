@@ -110,7 +110,14 @@ def write_handoff_phase(scope: str, handoff_phase: str | None) -> None:
     if not token:
         return
     with serialized_status_write():
-        previous, error = read_status(path)
+        previous: dict[str, Any] | None = None
+        error: str | None = None
+        for attempt in range(3):
+            previous, error = read_status(path)
+            if error != "status-read-unavailable":
+                break
+            if attempt < 2:
+                time.sleep(_STATUS_REPLACE_BACKOFF_SECONDS)
         if error is not None or not isinstance(previous, dict):
             return
         generation = previous.get("generation")

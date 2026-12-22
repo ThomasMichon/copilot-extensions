@@ -1846,6 +1846,9 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
         ):
             return False
         daemon_audit(self, "handoff", "new-slot-selected")
+        from .supervisor_status_io import publish_handoff_phase
+
+        publish_handoff_phase(self, "withdrawing")
         drained = self.shutdown()
         self._self_update_last_spawn = now
         self.release_singleton()
@@ -1864,6 +1867,8 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                     "reclaim %s -- this host now has no supervisor daemon",
                     supervisor_lease_scope(self.machine, self.env),
                 )
+            else:
+                publish_handoff_phase(self, None)
             # shutdown() above already shut down our owned runtime executor
             # in anticipation of the handoff; since we are staying up, drop
             # the dead reference so the next _runtime_pool() call lazily

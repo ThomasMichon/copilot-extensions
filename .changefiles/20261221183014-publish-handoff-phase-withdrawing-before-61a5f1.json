@@ -1,0 +1,9 @@
+{
+  "comment": "Publish handoff_phase=withdrawing before shutdown on non-profiled (published @sha) supervisor self-update path and retry transient status reads",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}
