@@ -1,0 +1,9 @@
+{
+  "comment": "Honor install-footprint=new and .install-complete.json in Windows sessionStart hook",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

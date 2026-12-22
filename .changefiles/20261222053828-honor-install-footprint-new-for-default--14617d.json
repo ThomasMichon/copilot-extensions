@@ -1,0 +1,9 @@
+{
+  "comment": "Honor install-footprint=new for default Worktrees registry in vendored plugin-activation resolver",
+  "changes": [
+    {
+      "plugin": "customizing-copilot",
+      "type": "patch"
+    }
+  ]
+}
