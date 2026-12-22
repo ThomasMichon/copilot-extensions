@@ -548,6 +548,62 @@ async def test_shutdown_settles_timed_out_persistence_before_database_close(
 
 
 @pytest.mark.asyncio
+async def test_cancelled_close_database_still_settles_diagnostics_and_closes_db(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import threading
+
+    from agent_bridge import app_lifecycle
+    from agent_bridge import provider_refresh_diagnostics as diagnostics
+
+    monkeypatch.setattr(agent_bridge, "__version__", _RUNNING)
+    monkeypatch.setenv(INSTALL_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(diagnostics, "_FLUSH_TIMEOUT_S", 0.05)
+
+    first_flush_entered = threading.Event()
+    release = threading.Event()
+    real_flush = tmp_db.flush
+    real_close = tmp_db.close
+    events_order: list[str] = []
+
+    def blocked_first_flush(*, session_id: str | None = None) -> None:
+        if not first_flush_entered.is_set():
+            first_flush_entered.set()
+            release.wait(timeout=5.0)
+            events_order.append("job1_finished")
+        real_flush(session_id=session_id)
+
+    def tracked_close() -> None:
+        events_order.append("db_closed")
+        real_close()
+
+    tmp_db.start_writer()
+    session = _session(tmp_db, tmp_path, {"kind": "provider"}, SessionStatus.STOPPED)
+    monkeypatch.setattr(tmp_db, "flush", blocked_first_flush)
+    monkeypatch.setattr(tmp_db, "close", tracked_close)
+
+    manager = SessionManager(tmp_db, defer_rehydrate=True)
+    manager.set_resolver(SimpleNamespace(resolve_async=AsyncMock()))
+    with pytest.raises(ProviderTargetRefreshError):
+        await manager._refresh_provider_target(session)
+    assert first_flush_entered.is_set()
+
+    shutdown_task = asyncio.create_task(app_lifecycle.close_database(tmp_db))
+    await asyncio.sleep(0.05)
+    shutdown_task.cancel()
+    await asyncio.sleep(0.05)
+    assert not shutdown_task.done(), "cancelled close_database must still wait for settling"
+
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(shutdown_task, timeout=5.0)
+
+    assert events_order == ["job1_finished", "db_closed"]
+    assert not app_lifecycle.writer_running(tmp_db)
+
+
+@pytest.mark.asyncio
 async def test_placement_drift_refusal_records_diagnostics_and_version_skew(
     tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
 ) -> None:
