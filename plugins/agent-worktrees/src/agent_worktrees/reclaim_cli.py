@@ -6,27 +6,31 @@ import argparse
 import os
 import platform
 import time
+from typing import Any, Callable, TypeVar, cast
 
 from . import output, reclaim, sessions, tracking, worktree_identity
 from . import config as cfg
 
+_F = TypeVar("_F", bound=Callable[..., Any])
 
-def _core():
+
+def _core() -> Any:
     from . import __main__ as core
     return core
 
 
-def _core_helper(name: str, local):
+def _core_helper(name: str, local: _F) -> _F:
     candidate = vars(_core()).get(name)
     if callable(candidate) and candidate is not local:
-        return candidate
+        return cast(_F, candidate)
     return local
 
 
-def _infer_worktree_id_from_cwd(*args, **kwargs): return _core()._infer_worktree_id_from_cwd(*args, **kwargs)
+def _infer_worktree_id_from_cwd(*args: Any, **kwargs: Any) -> Any:
+    return _core()._infer_worktree_id_from_cwd(*args, **kwargs)
 
 
-def _confirm_clear_publication(worktree_id: str, *, after: float, timeout: float = 35.0) -> dict:
+def _confirm_clear_publication(worktree_id: str, *, after: float, timeout: float = 35.0) -> dict[str, Any]:
     """Wait for the existing resident producer; reads never recompute the roster."""
     from . import worktrees_client
     from .worktree_notifications import notify_worktree_changed
@@ -76,11 +80,12 @@ def _confirm_clear_publication(worktree_id: str, *, after: float, timeout: float
         time.sleep(min(0.25, remaining))
 
 
-def add_parsers(sub) -> None:
+def add_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     p = sub.add_parser("restart", help="Stop a worktree's interactive Copilot (graceful double Ctrl-C, then mux kill-session) -- keeps the worktree on disk. The shared primitive behind the Picker 'Stop' action and NF 'Take over'; relaunch/ACP-resume is performed by the caller.")
     p.add_argument("worktree_id", help="Worktree id whose Copilot to stop")
     p.add_argument("--no-graceful", action="store_true", help="Skip the graceful double-Ctrl-C quit; hard-kill the mux session immediately")
     p.add_argument("--settle-timeout", type=float, default=6.0, help="Seconds to wait for a graceful quit before hard-killing (default: 6.0)")
+    p.add_argument("--driver", default=None, help='Driver label for the next embodiment; omit to preserve the previous label, or pass "" to clear it')
     p.add_argument("--json", action="store_true", help="Emit a single JSON result object")
     p = sub.add_parser("reclaim", help="Free the exact Copilot process(es) bound to a session/worktree, resolved from Copilot's own inuse.<pid>.lock claim -- precise, never splashing onto a sibling session or a worktree that merely shares a cwd. The primitive for BARE orphans (a Copilot launched straight in a terminal, invisible to the wt-<id> mux fleet view). Dry-run by default; pass --yes to terminate. Freeing an idle orphan loses nothing -- the session stays resumable.")
     p.add_argument("--session-id", default=None, help="Target one session (exact dir name or unambiguous prefix)")
@@ -181,14 +186,14 @@ def cmd_reclaim(args: argparse.Namespace) -> int:
     # Safety guard: never reap the process subtree that contains this very
     # command (it runs as a child of the orchestrating Copilot).
     me = os.getpid()
-    targets: list[dict] = []
-    self_skipped: list[dict] = []
+    targets: list[dict[str, Any]] = []
+    self_skipped: list[dict[str, Any]] = []
     for f in found:
         subtree = {f["pid"]} | reclaim.descendants_of(f["pid"], table)
         (self_skipped if me in subtree else targets).append(f)
 
     do_kill = getattr(args, "yes", False)
-    reaped: list[dict] = []
+    reaped: list[dict[str, Any]] = []
     if do_kill and targets:
         reaped = reclaim.reap_bound_copilots(targets, table=table, exit_timeout=3.0)
 
@@ -198,7 +203,7 @@ def cmd_reclaim(args: argparse.Namespace) -> int:
     # behind. Only on a real kill (never a dry run) and only when scoped to a
     # worktree (a --session-id/--all sweep leaves lock GC to its own worktree
     # pass). A live muxed sibling's lock is preserved by clear_lock_residue.
-    cleared: list[dict] = []
+    cleared: list[dict[str, Any]] = []
     if do_kill and (wt_id or wt_path):
         cleared = reclaim.clear_lock_residue(
             worktree_id=wt_id,
@@ -272,7 +277,7 @@ def _perform_remux(
     force_sudo: bool | None,
     apply_windows: bool,
     session_ids: list[str] | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Run the platform remux primitive and return its structured result."""
     from . import remux as _remux
 
@@ -284,7 +289,7 @@ def _perform_remux(
             force_sudo=force_sudo,
         )
 
-    def _fail(reason: str, **extra) -> dict:
+    def _fail(reason: str, **extra: Any) -> dict[str, Any]:
         return {
             "ok": False, "reason": reason, "worktree_id": worktree_id, "session_id": session_id,
             "action": "failed", "requires_resume": False, **extra,
@@ -298,13 +303,21 @@ def _perform_remux(
         )
 
     table = reclaim.build_process_table()
-    found = reclaim.resolve_bound_copilots(
-        session_id=session_id,
-        worktree_id=worktree_id,
-        worktree_path=worktree_path,
-        table=table,
-        **({"session_ids": session_ids} if session_ids is not None else {}),
-    )
+    if session_ids is not None:
+        found = reclaim.resolve_bound_copilots(
+            session_id=session_id,
+            worktree_id=worktree_id,
+            worktree_path=worktree_path,
+            table=table,
+            session_ids=session_ids,
+        )
+    else:
+        found = reclaim.resolve_bound_copilots(
+            session_id=session_id,
+            worktree_id=worktree_id,
+            worktree_path=worktree_path,
+            table=table,
+        )
     seen_pids = {item["pid"] for item in found}
     for bound in reclaim.resolve_bridge_bound(worktree_id, table=table):
         if bound["pid"] not in seen_pids:
@@ -469,7 +482,7 @@ def reclaim_one(
     target_pids: set[int] | None = None,
     target_start_times: dict[int, str] | None = None,
     session_ids: list[str] | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Reap the bound Copilot process(es) for one worktree (Picker "Reclaim").
 
     The in-process executor behind the Picker's per-row **Reclaim** action:
@@ -494,11 +507,13 @@ def reclaim_one(
         record = tracking.load_record(record_path)
         session_ids = [entry.session_id for entry in (record.sessions or ())] or None
 
-    def bound(*, table=None):
-        found = reclaim.resolve_bound_copilots(
-            worktree_id=worktree_id, table=table,
-            **({"session_ids": session_ids} if session_ids is not None else {}),
-        )
+    def bound(*, table: dict[int, dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+        if session_ids is not None:
+            found = reclaim.resolve_bound_copilots(
+                worktree_id=worktree_id, table=table, session_ids=session_ids,
+            )
+        else:
+            found = reclaim.resolve_bound_copilots(worktree_id=worktree_id, table=table)
         if discover_orphans and session_ids is not None:
             found += reclaim.resolve_bound_copilots(worktree_id=worktree_id, table=table)
         return list({item["pid"]: item for item in found}.values())
@@ -554,14 +569,21 @@ def reclaim_one(
     # a new owner may already have reused it.
     killed_pids = {r["pid"] for r in reaped if r.get("killed")}
     cleanup_sessions = None if session_ids is None else sorted(
-        set(session_ids) | {item["session_id"] for item in targets if item.get("session_id")}
+        set(session_ids) | {str(item["session_id"]) for item in targets if item.get("session_id")}
     )
-    cleared = reclaim.clear_lock_residue(
-        worktree_id=worktree_id,
-        force_pids=set(),
-        table=table,
-        **({"session_ids": cleanup_sessions} if cleanup_sessions is not None else {}),
-    )
+    if cleanup_sessions is not None:
+        cleared = reclaim.clear_lock_residue(
+            worktree_id=worktree_id,
+            force_pids=set(),
+            table=table,
+            session_ids=cleanup_sessions,
+        )
+    else:
+        cleared = reclaim.clear_lock_residue(
+            worktree_id=worktree_id,
+            force_pids=set(),
+            table=table,
+        )
     # A bridge Copilot reaped out from under agent-bridge can't run the bridge's
     # on-exit lock cleanup, so unlink the now-dead bridge.lock too -- otherwise
     # the file-first bridge scan keeps reading the worktree ACTIVE.
@@ -643,11 +665,15 @@ def cmd_restart(args: argparse.Namespace) -> int:
         args.worktree_id,
         graceful=not getattr(args, "no_graceful", False),
         settle_timeout=getattr(args, "settle_timeout", 6.0),
+        driver=getattr(args, "driver", None),
     )
     if getattr(args, "json", False):
         output._json_output(payload)
         return 0 if payload["ok"] else 1
     wt = payload["worktree_id"]
+    if not payload["ok"] and payload.get("error"):
+        print(f"{wt}: {payload['error']}")
+        return 1
     if not payload["had_session"]:
         print(f"{wt}: no interactive Copilot running (nothing to stop).")
         return 0

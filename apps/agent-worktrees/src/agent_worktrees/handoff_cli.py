@@ -19,7 +19,7 @@ from .embody_codename import _resolve_codename_anywhere as _resolve_codename_any
 from . import launch_admission, launch_seed_state, embody_resume, embody_completion, embody_receipt
 from . import reclaim_cli, resolve_launch_cli, status_monitor_runtime
 from .worktree_creation import LaunchSeedStagingFailure
-from . import bridge_acquisition_launch, bridge_seed_delivery, native_restart_launch
+from . import bridge_acquisition_launch, bridge_seed_delivery, native_restart_launch, session_driver
 from .launch_passthrough import passthrough_error as _passthrough_error
 from .launch_passthrough import add_launch_passthrough_args
 from .bridge_acquisition_launch import apply_bridge_scope as _apply_bridge_scope
@@ -49,7 +49,7 @@ def _handoff_cutover_retire_result(*args: Any, **kwargs: Any) -> tuple[int, dict
 def _handoff_cutover_retry_result(*args: Any, **kwargs: Any) -> tuple[int, dict[str, Any]]: return cast(tuple[int, dict[str, Any]], _core()._handoff_cutover_retry_result(*args, **kwargs))
 def _handoff_cutover_spawn_result(*args: Any, **kwargs: Any) -> tuple[int, dict[str, Any]]: return cast(tuple[int, dict[str, Any]], _core()._handoff_cutover_spawn_result(*args, **kwargs))
 def _launch_profile_selection(*args: Any, **kwargs: Any) -> profile_assignment.LaunchProfileSelection: return _core_helper("_launch_profile_selection", resolve_launch_cli._launch_profile_selection)(*args, **kwargs)
-def _perform_remux(*args: Any, **kwargs: Any) -> dict[str, Any]: return cast(dict[str, Any], _core_helper("_perform_remux", reclaim_cli._perform_remux)(*args, **kwargs))
+def _perform_remux(*args: Any, **kwargs: Any) -> dict[str, Any]: return _core_helper("_perform_remux", reclaim_cli._perform_remux)(*args, **kwargs)
 def _preflight_launch(*args: Any, **kwargs: Any) -> LaunchPreflight: return cast(LaunchPreflight, _core()._preflight_launch(*args, **kwargs))
 def _reflect_assignment(*args: Any, **kwargs: Any) -> None: _core_helper("_reflect_assignment", resolve_launch_cli._reflect_assignment)(*args, **kwargs)
 def _repo_for_record(*args: Any, **kwargs: Any) -> cfg.RepoConfig | None: return _core_helper("_repo_for_record", tracking._repo_for_record)(*args, **kwargs)
@@ -113,7 +113,7 @@ def add_parsers(sub: argparse._SubParsersAction[Any]) -> None:
     native_restart_launch.add_arguments(p, r)
     embody_resume.add_arguments(r)
     p.add_argument("--seed-ready-timeout", dest="seed_ready_timeout", type=float, default=180.0, metavar="SECONDS", help="Terminal fallback only: idle window before typing --seed (default 180); native startup does not scrape or wait for an input prompt")
-    p.add_argument("--driver", default=None, help="Label of the agent steering this session; stamps the 'driven by <agent>' banner (AGENT_BRIDGE_DRIVEN_BY) so a human taking over in Neuron Forge sees who's at the wheel")
+    p.add_argument("--driver", default=None, help='Driver label for a cold launch; omit to reuse the saved label, or pass "" to clear it')
     p.add_argument("--verify-timeout", dest="verify_timeout", type=float, default=0.0, metavar="SECONDS", help="Wait up to N seconds for the mux session to come up before returning (default 0: don't wait)")
     p.add_argument("--wait-session-timeout", type=embody_receipt.wait_timeout, default=None, metavar="SECONDS", help="Opt-in bounded wait for native session liveness bound to this mux (default 0: observe once; recommended 90s on Windows cold starts); reports non-fatal startup-in-progress if the exact pane process is live at deadline; not prompt acknowledgement or recovery proof; not supported with native restart")
     p.add_argument("--recovery", action="store_true", help="Use the repo's recovery launch command")
@@ -423,21 +423,17 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
         ),
         selection,
     )
-    # D4: stamp the driver so the embodied session registers a "driven by
-    # <agent>" banner (legible when a human takes it over in Neuron Forge).
-    driver = getattr(args, "driver", None)
-    if driver:
-        env["AGENT_BRIDGE_DRIVEN_BY"] = driver
-    _apply_bridge_scope(env, args)
-    env = worktree_trust.launch_environment(env, work_dir)
+    record_path = cfg.tracking_dir() / f"{wt_id}.yaml"
     if record is None:
         try:
-            record = tracking.load_record(cfg.tracking_dir() / f"{wt_id}.yaml")
+            record = tracking.load_record(record_path)
         except Exception:
             return output._json_error(f"Worktree record not found: {wt_id}")
     repo = _repo_for_record(config, record)
     if repo is None:
         return output._json_error(f"Repository not found for worktree: {record.repo}")
+    _apply_bridge_scope(env, args)
+    env = worktree_trust.launch_environment(env, work_dir)
     if getattr(args, "bridge_plugin_request", None):
         env = bridge_acquisition_launch.preparation_environment(env, work_dir)
     try:
@@ -556,6 +552,10 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
         try:
             worktree_trust.ensure_record_trusted(admitted_record, config, environment=env)
         except (FolderTrustError, ExecutionSpaceError) as exc:
+            return output._json_error(str(exc), exit_code=3)
+        try:
+            driver = session_driver.apply_for_embody(env, getattr(args, "driver", None), admitted_record, record_path)
+        except session_driver.DriverPersistenceError as exc:
             return output._json_error(str(exc), exit_code=3)
         try:
             mux_command = embody_completion.prepare_mux_command(
@@ -677,9 +677,7 @@ def _cmd_embody_anchor(args: argparse.Namespace, config: cfg.Config, target: dic
         config, args, work_dir, profile=None, preflight=launch_preflight,
     )
     env = _build_env(None, _repo_session_env(config, work_dir), work_dir=work_dir)
-    driver = getattr(args, "driver", None)
-    if driver:
-        env["AGENT_BRIDGE_DRIVEN_BY"] = driver
+    driver = session_driver.apply_for_anchor(env, getattr(args, "driver", None))
     _apply_bridge_scope(env, args)
 
     # No worktree record, no repo.worktree_root-scoped lifecycle lock to
