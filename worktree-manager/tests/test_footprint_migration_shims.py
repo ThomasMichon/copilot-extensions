@@ -2041,10 +2041,18 @@ def test_legacy_runtime_launcher_shim_refuses_legacy_daemon_under_new_footprint_
     env["HOME"] = str(home)
     env["USERPROFILE"] = str(home)
 
-    # Legacy status-monitor (both direct and with --runtime-identity) is refused under new.
+    # Legacy status-monitor (direct, --runtime-identity, and supported CLI prefixes) is refused under new.
     for argv in (
         ["-m", "agent_worktrees", "status-monitor"],
         ["--runtime-identity", "a" * 32 + ":" + "b" * 64, "-m", "agent_worktrees", "status-monitor"],
+        ["-m", "agent_worktrees", "agent-worktrees", "status-monitor"],
+        ["-m", "agent_worktrees", "--project", "demo", "status-monitor"],
+        ["-m", "agent_worktrees", "--project=demo", "status-monitor"],
+        ["-m", "agent_worktrees", "-p", "demo", "status-monitor"],
+        ["-m", "agent_worktrees", "-pdemo", "status-monitor"],
+        ["-m", "agent_worktrees", "agent-worktrees", "--project", "demo", "status-monitor"],
+        ["-m", "agent_worktrees", "--project", "demo", "agent-worktrees", "status-monitor"],
+        ["-m", "agent_worktrees.__main__", "--project=demo", "status-monitor-restart"],
         ["-m", "agent_worktrees", "status-updater"],
     ):
         proc = subprocess.run(
