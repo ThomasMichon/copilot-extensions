@@ -20,7 +20,7 @@ from .models import (
     RetentionConfig,
 )
 from .passive_refresh import JUST_LOADED, InheritedRefresh, stored_target
-from .provider_refresh_diagnostics import record_and_build_refresh_error
+from .provider_refresh_diagnostics import BRIDGE_VERSION_KEY as _BRIDGE_VERSION_KEY, record_and_build_refresh_error
 from .session_state import hydrating, publish
 from .session_status import SessionStatus
 from .spawn_target import REQUEST_OVERRIDES_KEY as _REQUEST_OVERRIDES_KEY
@@ -339,6 +339,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
                 internal_message="Current provider target could not be resolved; repair provider "
                 "configuration and retry",
             ) from exc
+        from . import __version__ as _bridge_version
         refreshed = replace(
             resolved, cwd=persisted.cwd, explicit_cwd=persisted.explicit_cwd,
             project=persisted.project, worktree_id=persisted.worktree_id,
@@ -348,7 +349,10 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             venue={
                 **{key: value for key, value in (resolved.venue or {}).items() if key not in writer_keys},
                 **{key: persisted_venue[key] for key in writer_keys if key in persisted_venue},
-                _REQUEST_OVERRIDES_KEY: {**overrides, "env": dict(request_env), "copilot_args": list(request_copilot_args)},
+                _REQUEST_OVERRIDES_KEY: {
+                    **overrides, "env": dict(request_env), "copilot_args": list(request_copilot_args),
+                    _BRIDGE_VERSION_KEY: _bridge_version,
+                },
             },
         )
         from .subtree_targeting import restore_on_refresh

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import logging
 from pathlib import Path
+import threading
 from typing import TYPE_CHECKING, Any
 
 from packaging.version import InvalidVersion, Version
@@ -16,7 +18,21 @@ if TYPE_CHECKING:
 BRIDGE_VERSION_KEY = "bridge_version"
 _REMEDIATION = "agent-bridge service restart"
 _FLUSH_TIMEOUT_S = 2.0
+_MAX_PENDING_PERSISTS = 4
+_PERSIST_LOCK = threading.Lock()
+_PERSIST_EXECUTOR: ThreadPoolExecutor | None = None
+_PERSIST_INFLIGHT = 0
 log = logging.getLogger("agent-bridge")
+
+
+def _get_persist_executor() -> ThreadPoolExecutor:
+    global _PERSIST_EXECUTOR
+    with _PERSIST_LOCK:
+        if _PERSIST_EXECUTOR is None:
+            _PERSIST_EXECUTOR = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="bridge-refresh-diag",
+            )
+        return _PERSIST_EXECUTOR
 
 
 def detect_version_skew(
@@ -89,19 +105,57 @@ async def record_and_build_refresh_error(
             session.session_id, session.agent_name, reason, internal_message, exc_info=cause,
         )
     def _persist_event() -> None:
-        if session.event_log is not None:
-            session.event_log.append("provider_target_refresh_failed", event)
-            if db is not None:
-                db.flush(session_id=session.session_id)
-
-    try:
-        if session.event_log is not None:
-            await asyncio.wait_for(
-                asyncio.to_thread(_persist_event),
-                timeout=_FLUSH_TIMEOUT_S if flush_timeout is None else flush_timeout,
+        global _PERSIST_INFLIGHT
+        try:
+            if session.event_log is not None:
+                session.event_log.append("provider_target_refresh_failed", event)
+                if db is not None:
+                    db.flush(session_id=session.session_id)
+        except Exception:
+            log.debug(
+                "Could not persist provider refresh failure for session %s",
+                session.session_id,
+                exc_info=True,
             )
-    except Exception:
-        log.debug(
-            "Could not persist provider refresh failure for session %s", session.session_id, exc_info=True,
-        )
+        finally:
+            with _PERSIST_LOCK:
+                _PERSIST_INFLIGHT = max(0, _PERSIST_INFLIGHT - 1)
+
+    if session.event_log is not None:
+        global _PERSIST_INFLIGHT
+        admitted = False
+        with _PERSIST_LOCK:
+            if _PERSIST_INFLIGHT < _MAX_PENDING_PERSISTS:
+                _PERSIST_INFLIGHT += 1
+                admitted = True
+        if not admitted:
+            log.debug(
+                "Dropped provider refresh failure persistence for session %s: "
+                "diagnostic writer queue full (%d pending)",
+                session.session_id,
+                _MAX_PENDING_PERSISTS,
+            )
+        else:
+            try:
+                future = _get_persist_executor().submit(_persist_event)
+            except Exception:
+                with _PERSIST_LOCK:
+                    _PERSIST_INFLIGHT = max(0, _PERSIST_INFLIGHT - 1)
+                log.debug(
+                    "Could not submit provider refresh failure for session %s",
+                    session.session_id,
+                    exc_info=True,
+                )
+            else:
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(asyncio.wrap_future(future)),
+                        timeout=_FLUSH_TIMEOUT_S if flush_timeout is None else flush_timeout,
+                    )
+                except Exception:
+                    log.debug(
+                        "Timed out waiting to persist provider refresh failure for session %s",
+                        session.session_id,
+                        exc_info=True,
+                    )
     return ProviderTargetRefreshError(internal_message, public_message=public_message)

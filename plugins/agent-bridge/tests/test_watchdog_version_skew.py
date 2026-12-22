@@ -375,3 +375,58 @@ async def test_refresh_diagnostics_flush_does_not_block_event_loop(
     finally:
         release.set()
         await probe_task
+        executor = diagnostics._PERSIST_EXECUTOR
+        if executor is not None:
+            await asyncio.wait_for(asyncio.wrap_future(executor.submit(lambda: None)), timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_repeated_refresh_refusals_do_not_exhaust_shared_executor(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import threading
+
+    from agent_bridge import provider_refresh_diagnostics as diagnostics
+
+    monkeypatch.setattr(agent_bridge, "__version__", _RUNNING)
+    monkeypatch.setenv(INSTALL_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(diagnostics, "_FLUSH_TIMEOUT_S", 0.05)
+
+    first_flush_entered = threading.Event()
+    release = threading.Event()
+    flush_calls = 0
+
+    def stalled_flush(*, session_id: str | None = None) -> None:
+        nonlocal flush_calls
+        flush_calls += 1
+        first_flush_entered.set()
+        release.wait(timeout=5.0)
+
+    def _echo(idx: int) -> int:
+        return idx
+
+    monkeypatch.setattr(tmp_db, "flush", stalled_flush)
+    session = _session(tmp_db, tmp_path, {"kind": "provider"}, SessionStatus.STOPPED)
+    manager = SessionManager(tmp_db, defer_rehydrate=True)
+    manager.set_resolver(SimpleNamespace(resolve_async=AsyncMock()))
+
+    try:
+        for _ in range(12):
+            with pytest.raises(ProviderTargetRefreshError) as exc_info:
+                await manager._refresh_provider_target(session)
+            assert exc_info.value.public_message == ProviderTargetRefreshError.public_message
+
+        assert first_flush_entered.is_set()
+        results = await asyncio.wait_for(
+            asyncio.gather(*(asyncio.to_thread(_echo, i) for i in range(16))),
+            timeout=2.0,
+        )
+        assert results == list(range(16))
+        with diagnostics._PERSIST_LOCK:
+            assert diagnostics._PERSIST_INFLIGHT <= diagnostics._MAX_PENDING_PERSISTS
+    finally:
+        release.set()
+        executor = diagnostics._PERSIST_EXECUTOR
+        if executor is not None:
+            await asyncio.wait_for(asyncio.wrap_future(executor.submit(lambda: None)), timeout=5.0)
