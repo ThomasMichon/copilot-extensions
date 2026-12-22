@@ -1105,7 +1105,7 @@ async def resync_session(session_id: str, request: Request) -> ResyncSessionResp
     except ProviderTargetRefreshError as exc:
         raise HTTPException(
             status_code=502,
-            detail=ProviderTargetRefreshError.public_message,
+            detail=exc.public_message,
         ) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc))

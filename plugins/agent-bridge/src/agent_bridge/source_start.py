@@ -179,9 +179,11 @@ def _normalized_ordinary_version(value: str) -> str:
     return f"{normalized}+{local}" if plus else normalized
 
 
-def _slot_is_usable(root: Path, name: str) -> bool:
+def _usable_slot_python(root: Path, name: str) -> Path | None:
     import json
 
+    if not name or "/" in name or "\\" in name or name in (".", "..") or Path(name).name != name:
+        return None
     slot = Path(sys.prefix).parent if Path(sys.prefix).name == ".venv" else Path(sys.prefix)
     for candidate in (
         slot / "runtime" / "versioned_runtime.py",
@@ -195,39 +197,40 @@ def _slot_is_usable(root: Path, name: str) -> bool:
                 spec.loader.exec_module(mod)
                 try:
                     py = mod.slot_python(root, name)
-                    return bool(mod.is_complete(root, name) and py is not None and py.is_file())
+                    return py if mod.is_complete(root, name) and isinstance(py, Path) and py.is_file() else None
                 except OSError:
-                    return False
+                    return None
     target = root / "versions" / name
     marker = target / ".install-complete.json"
     rel_py = "Scripts/python.exe" if os.name == "nt" else "bin/python"
-    has_python = (target / ".venv" / rel_py).is_file() or (target / rel_py).is_file()
-    if not target.is_dir() or not marker.is_file() or not has_python:
-        return False
+    if not target.is_dir() or not marker.is_file():
+        return None
     try:
         data = json.loads(marker.read_text(encoding="utf-8"))
-        return isinstance(data, dict) and data.get("version") == name
+        if isinstance(data, dict) and data.get("version") == name:
+            return next((p for p in (target / ".venv" / rel_py, target / rel_py) if p.is_file()), None)
     except (OSError, UnicodeError, ValueError):
-        return False
+        pass
+    return None
 
 
-def _check_ordinary_selection(root: Path, version: str) -> None:
-    """Validate running slot against canonical selection (including LKG fallback)."""
+def _slot_is_usable(root: Path, name: str) -> bool:
+    return _usable_slot_python(root, name) is not None
+
+
+def _effective_ordinary_selection(root: Path) -> str | None:
     selector_path = root / "current-version"
-    if not selector_path.is_file():
-        return
-    try:
-        selected = selector_path.read_text(encoding="utf-8-sig").strip()
-    except (OSError, UnicodeError) as exc:
-        raise ServingReconcileError("selected runtime marker is unavailable") from exc
-    if not selected:
-        return
-    effective = selected
+    selected = ""
+    if selector_path.is_file():
+        try:
+            selected = selector_path.read_text(encoding="utf-8-sig").strip()
+        except (OSError, UnicodeError) as exc:
+            raise ServingReconcileError("selected runtime marker is unavailable") from exc
     versions_dir = root / "versions"
     lkg_path = root / "last-known-good"
     if (
         versions_dir.is_dir()
-        and not _slot_is_usable(root, selected)
+        and (not selected or not _slot_is_usable(root, selected))
         and lkg_path.is_file()
     ):
         try:
@@ -235,9 +238,33 @@ def _check_ordinary_selection(root: Path, version: str) -> None:
         except (OSError, UnicodeError):
             lkg = ""
         if lkg and _slot_is_usable(root, lkg):
-            effective = lkg
+            return lkg
+    return selected or None
+
+
+def resolve_selected_slot_python(root: Path, *, fallback: str | None = None) -> str:
+    """Return the usable selected slot's Python or the caller's interpreter."""
+    try:
+        selected = _effective_ordinary_selection(root)
+    except ServingReconcileError:
+        selected = None
+    python = _usable_slot_python(root, selected) if selected else None
+    return str(python) if python is not None else fallback or sys.executable
+
+
+def _ordinary_selection_skew(root: Path, version: str) -> str | None:
+    effective = _effective_ordinary_selection(root)
+    if effective is None:
+        return None
     running = _executing_slot_version(root, version)
     if running != effective and _normalized_ordinary_version(running) != _normalized_ordinary_version(effective):
+        return effective
+    return None
+
+
+def _check_ordinary_selection(root: Path, version: str) -> None:
+    """Validate running slot against canonical selection (including LKG fallback)."""
+    if _ordinary_selection_skew(root, version) is not None:
         raise ServingReconcileError("executing runtime is no longer selected")
 
 

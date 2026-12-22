@@ -291,18 +291,20 @@ async def _recover_owned_cold(
 @contextlib.asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Application lifespan -- initialize DB, topology, and session manager."""
+    from . import __version__ as _ver, lifecycle_hooks
     from .app_lifecycle import close_database
+    from .install_paths import install_dir
+    from .source_start import _check_ordinary_selection, _publish_selected_route
 
     cfg = app.state.config
-
     lifecycle_start_task = None
     independent_source = getattr(app.state, "independent_runtime_start", False)
     source_published = asyncio.Event() if independent_source else None
-    # Record the *actually-running* daemon version so the launch-path reconciler
-    # can detect a daemon lagging its installed plugin even when the on-disk
-    # deploy manifest already matches (dotfiles #533). Only the **primary** daemon
-    # writes it: the elevated sub-daemon (enable_credential_relay=False) shares the
-    # runtime dir and would otherwise clobber the marker with a non-primary pid.
+    publish_on_ready = getattr(app.state, "publish_on_ready", False) and not independent_source
+    if publish_on_ready:
+        _check_ordinary_selection(install_dir(), _ver)
+    # Only the primary publishes its running version; the elevated sub-daemon
+    # shares the runtime dir and would otherwise clobber the primary marker.
     if getattr(cfg, "enable_credential_relay", True) and not independent_source:
         from .runtime_version import write_running_version
 
@@ -365,14 +367,11 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     # orchestrator owns the health-gated routing flip.
     published_endpoint = None
     previous_endpoint = None
-    if getattr(app.state, "publish_on_ready", False) and not independent_source:
+    if publish_on_ready:
         import os as _os
 
-        from . import __version__ as _ver, lifecycle_hooks
         from .config import config_dir
-        from .install_paths import install_dir
         from .routing_state import ForwardedRouteRefused, skip_forwarded_daemon_start
-        from .source_start import _publish_selected_route
         from zdd import routing
 
         _bound_port = getattr(app.state, "bound_port", cfg.port)

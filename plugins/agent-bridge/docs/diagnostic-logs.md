@@ -124,6 +124,18 @@ returns do not prove durable persisted records. The in-process owner also has
 another process's write health. None of these observations establishes serving
 generation, activation success, process authority or rollout permission.
 
+## Provider target refresh failures
+
+If a stopped session's request overrides are missing or invalid, or the
+provider target cannot be resolved, Bridge logs a warning and records a
+`provider_target_refresh_failed` event in the session history. Provider
+configuration details stay out of the HTTP response and event. If the running
+runtime differs from the selected slot, or the session records a newer Bridge
+version, the HTTP 502 and event name both versions and recommend running
+`agent-bridge service restart`.
+
+## Serving watchdog
+
 An independently observed serving-watchdog stall remains a separate unresolved
 boundary. These source tests prove the bounded logging path under controlled
 contention/storage/history/shutdown cases; they neither identify that stall's
