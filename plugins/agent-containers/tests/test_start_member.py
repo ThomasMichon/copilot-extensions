@@ -190,13 +190,19 @@ def test_start_single_docker_member_and_cli_dispatch(
     members = [_member("demo-1", state="exited"), _member("demo-2", state="exited")]
     started: list[str] = []
 
-    monkeypatch.setattr(config_mod, "load_config", lambda **kwargs: cfg)
+    monkeypatch.setattr(cli_main, "load_config", lambda **kwargs: cfg)
     monkeypatch.setattr(lifecycle, "list_containers", lambda _cfg, **_kw: members)
     monkeypatch.setattr(fleet, "start_container", lambda name: started.append(name))
 
     assert cli_main.main(["start", "demo-2"]) == 0
     assert started == ["demo-2"]
     assert "Started: demo-2" in capsys.readouterr().out
+
+    # Whole-fleet CLI dispatch against the same patched config starts remaining members.
+    members[1].state = "running"
+    assert cli_main.main(["start", "demo"]) == 0
+    assert started == ["demo-2", "demo-1"]
+    assert "Started: demo-1" in capsys.readouterr().out
 
 
 def test_start_single_member_refuses_external_owner_and_drifted_restricted_policy(
