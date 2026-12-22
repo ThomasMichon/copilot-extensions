@@ -145,6 +145,7 @@ def _state(w: dict[str, Any]) -> str:
     from tracking fields when classification is absent.
     """
     from .. import closure_descriptor as prune
+    from ..downstream_obligations import QUALIFIED_STYLES
 
     interpreted = prune.interpret_descriptor_payload(w.get("closure"))
     if interpreted.get("finalized_display"):
@@ -178,7 +179,7 @@ def _state(w: dict[str, Any]) -> str:
             # FINAL. Falls back to the legacy FINAL label when a descriptor
             # is unavailable (an older remote without Phase 4's `closure`).
             closure_label = interpreted["label"] if interpreted["supported"] else None
-            if closure_label in ("FINAL", "MERGED"):
+            if closure_label in ("FINAL", "MERGED") or closure_label in QUALIFIED_STYLES:
                 return str(closure_label)
             return "MERGED"
         return _STATE_LABEL.get(st, st.upper()[:6])

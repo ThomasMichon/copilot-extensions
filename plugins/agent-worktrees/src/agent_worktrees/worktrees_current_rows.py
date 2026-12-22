@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -72,15 +72,16 @@ def populate_claims(
     from . import claim_kinds_registry, claims_rank, claims_transitive_cli
 
     resources = claims_rank.claims_with_pr_backfill(record.resources, active_pr)
-    unresolved: list[dict[str, Any]] = []
     if any(claim.kind == "worktree" and claim.is_unsettled for claim in record.resources):
         if record.execution_machine:
             found, unresolved = claims_transitive_cli.transitive_obligations(
                 record.worktree_id, record.repo, machine=record.execution_machine,
                 _record=record, _records=claim_records,
             )
+            unresolved_count = len(unresolved)
         else:
-            found, unresolved = [], [{"reason": "root machine identity unavailable"}]
+            found = []
+            unresolved_count = 1  # Root machine identity unavailable.
         refs = claims_rank.live_pr_claim_identities(resources)
         inherited = []
         for claim in found:
@@ -93,8 +94,8 @@ def populate_claims(
         resources.extend(inherited)
         row["claims_projection"] = {
             "inherited_pr_count": len(inherited),
-            "unresolved_count": len(unresolved),
-            "complete": not unresolved,
+            "unresolved_count": unresolved_count,
+            "complete": unresolved_count == 0,
         }
     cached_defaults = (
         _CLAIM_DISPLAY_DEFAULTS.get()
@@ -165,6 +166,7 @@ def materialize(
     records: Iterable[WorktreeRecord], *, serialize: Callable[..., dict[str, Any]], observed_at: float, state_map: dict[str, Any],
     mux_map: dict[str, Any], session_ctx: Any, bare_orphan_wts: Any, bridge_live_wts: Any,
     claim_records: dict[tuple[str, str, str], WorktreeRecord] | None = None,
+    downstream_states: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Reuse engine semantics without admitting historical collections.
 
@@ -180,7 +182,12 @@ def materialize(
             if hasattr(record, "machine") and hasattr(record, "repo")
         }
     from . import charter_metadata, controller_lineage, startup_policy, tracking_session_registry
+    from .downstream_obligations import Observation
 
+    downstream = Observation(
+        claim_records.values(), state_map if downstream_states is None else downstream_states,
+        claim_records=claim_records,
+    )
     charter_scope = (
         charter_metadata.charter_batch_scope()
         if len(records) >= _CHARTER_BATCH_THRESHOLD
@@ -205,6 +212,7 @@ def materialize(
                 mux_info=mux_map.get(wid), session_ctx=session_ctx,
                 bare_orphan_wts=bare_orphan_wts, bridge_live_wts=bridge_live_wts,
                 claim_records=claim_records,
+                downstream_observation=downstream,
             )
             row.update(selection_row(record))
             row["fact_provenance"] = {

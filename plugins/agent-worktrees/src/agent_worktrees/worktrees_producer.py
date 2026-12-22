@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import sys
 import time
+from collections import ChainMap
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import fields
 from pathlib import Path
@@ -699,8 +700,7 @@ def _publish_active_project_incremental(
                 for key, rec in descendant_records.items():
                     existing_claims.setdefault(key, rec)
                 seeded_descendants = True
-        result: dict[str, Any] = core._worktree_to_dict(record, **options)
-        return result
+        return core._worktree_to_dict(record, **options)
 
     all_claim_records: dict[tuple[str, str, str], tracking.WorktreeRecord] = {
         (rec.execution_machine, rec.repo, rec.worktree_id): rec
@@ -719,6 +719,7 @@ def _publish_active_project_incremental(
                 bare_orphan_wts=bare_orphan_wts,
                 bridge_live_wts=bridge_live_wts,
                 claim_records=all_claim_records,
+                downstream_states=ChainMap(dirty_state_map, snapshot.state_map),
             )
         for row, record in zip(dirty_rows, dirty_records, strict=True):
             if not row.get("title") or row["title"] == "null":
@@ -914,8 +915,7 @@ def _publish_active_project_records(
                     for key, rec in descendant_records.items():
                         existing_claims.setdefault(key, rec)
                     seeded_descendants = True
-            result: dict[str, Any] = core._worktree_to_dict(record, **options)
-            return result
+            return core._worktree_to_dict(record, **options)
 
         with config_cache.cached_load_config_scope():
             rows = materialize(

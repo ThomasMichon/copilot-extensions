@@ -462,12 +462,16 @@ def _build_list_json_payload(
             enrichment.reclaim_observation = bare_orphan_wts, bridge_live_wts
         bare_orphan_wts, bridge_live_wts = enrichment.reclaim_observation
     with getattr(cfg, "cached_load_config_scope")():
+        from .downstream_obligations import Observation
+
+        downstream = Observation(records, state_map) if state_map else None
         worktrees = [
             _worktree_to_dict(
                 rec,
                 mux_info=mux_map.get(rec.worktree_id),
                 session_ctx=session_ctx,
                 state_info=state_map.get(rec.worktree_id),
+                downstream_observation=downstream,
                 bare_orphan_wts=bare_orphan_wts,
                 bridge_live_wts=bridge_live_wts,
                 include_profile_assignment_history=getattr(args, "profile_assignment_history", False),
