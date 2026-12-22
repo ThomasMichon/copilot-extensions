@@ -1,0 +1,9 @@
+{
+  "comment": "Allow agent-containers start to target either a fleet or a single named container while preserving ownership and restricted-policy checks.",
+  "changes": [
+    {
+      "plugin": "agent-containers",
+      "type": "patch"
+    }
+  ]
+}
