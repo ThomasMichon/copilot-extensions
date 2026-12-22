@@ -117,6 +117,37 @@ def test_pid_alive_delegates_to_single_instance_lease() -> None:
         mocked.assert_called_once_with(4242)
 
 
+@pytest.mark.parametrize("exited", [False, True])
+def test_lock_is_running_warns_once_per_owner_until_success(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, exited: bool,
+) -> None:
+    from zdd import process_exit
+
+    monkeypatch.setattr(locks, "_EXIT_WARNED_OWNERS", {})
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
+    monkeypatch.setattr(locks, "_pid_alive", lambda _: True)
+    monkeypatch.setattr(locks, "process_start_time", lambda _: None)
+    readable = False
+
+    def observe(pid: int, birth: str) -> bool:
+        if readable:
+            return exited
+        raise PermissionError(f"denied {pid}/{birth}")
+
+    monkeypatch.setattr(process_exit, "observe_original_exit", observe)
+    owner = {"pid": 42, "start_time": "1001"}
+    for data in (owner, owner, {"pid": 42, "start_time": "1002"}, {"pid": 43, "start_time": "1001"}):
+        assert locks.lock_is_running(data) is True
+    readable = True
+    assert locks.lock_is_running(owner) is not exited
+    readable = False
+    assert locks.lock_is_running(owner) is True
+    assert [
+        message.rsplit(": ", 1)[-1] for message in caplog.messages
+        if message.startswith("Owner exit evidence unavailable; retaining liveness protection:")
+    ] == ["denied 42/1001", "denied 42/1002", "denied 43/1001", "denied 42/1001"]
+
+
 # ── write_lock / read_lock round-trip ──
 
 def test_write_read_roundtrip(tmp_path: Path) -> None:
