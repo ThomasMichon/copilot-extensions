@@ -2077,9 +2077,18 @@ function Invoke-VersionedSlotClean {
     $wheelOptions = Get-NativeWheelConstructionOptions -Profile $WheelProfile `
         -Directory $WheelDirectory -Payload $PluginDir -Plugin 'agent-machines' `
         -Uv $WheelUv -HealthModule 'agent_machines' -Repair:$Force
-    $script:RuntimeConstructionReuse = Start-RuntimeConstruction `
-        -Python $py -Helper $vr -Root $InstallDir -Version $SrcVersion `
-        -PayloadHash (Get-PayloadHash) -LinkName (Split-Path -Leaf $LinkDir) @wheelOptions
+    $payloadHash = Get-PayloadHash
+    try {
+        $script:RuntimeConstructionReuse = Start-RuntimeConstruction `
+            -Python $py -Helper $vr -Root $InstallDir -Version $SrcVersion `
+            -PayloadHash $payloadHash -LinkName (Split-Path -Leaf $LinkDir) @wheelOptions
+    } catch {
+        if (-not ($SourceRuntimeIdentity -or $NativeWheelSelection -or $CellMode) -and
+            $_.Exception.Message -match 'versioned_runtime: construction admission refused: [^\r\n]+: content-conflict\s*\z') {
+            Write-LegacyPayloadConflict -Python $py -Helper $vr -PayloadHash $payloadHash
+        }
+        throw
+    }
     if ($NativeWheelSelection) {
         Set-NativeWheelRuntimeVersion -Root $InstallDir -Version $script:RuntimeConstructionSession.Version
     }
@@ -2110,6 +2119,35 @@ function Get-SourceKind {
     return 'local'
 }
 # === end install-contract:v3 source-kind ===
+
+function Write-LegacyPayloadConflict {
+    param([string]$Python, [string]$Helper, [string]$PayloadHash)
+    # Read the validated marker for the diagnostic only; construction owns the refusal.
+    $readHash = @'
+import runpy, sys
+from pathlib import Path
+marker = runpy.run_path(sys.argv[1])['read_marker'](Path(sys.argv[2]), sys.argv[3])
+print((marker or {}).get('payload_hash', ''))
+'@
+    $existingHash = 'unavailable'
+    try {
+        $markerError = ''
+        $recorded = Invoke-Hidden -FilePath $Python -ArgList @(
+            '-I', '-B', '-c', $readHash, $Helper, $InstallDir, $SrcVersion
+        ) -ErrorOutput ([ref]$markerError)
+        if ($LASTEXITCODE -eq 0 -and $recorded -match '\A[0-9a-f]{64}\s*\z') {
+            $existingHash = $recorded.Trim()
+        }
+    } catch {
+        # A diagnostic read failure must not mask the admission refusal.
+    }
+    [Console]::Error.WriteLine(
+        "Runtime slot versions/$SrcVersion is complete for different payload content.`n" +
+        "  Existing payload SHA-256: $existingHash`n" +
+        "  Candidate payload SHA-256: $PayloadHash`n" +
+        'Use the original release payload or install a newer version. -Force cannot replace a completed slot.'
+    )
+}
 
 function Deploy-SelfProvisioningBinstub {
     # agent-machines ships a SINGLE self-provisioning .cmd (no .ps1): it is
@@ -2430,10 +2468,18 @@ function Invoke-Stamp {
         if ($SourceRuntimeIdentity) { $snapTmp += "-$([Guid]::NewGuid().ToString('N'))" }
         elseif (Test-Path $snapTmp) { Remove-Item $snapTmp -Recurse -Force -ErrorAction SilentlyContinue }
         New-Item -ItemType Directory -Path $snapTmp -Force | Out-Null
-        $exclude = @('.git', '__pycache__', '.venv', 'node_modules', 'build', 'dist', '.pytest_cache', '.mypy_cache', 'tests')
+        # Keep released tests: legacy admission hashes the full released payload.
+        $exclude = @('.git', '__pycache__', '.venv', 'node_modules', 'build', 'dist', '.pytest_cache', '.mypy_cache')
         if ($SourceRuntimeIdentity) { $exclude = @() }
         Get-ChildItem -LiteralPath $PluginDir -Force | Where-Object { $exclude -notcontains $_.Name } | ForEach-Object {
-            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $snapTmp $_.Name) -Recurse -Force
+            $dst = Join-Path $snapTmp $_.Name
+            if ($_.PSIsContainer) {
+                Copy-InstallerStageDirectory $_.FullName $dst
+            } elseif ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                Copy-Item -LiteralPath $_.FullName -Destination $dst -Force
+            } else {
+                [IO.File]::Copy($_.FullName, $dst, $true)
+            }
         }
         Assert-SourceRuntimeIdentity -Payload $snapTmp
         Assert-SourceRuntimeIdentity
