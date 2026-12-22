@@ -81,6 +81,17 @@ def decode_snapshot(data: object, repo: str, number: int) -> PRSnapshot:
             not isinstance(data["check_failures"], list)
             or any(not isinstance(failure, dict) for failure in data["check_failures"])
         )
+        or "check_failures_omitted" in data and (
+            type(data["check_failures_omitted"]) is not int or data["check_failures_omitted"] < 0
+        )
+        or "superseded_check_failures" in data and (
+            not isinstance(data["superseded_check_failures"], list)
+            or any(not isinstance(failure, dict) for failure in data["superseded_check_failures"])
+        )
+        or "superseded_check_failures_omitted" in data and (
+            type(data["superseded_check_failures_omitted"]) is not int
+            or data["superseded_check_failures_omitted"] < 0
+        )
     ):
         raise ValueError("invalid native snapshot details")
     if "base_sha" in data and (
@@ -141,6 +152,8 @@ def decode_snapshot(data: object, repo: str, number: int) -> PRSnapshot:
                 "observation",
                 "reviews",
                 "api_base", "endpoint", "author", "cursor", "checks_complete", "check_failures",
+                "check_failures_omitted", "superseded_check_failures",
+                "superseded_check_failures_omitted",
                 "reviews_complete", "updated_at", "commit_shas",
             ) if field in data
         },

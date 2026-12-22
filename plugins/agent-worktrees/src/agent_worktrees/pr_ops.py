@@ -1775,7 +1775,11 @@ def _live_pr_state(
         self_merge_note = self_merge_bypass_note(
             flow, provider, target_repo, active.number, expected_head_sha=snap.head_sha, **gate)
     live: dict[str, Any] = {
-        **pr_checks.checks_payload(snap.checks_state, snap.check_failures, complete=snap.checks_complete, omitted=snap.check_failures_omitted),
+        **pr_checks.checks_payload(
+            snap.checks_state, snap.check_failures, complete=snap.checks_complete,
+            omitted=snap.check_failures_omitted, superseded_failures=snap.superseded_check_failures,
+            superseded_omitted=snap.superseded_check_failures_omitted,
+        ),
         "verdict": st.verdict,
         "approval_stale": st.approval_stale,
         "approval_stale_authorized": st.approval_stale_authorized,

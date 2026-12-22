@@ -28,6 +28,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
+from typing import Any, cast
 from .pr_checks import checks_payload
 from .pr_readiness_policy import operation_readiness
 from .pr_review_policy import effective_review
@@ -312,7 +313,7 @@ class Baseline:
 def compute_events(
     baseline: Baseline, snap: PRSnapshot, until: Iterable[str],
     *, dismiss_stale_reviews: bool | None = None,
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     """Return the target transitions present in ``snap`` relative to ``baseline``.
     Pure and deterministic: the wait loop calls this each poll and exits on the
     first non-empty result.  A review by the PR author never fires (they armed
@@ -324,9 +325,13 @@ def compute_events(
         want = set(ALL_TRANSITIONS)
 
     from .pr_observation_events import events_since, historical_review_events
-    events: list[dict] = (events_since(baseline.observation_cursor, snap.observation, want)
-                          if snap.observation is not None else historical_review_events(
-                              baseline.max_review_id, snap.reviews, snap.author, want))
+    events: list[dict[str, Any]] = (
+        events_since(baseline.observation_cursor, snap.observation, want)
+        if snap.observation is not None
+        else cast(list[dict[str, Any]], cast(Any, historical_review_events)(
+            baseline.max_review_id, snap.reviews, snap.author, want
+        ))
+    )
 
     # Merge state change -- only meaningful while open + unmerged, and only on a
     # concrete True<->False flip (a None baseline is adopted without firing).
@@ -341,17 +346,13 @@ def compute_events(
         # not yet known, e.g. a cursor-only re-arm) is adopted by the caller
         # without firing -- so an already-failed check at arm time does not alert
         # ("changes from here on"), exactly like the ``None`` mergeable baseline.
+        checks_event = ""
         if (
             baseline.checks_state not in ("", "failure")
             and snap.checks_state == "failure"
             and "checks_failed" in want
         ):
-            events.append({
-                "event": "checks_failed",
-                **checks_payload(snap.checks_state, snap.check_failures,
-                                 complete=snap.checks_complete,
-                                 omitted=snap.check_failures_omitted),
-            })
+            checks_event = "checks_failed"
 
         # CI checks resolved to success: the symmetric terminal outcome
         # ``checks_failed`` never covers. Same "known, non-terminal baseline
@@ -366,7 +367,16 @@ def compute_events(
             and snap.checks_state == "success"
             and "checks_succeeded" in want
         ):
-            events.append({"event": "checks_succeeded", "checks_state": snap.checks_state})
+            checks_event = "checks_succeeded"
+        if checks_event:
+            detail = checks_payload(
+                snap.checks_state, snap.check_failures, complete=snap.checks_complete,
+                omitted=snap.check_failures_omitted, superseded_failures=snap.superseded_check_failures,
+                superseded_omitted=snap.superseded_check_failures_omitted,
+            ) if checks_event == "checks_failed" or snap.superseded_check_failures or (
+                snap.superseded_check_failures_omitted
+            ) else {"checks_state": snap.checks_state}
+            events.append({"event": checks_event, **detail})
 
         # An approving review was DISMISSED (#225): the approval regressed and a
         # dismissed approval is present. Distinct from a fresh changes-requested
@@ -800,7 +810,7 @@ def merge_readiness(
     review_blocking: bool = True,
     dismiss_stale_reviews: bool | None = None,
     operation: str = "consent",
-) -> dict:
+) -> dict[str, Any]:
     """Expose consent separately from authoritative native merge requirements.
 
     ``needs_consent`` retains the existing provider consent action. Arming native
@@ -979,7 +989,7 @@ def classify_pr_flow(
     agent-merge bindings for staleness before assuming human-merge. Configuration
     selects the operation, not actor authority or review/validation readiness.
     """
-    _matrix = dict(
+    _matrix: dict[str, Any] = dict(
         reviewer=reviewer, review_blocking=review_blocking,
         review_latency_hint=review_latency_hint, self_approve=self_approve,
         conflict_retriggers_review=conflict_retriggers_review, rebase_owner="submitter",
@@ -1093,7 +1103,7 @@ class PRReminder:
     use_instead: tuple[str, ...]
     cautions: tuple[str, ...]
 
-    def as_dict(self) -> dict:
+    def as_dict(self) -> dict[str, Any]:
         return {
             "profile": self.profile,
             "verb": self.verb,
@@ -1446,7 +1456,7 @@ class RepoPolicy:
     verdict."""
 
 
-def derive_policy_matrix(policy: RepoPolicy) -> dict:
+def derive_policy_matrix(policy: RepoPolicy) -> dict[str, Any]:
     """Map live :class:`RepoPolicy` settings onto the config policy matrix (#225).
 
     Pure: turns "what the provider actually allows" into the repo-overridable
@@ -1455,7 +1465,7 @@ def derive_policy_matrix(policy: RepoPolicy) -> dict:
     omitted (the config default applies). Returns a plain dict ready to drop into
     the ``pr:`` block.
     """
-    out: dict = {}
+    out: dict[str, Any] = {}
     if not policy.supported:
         return out
 

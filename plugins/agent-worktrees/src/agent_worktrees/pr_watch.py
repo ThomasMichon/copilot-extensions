@@ -92,6 +92,8 @@ def decorate_events(
         **checks_payload(
             snap.checks_state, snap.check_failures,
             complete=snap.checks_complete, omitted=snap.check_failures_omitted,
+            superseded_failures=snap.superseded_check_failures,
+            superseded_omitted=snap.superseded_check_failures_omitted,
         ),
         "head_sha": snap.head_sha,
         "base_ref": snap.base_ref,

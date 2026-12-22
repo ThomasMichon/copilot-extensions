@@ -33,8 +33,14 @@ def pulls_page(method: str, url: str) -> bool:
     ) is not None
 
 
+def status_page(method: str, url: str) -> bool:
+    return method == "GET" and re.search(
+        r"/api/v1/repos/[^/]+/[^/]+/commits/[^/]+/status$", urlsplit(url).path,
+    ) is not None
+
+
 def counted_page(method: str, url: str) -> bool:
-    return review_page(method, url) or pulls_page(method, url)
+    return review_page(method, url) or pulls_page(method, url) or status_page(method, url)
 
 
 def counted_response(status: int, body: str) -> CountedResponse:
