@@ -851,40 +851,16 @@ def rescue_capture_fleet(
     return result
 
 
-def start(config: ContainersConfig, fleet_name: str) -> list[str]:
-    """Start all stopped or running-but-unready containers in a fleet."""
-    from .external_driver import is_member_ready
-    from .lifecycle import restricted_policy_errors
+def start(config: ContainersConfig, target: str) -> list[str]:
+    """Start all stopped/unready containers in a fleet, or a single named container."""
+    from .start_ops import start_target
 
-    fleet = config.fleets.get(fleet_name)
-    if fleet is None:
-        raise RuntimeError(f"Fleet '{fleet_name}' is not defined in containers.yaml")
-    require_internal_fleet(fleet)
-    started = []
-    for c in _fleet_members(config, fleet_name):
-        reason = lifecycle_blocker(config, c.name, c.labels, getattr(c, "container_id", None))
-        if reason:
-            raise RuntimeError(reason)
-        if not c.is_running or not is_member_ready(c):
-            if fleet.restricted or c.security_profile == "restricted":
-                if not fleet.restricted or c.security_profile != "restricted":
-                    raise RuntimeError(
-                        f"Container '{c.name}' security profile does not match its fleet"
-                    )
-                errors = restricted_policy_errors(
-                    c,
-                    fleet,
-                    workspace_folder=fleet.workspace_folder or config.workspace_folder,
-                    exec_user=fleet.exec_user or config.exec_user,
-                )
-                if errors:
-                    raise RuntimeError(
-                        f"Container '{c.name}' does not satisfy the restricted "
-                        f"security policy: {'; '.join(errors)}"
-                    )
-            start_container(c.name)
-            started.append(c.name)
-    return started
+    return start_target(
+        config,
+        target,
+        fleet_members_fn=_fleet_members,
+        start_container_fn=start_container,
+    )
 
 
 def remove_fleet(
