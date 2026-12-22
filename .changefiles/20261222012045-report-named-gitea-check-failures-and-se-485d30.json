@@ -1,0 +1,9 @@
+{
+  "comment": "Report named Gitea check failures and separate proven GitHub rerun history from current failures",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

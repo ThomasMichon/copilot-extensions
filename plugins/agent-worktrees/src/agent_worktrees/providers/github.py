@@ -405,6 +405,8 @@ class GitHubProvider:
             check_failures=checks.failures,
             checks_complete=checks.complete,
             check_failures_omitted=checks.omitted,
+            superseded_check_failures=checks.superseded_failures,
+            superseded_check_failures_omitted=checks.superseded_failures_omitted,
             labels=labels,
             title=str(pr.get("title", "")),
             draft=bool(pr.get("draft", False)),

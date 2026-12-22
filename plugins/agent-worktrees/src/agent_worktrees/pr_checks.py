@@ -3,7 +3,19 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
-from typing import TextIO
+from typing import Any, TextIO
+
+MAX_FAILURES = 64
+MAX_TEXT_CHARS = 2048
+
+
+def diagnostic_text(value: object, limit: int = MAX_TEXT_CHARS) -> str:
+    if not isinstance(value, str):
+        return ""
+    suffix = " ... [truncated]"[:limit] if len(value) > limit else ""
+    budget = max(0, limit - len(suffix))
+    clean = "".join(char if char.isprintable() else " " for char in value[:budget])
+    return clean.strip() + suffix
 
 
 @dataclass(frozen=True)
@@ -25,23 +37,32 @@ class ChecksReport:
     failures: tuple[CheckFailure, ...] = ()
     complete: bool = False
     omitted: int = 0
+    superseded_failures: tuple[CheckFailure, ...] = ()
+    superseded_failures_omitted: int = 0
 
 
 def checks_payload(
     state: str, failures: tuple[CheckFailure, ...], *,
     complete: bool | None = None, omitted: int = 0,
-) -> dict:
+    superseded_failures: tuple[CheckFailure, ...] = (), superseded_omitted: int = 0,
+) -> dict[str, Any]:
     """Serialize observed failures without implying required-check completeness."""
-    return {
+    payload: dict[str, Any] = {
         "checks_state": state,
         "checks_scope": "observed",
         "checks_complete": complete,
         "check_failures": [asdict(failure) for failure in failures],
         "check_failures_omitted": omitted,
     }
+    if superseded_failures or superseded_omitted:
+        payload.update(
+            superseded_check_failures=[asdict(failure) for failure in superseded_failures],
+            superseded_check_failures_omitted=superseded_omitted,
+        )
+    return payload
 
 
-def print_check_failures(payload: dict, *, stream: TextIO, prefix: str) -> None:
+def print_check_failures(payload: dict[str, Any], *, stream: TextIO, prefix: str) -> None:
     """Render diagnostic names and links on the human watch/status surfaces."""
     if payload.get("checks_complete") is False:
         print(f"{prefix}  check evidence is incomplete", file=stream)

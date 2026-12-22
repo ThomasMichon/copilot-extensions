@@ -59,10 +59,7 @@ commit's legacy status contexts (newest first per case-insensitive context).
 Status contexts come from paginated status-rollup pages that select only
 `StatusContext` fields and stop once the rollup's `statusContextCount` is met;
 a changed count or a traversal that ends short leaves the member unavailable.
-This matches the scalar REST commit check-runs read, including suites from
-manual dispatch and dynamic workflows that a PR status rollup omits. Runs are
-not re-selected by application, name or start time, so a same-named failure in
-another suite remains observed. The query requests no App, installation or
+Like the scalar REST read, this includes suites from manual dispatch and dynamic workflows that a PR status rollup omits. Unlike the scalar read, the batch query does not request the identity and timing evidence needed to prove that a later run superseded an earlier one across suites. A same-named failure in another suite therefore remains observed. The query requests no App, installation or
 organization field. A suite with more than one page of latest runs resumes
 through a one-suite continuation within the same operation budget; a changed
 suite, total or duplicate run leaves that member unavailable. Suite, per-suite

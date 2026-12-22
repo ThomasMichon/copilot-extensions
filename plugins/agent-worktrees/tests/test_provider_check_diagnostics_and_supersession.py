@@ -1,0 +1,368 @@
+"""Observed check evidence remains actionable without granting merge authority."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from dataclasses import asdict
+from typing import Protocol
+
+import pytest
+
+from agent_worktrees import config, pr_contract, pr_ops, pr_watch, providers, tracking
+from agent_worktrees.pr_checks import MAX_FAILURES, MAX_TEXT_CHARS, CheckFailure, ChecksReport
+from agent_worktrees.providers import gitea, github
+from agent_worktrees.providers.base import ProviderError
+from agent_worktrees.providers.gitea_checks import combined_status_report
+from agent_worktrees.providers.github_checks import checks_from_data
+from agent_worktrees.providers.github_required_checks import RequiredChecksError, verified_merge_head
+from agent_worktrees.providers.observation_credentials import ObservationCredentialError
+
+HEAD = "a" * 40
+REPO = "owner/project"
+GITEA = "https://gitea.example.test"
+PR = {"state": "open", "draft": False, "title": "Update", "labels": [],
+      "head": {"sha": HEAD}, "base": {"ref": "dev"}, "user": {"login": "author"}}
+
+
+class _Provider(Protocol):
+    name: str
+
+
+def _live(
+    monkeypatch: pytest.MonkeyPatch, selected: _Provider, api_base: str = "",
+) -> dict[str, object]:
+    monkeypatch.setattr(providers, "get_provider", lambda _: selected)
+    monkeypatch.setattr(providers, "account_token_for_slug", lambda *_: "test-token")
+    monkeypatch.setattr(pr_ops, "self_merge_bypass_note", lambda *_, **_options: None)
+    policy = config.PRConfig(provider=selected.name, api_base=api_base)
+    active = tracking.PRRecord(number=1, provider=selected.name, repo=REPO)
+    result = pr_ops._live_pr_state(None, active, config.Config("", "", ""), prcfg=policy)
+    assert result is not None
+    live: dict[str, object] = result["live"]
+    return live
+
+
+def _status(state: str, context: str = "Build", url: str = "") -> dict[str, object]:
+    return {"context": context, "state": state, "description": "Runner unavailable", "target_url": url}
+
+
+def test_gitea_observed_failure_reaches_status_and_watch(monkeypatch: pytest.MonkeyPatch) -> None:
+    selected = gitea.GiteaProvider()
+    url = f"{GITEA}/{REPO}/actions/runs/42"
+    status = {"state": "failure", "total_count": 1, "statuses": [_status("failure", url=url)]}
+
+    def curl(method: str, endpoint: str, token: str) -> tuple[int, str]:
+        assert method == "GET" and token == "test-token"
+        responses = {
+            f"{GITEA}/api/v1/repos/{REPO}/pulls/1": PR,
+            f"{GITEA}/api/v1/repos/{REPO}/commits/{HEAD}/status": status,
+        }
+        return 200, json.dumps(responses[endpoint])
+
+    monkeypatch.setattr(selected, "_curl", curl)
+    monkeypatch.setattr(selected, "_all_review_objs", lambda *_: ())
+    snap = selected.get_snapshot(REPO, 1, api_base=GITEA, token="test-token")
+    failure = CheckFailure("Build", "failure", "commit-status", url, "Runner unavailable")
+    assert snap.check_failures == (failure,)
+    events = pr_contract.compute_events(pr_contract.Baseline(checks_state="pending"), snap, ["checks_failed"])
+    watch = pr_watch.decorate_events(events, REPO, 1, snap)
+    assert events[0]["event"] == "checks_failed"
+    for payload in (_live(monkeypatch, selected, GITEA), watch, *events):
+        assert payload["check_failures"] == [asdict(failure)]
+        assert payload["checks_state"] == "failure"
+        assert payload["checks_scope"] == "observed"
+        assert payload["checks_complete"] is True
+
+
+@pytest.mark.parametrize(("target", "expected"), [
+    ("/owner/project/actions/runs/42", f"{GITEA}/owner/project/actions/runs/42"),
+    ("//other.example.test/x", ""), ("/../secret", ""), ("/a/%2e%2e/secret", ""),
+    ("/\\other.example.test/x", ""), ("/with space", ""), ("/with\nnewline", ""),
+    ("javascript:alert(1)", ""), ("https://user:pass@gitea.example.test/x", ""),
+    ("https://@gitea.example.test/x", ""),
+])
+def test_gitea_only_exposes_safe_links(target: str, expected: str) -> None:
+    report = combined_status_report({"statuses": [_status("error", url=target)]}, api_base=f"{GITEA}/api/v1")
+    assert report.failures[0].url == expected
+
+
+@pytest.mark.parametrize(("statuses", "expected"), [
+    ([_status("success"), _status("failure", "build")], "success"),
+    ([_status("pending")], "pending"),
+    ([_status("warning")], "pending"),
+    ([], "none"),
+])
+def test_gitea_uses_latest_context_and_handles_empty_pending_aggregate(
+    statuses: list[dict[str, object]], expected: str,
+) -> None:
+    aggregate = "pending" if not statuses else "success"
+    report = combined_status_report({"state": aggregate, "statuses": statuses})
+    assert report == ChecksReport(state=expected, complete=True)
+
+
+@pytest.mark.parametrize(("data", "expected"), [
+    ({"total_count": 2, "statuses": [_status("success")]}, ""),
+    ({"total_count": 2, "statuses": [_status("error")]}, "failure"),
+    ({"total_count": 1, "statuses": []}, ""),
+    ({"total_count": True, "statuses": [_status("success")]}, ""),
+    ({"statuses": {}}, ""), ({"state": "success"}, ""), ([], ""),
+    ({"statuses": [None]}, ""), ({"statuses": [_status("unrecognized")]}, ""),
+])
+def test_gitea_partial_evidence_cannot_be_green(data: object, expected: str) -> None:
+    report = combined_status_report(data)
+    assert not report.complete and report.state == expected
+    if expected == "failure":
+        assert report.failures[0].name == "Build"
+
+
+def test_gitea_bounds_diagnostics_and_preserves_aggregate_failure() -> None:
+    statuses = [_status("error", f"Build\n{i}") for i in range(MAX_FAILURES + 2)]
+    statuses[0]["description"] = "x" * (MAX_TEXT_CHARS + 1)
+    report = combined_status_report({"statuses": statuses})
+    assert report.state == "failure" and report.complete
+    assert len(report.failures) == MAX_FAILURES and report.omitted == 2
+    assert report.failures[0].name == "Build 0"
+    assert len(report.failures[0].description) == MAX_TEXT_CHARS
+    assert report.failures[0].description.endswith("[truncated]")
+    aggregate = combined_status_report({"state": "error", "statuses": [_status("success")]})
+    assert aggregate.failures == (CheckFailure(
+        "combined commit status", "error", "commit-status",
+        description="Provider aggregate failed without an identified failing status.",
+    ),)
+
+
+@pytest.mark.parametrize("response", [(500, "{}"), (200, "{"), ProviderError("unavailable"), OSError("unavailable")])
+def test_gitea_unavailable_check_read_degrades(
+    monkeypatch: pytest.MonkeyPatch, response: tuple[int, str] | Exception,
+) -> None:
+    selected = gitea.GiteaProvider()
+
+    def curl(*_args: object) -> tuple[int, str]:
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+    monkeypatch.setattr(selected, "_curl", curl)
+    assert selected._combined_status_report(REPO, HEAD, GITEA, "test-token") == ChecksReport()
+
+
+def test_gitea_check_read_does_not_swallow_credential_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    selected = gitea.GiteaProvider()
+
+    def curl(*_args: object) -> tuple[int, str]:
+        raise ObservationCredentialError("credential read refused")
+
+    monkeypatch.setattr(selected, "_curl", curl)
+    with pytest.raises(ObservationCredentialError):
+        selected._combined_status_report(REPO, HEAD, GITEA, "test-token")
+
+
+def _run(
+    run_id: int, start: str, end: str | None, conclusion: str = "success", *, app: int = 17,
+) -> dict[str, object]:
+    return {
+        "name": "Build", "id": run_id, "app": {"id": app}, "head_sha": HEAD,
+        "status": "completed" if end else "in_progress", "conclusion": conclusion if end else None,
+        "started_at": f"2026-01-02T{start}", "completed_at": f"2026-01-02T{end}" if end else None,
+        "html_url": f"https://example.test/runs/{run_id}", "output": {"summary": f"Attempt {run_id}"},
+    }
+
+
+def _report(*runs: dict[str, object], complete: bool = True) -> ChecksReport:
+    return checks_from_data({"statuses": []}, runs, runs_complete=complete, expected_head=HEAD)
+
+
+OLD = _run(100, "10:00:00Z", "10:01:00Z", "failure")
+PENDING = _run(200, "11:05:00+01:00", None)
+SUCCESS = _run(200, "11:05:00+01:00", "10:06:00Z")
+HISTORY = CheckFailure("Build", "failure", "check-run", "https://example.test/runs/100", "Attempt 100")
+
+
+@pytest.mark.parametrize("via_pending", [False, True])
+def test_github_paginated_rerun_wakes_watch_and_preserves_history(
+    monkeypatch: pytest.MonkeyPatch, via_pending: bool,
+) -> None:
+    pages = [[OLD]]
+
+    def invoke(args: list[str], **_options: object) -> subprocess.CompletedProcess[str]:
+        endpoint = args[-1]
+        if endpoint.endswith("/status"):
+            body = '{"statuses":[]}'
+        elif endpoint.endswith("/check-runs"):
+            body = "\n".join(
+                json.dumps({"check_runs": page, "total_count": sum(map(len, pages))}) for page in pages
+            )
+        elif "/reviews?" in endpoint:
+            body = "[]"
+        else:
+            assert endpoint.endswith("/pulls/1")
+            body = json.dumps(PR)
+        return subprocess.CompletedProcess(args, 0, body, "")
+
+    monkeypatch.setattr(github, "run_cli", invoke)
+    selected = github.GitHubProvider()
+
+    def fetch() -> pr_contract.PRSnapshot:
+        return selected.get_snapshot(REPO, 1)
+
+    before = fetch()
+    assert before.checks_state == "failure" and before.check_failures == (HISTORY,)
+    pages = [[SUCCESS], [OLD]]
+    after = fetch()
+    pages.reverse()
+    assert fetch() == after and before.head_sha == after.head_sha == HEAD
+    polls = iter([after])
+    if via_pending:
+        pages = [[OLD], [PENDING]]
+        pending = fetch()
+        assert pending.checks_state == "pending" and pending.check_failures == ()
+        assert pending.superseded_check_failures == (HISTORY,)
+        polls = iter([pending, after])
+
+    result = pr_watch.run_wait(
+        repo=REPO, pr=1, until=["checks_succeeded"], baseline=pr_contract.Baseline.from_snapshot(before),
+        fetch=lambda: next(polls), timeout=1, interval=1, now=lambda: 0.0, sleep=lambda _: None,
+    )
+    assert result.matched and result.payload["transitions"] == ["checks_succeeded"]
+    pages = [[OLD], [SUCCESS]]
+    for payload in (_live(monkeypatch, selected), result.payload, result.payload["events"][0]):
+        assert payload["checks_state"] == "success" and payload["checks_complete"] is True
+        assert payload["check_failures"] == []
+        assert payload["superseded_check_failures"] == [asdict(HISTORY)]
+
+
+@pytest.mark.parametrize(("new", "complete"), [
+    ({**SUCCESS, "app": {"id": 18}}, True),
+    ({**SUCCESS, "app": {}}, True),
+    ({key: value for key, value in SUCCESS.items() if key != "id"}, True),
+    ({**SUCCESS, "id": True}, True),
+    ({**SUCCESS, "id": 99}, True),
+    ({**SUCCESS, "started_at": None}, True),
+    ({**SUCCESS, "started_at": "bad date"}, True),
+    ({**SUCCESS, "started_at": "2026-01-02T10:05:00"}, True),
+    ({**SUCCESS, "started_at": "2026-01-02T11:05:00+00:60"}, True),
+    ({**SUCCESS, "started_at": "2026-01-02T10:00:30Z"}, True),
+    ({**SUCCESS, "completed_at": "2026-01-02T10:03:00Z"}, True),
+    ({**SUCCESS, "head_sha": "b" * 40}, False),
+    ({**SUCCESS, "conclusion": "unknown"}, False),
+])
+def test_github_requires_positive_proof_to_supersede(new: dict[str, object], complete: bool) -> None:
+    report = _report(new, OLD)
+    assert report.state == "failure" and report.failures == (HISTORY,) and report.complete is complete
+    assert report.superseded_failures == ()
+
+
+def test_github_keeps_failures_from_incomplete_pages_and_current_reruns() -> None:
+    assert _report(SUCCESS, OLD, complete=False) == ChecksReport("failure", (HISTORY,))
+    new_failure = {**SUCCESS, "name": "BUILD", "conclusion": "failure"}
+    report = _report(new_failure, {**OLD, "conclusion": "success"})
+    assert report.state == "failure" and report.complete and report.superseded_failures == ()
+    assert report.failures[0].name == "BUILD" and report.failures[0].url.endswith("/200")
+
+
+def test_github_bounds_superseded_history_separately() -> None:
+    older = [{**OLD, "name": f"Build {i}", "id": i + 1} for i in range(MAX_FAILURES + 1)]
+    newer = [{**SUCCESS, "name": run["name"], "id": 100 + i} for i, run in enumerate(older)]
+    report = _report(*older, *newer)
+    assert report.state == "success" and report.complete and report.failures == ()
+    assert len(report.superseded_failures) == MAX_FAILURES and report.superseded_failures_omitted == 1
+
+
+@pytest.mark.parametrize(("blocked_by", "error"), [
+    ("missing", "required checks are missing"),
+    ("failed", "required checks are missing"),
+    ("unreadable", "required-check verification failed"),
+    ("integration", "wrong integration"),
+    ("threads", "unresolved review threads"),
+])
+def test_observed_green_does_not_satisfy_authoritative_gate(blocked_by: str, error: str) -> None:
+    report = _report(OLD, SUCCESS)
+    assert report.state == "success" and report.complete and report.superseded_failures == (HISTORY,)
+
+    def invoke(args: list[str]) -> subprocess.CompletedProcess[str]:
+        endpoint = args[2]
+        data: object
+        if endpoint == "checks":
+            if blocked_by == "unreadable":
+                return subprocess.CompletedProcess(args, 1, "", "unavailable")
+            data = [] if blocked_by == "missing" else [{
+                "name": "Build", "bucket": "fail" if blocked_by == "failed" else "pass",
+                "link": "https://example.test/runs/other" if blocked_by == "integration" else "",
+            }]
+        elif endpoint.endswith("/pulls/1"):
+            data = PR
+        elif endpoint == "graphql":
+            repo: dict[str, object] = {"ref": {"branchProtectionRule": None}}
+            if any("reviewThreads" in arg for arg in args):
+                repo = {"pullRequest": {
+                    "headRefOid": HEAD, "baseRefName": "dev",
+                    "reviewThreads": {
+                        "nodes": [{"id": "thread-1", "isResolved": False}],
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    },
+                }}
+            data = {"data": {"repository": repo}}
+        elif "/rules/branches/" in endpoint:
+            data = [[{
+                "type": "required_status_checks",
+                "parameters": {"required_status_checks": [{"context": "Build", "integration_id": 17}]},
+            }, {
+                "type": "pull_request",
+                "parameters": {"required_review_thread_resolution": True},
+            }]]
+        else:
+            assert endpoint.endswith("/check-runs")
+            runs = [SUCCESS]
+            if blocked_by == "integration":
+                runs.append({**SUCCESS, "app": {"id": 18}, "html_url": "https://example.test/runs/other"})
+            data = [{"check_runs": runs, "total_count": len(runs)}]
+        return subprocess.CompletedProcess(args, 0, json.dumps(data), "")
+
+    with pytest.raises(RequiredChecksError, match=error):
+        verified_merge_head(REPO, 1, invoke=invoke, host="github.com", expected_head_sha=HEAD)
+
+
+def test_gitea_native_status_field_and_conflict_handling() -> None:
+    from agent_worktrees.providers.gitea_checks import combined_status_report
+
+    native = combined_status_report({
+        "state": "failure",
+        "total_count": 1,
+        "statuses": [{
+            "context": "ci/build",
+            "status": "failure",
+            "description": "compile error",
+            "target_url": "/owner/repo/actions/runs/99",
+        }],
+    }, api_base="https://gitea.example.test/api/v1")
+    assert native.state == "failure" and native.complete is True
+    assert len(native.failures) == 1
+    assert native.failures[0].name == "ci/build"
+    assert native.failures[0].url == "https://gitea.example.test/owner/repo/actions/runs/99"
+
+    conflicting = combined_status_report({
+        "state": "success",
+        "total_count": 1,
+        "statuses": [{"context": "ci/build", "status": "failure", "state": "success"}],
+    }, api_base="https://gitea.example.test/api/v1")
+    assert conflicting.complete is False and conflicting.state == ""
+
+
+def test_github_poisoned_series_and_malformed_run_refuse_supersession() -> None:
+    poisoned = _report(OLD, SUCCESS, {
+        "name": "Build", "app": {"id": 17}, "status": "completed", "conclusion": "success",
+        "started_at": "2026-11-01T00:05:00Z", "completed_at": "2026-11-01T00:06:00Z",
+    })
+    assert poisoned.state == "failure" and poisoned.failures == (HISTORY,)
+    assert poisoned.superseded_failures == ()
+
+    malformed = checks_from_data(
+        {"state": "success", "statuses": []},
+        [OLD, SUCCESS, "not-a-dict"],
+        runs_complete=True,
+        expected_head=HEAD,
+    )
+    assert malformed.complete is False
+    assert malformed.state == "failure" and malformed.failures == (HISTORY,)
+    assert malformed.superseded_failures == ()
