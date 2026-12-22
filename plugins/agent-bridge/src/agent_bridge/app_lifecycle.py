@@ -124,8 +124,11 @@ def writer_running(db: Database) -> bool:
 
 
 def _close_database(db: Database, completed: threading.Event) -> None:
+    from .provider_refresh_diagnostics import shutdown_refresh_diagnostics
+
     pause = threading.Event()
     try:
+        shutdown_refresh_diagnostics(db)
         while True:
             try:
                 db.close()
@@ -311,4 +314,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     finally:
                         db = getattr(app.state, "db", None)
                         if db is not None:
+                            from .provider_refresh_diagnostics import shutdown_refresh_diagnostics
+
+                            await settled_thread_call(shutdown_refresh_diagnostics, db)
                             await close_database(db)

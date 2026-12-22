@@ -9,6 +9,7 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -418,9 +419,7 @@ async def test_refresh_diagnostics_flush_does_not_block_event_loop(
     finally:
         release.set()
         await probe_task
-        executor = diagnostics._PERSIST_EXECUTOR
-        if executor is not None:
-            await asyncio.wait_for(asyncio.wrap_future(executor.submit(lambda: None)), timeout=5.0)
+        await asyncio.to_thread(diagnostics.shutdown_refresh_diagnostics, tmp_db)
 
 
 @pytest.mark.asyncio
@@ -466,13 +465,86 @@ async def test_repeated_refresh_refusals_do_not_exhaust_shared_executor(
             timeout=2.0,
         )
         assert results == list(range(16))
-        with diagnostics._PERSIST_LOCK:
-            assert diagnostics._PERSIST_INFLIGHT <= diagnostics._MAX_PENDING_PERSISTS
+        persister = diagnostics._persister_for(tmp_db)
+        assert persister is not None and persister.inflight <= diagnostics._MAX_PENDING_PERSISTS
     finally:
         release.set()
-        executor = diagnostics._PERSIST_EXECUTOR
-        if executor is not None:
-            await asyncio.wait_for(asyncio.wrap_future(executor.submit(lambda: None)), timeout=5.0)
+        await asyncio.to_thread(diagnostics.shutdown_refresh_diagnostics, tmp_db)
+
+
+@pytest.mark.asyncio
+async def test_shutdown_settles_timed_out_persistence_before_database_close(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import threading
+
+    from agent_bridge import app_lifecycle
+    from agent_bridge import provider_refresh_diagnostics as diagnostics
+
+    monkeypatch.setattr(agent_bridge, "__version__", _RUNNING)
+    monkeypatch.setenv(INSTALL_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(diagnostics, "_FLUSH_TIMEOUT_S", 0.05)
+
+    first_flush_entered = threading.Event()
+    release = threading.Event()
+    real_flush = tmp_db.flush
+    real_close = tmp_db.close
+    events_order: list[str] = []
+    append_calls = 0
+
+    assert tmp_db is not None
+    session = _session(tmp_db, tmp_path, {"kind": "provider"}, SessionStatus.STOPPED)
+    assert session.event_log is not None
+    real_append = session.event_log.append
+
+    def tracked_append(event_type: str, data: dict[str, Any]) -> Any:
+        nonlocal append_calls
+        append_calls += 1
+        return real_append(event_type, data)
+
+    def blocked_first_flush(*, session_id: str | None = None) -> None:
+        if not first_flush_entered.is_set():
+            first_flush_entered.set()
+            release.wait(timeout=5.0)
+            events_order.append("job1_finished")
+        real_flush(session_id=session_id)
+
+    def tracked_close() -> None:
+        events_order.append("db_closed")
+        real_close()
+
+    tmp_db.start_writer()
+    monkeypatch.setattr(session.event_log, "append", tracked_append)
+    monkeypatch.setattr(tmp_db, "flush", blocked_first_flush)
+    monkeypatch.setattr(tmp_db, "close", tracked_close)
+
+    manager = SessionManager(tmp_db, defer_rehydrate=True)
+    manager.set_resolver(SimpleNamespace(resolve_async=AsyncMock()))
+
+    # Job 1 enters blocked flush and times out; job 2 is queued behind it.
+    with pytest.raises(ProviderTargetRefreshError):
+        await manager._refresh_provider_target(session)
+    with pytest.raises(ProviderTargetRefreshError):
+        await manager._refresh_provider_target(session)
+    assert first_flush_entered.is_set()
+
+    shutdown_task = asyncio.create_task(app_lifecycle.close_database(tmp_db))
+    await asyncio.sleep(0.05)
+    assert not shutdown_task.done(), "close_database must wait for running persistence job"
+
+    release.set()
+    await asyncio.wait_for(shutdown_task, timeout=5.0)
+
+    assert events_order == ["job1_finished", "db_closed"]
+    assert append_calls == 1, "queued persistence job must be cancelled on shutdown"
+    assert not app_lifecycle.writer_running(tmp_db)
+
+    # Post-shutdown refresh refusal must refuse persistence and never restart the writer.
+    with pytest.raises(ProviderTargetRefreshError):
+        await manager._refresh_provider_target(session)
+    assert append_calls == 1
+    assert not app_lifecycle.writer_running(tmp_db)
 
 
 @pytest.mark.asyncio

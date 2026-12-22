@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 import logging
 from pathlib import Path
 import threading
 from typing import TYPE_CHECKING, Any
+from weakref import WeakKeyDictionary
 
 from packaging.version import InvalidVersion, Version
 
@@ -19,20 +21,85 @@ BRIDGE_VERSION_KEY = "bridge_version"
 _REMEDIATION = "agent-bridge service restart"
 _FLUSH_TIMEOUT_S = 2.0
 _MAX_PENDING_PERSISTS = 4
-_PERSIST_LOCK = threading.Lock()
-_PERSIST_EXECUTOR: ThreadPoolExecutor | None = None
-_PERSIST_INFLIGHT = 0
 log = logging.getLogger("agent-bridge")
 
 
-def _get_persist_executor() -> ThreadPoolExecutor:
-    global _PERSIST_EXECUTOR
-    with _PERSIST_LOCK:
-        if _PERSIST_EXECUTOR is None:
-            _PERSIST_EXECUTOR = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="bridge-refresh-diag",
-            )
-        return _PERSIST_EXECUTOR
+class RefreshDiagnosticsPersister:
+    """Bounded single-worker owner for refresh-failure event persistence."""
+
+    def __init__(self, *, closed: bool = False) -> None:
+        self._lock = threading.Lock()
+        self._closed = closed
+        self._executor: ThreadPoolExecutor | None = None
+        self._inflight = 0
+
+    @property
+    def inflight(self) -> int:
+        with self._lock:
+            return self._inflight
+
+    def submit(self, work: Callable[[], None]) -> Future[None] | None:
+        with self._lock:
+            if self._closed or self._inflight >= _MAX_PENDING_PERSISTS:
+                return None
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="bridge-refresh-diag",
+                )
+            self._inflight += 1
+            executor = self._executor
+
+        def _run() -> None:
+            try:
+                work()
+            finally:
+                with self._lock:
+                    self._inflight = max(0, self._inflight - 1)
+
+        try:
+            return executor.submit(_run)
+        except Exception:
+            with self._lock:
+                self._inflight = max(0, self._inflight - 1)
+            return None
+
+    def shutdown(self) -> None:
+        """Stop new submissions, cancel queued jobs, and settle any running job."""
+        with self._lock:
+            self._closed = True
+            executor = self._executor
+            self._executor = None
+        if executor is not None:
+            executor.shutdown(wait=True, cancel_futures=True)
+        with self._lock:
+            self._inflight = 0
+
+
+_PERSISTERS_LOCK = threading.Lock()
+_PERSISTERS: WeakKeyDictionary[Any, RefreshDiagnosticsPersister] = WeakKeyDictionary()
+
+
+def _persister_for(db: Database | None) -> RefreshDiagnosticsPersister | None:
+    if db is None:
+        return None
+    with _PERSISTERS_LOCK:
+        persister = _PERSISTERS.get(db)
+        if persister is None:
+            persister = RefreshDiagnosticsPersister()
+            _PERSISTERS[db] = persister
+        return persister
+
+
+def shutdown_refresh_diagnostics(db: Database | None) -> None:
+    """Stop admissions, cancel queued refresh diagnostics, and settle running work."""
+    if db is None:
+        return
+    with _PERSISTERS_LOCK:
+        persister = _PERSISTERS.get(db)
+        if persister is None:
+            _PERSISTERS[db] = RefreshDiagnosticsPersister(closed=True)
+            return
+    persister.shutdown()
 
 
 def detect_version_skew(
@@ -105,7 +172,6 @@ async def record_and_build_refresh_error(
             session.session_id, session.agent_name, reason, internal_message, exc_info=cause,
         )
     def _persist_event() -> None:
-        global _PERSIST_INFLIGHT
         try:
             if session.event_log is not None:
                 session.event_log.append("provider_target_refresh_failed", event)
@@ -117,34 +183,19 @@ async def record_and_build_refresh_error(
                 session.session_id,
                 exc_info=True,
             )
-        finally:
-            with _PERSIST_LOCK:
-                _PERSIST_INFLIGHT = max(0, _PERSIST_INFLIGHT - 1)
 
     if session.event_log is not None:
-        global _PERSIST_INFLIGHT
-        admitted = False
-        with _PERSIST_LOCK:
-            if _PERSIST_INFLIGHT < _MAX_PENDING_PERSISTS:
-                _PERSIST_INFLIGHT += 1
-                admitted = True
-        if not admitted:
-            log.debug(
-                "Dropped provider refresh failure persistence for session %s: "
-                "diagnostic writer queue full (%d pending)",
-                session.session_id,
-                _MAX_PENDING_PERSISTS,
-            )
+        owner_db = db if db is not None else getattr(session.event_log, "_db", None)
+        persister = _persister_for(owner_db)
+        if persister is None:
+            _persist_event()
         else:
-            try:
-                future = _get_persist_executor().submit(_persist_event)
-            except Exception:
-                with _PERSIST_LOCK:
-                    _PERSIST_INFLIGHT = max(0, _PERSIST_INFLIGHT - 1)
+            future = persister.submit(_persist_event)
+            if future is None:
                 log.debug(
-                    "Could not submit provider refresh failure for session %s",
+                    "Skipped provider refresh failure persistence for session %s "
+                    "(diagnostic writer closed or queue full)",
                     session.session_id,
-                    exc_info=True,
                 )
             else:
                 try:
