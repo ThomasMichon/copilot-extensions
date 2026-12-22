@@ -658,6 +658,7 @@ def discover_trusted(
     pointers: Iterable[Pointer] | None = None,
     *,
     base: Path | None = None,
+    include_revision: bool = True,
 ) -> TrustedDiscovery:
     """Aggregate the declared profile set across all pointers.
 
@@ -666,7 +667,7 @@ def discover_trusted(
     sources claiming the same unit) and is rejected -- the registry is one source of
     truth, so the ambiguity must be resolved at declaration time.
     """
-    return observe_trusted(pointers, base=base)
+    return observe_trusted(pointers, base=base, include_revision=include_revision)
 
 
 def discover(
@@ -904,7 +905,9 @@ class RegistrarSources:
                 batch.recovered,
             )
 
-    def refresh(self, *, emit_warnings: bool = True) -> RegistrarDiscoveryReport:
+    def refresh(
+        self, *, emit_warnings: bool = True, include_revision: bool = True,
+    ) -> RegistrarDiscoveryReport:
         """Refresh both tiers while retaining uncertainty only within its tier."""
         from .registrar_registry import (
             combine_registrar_sources,
@@ -916,7 +919,11 @@ class RegistrarSources:
         trusted_findings: list[Finding] = []
         source_observations: tuple[RegistrarSourceObservation, ...] = ()
         try:
-            discovery = discover_trusted(base=self.base)
+            discovery = (
+                discover_trusted(base=self.base)
+                if include_revision
+                else discover_trusted(base=self.base, include_revision=False)
+            )
             trusted_authority, trusted = discovery
             source_observations = getattr(discovery, "source_observations", ())
         except RegistrarIndeterminateError as exc:

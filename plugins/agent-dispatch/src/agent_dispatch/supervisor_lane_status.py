@@ -307,7 +307,7 @@ def serve_classic(
 
 def observation(root: Path, profile: Path, arguments: list[str]) -> dict[str, Any] | None:
     from agent_procutil._daemon_instance_identity import identity_state, path_identity
-    from agent_procutil.daemon_instances import inspect_instances
+    from agent_procutil.daemon_instances import inspect_instance
     from .companion import process_start_token
     from .config import run_dir
     from .single_instance import is_locked, lock_path_for, read_holder_pid
@@ -358,8 +358,8 @@ def observation(root: Path, profile: Path, arguments: list[str]) -> dict[str, An
     registry = Path(details.get("registry_root", ""))
     if not registry.is_absolute():
         raise RuntimeError("classic native custody is unavailable")
-    native = next((row for row in inspect_instances(registry)
-                   if row.get("instance_id") == details.get("instance_id")), None)
+    instance_id = details.get("instance_id")
+    native = inspect_instance(instance_id, registry) if isinstance(instance_id, str) else None
     if (
         native is None or native.get("state") != "running"
         or native.get("pid") != str(pid) or native.get("birth") != birth
