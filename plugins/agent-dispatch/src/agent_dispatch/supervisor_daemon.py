@@ -1845,36 +1845,19 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
             "supervisor-self-update", logger=log, root=root, automatic=True,
         ):
             return False
-        from .supervisor_status_io import publish_handoff_phase, settle_withdrawing_phase
+        from .supervisor_retirement import _status_writer_pending
+        from .supervisor_status_io import prepare_non_profiled_handoff, publish_handoff_phase
 
-        if not settle_withdrawing_phase(
-            self,
-            timeout=_SHUTDOWN_GRACE_SECONDS,
-            native_restart=native_unit is not None,
+        if not prepare_non_profiled_handoff(
+            self, root=root, selected=selected, target=target,
+            timeout=_SHUTDOWN_GRACE_SECONDS, native_restart=native_unit is not None,
         ):
-            daemon_audit(self, "handoff", "status-publication-pending", outcome="deferred")
-            log.warning(
-                "supervisor self-update deferred: handoff phase publication "
-                "still owns its generation; retaining singleton"
-            )
-            return False
-        if action_inhibited(
-            "supervisor-self-update", logger=log, root=root, automatic=True,
-        ):
-            publish_handoff_phase(self, None)
-            return False
-        if native_unit is None and read_current_version(root) != selected:
-            publish_handoff_phase(self, None)
             return False
         daemon_audit(self, "handoff", "new-slot-selected")
         drained = self.shutdown()
         self._self_update_last_spawn = now
         if native_unit is not None:
-            status_pending = (
-                (self._cycle_status_future is not None and not self._cycle_status_future.done())
-                or (self._progress_future is not None and not self._progress_future.done())
-            )
-            if drained and not status_pending:
+            if drained and not _status_writer_pending(self):
                 self.release_singleton()
             request_native_restart(self, native_unit)
             return True

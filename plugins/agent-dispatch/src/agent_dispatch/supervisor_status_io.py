@@ -212,6 +212,41 @@ def publish_handoff_phase(daemon: Any, phase_value: str | None) -> None:
         pass
 
 
+def target_slot_version(root: Path, target: Any) -> str | None:
+    """Return the slot version name if ``target`` lives under ``<root>/versions/<version>/...``."""
+    if not isinstance(target, (str, Path)):
+        return None
+    try:
+        versions_parts = Path(root).absolute().parts + ("versions",)
+        target_parts = Path(target).absolute().parts
+    except (OSError, ValueError):
+        return None
+    if len(target_parts) <= len(versions_parts):
+        return None
+    if tuple(os.path.normcase(p) for p in target_parts[: len(versions_parts)]) != tuple(
+        os.path.normcase(p) for p in versions_parts
+    ):
+        return None
+    return target_parts[len(versions_parts)]
+
+
+def handoff_selection_current(
+    daemon: Any, root: Path, expected_version: str | None, target: Any,
+) -> bool:
+    """True when the resolved target slot version and incoming profile still match disk."""
+    from .self_update import read_current_version
+    from .supervisor_source import _profile_current
+
+    slot_version = target_slot_version(root, target)
+    version_to_match = slot_version if slot_version is not None else expected_version
+    if read_current_version(root) != version_to_match:
+        return False
+    binding = getattr(daemon, "_master_profile", None)
+    if binding is not None and not _profile_current(binding.preparation(incoming=True)):
+        return False
+    return True
+
+
 def settle_withdrawing_phase(
     daemon: Any, *, timeout: float, native_restart: bool,
 ) -> bool:
@@ -283,6 +318,37 @@ def settle_withdrawing_phase(
             "unconfirmed after %d attempts; proceeding with handoff",
             _WITHDRAWING_PUBLISH_ATTEMPTS,
         )
+    return True
+
+
+def prepare_non_profiled_handoff(
+    daemon: Any,
+    *,
+    root: Path,
+    selected: str | None,
+    target: Any,
+    timeout: float,
+    native_restart: bool,
+) -> bool:
+    """Publish withdrawing and recheck inhibition/selection before non-profiled shutdown."""
+    from .action_controls import action_inhibited
+    from .supervisor_lifecycle import daemon_audit
+
+    if not native_restart and not handoff_selection_current(daemon, root, selected, target):
+        return False
+    if not settle_withdrawing_phase(daemon, timeout=timeout, native_restart=native_restart):
+        daemon_audit(daemon, "handoff", "status-publication-pending", outcome="deferred")
+        log.warning(
+            "supervisor self-update deferred: handoff phase publication "
+            "still owns its generation; retaining singleton"
+        )
+        return False
+    if action_inhibited("supervisor-self-update", logger=log, root=root, automatic=True):
+        publish_handoff_phase(daemon, None)
+        return False
+    if not native_restart and not handoff_selection_current(daemon, root, selected, target):
+        publish_handoff_phase(daemon, None)
+        return False
     return True
 
 
