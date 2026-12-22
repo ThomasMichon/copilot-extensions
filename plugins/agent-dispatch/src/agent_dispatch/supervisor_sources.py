@@ -122,7 +122,8 @@ class SupervisorSources(SupervisorPoolPublication):
         try:
             result = future.result(timeout=max(0.0, deadline - time.monotonic()))
         except TimeoutError:
-            self._timed_out_discovery_futures.add(future)
+            if not future.done() or (not future.cancelled() and future.exception() is None):
+                self._timed_out_discovery_futures.add(future)
             self._observe_source(key, "unavailable")
             raise
         except Exception:

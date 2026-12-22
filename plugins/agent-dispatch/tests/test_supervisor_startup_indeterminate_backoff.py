@@ -435,3 +435,54 @@ def test_serve_keeps_exponential_backoff_when_inflight_discovery_remains_stuck(
 
     assert failed == [1, 2, 3, 4, 5, 6]
     assert cycle_sleeps == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0]
+
+
+def test_serve_keeps_exponential_backoff_when_discovery_reader_raises_timeout_error(
+    tmp_path: Path,
+) -> None:
+    """When a discovery reader itself raises TimeoutError immediately, the
+    completed future carries that exception and must NOT be added to
+    _timed_out_discovery_futures, preserving full exponential backoff."""
+    (tmp_path / "daemon-instances").mkdir(exist_ok=True)
+    cycle_sleeps: list[float] = []
+    current_sleep = [0.0]
+    failed: list[int] = []
+    observed_wake_sets: list[int] = []
+
+    def failing_declarations() -> DeclarationRead:
+        raise TimeoutError("internal reader timeout")
+
+    def on_cycle_start(_cycle_id: int, _started_at: float) -> None:
+        if current_sleep[0] > 0:
+            cycle_sleeps.append(current_sleep[0])
+            current_sleep[0] = 0.0
+        if len(failed) >= 4:
+            raise KeyboardInterrupt()
+
+    def on_cycle_failure(cycle_id: int) -> None:
+        failed.append(cycle_id)
+        observed_wake_sets.append(len(daemon._timed_out_discovery_futures))
+
+    def track_sleep(duration: float) -> None:
+        current_sleep[0] += duration
+
+    daemon = SupervisorDaemon(
+        _StubClient(),
+        "host",
+        launcher=_NoopLauncher(),
+        lock=_Lock(granted=True),
+        declared_source=failing_declarations,
+        overrides_source=lambda: {},
+        poll_interval=30.0,
+        reconcile_call_budget=1.0,
+        sleep=track_sleep,
+    )
+    assert daemon.serve(
+        once=False,
+        on_cycle_start=on_cycle_start,
+        on_cycle_failure=on_cycle_failure,
+    ) == 0
+    assert failed == [1, 2, 3, 4]
+    assert observed_wake_sets == [0, 0, 0, 0]
+    assert cycle_sleeps == [1.0, 2.0, 4.0, 8.0]
+
