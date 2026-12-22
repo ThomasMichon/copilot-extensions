@@ -24,10 +24,7 @@ def test_windows_observation_uses_query_wait_handle_without_signaling(monkeypatc
 
 @pytest.mark.parametrize("code,result", [(87, True), (5, None), (50, None)])
 def test_windows_only_open_process_nonexistence_is_absence(monkeypatch, code, result):
-    import ctypes
-
-    calls = _windows_kernel(monkeypatch, open_ok=False)
-    monkeypatch.setattr(ctypes, "get_last_error", lambda: code)
+    calls = _windows_kernel(monkeypatch, open_error=code, fallback_error=code)
     if result is None:
         with pytest.raises(OSError):
             process_exit._observe_windows(123, "456")

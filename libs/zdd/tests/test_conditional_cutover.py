@@ -581,20 +581,22 @@ def test_post_rename_fsync_failure_retains_routable_successor(case, monkeypatch)
     monkeypatch.setattr(routing, "_pid_alive", lambda _: True)
     monkeypatch.setattr(routing, "_listening", lambda *_a, **_k: True)
     real_fsync = routing_persistence.os.fsync
-    calls = []
+    injected = False
 
     def fsync(descriptor):
-        calls.append(descriptor)
-        table = routing.read_table(root) or {}
+        nonlocal injected
         if (
-            stat.S_ISDIR(os.fstat(descriptor).st_mode)
-            and (table.get("active") or {}).get("pid") == 202
+            not injected
+            and stat.S_ISDIR(os.fstat(descriptor).st_mode)
+            and ((routing.read_table(root) or {}).get("active") or {}).get("pid") == 202
         ):
+            injected = True
             raise OSError("fixture post-rename directory flush failure")
         real_fsync(descriptor)
 
     monkeypatch.setattr(routing_persistence.os, "fsync", fsync)
     result = orch.run()
+    assert injected
     assert not result.ok and not result.rolled_back and result.publication_uncertain
     assert events == ["spawn"] and handle.poll() is None
     assert routing.read_table(root)["active"]["pid"] == 202
