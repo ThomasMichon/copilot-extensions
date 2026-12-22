@@ -1845,21 +1845,23 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
             "supervisor-self-update", logger=log, root=root, automatic=True,
         ):
             return False
-        from .supervisor_status_io import publish_handoff_phase
+        from .supervisor_status_io import publish_handoff_phase, settle_withdrawing_phase
 
-        publish_handoff_phase(self, "withdrawing")
-        if self._cycle_status_future is not None:
-            with contextlib.suppress(_FUTURE_TIMEOUT, Exception):
-                self._cycle_status_future.result(timeout=_SHUTDOWN_GRACE_SECONDS)
-        if (
-            self._cycle_status_future is not None
-            and not self._cycle_status_future.done()
+        if not settle_withdrawing_phase(
+            self,
+            timeout=_SHUTDOWN_GRACE_SECONDS,
+            native_restart=native_unit is not None,
         ):
             daemon_audit(self, "handoff", "status-publication-pending", outcome="deferred")
             log.warning(
                 "supervisor self-update deferred: handoff phase publication "
                 "still owns its generation; retaining singleton"
             )
+            return False
+        if action_inhibited(
+            "supervisor-self-update", logger=log, root=root, automatic=True,
+        ):
+            publish_handoff_phase(self, None)
             return False
         daemon_audit(self, "handoff", "new-slot-selected")
         drained = self.shutdown()

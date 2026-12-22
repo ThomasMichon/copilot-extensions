@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from concurrent.futures import TimeoutError as _FUTURE_TIMEOUT
 from contextlib import contextmanager
 import json
+import logging
 import math
 import os
 import sys
@@ -15,6 +17,8 @@ from typing import Any, cast
 
 from .windows_replace_retry import replace_with_retry
 
+log = logging.getLogger("agent-dispatch.supervisor-daemon")
+
 _STATUS_WRITE_LOCK = threading.Lock()
 _STATUS_PROCESS_START_LOCK = threading.Lock()
 _STATUS_PROCESS_START_PID: int | None = None
@@ -22,6 +26,7 @@ _STATUS_PROCESS_START_PROVIDER: Callable[[int], str | None] | None = None
 _STATUS_PROCESS_START_TOKEN: str | None = None
 _PENDING_HANDOFF_PHASE_CLEARS: set[tuple[str, int, str]] = set()
 _STATUS_READ_ATTEMPTS = 3
+_WITHDRAWING_PUBLISH_ATTEMPTS = 3
 _STATUS_REPLACE_ATTEMPTS = 8
 _STATUS_REPLACE_BACKOFF_SECONDS = 0.025
 
@@ -138,14 +143,19 @@ def write_runtime_status(
             _PENDING_HANDOFF_PHASE_CLEARS.discard(clear_key)
 
 
-def write_handoff_phase(scope: str, handoff_phase: str | None) -> None:
-    """Tag or clear ``handoff_phase`` on this process's own live status record."""
+def write_handoff_phase(scope: str, handoff_phase: str | None) -> bool:
+    """Tag or clear ``handoff_phase`` on this process's own live status record.
+
+    Returns ``True`` when the status record reflects ``handoff_phase`` (or no
+    live own-generation record exists to update), and ``False`` when status
+    reads remain unavailable or process identity cannot be confirmed.
+    """
     path = runtime_status_path(scope)
     pid = os.getpid()
     token = status_process_start_token(pid)
     clear_key = _handoff_clear_key(path, pid, token)
     if clear_key is None:
-        return
+        return False
     with serialized_status_write():
         if handoff_phase is None:
             _PENDING_HANDOFF_PHASE_CLEARS.add(clear_key)
@@ -153,11 +163,11 @@ def write_handoff_phase(scope: str, handoff_phase: str | None) -> None:
             _PENDING_HANDOFF_PHASE_CLEARS.discard(clear_key)
         previous, error = _read_status_with_retry(path)
         if error is not None:
-            return
+            return False
         if not isinstance(previous, dict):
             if handoff_phase is None:
                 _PENDING_HANDOFF_PHASE_CLEARS.discard(clear_key)
-            return
+            return True
         generation = previous.get("generation")
         if (
             not isinstance(generation, dict)
@@ -166,19 +176,20 @@ def write_handoff_phase(scope: str, handoff_phase: str | None) -> None:
         ):
             if handoff_phase is None:
                 _PENDING_HANDOFF_PHASE_CLEARS.discard(clear_key)
-            return
+            return True
         if handoff_phase is None:
             if "handoff_phase" not in previous:
                 _PENDING_HANDOFF_PHASE_CLEARS.discard(clear_key)
-                return
+                return True
             payload = {k: v for k, v in previous.items() if k != "handoff_phase"}
         else:
             if previous.get("handoff_phase") == handoff_phase:
-                return
+                return True
             payload = {**previous, "handoff_phase": handoff_phase}
         _atomic_write_text(path, json.dumps(payload), pid=pid)
         if handoff_phase is None:
             _PENDING_HANDOFF_PHASE_CLEARS.discard(clear_key)
+        return True
 
 
 def publish_handoff_phase(daemon: Any, phase_value: str | None) -> None:
@@ -194,6 +205,83 @@ def publish_handoff_phase(daemon: Any, phase_value: str | None) -> None:
         write_handoff_phase(scope, phase_value)
     except (OSError, RuntimeError, ValueError):
         pass
+
+
+def settle_withdrawing_phase(
+    daemon: Any, *, timeout: float, native_restart: bool,
+) -> bool:
+    """Publish ``handoff_phase='withdrawing'`` before non-profiled shutdown.
+
+    For native/systemd restarts, queue non-blockingly so a stalled optional
+    progress write holding the status lock cannot defer the bounded exit that
+    triggers the service manager's restart. For detached successors, wait up to
+    ``timeout`` for the status worker to settle (with bounded retry on read or
+    replace failures); if the worker stalls past ``timeout``, queue a clear on
+    the same worker and return ``False`` so the incumbent retains the singleton.
+    """
+    from .supervisor_lifecycle import daemon_audit
+    from .supervisor_registration import supervisor_lease_scope
+
+    if native_restart:
+        publish_handoff_phase(daemon, "withdrawing")
+        return True
+
+    scope = supervisor_lease_scope(daemon.machine, daemon.env)
+    queue_fn = getattr(daemon, "queue_handoff_phase", None)
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    published = False
+
+    for attempt in range(_WITHDRAWING_PUBLISH_ATTEMPTS):
+        outcome: list[bool] = []
+
+        def _write(value: str | None) -> None:
+            try:
+                ok = write_handoff_phase(scope, value)
+            except (OSError, RuntimeError, ValueError):
+                outcome.append(False)
+                raise
+            outcome.append(ok)
+
+        if callable(queue_fn):
+            queue_fn("withdrawing", _write)
+            future = getattr(daemon, "_cycle_status_future", None)
+            if future is not None:
+                remaining = max(0.0, deadline - time.monotonic())
+                try:
+                    future.result(timeout=remaining)
+                except (_FUTURE_TIMEOUT, Exception):
+                    pass
+                if not future.done():
+                    publish_handoff_phase(daemon, None)
+                    return False
+            if not outcome:
+                try:
+                    outcome.append(write_handoff_phase(scope, "withdrawing"))
+                except (OSError, RuntimeError, ValueError):
+                    outcome.append(False)
+        else:
+            try:
+                outcome.append(write_handoff_phase(scope, "withdrawing"))
+            except (OSError, RuntimeError, ValueError):
+                outcome.append(False)
+
+        if outcome and outcome[-1]:
+            published = True
+            break
+        remaining = deadline - time.monotonic()
+        if attempt < _WITHDRAWING_PUBLISH_ATTEMPTS - 1 and remaining > 0.0:
+            time.sleep(min(_STATUS_REPLACE_BACKOFF_SECONDS, remaining))
+
+    if not published:
+        daemon_audit(
+            daemon, "handoff", "withdrawing-publication-unconfirmed", outcome="warn",
+        )
+        log.warning(
+            "supervisor self-update: withdrawing handoff_phase publication "
+            "unconfirmed after %d attempts; proceeding with handoff",
+            _WITHDRAWING_PUBLISH_ATTEMPTS,
+        )
+    return True
 
 
 def unconfirmed_readiness_detail(
@@ -261,7 +349,9 @@ def write_cycle_start(
     generation = {"pid": pid, "start_token": start_token}
     clear_key = _handoff_clear_key(path, pid, start_token)
     with serialized_status_write():
-        previous, _err = _read_status_with_retry(path)
+        previous, err = _read_status_with_retry(path)
+        if err == "status-read-unavailable":
+            raise RuntimeError("supervisor cycle-start status is unavailable")
         clear_pending = clear_key is not None and clear_key in _PENDING_HANDOFF_PHASE_CLEARS
         payload = dict(previous or {})
         payload["cycle_started_at"] = started_at
