@@ -27,6 +27,7 @@ from .spawn_target import REQUEST_OVERRIDES_KEY as _REQUEST_OVERRIDES_KEY
 from .session_manager import (
     _format_optional_hours,
     _parse_progress_markers,
+    ProviderTargetRefreshError,
     Session,
     log,
 )
@@ -361,7 +362,13 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         from .provider_creation import assert_resume_placement
 
         require_target(refreshed)
-        assert_resume_placement(self._db, session.session_id, persisted, refreshed)
+        try:
+            assert_resume_placement(self._db, session.session_id, persisted, refreshed)
+        except ProviderTargetRefreshError as exc:
+            raise await record_and_build_refresh_error(
+                session, db=self._db, reason="placement_changed", overrides=overrides,
+                internal_message=str(exc), cause=exc,
+            ) from exc
         session.target = refreshed
         self._db.update_session_target(
             session.session_id,

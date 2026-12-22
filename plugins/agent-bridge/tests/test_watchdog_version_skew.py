@@ -473,3 +473,45 @@ async def test_repeated_refresh_refusals_do_not_exhaust_shared_executor(
         executor = diagnostics._PERSIST_EXECUTOR
         if executor is not None:
             await asyncio.wait_for(asyncio.wrap_future(executor.submit(lambda: None)), timeout=5.0)
+
+
+@pytest.mark.asyncio
+async def test_placement_drift_refusal_records_diagnostics_and_version_skew(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    from agent_bridge import provider_creation
+    from agent_bridge.provider_refresh_diagnostics import BRIDGE_VERSION_KEY
+
+    monkeypatch.setattr(agent_bridge, "__version__", _RUNNING)
+    monkeypatch.setenv(INSTALL_DIR_ENV, str(tmp_path))
+    venue: dict[str, object] = {
+        "kind": "provider",
+        REQUEST_OVERRIDES_KEY: {"env": {}, "copilot_args": [], BRIDGE_VERSION_KEY: _SELECTED},
+    }
+    session = _session(tmp_db, tmp_path, venue, SessionStatus.STOPPED)
+    tmp_db.start_writer()
+    resolved = SpawnTarget(type="command", cwd=str(tmp_path), venue={"kind": "provider"})
+    manager = SessionManager(tmp_db, defer_rehydrate=True)
+    manager.set_resolver(SimpleNamespace(resolve_async=AsyncMock(return_value=resolved)))
+
+    def _drift(*_args: object, **_kwargs: object) -> None:
+        raise ProviderTargetRefreshError("Keyed provider placement changed")
+
+    monkeypatch.setattr(provider_creation, "assert_resume_placement", _drift)
+    with caplog.at_level(logging.WARNING, logger="agent-bridge"):
+        with pytest.raises(ProviderTargetRefreshError) as exc_info:
+            await manager._refresh_provider_target(session)
+    assert exc_info.value.public_message == (
+        "Daemon version skew: running agent-bridge 1.0 cannot safely refresh a session "
+        "expecting 2.0; run 'agent-bridge service restart' to activate the current version."
+    )
+    records = [r for r in caplog.records if "placement_changed" in r.getMessage()]
+    assert len(records) == 1
+    reader = Database(tmp_path / "test.db")
+    try:
+        (event,) = reader.get_events(session.session_id)
+    finally:
+        reader.close()
+    assert event["event_type"] == "provider_target_refresh_failed"
+    assert event["data"]["reason"] == "version_skew"
+    assert event["data"]["detail_reason"] == "placement_changed"
