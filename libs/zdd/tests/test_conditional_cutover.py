@@ -62,7 +62,7 @@ def case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Case:
         def health(self) -> dict[str, object]:
             pytest.fail("conditional health must use attestation")
 
-        def drain(self, *, timeout: float, poll: float, force: bool) -> dict[str, bool]:
+        def drain(self, **kwargs: object) -> dict[str, bool]:
             events.append("drain")
             return {"drained": True, "clean": True, "forced": False}
 
