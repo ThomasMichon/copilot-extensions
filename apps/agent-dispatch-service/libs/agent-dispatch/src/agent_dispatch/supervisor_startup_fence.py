@@ -153,9 +153,11 @@ class TerminalStartupMixin:
                 self._retain_terminal_startup(res, task, "cooling outcome unproven; guard retained")
                 self._cold_retry_after[key] = now + 60.0
                 continue
+            # Waiter opt-in release is decided by record_cold() against the current waiter,
+            # never this snapshot, which a newer waiter may already have superseded.
             release_exclusive = bool(task.get("awaiting_steer"))
             try:
-                self.client.record_cold(
+                cold_res = self.client.record_cold(
                     key, release_exclusive=release_exclusive,
                     startup_revision=res.get("startup_revision"), cooling_token=cooling_token,
                 )
@@ -170,7 +172,9 @@ class TerminalStartupMixin:
             log.info(
                 "cooled dormant worker for task %s (%s)%s",
                 task.get("id"), key,
-                " (released exclusive_key: awaiting_steer)" if release_exclusive else "",
+                (" (released exclusive_key: awaiting_steer)" if release_exclusive
+                 else " (released exclusive_key: run_waiter)"
+                 if isinstance(cold_res, dict) and cold_res.get("exclusive_released") else ""),
             )
         return cooled
 

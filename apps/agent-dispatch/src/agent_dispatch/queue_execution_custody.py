@@ -30,6 +30,10 @@ class PoolLaneUnavailable(ExecutionSendUnresolved):
     """
 
 
+class ExclusiveKeyUnavailable(ExecutionSendUnresolved):
+    """A cold body cannot restart until its released exclusive key is free."""
+
+
 @dataclass(frozen=True)
 class ExecutionSendIdentity:
     scope: ExecutionScope

@@ -5,16 +5,14 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Callable
+from typing import Any, cast
 
 from .events import EventBus
 from .coordinator_execution_wakes import deliver_execution_wake
-from .queue_execution_custody import ExecutionSendUnresolved, PoolLaneUnavailable
-from .queue import (
-    DEFAULT_WAKE_DELIVERY_LEASE_SECONDS,
-    TaskError,
-    TaskQueue,
-    WakeOperation,
-)
+from .queue_execution_custody import ExclusiveKeyUnavailable, ExecutionSendUnresolved, PoolLaneUnavailable
+from .queue import TaskQueue
+from .queue_common import DEFAULT_WAKE_DELIVERY_LEASE_SECONDS, WakeOperation
+from .queue_records import TaskError
 
 DeliverWake = Callable[[str, str, str, str | None, str], bool]
 WakeActive = Callable[[], bool]
@@ -44,7 +42,7 @@ def _default_deliver(
     )
 
 
-def _event(wake: WakeOperation) -> dict:
+def _event(wake: WakeOperation) -> dict[str, Any]:
     return {
         "type": "task.wake",
         "task_id": wake.task_id,
@@ -133,12 +131,13 @@ async def drain_wake_outbox(
             try:
                 result = await asyncio.to_thread(
                     queue.defer_execution_wake, wake, detail=str(exc),
-                    retry_after=retry_base if isinstance(exc, PoolLaneUnavailable) else None,
+                    retry_after=(max(retry_base, 15.0) if isinstance(exc, ExclusiveKeyUnavailable)
+                                 else retry_base if isinstance(exc, PoolLaneUnavailable) else None),
                 )
             except TaskError:
                 log.info("wake delivery ownership changed for %s", wake.id)
             else:
-                bus.publish(_event(result))
+                bus.publish(_event(cast(WakeOperation, result)))
             continue
         except Exception as exc:
             log.warning("wake delivery raised for %s", wake.id, exc_info=True)

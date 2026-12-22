@@ -44,6 +44,7 @@ class RunWaiterRegisterBody(BaseModel):
     command: list[str] = Field(default_factory=list)
     kind: Literal["process", "delegated"] = "process"
     delegation: dict[str, Any] | None = None
+    release_exclusive: bool = False
 
     @model_validator(mode="after")
     def validate_kind(self) -> RunWaiterRegisterBody:
@@ -218,6 +219,7 @@ def register_verification_routes(
                 command=body.command,
                 kind=body.kind,
                 delegation=body.delegation,
+                release_exclusive=body.release_exclusive,
             )
         except TaskError as exc:
             msg = str(exc)
