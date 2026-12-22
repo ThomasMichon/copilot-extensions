@@ -1,0 +1,9 @@
+{
+  "comment": "Wake supervisor startup indeterminate backoff immediately when an in-flight timed-out discovery future completes",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

@@ -15,6 +15,7 @@ from typing import Any, cast
 
 from . import __version__
 from .supervisor_registration import supervisor_lease_scope
+from .supervisor_sources import _wait_step
 from .supervisor_status_io import read_status
 
 log = logging.getLogger("agent-dispatch.supervisor-source")
@@ -366,7 +367,9 @@ def _should_probe_supersession(daemon: Any, now: float) -> bool:
 _RETIRE_POLL_SLICE_S = 1.0
 
 
-def _sleep_checking_retire(daemon: Any, interval: float) -> None:
+def _sleep_checking_retire(
+    daemon: Any, interval: float, *, wake_futures: tuple[Any, ...] = (),
+) -> None:
     """Sleep for ``interval`` seconds while polling for cooperative retirement."""
     from .config import run_dir as _run_dir
     from .supervisor_retire_signal import is_retire_requested
@@ -374,7 +377,7 @@ def _sleep_checking_retire(daemon: Any, interval: float) -> None:
     if is_retire_requested(_run_dir()):
         raise KeyboardInterrupt("supervisor retirement requested")
     if interval <= _RETIRE_POLL_SLICE_S:
-        daemon.sleep(interval)
+        _wait_step(daemon, interval, wake_futures)
         if is_retire_requested(_run_dir()):
             raise KeyboardInterrupt("supervisor retirement requested")
         return
@@ -383,7 +386,8 @@ def _sleep_checking_retire(daemon: Any, interval: float) -> None:
         if is_retire_requested(_run_dir()):
             raise KeyboardInterrupt("supervisor retirement requested")
         step = min(interval - waited, _RETIRE_POLL_SLICE_S)
-        daemon.sleep(step)
+        if _wait_step(daemon, step, wake_futures):
+            return
         waited += step
 
 
@@ -393,6 +397,7 @@ def wait_or_handoff(
     *,
     reconnected: bool = False,
     reconnect_attempt: int = 0,
+    wake_futures: tuple[Any, ...] = (),
 ) -> bool:
     """Poll active handoff or watch for supersession without speeding up reconcile."""
     if interval <= 0:
@@ -406,10 +411,10 @@ def wait_or_handoff(
     if not daemon._managed_uncertain:
         setattr(daemon, "_uncertain_supersession_streak", 0)
     if phase != "withdrawing" and daemon._managed_uncertain and not watching:
-        _sleep_checking_retire(daemon, interval)
+        _sleep_checking_retire(daemon, interval, wake_futures=wake_futures)
         return False
     if phase not in {"preparing", "withdrawing"} and not watching:
-        _sleep_checking_retire(daemon, interval)
+        _sleep_checking_retire(daemon, interval, wake_futures=wake_futures)
         return False
     waited = 0.0
     uncertain_wake_deadline: float | None = None
@@ -457,7 +462,9 @@ def wait_or_handoff(
         else:
             return False
         step = min(interval - waited, slice_s)
-        daemon.sleep(step)
+        active_wake = () if current_phase in {"preparing", "withdrawing"} else wake_futures
+        if _wait_step(daemon, step, active_wake):
+            return False
         waited += step
         current = daemon._source_handoff
         current_phase = current.get("phase") if isinstance(current, dict) else None
