@@ -1595,6 +1595,13 @@ answers `call`/`list` requests over a local IPC socket (default handle
   **token** in a `<socket>.endpoint` sidecar (port-discovery); the client reads
   it to dial `127.0.0.1` and presents the token on every request, preserving the
   same single-user gating. This is automatic and needs no configuration.
+- **Frame size** — the data socket accepts lines up to 8 MiB (8,388,608 bytes),
+  including the newline. To lower this limit, set `AGENT_MCP_IPC_MAX_FRAME_BYTES`
+  to an integer from 1,024 to 8,388,608 in both the daemon and client environments,
+  then restart the daemon. A blank or unset value uses the default. Other invalid
+  values log a warning and use the default. An oversized request closes its
+  connection. An oversized warm call result returns an error and does not
+  trigger a cold retry: the tool may already have run.
 - **Transparent** — a running `call` auto-detects the daemon and routes to it;
   when the daemon is absent it **falls back to the stateless one-shot path**.
   So `serve` is an *optional accelerator, never a dependency*. Bypass it with
