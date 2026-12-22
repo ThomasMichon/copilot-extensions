@@ -600,3 +600,45 @@ def test_claim_journal_degrades_governed_prefix_value_error_to_warning(
     assert payload["claimed_by"] is None
     assert "snapshot identity" in payload["claim_warning"]
 
+
+def test_standalone_binstub_honors_new_install_footprint_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    binstub = tmp_path / "local-bin" / "agent-worktrees"
+    binstub.parent.mkdir(parents=True)
+    binstub.write_text("#!/bin/sh\n", encoding="utf-8")
+
+    home = tmp_path / "home"
+    # Legacy ~/.agent-worktrees holds an older 1.44.1-dev1 slot with a valid descriptor.
+    legacy_root = home / ".agent-worktrees"
+    _make_venv_slot(legacy_root / "versions" / "1.44.1-dev1")
+    (legacy_root / "current-version").write_text("1.44.1-dev1\n", encoding="utf-8")
+
+    # New-footprint ~/.copilot-extensions/apps/agent-worktrees holds 1.51.20-dev1/.venv.
+    suite = home / ".copilot-extensions"
+    app_root = suite / "apps" / "agent-worktrees"
+    _, app_python = _make_venv_slot(app_root / "versions" / "1.51.20-dev1" / ".venv")
+    (app_root / "current-version").write_text("1.51.20-dev1\n", encoding="utf-8")
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+    monkeypatch.setenv("AGENT_HOME", str(home))
+
+    prefix = github_peer.resolve_strict_github_prefix(
+        invocation=None, command_resolver=lambda: str(binstub),
+    )
+    assert prefix == [str(app_python), "-I", "-B", "-X", "utf8", "-m", "agent_worktrees"]
+
+    # If the selected new-footprint slot is absent, fail closed (never fall back to legacy 1.44.1-dev1).
+    (app_root / "current-version").unlink()
+    with pytest.raises(RuntimeError, match="repos-gh-v1"):
+        github_peer.resolve_strict_github_prefix(
+            invocation=None, command_resolver=lambda: str(binstub),
+        )
+
+    # Malformed selector also fails closed.
+    (app_root / "current-version").write_text("1.51.20-dev1\n", encoding="utf-8")
+    (suite / "install-footprint").write_text("invalid-mode\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="repos-gh-v1"):
+        github_peer.resolve_strict_github_prefix(
+            invocation=None, command_resolver=lambda: str(binstub),
+        )
+

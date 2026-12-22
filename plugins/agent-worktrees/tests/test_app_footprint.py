@@ -372,3 +372,177 @@ def test_e18_picker_bootstrap_build_discovers_machine_provider_on_app_footprint(
     })
     assert built["bootstrap"]["project"] == "sample"
     assert built["manager_command"] == [manager_cmd, "--resident-picker"]
+
+
+def test_session_start_hook_powershell_resolves_new_footprint_slot_not_legacy(
+    tmp_path: Path,
+) -> None:
+    """Windows sessionStart hook in hooks.json must follow install-footprint=new
+    to apps/agent-worktrees (.install-complete.json) instead of legacy ~/.agent-worktrees."""
+    import os
+    import subprocess
+
+    hooks_data = json.loads((REPO / "plugins/agent-worktrees/hooks.json").read_text(encoding="utf-8"))
+    ps_cmd = hooks_data["hooks"]["sessionStart"][0]["powershell"]
+    assert "install-footprint" in ps_cmd
+    assert ".install-complete.json" in ps_cmd
+    assert "'apps', 'agent-worktrees'" in ps_cmd
+
+    if os.name != "nt":
+        return
+    pwsh = shutil.which("powershell.exe") or shutil.which("pwsh")
+    if not pwsh:
+        pytest.skip("PowerShell not available")
+
+    home = tmp_path / "home"
+    suite = home / ".copilot-extensions"
+    suite.mkdir(parents=True)
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+
+    # Legacy root points to an invalid/trapped 1.44.1-dev1 slot.
+    legacy = home / ".agent-worktrees"
+    legacy_slot = legacy / "versions" / "1.44.1-dev1"
+    (legacy_slot / "Scripts").mkdir(parents=True)
+    (legacy_slot / ".complete").write_text("ok", encoding="utf-8")
+    (legacy / "current-version").write_text("1.44.1-dev1\n", encoding="utf-8")
+    shutil.copyfile(sys.executable, legacy_slot / "Scripts" / "python.exe")
+
+    # New-footprint app root uses .install-complete.json and nested .venv/Scripts/python.exe.
+    app_root = suite / "apps" / "agent-worktrees"
+    app_slot = app_root / "versions" / "1.51.20-dev1"
+    (app_slot / ".venv" / "Scripts").mkdir(parents=True)
+    (app_slot / ".install-complete.json").write_text('{"version":"1.51.20-dev1"}', encoding="utf-8")
+    (app_root / "current-version").write_text("1.51.20-dev1\n", encoding="utf-8")
+    expected_py = app_slot / ".venv" / "Scripts" / "python.exe"
+    shutil.copyfile(sys.executable, expected_py)
+    # Copy base DLLs/pyvenv.cfg if needed so copied python.exe can run -I -c ...
+    py_dir = Path(sys.executable).parent
+    for name in ("pyvenv.cfg",):
+        src = py_dir.parent / name
+        if src.is_file():
+            shutil.copyfile(src, app_slot / ".venv" / name)
+            shutil.copyfile(src, legacy_slot / name)
+
+    plugin_root = tmp_path / "plugin"
+    (plugin_root / "scripts").mkdir(parents=True)
+    recorded = tmp_path / "selected-python.txt"
+    (plugin_root / "scripts" / "hook_client.py").write_text(
+        f"import sys\nopen({str(recorded)!r}, 'w', encoding='utf-8').write(sys.executable)\n",
+        encoding="utf-8",
+    )
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"COPILOT_EXTENSIONS_CONTEXT"}
+    }
+    env["USERPROFILE"] = str(home)
+    env["HOME"] = str(home)
+    env["COPILOT_PLUGIN_ROOT"] = str(plugin_root)
+    env["COPILOT_PROJECT_DIR"] = str(tmp_path)
+    proc = subprocess.run(
+        [pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+        input="{}",
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert recorded.is_file()
+    assert Path(recorded.read_text(encoding="utf-8")).resolve() == expected_py.resolve()
+
+    # When payload hook_client.py and apps/agent-worktrees/bin/hook_client.py are both
+    # missing under install-footprint=new, degrade to {} instead of executing legacy hook code.
+    (plugin_root / "scripts" / "hook_client.py").unlink()
+    (plugin_root / "scripts" / "managed-session.ps1").write_text(
+        "function Test-ManagedWorktreesSession { param([string]$Raw) return $true }\n",
+        encoding="utf-8",
+    )
+    legacy_ran = tmp_path / "legacy-hook-ran.txt"
+    (legacy / "bin").mkdir(parents=True, exist_ok=True)
+    (legacy / "bin" / "hook_client.py").write_text(
+        f"open({str(legacy_ran)!r}, 'w', encoding='utf-8').write('legacy')\n",
+        encoding="utf-8",
+    )
+    missing_proc = subprocess.run(
+        [pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+        input="{}",
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert missing_proc.returncode == 0, missing_proc.stderr
+    assert missing_proc.stdout.strip() == "{}"
+    assert not legacy_ran.exists()
+
+
+def test_session_start_hook_bash_selects_new_footprint_client_and_degrades_when_absent(
+    tmp_path: Path,
+) -> None:
+    """Bash sessionStart hook in hooks.json must follow install-footprint=new to
+    apps/agent-worktrees/bin/hook_client.py and emit {} when that client is absent."""
+    import os
+    import subprocess
+
+    hooks_data = json.loads((REPO / "plugins/agent-worktrees/hooks.json").read_text(encoding="utf-8"))
+    bash_cmd = hooks_data["hooks"]["sessionStart"][0]["bash"]
+    assert "install-footprint" in bash_cmd
+    assert ".copilot-extensions/apps/agent-worktrees" in bash_cmd
+    assert 's="$aw_root/bin/hook_client.py"' in bash_cmd
+
+    if os.name == "nt":
+        return
+    bash_bin = shutil.which("bash")
+    python3_bin = shutil.which("python3")
+    if not bash_bin or not python3_bin:
+        pytest.skip("bash or python3 not available")
+
+    home = tmp_path / "home"
+    suite = home / ".copilot-extensions"
+    suite.mkdir(parents=True)
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+
+    plugin_root = tmp_path / "plugin"
+    (plugin_root / "scripts").mkdir(parents=True)
+    (plugin_root / "scripts" / "managed_session.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+
+    legacy_ran = tmp_path / "legacy-bash-ran.txt"
+    (home / ".agent-worktrees" / "bin").mkdir(parents=True)
+    (home / ".agent-worktrees" / "bin" / "hook_client.py").write_text(
+        f"open({str(legacy_ran)!r}, 'w', encoding='utf-8').write('legacy')\n",
+        encoding="utf-8",
+    )
+
+    env = {k: v for k, v in os.environ.items() if k != "COPILOT_EXTENSIONS_CONTEXT"}
+    env["HOME"] = str(home)
+    env["COPILOT_PLUGIN_ROOT"] = str(plugin_root)
+    env["COPILOT_PROJECT_DIR"] = str(tmp_path)
+
+    # Case 1: apps/agent-worktrees/bin/hook_client.py missing -> degrades to {}, never runs legacy.
+    missing = subprocess.run(
+        [bash_bin, "-c", bash_cmd],
+        input="{}", env=env, capture_output=True, text=True, timeout=20, check=False,
+    )
+    assert missing.returncode == 0, missing.stderr
+    assert missing.stdout.strip() == "{}"
+    assert not legacy_ran.exists()
+
+    # Case 2: apps/agent-worktrees/bin/hook_client.py present -> executes new-footprint client.
+    app_ran = tmp_path / "app-bash-ran.txt"
+    app_client = suite / "apps" / "agent-worktrees" / "bin" / "hook_client.py"
+    app_client.parent.mkdir(parents=True)
+    app_client.write_text(
+        f"import sys\nopen({str(app_ran)!r}, 'w', encoding='utf-8').write('app:' + ' '.join(sys.argv[1:]))\n"
+        "sys.stdout.write('{}')\n",
+        encoding="utf-8",
+    )
+    present = subprocess.run(
+        [bash_bin, "-c", bash_cmd],
+        input="{}", env=env, capture_output=True, text=True, timeout=20, check=False,
+    )
+    assert present.returncode == 0, present.stderr
+    assert app_ran.read_text(encoding="utf-8") == "app:sessionStart"
+    assert not legacy_ran.exists()

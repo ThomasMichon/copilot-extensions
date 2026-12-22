@@ -436,3 +436,141 @@ def collect_service_targets(
         if sh_dest.is_file() and not sh_dest.is_symlink():
             targets.append((sh_dest, _bridge_service_sh_shim(marker).encode("utf-8"), True))
     return targets
+
+
+def _legacy_runtime_launcher_guard_block(marker: str) -> str:
+    return (
+        f"# {marker}:guard-begin\n"
+        "def _ce_guard_legacy_daemon():\n"
+        "    import os as _ce_os\n"
+        "    import stat as _ce_stat\n"
+        "    import sys as _ce_sys\n"
+        "    if _ce_os.environ.get('COPILOT_EXTENSIONS_CONTEXT', '').strip():\n"
+        "        return\n"
+        "    if _ce_os.environ.get('AGENT_RT_FOLLOW') == '0':\n"
+        "        return\n"
+        "    _args = list(_ce_sys.argv[1:])\n"
+        "    if _args[:1] == ['--gui-runtime']:\n"
+        "        _args = _args[1:]\n"
+        "    if _args[:1] == ['--runtime-identity'] and len(_args) >= 2:\n"
+        "        _args = _args[2:]\n"
+        "    if (\n"
+        "        len(_args) < 3\n"
+        "        or _args[0] != '-m'\n"
+        "        or _args[1] not in ('agent_worktrees', 'agent_worktrees.__main__')\n"
+        "    ):\n"
+        "        return\n"
+        "    _rest = _args[2:]\n"
+        "    if _rest[:1] == ['agent-worktrees']:\n"
+        "        _rest = _rest[1:]\n"
+        "    _norm = []\n"
+        "    _i = 0\n"
+        "    while _i < len(_rest):\n"
+        "        _tok = _rest[_i]\n"
+        "        if _tok == '--':\n"
+        "            _norm.extend(_rest[_i:])\n"
+        "            break\n"
+        "        if _tok in ('-p', '--project'):\n"
+        "            _i += 2\n"
+        "            continue\n"
+        "        if _tok == '--force-tty' or _tok.startswith('--project=') or (_tok.startswith('-p') and len(_tok) > 2):\n"
+        "            _i += 1\n"
+        "            continue\n"
+        "        _norm.append(_tok)\n"
+        "        _i += 1\n"
+        "    if _norm and _norm[0].lower() in ('worktrees', 'worktree', 'agent-worktrees'):\n"
+        "        _norm = _norm[1:]\n"
+        "    if not _norm or _norm[0] not in (\n"
+        "        'status-monitor',\n"
+        "        'status-monitor-restart',\n"
+        "        'status-monitor-reap-stale',\n"
+        "        'status-updater',\n"
+        "    ):\n"
+        "        return\n"
+        "    _verb = _norm[0]\n"
+        "    _home = (\n"
+        "        _ce_os.environ.get('USERPROFILE')\n"
+        "        if _ce_os.name == 'nt'\n"
+        "        else _ce_os.environ.get('HOME')\n"
+        "    ) or _ce_os.path.expanduser('~')\n"
+        "    _sel = _ce_os.path.join(_home, '.copilot-extensions', 'install-footprint')\n"
+        "    try:\n"
+        "        _st = _ce_os.lstat(_sel)\n"
+        "        if (\n"
+        "            not _ce_stat.S_ISREG(_st.st_mode)\n"
+        "            or getattr(_st, 'st_file_attributes', 0) & 0x400\n"
+        "            or _st.st_size > 64\n"
+        "        ):\n"
+        "            return\n"
+        "        with open(_sel, 'rb') as _fh:\n"
+        "            _val = _fh.read(9)\n"
+        "    except OSError:\n"
+        "        return\n"
+        "    if _val in (b'new', b'new\\n', b'new\\r\\n'):\n"
+        "        _ce_sys.stderr.write(\n"
+        "            '[agent-worktrees] refused legacy ~/.agent-worktrees '\n"
+        "            + _verb\n"
+        "            + ' while install-footprint=new; ~/.copilot-extensions/apps/agent-worktrees '\n"
+        "            + 'owns resident status production.\\n'\n"
+        "        )\n"
+        "        raise SystemExit(0)\n"
+        "if __name__ == '__main__':\n"
+        "    _ce_guard_legacy_daemon()\n"
+        f"# {marker}:guard-end\n"
+    )
+
+
+def strip_legacy_runtime_launcher_wrapper(data: bytes, *, marker: str) -> bytes:
+    """Recover original ``runtime_launcher.py`` bytes if already wrapped by this guard."""
+    text = data.decode("utf-8")
+    header = f"# {marker}\n"
+    if text.startswith(header):
+        text = text[len(header):]
+    begin = f"# {marker}:guard-begin\n"
+    end = f"# {marker}:guard-end\n"
+    start_idx = text.find(begin)
+    if start_idx != -1:
+        end_idx = text.find(end, start_idx)
+        if end_idx != -1:
+            text = text[:start_idx] + text[end_idx + len(end):]
+    return text.encode("utf-8")
+
+
+def wrap_legacy_runtime_launcher(original_bytes: bytes, *, marker: str) -> bytes:
+    """Wrap a legacy ``agent-worktrees`` ``runtime_launcher.py`` with a daemon-refusal guard.
+
+    Preserves leading module docstrings and ``from __future__ import`` statements
+    so Python ``-I -S -B`` execution stays valid for non-daemon invocations and
+    rollback while refusing legacy ``status-monitor`` / ``status-updater`` launches
+    whenever ``install-footprint`` selects ``new``.
+    """
+    clean = strip_legacy_runtime_launcher_wrapper(original_bytes, marker=marker)
+    text = clean.decode("utf-8")
+    lines = text.splitlines(keepends=True)
+    idx = 0
+    # Skip leading shebang, comments, blank lines, optional module docstring, and __future__ imports.
+    seen_docstring = False
+    while idx < len(lines):
+        stripped = lines[idx].strip()
+        if not stripped or stripped.startswith("#"):
+            idx += 1
+            continue
+        if not seen_docstring and (stripped.startswith('"""') or stripped.startswith("'''")):
+            quote = stripped[:3]
+            seen_docstring = True
+            if stripped.count(quote) >= 2 and len(stripped) >= 6:
+                idx += 1
+                continue
+            idx += 1
+            while idx < len(lines) and quote not in lines[idx]:
+                idx += 1
+            if idx < len(lines):
+                idx += 1
+            continue
+        if stripped.startswith("from __future__ import "):
+            idx += 1
+            continue
+        break
+    guard = _legacy_runtime_launcher_guard_block(marker)
+    wrapped = f"# {marker}\n" + "".join(lines[:idx]) + guard + "".join(lines[idx:])
+    return wrapped.encode("utf-8")
