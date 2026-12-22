@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from . import git_ops, tracking
+from .downstream_obligations import QUALIFIED_STYLES, DownstreamProjection
 
 if TYPE_CHECKING:
     from .prune import CleanupDisposition
@@ -156,10 +157,18 @@ class ClosureDescriptor:
     action_disposition: str
     action_bucket: str
     display: dict[str, Any] | None = None
+    downstream_obligations: DownstreamProjection | None = None
 
     @property
     def display_compact(self) -> str:
-        return str(self.display["compact"]) if self.display else self.compact
+        return str(self.presentation["compact"])
+
+    @property
+    def presentation(self) -> dict[str, Any]:
+        """Return the additive aggregate display, or the legacy display."""
+        display = self.display or {"label": self.label, "style": self.style, "compact": self.compact}
+        aggregate = display.get("aggregate")
+        return aggregate if isinstance(aggregate, dict) else display
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -183,6 +192,8 @@ class ClosureDescriptor:
                 "label": self.label, "style": self.style,
                 "compact": self.compact, "finalized": False,
             },
+            **({"downstream_obligations": self.downstream_obligations}
+               if self.downstream_obligations is not None else {}),
         }
 
 
@@ -201,6 +212,7 @@ def assemble_closure_descriptor(
     finalized_checkout_current: bool = False,
     settled_sessions: int | None = None,
     now: str | None = None,
+    downstream: DownstreamProjection | None = None,
 ) -> ClosureDescriptor:
     """Assemble the canonical closure descriptor from already-computed facts.
 
@@ -377,6 +389,16 @@ def assemble_closure_descriptor(
         compact_parts.append("OC*")
     compact = " ".join(compact_parts)
 
+    aggregate = None
+    if label == "MERGED" and downstream is not None and downstream["label"] is not None:
+        qualified = downstream["label"]
+        uncertainty = " DS?" if downstream["unknown"] and qualified != "MERGED*" else ""
+        aggregate = {
+            "label": qualified,
+            "style": downstream["style"],
+            "compact": qualified + uncertainty + compact[len(label):],
+        }
+
     action_disposition = _BUCKET_TO_ACTION_DISPOSITION.get(
         disposition.bucket, "blocked")
     if action_disposition == "safe" and not (
@@ -410,6 +432,7 @@ def assemble_closure_descriptor(
         and not rec.active_effort
         and not rec.has_live_pr()
         and not rec.pending_handoffs
+        and aggregate is None
     )
     display = {
         "label": "FINAL" if finalized_display else label,
@@ -417,6 +440,7 @@ def assemble_closure_descriptor(
         "compact": "FINAL" if finalized_display else compact,
         "finalized": finalized_display,
         "settled_sessions": effective_settled_sessions if finalized_display else 0,
+        **({"aggregate": aggregate} if aggregate is not None else {}),
     }
 
     return ClosureDescriptor(
@@ -441,6 +465,7 @@ def assemble_closure_descriptor(
         action_disposition=action_disposition,
         action_bucket=disposition.bucket,
         display=display,
+        downstream_obligations=downstream,
     )
 
 
@@ -548,6 +573,17 @@ def interpret_descriptor_payload(payload: dict[str, Any] | None) -> dict[str, An
         )):
             return _unsupported_descriptor("unsupported-descriptor:display-mismatch")
         label, style, compact = display["label"], display["style"], display["compact"]
+        aggregate = display.get("aggregate")
+        if label == "MERGED" and isinstance(aggregate, dict):
+            qualified = aggregate.get("label")
+            qualified_compact = aggregate.get("compact")
+            if (
+                isinstance(qualified, str) and qualified in QUALIFIED_STYLES
+                and aggregate.get("style") == QUALIFIED_STYLES[qualified]
+                and isinstance(qualified_compact, str)
+                and qualified_compact.split(" ", 1)[0] == qualified
+            ):
+                label, style, compact = qualified, QUALIFIED_STYLES[qualified], qualified_compact
     return {
         "supported": True,
         "final": final_value,

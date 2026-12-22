@@ -314,6 +314,8 @@ def load(
     """
     # Lazy import to avoid a picker_tui <-> __main__ import cycle.
     from ..__main__ import _classify_records, _worktree_to_dict
+    from ..downstream_obligations import Observation
+    from ..list_inventory import attach_local_closure
 
     derive.NOW = _dt.datetime.now()
     tracking_path = cfg.tracking_dir()
@@ -341,9 +343,18 @@ def load(
         # resolve_bound (process table), no mux probe, no git classify. Rows
         # render from the session-render cache; never-populated -> Unknown.
         out = []
+        downstream = Observation(records)
         for rec in records:
             raw = _worktree_to_dict(rec)
             _overlay_cached_state(raw, rec)
+            if raw.get("state") == "completed" and (
+                rec.has_live_pr() or any(
+                    claim.kind in ("worktree", "pr") and claim.is_unsettled for claim in rec.resources
+                )
+            ):
+                attach_local_closure(
+                    raw, rec, allow_git_probe=False, downstream_observation=downstream,
+                )
             out.append(derive.norm(raw, machine, env, **norm_source))
         return out
 
@@ -364,11 +375,13 @@ def load(
         bridge_live_wts = set()
     mux_map = sessions.mux_status_for_display([r.worktree_id for r in records])
     state_map = _classify_records(records, session_ctx) if classify else {}
+    downstream = Observation(records, state_map)
     out = []
     for rec in records:
         raw = _worktree_to_dict(
             rec, mux_info=mux_map.get(rec.worktree_id),
             session_ctx=session_ctx, state_info=state_map.get(rec.worktree_id),
+            downstream_observation=downstream,
             bare_orphan_wts=bare_orphan_wts,
             bridge_live_wts=bridge_live_wts,
         )

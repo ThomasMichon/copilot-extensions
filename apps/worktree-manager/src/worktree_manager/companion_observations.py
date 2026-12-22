@@ -3,31 +3,58 @@
 from __future__ import annotations
 
 import math
+import subprocess
+from collections.abc import Callable, Iterable, Mapping
+from typing import Any, TypedDict
 
 from . import engine_client as ec
+from .production_picker.prune import QUALIFIED_STYLES, interpret_descriptor_payload
 
 CONTRACT = "agent-worktrees.session-observations"
 VERSION = 1
 MAX_RECORDS = 10000
 
 
-def _count(value) -> bool:
+def downstream_label(closure: Mapping[str, object]) -> str | None:
+    """Use the same validated aggregate display as the Picker."""
+    label = interpret_descriptor_payload(closure)["label"]
+    return label if label in QUALIFIED_STYLES else None
+
+
+def downstream_explanation(closure: Mapping[str, object]) -> list[str]:
+    """Explain the owned work separately from the parent's landed source."""
+    downstream = closure.get("downstream_obligations")
+    if not isinstance(downstream, dict) or downstream_label(closure) is None:
+        return []
+    return [
+        f"  \u2022 {reason}"
+        for key, reason in (
+            ("dirty", "owned work has uncommitted changes"),
+            ("unmerged", "owned source work is unfinished"),
+            ("open_pr", "an owned pull request is still open"),
+            ("unknown", "some owned source or PR state could not be established"),
+        )
+        if downstream.get(key) is True
+    ]
+
+
+def _count(value: object) -> bool:
     return type(value) is int and value >= 0 and value.bit_length() <= 256
 
 
-def _counts(value, keys) -> bool:
+def _counts(value: object, keys: Iterable[str]) -> bool:
     return isinstance(value, dict) and all(_count(value.get(key)) for key in keys)
 
 
-def _number(value) -> bool:
+def _number(value: object) -> bool:
     return _count(value) or type(value) is float and math.isfinite(value) and value >= 0
 
 
-def _optional_text(value) -> bool:
+def _optional_text(value: object) -> bool:
     return value is None or isinstance(value, str)
 
 
-def observation_error(value, session_id: str | None = None) -> str | None:
+def observation_error(value: object, session_id: str | None = None) -> str | None:
     """Validate known v1 metadata, ignoring additive fields; never traverse references.
 
     Collection ceilings bound validation work, not the provider's history contract.
@@ -131,9 +158,15 @@ def observation_error(value, session_id: str | None = None) -> str | None:
     return None
 
 
+class ObservationRead(TypedDict):
+    observation: dict[str, Any] | None
+    error: str | None
+
+
 def read_session_observations(
-    project: str | None, session_id: str, *, runner=None,
-) -> dict:
+    project: str | None, session_id: str, *,
+    runner: Callable[[list[str], int | None], subprocess.CompletedProcess[str]] | None = None,
+) -> ObservationRead:
     """Return ``{observation: envelope | None, error: reason-code | None}``.
 
     A valid unavailable envelope is retained with ``provider-unavailable``.

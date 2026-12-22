@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import sys
 import time
+from collections import ChainMap
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import fields
 from pathlib import Path
@@ -652,16 +653,17 @@ def _publish_active_project_incremental(
     )
     reuse = display_observation_memo.tiers(
         dirty_records, dirty_session_ctx, mux_map if mux_observed else None,
-        bridge_live_wts=bridge_live_wts,
-        bare_orphan_wts=bare_orphan_wts,
+        bridge_live_wts=bridge_live_wts, bare_orphan_wts=bare_orphan_wts,
         claimed_worktree_ids=runtime.active_claimed_worktrees(project) | inherited_claimed,
         unobserved_mux_ids=unobserved_mux_ids,
     )
     with progress_scope(on_progress), display_observation_memo.display_scope(reuse, fresh=refreshed):
-        dirty_state_map = (
-            core._classify_records_live(dirty_records, dirty_session_ctx, repo=repo)
-            if dirty_records else {}
-        )
+        dirty_state_map = core._classify_records_live(dirty_records, dirty_session_ctx, repo=repo) if dirty_records else {}
+    from .downstream_obligations import expand_git_change_ancestors
+    frozen_dirty_ids, dirty_records, dirty_session_ctx = expand_git_change_ancestors(
+        project, dirty_ids, dirty_records, dirty_state_map, dirty_session_ctx, snapshot, records_by_id,
+        plan.removed_ids, sessions.scan_sessions_fast, lambda recs, ctx: core._classify_records_live(recs, ctx, repo=repo),
+    )
 
     descendant_records: dict[tuple[str, str, str], tracking.WorktreeRecord] = {}
     dirty_claim_deps: dict[str, frozenset[str]] = {}
@@ -699,8 +701,7 @@ def _publish_active_project_incremental(
                 for key, rec in descendant_records.items():
                     existing_claims.setdefault(key, rec)
                 seeded_descendants = True
-        result: dict[str, Any] = core._worktree_to_dict(record, **options)
-        return result
+        return core._worktree_to_dict(record, **options)
 
     all_claim_records: dict[tuple[str, str, str], tracking.WorktreeRecord] = {
         (rec.execution_machine, rec.repo, rec.worktree_id): rec
@@ -719,6 +720,7 @@ def _publish_active_project_incremental(
                 bare_orphan_wts=bare_orphan_wts,
                 bridge_live_wts=bridge_live_wts,
                 claim_records=all_claim_records,
+                downstream_states=ChainMap(dirty_state_map, snapshot.state_map),
             )
         for row, record in zip(dirty_rows, dirty_records, strict=True):
             if not row.get("title") or row["title"] == "null":
@@ -914,8 +916,7 @@ def _publish_active_project_records(
                     for key, rec in descendant_records.items():
                         existing_claims.setdefault(key, rec)
                     seeded_descendants = True
-            result: dict[str, Any] = core._worktree_to_dict(record, **options)
-            return result
+            return core._worktree_to_dict(record, **options)
 
         with config_cache.cached_load_config_scope():
             rows = materialize(
