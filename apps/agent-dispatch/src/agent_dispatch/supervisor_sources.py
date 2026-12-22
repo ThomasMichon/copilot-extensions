@@ -29,6 +29,24 @@ log = logging.getLogger("agent-dispatch.supervisor-daemon")
 _ReadResult = TypeVar("_ReadResult")
 
 
+def _wait_step(
+    daemon: Any, step: float, wake_futures: tuple[Future[Any], ...],
+) -> bool:
+    """Sleep up to ``step`` seconds, returning True when any wake future finishes."""
+    if not wake_futures:
+        daemon.sleep(step)
+        return False
+    if daemon.sleep is time.sleep:
+        if any(future.done() for future in wake_futures):
+            return True
+        from concurrent.futures import FIRST_COMPLETED, wait as wait_futures
+
+        done, _ = wait_futures(wake_futures, timeout=step, return_when=FIRST_COMPLETED)
+        return bool(done)
+    daemon.sleep(step)
+    return any(future.done() for future in wake_futures)
+
+
 class SupervisorSources(SupervisorPoolPublication):
     """Internal mixin; snapshots add no publisher, allocator or execution owner."""
 
@@ -60,6 +78,7 @@ class SupervisorSources(SupervisorPoolPublication):
         self._init_pool_publication()
         self._last_store_registrations: list[dict[str, Any]] | None = None
         self._source_attempt = 0
+        self._timed_out_discovery_futures: set[Future[Any]] = set()
         self._source_observations: dict[str, SourceObservation] = {}
         self._last_pool_source_reasons: tuple[str, ...] | None = None
         self._pool_source_snapshot: PoolSourceSnapshot = collect_pool_sources(
@@ -102,6 +121,11 @@ class SupervisorSources(SupervisorPoolPublication):
         self._track_pool_metadata_future(future)
         try:
             result = future.result(timeout=max(0.0, deadline - time.monotonic()))
+        except TimeoutError:
+            if not future.done() or (not future.cancelled() and future.exception() is None):
+                self._timed_out_discovery_futures.add(future)
+            self._observe_source(key, "unavailable")
+            raise
         except Exception:
             self._observe_source(key, "unavailable")
             raise
@@ -341,6 +365,7 @@ class SupervisorSources(SupervisorPoolPublication):
 
     def _collect_effective_registrations(self) -> dict[str, dict[str, Any]]:
         self._source_attempt += 1
+        self._timed_out_discovery_futures.clear()
         self._local_source_inputs = {}
         observed_at = self.clock()
         self._source_observations = {
