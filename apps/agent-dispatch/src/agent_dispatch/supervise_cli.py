@@ -421,9 +421,9 @@ def _cmd_supervise_serve(
     if source_guard is None and getattr(args, "source_candidate", None) is not None:
         from .supervisor_source import entry
 
-        return int(entry(args))  # type: ignore[no-untyped-call]
+        return int(entry(args))
     from .supervisor_profile import configure_master_profile, take_master_profile
-    profile_binding = take_master_profile(source_argv)  # type: ignore[no-untyped-call]
+    profile_binding = take_master_profile(source_argv)
     readiness_identity = profile_binding.identity if profile_binding else None
     # Never hold the Copilot plugin payload dir as CWD (Windows locks it against
     # `copilot plugin update`); this daemon is lazy-started and inherits the
@@ -457,12 +457,15 @@ def _cmd_supervise_serve(
 
     declared_source: Callable[[], Any] | None = None
     if not getattr(args, "no_declared", False):
+        import functools
         from . import registrar_discovery
         from .pool_source_snapshot import read_supervisor_declarations
 
         registrar_sources = registrar_discovery.RegistrarSources()
-        declared_source = lambda: read_supervisor_declarations(
-            registrar_sources, legacy=getattr(args, "legacy_env", False),
+        declared_source = functools.partial(
+            read_supervisor_declarations,
+            registrar_sources,
+            legacy=getattr(args, "legacy_env", False),
         )
     elif getattr(args, "legacy_env", False):
         # --no-declared drops pointer discovery but --legacy-env still bridges the
@@ -503,12 +506,12 @@ def _cmd_supervise_serve(
             self_update_cooldown=_su_cooldown,
             self_update_argv=source_argv or (list(sys.argv[1:]) if _su_enabled else None),
         )
-        configure_master_profile(daemon, profile_binding)  # type: ignore[no-untyped-call]
+        configure_master_profile(daemon, profile_binding)
         admission = None
         if source_guard is not None:
             from .supervisor_source import configure_admission
 
-            admission = configure_admission(  # type: ignore[no-untyped-call]
+            admission = configure_admission(
                 daemon, args, source_guard, clients,
             )
 

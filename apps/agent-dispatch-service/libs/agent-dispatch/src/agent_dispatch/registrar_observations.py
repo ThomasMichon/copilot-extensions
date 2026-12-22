@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from dropin_registry import ScanAuthority
 
@@ -52,10 +52,10 @@ class TrustedDiscovery:
     declarations: list[ProfileDeclaration]
     source_observations: tuple[RegistrarSourceObservation, ...] = ()
 
-    def __iter__(self) -> Iterator:
+    def __iter__(self) -> Iterator[Any]:
         return iter((self.authority, self.declarations))
 
-    def __getitem__(self, index):
+    def __getitem__(self, index: int) -> Any:
         return (self.authority, self.declarations)[index]
 
     def __len__(self) -> int:
@@ -74,7 +74,9 @@ class RegistrarObservationError(RegistrarError):
         )
 
 
-def observe_trusted(pointers: Iterable[Pointer] | None, *, base: Path | None) -> TrustedDiscovery:
+def observe_trusted(
+    pointers: Iterable[Pointer] | None, *, base: Path | None, include_revision: bool = True,
+) -> TrustedDiscovery:
     from . import registrar_discovery as discovery
     from . import repo_config
     from .registrar_document import qualify_supplier_context
@@ -86,6 +88,7 @@ def observe_trusted(pointers: Iterable[Pointer] | None, *, base: Path | None) ->
         authority = ScanAuthority.COMPLETE
     by_name: dict[str, tuple[str, ProfileDeclaration]] = {}
     observations: list[RegistrarSourceObservation] = []
+    resolved_repos: dict[str, tuple[Path, str]] = {}
     for pointer in pointers:
         owner = pointer.effective_owner()
         observation = RegistrarSourceObservation(
@@ -93,15 +96,19 @@ def observe_trusted(pointers: Iterable[Pointer] | None, *, base: Path | None) ->
         )
         directory_reads: dict[Path, ReadStatus] = {}
         document_reads: DocumentReads = {}
+        started = None
         try:
             if pointer.kind == "repo":
                 snapshot = RepositoryResourceSnapshot(execution=False)
+                snapshot._roots.update(resolved_repos)
                 root = snapshot.root(pointer.repository) if pointer.repository else pointer.repo_root()
+                resolved_repos.update(snapshot._roots)
                 observation = replace(observation, root=root.resolve())
-                started = begin_source_revision(root)
+                if include_revision:
+                    started = begin_source_revision(root)
                 declarations = discovery.read_repo_location_layers(
                     root, owner=owner, directory_reads=directory_reads,
-                    document_reads=document_reads,
+                    document_reads=document_reads if include_revision else None,
                 )
                 if pointer.repository and snapshot.is_read_only(pointer.repository):
                     declarations = [
@@ -110,12 +117,13 @@ def observe_trusted(pointers: Iterable[Pointer] | None, *, base: Path | None) ->
                     ]
             else:
                 location = pointer.resolved_location()
-                root = repo_config.repo_root_from_surface_path(location, "registrar")
-                observation = replace(observation, root=(root or location).resolve())
-                started = begin_source_revision(root or location)
+                repo_root = repo_config.repo_root_from_surface_path(location, "registrar")
+                observation = replace(observation, root=(repo_root or location).resolve())
+                if include_revision:
+                    started = begin_source_revision(repo_root or location)
                 declarations = discovery.read_location(
-                    location, owner=owner, repo_root=root, directory_reads=directory_reads,
-                    document_reads=document_reads,
+                    location, owner=owner, repo_root=repo_root, directory_reads=directory_reads,
+                    document_reads=document_reads if include_revision else None,
                 )
             for declaration in declarations:
                 if declaration.name in by_name:
@@ -128,8 +136,12 @@ def observe_trusted(pointers: Iterable[Pointer] | None, *, base: Path | None) ->
         except Exception as error:
             observations.append(replace(observation, directories=tuple(directory_reads)))
             raise RegistrarObservationError(error, observations) from error
-        proof = finish_source_revision(
-            observation.root, started, directory_reads=directory_reads, document_reads=document_reads,
+        proof = (
+            finish_source_revision(
+                observation.root, started, directory_reads=directory_reads, document_reads=document_reads,
+            )
+            if include_revision and started is not None and observation.root is not None
+            else None
         )
         observations.append(replace(
             observation,
@@ -140,7 +152,8 @@ def observe_trusted(pointers: Iterable[Pointer] | None, *, base: Path | None) ->
             ),
             declaration_names=tuple(sorted(declaration.name for declaration in declarations)),
             directories=tuple(directory_reads),
-            revision_state=proof.state, revision=proof.revision,
+            revision_state=proof.state if proof is not None else "unavailable",
+            revision=proof.revision if proof is not None else None,
         ))
     return TrustedDiscovery(
         authority,

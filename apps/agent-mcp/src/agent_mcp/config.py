@@ -27,6 +27,7 @@ from typing import Any, Callable, cast
 import yaml
 
 from ._predicate import validate_predicate
+from .config_placeholders import validate_command_placeholders
 from .config_routing import RoutingSpec as RoutingSpec, _deep_merge, _parse_routing
 from .home import default_home_dir
 from .repository_bridges import (
@@ -972,6 +973,7 @@ def validate_config(cfg: BridgeConfig) -> list[str]:
     if cfg.timeout <= 0:
         errors.append("timeout must be > 0")
 
+    errors.extend(validate_command_placeholders(cfg))
     errors.extend(_validate_decorators(cfg.decorators))
     return errors
 
