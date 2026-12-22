@@ -352,6 +352,101 @@ def prepare_non_profiled_handoff(
     return True
 
 
+def _observe_profiled_withdrawing_outcome(state: dict[str, Any]) -> bool:
+    """Return True when a prior async withdrawing write is still in flight."""
+    outcome = state.get("withdrawing_outcome")
+    future = state.get("withdrawing_future")
+    if isinstance(outcome, list) and outcome:
+        if outcome[-1]:
+            state["withdrawing_published"] = True
+        state.pop("withdrawing_future", None)
+        state.pop("withdrawing_outcome", None)
+        return False
+    if future is not None:
+        if not future.done():
+            return True
+        state.pop("withdrawing_future", None)
+        state.pop("withdrawing_outcome", None)
+    return False
+
+
+def queue_profiled_withdrawing_phase(daemon: Any, state: dict[str, Any]) -> None:
+    """Queue and confirm ``handoff_phase='withdrawing'`` across non-blocking ticks."""
+    from .supervisor_lifecycle import daemon_audit
+    from .supervisor_registration import supervisor_lease_scope
+
+    if state.get("withdrawing_published") or state.get("withdrawing_exhausted"):
+        return
+    if _observe_profiled_withdrawing_outcome(state) or state.get("withdrawing_published"):
+        return
+    attempts = int(state.get("withdrawing_attempts", 0))
+    if attempts >= _WITHDRAWING_PUBLISH_ATTEMPTS:
+        state["withdrawing_exhausted"] = True
+        daemon_audit(
+            daemon, "handoff", "withdrawing-publication-unconfirmed", outcome="warn",
+        )
+        log.warning(
+            "supervisor self-update: withdrawing handoff_phase publication "
+            "unconfirmed after %d attempts; proceeding with handoff",
+            _WITHDRAWING_PUBLISH_ATTEMPTS,
+        )
+        return
+    scope = supervisor_lease_scope(daemon.machine, daemon.env)
+    next_outcome: list[bool] = []
+
+    def _write(value: str | None) -> None:
+        try:
+            ok = write_handoff_phase(scope, value)
+        except (OSError, RuntimeError, ValueError):
+            next_outcome.append(False)
+            raise
+        next_outcome.append(ok)
+
+    state["withdrawing_attempts"] = attempts + 1
+    state["withdrawing_attempted"] = True
+    state["withdrawing_outcome"] = next_outcome
+    queue_fn = getattr(daemon, "queue_handoff_phase", None)
+    if callable(queue_fn):
+        queue_fn("withdrawing", _write)
+        state["withdrawing_future"] = getattr(daemon, "_cycle_status_future", None)
+        return
+    try:
+        next_outcome.append(write_handoff_phase(scope, "withdrawing"))
+    except (OSError, RuntimeError, ValueError):
+        next_outcome.append(False)
+    if next_outcome and next_outcome[-1]:
+        state["withdrawing_published"] = True
+        state.pop("withdrawing_outcome", None)
+
+
+def settle_profiled_withdrawing_phase(
+    daemon: Any, state: dict[str, Any], *, timeout: float,
+) -> bool:
+    """Ensure ``handoff_phase='withdrawing'`` settled before profiled shutdown."""
+    _observe_profiled_withdrawing_outcome(state)
+    if state.get("withdrawing_published"):
+        return True
+    state["withdrawing_attempted"] = True
+    if not settle_withdrawing_phase(daemon, timeout=timeout, native_restart=False):
+        return False
+    state["withdrawing_published"] = True
+    state.pop("withdrawing_future", None)
+    state.pop("withdrawing_outcome", None)
+    return True
+
+
+def clear_profiled_withdrawing_phase(daemon: Any, state: dict[str, Any]) -> None:
+    """Clear any published or attempted profiled withdrawing marker on rollback."""
+    published = state.pop("withdrawing_published", False)
+    attempted = state.pop("withdrawing_attempted", False)
+    state.pop("withdrawing_exhausted", None)
+    state.pop("withdrawing_attempts", None)
+    state.pop("withdrawing_future", None)
+    state.pop("withdrawing_outcome", None)
+    if published or attempted:
+        publish_handoff_phase(daemon, None)
+
+
 def unconfirmed_readiness_detail(
     *,
     elapsed: float,

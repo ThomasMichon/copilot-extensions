@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import inspect
 import json
 import hashlib
 import logging
@@ -16,7 +17,11 @@ from typing import Any, cast
 from . import __version__
 from .supervisor_registration import supervisor_lease_scope
 from .supervisor_sources import _wait_step
-from .supervisor_status_io import read_status
+from .supervisor_status_io import (
+    clear_profiled_withdrawing_phase, queue_profiled_withdrawing_phase,
+    read_status, settle_profiled_withdrawing_phase,
+    unconfirmed_readiness_detail as unconfirmed_readiness_detail,
+)
 
 log = logging.getLogger("agent-dispatch.supervisor-source")
 _CANDIDATE_HANDOFF_POLL_MIN_S = 0.5
@@ -42,7 +47,7 @@ def read_prepared(
     expected: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     from agent_procutil._daemon_instance_identity import identity_state, path_identity
-    from agent_procutil.daemon_instances import inspect_instances
+    from agent_procutil.daemon_instances import inspect_instance
     from .source_start import _path_name
     from .companion import process_start_token
 
@@ -101,10 +106,7 @@ def read_prepared(
         registry = Path(document.get("registry_root", ""))
         if not registry.is_absolute():
             raise RuntimeError("supervisor preparation has no instance custody")
-        native = next(
-            (row for row in inspect_instances(registry) if row.get("instance_id") == path.stem),
-            None,
-        )
+        native = inspect_instance(path.stem, registry)
         if native is None or native.get("state") != "running":
             continue
         if (
@@ -145,6 +147,7 @@ class CandidateAdmission:
         from .action_controls import action_inhibited
         from .source_start import require_selected_source
 
+        t0 = time.monotonic()
         if not require_selected_source().samefile(self.root) or self.version != __version__:
             raise RuntimeError("supervisor bootstrap does not match the selected Source")
         if action_inhibited("supervisor-reconcile", root=self.root, automatic=False, logger=log):
@@ -152,11 +155,24 @@ class CandidateAdmission:
         verdict = daemon._recheck_governance("source-passive-bootstrap")
         if verdict is not None and verdict.get("status") != "ready":
             raise RuntimeError("supervisor bootstrap governance is unconfirmed")
-        declarations = daemon.declared_source() if daemon.declared_source is not None else None
+        t_gov, source_fn = time.monotonic(), daemon.declared_source
+        declarations = (
+            None if source_fn is None
+            else source_fn(include_revision=False)
+            if "include_revision" in inspect.signature(source_fn).parameters
+            else source_fn()
+        )
         if declarations is None or getattr(declarations, "complete", False) is not True:
             raise RuntimeError("supervisor bootstrap cohort source is unconfirmed")
+        t_decl = time.monotonic()
         self.probe()
+        t_probe = time.monotonic()
         self._publish(daemon)
+        t_pub = time.monotonic()
+        log.info(
+            "source candidate prepared in %.2fs (governance=%.2fs declarations=%.2fs probe=%.2fs publish=%.2fs)",
+            t_pub - t0, t_gov - t0, t_decl - t_gov, t_probe - t_decl, t_pub - t_probe,
+        )
 
     def _publish(self, daemon: Any) -> None:
         from agent_procutil._daemon_instance_identity import birth_identity, path_identity
@@ -536,13 +552,17 @@ def configure_admission(daemon: Any, args: Any, guard: Any, clients: Any) -> Can
 
 def _adopt_declared_primary(daemon: Any, args: Any, root: Path) -> None:
     from .client_authority import supervisor_authority_target
+    from .registrar import RegistrarError
+    from .registrar_discovery import _parse_env_file
     from .source_start import SupervisorStartupPlan, supervisor_plan
     from .supervisor_profile import MasterProfile, configure_master_profile
     from .supervisor_registration import registration_scope
-    from .registrar import RegistrarError
 
     try:
-        (root / "supervisor.env").lstat()
+        primary = root / "supervisor.env"
+        primary.lstat()
+        if _parse_env_file(primary, strict=True).get("AGENT_DISPATCH_SUPERVISE_MODE", "").strip().lower() != "serve":
+            return
         plan = supervisor_plan(root)
         if (
             not isinstance(plan, SupervisorStartupPlan) or plan.profile is None
@@ -649,7 +669,7 @@ def _profile_current(binding: Mapping[str, Any] | None) -> bool:
 
 
 def _cancel_owned_candidate(child: Any, root: Path) -> bool:
-    from agent_procutil.daemon_instances import cleanup_instance, inspect_instances
+    from agent_procutil.daemon_instances import cleanup_instance, inspect_instance
     from agent_procutil._daemon_instance_identity import identity_state, stop_identity
 
     receipt = getattr(child, "instance_receipt", None)
@@ -662,8 +682,7 @@ def _cancel_owned_candidate(child: Any, root: Path) -> bool:
         return bool(child.poll() is not None)
     if result.status != "live":
         return False
-    row = next((item for item in inspect_instances(receipt.registry_root)
-                if item.get("instance_id") == receipt.instance_id), None)
+    row = inspect_instance(receipt.instance_id, receipt.registry_root)
     if (
         row is None or row.get("state") != "running"
         or type(getattr(child, "pid", None)) is not int or child.pid <= 0
@@ -691,7 +710,7 @@ def _cancel_owned_candidate(child: Any, root: Path) -> bool:
 
 
 def _settled_launch_error(state: dict[str, Any]) -> bool:
-    from agent_procutil.daemon_instances import cleanup_instance, inspect_instances
+    from agent_procutil.daemon_instances import cleanup_instance, inspect_instance
     from agent_procutil._daemon_instance_identity import identity_state
 
     error = state.get("spawn_error")
@@ -699,8 +718,7 @@ def _settled_launch_error(state: dict[str, Any]) -> bool:
     if receipt is None or not getattr(receipt, "registry_root", None) or not getattr(receipt, "instance_id", None):
         return False
     try:
-        row = next((item for item in inspect_instances(receipt.registry_root)
-                    if item.get("instance_id") == receipt.instance_id), None)
+        row = inspect_instance(receipt.instance_id, receipt.registry_root)
         if row is None:
             identity = state.get("spawn_binding")
             if identity is None or identity_state(*identity) != "dead":
@@ -778,10 +796,7 @@ def _retarget_handoff(daemon: Any, state: dict[str, Any]) -> bool:
     if not _settle_handoff_candidate(daemon, state):
         return False
     if _restore_admission(daemon, state):
-        if state.pop("withdrawing_published", False):
-            from .supervisor_status_io import publish_handoff_phase
-
-            publish_handoff_phase(daemon, None)
+        clear_profiled_withdrawing_phase(daemon, state)
         daemon._source_handoff = None
     return False
 
@@ -791,10 +806,7 @@ def _pause_handoff(daemon: Any) -> bool:
     if state is not None:
         settled = _settle_handoff_candidate(daemon, state)
         if _restore_admission(daemon, state):
-            if state.pop("withdrawing_published", False):
-                from .supervisor_status_io import publish_handoff_phase
-
-                publish_handoff_phase(daemon, None)
+            clear_profiled_withdrawing_phase(daemon, state)
             if settled:
                 daemon._source_handoff = None
             else:
@@ -844,6 +856,7 @@ def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -
             and any(not future.done() for future in tracked_work(daemon))
             and now - float(state.get("last_prepared_check", float("-inf"))) < float(daemon.poll_interval)
         ):
+            queue_profiled_withdrawing_phase(daemon, state)
             return False
         ready = read_prepared(
             root, version, scope, authority=_authority(daemon),
@@ -868,19 +881,14 @@ def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -
             try:
                 from .config import load_config
                 from .install_paths import (
-                    SUPERVISOR_PROFILE_SOURCE_ENV,
-                    _get_env_key,
-                    successor_supervisor_environment,
+                    SUPERVISOR_PROFILE_SOURCE_ENV, _get_env_key, successor_supervisor_environment,
                 )
                 from .registrar_discovery import _parse_env_file
                 from .source_start import config_identity
 
                 master_profile = getattr(daemon, "_master_profile", None)
                 binding_env = master_profile.environment() if master_profile is not None else None
-                profile_values = (
-                    getattr(master_profile, "next_profile_values", None)
-                    if master_profile is not None else None
-                )
+                profile_values = getattr(master_profile, "next_profile_values", None) if master_profile is not None else None
                 profile_name = master_profile.path.name if master_profile is not None else "supervisor.env"
                 if master_profile is None:
                     source_name = _get_env_key(os.environ, SUPERVISOR_PROFILE_SOURCE_ENV)
@@ -890,11 +898,8 @@ def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -
                         if profile_path.is_file():
                             profile_values = dict(_parse_env_file(profile_path, strict=True))
                 child_env = successor_supervisor_environment(
-                    root,
-                    load_config_fn=load_config,
-                    config_identity_fn=config_identity,
-                    profile_values=profile_values,
-                    profile_name=profile_name,
+                    root, load_config_fn=load_config, config_identity_fn=config_identity,
+                    profile_values=profile_values, profile_name=profile_name,
                 )
                 child = spawn_candidate(
                     target, list(daemon._self_update_argv), root=root, version=version,
@@ -937,14 +942,16 @@ def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -
     if daemon._managed_uncertain:
         return False
     state["phase"] = "withdrawing"
-    pending_before_publish = any(not future.done() for future in tracked_work(daemon))
-    if not state.get("withdrawing_published"):
-        from .supervisor_status_io import publish_handoff_phase
-
-        publish_handoff_phase(daemon, "withdrawing")
-        state["withdrawing_published"] = True
-    if pending_before_publish:
+    if any(not future.done() for future in tracked_work(daemon)):
+        queue_profiled_withdrawing_phase(daemon, state)
         return False
+    if not settle_profiled_withdrawing_phase(daemon, state, timeout=_SHUTDOWN_GRACE_SECONDS):
+        return False
+    if action_inhibited("supervisor-self-update", root=root, automatic=True, logger=log):
+        return _pause_handoff(daemon)
+    if read_current_version(root) != version or not _profile_current(expected["profile_binding"]):
+        state["retargeting"] = True
+        return _retarget_handoff(daemon, state)
     pools = state.setdefault("pools", set())
     pools.update(owned_pools(daemon))
     if not daemon.shutdown() or daemon._units or daemon._managed_uncertain:
@@ -963,9 +970,7 @@ def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -
             return _retarget_handoff(daemon, state)
     except (OSError, RuntimeError, ValueError):
         return False
-    if confirmed is None:
-        return False
-    if read_current_version(root) != version:
+    if confirmed is None or read_current_version(root) != version:
         return False
     if action_inhibited("supervisor-self-update", root=root, automatic=True, logger=log):
         return _pause_handoff(daemon)
@@ -974,11 +979,6 @@ def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -
         return _pause_handoff(daemon)
     daemon.release_singleton()
     return True
-
-
-from .supervisor_status_io import (  # noqa: E402
-    unconfirmed_readiness_detail as unconfirmed_readiness_detail,
-)
 
 
 def entry(args: Any) -> int:
