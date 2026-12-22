@@ -4933,6 +4933,8 @@ def test_cell_installers_preserve_reserved_coordinator_exit(
     shell: str,
     exit_code: int,
 ) -> None:
+    from test_install_engine_adoption import stage_index_installer
+
     if shell == "bash":
         if os.name == "nt":
             pytest.skip("POSIX installer wrapper test")
@@ -4961,6 +4963,7 @@ def test_cell_installers_preserve_reserved_coordinator_exit(
             ') > "%CAPTURE%"\r\n'
             f"exit /b {exit_code}\r\n",
             encoding="utf-8",
+            newline="\n",
         )
     else:
         fake_python = fake_bin / "python"
@@ -4992,24 +4995,24 @@ def test_cell_installers_preserve_reserved_coordinator_exit(
         "PYTHONHOME": str(tmp_path / "malicious-pythonhome"),
     }
     context = tmp_path / "install.json"
-    coordinator = SCRIPT
+    payload = stage_index_installer(
+        tmp_path / "repository/plugins/agent-index", materialized=False,
+    )
+    scripts = payload / "scripts"
+    shutil.copy2(PLUGIN / "pyproject.toml", payload / "pyproject.toml")
+    shutil.copytree(PLUGIN / "scripts/installation-context", scripts / "installation-context")
+    coordinator = scripts / "cell-runtime.py"
+    shutil.copy2(SCRIPT, coordinator)
+    engine = payload.parents[1] / "libs/installer-engine"
     if shell == "bash":
-        from test_install_engine_adoption import stage_index_installer
-
-        payload = stage_index_installer(
-            tmp_path / "repository/plugins/agent-index", materialized=False,
-        )
-        shutil.copy2(PLUGIN / "pyproject.toml", payload / "pyproject.toml")
-        coordinator = payload / "scripts/cell-runtime.py"
-        shutil.copy2(SCRIPT, coordinator)
-        provider = payload.parents[1] / "libs/installer-engine/bootstrap-uv.sh"
+        provider = engine / "bootstrap-uv.sh"
         provider.write_text(
             f"resolve_uv_bootstrap_python() {{ printf '%s\\n' '{fake_python}'; }}\n",
             encoding="utf-8",
         )
         command = [
             executable,
-            str(payload / "scripts/install.sh"),
+            str(scripts / "install.sh"),
             "cell-recover",
             "--context",
             str(context),
@@ -5017,13 +5020,21 @@ def test_cell_installers_preserve_reserved_coordinator_exit(
             "example--1234",
         ]
     else:
+        quoted_python = str(fake_python).replace("'", "''")
+        with (scripts / "versioned_runtime_native.ps1").open("a", encoding="utf-8") as native_file:
+            native_file.write(
+                "\nfunction Resolve-NativeBootstrapPython {\n"
+                "    param($MinimumMinor, $Action, $Root, $BootstrapDirectory, $UvPath, $InvokeCaptured)\n"
+                f"    return '{quoted_python}'\n"
+                "}\n"
+            )
         command = [
             executable,
             "-NoProfile",
             "-ExecutionPolicy",
             "Bypass",
             "-File",
-            str(PLUGIN / "scripts" / "install.ps1"),
+            str(scripts / "install.ps1"),
             "-Action",
             "cell-recover",
             "-Context",
@@ -5052,6 +5063,7 @@ def test_cell_installers_preserve_reserved_coordinator_exit(
     coordinator_cwd = Path(lines[0]).resolve()
     assert coordinator_cwd == profile.resolve()
     assert coordinator_cwd != PLUGIN.resolve()
+    assert coordinator_cwd != payload.resolve()
     assert coordinator_cwd != untrusted_cwd.resolve()
     assert lines[1:3] == ["unset", "unset"]
     assert str(coordinator) in lines[3]
