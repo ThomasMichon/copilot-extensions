@@ -2,13 +2,12 @@ from __future__ import annotations
 
 import os
 import time
-from collections import deque
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from pathlib import Path
-from threading import Event, Lock
+from threading import Event
 from types import SimpleNamespace
-from typing import Any, Literal
+from typing import Any
 
 import pytest
 
@@ -17,57 +16,21 @@ from agent_dispatch.supervisor_reconcile import BoundedReconciliation
 
 
 class StatusPublisher(BoundedReconciliation):
-    _progress_executor: ThreadPoolExecutor | None
-    _progress_future: Future[None] | None
-    _progress_worker_active: bool
-    _cycle_status_executor: ThreadPoolExecutor | None
-    _cycle_status_future: Future[None] | None
-    _cycle_status_worker_active: bool
-    _runtime_status_latest: tuple[Any, Callable[[Any], None], int] | None
-    _progress_latest: dict[str, Any] | None
-    _progress_cache: dict[str, Any] | None
-    _status_callback: Any
-    _status_latest: Any
-    _status_start_latest: Any
-    _cycle_status_events: deque[
-        tuple[int, Literal["start", "failure"], Callable[[int], None]]
-    ]
+    machine: str | None
+    env: str
     _cycle_count: int
-    _cycle_start_latest: tuple[int, float] | None
-    _first_cycle_failed: bool
-    _first_cycle_completed: bool
     _probe_inflight: set[Future[Any]]
     _companion_controller: Any
-    _progress_callback: Callable[[dict[str, Any]], None] | None
-    _phase_name: str
-    _progress_warning_after: dict[str, float]
     clock: Callable[[], float]
 
     def __init__(self) -> None:
-        self._progress_lock = Lock()
-        self._progress_executor: ThreadPoolExecutor | None = None
-        self._progress_future: Future[None] | None = None
-        self._progress_worker_active = False
-        self._cycle_status_executor: ThreadPoolExecutor | None = None
-        self._cycle_status_future: Future[None] | None = None
-        self._cycle_status_worker_active = False
-        self._progress_latest: dict[str, Any] | None = None
-        self._progress_cache: dict[str, Any] | None = None
-        self._status_callback = None
-        self._status_latest = None
-        self._runtime_status_latest = None
-        self._status_start_latest = None
-        self._cycle_status_events = deque(maxlen=2)
+        self.machine = "fixture"
+        self.env = "default"
         self._cycle_count = 0
-        self._cycle_start_latest = None
-        self._first_cycle_failed = False
-        self._first_cycle_completed = False
-        self._probe_inflight: set[Future[Any]] = set()
+        self._probe_inflight = set()
         self._companion_controller = None
-        self._progress_callback = None
-        self._phase_name = "idle"
-        self._progress_warning_after: dict[str, float] = {}
-        self.clock: Callable[[], float] = time.time
+        self.clock = time.time
+        self._init_bounded_reconciliation()
 
     def shutdown_workers(self) -> None:
         for executor in (self._progress_executor, self._cycle_status_executor):
