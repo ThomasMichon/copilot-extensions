@@ -27,8 +27,8 @@ _ACTIONS_RUN_URL = re.compile(r"/actions/runs/([1-9][0-9]*)(?:/job/[1-9][0-9]*)?
 _LINEAGE_MAX_REPOS = 64
 _LINEAGE_MAX_ENTRIES = 512
 _LINEAGE_BACKOFF_SECONDS = 60.0
-_WorkflowIdentity = tuple[int, str]
-_LineageKey = tuple[str, int] | tuple[str, int, str]
+_WorkflowIdentity = tuple[int, str, str]
+_LineageKey = tuple[str, int] | tuple[str, int, str, str]
 _WORKFLOW_RUN_CACHE: dict[tuple[str, str], dict[int, _WorkflowIdentity]] = {}
 _WORKFLOW_SUITE_CACHE: dict[tuple[str, str], dict[int, _WorkflowIdentity]] = {}
 _WORKFLOW_BACKOFF: dict[tuple[str, str, str], float] = {}
@@ -135,7 +135,7 @@ def _run_lineage(
         wf = wf_from_run if wf_from_run is not None else wf_from_suite
         if wf is None:
             return None
-        return ("workflow", wf[0], wf[1])
+        return ("workflow", wf[0], wf[1], wf[2])
     return ("suite", suite_id) if suite_id is not None else None
 
 
@@ -256,17 +256,21 @@ def _read_workflow_lineage(
             suite_id = item.get("check_suite_id")
             raw_event = item.get("event")
             event = raw_event.strip().lower() if isinstance(raw_event, str) else ""
+            raw_branch = item.get("head_branch")
+            branch = raw_branch.strip() if isinstance(raw_branch, str) else ""
             if (
                 type(run_id) is not int or run_id <= 0
                 or type(wf_id) is not int or wf_id <= 0
                 or not event
+                or not branch
+                or any(not ch.isprintable() or ch.isspace() for ch in branch)
             ):
                 _record_backoff(backoff_key, now)
                 return cached_runs, cached_suites
             if run_id in seen_runs:
                 continue
             seen_runs.add(run_id)
-            identity = (wf_id, event)
+            identity = (wf_id, event, branch)
             workflow_by_run[run_id] = identity
             if type(suite_id) is int and suite_id > 0:
                 prev = workflow_by_suite.get(suite_id)

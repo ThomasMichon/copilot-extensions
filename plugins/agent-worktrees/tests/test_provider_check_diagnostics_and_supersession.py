@@ -88,17 +88,38 @@ def test_gitea_only_exposes_safe_links(target: str, expected: str) -> None:
 
 
 @pytest.mark.parametrize(("statuses", "expected"), [
-    ([_status("success"), _status("failure", "build")], "success"),
+    ([_status("success")], "success"),
     ([_status("pending")], "pending"),
     ([_status("warning")], "pending"),
     ([], "none"),
 ])
-def test_gitea_uses_latest_context_and_handles_empty_pending_aggregate(
+def test_gitea_handles_success_pending_and_empty_pending_aggregate(
     statuses: list[dict[str, object]], expected: str,
 ) -> None:
     aggregate = "pending" if not statuses else "success"
     report = combined_status_report({"state": aggregate, "statuses": statuses})
     assert report == ChecksReport(state=expected, complete=True)
+
+
+def test_gitea_preserves_independent_statuses_with_duplicate_display_names() -> None:
+    """Gitea's combined-status endpoint can return independent workflows sharing
+    a display context name; never drop a failing status by deduplicating names."""
+    report = combined_status_report({
+        "state": "failure",
+        "total_count": 3,
+        "statuses": [
+            _status("success", "Build", url="/owner/project/actions/runs/1"),
+            _status("failure", "Build", url="/owner/project/actions/runs/2"),
+            _status("failure", "Lint", url="/owner/project/actions/runs/3"),
+        ],
+    }, api_base=f"{GITEA}/api/v1")
+    assert report.complete is True
+    assert report.state == "failure"
+    assert report.omitted == 0
+    assert [(f.name, f.url) for f in report.failures] == [
+        ("Build", f"{GITEA}/owner/project/actions/runs/2"),
+        ("Lint", f"{GITEA}/owner/project/actions/runs/3"),
+    ]
 
 
 @pytest.mark.parametrize(("data", "expected"), [
@@ -390,6 +411,8 @@ def test_github_three_run_overlap_refuses_supersession() -> None:
     "same-workflow",
     "independent-workflows",
     "different-event",
+    "different-branch",
+    "missing-branch",
     "workflow-lookup-unavailable",
 ])
 def test_github_actions_requires_stable_workflow_lineage(case: str) -> None:
@@ -425,11 +448,16 @@ def test_github_actions_requires_stable_workflow_lineage(case: str) -> None:
             return subprocess.CompletedProcess(args, 1, "", "unavailable")
         wf_new = 888 if case == "independent-workflows" else 777
         event_new = "push" if case == "different-event" else "pull_request_target"
+        branch_new: object = (
+            "pr/other" if case == "different-branch"
+            else "" if case == "missing-branch"
+            else "pr/update"
+        )
         payload = {
             "total_count": 2,
             "workflow_runs": [
-                {"id": 44100, "workflow_id": 777, "event": "pull_request_target", "check_suite_id": 1001, "head_sha": HEAD},
-                {"id": 44200, "workflow_id": wf_new, "event": event_new, "check_suite_id": 1002, "head_sha": HEAD},
+                {"id": 44100, "workflow_id": 777, "event": "pull_request_target", "head_branch": "pr/update", "check_suite_id": 1001, "head_sha": HEAD},
+                {"id": 44200, "workflow_id": wf_new, "event": event_new, "head_branch": branch_new, "check_suite_id": 1002, "head_sha": HEAD},
             ],
         }
         return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
@@ -485,8 +513,8 @@ def test_github_actions_same_name_matrix_jobs_are_not_retries(mode: str) -> None
         payload = {
             "total_count": 2,
             "workflow_runs": [
-                {"id": 44100, "workflow_id": 777, "event": "pull_request", "check_suite_id": 1001, "head_sha": HEAD},
-                {"id": 44200, "workflow_id": 777, "event": "pull_request", "check_suite_id": 1002, "head_sha": HEAD},
+                {"id": 44100, "workflow_id": 777, "event": "pull_request", "head_branch": "pr/update", "check_suite_id": 1001, "head_sha": HEAD},
+                {"id": 44200, "workflow_id": 777, "event": "pull_request", "head_branch": "pr/update", "check_suite_id": 1002, "head_sha": HEAD},
             ],
         }
         return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
@@ -533,8 +561,8 @@ def test_github_actions_lineage_caches_and_backs_off_repeated_polls() -> None:
         return subprocess.CompletedProcess(args, 0, json.dumps({
             "total_count": 2,
             "workflow_runs": [
-                {"id": 44100, "workflow_id": 777, "event": "pull_request", "check_suite_id": 1001, "head_sha": HEAD},
-                {"id": 44200, "workflow_id": 777, "event": "pull_request", "check_suite_id": 1002, "head_sha": HEAD},
+                {"id": 44100, "workflow_id": 777, "event": "pull_request", "head_branch": "pr/update", "check_suite_id": 1001, "head_sha": HEAD},
+                {"id": 44200, "workflow_id": 777, "event": "pull_request", "head_branch": "pr/update", "check_suite_id": 1002, "head_sha": HEAD},
             ],
         }), "")
 
@@ -701,7 +729,7 @@ def test_github_partial_http_200_workflow_listing_arms_backoff() -> None:
         return subprocess.CompletedProcess(args, 0, json.dumps({
             "total_count": 1,
             "workflow_runs": [
-                {"id": 44100, "workflow_id": 777, "event": "pull_request", "check_suite_id": 1001, "head_sha": HEAD},
+                {"id": 44100, "workflow_id": 777, "event": "pull_request", "head_branch": "pr/update", "check_suite_id": 1001, "head_sha": HEAD},
             ],
         }), "")
 

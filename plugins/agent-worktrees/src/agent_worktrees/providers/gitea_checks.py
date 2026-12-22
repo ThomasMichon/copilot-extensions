@@ -95,7 +95,6 @@ def combined_status_report(
     pending = raw in _PENDING
     failures: list[CheckFailure] = []
     count = 0
-    seen: set[str] = set()
     for status in statuses:
         if not isinstance(status, dict):
             complete = False
@@ -112,11 +111,6 @@ def combined_status_report(
         valid = state in (*_FAILED, *_PENDING, "success")
         complete = complete and valid
         context = status.get("context")
-        if isinstance(context, str) and context:
-            key = context.casefold()
-            if key in seen:
-                continue
-            seen.add(key)
         pending = pending or state in _PENDING
         if state in _FAILED:
             count += 1
