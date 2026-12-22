@@ -33,12 +33,16 @@ import os
 import platform
 import tempfile
 import time
+from threading import Lock
 from typing import Any, cast
 from pathlib import Path
 
 # Bumped only on a breaking change to the on-disk shape; readers tolerate an
 # absent/unknown version (treat as legacy best-effort) so a rollout is safe.
 LOCK_SCHEMA = 1
+_EXIT_WARNING_LIMIT = 256
+_EXIT_WARNED_OWNERS: dict[tuple[int, str], None] = {}
+_EXIT_WARNED_LOCK = Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -430,15 +434,25 @@ def lock_is_running(data: dict[str, Any] | None) -> bool:
         return True
     from zdd.process_exit import observe_original_exit
 
+    owner = data["pid"], str(birth)
     try:
-        return not observe_original_exit(data["pid"], birth)
+        exited = observe_original_exit(data["pid"], birth)
     except NotImplementedError:
         return True
     except (OSError, ValueError) as exc:
+        with _EXIT_WARNED_LOCK:
+            if owner in _EXIT_WARNED_OWNERS:
+                return True
+            if len(_EXIT_WARNED_OWNERS) >= _EXIT_WARNING_LIMIT:
+                del _EXIT_WARNED_OWNERS[next(iter(_EXIT_WARNED_OWNERS))]
+            _EXIT_WARNED_OWNERS[owner] = None
         logging.getLogger(__name__).warning(
             "Owner exit evidence unavailable; retaining liveness protection: %s", exc,
         )
         return True
+    with _EXIT_WARNED_LOCK:
+        _EXIT_WARNED_OWNERS.pop(owner, None)
+    return not exited
 
 
 def remove_lock(path: Path | str) -> None:
