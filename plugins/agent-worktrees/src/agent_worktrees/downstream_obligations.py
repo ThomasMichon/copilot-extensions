@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
-from typing import TypedDict
+from typing import Any, TypedDict
 
 from . import config, tracking
 from .claims_transitive_cli import _is_safe_path_component
@@ -42,11 +42,13 @@ class _Evidence:
         state = info.state if info is not None else record.git_state
         if state == WorktreeState.DIRTY or (info is not None and info.dirty > 0):
             self.dirty = True
-        source_unmerged = state in (WorktreeState.WIP, WorktreeState.ACTIVE)
-        if source_unmerged or (info is not None and info.ahead > 0):
+        if state in (WorktreeState.WIP, WorktreeState.ACTIVE):
             self.unmerged = True
-        if not source_unmerged and state not in (
-            WorktreeState.DIRTY, WorktreeState.COMPLETED, WorktreeState.UNUSED, WorktreeState.CONVO,
+        elif state == WorktreeState.DIRTY:
+            if info is not None and info.ahead > 0:
+                self.unmerged = True
+        elif state not in (
+            WorktreeState.COMPLETED, WorktreeState.UNUSED, WorktreeState.CONVO,
         ):
             self.unknown = True
 
@@ -176,3 +178,85 @@ def project(
         return observation.project(record, state)
     with cached_load_config_scope():
         return Observation().project(record, state)
+
+
+def changed_git_claim_ancestors(
+    project: str,
+    dirty_state_map: Mapping[str, WorktreeStateInfo],
+    previous_state_map: Mapping[str, WorktreeStateInfo],
+    records_by_id: Mapping[str, tracking.WorktreeRecord],
+    claim_parents: Mapping[str, set[str]],
+    *,
+    excluded_ids: set[str] | frozenset[str],
+) -> set[str]:
+    """Return transitive in-project claim ancestors whose descendant Git state changed."""
+    changed = [
+        wid for wid, info in dirty_state_map.items()
+        if previous_state_map.get(wid) != info
+    ]
+    if not changed:
+        return set()
+    parents_by_child: dict[str, set[str]] = {
+        child: set(owners) for child, owners in claim_parents.items()
+    }
+    for wid, record in records_by_id.items():
+        if wid in excluded_ids:
+            continue
+        local_machine = record.execution_machine or ""
+        for claim in record.resources:
+            if claim.kind != "worktree" or not claim.is_unsettled:
+                continue
+            ref = tracking.parse_claim_ref(claim.ref)
+            if (
+                ref is not None and ref.worktree_id
+                and (not ref.project or ref.project == project)
+                and (not ref.machine or not local_machine or ref.machine == local_machine)
+            ):
+                parents_by_child.setdefault(ref.worktree_id, set()).add(wid)
+    ancestors: set[str] = set()
+    queue = list(changed)
+    seen = set(changed)
+    while queue:
+        child_id = queue.pop()
+        for owner_id in parents_by_child.get(child_id, ()):
+            if owner_id in seen or owner_id not in records_by_id:
+                continue
+            seen.add(owner_id)
+            if owner_id not in excluded_ids:
+                ancestors.add(owner_id)
+            queue.append(owner_id)
+    return ancestors
+
+
+def expand_git_change_ancestors(
+    project: str,
+    dirty_ids: set[str],
+    dirty_records: list[tracking.WorktreeRecord],
+    dirty_state_map: dict[str, WorktreeStateInfo],
+    dirty_session_ctx: Any,
+    snapshot: Any,
+    records_by_id: Mapping[str, tracking.WorktreeRecord],
+    removed_ids: set[str] | frozenset[str],
+    scan_sessions: Any,
+    classify_live: Any,
+) -> tuple[frozenset[str], list[tracking.WorktreeRecord], Any]:
+    """Add transitive claim ancestors whose descendant Git state changed, reusing cached states."""
+    previous_state_map: Mapping[str, WorktreeStateInfo] = snapshot.state_map
+    excluded = frozenset(dirty_ids) | removed_ids
+    ancestors = changed_git_claim_ancestors(
+        project, dirty_state_map, previous_state_map, records_by_id,
+        snapshot.claim_parents, excluded_ids=excluded,
+    )
+    if not ancestors:
+        return frozenset(dirty_ids), dirty_records, dirty_session_ctx
+    dirty_ids |= ancestors
+    frozen = frozenset(dirty_ids)
+    updated_records = [records_by_id[wid] for wid in sorted(dirty_ids)]
+    missing = [records_by_id[wid] for wid in sorted(ancestors) if wid not in previous_state_map]
+    for wid in ancestors:
+        if wid in previous_state_map:
+            dirty_state_map[wid] = previous_state_map[wid]
+    updated_ctx = scan_sessions(updated_records)
+    if missing:
+        dirty_state_map.update(classify_live(missing, updated_ctx))
+    return frozen, updated_records, updated_ctx

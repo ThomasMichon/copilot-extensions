@@ -270,3 +270,122 @@ def test_audit_compares_downstream_separately_and_accepts_old_bundles() -> None:
     assert [entry.check for entry in diffs] == ["downstream_obligations_accuracy"]
     assert worktree_status_audit._diff_downstream({}, bundle(True)) == []
     assert worktree_status_audit._diff_downstream(bundle(False), bundle(True, confirmed=False)) == []
+
+
+@pytest.mark.parametrize(
+    "state",
+    [git_ops.WorktreeState.COMPLETED, git_ops.WorktreeState.UNUSED, git_ops.WorktreeState.CONVO],
+)
+def test_completed_unused_and_convo_with_ahead_do_not_falsely_qualify_wip(
+    publish: _Publish, state: git_ops.WorktreeState,
+) -> None:
+    root = _record("root", claims=[_edge("child")])
+    child = _record("child", state=state.value)
+    publish(root, child)
+    live = downstream.Observation(
+        [root, child], {"child": git_ops.WorktreeStateInfo(state, ahead=2)},
+    )
+    from_live = downstream.project(root, git_ops.WorktreeState.COMPLETED, observation=live)
+    from_yaml = downstream.project(root, git_ops.WorktreeState.COMPLETED)
+    assert from_live == from_yaml
+    assert from_live is not None
+    assert from_live["dirty"] is False
+    assert from_live["unmerged"] is False
+    assert from_live["label"] is None
+
+
+def test_incremental_publish_refreshes_transitive_claim_ancestors_on_git_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import worktrees_producer as producer
+    from agent_worktrees.worktrees_runtime import WorktreesRuntime
+
+    project = "demo"
+    track_dir = tmp_path / "projects" / project / "worktrees"
+    track_dir.mkdir(parents=True)
+    wt_root = tmp_path / "checkouts"
+    wt_root.mkdir()
+    anchor = tmp_path / "anchor"
+    anchor.mkdir()
+    session_dir = tmp_path / "session-state"
+    session_dir.mkdir()
+    repo_cfg = SimpleNamespace(anchor=str(anchor), default_branch="main", remote="origin")
+    fake_cfg = SimpleNamespace(default_repo=repo_cfg, repo_name=project, machine="m", platform="linux")
+    monkeypatch.setattr(config, "project_name", lambda: project)
+    monkeypatch.setattr(config, "project_dir", lambda name=None: tmp_path / "projects" / (name or project))
+    monkeypatch.setattr(config, "tracking_dir", lambda name=None: tmp_path / "projects" / (name or project) / "worktrees")
+    monkeypatch.setattr(config, "load_config", lambda *a, **kw: fake_cfg)
+    monkeypatch.setattr(config, "detect_platform", lambda: "linux")
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: session_dir)
+    monkeypatch.setattr(
+        sessions, "mux_status_for_display",
+        lambda ids: {wid: sessions.MuxInfo(exists=False, clients=0) for wid in ids},
+    )
+
+    def make_rec(wid: str, claims: list[tracking.ResourceClaim]) -> tracking.WorktreeRecord:
+        wt_path = wt_root / wid
+        wt_path.mkdir(parents=True, exist_ok=True)
+        (wt_path / ".git").write_text("gitdir: /tmp/fake\n", encoding="utf-8")
+        rec = tracking.WorktreeRecord(
+            worktree_id=wid, branch=f"worktree/{wid}", worktree_path=str(wt_path),
+            repo=project, machine="m", platform="linux", status="active",
+            started_at="2026-12-10T00:00:00+00:00", last_resumed_at="",
+            resume_count=0, completed_at=None, title=f"Title {wid}",
+            creation_nonce=f"nonce-{wid}", resources=claims, git_state="completed",
+        )
+        yaml_path = track_dir / f"{wid}.yaml"
+        tracking.save_record(rec, yaml_path)
+        return tracking.load_record(yaml_path)
+
+    child = make_rec("child", [])
+    machine = child.execution_machine
+    parent = make_rec("parent", [tracking.ResourceClaim(kind="worktree", ref=f"{machine}/demo/child", state="active")])
+    grandparent = make_rec("gp", [tracking.ResourceClaim(kind="worktree", ref=f"{machine}/demo/parent", state="active")])
+    assert grandparent.worktree_id == "gp" and parent.worktree_id == "parent"
+
+    current_states: dict[str, git_ops.WorktreeStateInfo] = {
+        "gp": git_ops.WorktreeStateInfo(git_ops.WorktreeState.COMPLETED),
+        "parent": git_ops.WorktreeStateInfo(git_ops.WorktreeState.COMPLETED),
+        "child": git_ops.WorktreeStateInfo(git_ops.WorktreeState.COMPLETED),
+    }
+    classified: list[str] = []
+
+    def spy_classify(
+        recs: list[tracking.WorktreeRecord], *a: Any, **kw: Any,
+    ) -> dict[str, git_ops.WorktreeStateInfo]:
+        classified.extend(r.worktree_id for r in recs)
+        return {r.worktree_id: current_states[r.worktree_id] for r in recs}
+
+    monkeypatch.setattr(cli, "_classify_records_live", spy_classify)
+    runtime = WorktreesRuntime(tmp_path / "projection.db")
+    runtime.activate()
+    try:
+        assert producer.publish_active_project(runtime, allow_incremental=False) == 3
+        rows = {row["id"]: row for row in runtime.store.read(project, contract_version=2)["worktrees"]}
+        assert derive._state(rows["parent"]) == "MERGED"
+        assert derive._state(rows["gp"]) == "MERGED"
+
+        # Step 1: only child becomes DIRTY; transitive ancestors update without reclassification.
+        classified.clear()
+        current_states["child"] = git_ops.WorktreeStateInfo(git_ops.WorktreeState.DIRTY, dirty=2)
+        runtime.note_changed(child.worktree_path)
+        assert runtime.take_changed_projects(lambda p: project if p == child.worktree_path else None) == {project}
+        assert producer.publish_active_project(runtime, allow_incremental=True) == 3
+        assert classified == ["child"]
+        rows = {row["id"]: row for row in runtime.store.read(project, contract_version=2)["worktrees"]}
+        assert derive._state(rows["parent"]) == "DIRTY*"
+        assert derive._state(rows["gp"]) == "DIRTY*"
+        assert rows["gp"]["state"] == "completed"
+
+        # Step 2: only child becomes clean/COMPLETED again; ancestors clear back to MERGED.
+        classified.clear()
+        current_states["child"] = git_ops.WorktreeStateInfo(git_ops.WorktreeState.COMPLETED)
+        runtime.note_changed(child.worktree_path)
+        assert runtime.take_changed_projects(lambda p: project if p == child.worktree_path else None) == {project}
+        assert producer.publish_active_project(runtime, allow_incremental=True) == 3
+        assert classified == ["child"]
+        rows = {row["id"]: row for row in runtime.store.read(project, contract_version=2)["worktrees"]}
+        assert derive._state(rows["parent"]) == "MERGED"
+        assert derive._state(rows["gp"]) == "MERGED"
+    finally:
+        runtime.shutdown()

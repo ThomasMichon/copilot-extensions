@@ -72,6 +72,7 @@ def populate_claims(
     from . import claim_kinds_registry, claims_rank, claims_transitive_cli
 
     resources = claims_rank.claims_with_pr_backfill(record.resources, active_pr)
+    unresolved_count = 0
     if any(claim.kind == "worktree" and claim.is_unsettled for claim in record.resources):
         if record.execution_machine:
             found, unresolved = claims_transitive_cli.transitive_obligations(
@@ -81,7 +82,7 @@ def populate_claims(
             unresolved_count = len(unresolved)
         else:
             found = []
-            unresolved_count = 1  # Root machine identity unavailable.
+            unresolved_count = 1
         refs = claims_rank.live_pr_claim_identities(resources)
         inherited = []
         for claim in found:
@@ -127,7 +128,7 @@ def populate_claims(
             raise
         entries = []
     add_claims(row, record, entries, current_only=current_only)
-    if current_only and unresolved:
+    if current_only and unresolved_count:
         row["claims_links_complete"] = False
 
 
