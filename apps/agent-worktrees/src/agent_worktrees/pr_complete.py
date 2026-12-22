@@ -37,168 +37,26 @@ from collections.abc import Callable
 
 from pathlib import Path
 import subprocess
-import tempfile
 import uuid
 
-from agent_procutil import no_window_kwargs
-
-from . import git_ops, pr_ops, tracking
+from . import git_ops, tracking
 from .config import Config
+from .pr_merged_boundary import (
+    _is_exact_squash_result as _is_exact_squash_result,
+    _rev_count_checked as _rev_count_checked,
+    _verified_merged_pr_head,
+)
 
-
-def _is_exact_squash_result(
-    effective_base: str, pr_head: str, candidate: str, *, cwd: str
-) -> bool:
-    """Return whether ``candidate`` is the exact squash result for ``pr_head``."""
-    parent = git_ops.git(
-        "rev-parse", f"{candidate}^", cwd=cwd, check=False,
-    )
-    if parent.returncode != 0 or not parent.stdout.strip():
-        return False
-
-    env = git_ops.repository_identity_env()
-    try:
-        patch = subprocess.run(
-            [
-                "git", "diff", "--binary", "--full-index",
-                effective_base, pr_head,
-            ],
-            cwd=cwd, env=env, capture_output=True, timeout=30, **no_window_kwargs(),
-        )
-        if patch.returncode != 0 or not patch.stdout:
-            return False
-        with tempfile.TemporaryDirectory(prefix="aw-pr-complete-") as tmp:
-            env["GIT_INDEX_FILE"] = str(Path(tmp) / "index")
-            read = subprocess.run(
-                ["git", "read-tree", parent.stdout.strip()],
-                cwd=cwd, env=env, capture_output=True, text=True,
-                encoding="utf-8", errors="replace", timeout=30, **no_window_kwargs(),
-            )
-            if read.returncode != 0:
-                return False
-            apply = subprocess.run(
-                [
-                    "git", "apply", "--cached", "--3way",
-                    "--whitespace=nowarn",
-                ],
-                cwd=cwd, env=env, input=patch.stdout, capture_output=True,
-                timeout=30, **no_window_kwargs(),
-            )
-            if apply.returncode != 0:
-                return False
-            written = subprocess.run(
-                ["git", "write-tree"],
-                cwd=cwd, env=env, capture_output=True, text=True,
-                encoding="utf-8", errors="replace", timeout=30, **no_window_kwargs(),
-            )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    if written.returncode != 0:
-        return False
-    merged_tree = written.stdout.strip()
-    candidate_tree = git_ops.git(
-        "rev-parse", f"{candidate}^{{tree}}", cwd=cwd, check=False,
-    )
-    return (
-        bool(merged_tree)
-        and candidate_tree.returncode == 0
-        and merged_tree == candidate_tree.stdout.strip()
-    )
-
-
-def _rev_count_checked(revspec: str, *, cwd: str) -> int | None:
-    """Return a revision count, or ``None`` when Git cannot resolve it."""
-    result = git_ops.git(
-        "rev-list", "--count", revspec, cwd=cwd, check=False,
-    )
-    if result.returncode != 0:
-        return None
-    try:
-        return int(result.stdout.strip())
-    except ValueError:
-        return None
+_Result = dict[str, str | int | bool]
 
 
 def _merged_pr_head(
-    worktree_id: str, branch: str, upstream: str, *, cwd: str
+    worktree_id: str, branch: str, upstream: str, *, cwd: str,
 ) -> tuple[str, int] | None:
-    """Return a verified merged PR head and its distance from ``branch``.
-
-    A recorded PR boundary lets reconciliation exclude the PR's original
-    commits and replay only later local work. The boundary is trusted only when
-    its context-free aggregate patch-id shortlists a commit reachable on upstream
-    and applying that PR diff to the candidate's parent produces the candidate's
-    exact tree. The effective base is recomputed from the current upstream: a
-    PR's recorded creation-time base can become stale while the open PR remains
-    mergeable. Unchanged diff context can also move independently before the
-    squash, so it is excluded only from shortlisting, never from the exact
-    tree proof. Returns ``None`` when no recorded merged PR boundary can be
-    proven safe.
-    """
-    record = tracking.load_record_by_id(worktree_id)
-    if record is None:
-        return None
-
-    candidates: list[tuple[int, str]] = []
-    upstream_patch_ids: dict[str, dict[str, set[str]]] = {}
-    for pr in record.prs:
-        if (
-            pr.state != "merged"
-            or not pr.head_sha
-        ):
-            continue
-        if git_ops.git(
-            "merge-base", "--is-ancestor", pr.head_sha, branch,
-            cwd=cwd, check=False,
-        ).returncode != 0:
-            continue
-        if git_ops.git(
-            "merge-base", "--is-ancestor", pr.head_sha, upstream,
-            cwd=cwd, check=False,
-        ).returncode == 0:
-            distance = _rev_count_checked(
-                f"{pr.head_sha}..{branch}", cwd=cwd,
-            )
-            if distance is None:
-                continue
-            candidates.append((distance, pr.head_sha))
-            continue
-
-        effective_base_result = git_ops.git(
-            "merge-base", upstream, pr.head_sha, cwd=cwd, check=False,
-        )
-        effective_base = effective_base_result.stdout.strip()
-        if effective_base_result.returncode != 0 or not effective_base:
-            continue
-        effective_patch_id = pr_ops._patch_id(
-            effective_base, pr.head_sha, cwd=cwd, ignore_context=True,
-        )
-        if not effective_patch_id:
-            continue
-
-        if effective_base not in upstream_patch_ids:
-            upstream_patch_ids[effective_base] = pr_ops._commit_patch_ids(
-                effective_base, upstream, cwd=cwd, ignore_context=True,
-            )
-        patch_ids = upstream_patch_ids[effective_base]
-        candidates_for_patch = patch_ids.get(effective_patch_id, set())
-        if not any(
-            _is_exact_squash_result(
-                effective_base, pr.head_sha, candidate, cwd=cwd,
-            )
-            for candidate in candidates_for_patch
-        ):
-            continue
-        distance = _rev_count_checked(
-            f"{pr.head_sha}..{branch}", cwd=cwd,
-        )
-        if distance is None:
-            continue
-        candidates.append((distance, pr.head_sha))
-    if not candidates:
-        return None
-    distance, head = min(candidates)
-    return head, distance
+    return _verified_merged_pr_head(
+        worktree_id, branch, upstream, cwd=cwd,
+        count=lambda revspec: _rev_count_checked(revspec, cwd=cwd),
+    )
 
 
 def _branch_fully_merged(
@@ -245,7 +103,7 @@ def _branch_fully_merged(
 def complete_worktree(
     worktree_id: str, config: Config, *, dry_run: bool = False,
     validate_source: Callable[[], None] | None = None,
-) -> dict:
+) -> _Result:
     """Reconcile ``worktree_id`` onto the updated default branch after a merge.
 
     Returns a result dict ``{success, action, ...}`` where ``action`` is one of:
@@ -260,7 +118,7 @@ def complete_worktree(
       explains and any accumulated recovery ref is retained. An observation
       failure after history mutation does not promise an unchanged branch.
     """
-    base: dict = {"success": False, "worktree_id": worktree_id}
+    base: _Result = {"success": False, "worktree_id": worktree_id}
     try:
         return _complete_worktree(
             worktree_id, config, base, dry_run=dry_run, validate_source=validate_source,
@@ -274,16 +132,16 @@ def complete_worktree(
 
 
 def _complete_worktree(
-    worktree_id: str, config: Config, base: dict, *, dry_run: bool,
+    worktree_id: str, config: Config, base: _Result, *, dry_run: bool,
     validate_source: Callable[[], None] | None,
-) -> dict:
+) -> _Result:
     repo = config.default_repo
     remote = repo.remote
     upstream = f"{remote}/{repo.default_branch}"
     worktree_path = tracking.resolve_worktree_path(worktree_id, repo.worktree_root)
     base["upstream"] = upstream
 
-    def admission_error():
+    def admission_error() -> _Result | None:
         if validate_source is not None:
             try:
                 validate_source()
