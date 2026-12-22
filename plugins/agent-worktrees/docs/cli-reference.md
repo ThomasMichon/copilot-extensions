@@ -1517,8 +1517,21 @@ follow-ups, plus an independent `U*`/`OC*` suffix (any state, not just
 respectively (worktree-finality-and-obligations Phase 9's per-fact freshness
 markers); see
 [worktree-lifecycle.md § FINAL vs MERGED](worktree-lifecycle.md#final-vs-merged----the-closure-descriptor-split)
-for the full closure-descriptor rules that decide `FINAL` vs `MERGED`. The
-`CONVO` state refines `UNUSED` using session turn-count detection: a worktree
+for the full closure-descriptor rules that decide `FINAL` vs `MERGED`.
+
+The status bar and Picker qualify `MERGED` when the worktree still owns unfinished
+work: `DIRTY*` for uncommitted changes, `WIP*` for unfinished source, `PR*`
+for an open pull request, and `MERGED*` when some owned state is unknown.
+`DS?` marks unknown state alongside a known obligation in the compact
+display. The check follows up to 128 unsettled worktree and PR claims, using
+the current list classification when available and otherwise using tracked
+Git and PR state. It does not fetch or change cleanup eligibility.
+In JSON, `closure.display.aggregate` holds the qualified text, and
+`closure.downstream_obligations` holds the evidence. The status bundle carries
+the same evidence in its optional `facts.downstream_obligations` field,
+separate from the checkout's `facts.git_state`.
+
+The `CONVO` state refines `UNUSED` using session turn-count detection: a worktree
 with no committed work is only truly *unused* when its session also held zero
 turns; once it has held conversation, it renders as `CONVO` with the turn
 count (mirroring the picker's `💬` annotation and `cleanup`'s

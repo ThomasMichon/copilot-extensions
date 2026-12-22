@@ -201,9 +201,8 @@ def _state(w: dict[str, Any], relation_label: str = "") -> str:
             # ``agent-worktrees`` never gets its raw ``closure.label`` trusted
             # directly) -- degrades to MERGED (never FINAL) when the
             # descriptor is absent or unsupported.
-            interpreted = prune.interpret_descriptor_payload(w.get("closure"))
-            if interpreted["supported"] and interpreted["label"] in ("FINAL", "MERGED"):
-                return cast(str, interpreted["label"])
+            if interpreted["supported"] and interpreted["label"] in prune.LANDED_CHECKOUT_DISPLAY_LABELS:
+                return interpreted["label"]
             return "MERGED"
         return _STATE_LABEL.get(st, st.upper()[:6])
     pr = w.get("pr") or {}
@@ -214,9 +213,8 @@ def _state(w: dict[str, Any], relation_label: str = "") -> str:
         # the same descriptor check as the classified ``completed`` path
         # above; otherwise an absent/unsupported descriptor could still
         # render FINAL through this back door.
-        interpreted = prune.interpret_descriptor_payload(w.get("closure"))
-        if interpreted["supported"] and interpreted["label"] in ("FINAL", "MERGED"):
-            return cast(str, interpreted["label"])
+        if interpreted["supported"] and interpreted["label"] in prune.LANDED_CHECKOUT_DISPLAY_LABELS:
+            return interpreted["label"]
         return "MERGED"
     if status == "active":
         return "WIP" if w.get("turn_count", 0) > 0 else "UNUSED"
@@ -225,7 +223,7 @@ def _state(w: dict[str, Any], relation_label: str = "") -> str:
 
 def _state_style(w: dict[str, Any], relation_label: str = "") -> str | None:
     """The closure descriptor's validated ``style`` (e.g. ``merged-blocked``),
-    surfaced only when ``_state()`` itself actually resolved to FINAL/MERGED
+    surfaced only when ``_state()`` itself resolved to a landed checkout label
     through the descriptor. Reuses ``_state()``'s own resolution (rather than
     re-deriving the same precedence) so a live mux/lock session -- which
     ``_state()`` reports as ACTIVE regardless of a stale ``completed``/
@@ -241,11 +239,11 @@ def _state_style(w: dict[str, Any], relation_label: str = "") -> str | None:
     styling off of; the engine does not yet consume this field to recolor a
     row -- it still colors by the plain ``state`` label alone.
     """
-    if _state(w, relation_label) not in ("FINAL", "MERGED"):
+    if _state(w, relation_label) not in prune.LANDED_CHECKOUT_DISPLAY_LABELS:
         return None
     interpreted = prune.interpret_descriptor_payload(w.get("closure"))
-    if interpreted["supported"] and interpreted["label"] in ("FINAL", "MERGED"):
-        return cast(str, interpreted["style"])
+    if interpreted["supported"] and interpreted["label"] in prune.LANDED_CHECKOUT_DISPLAY_LABELS:
+        return interpreted["style"]
     return None
 
 
@@ -268,7 +266,7 @@ def _status_markers(w: dict[str, Any]) -> str:
     label = interpreted["label"]
     if not compact or not label or not compact.startswith(label):
         return ""
-    return cast(str, compact[len(label):].strip())
+    return compact[len(label):].strip()
 
 
 def truncate_text(s: object, w: int) -> str:

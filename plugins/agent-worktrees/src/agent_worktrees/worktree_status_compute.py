@@ -13,12 +13,21 @@ from __future__ import annotations
 
 import dataclasses
 import time
+from collections.abc import Callable
+from typing import Any, Protocol
 
 from . import config as cfg
-from . import disposition_history, sessions, tracking, worktree_git_facts, push_timeout, git_ops
+from . import disposition_history, downstream_obligations, sessions, tracking, worktree_git_facts, push_timeout, git_ops
 
 
-def _worktree_status_fact(value, *, confirmed: bool, observed_at: float) -> dict:
+class _CleanupOwner(Protocol):
+    def run_observation(
+        self, project: str, anchor: str | None, path: str | None,
+        compute: Callable[[], git_ops.WorktreeStateInfo],
+    ) -> git_ops.WorktreeStateInfo: ...
+
+
+def _worktree_status_fact(value: object, *, confirmed: bool, observed_at: float) -> dict[str, Any]:
     """Wrap one fact per the effort's response shape: never a single
     all-or-nothing freshness flag for the whole bundle (see the
     ``agent-worktrees-external-status-accelerator`` effort README's Phase 1
@@ -26,7 +35,9 @@ def _worktree_status_fact(value, *, confirmed: bool, observed_at: float) -> dict
     return {"value": value, "confirmed": confirmed, "observed_at": observed_at}
 
 
-def refresh_unconfirmed_liveness(project: str, worktree_id: str, bundle: dict) -> dict:
+def refresh_unconfirmed_liveness(
+    project: str, worktree_id: str, bundle: dict[str, Any],
+) -> dict[str, Any]:
     """Keep an explicit native refresh independent of resident Git custody."""
     if (
         bundle.get("project") != project or bundle.get("worktree_id") != worktree_id
@@ -54,7 +65,9 @@ def refresh_unconfirmed_liveness(project: str, worktree_id: str, bundle: dict) -
     }
 
 
-def compute(project: str, worktree_id: str, *, cleanup_owner=None) -> dict:
+def compute(
+    project: str, worktree_id: str, *, cleanup_owner: _CleanupOwner | None = None,
+) -> dict[str, Any]:
     """Assemble the full per-worktree status bundle
     (agent-worktrees-external-status-accelerator effort, Phase 2).
 
@@ -95,7 +108,7 @@ def compute(project: str, worktree_id: str, *, cleanup_owner=None) -> dict:
             f"identity {record.worktree_id!r} -- refusing to serve it"
         )
 
-    facts: dict[str, dict] = {}
+    facts: dict[str, dict[str, Any]] = {}
 
     try:
         # `include_control_plane_related_pr=False`: this call only reads
@@ -117,7 +130,8 @@ def compute(project: str, worktree_id: str, *, cleanup_owner=None) -> dict:
             include_control_plane_related_pr=False,
         )
         repo = config.default_repo
-        def observe():
+
+        def observe() -> git_ops.WorktreeStateInfo:
             return worktree_git_facts.compute(
                 record, repo=repo, fetch=True, active_paths=None,
                 session_turns=record.session_turns or 0,
@@ -144,6 +158,18 @@ def compute(project: str, worktree_id: str, *, cleanup_owner=None) -> dict:
         last_known = {"state": record.git_state} if record.git_state else None
         facts["git_state"] = _worktree_status_fact(
             last_known, confirmed=False, observed_at=time.time()
+        )
+
+    try:
+        git_value = facts["git_state"]["value"]
+        downstream = downstream_obligations.project(record, git_value.get("state") if git_value else None)
+        if downstream is not None:
+            facts["downstream_obligations"] = _worktree_status_fact(
+                downstream, confirmed=downstream["confirmed"], observed_at=time.time(),
+            )
+    except Exception:
+        facts["downstream_obligations"] = _worktree_status_fact(
+            None, confirmed=False, observed_at=time.time(),
         )
 
     try:
@@ -178,7 +204,7 @@ def compute(project: str, worktree_id: str, *, cleanup_owner=None) -> dict:
             None, confirmed=False, observed_at=time.time()
         )
 
-    def _liveness_last_known() -> dict | None:
+    def _liveness_last_known() -> dict[str, bool | None] | None:
         # `WorktreeRecord` persists cached `mux_live`/`bound_live` hints
         # (see `tracking.stamp_mux_live`/`stamp_bound_live`) even though the
         # authoritative `verify_worktree_active` probe failed/degraded this

@@ -1,0 +1,17 @@
+{
+  "comment": "Show unfinished owned work and open pull requests separately from a merged worktree checkout",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

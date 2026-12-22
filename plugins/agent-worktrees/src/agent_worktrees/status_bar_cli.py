@@ -16,7 +16,7 @@ from typing import Any, ParamSpec, Protocol, TypedDict, TypeVar, cast
 
 from . import config as cfg
 from . import (
-    closure_descriptor, git_classification_memo, git_ops, prune, push_timeout,
+    closure_descriptor, downstream_obligations, git_classification_memo, git_ops, prune, push_timeout,
     session_lease, sessions, tracking,
 )
 from . import tracking_claims, tracking_session_registry
@@ -647,8 +647,9 @@ def _render_status_segment(
                 and finalized_checkout.matches(rec)
             ),
             settled_sessions=session_lease.effective_settled_session_count(rec),
+            downstream=downstream_obligations.project(rec, refined_state),
         )
-        display_style = descriptor.display["style"] if descriptor.display else descriptor.style
+        display_style = descriptor.presentation["style"]
         bg = _DESCRIPTOR_STYLE_BG.get(display_style, "colour238")
         block_label = descriptor.display_compact
         tag = f" {turns}\U0001f4ac" if refined_state == git_ops.WorktreeState.CONVO else sync
@@ -779,6 +780,7 @@ def _status_segment_json(
                 and finalized_checkout.matches(rec)
             ),
             settled_sessions=session_lease.effective_settled_session_count(rec),
+            downstream=downstream_obligations.project(rec, refined_state),
         )
         closure = descriptor.to_dict()
 
