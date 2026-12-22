@@ -124,8 +124,11 @@ def writer_running(db: Database) -> bool:
 
 
 def _close_database(db: Database, completed: threading.Event) -> None:
+    from .provider_refresh_diagnostics import shutdown_refresh_diagnostics
+
     pause = threading.Event()
     try:
+        shutdown_refresh_diagnostics(db)
         while True:
             try:
                 db.close()

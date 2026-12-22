@@ -959,8 +959,10 @@ class TestSessionRoutes:
             "--allow-all", "--additional-mcp-config", "@/tmp/run.json",
         ]
         assert target.env == {"REQUEST_OVERRIDE": "kept"}
+        from agent_bridge import __version__ as bridge_version
         assert target.venue["_agent_bridge_request_overrides"] == {
             "env": {"REQUEST_OVERRIDE": "kept"},
+            "bridge_version": bridge_version,
             "copilot_args": ["--additional-mcp-config", "@/tmp/run.json"],
         }
 

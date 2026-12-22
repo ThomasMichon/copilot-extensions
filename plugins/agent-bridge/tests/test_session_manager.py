@@ -4466,8 +4466,10 @@ class TestResumeSession:
             agent_name="provider:example",
         )
 
+        from agent_bridge import __version__ as bridge_version
         assert _venue(session.target)["_agent_bridge_request_overrides"] == {
             "env": {"REQUEST_OVERRIDE": "kept"},
+            "bridge_version": bridge_version,
             "copilot_args": ["--request-flag"],
         }
         assert session.target.copilot_args == ["--request-flag", "--allow-all"]

@@ -281,12 +281,15 @@ def with_controller_origin(
     target: Any, origin: str, *, caller_session_id: str | None = None,
 ) -> Any:
     from dataclasses import replace
+    from . import __version__ as _bridge_version
+    from .provider_refresh_diagnostics import BRIDGE_VERSION_KEY
     from .spawn_target import REQUEST_OVERRIDES_KEY as _REQUEST_OVERRIDES_KEY
 
     venue = target.venue or {}
     return replace(target, venue={
         **venue, _REQUEST_OVERRIDES_KEY: {
             **venue.get(_REQUEST_OVERRIDES_KEY, {}), "controller_worktree_origin": origin,
+            BRIDGE_VERSION_KEY: _bridge_version,
             **({"controller_session_id": caller_session_id} if caller_session_id is not None else {}),
         },
     })
