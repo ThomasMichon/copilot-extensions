@@ -2044,6 +2044,7 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                     completed_cycles += 1
                     startup_indeterminate_streak = 0
                     reconnect_streak = 0
+                    self._timed_out_discovery_futures.clear()
                 except KeyboardInterrupt:
                     break
                 except (CompanionIndeterminate, Exception) as exc:  # pragma: no cover -- never die on a blip
@@ -2059,6 +2060,7 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                         log.warning("supervisor reconcile cycle is indeterminate")
                     else:
                         startup_indeterminate_streak = 0
+                        self._timed_out_discovery_futures.clear()
                         log.exception("supervisor reconcile cycle failed")
                         if _is_connection_error(exc) or _is_coordinator_demoted(exc):
                             reconnected = self._reconnect()
@@ -2072,7 +2074,15 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                     interval = min(self.poll_interval, 5.0) if self.pool_publication_enabled else self.poll_interval
                     if completed_cycles == 0 and 0 < startup_indeterminate_streak <= 30:
                         interval = min(interval, float(1 << (startup_indeterminate_streak - 1)))
-                    if wait_or_handoff(self, interval, reconnected=reconnected, reconnect_attempt=reconnect_streak):
+                    wake_futures = (
+                        tuple(self._timed_out_discovery_futures)
+                        if completed_cycles == 0 and startup_indeterminate_streak > 0
+                        else ()
+                    )
+                    if wait_or_handoff(
+                        self, interval, reconnected=reconnected, reconnect_attempt=reconnect_streak,
+                        wake_futures=wake_futures,
+                    ):
                         self.self_update_triggered = True
                         break
                 except KeyboardInterrupt:
