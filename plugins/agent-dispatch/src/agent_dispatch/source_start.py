@@ -544,7 +544,8 @@ def supervisor_plan(
             if activation_report is not None
             else RegistrarSources()
         )
-        result = read_supervisor_declarations(sources)
+        kwargs = {"include_revision": False} if "include_revision" in inspect.signature(read_supervisor_declarations).parameters else {}
+        result = read_supervisor_declarations(sources, **kwargs)
         if not result.complete:
             raise RuntimeError("supervisor declaration source is unconfirmed")
         return result

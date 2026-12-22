@@ -186,7 +186,10 @@ def test_owned_cancellation_refuses_unverified_targets_without_stopping_anyone(t
     unsafe_pid = 502 if target == "supervisor" else 501
     stops = []
     monkeypatch.setattr(daemon_instances, "cleanup_instance", lambda *_args, **_kwargs: SimpleNamespace(status="live"))
-    monkeypatch.setattr(daemon_instances, "inspect_instances", lambda _: [row])
+    monkeypatch.setattr(
+        daemon_instances, "inspect_instance",
+        lambda iid, _root=None: row if iid == row["instance_id"] else None,
+    )
     monkeypatch.setattr(_daemon_instance_identity, "identity_state", lambda pid, _birth: (
         refusal if pid == unsafe_pid and refusal in {"reused", "unknown"} else "matching"
     ))
@@ -227,7 +230,10 @@ def test_unknown_launch_receipt_recovers_only_after_native_exit_and_sdk_settleme
     }
     observation = ["matching"]
     calls = []
-    monkeypatch.setattr(daemon_instances, "inspect_instances", lambda _: [row])
+    monkeypatch.setattr(
+        daemon_instances, "inspect_instance",
+        lambda iid, _root=None: row if iid == row["instance_id"] else None,
+    )
     monkeypatch.setattr(_daemon_instance_identity, "identity_state", lambda *_: observation[0])
     monkeypatch.setattr(_daemon_instance_identity, "stop_identity", lambda *_args, **_kwargs: pytest.fail("unknown receipt termination"))
 
@@ -277,7 +283,10 @@ def test_unknown_launch_receipt_keeps_unconfirmed_or_foreign_effects_held(tmp_pa
     if reason == "identity-mismatch":
         row["birth"] = "other"
     calls = []
-    monkeypatch.setattr(daemon_instances, "inspect_instances", lambda _: [row])
+    monkeypatch.setattr(
+        daemon_instances, "inspect_instance",
+        lambda iid, _root=None: row if iid == row["instance_id"] else None,
+    )
     monkeypatch.setattr(_daemon_instance_identity, "identity_state", lambda *_: (
         reason if reason in {"unknown", "reused"} else "dead"
     ))
@@ -307,7 +316,7 @@ def test_missing_launch_record_requires_prior_binding_and_sdk_terminal_proof(
     if cached:
         state["spawn_binding"] = (501, "birth")
     daemon._source_handoff = state
-    monkeypatch.setattr(daemon_instances, "inspect_instances", lambda _: [])
+    monkeypatch.setattr(daemon_instances, "inspect_instance", lambda *_args: None)
     monkeypatch.setattr(_daemon_instance_identity, "identity_state", lambda *_: "dead")
     monkeypatch.setattr(daemon_instances, "cleanup_instance", lambda *_args, **_kwargs: SimpleNamespace(status=status))
     assert daemon._maybe_self_update() is False

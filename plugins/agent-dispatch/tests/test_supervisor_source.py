@@ -280,7 +280,10 @@ def test_preparation_requires_native_artifact_custody_not_running_bit(monkeypatc
         "instance_id": identity, "state": "running", "runtime_root": str(tmp_path),
         "pid": str(os.getpid()), "birth": "birth", "artifact_count": "0",
     }
-    monkeypatch.setattr(daemon_instances, "inspect_instances", lambda _: [native])
+    monkeypatch.setattr(
+        daemon_instances, "inspect_instance",
+        lambda iid, _root=None: native if iid == identity else None,
+    )
     monkeypatch.setattr(companion, "process_start_token", lambda _: "start")
     monkeypatch.setattr(_daemon_instance_identity, "identity_state", lambda *_: "matching")
     assert supervisor_source.read_prepared(tmp_path, VERSION, "fixture") is None
@@ -344,11 +347,15 @@ def test_same_version_candidate_stands_down_only_for_equivalent_preparation(tmp_
         peer["profile_binding"] = {**own["profile_binding"], "generation": "old"}
     path.write_text(json.dumps(peer))
     device, inode = identity.path_identity(path)
-    monkeypatch.setattr(daemon_instances, "inspect_instances", lambda _: [{
+    peer_row = {
         "instance_id": incarnation, "state": "running", "runtime_root": str(tmp_path),
         "pid": "901", "birth": "peer-birth", "artifact_count": "1",
         "artifact_0_path": str(path), "artifact_0_device": device, "artifact_0_inode": inode,
-    }])
+    }
+    monkeypatch.setattr(
+        daemon_instances, "inspect_instance",
+        lambda iid, _root=None: peer_row if iid == incarnation else None,
+    )
     admitted = []
     admission = SimpleNamespace(
         root=tmp_path, version=VERSION, record=own, prepare=lambda _: None,
@@ -565,7 +572,10 @@ def test_stale_preparation_does_not_mask_later_healthy_candidate_or_unknown_iden
             "pid": str(100 + index), "birth": "birth", "artifact_count": "1",
             "artifact_0_path": str(path), "artifact_0_device": device, "artifact_0_inode": inode,
         })
-    monkeypatch.setattr(daemon_instances, "inspect_instances", lambda _: native)
+    monkeypatch.setattr(
+        daemon_instances, "inspect_instance",
+        lambda iid, _root=None: next((row for row in native if row["instance_id"] == iid), None),
+    )
     monkeypatch.setattr(companion, "process_start_token", lambda pid: "start" if pid == 101 else None)
     monkeypatch.setattr(_daemon_instance_identity, "identity_state", lambda pid, _: native_state if pid == 100 else "matching")
     if native_state == "unknown":

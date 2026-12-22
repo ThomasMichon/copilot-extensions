@@ -690,3 +690,42 @@ def test_genuinely_missing_inventory_remains_empty_without_creation(instance_sto
     assert result == []
     with pytest.raises(FileNotFoundError):
         root.lstat()
+
+
+def test_inspect_instance_reads_single_record_in_o1_without_scanning_registry(
+    instance_store, monkeypatch,
+):
+    from agent_procutil.daemon_instances import inspect_instance, reserve_instance
+
+    root, runtime = instance_store
+    receipt = reserve_instance(DaemonInstanceSpec(
+        "agent-dispatch", runtime, Path(__file__), purpose="production", registry_root=root,
+    ))
+    other = reserve_instance(DaemonInstanceSpec(
+        "agent-dispatch", runtime, Path(__file__), purpose="production", registry_root=root,
+    ))
+
+    def fail_scan(_root):
+        raise AssertionError("inspect_instance must not scan the whole registry")
+
+    monkeypatch.setattr(store, "_inventory_paths", fail_scan)
+    row = inspect_instance(receipt.instance_id, root)
+    assert row is not None
+    assert row["instance_id"] == receipt.instance_id
+    assert row["service"] == "agent-dispatch"
+
+    # Missing, invalid, and corrupt/mismatched records fail safely.
+    assert inspect_instance("0" * 32, root) is None
+    assert inspect_instance("../escape", root) is None
+    assert inspect_instance("not-hex", root) is None
+    (root / f"{other.instance_id}.instance").write_text("not-valid-record", encoding="utf-8")
+    corrupt = inspect_instance(other.instance_id, root)
+    assert corrupt == {
+        "instance_id": other.instance_id, "state": "held", "reason": "invalid-record",
+    }
+
+    # Missing registry root returns None without creating it.
+    absent = root.parent / "absent-registry"
+    assert inspect_instance(receipt.instance_id, absent) is None
+    assert not absent.exists()
+

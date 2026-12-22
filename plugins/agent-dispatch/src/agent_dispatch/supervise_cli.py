@@ -457,12 +457,15 @@ def _cmd_supervise_serve(
 
     declared_source: Callable[[], Any] | None = None
     if not getattr(args, "no_declared", False):
+        import functools
         from . import registrar_discovery
         from .pool_source_snapshot import read_supervisor_declarations
 
         registrar_sources = registrar_discovery.RegistrarSources()
-        declared_source = lambda: read_supervisor_declarations(
-            registrar_sources, legacy=getattr(args, "legacy_env", False),
+        declared_source = functools.partial(
+            read_supervisor_declarations,
+            registrar_sources,
+            legacy=getattr(args, "legacy_env", False),
         )
     elif getattr(args, "legacy_env", False):
         # --no-declared drops pointer discovery but --legacy-env still bridges the

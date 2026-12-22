@@ -265,6 +265,33 @@ def inspect_instances(registry_root: Path | None = None) -> list[dict[str, str]]
     return inspect(registry_root)
 
 
+def inspect_instance(
+    instance_id: str, registry_root: Path | None = None,
+) -> dict[str, str] | None:
+    """Inspect one daemon instance record in O(1) without scanning the registry."""
+    import errno
+    from . import _daemon_instance_store as store
+
+    if not isinstance(instance_id, str) or store._ID.fullmatch(instance_id) is None:
+        return None
+    root = Path(registry_root) if registry_root is not None else store.registry_root()
+    if not store._inventory_exists(root):
+        return None
+    store._root(root)
+    if not os.access(root, os.R_OK | os.X_OK):
+        raise PermissionError(errno.EACCES, "daemon instance inventory unreadable", str(root))
+    path = root / f"{instance_id}.instance"
+    try:
+        record = store._read(path)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, UnicodeError):
+        return {"instance_id": instance_id, "state": "held", "reason": "invalid-record"}
+    if record.get("instance_id") != instance_id:
+        return {"instance_id": instance_id, "state": "held", "reason": "invalid-record"}
+    return record
+
+
 def cleanup_instance(
     receipt: DaemonInstanceReceipt, *, terminate: bool = True,
     deadline: float | None = None, runtime_root: str | os.PathLike[str] | None = None,

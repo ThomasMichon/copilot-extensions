@@ -35,10 +35,10 @@ class DeclarationRead:
 
 
 def read_supervisor_declarations(
-    sources: RegistrarSources, *, legacy: bool = False,
+    sources: RegistrarSources, *, legacy: bool = False, include_revision: bool = True,
 ) -> DeclarationRead:
     """Use the existing registrar owner; do not qualify its retained fallback."""
-    report = sources.refresh()
+    report = sources.refresh(include_revision=include_revision)
     complete = (
         report.trusted_authority is not ScanAuthority.INDETERMINATE
         and report.combined.plugins.snapshot.authority is not ScanAuthority.INDETERMINATE

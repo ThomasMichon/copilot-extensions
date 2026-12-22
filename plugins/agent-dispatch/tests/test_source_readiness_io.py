@@ -3071,3 +3071,329 @@ def test_queued_completion_preserves_start_replay_when_next_cycle_queues_first(
         daemon.shutdown()
 
 
+def test_read_prepared_uses_o1_inspect_instance_instead_of_full_registry_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """read_prepared() already knows the candidate's instance_id (path.stem) and
+    must read that single native record in O(1) rather than scanning every file
+    in the daemon-instances registry."""
+    import json
+    import os
+    from agent_dispatch import companion, supervisor_source
+    from agent_procutil import _daemon_instance_identity, daemon_instances
+
+    version = "1.2.3+source." + "a" * 40 + "." + "b" * 16 + ".profile." + "c" * 16
+    identity = "f" * 32
+    directory = tmp_path / "run" / "supervisor-candidates"
+    directory.mkdir(parents=True)
+    path = directory / f"{identity}.json"
+    registry = tmp_path / "registry"
+    document = {
+        "runtime_version": version, "scope": "fixture",
+        "generation": {"pid": os.getpid(), "start_token": "live-birth"},
+        "progress": {"phase": "prepared"}, "instance_id": identity,
+        "registry_root": str(registry), "birth": "birth",
+    }
+    path.write_text(json.dumps(document), encoding="utf-8")
+    device, inode = _daemon_instance_identity.path_identity(path)
+    seen: list[tuple[str, Path | None]] = []
+
+    def fail_full_scan(*_args: Any, **_kwargs: Any) -> list[dict[str, str]]:
+        raise AssertionError("read_prepared() must not call inspect_instances()")
+
+    def single_lookup(iid: str, reg: Path | None = None) -> dict[str, str] | None:
+        seen.append((iid, reg))
+        if iid != identity:
+            return None
+        return {
+            "instance_id": identity, "state": "running", "runtime_root": str(tmp_path),
+            "pid": str(os.getpid()), "birth": "birth", "artifact_count": "1",
+            "artifact_0_path": str(path), "artifact_0_device": device, "artifact_0_inode": inode,
+        }
+
+    monkeypatch.setattr(daemon_instances, "inspect_instances", fail_full_scan)
+    monkeypatch.setattr(daemon_instances, "inspect_instance", single_lookup)
+    monkeypatch.setattr(companion, "process_start_token", lambda _: "live-birth")
+    monkeypatch.setattr(_daemon_instance_identity, "identity_state", lambda *_: "matching")
+
+    assert supervisor_source.read_prepared(tmp_path, version, "fixture") == document
+    assert seen == [(identity, registry)]
+
+
+def test_profiled_advance_handoff_retries_transient_withdrawing_failure_while_tracked_work_drains(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When profiled advance_handoff() enters withdrawing while tracked futures
+    remain pending and the initial write_handoff_phase() fails transiently,
+    subsequent 1s ticks must retry without rescanning read_prepared() until
+    handoff_phase='withdrawing' is durably published."""
+    from concurrent.futures import Future
+    import json
+    import os
+    from agent_dispatch import supervisor_retirement, supervisor_source, supervisor_status_io
+    from agent_dispatch.supervisor_daemon import SupervisorDaemon
+
+    version = "1.2.3+source." + "a" * 40 + "." + "b" * 16 + ".profile." + "c" * 16
+    (tmp_path / "current-version").write_text(version, encoding="utf-8")
+    status_path = tmp_path / "supervisor-status.json"
+    pid = os.getpid()
+    status_path.write_text(
+        json.dumps({
+            "generation": {"pid": pid, "start_token": "live-birth"},
+            "runtime_version": "0.29.36-dev1",
+            "cycle_state": "completed",
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(supervisor_status_io, "runtime_status_path", lambda _scope: status_path)
+    monkeypatch.setattr(
+        supervisor_status_io, "status_process_start_token", lambda _pid: "live-birth",
+    )
+
+    real_write = supervisor_status_io.write_handoff_phase
+    write_attempts: list[str | None] = []
+
+    def flaky_write(scope: str, phase: str | None) -> bool:
+        write_attempts.append(phase)
+        if phase == "withdrawing" and len(write_attempts) == 1:
+            return False
+        return real_write(scope, phase)
+
+    monkeypatch.setattr(supervisor_status_io, "write_handoff_phase", flaky_write)
+
+    class _Lock:
+        def __init__(self) -> None:
+            self.released = False
+
+        def acquire(self) -> bool:
+            return True
+
+        def release(self) -> None:
+            self.released = True
+
+    clock = [100.0]
+    lock = _Lock()
+    daemon = SupervisorDaemon(
+        SimpleNamespace(), "host", lock=lock, poll_interval=30.0,
+        clock=lambda: clock[0], self_update_enabled=True,
+        self_update_argv=["supervise", "serve"],
+        self_update_install_dir=lambda: tmp_path,
+        self_update_stale_target=lambda *_a: tmp_path / "incoming-python",
+        self_update_running_version="0.29.36-dev1",
+    )
+    monkeypatch.setattr(daemon, "_recheck_governance", lambda _stage: None)
+    monkeypatch.setattr(supervisor_source, "is_profiled_application", lambda *_a: True)
+    monkeypatch.setattr(supervisor_retirement, "_retire_owned_workers", lambda *_a: True)
+
+    scans: list[float] = []
+    monkeypatch.setattr(
+        supervisor_source, "read_prepared",
+        lambda *_a, **_k: (scans.append(clock[0]), {"instance_id": "e" * 32})[1],
+    )
+
+    pending: Future[None] = Future()
+    daemon._probe_inflight.add(pending)
+    try:
+        # Tick 1: enters withdrawing, queues attempt 1 which returns False.
+        assert supervisor_source.advance_handoff(daemon, tmp_path, version, tmp_path / "incoming-python") is False
+        assert daemon._cycle_status_future is not None
+        daemon._cycle_status_future.result(timeout=2.0)
+        assert "handoff_phase" not in json.loads(status_path.read_text(encoding="utf-8"))
+        assert len(scans) == 1
+
+        # Tick 2: fast-path still avoids rescanning read_prepared(), retries write_handoff_phase -> succeeds.
+        clock[0] += 1.0
+        assert supervisor_source.advance_handoff(daemon, tmp_path, version, tmp_path / "incoming-python") is False
+        assert daemon._cycle_status_future is not None
+        daemon._cycle_status_future.result(timeout=2.0)
+        assert json.loads(status_path.read_text(encoding="utf-8")).get("handoff_phase") == "withdrawing"
+        assert len(scans) == 1
+
+        # Tick 3+: observes confirmation and stops queuing further writes.
+        for _ in range(3):
+            clock[0] += 1.0
+            assert supervisor_source.advance_handoff(daemon, tmp_path, version, tmp_path / "incoming-python") is False
+        assert len(scans) == 1
+        assert write_attempts == ["withdrawing", "withdrawing"]
+    finally:
+        pending.set_result(None)
+        daemon.shutdown()
+
+
+def test_profiled_advance_handoff_settles_withdrawing_before_shutdown_and_defers_on_stall(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When no tracked work is pending, profiled advance_handoff() must settle
+    handoff_phase='withdrawing' before daemon.shutdown() can tear down status
+    pools, and must defer without calling daemon.shutdown() if the status worker
+    stalls past timeout."""
+    import json
+    import os
+    from agent_dispatch import supervisor_source, supervisor_status_io
+    from agent_dispatch.supervisor_daemon import SupervisorDaemon
+
+    version = "1.2.3+source." + "a" * 40 + "." + "b" * 16 + ".profile." + "c" * 16
+    (tmp_path / "current-version").write_text(version, encoding="utf-8")
+    status_path = tmp_path / "supervisor-status.json"
+    pid = os.getpid()
+    status_path.write_text(
+        json.dumps({
+            "generation": {"pid": pid, "start_token": "live-birth"},
+            "runtime_version": "0.29.36-dev1",
+            "cycle_state": "completed",
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(supervisor_status_io, "runtime_status_path", lambda _scope: status_path)
+    monkeypatch.setattr(
+        supervisor_status_io, "status_process_start_token", lambda _pid: "live-birth",
+    )
+
+    class _Lock:
+        def __init__(self) -> None:
+            self.released = False
+
+        def acquire(self) -> bool:
+            return True
+
+        def release(self) -> None:
+            self.released = True
+
+    lock = _Lock()
+    daemon = SupervisorDaemon(
+        SimpleNamespace(), "host", lock=lock, poll_interval=30.0,
+        clock=lambda: 100.0, self_update_enabled=True,
+        self_update_argv=["supervise", "serve"],
+        self_update_install_dir=lambda: tmp_path,
+        self_update_stale_target=lambda *_a: tmp_path / "incoming-python",
+        self_update_running_version="0.29.36-dev1",
+    )
+    monkeypatch.setattr(daemon, "_recheck_governance", lambda _stage: None)
+    monkeypatch.setattr(supervisor_source, "is_profiled_application", lambda *_a: True)
+    monkeypatch.setattr(
+        supervisor_source, "read_prepared", lambda *_a, **_k: {"instance_id": "e" * 32},
+    )
+
+    shutdown_called: list[bool] = []
+    monkeypatch.setattr(
+        daemon, "shutdown", lambda: (shutdown_called.append(True), True)[1],
+    )
+    monkeypatch.setattr(
+        supervisor_status_io, "settle_withdrawing_phase", lambda *_a, **_k: False,
+    )
+    assert supervisor_source.advance_handoff(daemon, tmp_path, version, tmp_path / "incoming-python") is False
+    assert shutdown_called == []
+    assert lock.released is False
+
+
+def test_adopt_declared_primary_skips_supervisor_plan_when_supervisor_env_not_serve_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When supervisor.env exists without AGENT_DISPATCH_SUPERVISE_MODE=serve,
+    _adopt_declared_primary() must return immediately without invoking
+    supervisor_plan() (which would run a redundant full declaration scan)."""
+    from agent_dispatch import source_start, supervisor_source
+
+    (tmp_path / "supervisor.env").write_text(
+        "AGENT_DISPATCH_SUPERVISE_INTERVAL=30\n", encoding="utf-8",
+    )
+    plan_calls: list[Path] = []
+
+    def fail_plan(root: Path, **_kwargs: Any) -> Any:
+        plan_calls.append(root)
+        raise AssertionError("supervisor_plan() must not run when mode != serve")
+
+    monkeypatch.setattr(source_start, "supervisor_plan", fail_plan)
+    daemon = SimpleNamespace(machine="host", env="default", _self_update_argv=["supervise", "serve"])
+    supervisor_source._adopt_declared_primary(daemon, SimpleNamespace(), tmp_path)
+    assert plan_calls == []
+
+
+def test_candidate_prepare_passes_include_revision_false_and_logs_stage_timings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """CandidateAdmission.prepare() must pass include_revision=False when
+    declared_source supports it (avoiding git revision-proof subprocesses during
+    passive bootstrap) and log per-stage timings."""
+    import functools
+    import logging
+    from agent_dispatch import __version__, action_controls, source_start, supervisor_source
+    from agent_dispatch.pool_source_snapshot import DeclarationRead
+
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    monkeypatch.setattr(action_controls, "action_inhibited", lambda *_a, **_k: False)
+
+    seen_include_revision: list[bool] = []
+
+    def fake_read(_sources: Any, *, legacy: bool = False, include_revision: bool = True) -> DeclarationRead:
+        del legacy
+        seen_include_revision.append(include_revision)
+        return DeclarationRead((), True)
+
+    daemon = SimpleNamespace(
+        _recheck_governance=lambda _stage: {"status": "ready"},
+        declared_source=functools.partial(fake_read, object(), legacy=False),
+    )
+    published: list[bool] = []
+    admission = supervisor_source.CandidateAdmission(
+        tmp_path, __version__, SimpleNamespace(), lambda: None, probe=lambda: None,
+    )
+    monkeypatch.setattr(admission, "_publish", lambda _daemon: published.append(True))
+
+    with caplog.at_level(logging.INFO, logger="agent-dispatch.supervisor-source"):
+        admission.prepare(daemon)
+
+    assert seen_include_revision == [False]
+    assert published == [True]
+    assert any(
+        "source candidate prepared in" in rec.message
+        and "governance=" in rec.message
+        and "declarations=" in rec.message
+        and "probe=" in rec.message
+        and "publish=" in rec.message
+        for rec in caplog.records
+    )
+
+
+def test_observe_trusted_include_revision_false_skips_git_and_shares_repo_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """observe_trusted(..., include_revision=False) must return complete
+    declarations without spawning git revision-proof subprocesses, and must
+    reuse one RepositoryResourceSnapshot across multiple pointers."""
+    import json
+    from agent_dispatch import configuration_layers_adapter as adapter
+    from agent_dispatch import registrar_discovery, registrar_observations, registrar_source_revision
+    from agent_dispatch import repository_resources
+
+    root = tmp_path / "dotfiles"
+    reg_dir = root / ".copilot-extensions" / "agent-dispatch" / "registrar"
+    reg_dir.mkdir(parents=True)
+    (root / ".git").mkdir()
+    (reg_dir / "worker.json").write_text(json.dumps({"name": "worker"}), encoding="utf-8")
+
+    monkeypatch.setattr(adapter, "configuration_report", lambda _root: None)
+    monkeypatch.setattr(
+        registrar_source_revision, "run_background_capture",
+        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("git must not run when include_revision=False")),
+    )
+    lookups: list[str] = []
+    monkeypatch.setattr(
+        repository_resources, "_registered_repository",
+        lambda name, *, timeout: (lookups.append(name), (root, "worktree"))[1],
+    )
+
+    Pointer = getattr(registrar_discovery, "Pointer")
+    result = registrar_observations.observe_trusted(
+        [Pointer("dotfiles", str(root), kind="repo", repository="dotfiles")],
+        base=None,
+        include_revision=False,
+    )
+    assert [decl.name for decl in result.declarations] == ["worker"]
+    assert result.source_observations[0].status == "complete"
+    assert result.source_observations[0].revision_state == "unavailable"
+    assert result.source_observations[0].revision is None
+    assert lookups == ["dotfiles"]
+
+
+

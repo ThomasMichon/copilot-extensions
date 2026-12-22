@@ -39,6 +39,10 @@ def native(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Any, ...]:
         }]
 
     monkeypatch.setattr(daemon_instances, "inspect_instances", lambda _: records)
+    monkeypatch.setattr(
+        daemon_instances, "inspect_instance",
+        lambda iid, _root=None: next((row for row in records if row.get("instance_id") == iid), None),
+    )
     guard = SimpleNamespace(receipt=receipt, add_artifact=artifact)
     profile = root / "supervisor.env"
     profile.write_text("AGENT_DISPATCH_SUPERVISE_LABELS=fixture\n")
