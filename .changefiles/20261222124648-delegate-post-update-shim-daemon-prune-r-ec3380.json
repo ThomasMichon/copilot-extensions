@@ -1,0 +1,9 @@
+{
+  "comment": "Delegate post-update shim/daemon/prune reconciliation to the newly activated worktree-manager slot after self-update",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

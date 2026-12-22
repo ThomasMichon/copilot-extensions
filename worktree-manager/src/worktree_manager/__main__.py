@@ -1590,6 +1590,20 @@ def main(argv: list[str] | None = None) -> int:
     if args and args[0] == "update":
         from .update_driver_cli import cmd_update_request
         return cmd_update_request(args[1:])
+    if args and args[0] == "_post-update-reconcile":
+        if len(args) != 1:
+            print("error: _post-update-reconcile takes no arguments", file=sys.stderr)
+            return 2
+        from .update_orchestration import _POST_UPDATE_RECONCILE_ACTION, reconcile_post_update
+
+        messages: list[str] = []
+        reconcile_post_update(messages.append)
+        print(json.dumps({
+            "action": _POST_UPDATE_RECONCILE_ACTION,
+            "ok": True,
+            "messages": messages,
+        }))
+        return 0
     if args and args[0] == "footprint":
         from .footprint_migration import main as footprint
         return footprint(args[1:])
