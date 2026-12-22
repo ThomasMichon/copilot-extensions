@@ -275,3 +275,54 @@ def test_sync_respects_stacked_live_pr(
         assert _git("show", "HEAD:status.txt", cwd=case.path) == "status"
     else:
         assert _git("rev-list", "--count", f"{UPSTREAM}..HEAD", cwd=case.path) == "2"
+
+
+@pytest.mark.parametrize("diverged", [True, False], ids=["diverged", "already-current"])
+@pytest.mark.parametrize("operation", ["sync", "publish"])
+def test_ordinary_rebase_when_merged_head_is_already_upstream_ancestor(
+    pr_repo: tuple[Config, str, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+    diverged: bool,
+    operation: str,
+) -> None:
+    """With M -> B (-> C) on upstream and M -> B -> local in the worktree,
+    never pass M as --onto because that would replay the shared commit B."""
+    config, worktree_id, path, _ = pr_repo
+    anchor = Path(config.default_repo.anchor)
+    base = _git("rev-parse", "origin/master", cwd=anchor)
+
+    # M lands directly on upstream (ancestor of upstream, not squashed).
+    merged_head = _commit(anchor, "Land PR M", **{"m.txt": "from M\n"})
+    # Shared upstream commit B modifies shared.txt after M.
+    shared_b = _commit(anchor, "Shared upstream B", **{"shared.txt": "line from B\n"})
+    if diverged:
+        # C edits shared.txt further on upstream so replaying B would conflict.
+        _commit(anchor, "Later upstream C", **{"shared.txt": "line from B\nline from C\n"})
+    _git("push", "origin", "master", cwd=anchor)
+
+    # Worktree sits at M -> B -> local (status commit).
+    _git("fetch", "origin", cwd=path)
+    _git("reset", "--hard", shared_b, cwd=path)
+    _status_commit(path)
+
+    record = tracking.load_record_by_id(worktree_id)
+    assert record is not None
+    record.prs.append(tracking.PRRecord(state="merged", head_sha=merged_head, base_sha=base))
+    tracking.save_record(record)
+
+    boundaries = _rebase_boundaries(monkeypatch)
+    if operation == "sync":
+        assert git_collab.sync_forward(worktree_id, config)
+        assert boundaries == [None]
+        assert _git("rev-list", "--count", f"{UPSTREAM}..HEAD", cwd=path) == "1"
+        assert set(_git("diff", "--name-only", UPSTREAM, "HEAD", cwd=path).splitlines()) == STATUS_FILES
+    else:
+        result = pr_ops.create_pr(worktree_id, config, title="Update status")
+        assert result["success"], result
+        assert boundaries == [None]
+        assert result["surviving_commits"] == 1
+        assert set(_git("diff", "--name-only", UPSTREAM, "HEAD", cwd=path).splitlines()) == STATUS_FILES
+        published = f"origin/{result['branch']}"
+        assert set(_git("diff", "--name-only", UPSTREAM, published, cwd=path).splitlines()) == STATUS_FILES
+    expected_shared = "line from B\nline from C" if diverged else "line from B"
+    assert _git("show", "HEAD:shared.txt", cwd=path) == expected_shared

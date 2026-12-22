@@ -148,9 +148,10 @@ def _verified_merged_pr_head(
             pr.state != "merged"
             or not _COMMIT_SHA_RE.fullmatch(head)
             or not git_ops.is_commit_ancestor(head, branch, cwd=cwd)
+            or git_ops.is_commit_ancestor(head, upstream, cwd=cwd)
         ):
             continue
-        if not git_ops.is_commit_ancestor(head, upstream, cwd=cwd) and not _matches_upstream_squash(
+        if not _matches_upstream_squash(
             head, upstream, cwd=cwd, upstream_patch_ids=upstream_patch_ids,
         ):
             continue
