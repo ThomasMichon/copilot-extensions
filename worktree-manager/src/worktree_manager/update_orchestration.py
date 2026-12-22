@@ -8,7 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 from collections.abc import Callable
-from typing import TYPE_CHECKING, TypedDict
+from typing import TYPE_CHECKING, Literal, TypedDict
 
 from .update_events import UpdateRun
 
@@ -297,6 +297,32 @@ def reconcile_post_update(
         say(f"Legacy runtime pruning skipped: {error}")
 
 
+_PostUpdateHandoffOutcome = Literal["completed", "unsupported", "incomplete"]
+
+
+def _is_unsupported_reconcile_exit(completed: subprocess.CompletedProcess[str]) -> bool:
+    """True when the target slot proved it does not implement ``_post-update-reconcile``."""
+    raw_out = (completed.stdout or "").strip()
+    raw_err = (completed.stderr or "").strip().lower()
+    if completed.returncode == 0:
+        if not raw_out:
+            return False
+        try:
+            payload = json.loads(raw_out)
+        except ValueError:
+            # Older Manager versions fall through unknown subcommands to intro text and exit 0.
+            return True
+        return not (
+            isinstance(payload, dict) and payload.get("action") == _POST_UPDATE_RECONCILE_ACTION
+        )
+    if completed.returncode == 2 and not raw_out:
+        return any(
+            token in raw_err
+            for token in ("unknown command", "unrecognized arguments", "invalid choice")
+        )
+    return False
+
+
 def _run_updated_manager_post_update_reconcile(
     root: Path,
     version: str,
@@ -304,14 +330,23 @@ def _run_updated_manager_post_update_reconcile(
     say: Callable[[str], None],
     *,
     timeout: float = _POST_UPDATE_RECONCILE_TIMEOUT_S,
-) -> bool:
+) -> _PostUpdateHandoffOutcome:
     """Delegate post-update reconciliation to the newly activated Manager slot.
 
-    Returns ``True`` only when the target slot exits 0 and emits the explicit
-    JSON completion contract; older slots that print intro help and exit 0
-    return ``False`` so the caller falls back to in-process reconciliation.
+    Returns:
+    - ``"completed"`` when the target slot exited 0 with the explicit JSON
+      completion contract;
+    - ``"unsupported"`` only when the target slot confirmed it does not expose
+      ``_post-update-reconcile`` (or could not be launched before execution),
+      making outgoing-generation fallback safe;
+    - ``"incomplete"`` after potentially partial execution (timeout, runtime
+      failure, or unexpected output) so the outgoing Manager never overwrites
+      newer shims with older templates.
     """
-    argv = _slot_command(root, version, [_POST_UPDATE_RECONCILE_SUBCOMMAND])
+    try:
+        argv = _slot_command(root, version, [_POST_UPDATE_RECONCILE_SUBCOMMAND])
+    except (OSError, RuntimeError, ValueError):
+        return "unsupported"
     child_env = dict(os.environ if environment is None else environment)
     for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"):
         child_env.pop(key, None)
@@ -329,27 +364,46 @@ def _run_updated_manager_post_update_reconcile(
         from agent_procutil import no_window_kwargs
 
         options.update(no_window_kwargs())
-    completed = subprocess.run(argv, **options)  # type: ignore[call-overload]
-    if completed.returncode != 0:
-        return False
-    raw = (completed.stdout or "").strip()
-    if not raw:
-        return False
     try:
-        payload = json.loads(raw)
-    except ValueError:
-        return False
-    if (
-        not isinstance(payload, dict)
-        or payload.get("action") != _POST_UPDATE_RECONCILE_ACTION
-        or payload.get("ok") is not True
-        or not isinstance(payload.get("messages"), list)
-        or not all(isinstance(item, str) for item in payload["messages"])
-    ):
-        return False
-    for message in payload["messages"]:
-        say(message)
-    return True
+        completed = subprocess.run(argv, **options)  # type: ignore[call-overload]
+    except OSError:
+        return "unsupported"
+    except subprocess.TimeoutExpired:
+        say(
+            f"Updated Manager ({version}) post-update reconciliation timed out after "
+            f"{timeout:.0f}s; preserving newly installed shims and deferring remainder to next run"
+        )
+        return "incomplete"
+    except subprocess.SubprocessError as error:
+        say(
+            f"Updated Manager ({version}) post-update reconciliation did not complete ({error}); "
+            "preserving newly installed shims and deferring remainder to next run"
+        )
+        return "incomplete"
+    if completed.returncode == 0:
+        raw = (completed.stdout or "").strip()
+        if raw:
+            try:
+                payload = json.loads(raw)
+            except ValueError:
+                return "unsupported"
+            if (
+                isinstance(payload, dict)
+                and payload.get("action") == _POST_UPDATE_RECONCILE_ACTION
+                and payload.get("ok") is True
+                and isinstance(payload.get("messages"), list)
+                and all(isinstance(item, str) for item in payload["messages"])
+            ):
+                for message in payload["messages"]:
+                    say(message)
+                return "completed"
+    if _is_unsupported_reconcile_exit(completed):
+        return "unsupported"
+    say(
+        f"Updated Manager ({version}) post-update reconciliation exited {completed.returncode}; "
+        "preserving newly installed shims and deferring remainder to next run"
+    )
+    return "incomplete"
 
 
 def run_update_steps(
@@ -489,7 +543,7 @@ def run_update_steps(
                 run.say("Run `worktree-manager setup --apply` to install the engine first.")
             return 1
     if rc == 0 and not _is_context_bound(environment):
-        handed_off = False
+        handoff_outcome: _PostUpdateHandoffOutcome = "unsupported"
         if su.action == "updated" and not fresh_manager and not reexecuted:
             from . import runtime_identity
 
@@ -498,13 +552,10 @@ def run_update_steps(
             resolved_root = default_root().resolve()
             selected_slot = current_version(resolved_root) or su.version
             if selected_slot and selected_slot != running_generation:
-                try:
-                    handed_off = _run_updated_manager_post_update_reconcile(
-                        resolved_root, selected_slot, environment, run.say,
-                    )
-                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-                    handed_off = False
-        if not handed_off:
+                handoff_outcome = _run_updated_manager_post_update_reconcile(
+                    resolved_root, selected_slot, environment, run.say,
+                )
+        if handoff_outcome == "unsupported":
             reconcile_post_update(run.say, environment=environment)
     if su.action == "auth_required" and rc in (0, 3, 5):
         return 4

@@ -157,12 +157,13 @@ def test_run_update_steps_delegates_post_update_reconcile_to_updated_manager_slo
     assert "Pruned 1 disposable legacy runtime artifact(s)" in run.messages
 
 
-@pytest.mark.parametrize("failure_mode", ["intro-exit-0", "nonzero", "timeout"])
+@pytest.mark.parametrize("failure_mode", ["intro-exit-0", "unsupported-exit-2", "oserror"])
 def test_run_update_steps_falls_back_to_in_process_reconcile_when_updated_slot_lacks_support(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_mode: str,
 ) -> None:
-    """An older target slot that prints intro help with exit 0, exits non-zero,
-    or times out must fall back cleanly to in-process post-update reconciliation."""
+    """An older target slot that confirms it does not support _post-update-reconcile
+    (printing intro help with exit 0, exiting 2 with unknown-command stderr, or
+    failing before process launch) must fall back to in-process reconciliation."""
     _wire_update_steps(monkeypatch, tmp_path, action="updated")
     in_process_shims: list[Path] = []
     monkeypatch.setattr(
@@ -173,9 +174,9 @@ def test_run_update_steps_falls_back_to_in_process_reconcile_when_updated_slot_l
     def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         if failure_mode == "intro-exit-0":
             return subprocess.CompletedProcess(argv, 0, "Worktree Manager — intro\n", "")
-        if failure_mode == "nonzero":
-            return subprocess.CompletedProcess(argv, 2, "", "unknown command")
-        raise subprocess.TimeoutExpired(argv, 60.0)
+        if failure_mode == "unsupported-exit-2":
+            return subprocess.CompletedProcess(argv, 2, "", "unknown command: _post-update-reconcile")
+        raise OSError("cannot launch interpreter")
 
     monkeypatch.setattr(subprocess, "run", fake_run)
     run = _FakeRun()
@@ -184,6 +185,43 @@ def test_run_update_steps_falls_back_to_in_process_reconcile_when_updated_slot_l
     )
     assert rc == 0
     assert len(in_process_shims) == 1
+
+
+@pytest.mark.parametrize("failure_mode", ["timeout", "runtime-exit-1"])
+def test_run_update_steps_preserves_updated_slot_shims_after_partial_child_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_mode: str,
+) -> None:
+    """If the newly installed slot updates shims and then times out or fails
+    during daemon reconciliation/pruning, the outgoing Manager must NOT run its
+    stale shim installer (which would overwrite newer templates)."""
+    _wire_update_steps(monkeypatch, tmp_path, action="updated")
+    shim_file = tmp_path / "runtime_launcher.py"
+    shim_file.write_text("# old-template\n", encoding="utf-8")
+
+    in_process_shims: list[Path] = []
+
+    def stale_in_process_install(home: Path) -> None:
+        in_process_shims.append(home)
+        shim_file.write_text("# stale-outgoing-template\n", encoding="utf-8")
+
+    monkeypatch.setattr(footprint_migration_shims, "install", stale_in_process_install)
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        # Child applies the newer slot's shim before stalling or failing later.
+        shim_file.write_text("# newer-slot-guarded-template\n", encoding="utf-8")
+        if failure_mode == "timeout":
+            raise subprocess.TimeoutExpired(argv, 60.0)
+        return subprocess.CompletedProcess(argv, 1, "", "daemon reconciliation error")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    run = _FakeRun()
+    rc = update_orchestration.run_update_steps(
+        [], run, version="0.20.35-dev1",  # type: ignore[arg-type]
+    )
+    assert rc == 0
+    assert in_process_shims == []
+    assert shim_file.read_text(encoding="utf-8") == "# newer-slot-guarded-template\n"
+    assert any("preserving newly installed shims" in msg for msg in run.messages)
 
 
 def test_run_update_steps_runs_in_process_reconcile_when_manager_already_current(
