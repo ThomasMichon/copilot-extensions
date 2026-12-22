@@ -12,15 +12,17 @@ from typing import Any
 import pytest
 
 from agent_pull_requests import __main__ as cli
-from agent_pull_requests.watch_contract import PRSnapshot
+from agent_pull_requests.watch_contract import Baseline, PRSnapshot
 from agent_pull_requests.watch_daemon import WatchDaemon
 from agent_pull_requests.watch_notification import ACKNOWLEDGED_NOTIFICATIONS
 from agent_pull_requests.watch_provider import (
     NATIVE_SNAPSHOTS,
     NATIVE_TARGET_MATCH,
     decode_snapshot,
+    qualify_native_target,
     target_id,
 )
+from agent_pull_requests.watch_registry import WatchKey, WatchRegistry
 from agent_pull_requests.watch_writer import WatchWriter
 
 _REPO = "Project Name/repo"
@@ -28,13 +30,15 @@ _ORG = "https://dev.azure.com/org"
 _OTHER_ORG = "https://dev.azure.com/other"
 
 
-def _snapshot(api_base: str | None, observed: str | None = None) -> PRSnapshot:
+def _snapshot(
+    api_base: str | None, observed: str | None = None, revision: str = "f",
+) -> PRSnapshot:
     observation: dict[str, Any] = {
         "schema": "agent-worktrees.pr-observation", "version": 1, "provider": "azure-devops",
         "repo": _REPO, "number": 7, "head_sha": "head", "complete": True, "errors": [],
         "votes": [], "approval_events": [], "discussions": [], "policies": [], "gates": [],
         "fingerprints": dict.fromkeys(
-            ("votes", "approvals", "discussions", "policies", "gates"), "f",
+            ("votes", "approvals", "discussions", "policies", "gates"), revision,
         ),
     }
     if observed is not None:
@@ -189,8 +193,38 @@ def test_older_watch_owner_is_refused(
     assert requests == ["health"]
 
 
-def test_target_id_normalizes_the_observation_endpoint_fallback() -> None:
-    assert target_id(_snapshot("", observed=f" {_ORG}/ ")) == _expected(_ORG)
+@pytest.mark.parametrize("api_base,observed,bound", [
+    ("", _ORG, ""),
+    (f" {_ORG}/ ", None, f" {_ORG}/ "),
+])
+def test_retained_pre_upgrade_target_keeps_observing(
+    command: Path, api_base: str, observed: str | None, bound: str,
+) -> None:
+    # ``bound`` is the endpoint saved registrations hashed before qualification existed.
+    snap = _snapshot(api_base, observed=observed)
+    assert target_id(snap) == _expected(bound)
+    reg = WatchRegistry()
+    key = WatchKey(_REPO, 7, str(command))
+    reg.register(
+        key, "owner", until=("threads_changed",), notify={"argv": ["callback"]},
+        acknowledged=True, continuous=True, target_id=_expected(bound),
+        baseline=Baseline.from_snapshot(snap),
+    )
+    retained = WatchRegistry()
+    retained.restore_state(reg.snapshot_state(), strict=True)
+    changed = _snapshot(api_base, observed=observed, revision="g")
+    assert retained.target_matches(key, target_id(changed))
+    assert len(retained.apply_snapshot(key, changed)) == 1
+
+
+def test_qualify_target_reads_the_endpoint_that_target_id_binds(command: Path) -> None:
+    # A present top-level ``api_base`` wins even when empty; only an absent one falls back.
+    assert qualify_native_target(
+        _payload(command), lambda *_: _snapshot("", observed=_ORG),
+    ) == {"matched": False, "error": "native ADO observation capability is unavailable"}
+    assert qualify_native_target(
+        _payload(command), lambda *_: _snapshot(None, observed=f"{_ORG}/"),
+    ) == {"matched": True, "target_id": _expected(_ORG), "protocol": NATIVE_TARGET_MATCH}
 
 
 def test_quiesce_drains_an_admitted_qualification(command: Path) -> None:

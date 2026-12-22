@@ -84,10 +84,10 @@ def _snapshot_target_identity(data: object, repo: str, number: int) -> str | Non
                  or data.get("merged") is True or data.get("pr_state") == "closed")):
         return None
     observation = data["observation"] if isinstance(data.get("observation"), dict) else {}
-    raw_base = data.get("api_base") or observation.get("api_base")
+    raw_base = data["api_base"] if "api_base" in data else observation.get("api_base")
     if not isinstance(raw_base, str) or not raw_base.strip():
         return None
-    target = ["azure-devops", raw_base.strip().rstrip("/"), repo, number]
+    target = ["azure-devops", raw_base.rstrip("/"), repo, number]
     return hashlib.sha256(json.dumps(target).encode()).hexdigest()
 
 

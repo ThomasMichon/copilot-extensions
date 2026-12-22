@@ -26,21 +26,13 @@ _MAX_SNAPSHOT_BYTES = 1_048_576
 _FINGERPRINTS = ("votes", "approvals", "discussions", "policies", "gates")
 
 
-def _native_api_base(snapshot: PRSnapshot) -> str:
-    """Return the snapshot's normalized provider endpoint, or ``""`` if none is reported."""
-    value = snapshot.native_snapshot or {}
-    observation = snapshot.observation or {}
-    for candidate in (value.get("api_base"), observation.get("api_base")):
-        if isinstance(candidate, str) and candidate:
-            return candidate.strip().rstrip("/")
-    return ""
-
-
 def target_id(snapshot: PRSnapshot) -> str:
     """Bind observation to its provider endpoint, repository and PR, not a short slug."""
     value = snapshot.native_snapshot or {}
+    observation = snapshot.observation or {}
     identity = [
-        snapshot.provider, _native_api_base(snapshot), value.get("repo"), value.get("pr"),
+        snapshot.provider, value.get("api_base", observation.get("api_base", "")).rstrip("/"),
+        value.get("repo"), value.get("pr"),
     ]
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 
@@ -80,8 +72,14 @@ def qualify_native_target(
         if native_fetch is None:
             return {"matched": False, "error": "native snapshot capability is unavailable"}
         snap = native_fetch(repo, number, command)
-        if snap.provider != "azure-devops" or not _native_api_base(snap) or (
-            snap.observation is None and not (snap.merged or snap.closed_unmerged)
+        value = snap.native_snapshot or {}
+        observation = snap.observation or {}
+        # Exactly the endpoint target_id() binds: a present top-level api_base wins, even if empty.
+        raw_base = value["api_base"] if "api_base" in value else observation.get("api_base")
+        if (
+            snap.provider != "azure-devops"
+            or snap.observation is None and not (snap.merged or snap.closed_unmerged)
+            or not isinstance(raw_base, str) or not raw_base.strip()
         ):
             return {"matched": False, "error": "native ADO observation capability is unavailable"}
         actual = target_id(snap)

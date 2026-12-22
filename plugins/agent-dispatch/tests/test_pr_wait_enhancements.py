@@ -800,6 +800,7 @@ def test_legacy_negotiation_does_not_probe(monkeypatch: pytest.MonkeyPatch) -> N
     ({"pr": 8}, False),
     ({"observation": None}, False),
     ({"api_base": ""}, False),
+    ({"api_base": "", "observation": {"api_base": "https://dev.azure.com/example"}}, False),
     ({"schema": "other"}, False),
     ({"version": 2}, False),
 ])
@@ -826,6 +827,27 @@ def test_native_snapshot_probe_matches_provider_identity(monkeypatch: pytest.Mon
         expected if matched else None)
     assert delegation.negotiate(_args("Project Name/repo"), command, factory)[2] == (
         "negotiated" if matched else "native_observation_unavailable")
+
+
+def test_native_probe_binds_the_observation_endpoint_like_the_watch_owner(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[2] / "agent-pull-requests" / "src"))
+    provider = importlib.import_module("agent_pull_requests.watch_provider")
+    contract = importlib.import_module("agent_pull_requests.watch_contract")
+    observation = {"api_base": "https://dev.azure.com/example/"}
+    data = {
+        "schema": "agent-worktrees.pr-snapshot", "version": 1, "provider": "azure-devops",
+        "repo": "Project Name/repo", "pr": 7, "observation": observation,
+    }
+    monkeypatch.setattr(procutil, "agent_worktrees_environment", lambda: {})
+    monkeypatch.setattr(procutil, "run_background_capture", lambda *_a, **_kw: SimpleNamespace(
+        returncode=0, stdout=json.dumps(data)))
+    owner_target = provider.target_id(contract.PRSnapshot(
+        provider="azure-devops", observation=observation, native_snapshot=data))
+    command = _command(tmp_path)[0]
+    assert delegation.probe_native_ado_target(command, "Project Name/repo", 7) == owner_target
 
 
 @pytest.mark.parametrize("read_seconds,remaining", [(18.0, 12.0), (30.0, None)])
