@@ -89,34 +89,17 @@ a stale `open`. When it has landed and the worktree is not yet on top of the
 updated default branch, it flags `pull_forward_recommended: true` with a
 `next_action`. Treat that flag as a directive.
 
-The flow is plain git you could run by hand:
-
-```
-git fetch origin && git rebase origin/<default>     # the manual flow
-```
-
-The turn-key helper does exactly that, plus the guards:
+Use the managed command to pull forward:
 
 ```
 agent-worktrees git sync          # the helper
 ```
 
-`sync` fetches the remote and rebases the worktree branch onto
-`<remote>/<default>`, **dropping commits that were squash-merged upstream**
-(they reappear as a single commit on the default branch; git skips them as
-already-applied) while preserving any genuinely-new local commits. It runs
-**mid-flight** -- it does *not* finalize, prune, or push. A dirty tree or a true
-rebase conflict stops it with a clear message instead of guessing; on a conflict
-the rebase auto-aborts so the branch is left untouched -- resolve by hand, then
-re-run. Because the PR squashed your work into one commit, conflicts are
-uncommon.
+`sync` fetches the remote and rebases onto `<remote>/<default>`. It verifies that a tracked merged PR landed before skipping the original PR commits, then replays only the later local commits. A plain `git rebase` can replay commits from a multi-commit squash merge because it does not know the merged PR's original head.
 
-Remote PR branches may be deleted immediately after merge. If the tracked PR
-still appears open when its remote branch is gone, `sync` refreshes that PR's
-provider state itself; a confirmed terminal PR permits pull-forward. It does
-not require retaining the remote branch, delete the local worktree branch, or
-finalize the worktree. An open or unobservable PR with a missing ref still
-refuses rather than inferring a merge.
+If a tracked PR still appears open, `sync` checks its provider when the remote PR branch is missing or the local Git history proves an exact squash match. A match alone does not confirm a merge. If the remote branch is missing and the provider cannot confirm a terminal state, `sync` refuses to proceed.
+
+The command saves the original local head and does not finalize, prune, or push. It stops before rebasing a dirty worktree and aborts a conflicting rebase so the branch is left unchanged.
 
 This is the **review-gate continuation** for efforts: submit the effort PR ->
 it's reviewed + merged -> confirm via `pr-status` -> `git sync` -> build Phase

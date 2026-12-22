@@ -684,9 +684,10 @@ def _fetch_branches(
     )
 
 
-def rebase(onto: str, *, cwd: str | Path) -> bool:
-    """Rebase the current branch onto a ref. Returns True on success."""
-    result = git("rebase", onto, cwd=cwd, check=False, no_hooks=True)
+def rebase(onto: str, *, cwd: str | Path, after: str | None = None) -> bool:
+    """Rebase the current branch, replaying only commits after ``after`` if set."""
+    args = ("--onto", onto, after) if after else (onto,)
+    result = git("rebase", *args, cwd=cwd, check=False, no_hooks=True)
     if result.returncode != 0:
         git("rebase", "--abort", cwd=cwd, check=False)
         return False

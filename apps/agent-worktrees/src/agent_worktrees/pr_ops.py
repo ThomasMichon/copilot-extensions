@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, TypeVar, cast
 
 from . import claim_history, config as cfg
-from . import git_fetch, git_ops, hooks, obligations, output, pr_authority, pr_creation_state, pr_publication_checks, pr_publication_state, pr_publish, publication_deadline, push_diagnostics, tracking
+from . import git_fetch, git_ops, hooks, obligations, output, pr_authority, pr_creation_state, pr_merged_boundary, pr_publication_checks, pr_publication_state, pr_publish, publication_deadline, push_diagnostics, tracking
 from .config import Config, SourceAttribution
 from .pr_patch_ids import (
     _commit_patch_ids as _commit_patch_ids,
@@ -575,6 +575,7 @@ def create_pr(
             if not pr_publish.head_branch_gone(repo, active, worktree_path):
                 break
             active.state = "merged"
+            active.provider_confirmed_terminal = False
             if not active.closed_at:
                 active.closed_at = tracking._now_iso()
             if record is not None:
@@ -852,9 +853,10 @@ def create_pr(
                 "merge-base", upstream_ref, "HEAD", cwd=worktree_path, check=False
             ).stdout.strip()
     elif git_ops.ref_exists(upstream_ref, cwd=worktree_path):
-        # Fresh PR publish: rebase first so git can drop already-merged commits
-        # by patch-id (#546) before any squash happens.
-        if not git_ops.rebase(upstream_ref, cwd=worktree_path):
+        merged_pr = pr_merged_boundary.verified_merged_pr_head(
+            worktree_id, wt_branch, upstream_ref, record=record, cwd=worktree_path,
+        )
+        if not git_ops.rebase(upstream_ref, after=merged_pr[0] if merged_pr else None, cwd=worktree_path):
             _rollback(worktree_path, wt_branch, orig_sha)
             return {**base, "error": (
                 f"Rebase onto {upstream} hit genuine conflicts between the "
