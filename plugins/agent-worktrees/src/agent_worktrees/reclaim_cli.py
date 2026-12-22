@@ -671,6 +671,9 @@ def cmd_restart(args: argparse.Namespace) -> int:
         output._json_output(payload)
         return 0 if payload["ok"] else 1
     wt = payload["worktree_id"]
+    if not payload["ok"] and payload.get("error"):
+        print(f"{wt}: {payload['error']}")
+        return 1
     if not payload["had_session"]:
         print(f"{wt}: no interactive Copilot running (nothing to stop).")
         return 0

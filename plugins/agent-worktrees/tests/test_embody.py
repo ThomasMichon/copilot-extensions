@@ -921,6 +921,37 @@ class TestCmdEmbody:
             saved_expected = None if expected_driver == "repo-default" else expected_driver
             assert tracking.load_record(path).driven_by == saved_expected
 
+    def test_driver_persistence_failure_aborts_embody_before_spawn(
+        self, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], tmp_path: Path,
+        sample_record: tracking.WorktreeRecord,
+    ) -> None:
+        from agent_worktrees import session_driver
+
+        _stub_config(monkeypatch)
+        wt_id = sample_record.worktree_id
+        sample_record.worktree_path = str(tmp_path)
+        monkeypatch.setattr(m, "_repo_for_record", lambda cfg, _: cfg.default_repo)
+        monkeypatch.setattr(worktree_identity, "_resolve_worktree_id", lambda r: r)
+        monkeypatch.setattr(config, "tracking_dir", lambda: tmp_path)
+        tracking.save_record(sample_record, tmp_path / f"{wt_id}.yaml")
+        monkeypatch.setattr(sessions, "has_mux_session", lambda w: False)
+        spawned: list[str] = []
+
+        def _spawn(wt: str, *a: object, **kw: object) -> dict[str, object]:
+            spawned.append(wt)
+            return {"ok": True}
+
+        monkeypatch.setattr(sessions, "mux_new_session", _spawn)
+
+        def fail_stamp(*args: object, **kwargs: object) -> bool:
+            raise session_driver.DriverPersistenceError("disk full")
+
+        monkeypatch.setattr(session_driver, "stamp_driven_by", fail_stamp)
+        assert m.cmd_embody(_ns(worktree_id=wt_id, driver="")) == 3
+        assert spawned == []
+        out = json.loads(capfd.readouterr().out)
+        assert out["ok"] is False and "disk full" in out["error"]
+
     def test_new_creates_worktree_first(self, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
         _stub_config(monkeypatch)
         monkeypatch.setattr(

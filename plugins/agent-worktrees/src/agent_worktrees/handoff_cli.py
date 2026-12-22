@@ -553,7 +553,10 @@ def _cmd_embody(args: argparse.Namespace, target: dict[str, Any]) -> int:
             worktree_trust.ensure_record_trusted(admitted_record, config, environment=env)
         except (FolderTrustError, ExecutionSpaceError) as exc:
             return output._json_error(str(exc), exit_code=3)
-        driver = session_driver.apply_for_embody(env, getattr(args, "driver", None), admitted_record, record_path)
+        try:
+            driver = session_driver.apply_for_embody(env, getattr(args, "driver", None), admitted_record, record_path)
+        except session_driver.DriverPersistenceError as exc:
+            return output._json_error(str(exc), exit_code=3)
         try:
             mux_command = embody_completion.prepare_mux_command(
                 embody_resume.with_resume(launch_cmd, resume_target),
@@ -674,12 +677,7 @@ def _cmd_embody_anchor(args: argparse.Namespace, config: cfg.Config, target: dic
         config, args, work_dir, profile=None, preflight=launch_preflight,
     )
     env = _build_env(None, _repo_session_env(config, work_dir), work_dir=work_dir)
-    raw_driver = getattr(args, "driver", None)
-    if raw_driver is None:
-        driver = (env.get(session_driver.ENV_VAR) or "").strip() or None
-    else:
-        driver = raw_driver.strip() or None
-        env[session_driver.ENV_VAR] = driver or ""
+    driver = session_driver.apply_for_anchor(env, getattr(args, "driver", None))
     _apply_bridge_scope(env, args)
 
     # No worktree record, no repo.worktree_root-scoped lifecycle lock to

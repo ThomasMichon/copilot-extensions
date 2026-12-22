@@ -1528,11 +1528,11 @@ def restart_worktree_copilot(
 
     had_session = has_mux_session(worktree_id)
     captured = mux_session_env_var(worktree_id, session_driver.ENV_VAR) if had_session and driver is None else None
-    driver_fields: dict[str, str | None] = {}
-    if driver is not None or captured:
-        persisted_driver = (driver.strip() or None) if driver is not None else captured
-        session_driver.stamp_driven_by(worktree_id, persisted_driver)
-        driver_fields["driven_by"] = persisted_driver
+    driver_fields, driver_err = session_driver.prepare_restart_driver(
+        worktree_id, had_session=had_session, driver=driver, captured=captured,
+    )
+    if driver_err is not None:
+        return driver_err
     if not had_session:
         _stamp_mux_live_quiet(worktree_id, False)
         return {
@@ -1631,26 +1631,12 @@ def mux_session_env_var(
     worktree_id: str, name: str, *, mux: str | None = None, timeout: float = 2.0,
 ) -> str | None:
     """Read one session-local mux variable without consulting the global environment."""
-    import subprocess
-    from agent_procutil import no_window_kwargs
+    from . import session_driver
 
-    try:
-        mux_bin = _mux_bin(mux)
-        result = subprocess.run(
-            [mux_bin, "show-environment", "-t", _mux_session_target(worktree_id, mux_bin), name],
-            capture_output=True, text=True, timeout=timeout, **no_window_kwargs(),
-        )
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return None
-    if result.returncode != 0:
-        return None
-    for line in result.stdout.splitlines():
-        if line == f"-{name}":
-            return None
-        key, sep, value = line.partition("=")
-        if sep and key == name:
-            return value.strip() or None
-    return None
+    mux_bin = _mux_bin(mux)
+    return session_driver.read_mux_session_env(
+        mux_bin, _mux_session_target(worktree_id, mux_bin), name, timeout=timeout,
+    )
 
 
 def current_mux_session(

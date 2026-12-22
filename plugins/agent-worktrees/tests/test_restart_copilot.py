@@ -185,6 +185,28 @@ def test_restart_cli_driver_override_for_stopped_session(
     assert tracking.load_record(path).driven_by == expected
 
 
+def test_restart_reports_driver_persistence_failure_without_stopping_session(
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    from agent_worktrees import session_driver
+
+    def fail_stamp(*args: object, **kwargs: object) -> bool:
+        raise session_driver.DriverPersistenceError("lock timeout")
+
+    monkeypatch.setattr(session_driver, "stamp_driven_by", fail_stamp)
+    monkeypatch.setattr(sessions, "has_mux_session", lambda _: True)
+    with patch.object(sessions, "kill_tmux_session") as kill:
+        parser = argparse.ArgumentParser()
+        reclaim_cli.add_parsers(parser.add_subparsers())
+        args = parser.parse_args(["restart", "wt-fail", "--no-graceful", "--driver", "", "--json"])
+        assert reclaim_cli.cmd_restart(args) == 1
+    kill.assert_not_called()
+    out = json.loads(capfd.readouterr().out)
+    assert out["ok"] is False and out["method"] == "failed"
+    assert "lock timeout" in out["error"]
+    assert "driven_by" not in out
+
+
 # -- graceful_quit_mux_session ------------------------------------------------
 
 def test_graceful_quit_no_session_returns_true() -> None:

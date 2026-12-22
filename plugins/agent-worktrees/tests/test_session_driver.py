@@ -75,6 +75,22 @@ def test_driver_stamp_does_not_create_missing_record(tmp_path: Path) -> None:
     path = tmp_path / "missing.yaml"
     assert not session_driver.stamp_driven_by("missing", "driver", path=path)
     assert not path.exists()
+    with pytest.raises(session_driver.DriverPersistenceError, match="record not found"):
+        session_driver.stamp_driven_by("missing", "driver", path=path, require_record=True)
+
+
+def test_driver_stamp_raises_on_lock_or_write_failure(
+    monkeypatch: pytest.MonkeyPatch, sample_record: tracking.WorktreeRecord, tmp_path: Path,
+) -> None:
+    path = tmp_path / "worktree.yaml"
+    tracking.save_record(sample_record, path)
+
+    def fail_lock(*args: object, **kwargs: object) -> object:
+        raise TimeoutError("record lock timed out")
+
+    monkeypatch.setattr(tracking, "_RecordLock", fail_lock)
+    with pytest.raises(session_driver.DriverPersistenceError, match="record lock timed out"):
+        session_driver.stamp_driven_by(sample_record.worktree_id, None, path=path)
 
 
 @pytest.mark.parametrize(("mux", "target"), [("tmux", "=wt-test"), ("psmux", "wt-test")])
