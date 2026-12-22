@@ -192,6 +192,7 @@ def test_start_single_docker_member_and_cli_dispatch(
 
     monkeypatch.setattr(cli_main, "load_config", lambda **kwargs: cfg)
     monkeypatch.setattr(lifecycle, "list_containers", lambda _cfg, **_kw: members)
+    monkeypatch.setattr(fleet, "list_containers", lambda _cfg, **_kw: members)
     monkeypatch.setattr(fleet, "start_container", lambda name: started.append(name))
 
     assert cli_main.main(["start", "demo-2"]) == 0
