@@ -82,27 +82,6 @@ except PermissionError as error:
     return result.stdout.strip()
 
 
-def _cache_bytecode_budget_refusal(
-    python: Path, bytecode_dir: Path, cwd: Path, env: dict[str, str],
-) -> str:
-    # On Windows, check_bytecode enforces a strict 50ms descendant ACL budget;
-    # confirm whether a warm -B fallback came from that exact policy bound.
-    result = subprocess.run(
-        [str(python), "-I", "-B", "-c", """
-from pathlib import Path
-import sys
-from agent_procutil.python_cache_permissions import check_bytecode
-try:
-    check_bytecode(Path(sys.argv[1]))
-except PermissionError as error:
-    print(error)
-""", str(bytecode_dir)],
-        cwd=cwd, env=env, capture_output=True, text=True, timeout=30,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=True,
-    )
-    return result.stdout.strip()
-
-
 @pytest.mark.portfolio_tier("T3")
 @pytest.mark.effect("process")
 @pytest.mark.timeout(120)
@@ -140,6 +119,7 @@ def test_generated_shim_external_cache_cold_and_warm(
         "sys.dont_write_bytecode, sys.argv[1:]]))\n",
         encoding="utf-8",
     )
+    bytecode_refusal_log = tmp_path / "check-bytecode-refusals.log"
     if installed:
         procutil = site / "agent_procutil"
         shutil.copytree(
@@ -150,6 +130,22 @@ def test_generated_shim_external_cache_cold_and_warm(
             (procutil / "python_cache.py").write_text(
                 "def cache_arguments(*args, **kwargs):\n"
                 "    raise AssertionError('legacy selector must not be used')\n", encoding="utf-8",
+            )
+        elif os.name == "nt":
+            # Record any check_bytecode refusal directly from the actual selector launch.
+            permissions_file = procutil / "python_cache_permissions.py"
+            permissions_file.write_text(
+                permissions_file.read_text(encoding="utf-8") + (
+                    "\n_original_check_bytecode = check_bytecode\n"
+                    "def check_bytecode(path: Path, *, max_entries: int = 256, seconds: float = 0.05) -> None:\n"
+                    "    try:\n"
+                    "        _original_check_bytecode(path, max_entries=max_entries, seconds=seconds)\n"
+                    "    except PermissionError as _error:\n"
+                    f"        with open({str(bytecode_refusal_log)!r}, 'a', encoding='utf-8') as _stream:\n"
+                    "            _stream.write(str(_error) + '\\n')\n"
+                    "        raise\n"
+                ),
+                encoding="utf-8",
             )
         (slot / ".install-complete.json").write_text(json.dumps({
             "version": slot.name, "completed_at": "fixture", "pid": 0, "payload_hash": "a" * 64,
@@ -248,8 +244,8 @@ def test_generated_shim_external_cache_cold_and_warm(
     before = snapshot()
     cached_before = None
     previous_cache = None
-    bytecode_root: Path | None = None
     for attempt in range(2):
+        bytecode_refusal_log.unlink(missing_ok=True)
         started = time.perf_counter()
         result = subprocess.run(
             [*argv, "argument with spaces"], cwd=tmp_path, env=child_env,
@@ -262,11 +258,11 @@ def test_generated_shim_external_cache_cold_and_warm(
         )
         assert result.returncode == 0, result.stderr
         output = json.loads(result.stdout)
-        if (
-            writable and attempt == 1 and os.name == "nt"
-            and output[2] is True and bytecode_root is not None
-        ):
-            budget_refusal = _cache_bytecode_budget_refusal(python, bytecode_root, tmp_path, child_env)
+        if writable and attempt == 1 and os.name == "nt" and output[2] is True:
+            budget_refusal = (
+                bytecode_refusal_log.read_text(encoding="utf-8").strip()
+                if bytecode_refusal_log.is_file() else ""
+            )
             assert "time budget" in budget_refusal, (budget_refusal, result.stderr)
             record_property("cache_warm_budget_refusal", budget_refusal)
             assert output[0] == 42 and output[3] == ["argument with spaces"]
@@ -288,10 +284,6 @@ def test_generated_shim_external_cache_cold_and_warm(
             prefix = "\\\\?\\" + prefix
         cached = Path(output[1])
         assert cached.is_relative_to(Path(prefix))
-        if bytecode_root is None:
-            relative_parts = cached.relative_to(Path(prefix)).parts
-            assert len(relative_parts) >= 3 and relative_parts[2] == "bytecode"
-            bytecode_root = Path(prefix).joinpath(*relative_parts[:3])
         current = (cached.read_bytes(), cached.stat().st_mtime_ns, cached.stat().st_ino)
         if cached_before is not None:
             assert (cast(Path, previous_cache).read_bytes(), cast(Path, previous_cache).stat().st_mtime_ns,
