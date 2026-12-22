@@ -220,19 +220,17 @@ def _slot_is_usable(root: Path, name: str) -> bool:
 
 def _effective_ordinary_selection(root: Path) -> str | None:
     selector_path = root / "current-version"
-    if not selector_path.is_file():
-        return None
-    try:
-        selected = selector_path.read_text(encoding="utf-8-sig").strip()
-    except (OSError, UnicodeError) as exc:
-        raise ServingReconcileError("selected runtime marker is unavailable") from exc
-    if not selected:
-        return None
+    selected = ""
+    if selector_path.is_file():
+        try:
+            selected = selector_path.read_text(encoding="utf-8-sig").strip()
+        except (OSError, UnicodeError) as exc:
+            raise ServingReconcileError("selected runtime marker is unavailable") from exc
     versions_dir = root / "versions"
     lkg_path = root / "last-known-good"
     if (
         versions_dir.is_dir()
-        and not _slot_is_usable(root, selected)
+        and (not selected or not _slot_is_usable(root, selected))
         and lkg_path.is_file()
     ):
         try:
@@ -241,7 +239,7 @@ def _effective_ordinary_selection(root: Path) -> str | None:
             lkg = ""
         if lkg and _slot_is_usable(root, lkg):
             return lkg
-    return selected
+    return selected or None
 
 
 def resolve_selected_slot_python(root: Path, *, fallback: str | None = None) -> str:

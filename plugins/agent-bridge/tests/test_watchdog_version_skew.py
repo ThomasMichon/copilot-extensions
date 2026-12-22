@@ -78,6 +78,23 @@ def test_incomplete_selected_slot_falls_back_to_last_known_good(tmp_path: Path) 
     assert detect_version_skew(None, running_version=_RUNNING, install_root=tmp_path) is None
 
 
+@pytest.mark.parametrize("current_marker", [None, "", "   \n"])
+def test_missing_or_blank_current_version_uses_last_known_good(
+    tmp_path: Path, current_marker: str | None,
+) -> None:
+    lkg_python = _slot(tmp_path, _SELECTED)
+    (tmp_path / "last-known-good").write_text(f" {_SELECTED}\n", encoding="utf-8-sig")
+    if current_marker is not None:
+        (tmp_path / "current-version").write_text(current_marker, encoding="utf-8")
+    assert source_start.resolve_selected_slot_python(tmp_path) == str(lkg_python)
+    assert detect_version_skew(None, running_version=_RUNNING, install_root=tmp_path) == (
+        _RUNNING, _SELECTED,
+    )
+    with pytest.raises(ServingReconcileError, match="executing runtime is no longer selected"):
+        source_start._check_ordinary_selection(tmp_path, _RUNNING)
+    source_start._check_ordinary_selection(tmp_path, _SELECTED)
+
+
 @pytest.mark.parametrize("marker", [None, "", _SELECTED])
 def test_no_usable_selected_slot_uses_caller_python(tmp_path: Path, marker: str | None) -> None:
     if marker is not None:
@@ -311,14 +328,40 @@ async def test_start_session_persists_bridge_version_for_skew_detection(
     overrides = (session.target.venue or {}).get(REQUEST_OVERRIDES_KEY)
     assert isinstance(overrides, dict)
     assert overrides.get(BRIDGE_VERSION_KEY) == _SELECTED
+    row = tmp_db.get_session(session.session_id)
+    assert row is not None and isinstance(row.get("target_json"), str)
+    persisted_target = SpawnTarget.from_json(row["target_json"])
+    persisted_overrides = (persisted_target.venue or {}).get(REQUEST_OVERRIDES_KEY)
+    assert isinstance(persisted_overrides, dict)
+    assert persisted_overrides.get(BRIDGE_VERSION_KEY) == _SELECTED
 
-    # Simulate an older daemon matching current-version encountering a refresh refusal.
+    # Also verify local controller-origin provenance carries bridge_version.
+    from agent_bridge.venue_plugins import with_controller_origin
+
+    local_target = with_controller_origin(
+        SpawnTarget(type="local", cwd=str(tmp_path), venue={"newer_key": True}),
+        "affinity",
+        caller_session_id="caller-1",
+    )
+    local_overrides = (local_target.venue or {}).get(REQUEST_OVERRIDES_KEY)
+    assert isinstance(local_overrides, dict)
+    assert local_overrides.get(BRIDGE_VERSION_KEY) == _SELECTED
+
+    # Simulate an older daemon matching current-version encountering a refresh refusal
+    # for both the created provider session and a newer local-origin metadata shape.
     monkeypatch.setattr(agent_bridge, "__version__", _RUNNING)
     session.status = SessionStatus.STOPPED
     manager.set_resolver(SimpleNamespace(resolve_async=AsyncMock(side_effect=RuntimeError("schema mismatch"))))
     with pytest.raises(ProviderTargetRefreshError) as exc_info:
         await manager._refresh_provider_target(session)
     assert exc_info.value.public_message == (
+        "Daemon version skew: running agent-bridge 1.0 cannot safely refresh a session "
+        "expecting 2.0; run 'agent-bridge service restart' to activate the current version."
+    )
+    local_session = _session(tmp_db, tmp_path, dict(local_target.venue or {}), SessionStatus.STOPPED)
+    with pytest.raises(ProviderTargetRefreshError) as local_exc:
+        await manager._refresh_provider_target(local_session)
+    assert local_exc.value.public_message == (
         "Daemon version skew: running agent-bridge 1.0 cannot safely refresh a session "
         "expecting 2.0; run 'agent-bridge service restart' to activate the current version."
     )
