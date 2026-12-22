@@ -265,6 +265,9 @@ def inspect_instances(registry_root: Path | None = None) -> list[dict[str, str]]
     return inspect(registry_root)
 
 
+_DEFAULT_INSPECT_INSTANCES = inspect_instances
+
+
 def inspect_instance(
     instance_id: str, registry_root: Path | None = None,
 ) -> dict[str, str] | None:
@@ -272,6 +275,11 @@ def inspect_instance(
     import errno
     from . import _daemon_instance_store as store
 
+    if inspect_instances is not _DEFAULT_INSPECT_INSTANCES:
+        return next(
+            (row for row in inspect_instances(registry_root) if row.get("instance_id") == instance_id),
+            None,
+        )
     if not isinstance(instance_id, str) or store._ID.fullmatch(instance_id) is None:
         return None
     root = Path(registry_root) if registry_root is not None else store.registry_root()

@@ -25,14 +25,10 @@ def test_owned_production_candidate_is_cancelled_before_cleanup_on_selection_fla
     monkeypatch.setattr(daemon_instances, "cleanup_instance", lambda *_args, **_kwargs: (
         SimpleNamespace(status="settled" if stopped else "live")
     ))
-    owned_row = {
+    monkeypatch.setattr(daemon_instances, "inspect_instances", lambda _: [{
         "instance_id": receipt.instance_id, "runtime_root": str(tmp_path),
         "pid": "501", "birth": "owned-birth", "state": "running",
-    }
-    monkeypatch.setattr(
-        daemon_instances, "inspect_instance",
-        lambda iid, _root=None: owned_row if iid == receipt.instance_id else None,
-    )
+    }])
     monkeypatch.setattr(_daemon_instance_identity, "identity_state", lambda *_: "dead" if stopped else "matching")
     monkeypatch.setattr(_daemon_instance_identity, "stop_identity", lambda pid, birth, **_kwargs: (
         stopped.append((pid, birth)) or True

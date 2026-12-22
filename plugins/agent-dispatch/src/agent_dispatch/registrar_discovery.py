@@ -919,7 +919,11 @@ class RegistrarSources:
         trusted_findings: list[Finding] = []
         source_observations: tuple[RegistrarSourceObservation, ...] = ()
         try:
-            discovery = discover_trusted(base=self.base, include_revision=include_revision)
+            discovery = (
+                discover_trusted(base=self.base)
+                if include_revision
+                else discover_trusted(base=self.base, include_revision=False)
+            )
             trusted_authority, trusted = discovery
             source_observations = getattr(discovery, "source_observations", ())
         except RegistrarIndeterminateError as exc:

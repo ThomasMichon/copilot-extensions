@@ -20,6 +20,7 @@ from .supervisor_sources import _wait_step
 from .supervisor_status_io import (
     clear_profiled_withdrawing_phase, queue_profiled_withdrawing_phase,
     read_status, settle_profiled_withdrawing_phase,
+    unconfirmed_readiness_detail as unconfirmed_readiness_detail,
 )
 
 log = logging.getLogger("agent-dispatch.supervisor-source")
@@ -946,6 +947,11 @@ def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -
         return False
     if not settle_profiled_withdrawing_phase(daemon, state, timeout=_SHUTDOWN_GRACE_SECONDS):
         return False
+    if action_inhibited("supervisor-self-update", root=root, automatic=True, logger=log):
+        return _pause_handoff(daemon)
+    if read_current_version(root) != version or not _profile_current(expected["profile_binding"]):
+        state["retargeting"] = True
+        return _retarget_handoff(daemon, state)
     pools = state.setdefault("pools", set())
     pools.update(owned_pools(daemon))
     if not daemon.shutdown() or daemon._units or daemon._managed_uncertain:
@@ -964,9 +970,7 @@ def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -
             return _retarget_handoff(daemon, state)
     except (OSError, RuntimeError, ValueError):
         return False
-    if confirmed is None:
-        return False
-    if read_current_version(root) != version:
+    if confirmed is None or read_current_version(root) != version:
         return False
     if action_inhibited("supervisor-self-update", root=root, automatic=True, logger=log):
         return _pause_handoff(daemon)
@@ -975,11 +979,6 @@ def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -
         return _pause_handoff(daemon)
     daemon.release_singleton()
     return True
-
-
-from .supervisor_status_io import (  # noqa: E402
-    unconfirmed_readiness_detail as unconfirmed_readiness_detail,
-)
 
 
 def entry(args: Any) -> int:

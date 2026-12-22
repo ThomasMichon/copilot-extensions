@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from dropin_registry import ScanAuthority
 
@@ -52,10 +52,10 @@ class TrustedDiscovery:
     declarations: list[ProfileDeclaration]
     source_observations: tuple[RegistrarSourceObservation, ...] = ()
 
-    def __iter__(self) -> Iterator:
+    def __iter__(self) -> Iterator[Any]:
         return iter((self.authority, self.declarations))
 
-    def __getitem__(self, index):
+    def __getitem__(self, index: int) -> Any:
         return (self.authority, self.declarations)[index]
 
     def __len__(self) -> int:
@@ -88,7 +88,7 @@ def observe_trusted(
         authority = ScanAuthority.COMPLETE
     by_name: dict[str, tuple[str, ProfileDeclaration]] = {}
     observations: list[RegistrarSourceObservation] = []
-    snapshot = RepositoryResourceSnapshot(execution=False)
+    resolved_repos: dict[str, tuple[Path, str]] = {}
     for pointer in pointers:
         owner = pointer.effective_owner()
         observation = RegistrarSourceObservation(
@@ -99,7 +99,10 @@ def observe_trusted(
         started = None
         try:
             if pointer.kind == "repo":
+                snapshot = RepositoryResourceSnapshot(execution=False)
+                snapshot._roots.update(resolved_repos)
                 root = snapshot.root(pointer.repository) if pointer.repository else pointer.repo_root()
+                resolved_repos.update(snapshot._roots)
                 observation = replace(observation, root=root.resolve())
                 if include_revision:
                     started = begin_source_revision(root)
