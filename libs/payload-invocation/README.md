@@ -693,6 +693,18 @@ python libs/payload-invocation/generate.py --all --check
 Generated files are committed. CI runs `--all --check` so templates, manifests,
 and payload copies cannot drift.
 
+## Native cache and catalog tests
+
+From the repository root, run the focused integration tests on Windows and POSIX:
+
+```text
+uv run --python 3.12 python tools/run-plugin-tests.py payload-invocation --allow-explicit-tiers --test-file tests/test_generate.py -k "generated_shim_external_cache_cold_and_warm or native_catalog_flight_check_is_passive or flight_snapshot"
+```
+
+Windows needs Git Bash, PowerShell and CMD. On POSIX, use `sh`, Bash and `pwsh`; the PowerShell cases skip if their host is unavailable. Use runner scratch with private, trusted ancestors to verify external bytecode creation and warm reuse. If the host's permissions reject those ancestors, the installed cases verify the no-write fallback instead.
+
+The native cases require explicit T3 selection and do not enter the required unit packet. For the separate read-only readiness boundary, select `tests/test_readiness_dispatcher_imports.py` with the same runner and `--allow-explicit-tiers`.
+
 ## Static checking
 
 The canonical pending project also checks four portable in-process catalog
