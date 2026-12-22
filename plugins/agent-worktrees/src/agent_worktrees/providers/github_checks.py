@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from itertools import pairwise
@@ -20,6 +20,8 @@ FAILED_CONCLUSIONS = frozenset({
 })
 _CONCLUSIONS = FAILED_CONCLUSIONS | {"success", "neutral", "skipped"}
 _RUN_STATES = frozenset({"queued", "in_progress", "completed", "waiting", "requested", "pending"})
+_ACTIONS_APP_ID = 15368
+_ACTIONS_RUN_URL = re.compile(r"/actions/runs/([1-9][0-9]*)(?:/job/[1-9][0-9]*)?(?:[/?#]|$)")
 _TIMESTAMP = re.compile(
     r"(?P<clock>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-5][0-9](?::[0-5][0-9])?)"
     r"(?:[.,](?P<fraction>[0-9]{1,6}))?(?P<offset>Z|[+-][0-9]{2}(?::?[0-5][0-9])?)"
@@ -69,9 +71,135 @@ def _time(value: object) -> datetime | None:
         return None
 
 
-def _superseded_runs(runs: Sequence[object]) -> set[int]:
-    series: dict[tuple[str, int], list[_Attempt]] = {}
-    poisoned: set[tuple[str, int]] = set()
+def _actions_run_id(run: Mapping[str, object]) -> int | None:
+    for field in ("details_url", "html_url"):
+        value = run.get(field)
+        if isinstance(value, str) and (match := _ACTIONS_RUN_URL.search(value)) is not None:
+            return int(match.group(1))
+    return None
+
+
+def _is_actions_run(run: Mapping[str, object], app_id: int) -> bool:
+    app = run.get("app")
+    slug = str(app.get("slug", "")).strip().lower() if isinstance(app, dict) else ""
+    return app_id == _ACTIONS_APP_ID or slug == "github-actions" or _actions_run_id(run) is not None
+
+
+def _suite_id(run: Mapping[str, object]) -> int | None:
+    suite = run.get("check_suite")
+    if not isinstance(suite, dict):
+        return None
+    raw = suite.get("id")
+    return raw if type(raw) is int and raw > 0 else None
+
+
+def _run_lineage(
+    run: Mapping[str, object],
+    app_id: int,
+    workflow_by_run: Mapping[int, int],
+    workflow_by_suite: Mapping[int, int],
+) -> tuple[str, int] | None:
+    suite_id = _suite_id(run)
+    if "check_suite" in run and suite_id is None:
+        return None
+    if _is_actions_run(run, app_id):
+        actions_id = _actions_run_id(run)
+        wf_from_run = workflow_by_run.get(actions_id) if actions_id is not None else None
+        wf_from_suite = workflow_by_suite.get(suite_id) if suite_id is not None else None
+        if wf_from_run is not None and wf_from_suite is not None and wf_from_run != wf_from_suite:
+            return None
+        wf_id = wf_from_run if wf_from_run is not None else wf_from_suite
+        if wf_id is not None:
+            return ("workflow", wf_id)
+        if actions_id is not None:
+            return ("actions-run", actions_id)
+        return ("suite", suite_id) if suite_id is not None else None
+    return ("suite", suite_id) if suite_id is not None else None
+
+
+def _needs_actions_workflow_lineage(runs: Sequence[object]) -> bool:
+    by_key: dict[tuple[str, int], list[tuple[bool, int | None]]] = {}
+    for run in runs:
+        if not isinstance(run, dict):
+            continue
+        name, app = run.get("name"), run.get("app")
+        app_id = app.get("id") if isinstance(app, dict) else None
+        if not isinstance(name, str) or not name.strip() or type(app_id) is not int or app_id <= 0:
+            continue
+        if not _is_actions_run(run, app_id):
+            continue
+        failed = (
+            str(run.get("status", "")).strip().lower() == "completed"
+            and str(run.get("conclusion", "")).strip().lower() in FAILED_CONCLUSIONS
+        )
+        by_key.setdefault((name.casefold(), app_id), []).append((failed, _actions_run_id(run)))
+    for entries in by_key.values():
+        if len(entries) >= 2 and any(failed for failed, _ in entries):
+            run_ids = {run_id for _, run_id in entries if run_id is not None}
+            if len(run_ids) >= 2 or any(run_id is None for _, run_id in entries):
+                return True
+    return False
+
+
+def _read_workflow_lineage(
+    repo: str, sha: str, *, host: str,
+    invoke: Callable[[list[str]], subprocess.CompletedProcess[str]],
+) -> tuple[dict[int, int], dict[int, int]]:
+    workflow_by_run: dict[int, int] = {}
+    workflow_by_suite: dict[int, int] = {}
+    seen_runs: set[int] = set()
+    records = 0
+    for page in range(1, 22):
+        proc = invoke([
+            "gh", "api", "--hostname", host,
+            f"/repos/{repo}/actions/runs?head_sha={sha}&per_page=100&page={page}",
+        ])
+        if proc.returncode != 0:
+            return {}, {}
+        try:
+            body = json.loads(proc.stdout or "")
+        except (ValueError, TypeError):
+            return {}, {}
+        batch = body.get("workflow_runs") if isinstance(body, dict) else None
+        total = body.get("total_count") if isinstance(body, dict) else None
+        if (
+            not isinstance(batch, list) or type(total) is not int
+            or not 0 <= total <= 2_000 or len(batch) > 100
+        ):
+            return {}, {}
+        for item in batch:
+            if not isinstance(item, dict) or item.get("head_sha") != sha:
+                return {}, {}
+            run_id = item.get("id")
+            wf_id = item.get("workflow_id")
+            suite_id = item.get("check_suite_id")
+            if type(run_id) is not int or run_id <= 0 or type(wf_id) is not int or wf_id <= 0:
+                return {}, {}
+            if run_id in seen_runs:
+                continue
+            seen_runs.add(run_id)
+            workflow_by_run[run_id] = wf_id
+            if type(suite_id) is int and suite_id > 0:
+                prev = workflow_by_suite.get(suite_id)
+                if prev is not None and prev != wf_id:
+                    return {}, {}
+                workflow_by_suite[suite_id] = wf_id
+        records += len(batch)
+        if records >= total or len(batch) < 100:
+            return (workflow_by_run, workflow_by_suite) if len(seen_runs) == total else ({}, {})
+    return {}, {}
+
+
+def _superseded_runs(
+    runs: Sequence[object],
+    *,
+    expected_head: str = "",
+    workflow_by_run: Mapping[int, int] = {},
+    workflow_by_suite: Mapping[int, int] = {},
+) -> set[int]:
+    series: dict[tuple[str, int, tuple[str, int]], list[_Attempt]] = {}
+    poisoned_series: set[tuple[str, int, tuple[str, int]]] = set()
+    poisoned_app_name: set[tuple[str, int]] = set()
     for index, run in enumerate(runs):
         if not isinstance(run, dict):
             continue
@@ -84,9 +212,17 @@ def _superseded_runs(runs: Sequence[object]) -> set[int]:
         app_id = app.get("id") if isinstance(app, dict) else None
         if not isinstance(name, str) or not name.strip() or type(app_id) is not int or app_id <= 0:
             continue
-        key = (name.casefold(), app_id)
+        app_key = (name.casefold(), app_id)
+        if expected_head and run.get("head_sha") != expected_head:
+            poisoned_app_name.add(app_key)
+            continue
+        lineage = _run_lineage(run, app_id, workflow_by_run, workflow_by_suite)
+        if lineage is None:
+            poisoned_app_name.add(app_key)
+            continue
+        key = (app_key[0], app_key[1], lineage)
         if type(run_id) is not int or run_id <= 0:
-            poisoned.add(key)
+            poisoned_series.add(key)
             continue
         started = _time(run.get("started_at"))
         raw_end = run.get("completed_at")
@@ -95,27 +231,27 @@ def _superseded_runs(runs: Sequence[object]) -> set[int]:
             started is None or (status == "completed" or raw_end is not None) and finished is None
             or finished is not None and finished < started
         ):
-            poisoned.add(key)
+            poisoned_series.add(key)
             continue
         series.setdefault(key, []).append(_Attempt(index, run_id, started, finished))
 
     superseded: set[int] = set()
     for key, attempts in series.items():
-        if key in poisoned:
+        if key in poisoned_series or (key[0], key[1]) in poisoned_app_name or len(attempts) < 2:
             continue
         attempts.sort(key=lambda attempt: attempt.run_id)
-        if any(a.run_id == b.run_id or a.started > b.started for a, b in pairwise(attempts)):
+        # Every consecutive pair must be strictly sequential (a finished before b
+        # started). Any overlapping pair proves concurrent same-name jobs exist,
+        # so a later third run cannot unambiguously supersede either of them.
+        if any(
+            a.run_id == b.run_id
+            or a.finished is None
+            or b.started < a.finished
+            or (b.finished is not None and b.finished < a.finished)
+            for a, b in pairwise(attempts)
+        ):
             continue
-        # With consistent ID/start ordering, the last run is the strongest
-        # witness. Only finished earlier runs are superseded, and only when the
-        # latest run started at or after they finished (excluding concurrent jobs).
-        latest = attempts[-1]
-        superseded.update(
-            attempt.index for attempt in attempts[:-1]
-            if attempt.finished is not None
-            and latest.started >= attempt.finished
-            and (latest.finished is None or latest.finished >= attempt.finished)
-        )
+        superseded.update(attempt.index for attempt in attempts[:-1])
     return superseded
 
 
@@ -182,14 +318,24 @@ def read_checks(
     ]
     proc = _read_pages(argv, invoke) if renew_per_page else invoke(argv)
     evidence = check_run_evidence_from_pages(proc.stdout or "")
+    runs_complete = evidence.complete and proc.returncode == 0
+    workflow_by_run: dict[int, int] = {}
+    workflow_by_suite: dict[int, int] = {}
+    if runs_complete and _needs_actions_workflow_lineage(evidence.runs):
+        workflow_by_run, workflow_by_suite = _read_workflow_lineage(
+            repo, sha, host=host, invoke=invoke,
+        )
     return checks_from_data(
-        data, evidence.runs, runs_complete=evidence.complete and proc.returncode == 0,
-        expected_head=sha,
+        data, evidence.runs, runs_complete=runs_complete,
+        expected_head=sha, workflow_by_run=workflow_by_run,
+        workflow_by_suite=workflow_by_suite,
     )
 
 
 def checks_from_data(
     data: object, runs: Sequence[object], *, runs_complete: bool, expected_head: str = "",
+    workflow_by_run: Mapping[int, int] | None = None,
+    workflow_by_suite: Mapping[int, int] | None = None,
 ) -> ChecksReport:
     """Normalize native REST evidence and equivalent typed query evidence alike."""
     failures: list[CheckFailure] = []
@@ -267,7 +413,15 @@ def checks_from_data(
             continue
         if run_status == "completed" and str(run.get("conclusion", "")).strip().lower() not in _CONCLUSIONS:
             runs_readable = False
-    superseded = _superseded_runs(runs) if runs_readable else set()
+    superseded = (
+        _superseded_runs(
+            runs,
+            expected_head=expected_head,
+            workflow_by_run=workflow_by_run or {},
+            workflow_by_suite=workflow_by_suite or {},
+        )
+        if runs_readable else set()
+    )
     any_signal = any_signal or bool(runs)
     for index, run in enumerate(runs):
         if not isinstance(run, dict):

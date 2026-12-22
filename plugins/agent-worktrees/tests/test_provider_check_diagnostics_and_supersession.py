@@ -159,10 +159,12 @@ def test_gitea_check_read_does_not_swallow_credential_error(monkeypatch: pytest.
 
 
 def _run(
-    run_id: int, start: str, end: str | None, conclusion: str = "success", *, app: int = 17,
+    run_id: int, start: str, end: str | None, conclusion: str = "success", *,
+    app: int = 17, suite: int = 500,
 ) -> dict[str, object]:
     return {
-        "name": "Build", "id": run_id, "app": {"id": app}, "head_sha": HEAD,
+        "name": "Build", "id": run_id, "app": {"id": app}, "check_suite": {"id": suite},
+        "head_sha": HEAD,
         "status": "completed" if end else "in_progress", "conclusion": conclusion if end else None,
         "started_at": f"2026-01-02T{start}", "completed_at": f"2026-01-02T{end}" if end else None,
         "html_url": f"https://example.test/runs/{run_id}", "output": {"summary": f"Attempt {run_id}"},
@@ -245,6 +247,9 @@ def test_github_paginated_rerun_wakes_watch_and_preserves_history(
     ({**SUCCESS, "started_at": "2026-01-02T10:00:30Z"}, True),
     ({**SUCCESS, "completed_at": "2026-01-02T10:03:00Z"}, True),
     ({**SUCCESS, "head_sha": "b" * 40}, False),
+    ({key: value for key, value in SUCCESS.items() if key != "head_sha"}, True),
+    ({key: value for key, value in SUCCESS.items() if key != "check_suite"}, True),
+    ({**SUCCESS, "check_suite": {"id": 501}}, True),
     ({**SUCCESS, "conclusion": "unknown"}, False),
 ])
 def test_github_requires_positive_proof_to_supersede(new: dict[str, object], complete: bool) -> None:
@@ -366,3 +371,69 @@ def test_github_poisoned_series_and_malformed_run_refuse_supersession() -> None:
     assert malformed.complete is False
     assert malformed.state == "failure" and malformed.failures == (HISTORY,)
     assert malformed.superseded_failures == ()
+
+
+def test_github_three_run_overlap_refuses_supersession() -> None:
+    """If earlier same-series runs A and B overlap, a third run C starting after
+    both finish cannot prove which parallel job C replaced."""
+    run_a = _run(100, "10:00:00Z", "10:05:00Z", "failure")
+    run_b = _run(150, "10:01:00Z", "10:03:00Z", "success")
+    run_c = _run(200, "10:06:00Z", "10:07:00Z", "success")
+    report = _report(run_a, run_b, run_c)
+    assert report.complete is True
+    assert report.state == "failure"
+    assert report.failures == (HISTORY,)
+    assert report.superseded_failures == ()
+
+
+@pytest.mark.parametrize("case", ["same-workflow", "independent-workflows", "workflow-lookup-unavailable"])
+def test_github_actions_requires_stable_workflow_lineage(case: str) -> None:
+    from agent_worktrees.providers.github_checks import read_checks
+
+    old_actions = {
+        **_run(100, "10:00:00Z", "10:01:00Z", "failure", app=15368, suite=1001),
+        "app": {"id": 15368, "slug": "github-actions"},
+        "details_url": f"https://github.com/{REPO}/actions/runs/44100/job/100",
+        "html_url": f"https://github.com/{REPO}/actions/runs/44100/job/100",
+    }
+    new_actions = {
+        **_run(200, "10:05:00Z", "10:06:00Z", "success", app=15368, suite=1002),
+        "app": {"id": 15368, "slug": "github-actions"},
+        "details_url": f"https://github.com/{REPO}/actions/runs/44200/job/200",
+        "html_url": f"https://github.com/{REPO}/actions/runs/44200/job/200",
+    }
+    expected_history = CheckFailure(
+        "Build", "failure", "check-run",
+        f"https://github.com/{REPO}/actions/runs/44100/job/100", "Attempt 100",
+    )
+
+    def invoke(args: list[str]) -> subprocess.CompletedProcess[str]:
+        endpoint = args[-1]
+        if endpoint.endswith("/status"):
+            return subprocess.CompletedProcess(args, 0, '{"statuses":[]}', "")
+        if endpoint.endswith("/check-runs"):
+            payload = {"check_runs": [old_actions, new_actions], "total_count": 2}
+            return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
+        assert "/actions/runs?" in endpoint
+        if case == "workflow-lookup-unavailable":
+            return subprocess.CompletedProcess(args, 1, "", "unavailable")
+        wf_new = 777 if case == "same-workflow" else 888
+        payload = {
+            "total_count": 2,
+            "workflow_runs": [
+                {"id": 44100, "workflow_id": 777, "check_suite_id": 1001, "head_sha": HEAD},
+                {"id": 44200, "workflow_id": wf_new, "check_suite_id": 1002, "head_sha": HEAD},
+            ],
+        }
+        return subprocess.CompletedProcess(args, 0, json.dumps(payload), "")
+
+    report = read_checks(REPO, HEAD, host="github.com", invoke=invoke)
+    assert report.complete is True
+    if case == "same-workflow":
+        assert report.state == "success"
+        assert report.failures == ()
+        assert report.superseded_failures == (expected_history,)
+    else:
+        assert report.state == "failure"
+        assert report.failures == (expected_history,)
+        assert report.superseded_failures == ()
