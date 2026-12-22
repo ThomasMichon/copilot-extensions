@@ -6,9 +6,10 @@ import argparse
 import dataclasses
 import json
 import os
+import shutil
 import subprocess
 import sys
-from pathlib import Path
+from pathlib import Path, PosixPath, PureWindowsPath
 from typing import Any, cast
 
 from agent_procutil import no_window_kwargs
@@ -25,6 +26,23 @@ _DETACHED_CLI_ARGS: argparse.Namespace | None = None
 
 def _emit(payload: Any) -> int:
     return cast(int, _core()._emit(payload))
+
+
+def _wait_command_argv(cmd: tuple[str, ...]) -> list[str]:
+    argv = list(cmd)
+    if os.name == "nt" and argv and PureWindowsPath(argv[0]).suffix.casefold() == ".ps1":
+        shell = shutil.which("pwsh")
+        if shell is None:
+            root = os.environ.get("SystemRoot", r"C:\Windows")
+            try:
+                fallback = Path(root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+            except NotImplementedError:
+                fallback = PosixPath(root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+            shell = str(fallback) if fallback.is_file() else None
+        if shell is None:
+            raise FileNotFoundError("PowerShell is required to execute '.ps1' wait commands on Windows")
+        return [shell, "-NoProfile", "-NonInteractive", "-File", argv[0], *argv[1:]]
+    return argv
 
 
 def _run_resolution_step(step: Any, *, cwd: str | None = None) -> dict[str, Any]:
@@ -431,7 +449,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
     def runner(cmd: tuple[str, ...]) -> int:
         try:
             proc = subprocess.run(  # noqa: S603 -- operator-supplied wait
-                list(cmd), check=False, **no_window_kwargs()
+                _wait_command_argv(cmd), check=False, **no_window_kwargs()
             )
             return proc.returncode
         except (OSError, subprocess.SubprocessError) as exc:

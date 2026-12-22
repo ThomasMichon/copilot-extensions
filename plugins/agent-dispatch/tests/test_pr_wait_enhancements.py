@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import argparse
+import base64
 import importlib
 import json
+import os
+import shutil
+import subprocess
 import sys
 import time
 from collections.abc import Callable, Coroutine, Sequence
@@ -19,10 +23,12 @@ from typing import Any, cast
 import httpx
 import pytest
 
-from agent_dispatch import delegated_waiter_cli as delegation, procutil, tracking
+from agent_dispatch import delegated_waiter_cli as delegation, execution_cli, procutil, tracking
 from agent_dispatch.client import DispatchClient
-from agent_dispatch.delegated_waiter_contract import NOTIFICATIONS, PROTOCOL, TRANSITIONS, validate_delegation
-from agent_dispatch.execution_cli import _cmd_run
+from agent_dispatch.delegated_waiter_contract import (
+    LEGACY_TRANSITIONS, NOTIFICATIONS, PROTOCOL, TRANSITIONS, validate_delegation,
+)
+from agent_dispatch.execution_cli import _cmd_run, _wait_command_argv
 from agent_dispatch.hibernation import RunSpec
 from agent_dispatch.queue import TaskQueue as Queue
 from agent_dispatch.queue_common import RunWaiterWakeOperation
@@ -59,11 +65,10 @@ def _command(tmp_path: Path) -> tuple[str, ...]:
 def _owner(monkeypatch: pytest.MonkeyPatch, capabilities: dict[str, Any] | None = None,
            health: dict[str, Any] | None = None,
            probe: Callable[..., bool] | None = None) -> Callable[..., Any]:
-    import os
     for key in tuple(os.environ):
         if key.startswith("AGENT_DISPATCH_") or key in {
             "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
-            "GH_HOST", "GH_CONFIG_DIR", "AGENT_PULL_REQUESTS_HOME",
+            "GH_HOST", "GH_CONFIG_DIR", "AGENT_PULL_REQUESTS_HOME", "AZURE_DEVOPS_EXT_PAT",
         }:
             monkeypatch.delenv(key)
     monkeypatch.setattr(delegation, "callback_prefix", lambda _: ["callback"])
@@ -129,6 +134,89 @@ def _event_for(spec: dict[str, Any], transitions: list[str]) -> dict[str, Any]:
         "subscriber_id": spec["subscriber_id"], "transitions": transitions, "timed_out": False,
         "pr_state": "open", "merged": False, "review_decision": "", "mergeable": "", "checks_state": "",
     }
+
+
+def test_windows_wait_ps1_prefers_pwsh_and_preserves_arguments(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(execution_cli, "os", SimpleNamespace(name="nt", environ=os.environ))
+    monkeypatch.setattr(shutil, "which", lambda name: "pwsh" if name == "pwsh" else None)
+    script = r"C:\wait scripts\worktrees.ps1"
+    args = ("pr-watch", "wait", "Project Name/RepoName", "7",
+            "--until", "threads_changed", "--until", "policies_changed")
+    assert _wait_command_argv((script, *args)) == [
+        "pwsh", "-NoProfile", "-NonInteractive", "-File", script, *args,
+    ]
+
+
+def test_windows_wait_ps1_uses_system_powershell_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fallback = tmp_path / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    fallback.parent.mkdir(parents=True)
+    fallback.touch()
+    monkeypatch.setattr(execution_cli, "os", SimpleNamespace(
+        name="nt", environ={**os.environ, "SystemRoot": str(tmp_path)},
+    ))
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    assert _wait_command_argv(("wait.ps1", "argument")) == [
+        str(fallback), "-NoProfile", "-NonInteractive", "-File", "wait.ps1", "argument",
+    ]
+
+
+def test_windows_wait_without_powershell_reports_127(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_dispatch import __main__ as cli
+    monkeypatch.setattr(execution_cli, "os", SimpleNamespace(
+        name="nt", environ={**os.environ, "SystemRoot": str(tmp_path)},
+    ))
+    monkeypatch.setattr(shutil, "which", lambda _: None)
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_kw: pytest.fail("no subprocess"))
+    with pytest.raises(FileNotFoundError, match="PowerShell is required"):
+        _wait_command_argv(("wait.ps1",))
+    args = cli.build_parser().parse_args(["run", "--", "wait.ps1", "argument"])
+    assert _cmd_run(args) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)["returncode"] == 127
+    assert "PowerShell is required to execute '.ps1' wait commands on Windows" in output.err
+
+
+@pytest.mark.parametrize("platform,command", [
+    ("nt", ("worktrees.exe", "argument")), ("nt", ("worktrees.cmd", "argument")),
+    ("nt", ()), ("posix", ("worktrees.ps1", "argument")),
+])
+def test_wait_commands_without_windows_ps1_pass_through(
+    monkeypatch: pytest.MonkeyPatch, platform: str, command: tuple[str, ...],
+) -> None:
+    monkeypatch.setattr(execution_cli, "os", SimpleNamespace(name=platform, environ=os.environ))
+    monkeypatch.setattr(shutil, "which", lambda *_: pytest.fail("no PowerShell lookup"))
+    assert _wait_command_argv(command) == list(command)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows .ps1 execution")
+def test_real_windows_ps1_blocking_wait_preserves_arguments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_dispatch import __main__ as cli
+    directory = tmp_path / "wait scripts"
+    directory.mkdir()
+    script = directory / "wait.ps1"
+    script.write_text(
+        "$ErrorActionPreference = 'Stop'\n"
+        "[IO.File]::WriteAllText($env:WAIT_ARGUMENTS_FILE, "
+        "(ConvertTo-Json -InputObject @($args) -Compress))\n"
+        "exit 23\n",
+        encoding="utf-8",
+    )
+    captured = tmp_path / "arguments.json"
+    monkeypatch.setenv("WAIT_ARGUMENTS_FILE", str(captured))
+    arguments = ["pr-watch", "wait", "Project Name/RepoName", "7",
+                 "--until", "threads_changed", "--until", "policies_changed"]
+    args = cli.build_parser().parse_args(["run", "--", str(script), *arguments])
+    assert _cmd_run(args) == 0
+    output = capsys.readouterr()
+    assert json.loads(output.out)["returncode"] == 23
+    assert "WinError 193" not in output.err
+    assert json.loads(captured.read_text(encoding="utf-8")) == arguments
 
 
 @pytest.mark.parametrize("detach,task_id", [(False, "task"), (True, None)])
@@ -258,6 +346,49 @@ def test_repo_validation(repo: str, valid: bool) -> None:
                                     "repo": repo})["repo"] == repo
 
 
+def _replay_spec(repo: str, until: list[str]) -> dict[str, Any]:
+    return {
+        "coordinator_id": "queue", "preparation_id": "replay", "subscriber_id": "dispatch:replay",
+        "repo": repo, "number": 7, "timeout": 300.0, "until": until, "shared": False,
+        "replay": {
+            "binding": {"gateway": "https://gateway.example", "route_prefix": "/services/pr",
+                        "target": "sample", "repo": repo, "caller_scope": "principal:one"},
+            "request_id": "request:replay", "issued_at": 100.0, "deadline_at": 400.0,
+        },
+    }
+
+
+@pytest.mark.parametrize("repo,until,accepted", [
+    ("owner/repo", sorted(LEGACY_TRANSITIONS), True),
+    ("Project Name/RepoName", ["merged"], False),
+    ("owner/repo", ["threads_changed"], False),
+    ("owner/repo", ["policies_changed"], False),
+    ("owner/repo", ["merged", "threads_changed"], False),
+    ("owner/repo", ["closed", "policies_changed"], False),
+])
+def test_service_replay_keeps_legacy_targets_and_transitions(
+    tmp_path: Path, repo: str, until: list[str], accepted: bool,
+) -> None:
+    from agent_dispatch.queue_records import Status
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task_id = task(queue)
+    spec = _replay_spec(repo, until)
+    spec["coordinator_id"] = queue.run_waiter_coordinator_id()
+    if accepted:
+        assert validate_delegation(spec) == spec
+        assert prepare(queue, task_id, spec)["delegation"] == spec
+    else:
+        with pytest.raises(ValueError, match="service replay"):
+            validate_delegation(spec)
+        with pytest.raises(ValueError, match="service replay"):
+            prepare(queue, task_id, spec)
+        current = queue.get(task_id)
+        assert current is not None and current.status == Status.STARTED
+        assert queue.list_pending_run_waiters() == []
+    local = {key: value for key, value in spec.items() if key != "replay"}
+    assert validate_delegation(local) == local
+
+
 def test_cli_accepts_all_native_transitions() -> None:
     from agent_dispatch import __main__ as cli
     assert {"threads_changed", "policies_changed"} <= TRANSITIONS
@@ -304,12 +435,81 @@ def test_native_negotiation_pre_prepare(monkeypatch: pytest.MonkeyPatch, tmp_pat
     assert delegation.negotiate(_args(repo, until), command, factory)[2] == reason
 
 
+@pytest.mark.parametrize("suffix", [".cmd", ".bat"])
+def test_windows_batch_shims_fall_back_before_owner_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str,
+) -> None:
+    factory = _owner(monkeypatch, {"repo_spaces": 1, "transitions": sorted(TRANSITIONS)})
+    monkeypatch.setattr(delegation, "os", SimpleNamespace(name="nt", environ=os.environ))
+    monkeypatch.setattr(delegation, "owner_request", lambda *_: pytest.fail("no owner probe"))
+    command = tmp_path / ("worktrees" + suffix)
+    command.touch()
+    argv = (str(command), "pr-watch", "wait", "Project Name/repo", "7")
+    assert delegation.native_worktrees_command(argv) is None
+    assert delegation.negotiate(_args("Project Name/repo"), argv, factory) == (
+        None, None, "worktrees_command_unavailable",
+    )
+
+
+def test_azure_pat_falls_back_before_owner_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    factory = _owner(monkeypatch)
+    monkeypatch.setenv("AZURE_DEVOPS_EXT_PAT", "synthetic-value")
+    monkeypatch.setattr(procutil, "agent_pull_requests_launch_prefix", lambda: pytest.fail("no owner probe"))
+    assert delegation.negotiate(_args("Project Name/repo"), _command(tmp_path), factory) == (
+        None, None, "caller_context_requires_process",
+    )
+
+
+@pytest.mark.parametrize("available", [False, True])
+def test_windows_ps1_snapshot_uses_attributed_powershell(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, available: bool,
+) -> None:
+    command = tmp_path / "worktrees.ps1"
+    command.touch()
+    monkeypatch.setattr(delegation, "os", SimpleNamespace(name="nt", environ=os.environ))
+    monkeypatch.setattr(shutil, "which", lambda name: "pwsh" if available and name == "pwsh" else None)
+    monkeypatch.setattr(procutil, "agent_worktrees_environment", lambda: {"safe": "value"})
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def run(argv: list[str], **kwargs: Any) -> SimpleNamespace:
+        calls.append((argv, kwargs))
+        return SimpleNamespace(returncode=0, stdout=json.dumps({
+            "provider": "azure-devops", "repo": "Project Name/repo", "pr": 7, "observation": {},
+        }))
+
+    monkeypatch.setattr(procutil, "run_background_capture", run)
+    assert delegation.native_worktrees_command((str(command), "pr-watch", "wait")) == str(command)
+    assert delegation.probe_native_ado_snapshot(str(command), "Project Name/repo", 7) is available
+    if not available:
+        assert calls == []
+        return
+    [(argv, kwargs)] = calls
+    assert argv[:4] == ["pwsh", "-NoProfile", "-NonInteractive", "-EncodedCommand"]
+    assert base64.b64decode(argv[4]).decode("utf-16-le") == (
+        "$ErrorActionPreference = 'Stop'; "
+        "if ($PSVersionTable.PSVersion -lt [version]'7.3') { "
+        "[Console]::Error.WriteLine('native PR commands require PowerShell 7.3 or newer'); "
+        "exit 126 }; "
+        "$PSNativeCommandArgumentPassing = 'Standard'; "
+        "[Console]::InputEncoding = New-Object Text.UTF8Encoding($false); "
+        "[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false); "
+        "$v = [Console]::In.ReadToEnd() | ConvertFrom-Json; "
+        "$nativeArguments = @($v.arguments); "
+        "& $v.command @nativeArguments; exit $LASTEXITCODE"
+    )
+    assert kwargs == {
+        "timeout": 30, "env": {"safe": "value"}, "encoding": "utf-8",
+        "input_text": json.dumps({"command": str(command), "arguments": [
+            "pr-watch", "snapshot", "Project Name/repo", "7", "--json",
+        ]}),
+    }
+
+
 @pytest.mark.parametrize("supports_cwd", [False, True])
 def test_real_native_watch_subscription_and_cwd_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     supports_cwd: bool,
 ) -> None:
-    import os
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "agent-pull-requests" / "src"))
     subscription = importlib.import_module("agent_pull_requests.watch_subscription")
     daemon_module = importlib.import_module("agent_pull_requests.watch_daemon")
@@ -571,6 +771,39 @@ def test_recovery_recognizes_native_subscriber(tmp_path: Path) -> None:
                            owner_status={"native:/path/worktrees:Project Name/repo#7": [spec["subscriber_id"]]}) is None
     assert recovery_reason(waiter, now=150, current_machine="host",
                            owner_status={"native:/path/worktrees:other/repo#7": [spec["subscriber_id"]]}) == "PR watch subscription missing"
+
+
+@pytest.mark.parametrize("order", ["cool-before-arm", "arm-before-stale-cold", "never-arm", "abort"])
+def test_waiter_arm_and_cooling_orders_release_only_active_opt_in(tmp_path: Path, order: str) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task_id, reservation = _suspended(queue, release=True, state="preparing")
+    preparing = queue.list_pending_run_waiters()[0]
+    if order in ("cool-before-arm", "never-arm", "abort"):
+        cold = queue.record_cold(reservation.key, release_exclusive=False)
+        assert cold.state == SpawnState.COLD and cold.exclusive_released is False
+    if order in ("cool-before-arm", "arm-before-stale-cold"):
+        armed = queue.arm_run_waiter(task_id, generation=preparing["generation"], pid=11,
+                                     host="host", start_token="token")
+        assert armed is not None and armed["state"] == "active"
+    if order == "arm-before-stale-cold":
+        assert _reservation(queue, reservation.key).exclusive_released is False
+        cold = queue.record_cold(reservation.key, release_exclusive=False)
+        assert cold.state == SpawnState.COLD and cold.exclusive_released is True
+    if order == "abort":
+        cancelled = queue.cancel_preparing_run_waiter(task_id, generation=preparing["generation"],
+                                                      reason="cancelled before arm")
+        assert cancelled is not None and cancelled["state"] == "retired"
+        queue.record_cold(reservation.key, release_exclusive=False)
+    current = _reservation(queue, reservation.key)
+    released = order in ("cool-before-arm", "arm-before-stale-cold")
+    assert current.exclusive_released is released
+    sibling = queue.create("sibling", exclusive_key="shared")
+    sibling_reservation, ok = queue.reserve_spawn(sibling.id)
+    assert ok is released
+    if released:
+        assert sibling_reservation.task_id == sibling.id
+        assert queue.record_spawn(sibling_reservation.key, session_handle="local-body:sibling",
+                                  startup_complete=True, startup_revision=1).state == SpawnState.SPAWNED
 
 
 def _wake_for_waiter(queue: Queue, task_id: str) -> RunWaiterWakeOperation | None:

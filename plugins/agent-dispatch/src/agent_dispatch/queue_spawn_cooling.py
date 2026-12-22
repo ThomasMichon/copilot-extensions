@@ -54,6 +54,16 @@ def probed_bodies(
     )
 
 
+def _active_release_exclusive_waiter(conn: sqlite3.Connection, task: Task | None) -> bool:
+    if task is None or task.status != Status.SUSPENDED:
+        return False
+    return conn.execute(
+        "SELECT 1 FROM run_waiters WHERE task_id=? AND state='active' AND release_exclusive=1"
+        " AND owner=? AND task_generation=? AND owner_session_id IS ? LIMIT 1",
+        (task.id, task.owner, task.generation, task.owner_session_id),
+    ).fetchone() is not None
+
+
 def cool_gone_owner_bodies(
     queue: TaskQueue, conn: sqlite3.Connection, task_id: str, ts: float, *,
     probed_handle: bool, probed: frozenset[tuple[str, str | None, int | None]],
@@ -84,11 +94,7 @@ def cool_gone_owner_bodies(
         require_no_wake_for_cooling(queue, conn, task, body_gone=True)
     except TaskError:
         return 0
-    waiter_releases = conn.execute(
-        "SELECT 1 FROM run_waiters WHERE task_id=? AND state='active' AND release_exclusive=1"
-        " AND owner=? AND task_generation=? AND owner_session_id IS ? LIMIT 1",
-        (task_id, task.owner, task.generation, task.owner_session_id),
-    ).fetchone() is not None
+    waiter_releases = _active_release_exclusive_waiter(conn, task)
     cooled = 0
     for row in conn.execute(_BODY_SQL, (task_id, SpawnState.SPAWNED)).fetchall():
         if _body(row) not in probed:
@@ -133,11 +139,22 @@ class SpawnCoolingMixin:
             type(startup_revision) is not int or startup_revision < 1
         ):
             raise TaskError("cold transition requires the current startup revision")
+
+        def release_waiter(conn: sqlite3.Connection, row: sqlite3.Row) -> None:
+            if not release_exclusive and _active_release_exclusive_waiter(
+                conn, self._fetch(conn, row["task_id"]),
+            ):
+                conn.execute(
+                    "UPDATE spawn_reservations SET exclusive_released=1"
+                    " WHERE key=? AND exclusive_released=0", (row["key"],),
+                )
+
         return self._update_reservation(
             key, to_state=SpawnState.COLD,
             allowed_from=frozenset({SpawnState.SPAWNED, SpawnState.COLD}),
             expected_startup_revision=startup_revision, cooling_token=cooling_token,
             exclusive_released=release_exclusive or None, now=now,
+            in_transaction=release_waiter,
         )
 
     def claim_spawn_cooling(

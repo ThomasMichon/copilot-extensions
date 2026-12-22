@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import shutil
 import subprocess
 import uuid
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, cast
 
 import httpx
@@ -16,6 +18,19 @@ from .delegated_waiter_contract import (
     positive_timeout, validate_delegation,
 )
 from . import procutil
+
+_NATIVE_PS1_SCRIPT = (
+    "$ErrorActionPreference = 'Stop'; "
+    "if ($PSVersionTable.PSVersion -lt [version]'7.3') { "
+    "[Console]::Error.WriteLine('native PR commands require PowerShell 7.3 or newer'); "
+    "exit 126 }; "
+    "$PSNativeCommandArgumentPassing = 'Standard'; "
+    "[Console]::InputEncoding = New-Object Text.UTF8Encoding($false); "
+    "[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false); "
+    "$v = [Console]::In.ReadToEnd() | ConvertFrom-Json; "
+    "$nativeArguments = @($v.arguments); "
+    "& $v.command @nativeArguments; exit $LASTEXITCODE"
+)
 
 
 def requires_native_watch(repo: str, until: list[str] | tuple[str, ...]) -> bool:
@@ -28,19 +43,35 @@ def native_worktrees_command(command: tuple[str, ...]) -> str | None:
     value = command[0]
     if any(c in value for c in "\0\r\n&|<>^%!"):
         return None
+    if os.name == "nt" and PureWindowsPath(value).suffix.lower() in (".cmd", ".bat"):
+        return None
     try:
         path = Path(value)
         return str(path) if path.is_absolute() and path.is_file() else None
+    except NotImplementedError:
+        return os.path.normpath(value) if os.path.isabs(value) and os.path.isfile(value) else None
     except (OSError, ValueError):
         return None
 
 
 def probe_native_ado_snapshot(worktrees_cmd: str, repo: str, number: int) -> bool:
     try:
-        result = procutil.run_background_capture(
-            [worktrees_cmd, "pr-watch", "snapshot", repo, str(number), "--json"],
-            timeout=30, env=procutil.agent_worktrees_environment(),
-        )
+        arguments = ["pr-watch", "snapshot", repo, str(number), "--json"]
+        if os.name == "nt" and PureWindowsPath(worktrees_cmd).suffix.lower() == ".ps1":
+            pwsh = shutil.which("pwsh")
+            if not pwsh:
+                return False
+            encoded = base64.b64encode(_NATIVE_PS1_SCRIPT.encode("utf-16-le")).decode("ascii")
+            result = procutil.run_background_capture(
+                [pwsh, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                timeout=30, env=procutil.agent_worktrees_environment(),
+                input_text=json.dumps({"command": worktrees_cmd, "arguments": arguments}),
+                encoding="utf-8",
+            )
+        else:
+            result = procutil.run_background_capture(
+                [worktrees_cmd, *arguments], timeout=30, env=procutil.agent_worktrees_environment(),
+            )
         if result is None or result.returncode != 0:
             return False
         data = json.loads(result.stdout)
@@ -87,7 +118,7 @@ def credentials_reconstructable(
         (key.startswith("AGENT_DISPATCH_") and value != intrinsic_environment.get(key))
         or key in {
             "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
-            "GH_HOST", "GH_CONFIG_DIR",
+            "GH_HOST", "GH_CONFIG_DIR", "AZURE_DEVOPS_EXT_PAT",
             "AGENT_PULL_REQUESTS_HOME",
         }
         for key, value in os.environ.items()
