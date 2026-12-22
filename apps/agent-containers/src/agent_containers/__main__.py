@@ -102,13 +102,13 @@ def _main(argv: list[str] | None = None) -> int:
 
     for name, helptext, argname in (
         ("down", "Stop (keep warm) all containers in a fleet", "fleet"),
-        ("start", "Start all stopped containers in a fleet", "fleet"),
+        ("start", "Start stopped containers in a fleet, or a single container", "target"),
         ("rm", "Remove all containers in a fleet (destructive)", "fleet"),
         ("stop", "Stop a single running container", "name"),
         ("remove", "Remove a single (stopped) container", "name"),
     ):
         p = sub.add_parser(name, help=helptext)
-        p.add_argument(argname, help="Fleet name" if argname == "fleet" else "Container name")
+        p.add_argument(argname, help={"fleet": "Fleet name", "target": "Fleet or container name"}.get(argname, "Container name"))
         if name in {"down", "rm"}:
             p.add_argument("--json", action="store_true", help="Emit operation result JSON")
             p.add_argument(
@@ -717,7 +717,7 @@ def _cmd_fleet_op(args: argparse.Namespace) -> int:
             )
         deferred = bool(result.deferred)
     elif args.command == "start":
-        names = fleet_mod.start(config, args.fleet)
+        names = fleet_mod.start(config, args.target)
         print(f"Started: {', '.join(names) if names else '(none)'}")
     elif args.command == "rm":
         result = fleet_mod.remove_fleet(

@@ -36,9 +36,11 @@ agent-containers fleet                   # list members + lease status
 
 Containers are kept warm (stopped, not destroyed). Set an optional
 `max_size` (`>= size`) to let `borrow --fleet <fleet>` grow the fleet one member
-at a time when every member is leased (see *Borrow / release*). `down` stops them, `start`
-restarts them, `rm` removes them, and `rescue-capture` non-destructively copies
-idle restricted-fleet session evidence for publication without stopping members.
+at a time when every member is leased (see *Borrow / release*). `down` stops a
+fleet, `start` restarts a fleet or a single named container, `stop` and `remove`
+target a single container, `rm` removes a fleet, and `rescue-capture`
+non-destructively copies idle restricted-fleet session evidence for publication
+without stopping members.
 
 ## Configuration (`containers.yaml`)
 
