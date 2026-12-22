@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -81,7 +82,13 @@ def test_decode_snapshot_rejects_malformed_superseded_or_omitted_fields(
         decode_snapshot(_envelope(**bad_field), "owner/project", 7)
 
 
-def test_worktrees_snapshot_payload_round_trips_through_watch_provider() -> None:
+def test_worktrees_snapshot_payload_round_trips_through_watch_provider(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.syspath_prepend(str(root / "plugins" / "agent-worktrees" / "src"))
+    for source in (root / "libs").glob("*/src"):
+        monkeypatch.syspath_prepend(str(source))
     from agent_worktrees.pr_checks import CheckFailure
     from agent_worktrees.pr_snapshot import PRSnapshot as WorktreesSnapshot
     from agent_worktrees.pr_snapshot_payload import snapshot_payload

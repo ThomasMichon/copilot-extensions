@@ -8,6 +8,7 @@ from urllib.parse import SplitResult, unquote, urlsplit, urlunsplit
 
 from ..pr_checks import MAX_FAILURES, MAX_TEXT_CHARS, CheckFailure, ChecksReport, diagnostic_text
 from .base import ProviderError
+from .gitea_pagination import CountedResponse
 from .observation_credentials import ObservationCredentialError, ObservationCredentials
 
 _FAILED = ("failure", "error")
@@ -59,17 +60,38 @@ def _url(value: object, api_base: str) -> str:
     return resolved if parsed is not None and _http(parsed) and parsed.netloc == origin.netloc else ""
 
 
-def combined_status_report(data: object, *, api_base: str = "") -> ChecksReport:
+def combined_status_report(
+    data: object,
+    *,
+    api_base: str = "",
+    header_total: int | None = None,
+    require_header_total: bool = False,
+) -> ChecksReport:
     if not isinstance(data, dict) or not isinstance(statuses := data.get("statuses"), list):
         return ChecksReport()
     total = data.get("total_count", len(statuses))
     complete = type(total) is int and total == len(statuses)
-    if not statuses:
-        return ChecksReport(state="none", complete=True) if complete else ChecksReport()
+    if header_total is not None:
+        complete = complete and type(header_total) is int and header_total == len(statuses)
+    elif require_header_total and statuses:
+        complete = False
 
     raw = str(data.get("state", "")).strip().lower()
-    if "state" in data and raw not in (*_FAILED, *_PENDING, "success"):
+    if "state" in data and raw not in (*_FAILED, *_PENDING, "success", ""):
         complete = False
+    if not statuses:
+        if raw in _FAILED:
+            return ChecksReport(
+                "failure",
+                (CheckFailure(
+                    "combined commit status", raw, "commit-status",
+                    description="Provider aggregate failed without an identified failing status.",
+                ),),
+                False,
+                0,
+            )
+        return ChecksReport(state="none", complete=True) if complete else ChecksReport()
+
     pending = raw in _PENDING
     failures: list[CheckFailure] = []
     count = 0
@@ -120,8 +142,21 @@ def read_combined_status(
     if not sha:
         return ChecksReport()
     try:
-        status, body = owner._curl("GET", owner._api(api_base, f"/repos/{repo}/commits/{sha}/status"), token)
-        return combined_status_report(json.loads(body), api_base=api_base) if status == 200 else ChecksReport()
+        response = owner._curl("GET", owner._api(api_base, f"/repos/{repo}/commits/{sha}/status"), token)
+        status, body = response
+        if status != 200:
+            return ChecksReport()
+        if isinstance(response, CountedResponse):
+            header_total: int | None = response.total_count
+            require_header = True
+        else:
+            header_total, require_header = None, False
+        return combined_status_report(
+            json.loads(body),
+            api_base=api_base,
+            header_total=header_total,
+            require_header_total=require_header,
+        )
     except ObservationCredentialError:
         raise
     except (ProviderError, OSError, json.JSONDecodeError):

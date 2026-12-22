@@ -625,3 +625,88 @@ def test_github_actions_optional_403_degrades_without_aborting_snapshot(transpor
             credential_env=lambda: {"GH_TOKEN": "tok"},
             native_read=native_read_401,
         )
+
+
+def test_gitea_header_pagination_catches_page_local_json_total_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees.providers.gitea_pagination import CountedResponse, counted_page
+
+    url = f"{GITEA}/api/v1/repos/{REPO}/commits/{HEAD}/status"
+    assert counted_page("GET", url) is True
+    selected = gitea.GiteaProvider()
+    body = json.dumps({"state": "success", "total_count": 1, "statuses": [_status("success")]})
+
+    # Page 1 has 1 passing status and page-local JSON total_count=1, but X-Total-Count=2.
+    monkeypatch.setattr(selected, "_curl", lambda *_a, **_kw: CountedResponse(200, body, 2))
+    partial = selected._combined_status_report(REPO, HEAD, GITEA, "test-token")
+    assert partial.complete is False and partial.state == ""
+
+    # Missing X-Total-Count header on a counted transport with non-empty statuses is incomplete.
+    monkeypatch.setattr(selected, "_curl", lambda *_a, **_kw: CountedResponse(200, body, None))
+    uncounted = selected._combined_status_report(REPO, HEAD, GITEA, "test-token")
+    assert uncounted.complete is False and uncounted.state == ""
+
+    # Matching X-Total-Count=1 proves the single-page result is complete.
+    monkeypatch.setattr(selected, "_curl", lambda *_a, **_kw: CountedResponse(200, body, 1))
+    full = selected._combined_status_report(REPO, HEAD, GITEA, "test-token")
+    assert full.complete is True and full.state == "success"
+
+
+@pytest.mark.parametrize(("data", "expected_state", "expected_failures"), [
+    ({"state": "unrecognized", "total_count": 0, "statuses": []}, "", 0),
+    ({"state": "failure", "total_count": 0, "statuses": []}, "failure", 1),
+    ({"state": "error", "total_count": 2, "statuses": []}, "failure", 1),
+])
+def test_gitea_empty_statuses_validates_aggregate_state(
+    data: dict[str, object], expected_state: str, expected_failures: int,
+) -> None:
+    report = combined_status_report(data)
+    assert report.complete is False
+    assert report.state == expected_state
+    assert len(report.failures) == expected_failures
+    if expected_failures:
+        assert report.failures[0].name == "combined commit status"
+
+
+def test_github_partial_http_200_workflow_listing_arms_backoff() -> None:
+    from agent_worktrees.providers.github_checks import clear_workflow_lineage_cache, read_checks
+
+    clear_workflow_lineage_cache()
+    old_actions = {
+        **_run(100, "10:00:00Z", "10:01:00Z", "failure", app=15368, suite=1001),
+        "app": {"id": 15368, "slug": "github-actions"},
+        "details_url": f"https://github.com/{REPO}/actions/runs/44100/job/100",
+        "html_url": f"https://github.com/{REPO}/actions/runs/44100/job/100",
+    }
+    new_actions = {
+        **_run(200, "10:05:00Z", "10:06:00Z", "success", app=15368, suite=1002),
+        "app": {"id": 15368, "slug": "github-actions"},
+        "details_url": f"https://github.com/{REPO}/actions/runs/44200/job/200",
+        "html_url": f"https://github.com/{REPO}/actions/runs/44200/job/200",
+    }
+    actions_calls = 0
+
+    def invoke(args: list[str]) -> subprocess.CompletedProcess[str]:
+        nonlocal actions_calls
+        endpoint = args[-1]
+        if endpoint.endswith("/status"):
+            return subprocess.CompletedProcess(args, 0, '{"statuses":[]}', "")
+        if endpoint.endswith("/check-runs"):
+            return subprocess.CompletedProcess(
+                args, 0, json.dumps({"check_runs": [old_actions, new_actions], "total_count": 2}), "",
+            )
+        actions_calls += 1
+        # HTTP 200 listing returns only run 44100, omitting requested run 44200.
+        return subprocess.CompletedProcess(args, 0, json.dumps({
+            "total_count": 1,
+            "workflow_runs": [
+                {"id": 44100, "workflow_id": 777, "event": "pull_request", "check_suite_id": 1001, "head_sha": HEAD},
+            ],
+        }), "")
+
+    first = read_checks(REPO, HEAD, host="github.com", invoke=invoke)
+    second = read_checks(REPO, HEAD, host="github.com", invoke=invoke)
+    assert first.state == "failure" and second.state == "failure"
+    assert first.superseded_failures == () and second.superseded_failures == ()
+    assert actions_calls == 1

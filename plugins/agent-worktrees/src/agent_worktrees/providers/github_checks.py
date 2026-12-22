@@ -278,9 +278,12 @@ def _read_workflow_lineage(
         if records >= total or len(batch) < 100:
             if len(seen_runs) == total:
                 _cache_store(cache_key, workflow_by_run, workflow_by_suite)
-                _WORKFLOW_BACKOFF.pop(backoff_key, None)
                 cached_runs.update(workflow_by_run)
                 cached_suites.update(workflow_by_suite)
+                if need_runs.issubset(cached_runs) and need_suites.issubset(cached_suites):
+                    _WORKFLOW_BACKOFF.pop(backoff_key, None)
+                else:
+                    _record_backoff(backoff_key, now)
                 return cached_runs, cached_suites
             _record_backoff(backoff_key, now)
             return cached_runs, cached_suites
