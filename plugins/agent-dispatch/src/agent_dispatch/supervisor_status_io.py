@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from concurrent.futures import TimeoutError as _FUTURE_TIMEOUT
 from contextlib import contextmanager
 import json
+import logging
 import math
 import os
 import sys
@@ -15,13 +17,43 @@ from typing import Any, cast
 
 from .windows_replace_retry import replace_with_retry
 
+log = logging.getLogger("agent-dispatch.supervisor-daemon")
+
 _STATUS_WRITE_LOCK = threading.Lock()
 _STATUS_PROCESS_START_LOCK = threading.Lock()
 _STATUS_PROCESS_START_PID: int | None = None
 _STATUS_PROCESS_START_PROVIDER: Callable[[int], str | None] | None = None
 _STATUS_PROCESS_START_TOKEN: str | None = None
+_PENDING_HANDOFF_PHASE_CLEARS: set[tuple[str, int, str]] = set()
+_STATUS_READ_ATTEMPTS = 3
+_WITHDRAWING_PUBLISH_ATTEMPTS = 3
 _STATUS_REPLACE_ATTEMPTS = 8
 _STATUS_REPLACE_BACKOFF_SECONDS = 0.025
+
+
+def _status_path_key(path: Path) -> str:
+    return os.path.normcase(os.path.abspath(os.fspath(path)))
+
+
+def _handoff_clear_key(
+    path: Path, pid: int, start_token: str | None,
+) -> tuple[str, int, str] | None:
+    if not isinstance(start_token, str) or not start_token:
+        return None
+    return (_status_path_key(path), pid, start_token)
+
+
+def _read_status_with_retry(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """Read status with bounded retry on transient Windows read contention."""
+    previous: dict[str, Any] | None = None
+    error: str | None = None
+    for attempt in range(_STATUS_READ_ATTEMPTS):
+        previous, error = read_status(path)
+        if error != "status-read-unavailable":
+            break
+        if attempt < _STATUS_READ_ATTEMPTS - 1:
+            time.sleep(_STATUS_REPLACE_BACKOFF_SECONDS)
+    return previous, error
 
 
 def _atomic_write_text(path: Path, text: str, *, pid: int) -> None:
@@ -61,13 +93,26 @@ def write_runtime_status(
         raise RuntimeError("supervisor completion cycle metadata is incomplete")
     path = runtime_status_path(scope)
     path.parent.mkdir(parents=True, exist_ok=True)
+    pid = os.getpid()
+    token = status_process_start_token(pid)
+    clear_key = _handoff_clear_key(path, pid, token)
     with serialized_status_write():
-        previous, _error = read_status(path)
+        previous, error = _read_status_with_retry(path)
+        if error is not None:
+            raise RuntimeError("supervisor completion status is unavailable")
+        prev_gen = (previous or {}).get("generation")
+        if (
+            previous is None
+            or not isinstance(prev_gen, dict)
+            or prev_gen.get("pid") != pid
+        ):
+            raise RuntimeError("supervisor completion status requires matching cycle-start")
+        clear_pending = clear_key is not None and clear_key in _PENDING_HANDOFF_PHASE_CLEARS
         published_cycle_id = (
-            cycle_id if cycle_id is not None else (previous or {}).get("cycle_id")
+            cycle_id if cycle_id is not None else previous.get("cycle_id")
         )
         published_started_at = (
-            started_at if started_at is not None else (previous or {}).get("cycle_started_at")
+            started_at if started_at is not None else previous.get("cycle_started_at")
         )
         payload = {
             "runtime_version": __version__,
@@ -76,22 +121,19 @@ def write_runtime_status(
             "first_cycle_failed": False,
             "cycle_started_at": published_started_at,
             "cycle_id": published_cycle_id,
-            "generation": (previous or {}).get("generation"),
+            "generation": prev_gen,
             "progress": getattr(summary, "progress", None),
             "running": summary.running,
             "backing_off": summary.backing_off,
             "dead": getattr(summary, "dead", []),
         }
         for key in ("owner", "lane_readiness", "profile_binding"):
-            if previous is not None and key in previous:
+            if key in previous:
                 payload[key] = previous[key]
-        prev_gen = (previous or {}).get("generation")
         if (
-            previous is not None
+            not clear_pending
             and "handoff_phase" in previous
-            and isinstance(prev_gen, dict)
-            and prev_gen.get("pid") == os.getpid()
-            and prev_gen.get("start_token") == status_process_start_token(os.getpid())
+            and prev_gen.get("start_token") == token
         ):
             payload["handoff_phase"] = previous["handoff_phase"]
         payload["completed_cycle"] = {
@@ -99,36 +141,60 @@ def write_runtime_status(
             "completed_at": payload["updated_at"], "generation": payload["generation"],
             "runtime_version": __version__,
         }
-        _atomic_write_text(path, json.dumps(payload), pid=os.getpid())
+        _atomic_write_text(path, json.dumps(payload), pid=pid)
+        if clear_pending and clear_key is not None:
+            _PENDING_HANDOFF_PHASE_CLEARS.discard(clear_key)
 
 
-def write_handoff_phase(scope: str, handoff_phase: str | None) -> None:
-    """Tag or clear ``handoff_phase`` on this process's own live status record."""
+def write_handoff_phase(scope: str, handoff_phase: str | None) -> bool:
+    """Tag or clear ``handoff_phase`` on this process's own live status record.
+
+    Returns ``True`` when the status record reflects ``handoff_phase`` (or when
+    clearing and no live own-generation record exists), and ``False`` when the
+    marker could not be published on this process's own live record.
+    """
     path = runtime_status_path(scope)
     pid = os.getpid()
     token = status_process_start_token(pid)
-    if not token:
-        return
+    clear_key = _handoff_clear_key(path, pid, token)
+    if clear_key is None:
+        return False
     with serialized_status_write():
-        previous, error = read_status(path)
-        if error is not None or not isinstance(previous, dict):
-            return
+        if handoff_phase is None:
+            _PENDING_HANDOFF_PHASE_CLEARS.add(clear_key)
+        else:
+            _PENDING_HANDOFF_PHASE_CLEARS.discard(clear_key)
+        previous, error = _read_status_with_retry(path)
+        if error is not None:
+            return False
+        if not isinstance(previous, dict):
+            if handoff_phase is None:
+                _PENDING_HANDOFF_PHASE_CLEARS.discard(clear_key)
+                return True
+            return False
         generation = previous.get("generation")
         if (
             not isinstance(generation, dict)
             or generation.get("pid") != pid
             or generation.get("start_token") != token
         ):
-            return
+            if handoff_phase is None:
+                _PENDING_HANDOFF_PHASE_CLEARS.discard(clear_key)
+                return True
+            return False
         if handoff_phase is None:
             if "handoff_phase" not in previous:
-                return
+                _PENDING_HANDOFF_PHASE_CLEARS.discard(clear_key)
+                return True
             payload = {k: v for k, v in previous.items() if k != "handoff_phase"}
         else:
             if previous.get("handoff_phase") == handoff_phase:
-                return
+                return True
             payload = {**previous, "handoff_phase": handoff_phase}
         _atomic_write_text(path, json.dumps(payload), pid=pid)
+        if handoff_phase is None:
+            _PENDING_HANDOFF_PHASE_CLEARS.discard(clear_key)
+        return True
 
 
 def publish_handoff_phase(daemon: Any, phase_value: str | None) -> None:
@@ -144,6 +210,146 @@ def publish_handoff_phase(daemon: Any, phase_value: str | None) -> None:
         write_handoff_phase(scope, phase_value)
     except (OSError, RuntimeError, ValueError):
         pass
+
+
+def target_slot_version(root: Path, target: Any) -> str | None:
+    """Return the slot version name if ``target`` lives under ``<root>/versions/<version>/...``."""
+    if not isinstance(target, (str, Path)):
+        return None
+    try:
+        versions_parts = Path(root).absolute().parts + ("versions",)
+        target_parts = Path(target).absolute().parts
+    except (OSError, ValueError):
+        return None
+    if len(target_parts) <= len(versions_parts):
+        return None
+    if tuple(os.path.normcase(p) for p in target_parts[: len(versions_parts)]) != tuple(
+        os.path.normcase(p) for p in versions_parts
+    ):
+        return None
+    return target_parts[len(versions_parts)]
+
+
+def handoff_selection_current(
+    daemon: Any, root: Path, expected_version: str | None, target: Any,
+) -> bool:
+    """True when the resolved target slot version and incoming profile still match disk."""
+    from .self_update import read_current_version
+    from .supervisor_source import _profile_current
+
+    slot_version = target_slot_version(root, target)
+    version_to_match = slot_version if slot_version is not None else expected_version
+    if read_current_version(root) != version_to_match:
+        return False
+    binding = getattr(daemon, "_master_profile", None)
+    if binding is not None and not _profile_current(binding.preparation(incoming=True)):
+        return False
+    return True
+
+
+def settle_withdrawing_phase(
+    daemon: Any, *, timeout: float, native_restart: bool,
+) -> bool:
+    """Publish ``handoff_phase='withdrawing'`` before non-profiled shutdown.
+
+    For native/systemd restarts, queue non-blockingly so a stalled optional
+    progress write holding the status lock cannot defer the bounded exit that
+    triggers the service manager's restart. For detached successors, wait up to
+    ``timeout`` for the status worker to settle (with bounded retry on read or
+    replace failures); if the worker stalls past ``timeout``, queue a clear on
+    the same worker and return ``False`` so the incumbent retains the singleton.
+    """
+    from .supervisor_lifecycle import daemon_audit
+    from .supervisor_registration import supervisor_lease_scope
+
+    if native_restart:
+        publish_handoff_phase(daemon, "withdrawing")
+        return True
+
+    scope = supervisor_lease_scope(daemon.machine, daemon.env)
+    queue_fn = getattr(daemon, "queue_handoff_phase", None)
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    published = False
+
+    for attempt in range(_WITHDRAWING_PUBLISH_ATTEMPTS):
+        outcome: list[bool] = []
+
+        def _write(value: str | None) -> None:
+            try:
+                ok = write_handoff_phase(scope, value)
+            except (OSError, RuntimeError, ValueError):
+                outcome.append(False)
+                raise
+            outcome.append(ok)
+
+        if callable(queue_fn):
+            queue_fn("withdrawing", _write)
+            future = getattr(daemon, "_cycle_status_future", None)
+            if future is not None:
+                remaining = max(0.0, deadline - time.monotonic())
+                try:
+                    future.result(timeout=remaining)
+                except (_FUTURE_TIMEOUT, Exception):
+                    pass
+                if not future.done():
+                    publish_handoff_phase(daemon, None)
+                    return False
+        else:
+            try:
+                outcome.append(write_handoff_phase(scope, "withdrawing"))
+            except (OSError, RuntimeError, ValueError):
+                outcome.append(False)
+
+        if outcome and outcome[-1]:
+            published = True
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            break
+        if attempt < _WITHDRAWING_PUBLISH_ATTEMPTS - 1:
+            time.sleep(min(_STATUS_REPLACE_BACKOFF_SECONDS, remaining))
+
+    if not published:
+        daemon_audit(
+            daemon, "handoff", "withdrawing-publication-unconfirmed", outcome="warn",
+        )
+        log.warning(
+            "supervisor self-update: withdrawing handoff_phase publication "
+            "unconfirmed after %d attempts; proceeding with handoff",
+            _WITHDRAWING_PUBLISH_ATTEMPTS,
+        )
+    return True
+
+
+def prepare_non_profiled_handoff(
+    daemon: Any,
+    *,
+    root: Path,
+    selected: str | None,
+    target: Any,
+    timeout: float,
+    native_restart: bool,
+) -> bool:
+    """Publish withdrawing and recheck inhibition/selection before non-profiled shutdown."""
+    from .action_controls import action_inhibited
+    from .supervisor_lifecycle import daemon_audit
+
+    if not native_restart and not handoff_selection_current(daemon, root, selected, target):
+        return False
+    if not settle_withdrawing_phase(daemon, timeout=timeout, native_restart=native_restart):
+        daemon_audit(daemon, "handoff", "status-publication-pending", outcome="deferred")
+        log.warning(
+            "supervisor self-update deferred: handoff phase publication "
+            "still owns its generation; retaining singleton"
+        )
+        return False
+    if action_inhibited("supervisor-self-update", logger=log, root=root, automatic=True):
+        publish_handoff_phase(daemon, None)
+        return False
+    if not native_restart and not handoff_selection_current(daemon, root, selected, target):
+        publish_handoff_phase(daemon, None)
+        return False
+    return True
 
 
 def unconfirmed_readiness_detail(
@@ -209,8 +415,12 @@ def write_cycle_start(
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     generation = {"pid": pid, "start_token": start_token}
+    clear_key = _handoff_clear_key(path, pid, start_token)
     with serialized_status_write():
-        previous, _err = read_status(path)
+        previous, err = _read_status_with_retry(path)
+        if err == "status-read-unavailable":
+            raise RuntimeError("supervisor cycle-start status is unavailable")
+        clear_pending = clear_key is not None and clear_key in _PENDING_HANDOFF_PHASE_CLEARS
         payload = dict(previous or {})
         payload["cycle_started_at"] = started_at
         payload["cycle_id"] = cycle_id
@@ -242,11 +452,15 @@ def write_cycle_start(
             payload["first_cycle_failed"] = first_cycle_failed
         else:
             payload["updated_at"] = (previous or {}).get("updated_at")
+            if clear_pending:
+                payload.pop("handoff_phase", None)
             if first_cycle_failed:
                 payload["first_cycle_failed"] = True
             elif type(payload.get("first_cycle_failed")) is not bool:
                 payload["first_cycle_failed"] = "completed_cycle" not in payload
         _atomic_write_text(path, json.dumps(payload), pid=pid)
+        if clear_pending and clear_key is not None:
+            _PENDING_HANDOFF_PHASE_CLEARS.discard(clear_key)
 
 
 def completed_cycle_ready(payload: dict[str, Any]) -> bool:
@@ -519,8 +733,9 @@ def write_cycle_failure(
         from .companion import process_start_token
 
         start_token = process_start_token(pid)
+    clear_key = _handoff_clear_key(path, pid, start_token)
     with serialized_status_write():
-        payload, error = read_status(path)
+        payload, error = _read_status_with_retry(path)
         if error is not None or payload is None:
             raise RuntimeError("supervisor failure status is unavailable")
         generation = payload.get("generation")
@@ -536,9 +751,14 @@ def write_cycle_failure(
             raise RuntimeError("supervisor progress cycle is unavailable")
         if type(expected_cycle_id) is not int or cycle_id != expected_cycle_id:
             raise RuntimeError("supervisor progress cycle is superseded")
+        clear_pending = clear_key is not None and clear_key in _PENDING_HANDOFF_PHASE_CLEARS
+        if clear_pending:
+            payload.pop("handoff_phase", None)
         payload["cycle_state"] = "failed"
         payload["first_cycle_failed"] = "completed_cycle" not in payload
         _atomic_write_text(path, json.dumps(payload, allow_nan=False), pid=pid)
+        if clear_pending and clear_key is not None:
+            _PENDING_HANDOFF_PHASE_CLEARS.discard(clear_key)
 
 
 def runtime_status_path(scope: str, *, directory: Path | None = None) -> Path:
@@ -600,8 +820,9 @@ def read_status(path: Path) -> tuple[dict[str, Any] | None, str | None]:
 def write_progress(
     path: Path, progress: dict[str, Any], *, pid: int, start_token: str | None,
 ) -> None:
+    clear_key = _handoff_clear_key(path, pid, start_token)
     with serialized_status_write():
-        payload, error = read_status(path)
+        payload, error = _read_status_with_retry(path)
         if error is not None or payload is None:
             raise RuntimeError("supervisor progress snapshot is unavailable")
         if payload.get("cycle_id") != progress.get("cycle_id"):
@@ -613,5 +834,10 @@ def write_progress(
             or generation.get("start_token") != start_token
         ):
             raise RuntimeError("supervisor progress generation is superseded")
+        clear_pending = clear_key is not None and clear_key in _PENDING_HANDOFF_PHASE_CLEARS
+        if clear_pending:
+            payload.pop("handoff_phase", None)
         payload["progress"] = {**progress, "generation": generation}
         _atomic_write_text(path, json.dumps(payload), pid=pid)
+        if clear_pending and clear_key is not None:
+            _PENDING_HANDOFF_PHASE_CLEARS.discard(clear_key)
