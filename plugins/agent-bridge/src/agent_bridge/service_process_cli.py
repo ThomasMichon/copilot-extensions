@@ -473,7 +473,11 @@ def _spawn_watchdog_replacement(
     start_args: list[str] | None = None,
     active_port: int | None = None,
 ) -> None:
-    """Schedule a fresh daemon after the wedged Windows process releases its lock."""
+    """Schedule the selected daemon after the wedged process releases its lock."""
+    from os.path import abspath
+
+    from .source_start import resolve_selected_slot_python
+
     if os.name == "nt":
         from .service_process_identity import WINDOWS_WATCHDOG_START_CODE
 
@@ -500,7 +504,10 @@ def _spawn_watchdog_replacement(
             serving_port = None
         if serving_port == active_port:
             original_args.remove("--passive")
-    argv = [sys.executable, "-c", code, str(delay), *original_args]
+    replacement_python = resolve_selected_slot_python(
+        Path(abspath(_core()._INSTALL_DIR)), fallback=sys.executable,
+    )
+    argv = [replacement_python, "-c", code, str(delay), *original_args]
     _core()._spawn_detached_argv(argv)
 
 

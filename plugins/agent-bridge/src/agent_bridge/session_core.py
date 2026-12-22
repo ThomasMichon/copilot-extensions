@@ -20,13 +20,13 @@ from .models import (
     RetentionConfig,
 )
 from .passive_refresh import JUST_LOADED, InheritedRefresh, stored_target
+from .provider_refresh_diagnostics import record_and_build_refresh_error
 from .session_state import hydrating, publish
 from .session_status import SessionStatus
 from .spawn_target import REQUEST_OVERRIDES_KEY as _REQUEST_OVERRIDES_KEY
 from .session_manager import (
     _format_optional_hours,
     _parse_progress_markers,
-    ProviderTargetRefreshError,
     Session,
     log,
 )
@@ -313,18 +313,20 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
 
         overrides = persisted_venue.get(_REQUEST_OVERRIDES_KEY)
         if not isinstance(overrides, dict):
-            raise ProviderTargetRefreshError(
-                "Provider target predates override provenance; recreate the "
-                "session to adopt the current provider configuration"
+            raise record_and_build_refresh_error(
+                session, db=self._db, reason="missing_overrides",
+                internal_message="Provider target predates override provenance; recreate the "
+                "session to adopt the current provider configuration",
             )
         request_env = overrides.get("env")
         request_copilot_args = overrides.get("copilot_args")
         if not isinstance(request_env, dict) or not isinstance(
             request_copilot_args, list
         ):
-            raise ProviderTargetRefreshError(
-                "Provider target has invalid override provenance; recreate the "
-                "session to adopt the current provider configuration"
+            raise record_and_build_refresh_error(
+                session, db=self._db, reason="invalid_overrides", overrides=overrides,
+                internal_message="Provider target has invalid override provenance; recreate the "
+                "session to adopt the current provider configuration",
             )
         try:
             from .container_fleet_context import restore_fleet_context
@@ -332,15 +334,10 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             with restore_fleet_context(session.agent_name, persisted):
                 resolved = await self._resolver.resolve_async(session.agent_name)
         except Exception as exc:
-            log.warning(
-                "Could not refresh provider target for session %s (%s)",
-                session.session_id,
-                session.agent_name,
-                exc_info=True,
-            )
-            raise ProviderTargetRefreshError(
-                "Current provider target could not be resolved; repair provider "
-                "configuration and retry"
+            raise record_and_build_refresh_error(
+                session, db=self._db, reason="resolver_error", overrides=overrides, cause=exc,
+                internal_message="Current provider target could not be resolved; repair provider "
+                "configuration and retry",
             ) from exc
         refreshed = replace(
             resolved, cwd=persisted.cwd, explicit_cwd=persisted.explicit_cwd,
