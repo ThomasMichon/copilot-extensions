@@ -296,11 +296,13 @@ async def test_oversize_request_closes_connection_but_not_daemon(
 async def test_custody_backend_retains_max_frame_when_ipc_limit_is_lowered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv(_LIMIT_ENV, str(_LIMIT))
+    min_limit = 1024
+    monkeypatch.setenv(_LIMIT_ENV, str(min_limit))
+    generation = "selected-" + ("v" * 900)
     root = tmp_path / "installation"
     root.mkdir()
-    (root / "current-version").write_text("selected", encoding="utf-8")
-    monkeypatch.setattr(incoming, "launch_generation", lambda: "selected")
+    (root / "current-version").write_text(generation, encoding="utf-8")
+    monkeypatch.setattr(incoming, "launch_generation", lambda: generation)
 
     sock = tmp_path / "serve.sock"
     bridge = tmp_path / "bridge.json"
@@ -308,7 +310,7 @@ async def test_custody_backend_retains_max_frame_when_ipc_limit_is_lowered(
         "server": {"type": "stdio", "command": [sys.executable, "-c", _CHILD]},
         "auth": {"kind": "none"},
     }))
-    host = Server(sock, enable_lease=False, version="selected")
+    host = Server(sock, enable_lease=False, version=generation)
     host._runtime_root = root
     task = asyncio.create_task(host.serve_forever())
 
@@ -317,6 +319,7 @@ async def test_custody_backend_retains_max_frame_when_ipc_limit_is_lowered(
             await asyncio.sleep(0.01)
 
     output: list[dict[str, Any]] = []
+    seen_reply_sizes: dict[str, int] = {}
     cfg = load_config(str(bridge))
     connector = BackendConnector(sock, str(bridge), root, cfg, timeout=5)
     orig_exchange = connector._exchange
@@ -325,16 +328,21 @@ async def test_custody_backend_retains_max_frame_when_ipc_limit_is_lowered(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
         token: str | None, request: dict[str, Any],
     ) -> dict[str, Any]:
-        if request.get("op") == "backend":
-            request = {**request, "padding": "p" * (_LIMIT + 512)}
-            assert len(_wire(request)) > _LIMIT
-        return await orig_exchange(reader, writer, token, request)
+        op = str(request.get("op", ""))
+        if op == "backend":
+            request = {**request, "padding": "p" * (min_limit + 512)}
+            assert len(_wire(request)) > min_limit
+        reply = await orig_exchange(reader, writer, token, request)
+        seen_reply_sizes[op] = len(_wire(reply))
+        return reply
 
     monkeypatch.setattr(connector, "_exchange", padded_exchange)
     owner: Any = cast(Any, CustodySession)(cfg, output.append)
     try:
         await asyncio.wait_for(ready(), 5)
         await owner.start(connector)
+        assert seen_reply_sizes["ping"] > min_limit
+        assert seen_reply_sizes["backend"] > min_limit
         await owner.submit({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": "echo", "arguments": {"size": _LIMIT * 3}},
