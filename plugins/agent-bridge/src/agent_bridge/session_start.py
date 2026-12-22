@@ -176,13 +176,14 @@ class _SessionStartMixin:
         target = preapproved_target(target, manual_permissions=permission_callback is not None)
         privileged_relay = relay_agent(target) is not None
         if self._provider_backed_target(target) or privileged_relay:
+            from . import __version__ as _bridge_version
             target = replace(
                 target,
                 venue={
                     **(target.venue or {}),
                     _REQUEST_OVERRIDES_KEY: {
                         **(existing_overrides if isinstance(existing_overrides, dict) else {}),
-                        "env": request_env,
+                        "env": request_env, "bridge_version": _bridge_version,
                         "copilot_args": request_copilot_args,
                         **({"mcp_servers": mcp_servers} if privileged_relay else {}),
                     },

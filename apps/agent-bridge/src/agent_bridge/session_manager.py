@@ -570,6 +570,11 @@ class ProviderTargetRefreshError(RuntimeError):
         "provider configuration or recreate the session."
     )
 
+    def __init__(self, message: str = "", *, public_message: str | None = None) -> None:
+        super().__init__(message)
+        if public_message is not None:
+            self.public_message = public_message
+
 
 def _workspace_key(
     agent_name: str | None,

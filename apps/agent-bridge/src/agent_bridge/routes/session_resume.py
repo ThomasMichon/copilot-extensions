@@ -55,7 +55,7 @@ async def resume_session(
     except ProviderTargetRefreshError as exc:
         raise HTTPException(
             status_code=502,
-            detail=ProviderTargetRefreshError.public_message,
+            detail=exc.public_message,
         ) from exc
     except (ConnectionError, TimeoutError, asyncio.TimeoutError, RuntimeError) as exc:
         from ..acp_diagnostics import connection_error_detail, unwrap_resume_error
