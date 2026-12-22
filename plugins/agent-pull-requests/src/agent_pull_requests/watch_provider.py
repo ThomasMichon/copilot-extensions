@@ -9,27 +9,98 @@ import re
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
-from .watch_contract import PRSnapshot
-from .native_command import run_observation_command as run_command
 from agent_procutil.owned_process import OwnedCleanupError
+
+from .native_command import run_observation_command as run_command
+from .watch_contract import PRSnapshot
 
 NATIVE_SNAPSHOTS = "native_snapshots/v1"
 CONTINUOUS_NOTIFICATIONS = "continuous_notifications/v1"
+NATIVE_TARGET_MATCH = "native_target_match/v1"
+NATIVE_CAPABILITIES = (NATIVE_SNAPSHOTS, CONTINUOUS_NOTIFICATIONS, NATIVE_TARGET_MATCH)
+_TARGET_MISMATCH = "native target does not match expected provider scope"
 NATIVE_SNAPSHOT_TIMEOUT = 60.0
 _MAX_SNAPSHOT_BYTES = 1_048_576
 _FINGERPRINTS = ("votes", "approvals", "discussions", "policies", "gates")
 
 
+def _native_api_base(snapshot: PRSnapshot) -> str:
+    """Return the snapshot's normalized provider endpoint, or ``""`` if none is reported."""
+    value = snapshot.native_snapshot or {}
+    observation = snapshot.observation or {}
+    for candidate in (value.get("api_base"), observation.get("api_base")):
+        if isinstance(candidate, str) and candidate:
+            return candidate.strip().rstrip("/")
+    return ""
+
+
 def target_id(snapshot: PRSnapshot) -> str:
     """Bind observation to its provider endpoint, repository and PR, not a short slug."""
     value = snapshot.native_snapshot or {}
-    observation = snapshot.observation or {}
     identity = [
-        snapshot.provider, value.get("api_base", observation.get("api_base", "")).rstrip("/"),
-        value.get("repo"), value.get("pr"),
+        snapshot.provider, _native_api_base(snapshot), value.get("repo"), value.get("pr"),
     ]
     return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
+def validate_expected_target_id(value: object) -> str:
+    """Require the lowercase SHA-256 form produced by :func:`target_id`."""
+    if not isinstance(value, str) or re.fullmatch(r"[0-9a-f]{64}", value) is None:
+        raise ValueError("invalid expected target identity")
+    return value
+
+
+def check_expected_target(payload: dict[str, Any], native_target: str) -> str | None:
+    """Return why a registration must be refused for its expected target, if it must."""
+    if "expected_target_id" not in payload:
+        return None
+    if not native_target:
+        return "expected target identity requires a native worktrees command"
+    try:
+        expected = validate_expected_target_id(payload["expected_target_id"])
+    except ValueError as exc:
+        return str(exc)
+    return None if expected == native_target else _TARGET_MISMATCH
+
+
+def qualify_native_target(
+    payload: dict[str, Any],
+    native_fetch: Callable[[str, int, str], PRSnapshot] | None,
+    target_matches: Callable[[str, int, str, str], bool] | None = None,
+) -> dict[str, Any]:
+    """Compare a caller's target with this owner's own read; never registers or persists."""
+    try:
+        repo, number = payload.get("repo"), payload.get("number")
+        if not isinstance(repo, str) or not repo.strip() or type(number) is not int or number <= 0:
+            raise ValueError("repo and positive number are required")
+        command = command_path(payload.get("worktrees_command"))
+        expected = validate_expected_target_id(payload.get("expected_target_id"))
+        if native_fetch is None:
+            return {"matched": False, "error": "native snapshot capability is unavailable"}
+        snap = native_fetch(repo, number, command)
+        if snap.provider != "azure-devops" or not _native_api_base(snap) or (
+            snap.observation is None and not (snap.merged or snap.closed_unmerged)
+        ):
+            return {"matched": False, "error": "native ADO observation capability is unavailable"}
+        actual = target_id(snap)
+        matched = actual == expected
+        # An existing binding for this key would refuse the later registration.
+        conflicting = (
+            matched and target_matches is not None
+            and not target_matches(repo, number, command, actual)
+        )
+    except Exception:
+        return {"matched": False, "error": "native target qualification is unavailable"}
+    error = (
+        "native target changed; cancel the prior binding explicitly" if conflicting
+        else None if matched else _TARGET_MISMATCH
+    )
+    return {
+        "matched": error is None, "target_id": actual, "protocol": NATIVE_TARGET_MATCH,
+        **({} if error is None else {"error": error}),
+    }
 
 
 def _run_native(argv: list[str]) -> subprocess.CompletedProcess[str]:

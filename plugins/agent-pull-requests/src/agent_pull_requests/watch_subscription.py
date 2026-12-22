@@ -18,7 +18,13 @@ from .watch_notification import (
     validate_cwd,
     validate_notify,
 )
-from .watch_provider import CONTINUOUS_NOTIFICATIONS, NATIVE_SNAPSHOTS, command_path
+from .watch_provider import (
+    CONTINUOUS_NOTIFICATIONS,
+    NATIVE_SNAPSHOTS,
+    NATIVE_TARGET_MATCH,
+    command_path,
+    validate_expected_target_id,
+)
 
 NOTIFY_CONTEXT_CHOICES = ("caller", "legacy")
 
@@ -85,8 +91,83 @@ def add_subscribe_parser(
         "--continuous", action="store_true",
         help="retain native acknowledged subscription through terminal delivery",
     )
+    watch_subscribe.add_argument(
+        "--expected-target-id",
+        help="refuse registration unless the native target_id matches (native_target_match/v1)",
+    )
     watch_subscribe.set_defaults(handler=handler)
     return watch_subscribe
+
+
+def add_qualify_parser(
+    subparsers: Any,
+    *,
+    repo_type: Callable[[str], str],
+    handler: Callable[[argparse.Namespace], int],
+) -> argparse.ArgumentParser:
+    qualify_target: argparse.ArgumentParser = subparsers.add_parser(
+        "qualify-target",
+        help="compare a native PR target with the running watch owner; never registers or boots",
+    )
+    qualify_target.add_argument("--repo", required=True, type=repo_type)
+    qualify_target.add_argument("--number", required=True, type=int)
+    qualify_target.add_argument("--worktrees-command", required=True)
+    qualify_target.add_argument("--expected-target-id", required=True)
+    qualify_target.add_argument("--json", action="store_true")
+    qualify_target.set_defaults(handler=handler)
+    return qualify_target
+
+
+def add_watch_parsers(
+    subparsers: Any,
+    *,
+    repo_type: Callable[[str], str],
+    subscribe_handler: Callable[[argparse.Namespace], int],
+    unsubscribe_handler: Callable[[argparse.Namespace], int],
+    qualify_handler: Callable[[argparse.Namespace], int],
+) -> None:
+    add_subscribe_parser(subparsers, repo_type=repo_type, handler=subscribe_handler)
+    watch_unsubscribe = subparsers.add_parser(
+        "unsubscribe", help="cancel a registration or its pending delivery"
+    )
+    watch_unsubscribe.add_argument("--repo", required=True, type=repo_type)
+    watch_unsubscribe.add_argument("--number", required=True, type=int)
+    watch_unsubscribe.add_argument("--subscriber-id", required=True)
+    watch_unsubscribe.add_argument("--registration-id", help="cancel only this exact registration")
+    watch_unsubscribe.add_argument("--worktrees-command")
+    watch_unsubscribe.add_argument("--json", action="store_true")
+    watch_unsubscribe.set_defaults(handler=unsubscribe_handler)
+    add_qualify_parser(subparsers, repo_type=repo_type, handler=qualify_handler)
+
+
+def qualify(
+    args: Any,
+    request: Callable[[str, dict[str, Any]], dict[str, Any]],
+) -> int:
+    expected = ""
+    try:
+        command = command_path(args.worktrees_command)
+        expected = validate_expected_target_id(args.expected_target_id)
+        if args.number <= 0:
+            raise ValueError("a positive PR number is required")
+        health = request("health", {"repo": "", "number": 0})
+        capabilities = health.get("capabilities") if isinstance(health, dict) else None
+        if not isinstance(capabilities, list) or any(
+            name not in capabilities for name in (NATIVE_SNAPSHOTS, NATIVE_TARGET_MATCH)
+        ):
+            raise ValueError("watch owner lacks native_target_match/v1")
+        result = request("qualify_target", {
+            "repo": args.repo, "number": args.number, "worktrees_command": command,
+            "expected_target_id": expected,
+        })
+    except ValueError as exc:
+        result = {"matched": False, "error": str(exc)}
+    print(json.dumps(result, indent=2, sort_keys=True) if args.json else result)
+    matched = (
+        isinstance(result, dict) and result.get("matched") is True
+        and result.get("target_id") == expected and result.get("protocol") == NATIVE_TARGET_MATCH
+    )
+    return 0 if matched else 1
 
 
 def _registration_echo_valid(
@@ -183,11 +264,16 @@ def subscribe(
         command = getattr(args, "worktrees_command", None)
         if command:
             payload["worktrees_command"] = command_path(command)
+        expected_target = getattr(args, "expected_target_id", None)
+        if expected_target is not None:
+            if not command:
+                raise ValueError("expected target identity requires a native worktrees command")
+            payload["expected_target_id"] = validate_expected_target_id(expected_target)
         if continuous:
             if not command or not acknowledged:
                 raise ValueError("continuous subscriptions require native acknowledged snapshots")
             payload["continuous"] = True
-        if acknowledged or uses_callback_cwd:
+        if acknowledged or uses_callback_cwd or expected_target is not None:
             health = request("health", {"repo": "", "number": 0})
             raw_capabilities = health.get("capabilities") if isinstance(health, dict) else None
             capabilities = raw_capabilities if isinstance(raw_capabilities, list) else []
@@ -195,6 +281,8 @@ def subscribe(
                 raise ValueError("watch owner lacks acknowledged_notifications/v1")
             if acknowledged and command and NATIVE_SNAPSHOTS not in capabilities:
                 raise ValueError("watch owner lacks native_snapshots/v1")
+            if expected_target is not None and NATIVE_TARGET_MATCH not in capabilities:
+                raise ValueError("watch owner lacks native_target_match/v1")
             if continuous and CONTINUOUS_NOTIFICATIONS not in capabilities:
                 raise ValueError("watch owner lacks continuous_notifications/v1")
             if uses_callback_cwd and SUBSCRIBER_CWD not in capabilities:
@@ -234,6 +322,7 @@ def subscribe(
         if command and isinstance(result, dict) and result.get("registered") and (
             result.get("snapshot_protocol") != "agent-worktrees.pr-snapshot/v1"
             or (continuous and result.get("continuous") is not True)
+            or (expected_target is not None and result.get("target_id") != expected_target)
         ):
             result = {
                 "error": "ambiguous native registration; reconcile before retry",

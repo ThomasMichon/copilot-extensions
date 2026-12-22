@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import shutil
 import subprocess
-import tempfile
 import time
 import uuid
 from collections.abc import Callable
@@ -22,6 +22,9 @@ from .delegated_waiter_contract import (
 )
 from . import procutil
 
+NATIVE_TARGET_MATCH = "native_target_match/v1"
+# Targets qualified by negotiate() and consumed by activate() in this process.
+_QUALIFIED_TARGETS: dict[str, str] = {}
 _NATIVE_PS1_SCRIPT = (
     "$ErrorActionPreference = 'Stop'; "
     "if ($PSVersionTable.PSVersion -lt [version]'7.3') { "
@@ -71,9 +74,11 @@ def native_worktrees_command(command: tuple[str, ...]) -> str | None:
         return None
 
 
-def _snapshot_target_identity(data: object, repo: str, number: int) -> tuple[str, str, str, int] | None:
-    """Return the endpoint-bound target the watch owner would bind, or ``None`` if unusable."""
-    if not (isinstance(data, dict) and data.get("provider") == "azure-devops"
+def _snapshot_target_identity(data: object, repo: str, number: int) -> str | None:
+    """Return the watch owner's ``target_id`` for a v1 snapshot, or ``None`` if unusable."""
+    if not (isinstance(data, dict) and data.get("schema") == "agent-worktrees.pr-snapshot"
+            and type(data.get("version")) is int and data["version"] == 1
+            and data.get("provider") == "azure-devops"
             and data.get("repo") == repo and type(data.get("pr")) is int and data["pr"] == number
             and (data.get("observation") is not None
                  or data.get("merged") is True or data.get("pr_state") == "closed")):
@@ -82,13 +87,12 @@ def _snapshot_target_identity(data: object, repo: str, number: int) -> tuple[str
     raw_base = data.get("api_base") or observation.get("api_base")
     if not isinstance(raw_base, str) or not raw_base.strip():
         return None
-    return "azure-devops", raw_base.strip().rstrip("/"), repo, number
+    target = ["azure-devops", raw_base.strip().rstrip("/"), repo, number]
+    return hashlib.sha256(json.dumps(target).encode()).hexdigest()
 
 
-def _probe_ado_target(worktrees_cmd: str, repo: str, number: int, *, timeout: float,
-                      cwd: Path | None = None) -> tuple[str, str, str, int] | None:
-    if timeout <= 0:
-        return None
+def probe_native_ado_target(worktrees_cmd: str, repo: str, number: int) -> str | None:
+    """Read the caller's snapshot once and return its provider-scoped ``target_id``."""
     try:
         arguments = ["pr-watch", "snapshot", repo, str(number), "--json"]
         if os.name == "nt" and PureWindowsPath(worktrees_cmd).suffix.lower() == ".ps1":
@@ -98,14 +102,14 @@ def _probe_ado_target(worktrees_cmd: str, repo: str, number: int, *, timeout: fl
             encoded = base64.b64encode(_NATIVE_PS1_SCRIPT.encode("utf-16-le")).decode("ascii")
             result = procutil.run_background_capture(
                 [pwsh, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-                timeout=timeout, env=procutil.agent_worktrees_environment(), cwd=cwd,
+                timeout=30, env=procutil.agent_worktrees_environment(),
                 input_text=json.dumps({"command": worktrees_cmd, "arguments": arguments}),
                 encoding="utf-8",
             )
         else:
             result = procutil.run_background_capture(
-                [worktrees_cmd, *arguments], timeout=timeout,
-                env=procutil.agent_worktrees_environment(), cwd=cwd,
+                [worktrees_cmd, *arguments], timeout=30,
+                env=procutil.agent_worktrees_environment(),
             )
         if result is None or result.returncode != 0:
             return None
@@ -119,20 +123,6 @@ def _probe_ado_target(worktrees_cmd: str, repo: str, number: int, *, timeout: fl
         return None
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, TypeError):
         return None
-
-
-def probe_native_ado_snapshot(worktrees_cmd: str, repo: str, number: int) -> bool:
-    # The resident watch daemon re-reads outside any worktree, so both contexts must name one target.
-    deadline = time.monotonic() + 30.0
-    caller_target = _probe_ado_target(worktrees_cmd, repo, number, timeout=deadline - time.monotonic())
-    if caller_target is None:
-        return False
-    # Ignored cleanup errors keep a Windows PermissionError from shadowing retained cleanup custody.
-    with tempfile.TemporaryDirectory(prefix="agent-dispatch-probe-", ignore_cleanup_errors=True) as neutral_dir:
-        resident_target = _probe_ado_target(
-            worktrees_cmd, repo, number, timeout=deadline - time.monotonic(), cwd=Path(neutral_dir),
-        )
-    return resident_target == caller_target
 
 
 def owner_request(prefix: list[str], *args: str) -> dict[str, Any]:
@@ -229,12 +219,23 @@ def negotiate(args: Any, command: tuple[str, ...], client_factory: Callable[...,
             or type(health.get("pid")) is not int or health["pid"] <= 0
         ):
             return None, None, "watch_protocol_unavailable"
-        if native:
-            if ("native_snapshots/v1" not in health["capabilities"]
-                    or "subscriber_cwd/v1" not in health["capabilities"]):
+        if worktrees_cmd is not None:
+            if any(name not in health["capabilities"] for name in
+                   ("native_snapshots/v1", "subscriber_cwd/v1", NATIVE_TARGET_MATCH)):
                 return None, None, "watch_protocol_unavailable"
-            if worktrees_cmd is None or not probe_native_ado_snapshot(worktrees_cmd, identity["repo"], identity["number"]):
+            target = probe_native_ado_target(worktrees_cmd, identity["repo"], identity["number"])
+            if target is None:
                 return None, None, "native_observation_unavailable"
+            # The resident owner reads in its own environment; it must agree before suspension.
+            qualified = owner_request(
+                prefix, "qualify-target", "--repo", identity["repo"],
+                "--number", str(identity["number"]), "--worktrees-command", worktrees_cmd,
+                "--expected-target-id", target,
+            )
+            if (qualified.get("matched") is not True or qualified.get("target_id") != target
+                    or qualified.get("protocol") != NATIVE_TARGET_MATCH):
+                return None, None, "native_observation_unavailable"
+            _QUALIFIED_TARGETS[identity["preparation_id"]] = target
     except (OSError, RuntimeError, httpx.HTTPError, ValueError, KeyError, AttributeError):
         return None, None, "optional_owner_not_ready"
     return identity, prefix, "negotiated"
@@ -280,6 +281,7 @@ def activate(args: Any, spec: Any, prepared: dict[str, Any], prefix: list[str],
     for transition in identity["until"]:
         argv += ["--until", transition]
     native = requires_native_watch(identity["repo"], identity["until"])
+    target: str | None = None
     # Resolve the runtime at delivery, not registration: dormant subscriptions
     # outlive ordinary version-slot garbage collection.
     try:
@@ -287,7 +289,11 @@ def activate(args: Any, spec: Any, prepared: dict[str, Any], prefix: list[str],
             worktrees_cmd = native_worktrees_command(spec.command)
             if worktrees_cmd is None:
                 raise ValueError("worktrees_command_unavailable")
-            argv += ["--worktrees-command", worktrees_cmd]
+            target = (_QUALIFIED_TARGETS.pop(identity["preparation_id"], None)
+                      or probe_native_ado_target(worktrees_cmd, identity["repo"], identity["number"]))
+            if not target:
+                raise ValueError("native_target_unavailable")
+            argv += ["--worktrees-command", worktrees_cmd, "--expected-target-id", target]
         callback = callback_argv(spec.task_id, generation, identity)
         result = procutil.run_background_capture(
             [*prefix, "watch", *argv, "--notify-argv", *callback], timeout=30,
@@ -299,7 +305,10 @@ def activate(args: Any, spec: Any, prepared: dict[str, Any], prefix: list[str],
             result.returncode or not isinstance(registration, dict)
             or registration.get("registered") is not True
             or registration.get("notification_protocol") != NOTIFICATIONS
-            or (native and registration.get("snapshot_protocol") != "agent-worktrees.pr-snapshot/v1")
+            or (native and (
+                registration.get("snapshot_protocol") != "agent-worktrees.pr-snapshot/v1"
+                or registration.get("target_id") != target
+            ))
         ):
             raise RuntimeError("ambiguous_watch_registration")
         armed_identity = {**identity, "registration_id": registration.get("registration_id")}
