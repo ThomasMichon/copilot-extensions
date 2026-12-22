@@ -7,12 +7,15 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
+import time
 import uuid
 from collections.abc import Callable
 from pathlib import Path, PureWindowsPath
 from typing import Any, cast
 
 import httpx
+from agent_procutil.owned_process import OwnedCleanupError
 from .delegated_waiter_contract import (
     LEGACY_TRANSITIONS, NATIVE_ONLY_TRANSITIONS, NOTIFICATIONS, PROTOCOL,
     positive_timeout, validate_delegation,
@@ -37,8 +40,22 @@ def requires_native_watch(repo: str, until: list[str] | tuple[str, ...]) -> bool
     return " " in repo or any(t in NATIVE_ONLY_TRANSITIONS for t in until)
 
 
+def _has_worktrees_scope_override(args: tuple[str, ...]) -> bool:
+    # ``pr-watch wait`` accepts argparse abbreviations; a delegated watch cannot honor these.
+    for token in args:
+        if token == "--":
+            break
+        name = token.split("=", 1)[0]
+        if name.startswith("-p") or (len(name) >= 3 and any(
+            option.startswith(name) for option in ("--host", "--config", "--token", "--project")
+        )):
+            return True
+    return False
+
+
 def native_worktrees_command(command: tuple[str, ...]) -> str | None:
-    if len(command) < 3 or command[1:3] != ("pr-watch", "wait") or not isinstance(command[0], str):
+    if (len(command) < 3 or command[1:3] != ("pr-watch", "wait") or not isinstance(command[0], str)
+            or _has_worktrees_scope_override(command[3:])):
         return None
     value = command[0]
     if any(c in value for c in "\0\r\n&|<>^%!"):
@@ -54,33 +71,68 @@ def native_worktrees_command(command: tuple[str, ...]) -> str | None:
         return None
 
 
-def probe_native_ado_snapshot(worktrees_cmd: str, repo: str, number: int) -> bool:
+def _snapshot_target_identity(data: object, repo: str, number: int) -> tuple[str, str, str, int] | None:
+    """Return the endpoint-bound target the watch owner would bind, or ``None`` if unusable."""
+    if not (isinstance(data, dict) and data.get("provider") == "azure-devops"
+            and data.get("repo") == repo and type(data.get("pr")) is int and data["pr"] == number
+            and (data.get("observation") is not None
+                 or data.get("merged") is True or data.get("pr_state") == "closed")):
+        return None
+    observation = data["observation"] if isinstance(data.get("observation"), dict) else {}
+    raw_base = data.get("api_base") or observation.get("api_base")
+    if not isinstance(raw_base, str) or not raw_base.strip():
+        return None
+    return "azure-devops", raw_base.strip().rstrip("/"), repo, number
+
+
+def _probe_ado_target(worktrees_cmd: str, repo: str, number: int, *, timeout: float,
+                      cwd: Path | None = None) -> tuple[str, str, str, int] | None:
+    if timeout <= 0:
+        return None
     try:
         arguments = ["pr-watch", "snapshot", repo, str(number), "--json"]
         if os.name == "nt" and PureWindowsPath(worktrees_cmd).suffix.lower() == ".ps1":
             pwsh = shutil.which("pwsh")
             if not pwsh:
-                return False
+                return None
             encoded = base64.b64encode(_NATIVE_PS1_SCRIPT.encode("utf-16-le")).decode("ascii")
             result = procutil.run_background_capture(
                 [pwsh, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-                timeout=30, env=procutil.agent_worktrees_environment(),
+                timeout=timeout, env=procutil.agent_worktrees_environment(), cwd=cwd,
                 input_text=json.dumps({"command": worktrees_cmd, "arguments": arguments}),
                 encoding="utf-8",
             )
         else:
             result = procutil.run_background_capture(
-                [worktrees_cmd, *arguments], timeout=30, env=procutil.agent_worktrees_environment(),
+                [worktrees_cmd, *arguments], timeout=timeout,
+                env=procutil.agent_worktrees_environment(), cwd=cwd,
             )
         if result is None or result.returncode != 0:
-            return False
-        data = json.loads(result.stdout)
-        return bool(isinstance(data, dict) and data.get("provider") == "azure-devops"
-                    and data.get("repo") == repo and type(data.get("pr")) is int
-                    and data["pr"] == number and (data.get("observation") is not None
-                    or data.get("merged") is True or data.get("pr_state") == "closed"))
+            return None
+        return _snapshot_target_identity(json.loads(result.stdout), repo, number)
+    except OwnedCleanupError as cleanup_error:
+        # Fall back only once the retained Job/pipes are settled; otherwise keep custody.
+        try:
+            cleanup_error.retry_cleanup(deadline=time.monotonic() + 5.0)
+        except Exception as retry_exc:
+            raise cleanup_error from retry_exc
+        return None
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, TypeError):
+        return None
+
+
+def probe_native_ado_snapshot(worktrees_cmd: str, repo: str, number: int) -> bool:
+    # The resident watch daemon re-reads outside any worktree, so both contexts must name one target.
+    deadline = time.monotonic() + 30.0
+    caller_target = _probe_ado_target(worktrees_cmd, repo, number, timeout=deadline - time.monotonic())
+    if caller_target is None:
         return False
+    # Ignored cleanup errors keep a Windows PermissionError from shadowing retained cleanup custody.
+    with tempfile.TemporaryDirectory(prefix="agent-dispatch-probe-", ignore_cleanup_errors=True) as neutral_dir:
+        resident_target = _probe_ado_target(
+            worktrees_cmd, repo, number, timeout=deadline - time.monotonic(), cwd=Path(neutral_dir),
+        )
+    return resident_target == caller_target
 
 
 def owner_request(prefix: list[str], *args: str) -> dict[str, Any]:
@@ -113,13 +165,15 @@ def credentials_reconstructable(
         return False
     if any("token" in part.lower() or "credential" in part.lower() for part in command):
         return False
+    if command[1:3] == ("pr-watch", "wait") and _has_worktrees_scope_override(command[3:]):
+        return False
     intrinsic_environment = intrinsic_environment or {}
     return not any(
         (key.startswith("AGENT_DISPATCH_") and value != intrinsic_environment.get(key))
         or key in {
             "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
             "GH_HOST", "GH_CONFIG_DIR", "AZURE_DEVOPS_EXT_PAT",
-            "AGENT_PULL_REQUESTS_HOME",
+            "AGENT_PULL_REQUESTS_HOME", "AGENT_WORKTREES_BIND_PROJECT",
         }
         for key, value in os.environ.items()
     )

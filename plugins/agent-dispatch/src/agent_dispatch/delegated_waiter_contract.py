@@ -37,7 +37,6 @@ def validate_pr_repo(value: object) -> bool:
         re.fullmatch(r"[\w.-]+(?: [\w.-]+)*", left)
         and re.fullmatch(r"[\w.-]+", right)
         and left not in (".", "..") and right not in (".", "..")
-        and ".." not in left and ".." not in right
     )
 
 

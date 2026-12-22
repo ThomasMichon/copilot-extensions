@@ -7,6 +7,7 @@ import argparse
 import base64
 import importlib
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -23,10 +24,11 @@ from typing import Any, cast
 import httpx
 import pytest
 
+from agent_procutil.owned_process import OwnedCleanupError
 from agent_dispatch import delegated_waiter_cli as delegation, execution_cli, procutil, tracking
 from agent_dispatch.client import DispatchClient
 from agent_dispatch.delegated_waiter_contract import (
-    LEGACY_TRANSITIONS, NOTIFICATIONS, PROTOCOL, TRANSITIONS, validate_delegation,
+    LEGACY_TRANSITIONS, NOTIFICATIONS, PROTOCOL, TRANSITIONS, validate_delegation, validate_event,
 )
 from agent_dispatch.execution_cli import _cmd_run, _wait_command_argv
 from agent_dispatch.hibernation import RunSpec
@@ -62,15 +64,70 @@ def _command(tmp_path: Path) -> tuple[str, ...]:
     return (str(command), "pr-watch", "wait", "example/project", "7")
 
 
-def _owner(monkeypatch: pytest.MonkeyPatch, capabilities: dict[str, Any] | None = None,
-           health: dict[str, Any] | None = None,
-           probe: Callable[..., bool] | None = None) -> Callable[..., Any]:
+def _clear_caller_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     for key in tuple(os.environ):
         if key.startswith("AGENT_DISPATCH_") or key in {
             "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
             "GH_HOST", "GH_CONFIG_DIR", "AGENT_PULL_REQUESTS_HOME", "AZURE_DEVOPS_EXT_PAT",
+            "AGENT_WORKTREES_BIND_PROJECT",
         }:
             monkeypatch.delenv(key)
+
+
+def _watch_daemon(monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                  native_fetch: Callable[..., Any] | None = None,
+                  supports_cwd: bool = True) -> SimpleNamespace:
+    """Route owner CLI calls to an in-process WatchDaemon; every other capture runs for real."""
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "agent-pull-requests" / "src"))
+    subscription = importlib.import_module("agent_pull_requests.watch_subscription")
+    daemon_module = importlib.import_module("agent_pull_requests.watch_daemon")
+    contract = importlib.import_module("agent_pull_requests.watch_contract")
+    provider = importlib.import_module("agent_pull_requests.watch_provider")
+    _clear_caller_environment(monkeypatch)
+    monkeypatch.setattr("agent_dispatch.delegated_waiter_context.capture", lambda: (None, {}))
+    monkeypatch.setattr(delegation, "callback_prefix", lambda _: ["callback"])
+    monkeypatch.setattr(procutil, "agent_pull_requests_launch_prefix", lambda: ["owner"])
+    daemon = daemon_module.WatchDaemon(
+        fetch=lambda *_: contract.PRSnapshot(), native_fetch=native_fetch or provider.fetch_snapshot,
+        notify=lambda _: 0, state_root=tmp_path, persist=True, poll_interval=60,
+    )
+    daemon.set_state_storage(read_state=lambda: [], write_state=lambda *_: None,
+                             timeout=3, supports_callback_cwd=supports_cwd)
+    parser = argparse.ArgumentParser()
+    subscription.add_subscribe_parser(parser.add_subparsers(dest="action", required=True),
+                                      repo_type=lambda value: value, handler=lambda _: 0)
+    requests: list[str] = []
+    registrations: list[dict[str, Any]] = []
+
+    def request(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+        requests.append(kind)
+        if kind == "register":
+            registrations.append(payload)
+        return cast(dict[str, Any], daemon.compute(kind, payload))
+
+    real_capture = procutil.run_background_capture
+
+    def run(argv: list[str], **kwargs: Any) -> Any:
+        if argv[:2] != ["owner", "watch"]:
+            return real_capture(argv, **kwargs)
+        if argv[2] == "health":
+            return SimpleNamespace(returncode=0, stdout=json.dumps(request("health", {})))
+        assert argv[2] == "subscribe"
+        args = parser.parse_args(argv[2:])
+        output = StringIO()
+        with redirect_stdout(output):
+            result = subscription.subscribe(args, request)
+        return SimpleNamespace(returncode=result, stdout=output.getvalue())
+
+    monkeypatch.setattr(procutil, "run_background_capture", run)
+    return SimpleNamespace(daemon=daemon, subscription=subscription, parser=parser, request=request,
+                           requests=requests, registrations=registrations)
+
+
+def _owner(monkeypatch: pytest.MonkeyPatch, capabilities: dict[str, Any] | None = None,
+           health: dict[str, Any] | None = None,
+           probe: Callable[..., bool] | None = None) -> Callable[..., Any]:
+    _clear_caller_environment(monkeypatch)
     monkeypatch.setattr(delegation, "callback_prefix", lambda _: ["callback"])
     monkeypatch.setattr("agent_dispatch.delegated_waiter_context.capture", lambda: (None, {}))
     monkeypatch.setattr(procutil, "agent_pull_requests_launch_prefix", lambda: ["owner"])
@@ -329,21 +386,65 @@ def test_both_cooling_paths_release_only_active_opt_in(tmp_path: Path, release: 
                                   startup_complete=True, startup_revision=1).state == SpawnState.SPAWNED
 
 
+@pytest.mark.parametrize("supersede", [False, True])
+def test_supervisor_cooling_leaves_waiter_release_to_record_cold(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, supersede: bool,
+) -> None:
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task_id, reservation = _suspended(queue, release=True)
+    passed: list[bool] = []
+
+    class Client(QueueBackedClient):
+        def get(self, task_id: str) -> dict[str, Any]:
+            task_obj = self._q.get(task_id)
+            assert task_obj is not None
+            return {**asdict(task_obj), "run_waiter": run_waiter_summary(_active(self._q, task_id))}
+
+        def record_cold(self, key: str, *, release_exclusive: bool = False,
+                        startup_revision: int | None = None,
+                        cooling_token: str | None = None) -> dict[str, Any]:
+            passed.append(release_exclusive)
+            if supersede:  # An opt-out waiter replaces the snapshotted opt-in one.
+                newer = queue.prepare_run_waiter(
+                    task_id, worker_id="worker", resume_worktree="host/wt", host="host",
+                    command=["wait"], reason="waiting", release_exclusive=False,
+                )
+                assert queue.arm_run_waiter(task_id, generation=newer["generation"], pid=12,
+                                            host="host", start_token="newer") is not None
+            return asdict(queue.record_cold(key, release_exclusive=release_exclusive,
+                                            startup_revision=startup_revision,
+                                            cooling_token=cooling_token))
+
+    supervisor = Supervisor(cast(DispatchClient, Client(queue)), spawn_fn=_no_spawn,
+                            dormant_grace_seconds=0, local_cold_fn=lambda _: True,
+                            local_body_verdict_fn=lambda _: tracking.LIVE)
+    caplog.set_level(logging.INFO, logger="agent-dispatch.supervisor")
+    assert supervisor.cool_dormant_bodies() == 1
+    assert passed == [False]
+    current = _reservation(queue, reservation.key)
+    assert current.state == SpawnState.COLD
+    assert current.exclusive_released is (not supersede)
+    assert ("released exclusive_key: run_waiter" in caplog.text) is (not supersede)
+    sibling = queue.create("sibling", exclusive_key="shared")
+    assert queue.reserve_spawn(sibling.id)[1] is (not supersede)
+
+
 @pytest.mark.parametrize("repo,valid", [
     ("Project Name/RepoName", True), ("My Org Project/my.repo-1", True),
     ("a/b", True), (" A/b", False), ("A /b", False), ("A  B/c", False),
     ("A\tB/c", False), ("A\nB/c", False), ("A\x00B/c", False),
     ("A#B/c", False), ("A?B/c", False), ("A%B/c", False), ("A\\B/c", False),
     ("A&B/c", False), ("A|B/c", False), ("A<B/c", False), ("A>B/c", False),
-    ("A^B/c", False), ("A!B/c", False), ("A..B/c", False), ("A/b..c", False),
-    ("./b", False), ("a/..", False), ("/b", False), ("a/", False),
+    ("A^B/c", False), ("A!B/c", False), ("owner/build..tools", True), ("Project..One/build..tools", True),
+    ("./b", False), ("../b", False), ("a/.", False), ("a/..", False), ("/b", False), ("a/", False),
 ])
 def test_repo_validation(repo: str, valid: bool) -> None:
     from agent_dispatch.delegated_waiter_contract import validate_pr_repo
     assert validate_pr_repo(repo) is valid
     if valid:
-        assert validate_delegation({**identity(SimpleNamespace(run_waiter_coordinator_id=lambda: "queue")),
-                                    "repo": repo})["repo"] == repo
+        spec = {**identity(SimpleNamespace(run_waiter_coordinator_id=lambda: "queue")), "repo": repo}
+        assert validate_delegation(spec)["repo"] == repo
+        assert validate_event(_event_for(spec, ["merged"]), spec)["repo"] == repo
 
 
 def _replay_spec(repo: str, until: list[str]) -> dict[str, Any]:
@@ -435,6 +536,101 @@ def test_native_negotiation_pre_prepare(monkeypatch: pytest.MonkeyPatch, tmp_pat
     assert delegation.negotiate(_args(repo, until), command, factory)[2] == reason
 
 
+@pytest.mark.parametrize("repo", ["Project Name/repo", "example/project"])
+@pytest.mark.parametrize("override", [
+    ("--host", "https://example.test"), ("--host=https://example.test",), ("--ho", "x"), ("--hos=x",),
+    ("--config", "other.yaml"), ("--config=other.yaml",), ("--c", "x"), ("--co", "x"),
+    ("--to", "x"), ("--project", "other"), ("-p", "other"),
+])
+def test_wait_scope_override_falls_back_before_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repo: str, override: tuple[str, ...],
+) -> None:
+    factory = _owner(monkeypatch, {"repo_spaces": 1, "transitions": sorted(TRANSITIONS)})
+    monkeypatch.setattr(procutil, "agent_pull_requests_launch_prefix", lambda: pytest.fail("no owner probe"))
+    command = (_command(tmp_path)[0], "pr-watch", "wait", repo, "7", *override)
+    assert delegation.native_worktrees_command(command) is None
+    assert delegation.negotiate(_args(repo), command, factory) == (
+        None, None, "caller_context_requires_process",
+    )
+
+
+@pytest.mark.parametrize("repo", ["Project Name/repo", "example/project"])
+def test_wait_non_scope_options_still_delegate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, repo: str,
+) -> None:
+    factory = _owner(monkeypatch, {"repo_spaces": 1, "transitions": sorted(TRANSITIONS)})
+    command = (_command(tmp_path)[0], "pr-watch", "wait", repo, "7", "--until", "merged",
+               "--since", "cursor", "--timeout", "60", "--interval=5", "--foreground-only",
+               "--json", "--", "--host", "x")
+    assert delegation.native_worktrees_command(command) == command[0]
+    assert delegation.negotiate(_args(repo), command, factory)[2] == "negotiated"
+
+
+@pytest.mark.parametrize("settles", [True, False])
+def test_probe_unconfirmed_cleanup_gates_process_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    settles: bool,
+) -> None:
+    from contextlib import contextmanager
+    from collections.abc import Iterator
+    from agent_dispatch import __main__ as cli, hibernation_claims, remote_dispatch
+    from agent_dispatch.queue_records import Status
+
+    _owner(monkeypatch, probe=delegation.probe_native_ado_snapshot)
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task_id = task(queue)
+    real_factory = client_factory(queue)
+    spawned: list[object] = []
+    deadlines: list[float] = []
+    error = OwnedCleanupError(None, cleanup_retry=deadlines.append if settles else None)
+
+    @contextmanager
+    def capable(args: Any) -> Iterator[DispatchClient]:
+        with real_factory(args) as client:
+            monkeypatch.setattr(client, "health", lambda: {"delegated_run_waiters": {
+                "protocol": PROTOCOL, "coordinator_id": "queue", "repo_spaces": 1,
+            }})
+            yield client
+
+    def capture(*_args: Any, **_kwargs: Any) -> None:
+        raise error
+
+    def spawn(spec: RunSpec) -> dict[str, int]:
+        spawned.append(spec)
+        return {"pid": 11}
+
+    monkeypatch.setattr(procutil, "agent_worktrees_environment", lambda: {})
+    monkeypatch.setattr(procutil, "run_background_capture", capture)
+    monkeypatch.setattr(cli, "_client", capable)
+    monkeypatch.setattr(cli, "_spawn_detached_waiter", spawn)
+    monkeypatch.setattr(remote_dispatch, "local_machine", lambda: "host")
+    monkeypatch.setattr(hibernation_claims, "add_hibernation_claim", lambda *_a, **_kw: {})
+    repo = "Project Name/repo"
+    command = (_command(tmp_path)[0], "pr-watch", "wait", repo, "7")
+    supplied = cli.build_parser().parse_args([
+        "run", "--detach", "--task", task_id, "--resume", "host/wt",
+        "--pr-watch-repo", repo, "--pr-watch-number", "7", "--", *command,
+    ])
+    if settles:
+        assert delegation.probe_native_ado_snapshot(command[0], repo, 7) is False
+        assert delegation.negotiate(_args(repo), command, capable) == (
+            None, None, "native_observation_unavailable",
+        )
+        assert _cmd_run(supplied) == 0
+        assert "native_observation_unavailable" in capsys.readouterr().out
+        assert deadlines and len(spawned) == 1
+        return
+    with pytest.raises(OwnedCleanupError) as caught:
+        delegation.negotiate(_args(repo), command, capable)
+    assert caught.value is error
+    with pytest.raises(OwnedCleanupError) as caught:
+        _cmd_run(supplied)
+    assert caught.value is error
+    current = queue.get(task_id)
+    assert current is not None and current.status == Status.STARTED
+    assert queue.list_pending_run_waiters() == [] and spawned == []
+
+
 @pytest.mark.parametrize("suffix", [".cmd", ".bat"])
 def test_windows_batch_shims_fall_back_before_owner_probe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str,
@@ -451,9 +647,12 @@ def test_windows_batch_shims_fall_back_before_owner_probe(
     )
 
 
-def test_azure_pat_falls_back_before_owner_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("name", ["AZURE_DEVOPS_EXT_PAT", "AGENT_WORKTREES_BIND_PROJECT"])
+def test_caller_only_environment_falls_back_before_owner_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str,
+) -> None:
     factory = _owner(monkeypatch)
-    monkeypatch.setenv("AZURE_DEVOPS_EXT_PAT", "synthetic-value")
+    monkeypatch.setenv(name, "synthetic-value")
     monkeypatch.setattr(procutil, "agent_pull_requests_launch_prefix", lambda: pytest.fail("no owner probe"))
     assert delegation.negotiate(_args("Project Name/repo"), _command(tmp_path), factory) == (
         None, None, "caller_context_requires_process",
@@ -475,6 +674,7 @@ def test_windows_ps1_snapshot_uses_attributed_powershell(
         calls.append((argv, kwargs))
         return SimpleNamespace(returncode=0, stdout=json.dumps({
             "provider": "azure-devops", "repo": "Project Name/repo", "pr": 7, "observation": {},
+            "api_base": "https://dev.azure.com/example",
         }))
 
     monkeypatch.setattr(procutil, "run_background_capture", run)
@@ -483,26 +683,29 @@ def test_windows_ps1_snapshot_uses_attributed_powershell(
     if not available:
         assert calls == []
         return
-    [(argv, kwargs)] = calls
-    assert argv[:4] == ["pwsh", "-NoProfile", "-NonInteractive", "-EncodedCommand"]
-    assert base64.b64decode(argv[4]).decode("utf-16-le") == (
-        "$ErrorActionPreference = 'Stop'; "
-        "if ($PSVersionTable.PSVersion -lt [version]'7.3') { "
-        "[Console]::Error.WriteLine('native PR commands require PowerShell 7.3 or newer'); "
-        "exit 126 }; "
-        "$PSNativeCommandArgumentPassing = 'Standard'; "
-        "[Console]::InputEncoding = New-Object Text.UTF8Encoding($false); "
-        "[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false); "
-        "$v = [Console]::In.ReadToEnd() | ConvertFrom-Json; "
-        "$nativeArguments = @($v.arguments); "
-        "& $v.command @nativeArguments; exit $LASTEXITCODE"
-    )
-    assert kwargs == {
-        "timeout": 30, "env": {"safe": "value"}, "encoding": "utf-8",
-        "input_text": json.dumps({"command": str(command), "arguments": [
-            "pr-watch", "snapshot", "Project Name/repo", "7", "--json",
-        ]}),
-    }
+    assert len(calls) == 2
+    for index, (argv, kwargs) in enumerate(calls):
+        assert 0 < kwargs.pop("timeout") <= 30
+        assert (kwargs.pop("cwd") is None) is (index == 0)
+        assert argv[:4] == ["pwsh", "-NoProfile", "-NonInteractive", "-EncodedCommand"]
+        assert base64.b64decode(argv[4]).decode("utf-16-le") == (
+            "$ErrorActionPreference = 'Stop'; "
+            "if ($PSVersionTable.PSVersion -lt [version]'7.3') { "
+            "[Console]::Error.WriteLine('native PR commands require PowerShell 7.3 or newer'); "
+            "exit 126 }; "
+            "$PSNativeCommandArgumentPassing = 'Standard'; "
+            "[Console]::InputEncoding = New-Object Text.UTF8Encoding($false); "
+            "[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false); "
+            "$v = [Console]::In.ReadToEnd() | ConvertFrom-Json; "
+            "$nativeArguments = @($v.arguments); "
+            "& $v.command @nativeArguments; exit $LASTEXITCODE"
+        )
+        assert kwargs == {
+            "env": {"safe": "value"}, "encoding": "utf-8",
+            "input_text": json.dumps({"command": str(command), "arguments": [
+                "pr-watch", "snapshot", "Project Name/repo", "7", "--json",
+            ]}),
+        }
 
 
 @pytest.mark.parametrize("supports_cwd", [False, True])
@@ -510,61 +713,23 @@ def test_real_native_watch_subscription_and_cwd_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     supports_cwd: bool,
 ) -> None:
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "agent-pull-requests" / "src"))
-    subscription = importlib.import_module("agent_pull_requests.watch_subscription")
-    daemon_module = importlib.import_module("agent_pull_requests.watch_daemon")
-    contract = importlib.import_module("agent_pull_requests.watch_contract")
-    monkeypatch.chdir(tmp_path)
-    for key in tuple(os.environ):
-        if key.startswith("AGENT_DISPATCH_"):
-            monkeypatch.delenv(key)
-    monkeypatch.setattr("agent_dispatch.delegated_waiter_context.capture", lambda: (None, {}))
-    monkeypatch.setattr(delegation, "callback_prefix", lambda _: ["callback"])
-    monkeypatch.setattr(procutil, "agent_pull_requests_launch_prefix", lambda: ["owner"])
-    monkeypatch.setattr(delegation, "probe_native_ado_snapshot", lambda *_: True)
     repo = "Project Name/repo"
-    command = _command(tmp_path)[0]
-    native_command = (command, "pr-watch", "wait", repo, "7")
 
     def native(repo: str, number: int, command: str) -> Any:
         assert command and repo and number == 7
-        return contract.PRSnapshot(
+        return importlib.import_module("agent_pull_requests.watch_contract").PRSnapshot(
             provider="azure-devops",
             observation={"fingerprints": {"votes": "v", "approvals": "a", "discussions": "d",
                                           "policies": "p", "gates": "g"}},
             native_snapshot={"repo": repo, "pr": number, "api_base": "https://example.test"},
         )
 
-    daemon = daemon_module.WatchDaemon(
-        fetch=lambda *_: contract.PRSnapshot(), native_fetch=native, notify=lambda _: 0,
-        state_root=tmp_path, persist=True, poll_interval=60,
-    )
-    daemon.set_state_storage(read_state=lambda: [], write_state=lambda *_: None,
-                             timeout=3, supports_callback_cwd=supports_cwd)
-    parser = argparse.ArgumentParser()
-    subscription.add_subscribe_parser(parser.add_subparsers(dest="action", required=True),
-                                      repo_type=lambda value: value, handler=lambda _: 0)
-    requests: list[str] = []
-    registrations: list[dict[str, Any]] = []
-
-    def request(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
-        requests.append(kind)
-        if kind == "register":
-            registrations.append(payload)
-        return cast(dict[str, Any], daemon.compute(kind, payload))
-
-    def run(argv: list[str], **kwargs: Any) -> SimpleNamespace:
-        assert argv[:2] == ["owner", "watch"]
-        if argv[2] == "health":
-            return SimpleNamespace(returncode=0, stdout=json.dumps(request("health", {})))
-        assert argv[2] == "subscribe"
-        args = parser.parse_args(argv[2:])
-        output = StringIO()
-        with redirect_stdout(output):
-            result = subscription.subscribe(args, request)
-        return SimpleNamespace(returncode=result, stdout=output.getvalue())
-
-    monkeypatch.setattr(procutil, "run_background_capture", run)
+    owner = _watch_daemon(monkeypatch, tmp_path, native, supports_cwd)
+    daemon, requests, registrations = owner.daemon, owner.requests, owner.registrations
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(delegation, "probe_native_ado_snapshot", lambda *_: True)
+    command = _command(tmp_path)[0]
+    native_command = (command, "pr-watch", "wait", repo, "7")
     queue = TaskQueue(tmp_path / "tasks.db")
     task_id = task(queue)
     try:
@@ -593,13 +758,13 @@ def test_real_native_watch_subscription_and_cwd_fallback(
             assert (spec, prefix, reason) == (None, None, "watch_protocol_unavailable")
             assert queue.list_pending_run_waiters() == []
             assert "register" not in requests
-            args = parser.parse_args([
+            args = owner.parser.parse_args([
                 "subscribe", "--repo", repo, "--number", "7", "--subscriber-id", "direct",
                 "--worktrees-command", command, "--acknowledged-notifications",
                 "--until", "threads_changed", "--until", "policies_changed",
                 "--notify-argv", "callback", "--json",
             ])
-            assert subscription.subscribe(args, request) == 1
+            assert owner.subscription.subscribe(args, owner.request) == 1
             assert "subscriber_cwd/v1" in json.loads(capsys.readouterr().out)["error"]
             assert "register" not in requests
         assert "health" in requests
@@ -624,13 +789,118 @@ def test_native_snapshot_probe_matches_provider_identity(monkeypatch: pytest.Mon
                                                          observation: object, expected: bool) -> None:
     command = _command(tmp_path)[0]
     monkeypatch.setattr(procutil, "agent_worktrees_environment", lambda: {"safe": "value"})
+    cwds: list[object] = []
     def run(argv: list[str], **kwargs: Any) -> SimpleNamespace:
         assert argv == [command, "pr-watch", "snapshot", "Project Name/repo", "7", "--json"]
-        assert kwargs == {"timeout": 30, "env": {"safe": "value"}}
+        assert 0 < kwargs.pop("timeout") <= 30
+        cwds.append(kwargs.pop("cwd"))
+        assert kwargs == {"env": {"safe": "value"}}
         return SimpleNamespace(returncode=0, stdout=json.dumps({"provider": provider, "repo": repo,
-                                  "pr": number, "observation": observation}))
+                                  "pr": number, "observation": observation,
+                                  "api_base": "https://dev.azure.com/example"}))
     monkeypatch.setattr(procutil, "run_background_capture", run)
     assert delegation.probe_native_ado_snapshot(command, "Project Name/repo", 7) is expected
+    assert cwds[:1] == [None] and len(cwds) == (2 if expected else 1)
+    assert all(isinstance(cwd, Path) for cwd in cwds[1:])
+
+
+@pytest.mark.parametrize("caller_base,resident_base,expected", [
+    ("https://dev.azure.com/org-a/", "https://dev.azure.com/org-a", True),
+    ("https://dev.azure.com/org-b", "https://dev.azure.com/org-a", False),
+    ("https://dev.azure.com/org-b", "exit-1", False),
+    (None, None, False),
+    ("", "", False),
+])
+def test_native_probe_requires_one_target_in_caller_and_resident_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    caller_base: str | None, resident_base: str | None, expected: bool,
+) -> None:
+    factory = _owner(monkeypatch, {"repo_spaces": 1}, probe=delegation.probe_native_ado_snapshot)
+    monkeypatch.setattr(procutil, "agent_worktrees_environment", lambda: {})
+
+    def run(_argv: list[str], **kwargs: Any) -> SimpleNamespace:
+        base = caller_base if kwargs["cwd"] is None else resident_base
+        return SimpleNamespace(returncode=int(base == "exit-1"), stdout=json.dumps({
+            "provider": "azure-devops", "repo": "Project Name/repo", "pr": 7, "observation": {},
+            **({} if base is None else {"api_base": base}),
+        }))
+
+    monkeypatch.setattr(procutil, "run_background_capture", run)
+    command = _command(tmp_path)
+    assert delegation.probe_native_ado_snapshot(command[0], "Project Name/repo", 7) is expected
+    assert delegation.negotiate(_args("Project Name/repo"), command, factory)[2] == (
+        "negotiated" if expected else "native_observation_unavailable"
+    )
+
+
+# Emits a real native envelope whose endpoint depends on the directory it runs in.
+_SNAPSHOT_BODY = """\
+import json, os, sys
+api_base = "https://dev.azure.com/org-a"
+if os.path.exists("api-base.txt"):
+    with open("api-base.txt", encoding="utf-8") as handle:
+        api_base = handle.read()
+repo, number = sys.argv[3], int(sys.argv[4])
+observation = {
+    "schema": "agent-worktrees.pr-observation", "version": 1, "provider": "azure-devops",
+    "repo": repo, "number": number, "head_sha": "head", "complete": True,
+    "fingerprints": dict.fromkeys(("votes", "approvals", "discussions", "policies", "gates"), "f"),
+    "votes": [], "approval_events": [], "discussions": [], "policies": [], "gates": [], "errors": [],
+}
+print(json.dumps({
+    "schema": "agent-worktrees.pr-snapshot", "version": 1, "provider": "azure-devops",
+    "repo": repo, "pr": number, "api_base": api_base, "pr_state": "open", "merged": False,
+    "mergeable": None, "head_sha": "head", "base_ref": "main", "checks_state": "",
+    "title": "title", "draft": False, "observation": observation,
+}))
+"""
+
+
+@pytest.mark.skipif(os.name == "nt" and not shutil.which("pwsh"), reason="native .ps1 needs pwsh")
+@pytest.mark.parametrize("mismatch", [True, False])
+def test_real_cross_cwd_probe_matches_resident_watch_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mismatch: bool,
+) -> None:
+    body = tmp_path / "snapshot.py"
+    body.write_text(_SNAPSHOT_BODY, encoding="utf-8")
+    if os.name == "nt":
+        script = tmp_path / "worktrees.ps1"
+        script.write_text(f"& '{sys.executable}' '{body}' @args\nexit $LASTEXITCODE\n", encoding="utf-8")
+    else:
+        script = tmp_path / "worktrees"
+        script.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{body}" "$@"\n', encoding="utf-8")
+        script.chmod(0o755)
+    caller, resident = tmp_path / "caller", tmp_path / "resident"
+    caller.mkdir()
+    resident.mkdir()
+    if mismatch:
+        (caller / "api-base.txt").write_text("https://dev.azure.com/org-b", encoding="utf-8")
+    owner = _watch_daemon(monkeypatch, tmp_path)
+    repo = "Project Name/repo"
+    native_command = (str(script), "pr-watch", "wait", repo, "7")
+    queue = TaskQueue(tmp_path / "tasks.db")
+    task_id = task(queue)
+    try:
+        monkeypatch.chdir(caller)
+        spec, prefix, reason = delegation.negotiate(_args(repo), native_command, client_factory(queue))
+        if mismatch:
+            assert (spec, prefix, reason) == (None, None, "native_observation_unavailable")
+            assert queue.list_pending_run_waiters() == [] and owner.registrations == []
+            return
+        assert spec is not None and prefix is not None and reason == "negotiated"
+        prepared = prepare(queue, task_id, spec)
+        monkeypatch.chdir(resident)  # The resident daemon reads outside the caller directory.
+        result = delegation.activate(_args(), RunSpec(command=native_command, task_id=task_id),
+                                     prepared, prefix, client_factory(queue))
+        assert result["detached"] is True
+        provider = importlib.import_module("agent_pull_requests.watch_provider")
+        contract = importlib.import_module("agent_pull_requests.watch_contract")
+        expected = provider.target_id(contract.PRSnapshot(provider="azure-devops", native_snapshot={
+            "api_base": "https://dev.azure.com/org-a", "repo": repo, "pr": 7,
+        }))
+        assert [entry["target_id"] for entry in owner.daemon._registry.snapshot_state()] == [expected]
+    finally:
+        owner.daemon.close()
 
 
 def test_activate_native_and_callback_strip_large_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
