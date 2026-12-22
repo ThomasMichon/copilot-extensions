@@ -61,7 +61,7 @@ python3 <skill-dir>/scripts/hoist_plugin_agents.py scan <repo-root>
   exits non-zero on any finding -- wire it into your own repo's build/test
   validation so a hand-edited or stale hoisted copy is a hard failure.
 - `--output-dir <path>` overrides the default `.github/agents` (repository-
-  relative, POSIX-style).
+  relative, POSIX-style). It must resolve inside the repository.
 - `--json` emits a stable `{"operation", "changed", "stale"}` object for
   automation.
 
@@ -79,12 +79,13 @@ plugin, version, and script -- never hand-edit a hoisted copy; edit the source
   error for the same reason.
 - Malformed `enabledPlugins` / `extraKnownMarketplaces` in the settings
   files is a hard error rather than a best-effort skip.
-- Only files carrying this script's own `GENERATED` banner are ever treated
-  as stale/deletable output. A hand-authored `.github/agents/*.agent.md` file
-  that was never hoisted (e.g. a repo's own harness/reviewer agents living
-  alongside hoisted copies in the same directory) is never touched by `sync`
-  or reported by `scan`, regardless of whether it happens to match a
-  currently-enabled plugin's expected filename.
+- Only regular files with this script's `GENERATED` banner immediately after
+  the YAML frontmatter count as hoisted output. `sync` leaves unrelated
+  hand-authored `.github/agents/*.agent.md` files unchanged, and `scan` ignores
+  them. If an enabled plugin needs a filename already occupied by a
+  hand-authored file, unreadable file, symlink, or other non-hoisted entry,
+  both commands raise `HoistError` and exit with status 2. Neither command
+  changes that entry or any other output.
 
 ## Retiring the workaround
 
