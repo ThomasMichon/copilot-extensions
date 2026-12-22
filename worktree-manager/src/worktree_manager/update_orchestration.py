@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -152,10 +153,13 @@ def execute_update(
         raise
 
 
-def _reexec_updated_manager(
-    root: Path, version: str, rest: list[str], environment: dict[str, str] | None,
-) -> int:
-    """Re-execute *rest* under the newly activated Manager slot without re-enqueueing."""
+_POST_UPDATE_RECONCILE_SUBCOMMAND = "_post-update-reconcile"
+_POST_UPDATE_RECONCILE_ACTION = "post-update-reconcile"
+_POST_UPDATE_RECONCILE_TIMEOUT_S = 60.0
+
+
+def _slot_command(root: Path, version: str, subcommand: list[str]) -> list[str]:
+    """Build a safe interpreter command targeting *version* under *root*."""
     import re
     from . import self_install
 
@@ -171,14 +175,20 @@ def _reexec_updated_manager(
     bootstrap = slot / ".runtime-bootstrap" / "runtime_launcher.py"
     app_entry = slot / "worktree-manager.py"
     if bootstrap.is_file() and not bootstrap.is_symlink():
-        argv = [
+        return [
             str(python), "-I", "-S", "-B", "-X", "utf8", str(bootstrap),
-            "-m", "worktree_manager", "update", *rest,
+            "-m", "worktree_manager", *subcommand,
         ]
-    elif app_entry.is_file() and not app_entry.is_symlink():
-        argv = [str(python), "-I", "-X", "utf8", "-B", str(app_entry), "update", *rest]
-    else:
-        argv = [str(python), "-I", "-X", "utf8", "-B", "-m", "worktree_manager", "update", *rest]
+    if app_entry.is_file() and not app_entry.is_symlink():
+        return [str(python), "-I", "-X", "utf8", "-B", str(app_entry), *subcommand]
+    return [str(python), "-I", "-X", "utf8", "-B", "-m", "worktree_manager", *subcommand]
+
+
+def _reexec_updated_manager(
+    root: Path, version: str, rest: list[str], environment: dict[str, str] | None,
+) -> int:
+    """Re-execute *rest* under the newly activated Manager slot without re-enqueueing."""
+    argv = _slot_command(root, version, ["update", *rest])
     child_env = dict(os.environ if environment is None else environment)
     for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"):
         child_env.pop(key, None)
@@ -201,6 +211,145 @@ def _reexec_updated_manager(
         options.update(no_window_kwargs())
         options.update(stdout=sys.stdout, stderr=sys.stderr)
     return int(subprocess.run(argv, **options).returncode)  # type: ignore[call-overload]
+
+
+def _is_context_bound(environment: dict[str, str] | None = None) -> bool:
+    return bool(
+        (
+            (environment or {}).get("COPILOT_EXTENSIONS_CONTEXT")
+            or os.environ.get("COPILOT_EXTENSIONS_CONTEXT")
+            or ""
+        ).strip()
+    )
+
+
+def reconcile_post_update(
+    say: Callable[[str], None], *, environment: dict[str, str] | None = None,
+) -> None:
+    """Run post-update legacy shim installation, daemon reconciliation, and prune."""
+    if _is_context_bound(environment):
+        return
+    from . import (
+        application_footprints,
+        footprint_migration_monitor,
+        footprint_migration_shims,
+        legacy_runtime_prune,
+    )
+
+    home = Path.home()
+    footprint = application_footprints.install_footprint()
+    if footprint == "new":
+        footprint_migration_shims.install(home)
+        try:
+            legacy_daemons = footprint_migration_monitor.reconcile_post_update_legacy_daemons(home)
+            if legacy_daemons.get("replacement_monitor_failed"):
+                say(
+                    "Replacement new-footprint status-monitor failed to start; kept legacy "
+                    "status-monitor running. Run 'agent-worktrees status-monitor-restart' "
+                    "to start the selected monitor, then re-run update."
+                )
+            retired_monitors = legacy_daemons.get("retired_monitors") or []
+            if retired_monitors:
+                pids = ", ".join(str(item["pid"]) for item in retired_monitors)
+                say(f"Retired legacy status-monitor daemon(s) under ~/.agent-worktrees (PID {pids})")
+            remaining_monitors = legacy_daemons.get("remaining_monitors") or []
+            if remaining_monitors:
+                pids = ", ".join(str(item["pid"]) for item in remaining_monitors)
+                say(
+                    f"Legacy status-monitor daemon(s) under ~/.agent-worktrees still running "
+                    f"(PID {pids}); end them manually before pruning legacy runtimes"
+                )
+            legacy_bridges = legacy_daemons.get("legacy_bridge_pids") or []
+            if legacy_bridges:
+                pids = ", ".join(str(pid) for pid in legacy_bridges)
+                say(
+                    f"Co-running legacy agent-bridge daemon(s) detected under ~/.agent-bridge "
+                    f"(PID {pids}); left running to preserve hosted sessions — stop after draining "
+                    f"live sessions"
+                )
+        except Exception as error:  # noqa: BLE001 - best-effort legacy daemon reconciliation
+            say(f"Legacy daemon reconciliation skipped: {error}")
+    try:
+        pruned = legacy_runtime_prune.prune_disposable_legacy_runtimes(
+            home, selector=footprint,
+        )
+        if pruned.removed:
+            suffix = " (deferred remainder to next run)" if pruned.budget_exhausted else ""
+            say(
+                f"Pruned {len(pruned.removed)} disposable legacy runtime "
+                f"artifact(s){suffix}"
+            )
+        if pruned.errors:
+            sample = "; ".join(
+                f"{Path(item['path']).name}: {item['error']}"
+                for item in pruned.errors[:3]
+            )
+            more = (
+                f" (+{len(pruned.errors) - 3} more)"
+                if len(pruned.errors) > 3
+                else ""
+            )
+            say(
+                f"Legacy runtime pruning deferred {len(pruned.errors)} "
+                f"path(s) due to filesystem error(s): {sample}{more}"
+            )
+    except Exception as error:  # noqa: BLE001 - post-update pruning never fails an update
+        say(f"Legacy runtime pruning skipped: {error}")
+
+
+def _run_updated_manager_post_update_reconcile(
+    root: Path,
+    version: str,
+    environment: dict[str, str] | None,
+    say: Callable[[str], None],
+    *,
+    timeout: float = _POST_UPDATE_RECONCILE_TIMEOUT_S,
+) -> bool:
+    """Delegate post-update reconciliation to the newly activated Manager slot.
+
+    Returns ``True`` only when the target slot exits 0 and emits the explicit
+    JSON completion contract; older slots that print intro help and exit 0
+    return ``False`` so the caller falls back to in-process reconciliation.
+    """
+    argv = _slot_command(root, version, [_POST_UPDATE_RECONCILE_SUBCOMMAND])
+    child_env = dict(os.environ if environment is None else environment)
+    for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__"):
+        child_env.pop(key, None)
+    child_env["PYTHONUTF8"] = "1"
+    options: dict[str, object] = {
+        "env": child_env,
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": timeout,
+        "check": False,
+    }
+    if os.name == "nt":
+        from agent_procutil import no_window_kwargs
+
+        options.update(no_window_kwargs())
+    completed = subprocess.run(argv, **options)  # type: ignore[call-overload]
+    if completed.returncode != 0:
+        return False
+    raw = (completed.stdout or "").strip()
+    if not raw:
+        return False
+    try:
+        payload = json.loads(raw)
+    except ValueError:
+        return False
+    if (
+        not isinstance(payload, dict)
+        or payload.get("action") != _POST_UPDATE_RECONCILE_ACTION
+        or payload.get("ok") is not True
+        or not isinstance(payload.get("messages"), list)
+        or not all(isinstance(item, str) for item in payload["messages"])
+    ):
+        return False
+    for message in payload["messages"]:
+        say(message)
+    return True
 
 
 def run_update_steps(
@@ -339,79 +488,24 @@ def run_update_steps(
             if getattr(error, "install_hint", False):
                 run.say("Run `worktree-manager setup --apply` to install the engine first.")
             return 1
-    if rc == 0:
-        from . import (
-            application_footprints,
-            footprint_migration_monitor,
-            footprint_migration_shims,
-            legacy_runtime_prune,
-        )
+    if rc == 0 and not _is_context_bound(environment):
+        handed_off = False
+        if su.action == "updated" and not fresh_manager and not reexecuted:
+            from . import runtime_identity
 
-        context_bound = (
-            (environment or {}).get("COPILOT_EXTENSIONS_CONTEXT")
-            or os.environ.get("COPILOT_EXTENSIONS_CONTEXT")
-            or ""
-        ).strip()
-        if not context_bound:
-            home = Path.home()
-            footprint = application_footprints.install_footprint()
-            if footprint == "new":
-                footprint_migration_shims.install(home)
+            running_slot = runtime_identity.running_slot()
+            running_generation = running_slot.name if running_slot is not None else version
+            resolved_root = default_root().resolve()
+            selected_slot = current_version(resolved_root) or su.version
+            if selected_slot and selected_slot != running_generation:
                 try:
-                    legacy_daemons = footprint_migration_monitor.reconcile_post_update_legacy_daemons(home)
-                    if legacy_daemons.get("replacement_monitor_failed"):
-                        run.say(
-                            "Replacement new-footprint status-monitor failed to start; kept legacy "
-                            "status-monitor running. Run 'agent-worktrees status-monitor-restart' "
-                            "to start the selected monitor, then re-run update."
-                        )
-                    retired_monitors = legacy_daemons.get("retired_monitors") or []
-                    if retired_monitors:
-                        pids = ", ".join(str(item["pid"]) for item in retired_monitors)
-                        run.say(f"Retired legacy status-monitor daemon(s) under ~/.agent-worktrees (PID {pids})")
-                    remaining_monitors = legacy_daemons.get("remaining_monitors") or []
-                    if remaining_monitors:
-                        pids = ", ".join(str(item["pid"]) for item in remaining_monitors)
-                        run.say(
-                            f"Legacy status-monitor daemon(s) under ~/.agent-worktrees still running "
-                            f"(PID {pids}); end them manually before pruning legacy runtimes"
-                        )
-                    legacy_bridges = legacy_daemons.get("legacy_bridge_pids") or []
-                    if legacy_bridges:
-                        pids = ", ".join(str(pid) for pid in legacy_bridges)
-                        run.say(
-                            f"Co-running legacy agent-bridge daemon(s) detected under ~/.agent-bridge "
-                            f"(PID {pids}); left running to preserve hosted sessions — stop after draining "
-                            f"live sessions"
-                        )
-                except Exception as error:  # noqa: BLE001 - best-effort legacy daemon reconciliation
-                    run.say(f"Legacy daemon reconciliation skipped: {error}")
-            try:
-                pruned = legacy_runtime_prune.prune_disposable_legacy_runtimes(
-                    home, selector=footprint,
-                )
-                if pruned.removed:
-                    suffix = " (deferred remainder to next run)" if pruned.budget_exhausted else ""
-                    run.say(
-                        f"Pruned {len(pruned.removed)} disposable legacy runtime "
-                        f"artifact(s){suffix}"
+                    handed_off = _run_updated_manager_post_update_reconcile(
+                        resolved_root, selected_slot, environment, run.say,
                     )
-                if pruned.errors:
-                    sample = "; ".join(
-                        f"{Path(item['path']).name}: {item['error']}"
-                        for item in pruned.errors[:3]
-                    )
-                    more = (
-                        f" (+{len(pruned.errors) - 3} more)"
-                        if len(pruned.errors) > 3
-                        else ""
-                    )
-                    run.say(
-                        f"Legacy runtime pruning deferred {len(pruned.errors)} "
-                        f"path(s) due to filesystem error(s): {sample}{more}"
-                    )
-            except Exception as error:  # noqa: BLE001 - post-update pruning never fails an update
-                run.say(f"Legacy runtime pruning skipped: {error}")
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                    handed_off = False
+        if not handed_off:
+            reconcile_post_update(run.say, environment=environment)
     if su.action == "auth_required" and rc in (0, 3, 5):
         return 4
     return rc
