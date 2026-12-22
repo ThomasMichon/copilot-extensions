@@ -494,6 +494,12 @@ installed plugin payload:
 - on first command use, the binstub self-provisions the venv;
 - after a payload version change, it reconciles the runtime in the background.
 
+On Windows, a legacy stamp preserves the released test files as part of the
+payload. Reconciliation reuses a completed runtime when the release payload
+is unchanged. If the contents differ at the same version, the installer reports
+both payload hashes when available and refuses to replace the completed slot,
+even with `-Force`. Use the original release payload or install a newer version.
+
 Manual bootstrap/repair from the plugin directory:
 
 ```powershell
