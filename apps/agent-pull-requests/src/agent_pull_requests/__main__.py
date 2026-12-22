@@ -537,7 +537,7 @@ def _watch_request(
 
     if kind in ("register", "unregister", "ensure_subscription", "retire_subscription") or (
         kind == "cached_snapshot" and payload.get("ensure_temp")
-    ):
+    ) or kind == "qualify_target":
         req_key = uuid.uuid4().hex
     elif kind in ("list_subscriptions", "cached_snapshot"):
         req_key = json.dumps(payload, sort_keys=True, separators=(",", ":"))
@@ -552,7 +552,8 @@ def _watch_request(
         key=req_key,
         payload=payload,
         request_deadline_s=(
-            27.0 if kind == "register" and payload.get("worktrees_command") else 5.0
+            27.0 if kind in ("register", "qualify_target")
+            and payload.get("worktrees_command") else 5.0
         ),
         fallback=_fallback,
     )
@@ -562,6 +563,12 @@ def _cmd_watch_subscribe(args: argparse.Namespace) -> int:
     from .watch_subscription import subscribe
 
     return subscribe(args, _watch_request)
+
+
+def _cmd_watch_qualify(args: argparse.Namespace) -> int:
+    from .watch_subscription import qualify
+
+    return qualify(args, lambda k, p: _watch_request(k, p, boot_wait_s=0.0, boot=False))
 
 
 def _cmd_watch_unsubscribe(args: argparse.Namespace) -> int:
@@ -872,20 +879,12 @@ def build_parser() -> argparse.ArgumentParser:
         dest="watch_command", required=True, parser_class=MigratingArgumentParser,
     )
 
-    from .watch_subscription import add_subscribe_parser
+    from .watch_subscription import add_watch_parsers
 
-    add_subscribe_parser(watch_sub, repo_type=_validate_repo_slug, handler=_cmd_watch_subscribe)
-
-    watch_unsubscribe = watch_sub.add_parser(
-        "unsubscribe", help="cancel a registration or its pending delivery"
+    add_watch_parsers(
+        watch_sub, repo_type=_validate_repo_slug, subscribe_handler=_cmd_watch_subscribe,
+        unsubscribe_handler=_cmd_watch_unsubscribe, qualify_handler=_cmd_watch_qualify,
     )
-    watch_unsubscribe.add_argument("--repo", required=True, type=_validate_repo_slug)
-    watch_unsubscribe.add_argument("--number", required=True, type=int)
-    watch_unsubscribe.add_argument("--subscriber-id", required=True)
-    watch_unsubscribe.add_argument("--registration-id", help="cancel only this exact registration")
-    watch_unsubscribe.add_argument("--worktrees-command")
-    watch_unsubscribe.add_argument("--json", action="store_true")
-    watch_unsubscribe.set_defaults(handler=_cmd_watch_unsubscribe)
 
     watch_status = watch_sub.add_parser(
         "status", help="list active subscriptions, if a daemon answers"

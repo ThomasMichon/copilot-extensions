@@ -97,7 +97,8 @@ def call(
         endpoint = dial(invocation)
     if endpoint is None:
         return {"error": "no committed installation-local watch owner"}
-    timeout = 27.0 if kind == "register" and payload.get("worktrees_command") else 5.0
+    timeout = (27.0 if kind in ("register", "qualify_target")
+               and payload.get("worktrees_command") else 5.0)
     try:
         return request(
             *endpoint, kind=kind, key=uuid4().hex, payload=payload,

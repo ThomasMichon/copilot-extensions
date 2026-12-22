@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import argparse
+from typing import Any
 
+from .delegated_waiter_contract import TRANSITIONS
 from .loop_commands import _resolve_cli_module
 
 
-def _core():
+def _core() -> Any:
     return _resolve_cli_module()
 
 
-def register_execution_commands(sub) -> None:
+def register_execution_commands(sub: Any) -> None:
     cp = sub.add_parser(
         "charter",
         help="the shared 'how to behave as an agent-dispatch worker' policy prose, pulled on demand instead of always inlined in a seed",
@@ -40,10 +42,11 @@ def register_execution_commands(sub) -> None:
     rnp.add_argument("--task", metavar="ID")
     rnp.add_argument("--message")
     rnp.add_argument("--detach", action="store_true")
+    rnp.add_argument("--release-exclusive", action="store_true", default=False, help="release exclusive_key while a detached task is cooled; requires --detach --task")
     rnp.add_argument("--pr-watch-repo", help="opt in to optional negotiated PR-owner delegation; requires --detach --task and a real blocking fallback command")
     rnp.add_argument("--pr-watch-number", type=int, help="PR number for explicit delegation")
     rnp.add_argument("--pr-watch-timeout", type=float, default=259200.0, help="finite PR-owner deadline in seconds (default: 3 days; max: 2147483)")
-    rnp.add_argument("--pr-watch-until", action="append", choices=["merged", "closed", "review_changed", "mergeable_changed", "checks_changed"], help="repeat for PR-owner transitions (default: merged, closed); not pr-watch cursor/review-verdict syntax")
+    rnp.add_argument("--pr-watch-until", action="append", choices=sorted(TRANSITIONS), help="repeat for PR-owner transitions (default: merged, closed); not pr-watch cursor/review-verdict syntax")
     rnp.add_argument("--waiter-child", action="store_true", help=argparse.SUPPRESS)
     rnp.add_argument("--waiter-generation", type=int, help=argparse.SUPPRESS)
     rnp.add_argument("--machine")

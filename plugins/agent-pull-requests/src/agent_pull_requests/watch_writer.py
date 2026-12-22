@@ -690,7 +690,7 @@ class WatchWriter:
 
     def compute(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
         self._assert_process()
-        if kind in {"register", "unregister"} and not self.read_ready:
+        if kind in {"register", "unregister", "qualify_target"} and not self.read_ready:
             return {"error": "watch writer is not read-ready", "retryable": True}
         return self.daemon.compute(kind, payload)
 

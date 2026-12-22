@@ -307,6 +307,7 @@ def run_queue_schema_migrations(
     run_waiter_columns = {r["name"] for r in conn.execute("PRAGMA table_info(run_waiters)")}
     for name, declaration in (
         ("kind", "TEXT NOT NULL DEFAULT 'process'"),
+        ("release_exclusive", "INTEGER NOT NULL DEFAULT 0"),
         ("delegation_json", "TEXT"),
         ("feed_admission_json", "TEXT"),
         ("event_id", "TEXT"),
