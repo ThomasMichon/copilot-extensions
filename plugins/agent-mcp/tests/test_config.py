@@ -697,3 +697,147 @@ def test_resolve_python_preserves_virtualenv_symlink(
     monkeypatch.setattr(sys, "executable", str(venv_python))
 
     assert cfgmod._resolve_python() == str(venv_python.absolute())
+
+
+# --- unrendered template placeholder detection ------------------------------
+
+def test_unrendered_auth_command_placeholders_rejected() -> None:
+    doc = {
+        "server": {"type": "http", "url": "https://mcp.example/o"},
+        "auth": {
+            "kind": "command",
+            "command": [
+                "<prepared-runtime>",
+                "<prepared-helper-cli>",
+                "token",
+                "https://mcp.example",
+                "--profile-dir",
+                "<dedicated-profile>",
+                "--repeat",
+                "<prepared-runtime>",
+            ],
+            "parse": "raw",
+        },
+    }
+    with pytest.raises(ConfigError) as exc:
+        parse_config(doc)
+    msg = str(exc.value)
+    assert "auth.command contains unrendered template placeholder(s)" in msg
+    assert "<prepared-runtime>, <prepared-helper-cli>, <dedicated-profile>" in msg
+    assert "setup/install" in msg
+
+
+@pytest.mark.parametrize(
+    ("doc", "expected_field", "expected_token"),
+    [
+        (
+            {
+                "server": {"type": "http", "url": "https://mcp.example/o"},
+                "auth": {
+                    "kind": "command",
+                    "command": ["/usr/bin/node", "--user-data-dir=<dedicated-profile>"],
+                    "parse": "raw",
+                },
+            },
+            "auth.command",
+            "<dedicated-profile>",
+        ),
+        (
+            {
+                "server": {"type": "http", "url": "https://mcp.example/o"},
+                "auth": {
+                    "kind": "command",
+                    "command": ["/usr/bin/node", "/opt/cli.js"],
+                    "repair": ["<prepared-setup>", "--repair"],
+                    "parse": "raw",
+                },
+            },
+            "auth.repair",
+            "<prepared-setup>",
+        ),
+        (
+            {
+                "server": {"type": "stdio", "command": ["<prepared-python>", "server.py"]},
+                "auth": {"kind": "none"},
+            },
+            "server.command",
+            "<prepared-python>",
+        ),
+        (
+            {
+                "server": {"type": "stdio", "npm": "@example/server", "args": ["--config=<prepared-cfg>"]},
+                "auth": {"kind": "none"},
+            },
+            "server.args",
+            "<prepared-cfg>",
+        ),
+        (
+            {
+                "server": {
+                    "type": "http",
+                    "url": "https://mcp.example/${tok}",
+                    "url_secrets": {
+                        "tok": {
+                            "kind": "command",
+                            "command": ["<prepared-helper>", "get"],
+                            "parse": "raw",
+                        },
+                    },
+                },
+                "auth": {"kind": "none"},
+            },
+            "server.url_secrets['tok'].command",
+            "<prepared-helper>",
+        ),
+    ],
+)
+def test_unrendered_command_placeholders_rejected_across_fields(
+    doc: dict[str, Any], expected_field: str, expected_token: str,
+) -> None:
+    with pytest.raises(ConfigError) as exc:
+        parse_config(doc)
+    msg = str(exc.value)
+    assert f"{expected_field} contains unrendered template placeholder(s): {expected_token}" in msg
+
+
+def test_angle_brackets_inside_non_placeholder_arguments_allowed() -> None:
+    doc = {
+        "server": {
+            "type": "stdio",
+            "command": [sys.executable, "-c", "import sys; sys.stdout.write('<unset>')"],
+        },
+        "auth": {
+            "kind": "command",
+            "command": [sys.executable, "-c", "print('<token-value>')"],
+            "parse": "raw",
+        },
+    }
+    cfg = parse_config(doc)
+    assert cfg.server.command[0] == sys.executable
+    assert cfg.auth.command[0] == sys.executable
+
+
+async def test_diagnose_fails_at_config_stage_for_unrendered_template_placeholders(
+    tmp_path: Path,
+) -> None:
+    from agent_mcp.diagnose import diagnose
+
+    path = _write_cfg_file(
+        tmp_path / "template.mcp.yaml",
+        {
+            "server": {"type": "http", "url": "https://mcp.example/iq"},
+            "auth": {
+                "kind": "command",
+                "command": ["<prepared-runtime>", "<prepared-cli>", "token"],
+                "parse": "raw",
+            },
+        },
+    )
+    report = await diagnose(str(path), printer=lambda _line: None)
+
+    assert not report.ok
+    assert [s.name for s in report.stages] == ["config"]
+    failed = report.failed_stage
+    assert failed is not None
+    assert "unrendered template placeholder" in failed.detail
+    assert "<prepared-runtime>" in failed.detail
