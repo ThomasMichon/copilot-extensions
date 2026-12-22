@@ -105,7 +105,7 @@ server = [
     # than relying on this extra.
     "fastapi>=0.110",
     # Avoid fastapi/telemetry/_asgi.py:332 TypeError under opentelemetry-api==1.46.0.
-    "opentelemetry-api>=1.44.0,<1.46.0",
+    "opentelemetry-api>=1.44.0,<1.47.0",
     "uvicorn>=0.52.3",
     "pydantic>=2.0",
 ]
