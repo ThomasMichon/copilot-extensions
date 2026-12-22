@@ -50,8 +50,7 @@ def dispatch(
     except SystemExit as exc:
         return int(exc.code or 0)
     try:
-        from .pr_read_context import load_read_config
-        from .pr_config import resolve_repo_config_for_slug
+        from .pr_read_context import load_read_config, resolve_read_repo_config
         from .providers import account_token_for_slug, get_provider
         from .providers.azure_owned_review import (
             ShadowOnlyMutationBlockedError,
@@ -60,7 +59,7 @@ def dispatch(
         from .providers.azure_remediation import Remediator
 
         config = load_read_config(Path(args.config) if args.config else None)
-        resolution = resolve_repo_config_for_slug(config, args.repo)
+        resolution = resolve_read_repo_config(config, args.repo, explicit=bool(args.config))
         if not resolution.resolved or resolution.repo_config is None:
             raise RemediationError(resolution.error or "Target PR binding is unresolved")
         binding = resolution.repo_config.pr

@@ -48,6 +48,17 @@ def resolve_read_repo_config(
         repo, name, error = resolve(config, repository, include_control_plane=False)
         if repo is not None or error:
             return pr_config.ForeignRepoResolution(repo, name, error=error)
+        if getattr(config, "repo_name", None) == "pr-worker":
+            worker = config.repos.get("pr-worker")
+            worker_pr = (
+                worker.pr
+                if worker is not None
+                else getattr(config, "checkout_free_pr", {}).get("pr-worker")
+            )
+            if worker_pr is not None and worker_pr.repository:
+                return pr_config.ForeignRepoResolution(
+                    None, error="Explicit worker policy addresses another PR target",
+                )
     return pr_config.resolve_repo_config_for_slug(config, repository)
 
 
@@ -91,7 +102,13 @@ def read_explicit_config(path: Path) -> dict[str, Any]:
 def load_read_config(path: Path | None = None) -> Config:
     from . import config, related, repos
     if path is not None:
-        read_explicit_config(path)
+        raw = read_explicit_config(path)
+        if raw.get("repo_name") == "pr-worker":
+            return config.load_config(
+                path,
+                include_control_plane_related_pr=False,
+                include_knowledge_preferences=False,
+            )
         return config.load_config(path)
     if config.active_project():
         return config.load_config(path)
