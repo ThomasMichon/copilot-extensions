@@ -7,6 +7,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import pytest
 from agent_dispatch.companion import CompanionIndeterminate
 from agent_dispatch.pool_source_snapshot import DeclarationRead
 from agent_dispatch.supervisor_daemon import SupervisorDaemon
@@ -318,15 +319,17 @@ def test_serve_clears_reconnect_streak_before_startup_indeterminate_backoff(
     assert cycle_sleeps == [1.0, 1.0, 2.0, 4.0, 8.0]
 
 
+@pytest.mark.parametrize("watching", [False, True])
 def test_serve_wakes_promptly_from_long_startup_backoff_when_inflight_discovery_completes(
     tmp_path: Path,
+    watching: bool,
 ) -> None:
     """When cold declaration discovery finishes partway through a long startup
     indeterminate backoff (e.g. 8s/16s/31s), serve() wakes promptly to harvest
     the completed future instead of sleeping past ensure_supervisor's deadline,
-    without spinning on an already-completed prefetched overrides future."""
-    import threading
-
+    both in _sleep_checking_retire (watching=False) and in wait_or_handoff's
+    self-update watcher loop (watching=True), without spinning on an
+    already-completed prefetched overrides future."""
     (tmp_path / "daemon-instances").mkdir(exist_ok=True)
     release_declarations = threading.Event()
     released_at: list[float] = []
@@ -363,9 +366,12 @@ def test_serve_wakes_promptly_from_long_startup_backoff_when_inflight_discovery_
         overrides_source=lambda: {},
         poll_interval=30.0,
         reconcile_call_budget=0.15,
-        self_update_enabled=True,
+        self_update_enabled=watching,
+        self_update_argv=["supervise", "serve"],
         self_update_install_dir=lambda: tmp_path,
+        self_update_stale_target=lambda *_a: None,
     )
+    assert daemon.self_update_enabled is watching
     try:
         assert daemon.serve(
             once=False,
