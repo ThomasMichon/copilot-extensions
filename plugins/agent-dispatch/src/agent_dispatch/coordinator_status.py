@@ -16,6 +16,7 @@ from .control_authority import ControlTokenLike, as_control_authority
 from .coordinator_task_recovery import RECOVERY_CONTRACT
 from .coordinator_pool_catalog import pool_catalog_contract
 from .coordinator_standing import standing_capability
+from .delegated_waiter_contract import TRANSITIONS
 from .task_relevance_contract import relevance_contract
 from .queue_pool_placement import pool_placement_contract
 from .queue_spawn_conclusion import CLAIM_HELD_REARM_CAPABILITY
@@ -164,6 +165,7 @@ def register_status_routes(
             "delegated_run_waiters": {
                 "protocol": "delegated_run_waiters/v1",
                 "coordinator_id": queue.run_waiter_coordinator_id(),
+                "transitions": sorted(TRANSITIONS), "repo_spaces": 1, "release_exclusive": 1,
             },
         }
 

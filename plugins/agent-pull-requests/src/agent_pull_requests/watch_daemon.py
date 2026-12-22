@@ -41,6 +41,7 @@ from .watch_notification import (
     ACKNOWLEDGED_NOTIFICATIONS, CALLBACK_TIMEOUT, LEGACY_CALLBACK_CWD, SUBSCRIBER_CWD,
     default_notify, positive_seconds, validate_notify,
 )
+from .watch_provider import NATIVE_CAPABILITIES, qualify_native_target
 from .watch_registry import FiredEvent, WatchKey, WatchRegistry
 from .watch_storage import (
     StateCommitUncertain,
@@ -362,7 +363,8 @@ class WatchDaemon:
     # -- control-plane entrypoint -----------------------------------
 
     def compute(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
-        if kind not in {"register", "unregister"} and kind not in DYNAMIC_MUTATION_KINDS:
+        if (kind not in {"register", "unregister", "qualify_target"}
+                and kind not in DYNAMIC_MUTATION_KINDS):
             return self._compute_request(kind, payload)
         with self._admission:
             if not self._accepting_mutations:
@@ -384,6 +386,11 @@ class WatchDaemon:
             )
         if kind == "register":
             return self._handle_register(payload)
+        if kind == "qualify_target":
+            def bound(repo: str, number: int, command: str, target: str) -> bool:
+                with self._persist_lock:
+                    return self._registry.target_matches(WatchKey(repo, number, command), target)
+            return qualify_native_target(payload, self._native_fetch, bound)
         if kind == "unregister":
             if (
                 type(payload.get("number")) is not int or payload["number"] <= 0
@@ -473,7 +480,7 @@ class WatchDaemon:
         return {"error": f"unknown kind {kind!r}"}
 
     def _handle_register(self, payload: dict[str, Any]) -> dict[str, Any]:
-        from .watch_provider import command_path, target_id
+        from .watch_provider import check_expected_target, command_path, target_id
 
         try:
             protocol = payload.get("notification_protocol")
@@ -542,6 +549,9 @@ class WatchDaemon:
                 native_target = target_id(snap)
             except Exception:
                 return {"error": "native snapshot capability is unavailable"}
+        if mismatch := check_expected_target(payload, native_target):
+            return {"error": mismatch}
+        target_echo = {"target_id": native_target} if "expected_target_id" in payload else {}
         with self._persist_lock:
             if command and not self._registry.target_matches(key, native_target):
                 return {"error": "native target changed; cancel the prior binding explicitly"}
@@ -573,7 +583,7 @@ class WatchDaemon:
                     "notification_protocol": ACKNOWLEDGED_NOTIFICATIONS,
                     "snapshot_protocol": "agent-worktrees.pr-snapshot/v1", "continuous": True,
                     **({"callback_context_protocol": SUBSCRIBER_CWD,
-                        "callback_cwd": notify["cwd"]} if callback_context else {}),
+                        "callback_cwd": notify["cwd"]} if callback_context else {}), **target_echo,
                 }
             sub = self._registry.register(
                 key, identity, until=tuple(until), notify=notify,
@@ -614,7 +624,7 @@ class WatchDaemon:
                 "notification_protocol": ACKNOWLEDGED_NOTIFICATIONS,
                 **cwd_echo,
                 **({"snapshot_protocol": "agent-worktrees.pr-snapshot/v1",
-                    "continuous": continuous} if command else {}),
+                    "continuous": continuous, **target_echo} if command else {}),
             }
         if legacy_cwd:
             return {
@@ -625,12 +635,10 @@ class WatchDaemon:
         return {"registered": True}
 
     def _capabilities(self) -> list[str]:
-        from .watch_provider import CONTINUOUS_NOTIFICATIONS, NATIVE_SNAPSHOTS
-
         return [
             ACKNOWLEDGED_NOTIFICATIONS,
             *([SUBSCRIBER_CWD] if self._supports_callback_cwd else []),
-            *([NATIVE_SNAPSHOTS, CONTINUOUS_NOTIFICATIONS] if self._native_fetch else []),
+            *(NATIVE_CAPABILITIES if self._native_fetch else ()),
         ]
 
     def wait_for_shutdown(self, poll_interval: float = 1.0) -> None:
