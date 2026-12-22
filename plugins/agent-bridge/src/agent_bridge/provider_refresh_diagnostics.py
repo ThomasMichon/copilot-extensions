@@ -88,14 +88,18 @@ async def record_and_build_refresh_error(
             "Provider target refresh failed for session %s (%s) [reason=%s]: %s",
             session.session_id, session.agent_name, reason, internal_message, exc_info=cause,
         )
-    try:
+    def _persist_event() -> None:
         if session.event_log is not None:
             session.event_log.append("provider_target_refresh_failed", event)
             if db is not None:
-                await asyncio.wait_for(
-                    asyncio.to_thread(db.flush, session_id=session.session_id),
-                    timeout=_FLUSH_TIMEOUT_S if flush_timeout is None else flush_timeout,
-                )
+                db.flush(session_id=session.session_id)
+
+    try:
+        if session.event_log is not None:
+            await asyncio.wait_for(
+                asyncio.to_thread(_persist_event),
+                timeout=_FLUSH_TIMEOUT_S if flush_timeout is None else flush_timeout,
+            )
     except Exception:
         log.debug(
             "Could not persist provider refresh failure for session %s", session.session_id, exc_info=True,

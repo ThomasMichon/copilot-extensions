@@ -337,30 +337,40 @@ async def test_refresh_diagnostics_flush_does_not_block_event_loop(
     monkeypatch.setenv(INSTALL_DIR_ENV, str(tmp_path))
     monkeypatch.setattr(diagnostics, "_FLUSH_TIMEOUT_S", 0.25)
 
-    entered = threading.Event()
+    first_flush_entered = threading.Event()
     release = threading.Event()
+    flush_calls = 0
 
     def slow_flush(*, session_id: str | None = None) -> None:
-        entered.set()
-        release.wait(timeout=5.0)
+        nonlocal flush_calls
+        flush_calls += 1
+        if flush_calls == 1:
+            first_flush_entered.set()
+            release.wait(timeout=5.0)
 
     monkeypatch.setattr(tmp_db, "flush", slow_flush)
     session = _session(tmp_db, tmp_path, {"kind": "provider"}, SessionStatus.STOPPED)
+    assert session.event_log is not None and session.event_log.latest_id == 0
     manager = SessionManager(tmp_db, defer_rehydrate=True)
     manager.set_resolver(SimpleNamespace(resolve_async=AsyncMock()))
 
-    probe_ran = asyncio.Event()
+    heartbeats_during_first_flush = 0
 
     async def concurrent_probe() -> None:
-        while not entered.is_set():
+        nonlocal heartbeats_during_first_flush
+        while not first_flush_entered.is_set():
             await asyncio.sleep(0.01)
-        probe_ran.set()
+        while not release.is_set() and heartbeats_during_first_flush < 3:
+            heartbeats_during_first_flush += 1
+            await asyncio.sleep(0.01)
 
     probe_task = asyncio.create_task(concurrent_probe())
     try:
         with pytest.raises(ProviderTargetRefreshError) as exc_info:
             await manager._refresh_provider_target(session)
-        assert probe_ran.is_set(), "event loop was blocked while db.flush stalled"
+        assert first_flush_entered.is_set(), "expected first EventLog.append() flush to run"
+        assert heartbeats_during_first_flush >= 3, "event loop was blocked during first flush"
+        assert flush_calls == 1, "bounded timeout should fire while first flush is still blocked"
         assert exc_info.value.public_message == ProviderTargetRefreshError.public_message
     finally:
         release.set()
