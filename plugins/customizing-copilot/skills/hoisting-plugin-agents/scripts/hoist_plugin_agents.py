@@ -36,6 +36,7 @@ import posixpath
 import re
 import sys
 from pathlib import Path, PurePosixPath
+from typing import TypedDict
 
 
 DEFAULT_OUTPUT_DIR = PurePosixPath(".github/agents")
@@ -47,28 +48,38 @@ SETTINGS_CANDIDATES = (
 _LINK_PATTERN = re.compile(r"(\]\()([^)\s]+)(\))")
 _ABSOLUTE_SCHEMES = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*:")
 
-# A stable substring of `_GENERATED_BANNER` below (independent of its
-# `{source}`/`{version}` placeholders), used as the sole provenance check for
-# whether a file under the output directory is this script's own output --
-# see `_is_hoisted_output`.
 _GENERATED_BANNER_MARKER = "GENERATED -- hoisted by hoist_plugin_agents.py"
 
-_GENERATED_BANNER = """
-<!-- GENERATED -- hoisted by hoist_plugin_agents.py from {source}
-(plugin version {version}). This is a workaround for a Copilot CLI limitation
+_GENERATED_BANNER = f"""
+<!-- {_GENERATED_BANNER_MARKER} from {{source}}
+(plugin version {{version}}). This is a workaround for a Copilot CLI limitation
 where delegated/background sub-agents and freshly spawned nested `copilot`
 processes cannot resolve marketplace/plugin-defined custom agents. Do not
 hand-edit this copy; edit the source file and re-run the script. Retire this
 output once your Copilot CLI runtime restores marketplace-agent delegation
 from every delegated/background surface. -->
 """
+_GENERATED_BANNER_PATTERN = re.compile(
+    re.escape(_GENERATED_BANNER)
+    .replace(r"\{source\}", r"[^\n]+")
+    .replace(r"\{version\}", r"[^)\n]+")
+)
 
 
 class HoistError(ValueError):
     """Malformed settings, an agent-name conflict, or an unsafe path."""
 
 
-def _load_json(path: Path) -> dict:
+class _DestinationConflict(HoistError):
+    """An expected destination is not readable hoisted output."""
+
+
+class _Settings(TypedDict):
+    enabledPlugins: dict[str, bool]
+    extraKnownMarketplaces: dict[str, dict[str, object]]
+
+
+def _load_json(path: Path) -> dict[str, object]:
     with path.open(encoding="utf-8-sig") as stream:
         value = json.load(stream)
     if not isinstance(value, dict):
@@ -76,14 +87,14 @@ def _load_json(path: Path) -> dict:
     return value
 
 
-def load_settings(repo_root: Path) -> dict:
+def load_settings(repo_root: Path) -> _Settings:
     """Merge `enabledPlugins`/`extraKnownMarketplaces` across settings files.
 
     Later files in `SETTINGS_CANDIDATES` win per-key on conflict, mirroring
     Copilot CLI settings layering; most repos only have one such file.
     """
     enabled: dict[str, bool] = {}
-    marketplaces: dict[str, dict] = {}
+    marketplaces: dict[str, dict[str, object]] = {}
     found = False
     for relative in SETTINGS_CANDIDATES:
         path = repo_root / relative
@@ -118,7 +129,9 @@ def load_settings(repo_root: Path) -> dict:
     return {"enabledPlugins": enabled, "extraKnownMarketplaces": marketplaces}
 
 
-def _directory_marketplace_path(marketplace_name: str, entry: dict) -> str | None:
+def _directory_marketplace_path(
+    marketplace_name: str, entry: dict[str, object]
+) -> str | None:
     source = entry.get("source")
     if not isinstance(source, dict) or source.get("source") != "directory":
         return None
@@ -177,22 +190,36 @@ def _is_relative_link(target: str) -> bool:
     return not _ABSOLUTE_SCHEMES.match(target)
 
 
+def _resolve_output_dir(repo_root: Path, output_dir: PurePosixPath) -> Path:
+    root = repo_root.resolve()
+    if output_dir.is_absolute() or Path(output_dir).anchor:
+        raise HoistError(f"output directory must be repository-relative: {output_dir}")
+    try:
+        resolved_output = (root / output_dir).resolve()
+    except (OSError, RuntimeError) as exc:
+        raise HoistError(f"cannot resolve output directory {output_dir}: {exc}") from exc
+    if not resolved_output.is_relative_to(root):
+        raise HoistError(f"output directory escapes the repository root: {output_dir}")
+    return resolved_output
+
+
 def _rewrite_link(target: str, repo_root: Path, output_dir: PurePosixPath,
                    source: Path) -> str:
     if not _is_relative_link(target):
         return target
     path_part, sep, anchor = target.partition("#")
+    root = repo_root.resolve()
+    resolved_output = _resolve_output_dir(repo_root, output_dir)
     absolute_target = (source.parent / path_part).resolve()
     try:
-        relative_to_root = absolute_target.relative_to(repo_root.resolve())
+        relative_to_root = absolute_target.relative_to(root)
     except ValueError as exc:
         raise HoistError(
             f"{source}: relative link {target!r} escapes the repository root"
         ) from exc
-    depth = len(output_dir.parts)
-    rewritten = posixpath.normpath(
-        posixpath.join(*([".."] * depth), relative_to_root.as_posix())
-    )
+    depth = len(resolved_output.relative_to(root).parts)
+    parts = [".."] * depth + [relative_to_root.as_posix()]
+    rewritten = posixpath.normpath(posixpath.join(*parts))
     return rewritten + (sep + anchor if sep else "")
 
 
@@ -243,9 +270,9 @@ def render(repo_root: Path, source: Path, output_dir: PurePosixPath) -> bytes:
 def desired(repo_root: Path, output_dir: PurePosixPath) -> dict[Path, bytes]:
     output: dict[Path, bytes] = {}
     claimed_by: dict[Path, str] = {}
-    resolved_root = repo_root.resolve()
+    resolved_output = _resolve_output_dir(repo_root, output_dir)
     for marketplace, plugin, source in source_agent_files(repo_root):
-        target = resolved_root / output_dir / source.name
+        target = resolved_output / source.name
         if target in claimed_by:
             new_owner = f"{marketplace}:{plugin}"
             raise HoistError(
@@ -258,24 +285,19 @@ def desired(repo_root: Path, output_dir: PurePosixPath) -> dict[Path, bytes]:
 
 
 def _is_hoisted_output(path: Path) -> bool:
-    """Whether `path` actually carries this script's own generated banner.
-
-    `sync`/`scan` must never treat a hand-authored `.github/agents/*.agent.md`
-    file as this script's output just because it happens to sit in the
-    conventional output directory and no longer matches a currently-enabled
-    plugin's expected content -- that file may never have been hoisted output
-    at all. A missing/unreadable/undecodable file is conservatively treated
-    as not ours.
-    """
+    """Recognize the generated header, not mentions of it in the body."""
     try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
+        if path.is_symlink() or not path.is_file():
+            return False
+        # read_text normalizes CRLF from Git checkouts.
+        _, body = split_frontmatter(path.read_text(encoding="utf-8"), path)
+    except (OSError, UnicodeDecodeError, HoistError):
         return False
-    return _GENERATED_BANNER_MARKER in text
+    return _GENERATED_BANNER_PATTERN.match(body) is not None
 
 
 def existing_output_files(repo_root: Path, output_dir: PurePosixPath) -> set[Path]:
-    directory = repo_root.resolve() / output_dir
+    directory = _resolve_output_dir(repo_root, output_dir)
     if not directory.is_dir():
         return set()
     return {
@@ -283,32 +305,50 @@ def existing_output_files(repo_root: Path, output_dir: PurePosixPath) -> set[Pat
     }
 
 
+def _plan_output_changes(
+    repo_root: Path, output_dir: PurePosixPath
+) -> tuple[dict[Path, bytes], list[Path]]:
+    _resolve_output_dir(repo_root, output_dir)
+    expected = desired(repo_root, output_dir)
+    changed: dict[Path, bytes] = {}
+    conflicts: list[Path] = []
+    for path, content in expected.items():
+        try:
+            if path.is_symlink() or path.exists():
+                if not _is_hoisted_output(path):
+                    conflicts.append(path)
+                    continue
+                if path.read_bytes() == content:
+                    continue
+        except OSError:
+            conflicts.append(path)
+            continue
+        changed[path] = content
+    if conflicts:
+        paths = ", ".join(str(path) for path in sorted(conflicts))
+        raise _DestinationConflict(
+            f"hoisted agent destination conflict: refusing to replace {paths} "
+            "(not readable hoisted output)"
+        )
+    stale = sorted(existing_output_files(repo_root, output_dir) - set(expected))
+    return changed, stale
+
+
 def sync(repo_root: Path, output_dir: PurePosixPath) -> tuple[list[Path], list[Path]]:
     """Write the hoisted copies; return (written, removed-stale)."""
-    expected = desired(repo_root, output_dir)
-    stale = existing_output_files(repo_root, output_dir) - set(expected)
-    written: list[Path] = []
-    for path, content in expected.items():
-        if path.is_file() and path.read_bytes() == content:
-            continue
+    changed, stale = _plan_output_changes(repo_root, output_dir)
+    for path, content in changed.items():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content)
-        written.append(path)
     for path in stale:
         path.unlink()
-    return written, sorted(stale)
+    return list(changed), stale
 
 
 def scan(repo_root: Path, output_dir: PurePosixPath) -> tuple[list[Path], list[Path]]:
     """Report (out-of-date, stale) without writing anything."""
-    expected = desired(repo_root, output_dir)
-    stale = existing_output_files(repo_root, output_dir) - set(expected)
-    mismatches = [
-        path
-        for path, content in expected.items()
-        if not path.is_file() or path.read_bytes() != content
-    ]
-    return sorted(mismatches), sorted(stale)
+    changed, stale = _plan_output_changes(repo_root, output_dir)
+    return sorted(changed), stale
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -342,7 +382,7 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"error": str(exc)}, indent=2))
         else:
             print(f"error: {exc}", file=sys.stderr)
-        return 1
+        return 2 if isinstance(exc, _DestinationConflict) else 1
 
     if args.json:
         print(
