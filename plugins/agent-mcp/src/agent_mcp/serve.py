@@ -50,22 +50,27 @@ from .client import (
 )
 from .config import load_config
 from .ipc import (
+    IpcFrameTooLarge,
     _HAS_AF_UNIX,
     _TCP_HOST,
     _connect,
     _endpoint_path,
+    _is_limit_overrun,
     _join_cleanup,
     _read_endpoint,
+    _read_frame,
     aclose_writer,
     call_via_socket,
     default_socket_path,
+    ipc_frame_limit,
     open_attached_session,
     request_via_socket,
     serve_socket_if_available,
 )
+from .custody_wire import MAX_FRAME
+from .pipeline import error_response
 from .session import BridgeSession
 from .request_context import CONTEXT_VERSION, request_root
-from .custody_wire import MAX_FRAME
 from .warm_pool import _DEFAULT_IDLE_TIMEOUT, WarmPool
 
 
@@ -147,6 +152,7 @@ class Server:
                  version: str | None = None) -> None:
         self.socket_path = Path(os.path.abspath(socket_path))
         self.pool = pool or WarmPool(idle_timeout=idle_timeout)
+        self._frame_limit = ipc_frame_limit()
         self._idle_timeout = idle_timeout
         self._stop = asyncio.Event()
         self._server: asyncio.AbstractServer | None = None
@@ -215,18 +221,30 @@ class Server:
         self._connections.add(owner)
         try:
             while not self._closing and not reader.at_eof():
-                line = await reader.readline()
+                line = await _read_frame(reader, MAX_FRAME, "request")
                 if not line:
                     break
                 try:
                     req = json.loads(line)
                 except (ValueError, TypeError):
+                    if len(line) > self._frame_limit:
+                        raise IpcFrameTooLarge(
+                            f"request exceeds IPC frame limit ({self._frame_limit} bytes)")
                     await self._send(writer, {"ok": False, "error": "invalid JSON"})
                     continue
+                is_backend = isinstance(req, dict) and req.get("op") == "backend"
+                if not is_backend and len(line) > self._frame_limit:
+                    raise IpcFrameTooLarge(
+                        f"request exceeds IPC frame limit ({self._frame_limit} bytes)")
                 self._busy_connections.add(owner)
-                if isinstance(req, dict) and req.get("op") == "backend":
-                    await backend.run_backend(  # type: ignore[no-untyped-call]
-                        self, req, reader, writer)
+                if is_backend:
+                    try:
+                        await backend.run_backend(self, req, reader, writer)
+                    except (asyncio.LimitOverrunError, ValueError) as exc:
+                        if not _is_limit_overrun(exc):
+                            raise
+                        log.warning("backend request exceeds custody frame limit (%d bytes)",
+                                    MAX_FRAME)
                     return
                 # A full-session attach hands the whole connection over to a
                 # resident BridgeSession (the work-coalescing multiplexer, #744):
@@ -249,11 +267,18 @@ class Server:
                     await self._run_session(req, reader, writer)
                     return
                 resp = await self._dispatch(req)
-                await self._send(writer, resp)
+                if isinstance(req, dict) and req.get("op") == "ping":
+                    await self._send(writer, resp)
+                else:
+                    await self._send_bounded(writer, resp)
                 self._busy_connections.discard(owner)
                 if req.get("op") == "shutdown" and resp.get("ok"):
                     self._stop.set()
                     break
+        except IpcFrameTooLarge as exc:
+            log.warning("%s", exc)
+            with contextlib.suppress(OSError):
+                await self._send(writer, {"ok": False, "error": str(exc)})
         except (ConnectionResetError, BrokenPipeError):
             pass
         finally:
@@ -275,7 +300,7 @@ class Server:
             return {
                 **incoming.ping_reply(self), "configuration_context": CONTEXT_VERSION,
                 "caller_path": True,
-                **backend.capability(self),  # type: ignore[no-untyped-call]
+                **backend.capability(self),
             }
         if op == "shutdown":
             return {"ok": True}
@@ -331,10 +356,23 @@ class Server:
                 return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
         return {"ok": False, "error": f"unknown op: {op!r}"}
 
-    @staticmethod
-    async def _send(writer: asyncio.StreamWriter, obj: dict[str, Any]) -> None:
-        writer.write((json.dumps(obj) + "\n").encode())
+    def _response_limit_error(self, limit: int | None = None) -> str:
+        active = self._frame_limit if limit is None else limit
+        return f"response exceeds IPC frame limit ({active} bytes)"
+
+    async def _send_with_limit(self, writer: asyncio.StreamWriter,
+                               obj: dict[str, Any], limit: int) -> None:
+        data = (json.dumps(obj) + "\n").encode()
+        if len(data) > limit:
+            data = (json.dumps({"ok": False, "error": self._response_limit_error(limit)}) + "\n").encode()
+        writer.write(data)
         await writer.drain()
+
+    async def _send(self, writer: asyncio.StreamWriter, obj: dict[str, Any]) -> None:
+        await self._send_with_limit(writer, obj, MAX_FRAME)
+
+    async def _send_bounded(self, writer: asyncio.StreamWriter, obj: dict[str, Any]) -> None:
+        await self._send_with_limit(writer, obj, self._frame_limit)
 
     async def _run_session(self, req: dict[str, Any], reader: asyncio.StreamReader,
                            writer: asyncio.StreamWriter) -> None:
@@ -392,6 +430,17 @@ class Server:
         async def sink(msg: dict[str, Any]) -> None:
             data = (json.dumps(msg) + "\n").encode()
             async with write_lock:
+                if len(data) > self._frame_limit:
+                    if "id" in msg and "method" not in msg:
+                        data = (json.dumps(error_response(msg, self._response_limit_error())) + "\n").encode()
+                    else:
+                        log.warning("closing attached session %s: %s", bridge, self._response_limit_error())
+                        writer.close()
+                        return
+                    if len(data) > self._frame_limit:
+                        log.warning("closing attached session %s: %s", bridge, self._response_limit_error())
+                        writer.close()
+                        return
                 writer.write(data)
                 try:
                     await writer.drain()
@@ -414,7 +463,7 @@ class Server:
             log.info("session attached: %s (%d decorators; %d live)", bridge,
                      session.decorator_count, self._attached)
             while not reader.at_eof():
-                line = await reader.readline()
+                line = await _read_frame(reader, self._frame_limit, "attached request")
                 if not line:
                     break
                 text = line.strip()
@@ -427,6 +476,8 @@ class Server:
                                 bridge, text[:200])
                     continue
                 session.submit(msg)
+        except IpcFrameTooLarge as exc:
+            log.warning("%s", exc)
         except (ConnectionResetError, BrokenPipeError):
             pass
         finally:
