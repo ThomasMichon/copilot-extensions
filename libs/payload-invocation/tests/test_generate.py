@@ -158,7 +158,8 @@ def test_generated_shim_external_cache_cold_and_warm(
         "$AgentRtPy = '" + str(python).replace("'", "''") + "'\n", encoding="utf-8",
     )
     (scripts / "resolve-runtime.sh").write_text(
-        "AGENT_RT_PY=" + shlex.quote(str(python).replace("\\", "/")) + "\n", encoding="utf-8",
+        "AGENT_RT_PY=" + shlex.quote(str(python).replace("\\", "/")) + "\n",
+        encoding="utf-8", newline="\n",
     )
     assert generator.process_manifest(manifest, check=False) == []
     shim = manifest.parent / "bin" / ("agent-example" + ("" if kind == "sh" else "." + kind))
@@ -207,7 +208,7 @@ def test_generated_shim_external_cache_cold_and_warm(
             'SCRIPT_DIR="$PAYLOAD_ROOT/scripts"\n'
             "RUNTIME_ROOT=" + shlex.quote(root.as_posix()) + "\n"
             "AGENT_RT_PY=" + shlex.quote(python.as_posix()) + "\n"
-            + source[start:end] + '\nrun_runtime "$@"\n', encoding="utf-8",
+            + source[start:end] + '\nrun_runtime "$@"\n', encoding="utf-8", newline="\n",
         )
         argv = [bash, str(shim)]
     else:
