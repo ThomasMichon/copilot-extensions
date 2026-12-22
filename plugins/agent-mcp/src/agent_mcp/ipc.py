@@ -204,7 +204,7 @@ async def request_via_socket(
             req["generation"] = admission.generation
             req["runtime_root"] = admission.root
     limit = ipc_frame_limit()
-    reader, writer, token = await _connect(socket_path, limit=limit)
+    reader, writer, token = await _connect(socket_path)
     sent = False
     try:
         req = await _qualified_request(reader, writer, token, req, limit=limit)
@@ -323,7 +323,7 @@ async def open_attached_session(
     admission = await asyncio.to_thread(incoming.ensure_current, socket_path)
     fields = await asyncio.to_thread(execution_context.request_fields, socket_path, str(bridge))
     limit = ipc_frame_limit()
-    reader, writer, token = await _connect(socket_path, limit=limit)
+    reader, writer, token = await _connect(socket_path)
     req: dict[str, Any] = {"op": "attach", "bridge": str(bridge)}
     req.update(fields)
     if admission is not None:

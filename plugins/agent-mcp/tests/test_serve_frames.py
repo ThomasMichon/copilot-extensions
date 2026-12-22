@@ -8,13 +8,16 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
 
 from agent_mcp import __main__ as cli
 from agent_mcp import incoming, ipc, sockio, watchdog
+from agent_mcp.config import load_config
+from agent_mcp.custody_connector import BackendConnector
+from agent_mcp.custody_session import CustodySession
 from agent_mcp.custody_wire import MAX_FRAME
 from agent_mcp.serve import Server
 
@@ -288,3 +291,51 @@ async def test_oversize_request_closes_connection_but_not_daemon(
         assert "request exceeds IPC frame limit" in caplog.text
         normal = await ipc.call_via_socket(sock, bridge, "echo", {})
         assert normal["ok"] and normal["content"] == "xxx"
+
+
+async def test_custody_backend_retains_max_frame_when_ipc_limit_is_lowered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(_LIMIT_ENV, str(_LIMIT))
+    root = tmp_path / "installation"
+    root.mkdir()
+    (root / "current-version").write_text("selected", encoding="utf-8")
+    monkeypatch.setattr(incoming, "launch_generation", lambda: "selected")
+
+    sock = tmp_path / "serve.sock"
+    bridge = tmp_path / "bridge.json"
+    bridge.write_bytes(_wire({
+        "server": {"type": "stdio", "command": [sys.executable, "-c", _CHILD]},
+        "auth": {"kind": "none"},
+    }))
+    host = Server(sock, enable_lease=False, version="selected")
+    host._runtime_root = root
+    task = asyncio.create_task(host.serve_forever())
+
+    async def ready() -> None:
+        while not ipc.serve_socket_if_available(str(sock)):
+            await asyncio.sleep(0.01)
+
+    output: list[dict[str, Any]] = []
+    cfg = load_config(str(bridge))
+    connector = BackendConnector(sock, str(bridge), root, cfg, timeout=5)
+    owner: Any = cast(Any, CustodySession)(cfg, output.append)
+    try:
+        await asyncio.wait_for(ready(), 5)
+        await owner.start(connector)
+        await owner.submit({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "echo", "arguments": {"size": _LIMIT * 3}},
+        })
+
+        async def got_reply() -> None:
+            while not any(msg.get("id") == 1 for msg in output):
+                await asyncio.sleep(0.01)
+
+        await asyncio.wait_for(got_reply(), 10)
+        reply = next(msg for msg in output if msg.get("id") == 1)
+        assert reply["result"]["content"][0]["text"] == "x" * (_LIMIT * 3)
+    finally:
+        await owner.close()
+        host.stop()
+        await asyncio.wait_for(task, 10)

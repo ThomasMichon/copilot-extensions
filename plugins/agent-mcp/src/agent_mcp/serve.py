@@ -67,6 +67,7 @@ from .ipc import (
     request_via_socket,
     serve_socket_if_available,
 )
+from .custody_wire import MAX_FRAME
 from .pipeline import error_response
 from .session import BridgeSession
 from .request_context import CONTEXT_VERSION, request_root
@@ -235,8 +236,8 @@ class Server:
                     except (asyncio.LimitOverrunError, ValueError) as exc:
                         if not _is_limit_overrun(exc):
                             raise
-                        log.warning("backend request exceeds IPC frame limit (%d bytes)",
-                                    self._frame_limit)
+                        log.warning("backend request exceeds custody frame limit (%d bytes)",
+                                    MAX_FRAME)
                     return
                 # A full-session attach hands the whole connection over to a
                 # resident BridgeSession (the work-coalescing multiplexer, #744):
@@ -572,12 +573,12 @@ class Server:
                         self.socket_path.unlink()
                     # Unix-only API: absent from the Windows stubs, unreachable there.
                     self._server = await asyncio.start_unix_server(  # type: ignore[attr-defined,unused-ignore]
-                        self._handle, path=str(self.socket_path), limit=self._frame_limit)
+                        self._handle, path=str(self.socket_path), limit=MAX_FRAME)
                     log.info("serving on unix:%s", self.socket_path)
                 else:
                     self._token = secrets.token_hex(16)
                     self._server = await asyncio.start_server(
-                        self._handle, host=_TCP_HOST, port=0, limit=self._frame_limit)
+                        self._handle, host=_TCP_HOST, port=0, limit=MAX_FRAME)
                     port = self._server.sockets[0].getsockname()[1]
                     self._token_port = port
                     self._write_endpoint(port, self._token)
