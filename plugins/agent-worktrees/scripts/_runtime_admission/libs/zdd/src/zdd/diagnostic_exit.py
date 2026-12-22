@@ -60,23 +60,15 @@ def wait_windows_query(kernel32: Any, handle: Any, timeout: float) -> bool:
     from ctypes import wintypes
 
     deadline = time.monotonic() + timeout
-    filetime_ptr = ctypes.POINTER(wintypes.FILETIME)
-    kernel32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [filetime_ptr] * 4
-    kernel32.GetProcessTimes.restype = wintypes.BOOL
     kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
     kernel32.GetExitCodeProcess.restype = wintypes.BOOL
-    creation, exited, kernel, user = (wintypes.FILETIME() for _ in range(4))
     exit_code = wintypes.DWORD()
     while True:
         if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
             raise _windows_error(_windows_last_error())
-        if not kernel32.GetProcessTimes(
-            handle, ctypes.byref(creation), ctypes.byref(exited),
-            ctypes.byref(kernel), ctypes.byref(user),
-        ):
-            raise _windows_error(_windows_last_error())
-        # A process can actually exit with code STILL_ACTIVE.
-        if exited.dwHighDateTime or exited.dwLowDateTime or exit_code.value != STILL_ACTIVE:
+        # GetProcessTimes leaves lpExitTime undefined while running, so retain
+        # liveness when STILL_ACTIVE (259) is ambiguous without SYNCHRONIZE.
+        if exit_code.value != STILL_ACTIVE:
             return True
         remaining = deadline - time.monotonic()
         if timeout <= 0 or remaining <= 0:

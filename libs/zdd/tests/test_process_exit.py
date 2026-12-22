@@ -27,7 +27,7 @@ class _NativeCall:
 def _windows_kernel(
     monkeypatch: pytest.MonkeyPatch, *, open_error: int = 0, fallback_error: int = 0,
     query_ok: bool = True, exit_code_ok: bool = True, token: int = 456, exited: bool = False,
-    exit_code: int = 259, exit_time: int | Callable[[], int] = 0,
+    exit_code: int | Callable[[], int] = 259, exit_time: int | Callable[[], int] = 0,
 ) -> list[tuple[str | int | bool, ...]]:
     import ctypes
 
@@ -54,7 +54,7 @@ def _windows_kernel(
     def get_exit_code(handle: int, result: Any) -> bool:
         nonlocal last_error
         calls.append(("exit_code", handle))
-        result._obj.value = exit_code
+        result._obj.value = exit_code() if callable(exit_code) else exit_code
         last_error = 5
         return exit_code_ok
 
@@ -126,7 +126,7 @@ def test_windows_inactive_observation_can_capture_matching_exited_object(
 
 @pytest.mark.parametrize(
     "exit_code,exit_time,expected",
-    [(259, 0, False), (259, 1, True), (259, 1 << 32, True), (0, 0, True)],
+    [(259, 0, False), (259, 1, False), (259, 1 << 32, False), (0, 0, True), (1, 0, True)],
 )
 def test_windows_original_exit_uses_query_only_when_wait_access_is_denied(
     monkeypatch: pytest.MonkeyPatch, exit_code: int, exit_time: int, expected: bool,
@@ -139,7 +139,7 @@ def test_windows_original_exit_uses_query_only_when_wait_access_is_denied(
     assert process_exit.observe_original_exit(123, str(birth)) is expected
     assert calls == [
         ("open", 0x00101000, False, 123), ("open", 0x1000, False, 123),
-        ("query", 99333), ("exit_code", 99333), ("query", 99333), ("close", 99333),
+        ("query", 99333), ("exit_code", 99333), ("close", 99333),
     ]
 
 
@@ -152,7 +152,8 @@ def test_windows_query_only_reference_polls_until_exit_or_deadline(
     monkeypatch.setattr(diagnostic_exit, "time", clock)
     monkeypatch.setattr(process_exit, "time", clock)
     calls = _windows_kernel(
-        monkeypatch, open_error=5, exit_time=lambda: int(will_exit and len(sleeps) >= 2),
+        monkeypatch, open_error=5,
+        exit_code=lambda: 0 if (will_exit and len(sleeps) >= 2) else 259,
     )
     monkeypatch.setattr(process_exit, "sys", SimpleNamespace(platform="win32"))
     with process_exit.open_process(123, "456") as reference:
@@ -195,14 +196,15 @@ def test_windows_query_only_observation_propagates_native_errors(
 
 
 @pytest.mark.parametrize(
-    "fallback_error,exit_time,alive",
-    [(0, 0, True), (0, 1, False), (87, 0, False), (5, 0, True)],
+    "fallback_error,exit_code,exit_time,alive",
+    [(0, 259, 0, True), (0, 259, 1, True), (0, 0, 0, False), (87, 259, 0, False), (5, 259, 0, True)],
 )
 def test_windows_pid_liveness_tries_query_only_on_denial(
-    monkeypatch: pytest.MonkeyPatch, fallback_error: int, exit_time: int, alive: bool,
+    monkeypatch: pytest.MonkeyPatch, fallback_error: int, exit_code: int, exit_time: int, alive: bool,
 ) -> None:
     calls = _windows_kernel(
-        monkeypatch, open_error=5, fallback_error=fallback_error, exit_time=exit_time,
+        monkeypatch, open_error=5, fallback_error=fallback_error,
+        exit_code=exit_code, exit_time=exit_time,
     )
     assert diagnostic_exit.pid_alive_windows(123) is alive
     assert calls[:2] == [("open", 0x00101000, False, 123), ("open", 0x1000, False, 123)]
@@ -211,7 +213,7 @@ def test_windows_pid_liveness_tries_query_only_on_denial(
         if fallback_error == 87:
             assert process_exit._observe_windows(123, "456") is True
     else:
-        assert calls[-3:] == [("exit_code", 99333), ("query", 99333), ("close", 99333)]
+        assert calls[-2:] == [("exit_code", 99333), ("close", 99333)]
 
 
 @pytest.mark.parametrize(
