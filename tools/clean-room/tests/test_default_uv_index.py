@@ -51,6 +51,7 @@ def scenario(tmp_path: Path) -> Path:
 def assert_index(arguments: list[str], expected: str) -> None:
     entries = [arguments[index + 1] for index, value in enumerate(arguments[:-1]) if value == "-e"]
     values = dict(entry.split("=", 1) for entry in entries if "=" in entry)
+    assert "UV_DEFAULT_INDEX" not in entries  # A name-only argument inherits the host value.
     assert values["CR_UV_INDEX"] == expected
     if expected:
         assert values["UV_DEFAULT_INDEX"] == expected
@@ -81,7 +82,14 @@ def test_powershell_container_index(tmp_path: Path, _name: str, index: str | Non
         prefix
         + "\nfunction Resolve-CopilotToken { throw 'unexpected authentication' }\n"
         "function Test-Image { return $true }\n"
-        "function docker { if ($args[0] -eq 'run') { $script:captured=@($args); $global:LASTEXITCODE=0 } }\n"
+        "function docker {\n"
+        "  $global:LASTEXITCODE=0\n"
+        "  switch ($args[0]) {\n"
+        "    'ps' { return }\n"
+        "    'run' { $script:captured=@($args); return ('a' * 64) }\n"
+        "    default { throw \"unexpected docker command: $($args[0])\" }\n"
+        "  }\n"
+        "}\n"
         f"$ScenarioDir='{quote(fixture)}'; $Results='{quote(tmp_path / 'out')}'\n"
         f"$LibDir='{quote(RIG / 'lib')}'\n"
         "$BaseTag='base'; $AuthTag='authed'; $Container='fixture'\n"
