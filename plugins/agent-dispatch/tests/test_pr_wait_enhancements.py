@@ -138,7 +138,7 @@ def _owner(monkeypatch: pytest.MonkeyPatch, capabilities: dict[str, Any] | None 
         "protocol": PROTOCOL, "coordinator_id": "queue", **(capabilities or {}),
     }})
 
-    def owner_request(_prefix: list[str], *args: str) -> dict[str, Any]:
+    def owner_request(_prefix: list[str], *args: str, timeout: float = 30.0) -> dict[str, Any]:
         if args[0] == "qualify-target":
             return {"matched": True, "protocol": "native_target_match/v1",
                     "target_id": args[args.index("--expected-target-id") + 1]}
@@ -148,7 +148,7 @@ def _owner(monkeypatch: pytest.MonkeyPatch, capabilities: dict[str, Any] | None 
 
     monkeypatch.setattr(delegation, "owner_request", owner_request)
     monkeypatch.setattr(delegation, "probe_native_ado_target",
-                        probe or (lambda *_: "a" * 64))
+                        probe or (lambda *_, **__: "a" * 64))
     return lambda _: nullcontext(client)
 
 
@@ -540,7 +540,7 @@ def test_native_negotiation_pre_prepare(monkeypatch: pytest.MonkeyPatch, tmp_pat
                                         health: dict[str, Any] | None, probe: bool | None,
                                         reason: str) -> None:
     factory = _owner(monkeypatch, {"repo_spaces": 1, "transitions": sorted(TRANSITIONS)},
-                     health, lambda *_: "a" * 64 if probe else None)
+                     health, lambda *_, **__: "a" * 64 if probe else None)
     command = _command(tmp_path)
     if command_kind == "missing":
         command = ("wait",)
@@ -741,7 +741,7 @@ def test_real_native_watch_subscription_and_cwd_fallback(
     monkeypatch.chdir(tmp_path)
     provider = importlib.import_module("agent_pull_requests.watch_provider")
     target = provider.target_id(native(repo, 7, "worktrees"))
-    monkeypatch.setattr(delegation, "probe_native_ado_target", lambda *_: target)
+    monkeypatch.setattr(delegation, "probe_native_ado_target", lambda *_, **__: target)
     command = _command(tmp_path)[0]
     native_command = (command, "pr-watch", "wait", repo, "7")
     queue = TaskQueue(tmp_path / "tasks.db")
@@ -811,7 +811,8 @@ def test_native_snapshot_probe_matches_provider_identity(monkeypatch: pytest.Mon
 
     def run(argv: list[str], **kwargs: Any) -> SimpleNamespace:
         assert argv == [command[0], "pr-watch", "snapshot", "Project Name/repo", "7", "--json"]
-        assert kwargs == {"timeout": 30, "env": {"safe": "value"}}
+        assert 0 < kwargs.pop("timeout") <= 30
+        assert kwargs == {"env": {"safe": "value"}}
         return SimpleNamespace(returncode=0, stdout=json.dumps({
             "schema": "agent-worktrees.pr-snapshot", "version": 1, "provider": "azure-devops",
             "repo": "Project Name/repo", "pr": 7, "observation": {},
@@ -825,6 +826,36 @@ def test_native_snapshot_probe_matches_provider_identity(monkeypatch: pytest.Mon
         expected if matched else None)
     assert delegation.negotiate(_args("Project Name/repo"), command, factory)[2] == (
         "negotiated" if matched else "native_observation_unavailable")
+
+
+@pytest.mark.parametrize("read_seconds,remaining", [(18.0, 12.0), (30.0, None)])
+def test_native_reads_share_one_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, read_seconds: float, remaining: float | None,
+) -> None:
+    clock = [1000.0]
+
+    def slow_probe(*_: Any, timeout: float) -> str:
+        assert timeout == pytest.approx(30.0)
+        clock[0] += read_seconds
+        return "a" * 64
+
+    factory = _owner(monkeypatch, {"repo_spaces": 1}, probe=slow_probe)
+    monkeypatch.setattr(delegation, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    fake_owner = delegation.owner_request
+    qualify_timeouts: list[float] = []
+
+    def owner_request(prefix: list[str], *args: str, timeout: float = 30.0) -> dict[str, Any]:
+        if args[0] == "qualify-target":
+            qualify_timeouts.append(timeout)
+        return fake_owner(prefix, *args, timeout=timeout)
+
+    monkeypatch.setattr(delegation, "owner_request", owner_request)
+    reason = delegation.negotiate(_args("Project Name/repo"), _command(tmp_path), factory)[2]
+    if remaining is None:
+        assert reason == "native_observation_unavailable" and qualify_timeouts == []
+    else:
+        assert reason == "negotiated" and len(qualify_timeouts) == 1
+        assert qualify_timeouts[0] == pytest.approx(remaining)
 
 
 # Emits a real native envelope whose endpoint depends on the reading process environment.

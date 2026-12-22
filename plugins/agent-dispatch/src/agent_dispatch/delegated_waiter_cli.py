@@ -91,8 +91,12 @@ def _snapshot_target_identity(data: object, repo: str, number: int) -> str | Non
     return hashlib.sha256(json.dumps(target).encode()).hexdigest()
 
 
-def probe_native_ado_target(worktrees_cmd: str, repo: str, number: int) -> str | None:
+def probe_native_ado_target(
+    worktrees_cmd: str, repo: str, number: int, *, timeout: float = 30.0,
+) -> str | None:
     """Read the caller's snapshot once and return its provider-scoped ``target_id``."""
+    if timeout <= 0:
+        return None
     try:
         arguments = ["pr-watch", "snapshot", repo, str(number), "--json"]
         if os.name == "nt" and PureWindowsPath(worktrees_cmd).suffix.lower() == ".ps1":
@@ -102,13 +106,13 @@ def probe_native_ado_target(worktrees_cmd: str, repo: str, number: int) -> str |
             encoded = base64.b64encode(_NATIVE_PS1_SCRIPT.encode("utf-16-le")).decode("ascii")
             result = procutil.run_background_capture(
                 [pwsh, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-                timeout=30, env=procutil.agent_worktrees_environment(),
+                timeout=timeout, env=procutil.agent_worktrees_environment(),
                 input_text=json.dumps({"command": worktrees_cmd, "arguments": arguments}),
                 encoding="utf-8",
             )
         else:
             result = procutil.run_background_capture(
-                [worktrees_cmd, *arguments], timeout=30,
+                [worktrees_cmd, *arguments], timeout=timeout,
                 env=procutil.agent_worktrees_environment(),
             )
         if result is None or result.returncode != 0:
@@ -125,9 +129,13 @@ def probe_native_ado_target(worktrees_cmd: str, repo: str, number: int) -> str |
         return None
 
 
-def owner_request(prefix: list[str], *args: str) -> dict[str, Any]:
+def owner_request(prefix: list[str], *args: str, timeout: float = 30.0) -> dict[str, Any]:
+    if timeout <= 0:
+        raise RuntimeError("watch_owner_unavailable")
     try:
-        result = procutil.run_background_capture([*prefix, "watch", *args, "--json"], timeout=30)
+        result = procutil.run_background_capture(
+            [*prefix, "watch", *args, "--json"], timeout=timeout,
+        )
     except subprocess.SubprocessError:
         raise RuntimeError("ambiguous_watch_response") from None
     if result is None:
@@ -223,14 +231,19 @@ def negotiate(args: Any, command: tuple[str, ...], client_factory: Callable[...,
             if any(name not in health["capabilities"] for name in
                    ("native_snapshots/v1", "subscriber_cwd/v1", NATIVE_TARGET_MATCH)):
                 return None, None, "watch_protocol_unavailable"
-            target = probe_native_ado_target(worktrees_cmd, identity["repo"], identity["number"])
-            if target is None:
+            deadline = time.monotonic() + 30.0  # Shared by the caller and owner reads.
+            target = probe_native_ado_target(
+                worktrees_cmd, identity["repo"], identity["number"],
+                timeout=deadline - time.monotonic(),
+            )
+            remaining = deadline - time.monotonic()
+            if target is None or remaining <= 0:
                 return None, None, "native_observation_unavailable"
             # The resident owner reads in its own environment; it must agree before suspension.
             qualified = owner_request(
                 prefix, "qualify-target", "--repo", identity["repo"],
                 "--number", str(identity["number"]), "--worktrees-command", worktrees_cmd,
-                "--expected-target-id", target,
+                "--expected-target-id", target, timeout=remaining,
             )
             if (qualified.get("matched") is not True or qualified.get("target_id") != target
                     or qualified.get("protocol") != NATIVE_TARGET_MATCH):

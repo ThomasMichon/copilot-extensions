@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from agent_pull_requests.watch_provider import (
     decode_snapshot,
     target_id,
 )
+from agent_pull_requests.watch_writer import WatchWriter
 
 _REPO = "Project Name/repo"
 _ORG = "https://dev.azure.com/org"
@@ -56,6 +58,11 @@ def _expected(api_base: str) -> str:
 def _target(command: Path, expected: str) -> list[str]:
     return ["--repo", _REPO, "--number", "7", "--worktrees-command", str(command),
             "--expected-target-id", expected]
+
+
+def _payload(command: Path) -> dict[str, Any]:
+    return {"repo": _REPO, "number": 7, "worktrees_command": str(command),
+            "expected_target_id": _expected(_ORG)}
 
 
 def _subscribe(command: Path, expected: str) -> list[str]:
@@ -184,3 +191,56 @@ def test_older_watch_owner_is_refused(
 
 def test_target_id_normalizes_the_observation_endpoint_fallback() -> None:
     assert target_id(_snapshot("", observed=f" {_ORG}/ ")) == _expected(_ORG)
+
+
+def test_quiesce_drains_an_admitted_qualification(command: Path) -> None:
+    entered, release, quiesced = threading.Event(), threading.Event(), threading.Event()
+    reads: list[int] = []
+    results: list[dict[str, Any]] = []
+
+    def slow_fetch(repo: str, number: int, worktrees_command: str) -> PRSnapshot:
+        reads.append(number)
+        entered.set()
+        assert release.wait(5)
+        return _snapshot(_ORG)
+
+    owner = WatchDaemon(fetch=lambda *_: PRSnapshot(), native_fetch=slow_fetch)
+
+    def quiesce() -> None:
+        owner.quiesce(timeout=5)
+        quiesced.set()
+
+    qualifying = threading.Thread(
+        target=lambda: results.append(owner.compute("qualify_target", _payload(command))),
+    )
+    draining = threading.Thread(target=quiesce)
+    try:
+        qualifying.start()
+        assert entered.wait(5)
+        draining.start()
+        assert not quiesced.wait(0.2)
+        release.set()
+        assert quiesced.wait(5)
+        qualifying.join(5)
+        assert [result["matched"] for result in results] == [True]
+        assert owner.compute("qualify_target", _payload(command)) == {
+            "error": "watch owner is not accepting mutations", "retryable": True,
+        }
+        assert reads == [7]
+    finally:
+        release.set()
+        owner.close()
+
+
+def test_writer_refuses_qualification_until_read_ready(command: Path, tmp_path: Path) -> None:
+    writer = WatchWriter(
+        root=tmp_path, authorize=lambda _: None, fetch=lambda *_: PRSnapshot(),
+        native_fetch=lambda *_: pytest.fail("no native read before read_ready"),
+    )
+    try:
+        assert not writer.read_ready
+        assert writer.compute("qualify_target", _payload(command)) == {
+            "error": "watch writer is not read-ready", "retryable": True,
+        }
+    finally:
+        writer.close(timeout=3)

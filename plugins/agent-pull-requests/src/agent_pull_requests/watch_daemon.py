@@ -363,7 +363,8 @@ class WatchDaemon:
     # -- control-plane entrypoint -----------------------------------
 
     def compute(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
-        if kind not in {"register", "unregister"} and kind not in DYNAMIC_MUTATION_KINDS:
+        if (kind not in {"register", "unregister", "qualify_target"}
+                and kind not in DYNAMIC_MUTATION_KINDS):
             return self._compute_request(kind, payload)
         with self._admission:
             if not self._accepting_mutations:
