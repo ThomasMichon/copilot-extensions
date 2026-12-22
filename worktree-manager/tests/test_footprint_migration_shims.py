@@ -2052,6 +2052,11 @@ def test_legacy_runtime_launcher_shim_refuses_legacy_daemon_under_new_footprint_
         ["-m", "agent_worktrees", "-pdemo", "status-monitor"],
         ["-m", "agent_worktrees", "agent-worktrees", "--project", "demo", "status-monitor"],
         ["-m", "agent_worktrees", "--project", "demo", "agent-worktrees", "status-monitor"],
+        ["-m", "agent_worktrees", "worktrees", "status-monitor"],
+        ["-m", "agent_worktrees", "worktree", "status-monitor"],
+        ["-m", "agent_worktrees", "--project", "demo", "worktree", "status-monitor"],
+        ["-m", "agent_worktrees", "--force-tty", "status-monitor"],
+        ["-m", "agent_worktrees", "-p", "demo", "worktrees", "--force-tty", "status-monitor"],
         ["-m", "agent_worktrees.__main__", "--project=demo", "status-monitor-restart"],
         ["-m", "agent_worktrees", "status-updater"],
     ):
