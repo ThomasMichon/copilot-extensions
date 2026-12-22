@@ -881,35 +881,37 @@ class TestCmdEmbody:
         assert rc == 0
         assert captured["ready_timeout"] == 42.0
 
-    def test_driver_stamps_driven_by_env_and_output(
+    def test_driver_is_saved_inherited_and_cleared_for_cold_launches(
         self, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str], tmp_path: Path,
+        sample_record: tracking.WorktreeRecord,
     ) -> None:
-        # D4: --driver injects AGENT_BRIDGE_DRIVEN_BY into the session env and is
-        # reported in the JSON (the "driven by <agent>" banner source).
         _stub_config(monkeypatch)
-        monkeypatch.setattr(worktree_identity, "_resolve_worktree_id", lambda r: "wtDr")
+        wt_id = sample_record.worktree_id
+        sample_record.worktree_path = str(tmp_path)
+        monkeypatch.setattr(m, "_repo_for_record", lambda cfg, _: cfg.default_repo)
+        monkeypatch.setattr(worktree_identity, "_resolve_worktree_id", lambda r: r)
         monkeypatch.setattr(config, "tracking_dir", lambda: tmp_path)
-        (tmp_path / "wtDr.yaml").write_text("x")
-        monkeypatch.setattr(
-            tracking, "load_record",
-            lambda p: type("Rec", (), {"worktree_path": "/w/wtDr"})(),
-        )
+        path = tmp_path / f"{wt_id}.yaml"
+        tracking.save_record(sample_record, path)
         monkeypatch.setattr(sessions, "has_mux_session", lambda w: False)
         captured_env: dict[str, str] = {}
 
         def _spawn(
             wt: str, wd: str, cmd: list[str], env: dict[str, str], **k: object,
         ) -> dict[str, object]:
+            captured_env.clear()
             captured_env.update(env)
             return {"ok": True, "session": f"wt-{wt}", "new_pane": "%3",
                     "error": None}
         monkeypatch.setattr(sessions, "mux_new_session", _spawn)
 
-        rc = m.cmd_embody(_ns(worktree_id="wtDr", driver="orchestrator"))
-        assert rc == 0
-        assert captured_env.get("AGENT_BRIDGE_DRIVEN_BY") == "orchestrator"
-        out = json.loads(capfd.readouterr().out)
-        assert out["driven_by"] == "orchestrator"
+        for raw, expected in [
+            (" orchestrator ", "orchestrator"), (None, "orchestrator"), ("", None), (None, None),
+        ]:
+            assert m.cmd_embody(_ns(worktree_id=wt_id, driver=raw)) == 0
+            assert captured_env.get("AGENT_BRIDGE_DRIVEN_BY") == expected
+            assert json.loads(capfd.readouterr().out)["driven_by"] == expected
+            assert tracking.load_record(path).driven_by == expected
 
     def test_new_creates_worktree_first(self, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
         _stub_config(monkeypatch)

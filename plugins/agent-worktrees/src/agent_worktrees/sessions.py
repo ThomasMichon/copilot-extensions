@@ -1521,13 +1521,23 @@ def restart_worktree_copilot(
     *,
     graceful: bool = True,
     settle_timeout: float = 6.0,
+    driver: str | None = None,
 ) -> dict[str, Any]:
     """Stop a worktree's interactive Copilot without removing the git worktree."""
-    if not has_mux_session(worktree_id):
+    from . import session_driver
+
+    had_session = has_mux_session(worktree_id)
+    captured = mux_session_env_var(worktree_id, session_driver.ENV_VAR) if had_session and driver is None else None
+    driver_fields: dict[str, str | None] = {}
+    if driver is not None or captured:
+        persisted_driver = (driver.strip() or None) if driver is not None else captured
+        session_driver.stamp_driven_by(worktree_id, persisted_driver)
+        driver_fields["driven_by"] = persisted_driver
+    if not had_session:
         _stamp_mux_live_quiet(worktree_id, False)
         return {
             "worktree_id": worktree_id, "had_session": False,
-            "method": "none", "ok": True,
+            "method": "none", "ok": True, **driver_fields,
         }
     if graceful:
         from . import pane_lifecycle
@@ -1546,19 +1556,19 @@ def restart_worktree_copilot(
                 _stamp_mux_live_quiet(worktree_id, False)
                 return {
                     "worktree_id": worktree_id, "had_session": True,
-                    "method": "graceful", "ok": True,
+                    "method": "graceful", "ok": True, **driver_fields,
                 }
             if method == "hard" and terminate.get("ok"):
                 _stamp_mux_live_quiet(worktree_id, False)
                 return {
                     "worktree_id": worktree_id, "had_session": True,
-                    "method": "hard", "ok": True,
+                    "method": "hard", "ok": True, **driver_fields,
                 }
             if method == "already-gone" and not has_mux_session(worktree_id):
                 _stamp_mux_live_quiet(worktree_id, False)
                 return {
                     "worktree_id": worktree_id, "had_session": False,
-                    "method": "none", "ok": True,
+                    "method": "none", "ok": True, **driver_fields,
                 }
             # ``last-window-skip`` is right for handoff retire, but restart's
             # explicit job is to stop that session, so keep falling back.
@@ -1567,7 +1577,7 @@ def restart_worktree_copilot(
         _stamp_mux_live_quiet(worktree_id, False)
     return {
         "worktree_id": worktree_id, "had_session": True,
-        "method": "hard" if killed else "failed", "ok": killed,
+        "method": "hard" if killed else "failed", "ok": killed, **driver_fields,
     }
 
 
@@ -1615,6 +1625,32 @@ def _mux_named_session_target(session_name: str, mux_bin: str) -> str:
     """Return an exact mux target for an already-known session name."""
     sess = str(session_name)
     return sess if _is_psmux(mux_bin) else f"={sess}"
+
+
+def mux_session_env_var(
+    worktree_id: str, name: str, *, mux: str | None = None, timeout: float = 2.0,
+) -> str | None:
+    """Read one session-local mux variable without consulting the global environment."""
+    import subprocess
+    from agent_procutil import no_window_kwargs
+
+    try:
+        mux_bin = _mux_bin(mux)
+        result = subprocess.run(
+            [mux_bin, "show-environment", "-t", _mux_session_target(worktree_id, mux_bin), name],
+            capture_output=True, text=True, timeout=timeout, **no_window_kwargs(),
+        )
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    for line in result.stdout.splitlines():
+        if line == f"-{name}":
+            return None
+        key, sep, value = line.partition("=")
+        if sep and key == name:
+            return value.strip() or None
+    return None
 
 
 def current_mux_session(
