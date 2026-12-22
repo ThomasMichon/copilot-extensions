@@ -154,7 +154,7 @@ def _emit(receipt: dict[str, Any], *, repeated: bool = False) -> int:
 
 def cmd_embody(args: argparse.Namespace) -> int:
     """Opt-in restart branch of embody; never called by automatic recovery."""
-    from . import handoff_cli as cli
+    from . import handoff_cli as cli, session_driver
 
     if getattr(args, "restart_ack", None) is not None or getattr(args, "status_reconciled", False):
         from .native_restart_ack import cmd_acknowledge
@@ -235,6 +235,7 @@ def cmd_embody(args: argparse.Namespace) -> int:
             with tracking._RecordLock(path, require_sidecar=True):
                 if reason := _refusal(request, path):
                     raise ValueError(reason)
+                session_driver.apply_saved(env, tracking.load_record(path))
                 receipt = {
                     "schema": "native-restart-launch", "version": 1, "request": request,
                     "state": "launch-uncertain", "seed_acknowledged": False,

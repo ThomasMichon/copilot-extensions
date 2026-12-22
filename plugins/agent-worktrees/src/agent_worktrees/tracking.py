@@ -24,7 +24,7 @@ import yaml
 from machine_transport import LocalExecutionContext
 
 from . import config as cfg
-from . import disposition_history, record_cache
+from . import disposition_history, record_cache, session_driver
 from . import tracking_save_notifications as save_notifications
 from .tracking_lookup import (
     find_paired_record as find_paired_record,
@@ -786,14 +786,10 @@ class WorktreeRecord(record_machine_identity.RecordMachineIdentityView, _RecordR
     # go, since reopening never restores them. Overwritten (including to empty)
     # on every finalize; absent/empty keeps legacy YAML byte-identical.
     last_finalize_released: list[ResourceClaim] = field(default_factory=list)
-    # agent-bridge-worktree-native-agents: the charter (agent-bridge spawn
-    # profile name, e.g. "board-sweep-worker") bound to this worktree at
-    # create/embody time. A charter is never itself a first-class fabric
-    # target (see visions/agent-fabric `charter-is-a-profile-not-a-target`);
-    # this is the persisted selection agent-bridge reads when spawning or
-    # resuming a session here, instead of the venue's bare default. Absent =
-    # no charter bound (the common case; the venue's default agent drives).
+    # The Bridge spawn profile bound at create/embody; separate from the driver label.
     bound_agent: str | None = None
+    driven_by: str | None = None
+    driven_by_revision: int = 0
     sparse_mode: str | None = None; sparse_paths: list[str] = field(default_factory=list)  # noqa: E702
     model_selection: _session_model_state.SessionModelSelection | None = None
     pending_seed: str | None = None  # queued first-turn prompt; see create --seed
@@ -2046,6 +2042,8 @@ def parse_record_data(
         resources=resources_list,
         last_finalize_released=last_finalize_released_list,
         bound_agent=(str(data["bound_agent"]) if data.get("bound_agent") and str(data["bound_agent"]).strip() else None),
+        driven_by=str(data.get("driven_by") or "").strip() or None,
+        driven_by_revision=int(data.get("driven_by_revision", 0) or 0),
         sparse_mode=sparse_checkout.record_fields_from_mapping(data)[0], sparse_paths=sparse_checkout.record_fields_from_mapping(data)[1],
         model_selection=_session_model_state.from_mapping(data),
         pending_seed=(str(data["pending_seed"]) if data.get("pending_seed") else None),
@@ -2327,6 +2325,7 @@ def _save_record_contents_unlocked(
     receiving_allocation.preserve(record, current, path)
     resource_producer.preserve_incarnation(record, current)
     dispatch_cohort.preserve(record, current)
+    session_driver.preserve(record, current)
     if preserve_handoff_reservations and current is not None:
         if current.effort_revision > record.effort_revision:
             record.active_effort = current.active_effort
@@ -2604,6 +2603,7 @@ def _save_record_contents_unlocked(
         content += "paused: true\n"
     if record.paused_revision:
         content += f"paused_revision: {record.paused_revision}\n"
+    content += session_driver.serialized_fields(record)
     if record.summary:
         safe_summary = record.summary.replace("'", "''")
         content += f"summary: '{safe_summary}'\n"

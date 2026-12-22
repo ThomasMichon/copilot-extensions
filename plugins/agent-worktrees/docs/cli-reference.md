@@ -915,6 +915,14 @@ attaches to it without injecting a prompt. Even `--fresh` does not replace an
 already-live mux. Use the existing message/input owner to address a running
 conversation, or an explicitly authorized stop/handoff before cold creation.
 
+`restart <worktree-id>` stops the session and saves its Bridge driver label
+when the mux can report it. If no label is available, the saved label stays
+unchanged. The next cold `embody` or `copilot` launch for that worktree reuses
+the saved label, as does native restart recovery. Pass `--driver <label>` to
+`restart`, `embody`, or `copilot` to set the label, or `--driver ""` to clear
+it. Attaching to an already-live session does not change its label. Ordinary
+Picker launches through `resolve` do not import this saved label.
+
 After startup-text preparation, the launcher revalidates the record, head,
 liveness and mux under admission immediately before process creation. If another
 owner won, it does not spawn or replay text. A prepared native seed is reported
