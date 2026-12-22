@@ -91,11 +91,17 @@ def test_no_usable_selected_slot_uses_caller_python(tmp_path: Path, marker: str 
 def test_watchdog_replacement_launches_selected_slot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, active_port: int,
 ) -> None:
-    selected = _slot(tmp_path, _SELECTED)
-    (tmp_path / "current-version").write_text(_SELECTED)
+    install_root = tmp_path / "install"
+    config_root = tmp_path / "config"
+    install_root.mkdir()
+    config_root.mkdir()
+    selected = _slot(install_root, _SELECTED)
+    (install_root / "current-version").write_text(_SELECTED)
+    monkeypatch.setenv(INSTALL_DIR_ENV, str(install_root))
+    monkeypatch.setenv(CONFIG_DIR_ENV, str(config_root))
     start = Mock()
     monkeypatch.setattr(service, "_core", lambda: SimpleNamespace(
-        _INSTALL_DIR=str(tmp_path), _spawn_detached_argv=start,
+        _INSTALL_DIR=str(config_root), _spawn_detached_argv=start,
     ))
     windows = platform == "win32"
     monkeypatch.setattr(service, "os", SimpleNamespace(name="nt" if windows else "posix", path=os.path))
@@ -262,3 +268,100 @@ def test_refresh_refusal_http_and_durable_event(
     else:
         assert detail == ProviderTargetRefreshError.public_message
         assert event["data"] == {"reason": reason}
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("permitted_provider_hosting")
+async def test_start_session_persists_bridge_version_for_skew_detection(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import MagicMock, patch
+
+    from agent_bridge.provider_refresh_diagnostics import BRIDGE_VERSION_KEY
+
+    _slot(tmp_path, _RUNNING)
+    (tmp_path / "current-version").write_text(_RUNNING)
+    monkeypatch.setenv(INSTALL_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(agent_bridge, "__version__", _SELECTED)
+
+    mock_acp = MagicMock()
+    mock_acp.initialize = AsyncMock(return_value={})
+    mock_acp.new_session = AsyncMock(return_value={"sessionId": "acp-1"})
+    mock_acp.start_reader = MagicMock()
+    mock_acp.on_notification = MagicMock()
+    mock_acp.on_request = MagicMock()
+    mock_acp.on_disconnect = MagicMock()
+    mock_acp.close = AsyncMock()
+    mock_proc = MagicMock()
+    mock_proc.pid = 424242
+    mock_proc.returncode = None
+    mock_proc.terminate = MagicMock()
+    mock_proc.kill = MagicMock()
+    mock_proc.wait = AsyncMock(return_value=0)
+
+    target = SpawnTarget(
+        type="command", cwd=str(tmp_path), spawn_command=["echo", "acp"],
+        venue={"kind": "provider"},
+    )
+    manager = SessionManager(tmp_db, defer_rehydrate=True)
+    with patch("agent_bridge.session_manager.spawn", AsyncMock(return_value=mock_proc)), \
+         patch("agent_bridge.session_manager.AcpClient", return_value=mock_acp):
+        session = await manager.start_session(target, agent_name="provider:example")
+
+    overrides = (session.target.venue or {}).get(REQUEST_OVERRIDES_KEY)
+    assert isinstance(overrides, dict)
+    assert overrides.get(BRIDGE_VERSION_KEY) == _SELECTED
+
+    # Simulate an older daemon matching current-version encountering a refresh refusal.
+    monkeypatch.setattr(agent_bridge, "__version__", _RUNNING)
+    session.status = SessionStatus.STOPPED
+    manager.set_resolver(SimpleNamespace(resolve_async=AsyncMock(side_effect=RuntimeError("schema mismatch"))))
+    with pytest.raises(ProviderTargetRefreshError) as exc_info:
+        await manager._refresh_provider_target(session)
+    assert exc_info.value.public_message == (
+        "Daemon version skew: running agent-bridge 1.0 cannot safely refresh a session "
+        "expecting 2.0; run 'agent-bridge service restart' to activate the current version."
+    )
+
+
+@pytest.mark.asyncio
+async def test_refresh_diagnostics_flush_does_not_block_event_loop(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import threading
+
+    from agent_bridge import provider_refresh_diagnostics as diagnostics
+
+    monkeypatch.setattr(agent_bridge, "__version__", _RUNNING)
+    monkeypatch.setenv(INSTALL_DIR_ENV, str(tmp_path))
+    monkeypatch.setattr(diagnostics, "_FLUSH_TIMEOUT_S", 0.25)
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def slow_flush(*, session_id: str | None = None) -> None:
+        entered.set()
+        release.wait(timeout=5.0)
+
+    monkeypatch.setattr(tmp_db, "flush", slow_flush)
+    session = _session(tmp_db, tmp_path, {"kind": "provider"}, SessionStatus.STOPPED)
+    manager = SessionManager(tmp_db, defer_rehydrate=True)
+    manager.set_resolver(SimpleNamespace(resolve_async=AsyncMock()))
+
+    probe_ran = asyncio.Event()
+
+    async def concurrent_probe() -> None:
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        probe_ran.set()
+
+    probe_task = asyncio.create_task(concurrent_probe())
+    try:
+        with pytest.raises(ProviderTargetRefreshError) as exc_info:
+            await manager._refresh_provider_target(session)
+        assert probe_ran.is_set(), "event loop was blocked while db.flush stalled"
+        assert exc_info.value.public_message == ProviderTargetRefreshError.public_message
+    finally:
+        release.set()
+        await probe_task

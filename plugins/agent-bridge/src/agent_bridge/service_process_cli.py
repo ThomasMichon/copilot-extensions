@@ -474,8 +474,7 @@ def _spawn_watchdog_replacement(
     active_port: int | None = None,
 ) -> None:
     """Schedule the selected daemon after the wedged process releases its lock."""
-    from os.path import abspath
-
+    from .install_paths import install_dir
     from .source_start import resolve_selected_slot_python
 
     if os.name == "nt":
@@ -505,7 +504,7 @@ def _spawn_watchdog_replacement(
         if serving_port == active_port:
             original_args.remove("--passive")
     replacement_python = resolve_selected_slot_python(
-        Path(abspath(_core()._INSTALL_DIR)), fallback=sys.executable,
+        install_dir(), fallback=sys.executable,
     )
     argv = [replacement_python, "-c", code, str(delay), *original_args]
     _core()._spawn_detached_argv(argv)

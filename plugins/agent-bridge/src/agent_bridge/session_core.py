@@ -313,7 +313,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
 
         overrides = persisted_venue.get(_REQUEST_OVERRIDES_KEY)
         if not isinstance(overrides, dict):
-            raise record_and_build_refresh_error(
+            raise await record_and_build_refresh_error(
                 session, db=self._db, reason="missing_overrides",
                 internal_message="Provider target predates override provenance; recreate the "
                 "session to adopt the current provider configuration",
@@ -323,7 +323,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
         if not isinstance(request_env, dict) or not isinstance(
             request_copilot_args, list
         ):
-            raise record_and_build_refresh_error(
+            raise await record_and_build_refresh_error(
                 session, db=self._db, reason="invalid_overrides", overrides=overrides,
                 internal_message="Provider target has invalid override provenance; recreate the "
                 "session to adopt the current provider configuration",
@@ -334,7 +334,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             with restore_fleet_context(session.agent_name, persisted):
                 resolved = await self._resolver.resolve_async(session.agent_name)
         except Exception as exc:
-            raise record_and_build_refresh_error(
+            raise await record_and_build_refresh_error(
                 session, db=self._db, reason="resolver_error", overrides=overrides, cause=exc,
                 internal_message="Current provider target could not be resolved; repair provider "
                 "configuration and retry",

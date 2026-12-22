@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -14,6 +15,7 @@ if TYPE_CHECKING:
 
 BRIDGE_VERSION_KEY = "bridge_version"
 _REMEDIATION = "agent-bridge service restart"
+_FLUSH_TIMEOUT_S = 2.0
 log = logging.getLogger("agent-bridge")
 
 
@@ -49,10 +51,11 @@ def detect_version_skew(
     return running_version, expected
 
 
-def record_and_build_refresh_error(
+async def record_and_build_refresh_error(
     session: Session, *, reason: str, internal_message: str,
     overrides: dict[str, Any] | None = None, install_root: Path | None = None,
     db: Database | None = None, cause: Exception | None = None,
+    flush_timeout: float | None = None,
 ) -> ProviderTargetRefreshError:
     """Keep local failure details out of the public error and the session event."""
     from . import __version__
@@ -89,7 +92,10 @@ def record_and_build_refresh_error(
         if session.event_log is not None:
             session.event_log.append("provider_target_refresh_failed", event)
             if db is not None:
-                db.flush(session_id=session.session_id)
+                await asyncio.wait_for(
+                    asyncio.to_thread(db.flush, session_id=session.session_id),
+                    timeout=_FLUSH_TIMEOUT_S if flush_timeout is None else flush_timeout,
+                )
     except Exception:
         log.debug(
             "Could not persist provider refresh failure for session %s", session.session_id, exc_info=True,
