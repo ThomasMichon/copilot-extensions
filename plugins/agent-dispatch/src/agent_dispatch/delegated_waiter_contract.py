@@ -9,9 +9,11 @@ from typing import Any
 PROTOCOL = "delegated_run_waiters/v1"
 NOTIFICATIONS = "acknowledged_notifications/v1"
 CALLBACK_COMMAND = "_delegated-waiter-callback"
-TRANSITIONS = frozenset({
+LEGACY_TRANSITIONS = frozenset({
     "merged", "closed", "review_changed", "mergeable_changed", "checks_changed",
 })
+NATIVE_ONLY_TRANSITIONS = frozenset({"threads_changed", "policies_changed"})
+TRANSITIONS = LEGACY_TRANSITIONS | NATIVE_ONLY_TRANSITIONS
 DEFAULT_TIMEOUT = 259200.0
 MAX_TIMEOUT = 2147483.0
 RECOVERY_GRACE = 120.0
@@ -25,6 +27,18 @@ def positive_timeout(value: object) -> float:
     ):
         raise ValueError("PR-watch timeout must be finite, positive and at most 2147483 seconds")
     return float(value)
+
+
+def validate_pr_repo(value: object) -> bool:
+    if not isinstance(value, str) or not 0 < len(value) <= 256 or value.count("/") != 1:
+        return False
+    left, right = value.split("/")
+    return bool(
+        re.fullmatch(r"[\w.-]+(?: [\w.-]+)*", left)
+        and re.fullmatch(r"[\w.-]+", right)
+        and left not in (".", "..") and right not in (".", "..")
+        and ".." not in left and ".." not in right
+    )
 
 
 def validate_delegation(value: object, *, armed: bool = False) -> dict[str, Any]:
@@ -41,7 +55,7 @@ def validate_delegation(value: object, *, armed: bool = False) -> dict[str, Any]
     for field in ("coordinator_id", "preparation_id", "subscriber_id"):
         if not isinstance(value[field], str) or not re.fullmatch(r"[a-zA-Z0-9:_-]{1,200}", value[field]):
             raise ValueError("invalid delegated waiter identity")
-    if not isinstance(value["repo"], str) or not re.fullmatch(r"[\w.-]+/[\w.-]+", value["repo"]):
+    if not validate_pr_repo(value["repo"]):
         raise ValueError("invalid PR repository")
     if type(value["number"]) is not int or not 0 < value["number"] < 2**31:
         raise ValueError("invalid PR number")

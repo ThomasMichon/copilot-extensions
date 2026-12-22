@@ -14,7 +14,7 @@ from .admission_holds import waiter_hold_snapshot
 from .queue_pool_startup import (
     COOLDOWN_SECONDS, DECISION_SECONDS, NUDGE_SECONDS, STARTUP_ATTEMPTS, begin_pool_episode,
 )
-from .queue_records import SpawnState, Status, TaskError
+from .queue_records import ExclusiveKeyBusyError, SpawnState, Status, TaskError
 
 
 def recovery_assignment(conn: sqlite3.Connection, task_id: str) -> sqlite3.Row | None:
@@ -455,12 +455,16 @@ def _restart_cold(
             (reservation["key"],),
         )
 
-    owner.record_spawn(
-        reservation["key"], session_handle=reservation["session_handle"],
-        worktree=reservation["worktree"], startup_complete=True,
-        startup_revision=reservation["startup_revision"], cold_admission=validate,
-        cold_restarted=clear if clear_lane_wait else None,
-    )
+    from .queue_execution_custody import ExclusiveKeyUnavailable
+    try:
+        owner.record_spawn(
+            reservation["key"], session_handle=reservation["session_handle"],
+            worktree=reservation["worktree"], startup_complete=True,
+            startup_revision=reservation["startup_revision"], cold_admission=validate,
+            cold_restarted=clear if clear_lane_wait else None,
+        )
+    except ExclusiveKeyBusyError as exc:
+        raise ExclusiveKeyUnavailable("cold body is waiting to reacquire its exclusive_key") from exc
 
 
 def _admit_cold_wake(owner: Any, wake: Any) -> None:
@@ -484,6 +488,15 @@ def _admit_cold_wake(owner: Any, wake: Any) -> None:
             "SELECT MAX(attempt) FROM spawn_reservations WHERE task_id=?)",
             (wake.task_id, wake.task_id),
         ).fetchone()
+        if reservation is None:
+            reservation = conn.execute(
+                "SELECT * FROM spawn_reservations WHERE task_id=? AND attempt = ("
+                "SELECT MAX(attempt) FROM spawn_reservations WHERE task_id=?)"
+                " AND state='cold' AND exclusive_key IS NOT NULL AND exclusive_released=1"
+                " AND startup_complete=1 AND startup_fenced=0 AND release_requested=0"
+                " AND conversation_retired=0",
+                (wake.task_id, wake.task_id),
+            ).fetchone()
     if reservation is None or reservation["state"] != SpawnState.COLD:
         return
     # The body re-takes its lane; a queued reactivation no longer waits for one.

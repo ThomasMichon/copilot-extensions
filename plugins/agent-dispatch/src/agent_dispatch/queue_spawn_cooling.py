@@ -84,6 +84,11 @@ def cool_gone_owner_bodies(
         require_no_wake_for_cooling(queue, conn, task, body_gone=True)
     except TaskError:
         return 0
+    waiter_releases = conn.execute(
+        "SELECT 1 FROM run_waiters WHERE task_id=? AND state='active' AND release_exclusive=1"
+        " AND owner=? AND task_generation=? AND owner_session_id IS ? LIMIT 1",
+        (task_id, task.owner, task.generation, task.owner_session_id),
+    ).fetchone() is not None
     cooled = 0
     for row in conn.execute(_BODY_SQL, (task_id, SpawnState.SPAWNED)).fetchall():
         if _body(row) not in probed:
@@ -100,7 +105,7 @@ def cool_gone_owner_bodies(
             " exclusive_released = CASE WHEN ? THEN 1 ELSE exclusive_released END"
             " WHERE key = ? AND state = ? AND startup_revision IS ?",
             (
-                SpawnState.COLD, ts, 1 if task.awaiting_steer else 0, row["key"],
+                SpawnState.COLD, ts, 1 if task.awaiting_steer or waiter_releases else 0, row["key"],
                 SpawnState.SPAWNED, row["startup_revision"],
             ),
         ).rowcount

@@ -45,6 +45,7 @@ class QueueRunWaitersMixin(QueueRunWaiterArmingMixin):
         reason: str,
         kind: str = "process",
         delegation: dict[str, Any] | None = None,
+        release_exclusive: bool = False,
         now: float | None = None,
         _feed_admission: FeedWaiterAdmission | None = None,
         _feed_creation_cutoff: int | None = None,
@@ -76,6 +77,7 @@ class QueueRunWaitersMixin(QueueRunWaiterArmingMixin):
                     if (expected != delegation or existing["command"] != command
                             or existing["owner"] != worker_id or existing["host"] != host
                             or existing["resume_worktree"] != resume_worktree
+                            or bool(existing.get("release_exclusive")) != bool(release_exclusive)
                             or (_feed_admission is not None
                                 and existing["feed_admission"] != _feed_admission.record())):
                         raise TaskError("delegated preparation identity conflict")
@@ -130,8 +132,8 @@ class QueueRunWaitersMixin(QueueRunWaiterArmingMixin):
                 "INSERT INTO run_waiters ("
                 " task_id, generation, task_generation, owner, owner_session_id,"
                 " pid, host, start_token, resume_worktree,"
-                " command_json, state, created_at, updated_at"
-                ") VALUES (?, ?, ?, ?, ?, 0, ?, '', ?, ?, 'preparing', ?, ?)",
+                " command_json, state, created_at, updated_at, release_exclusive"
+                ") VALUES (?, ?, ?, ?, ?, 0, ?, '', ?, ?, 'preparing', ?, ?, ?)",
                 (
                     task_id,
                     generation,
@@ -143,6 +145,7 @@ class QueueRunWaitersMixin(QueueRunWaiterArmingMixin):
                     json.dumps(command, separators=(",", ":")),
                     ts,
                     ts,
+                    1 if release_exclusive else 0,
                 ),
             )
             self._audit(
@@ -174,6 +177,7 @@ class QueueRunWaitersMixin(QueueRunWaiterArmingMixin):
             "resume_worktree": resume_worktree,
             "command": list(command),
             "state": "preparing",
+            "release_exclusive": bool(release_exclusive),
             "feed_admission": _feed_admission.record() if _feed_admission is not None else None,
             **({"kind": kind, "delegation": delegation} if kind == "delegated" else {}),
         }

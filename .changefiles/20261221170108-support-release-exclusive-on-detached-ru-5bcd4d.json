@@ -1,0 +1,9 @@
+{
+  "comment": "Support --release-exclusive on detached run waiters and native ADO PR-watch delegation with spaced project names and threads/policies transitions",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}
