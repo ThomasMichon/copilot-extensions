@@ -62,13 +62,19 @@ async function withCrashLog(fn) {
   try {
     await fn(logPath);
   } finally {
-    // The stress cases rotate/write sidecar files rapidly right up until
-    // cleanup; on Windows the OS can still be releasing a just-closed file
-    // handle when rmSync runs, which throws ENOTEMPTY even though nothing
-    // is genuinely locked. maxRetries/retryDelay (built into rmSync) retry
-    // past that transient window instead of failing the test on a race.
+    // Windows can briefly retain handles after a child process exits.
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
+}
+
+function writeRotationEntry(logPath) {
+  // The writer keeps its descriptor open for the life of its process.
+  const result = spawnSync(process.execPath, [harness, "write-rotation-entry", logPath], {
+    encoding: "utf-8",
+    timeout: 10_000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, 0, result.stderr);
 }
 
 function readLogSafe(logPath) {
@@ -253,14 +259,9 @@ test("a failure after markReady() logs ready=true", async () => {
   });
 });
 
-// createEmergencyLog()'s own truncation guard, exercised in-process
-// (no subprocess needed -- this is pure file I/O, not a
-// process.on(...)-installing call) rather than via the harness: SIGTERM is
-// the CLI's own routine mechanism for /clear and foreground-session
-// replacement, so this file can otherwise grow without bound purely from
-// expected lifecycle churn, never a crash. Gated alongside the rest of this
-// file's cases (see the header comment) since it deliberately writes a
-// multi-megabyte fixture.
+// Write a SIGTERM entry without delivering a real signal. Routine lifecycle
+// events such as /clear can grow the log even without crashes. Run only in
+// the stress suite because this test writes a megabyte-scale fixture.
 test(
   "an overgrown crash log is rotated (not destroyed) before the next entry",
   { skip: !RUN_STRESS_CASES },
@@ -277,8 +278,7 @@ test(
       // pre-existing file and refuse to write to it at all, rather than
       // rotating it (the behavior actually under test here).
       chmodSync(logPath, 0o600);
-      const emergencyLog = createEmergencyLog(logPath);
-      emergencyLog("signal", "SIGTERM ready=true");
+      writeRotationEntry(logPath);
       const content = readFileSync(logPath, "utf-8");
       assert.ok(
         content.length < oneMiB,
@@ -381,8 +381,7 @@ test(
       const oldSidecarName = `${base}.stale-99999-${twoDaysAgoMs}-00000000-0000-0000-0000-000000000000`;
       writeFileSync(join(dir, oldSidecarName), "ancient rotated content\n");
 
-      const emergencyLog = createEmergencyLog(logPath);
-      emergencyLog("signal", "SIGTERM ready=true");
+      writeRotationEntry(logPath);
 
       const sidecars = readdirSync(dir).filter((name) => name.startsWith(`${base}.stale-`));
       assert.equal(
@@ -423,8 +422,7 @@ test(
       const oneMiB = 1_048_576;
       writeFileSync(logPath, "x".repeat(oneMiB + 10));
       chmodSync(logPath, 0o600);
-      const emergencyLog = createEmergencyLog(logPath);
-      emergencyLog("signal", "SIGTERM ready=true");
+      writeRotationEntry(logPath);
 
       const sidecars = readdirSync(dir).filter((name) => name.startsWith(`${base}.stale-`));
       assert.equal(
