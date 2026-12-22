@@ -39,6 +39,7 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Any, TypedDict
 
 from . import config as cfg
 from . import output
@@ -123,7 +124,15 @@ def cache_db_path(runtime_home: Path) -> Path:
     return runtime_home / CACHE_DB_NAME
 
 
-def read_cache_snapshot(db_path: Path) -> list[dict]:
+class _CacheRow(TypedDict, total=False):
+    project: str
+    worktree_id: str
+    bundle: dict[str, Any] | None
+    computed_at: object
+    demanded_at: object
+
+
+def read_cache_snapshot(db_path: Path) -> list[_CacheRow]:
     """Every durable row, read-only.
 
     Opens its own read-only connection (SQLite URI ``mode=ro``) rather than
@@ -158,7 +167,7 @@ def read_cache_snapshot(db_path: Path) -> list[dict]:
             return []
     finally:
         conn.close()
-    out: list[dict] = []
+    out: list[_CacheRow] = []
     for row in rows:
         try:
             bundle = json.loads(row["bundle_json"])
@@ -201,8 +210,8 @@ def _fallback_candidates() -> list[tuple[str, str]]:
 
 
 def select_sample(
-    cache_rows: list[dict], *, sample_size: int, rng: random.Random
-) -> list[tuple[str, str, dict | None]]:
+    cache_rows: list[_CacheRow], *, sample_size: int, rng: random.Random
+) -> list[tuple[str, str, _CacheRow | None]]:
     """A random rotating sample of ``(project, worktree_id, cache_row)``.
 
     Seed ``rng`` differently each run (the default constructor already
@@ -213,7 +222,7 @@ def select_sample(
     tracked worktree only when the cache has nothing yet.
     """
     if cache_rows:
-        population: list[tuple[str, str, dict | None]] = [
+        population: list[tuple[str, str, _CacheRow | None]] = [
             (row["project"], row["worktree_id"], row) for row in cache_rows
         ]
     else:
@@ -228,7 +237,7 @@ def select_sample(
     return rng.sample(population, sample_size)
 
 
-def _fact_value(bundle: dict | None, fact: str) -> tuple[dict | None, bool]:
+def _fact_value(bundle: dict[str, Any] | None, fact: str) -> tuple[object, bool]:
     """Return ``(value, confirmed)`` for one fact, tolerating a missing/
     malformed bundle or fact entirely (never raises)."""
     if not isinstance(bundle, dict):
@@ -239,7 +248,7 @@ def _fact_value(bundle: dict | None, fact: str) -> tuple[dict | None, bool]:
     return entry.get("value"), bool(entry.get("confirmed"))
 
 
-def _diff_git_state(cached_bundle: dict, live_bundle: dict) -> list[FieldMismatch]:
+def _diff_git_state(cached_bundle: dict[str, Any], live_bundle: dict[str, Any]) -> list[FieldMismatch]:
     cached_value, cached_ok = _fact_value(cached_bundle, "git_state")
     live_value, live_ok = _fact_value(live_bundle, "git_state")
     if not cached_ok or not live_ok or not isinstance(cached_value, dict) or not isinstance(live_value, dict):
@@ -260,7 +269,7 @@ def _diff_git_state(cached_bundle: dict, live_bundle: dict) -> list[FieldMismatc
     return mismatches
 
 
-def _diff_liveness(cached_bundle: dict, live_bundle: dict) -> list[FieldMismatch]:
+def _diff_liveness(cached_bundle: dict[str, Any], live_bundle: dict[str, Any]) -> list[FieldMismatch]:
     cached_value, cached_ok = _fact_value(cached_bundle, "liveness")
     live_value, live_ok = _fact_value(live_bundle, "liveness")
     if not cached_ok or not live_ok or not isinstance(cached_value, dict) or not isinstance(live_value, dict):
@@ -275,8 +284,23 @@ def _diff_liveness(cached_bundle: dict, live_bundle: dict) -> list[FieldMismatch
     return []
 
 
+def _diff_downstream(cached_bundle: dict[str, Any], live_bundle: dict[str, Any]) -> list[FieldMismatch]:
+    cached, cached_ok = _fact_value(cached_bundle, "downstream_obligations")
+    live, live_ok = _fact_value(live_bundle, "downstream_obligations")
+    if not cached_ok or not live_ok or not isinstance(cached, dict) or not isinstance(live, dict):
+        return []
+    return [
+        FieldMismatch(
+            check="downstream_obligations_accuracy",
+            detail=f"{name}: cached={cached.get(name)!r} live={live.get(name)!r}",
+        )
+        for name in ("dirty", "unmerged", "open_pr")
+        if cached.get(name) != live.get(name)
+    ]
+
+
 def _check_identity(
-    project: str, worktree_id: str, bundle: dict | None, *, source: str
+    project: str, worktree_id: str, bundle: dict[str, Any] | None, *, source: str
 ) -> list[FieldMismatch]:
     if not isinstance(bundle, dict):
         return []
@@ -293,7 +317,7 @@ def _check_identity(
 
 
 def _check_freshness(
-    cache_entry: dict | None, *, now: float, demanded_count: int = 1
+    cache_entry: _CacheRow | None, *, now: float, demanded_count: int = 1
 ) -> list[FieldMismatch]:
     if cache_entry is None:
         return []
@@ -388,7 +412,7 @@ def _check_freshness(
     return []
 
 
-def _count_due_and_demanded(cache_rows: list[dict], *, now: float) -> int:
+def _count_due_and_demanded(cache_rows: list[_CacheRow], *, now: float) -> int:
     """Count only rows the sweep would actually compete for a cap slot on
     right now -- i.e. within their demand window AND already TTL-expired.
 
@@ -434,7 +458,7 @@ def _count_due_and_demanded(cache_rows: list[dict], *, now: float) -> int:
     return count
 
 
-def _safe_age(cache_entry: dict | None, key: str, *, now: float) -> float | None:
+def _safe_age(cache_entry: _CacheRow | None, key: str, *, now: float) -> float | None:
     """``now - cache_entry[key]``, tolerating a missing/malformed field
     (an older schema row, a corrupt entry) -- never raises, per this
     module's "never raises past run_audit" contract."""
@@ -447,7 +471,7 @@ def _safe_age(cache_entry: dict | None, key: str, *, now: float) -> float | None
 
 
 def audit_one(
-    project: str, worktree_id: str, cache_entry: dict | None, *, now: float,
+    project: str, worktree_id: str, cache_entry: _CacheRow | None, *, now: float,
     demanded_count: int = 1,
 ) -> WorktreeAudit:
     """Audit one ``(project, worktree_id)`` against its cache entry (if any).
@@ -486,6 +510,7 @@ def audit_one(
     mismatches += _check_identity(project, worktree_id, live_bundle, source="live")
     if cached_bundle is not None:
         mismatches += _diff_git_state(cached_bundle, live_bundle)
+        mismatches += _diff_downstream(cached_bundle, live_bundle)
         mismatches += _diff_liveness(cached_bundle, live_bundle)
 
     return WorktreeAudit(
@@ -543,7 +568,7 @@ def check_daemon_liveness(
     # package installed.
     from . import worktree_status_daemon
 
-    def _live_endpoint(data: dict | None) -> tuple[str, int, str] | None:
+    def _live_endpoint(data: dict[str, Any] | None) -> tuple[str, int, str] | None:
         if data is None or not locks.lock_is_live(data):
             return None
         return worktree_status_daemon.endpoint_from_rendezvous(data)
@@ -576,12 +601,12 @@ def check_daemon_liveness(
     project, worktree_id = probe
     reached_fallback = False
 
-    def _fallback() -> dict:
+    def _fallback() -> dict[str, Any]:
         nonlocal reached_fallback
         reached_fallback = True
         return {}
 
-    def _read_live_lock() -> dict | None:
+    def _read_live_lock() -> dict[str, Any] | None:
         # `status_with_boot`'s own dial step treats any syntactically
         # parseable rendezvous as reachable -- it does not check whether
         # the lock's owner PID is still alive. A crashed monitor that
@@ -619,7 +644,7 @@ def check_daemon_liveness(
     )
 
 
-def report_to_dict(report: AuditReport) -> dict:
+def report_to_dict(report: AuditReport) -> dict[str, object]:
     return {
         "version": 1,
         "timestamp": report.timestamp,
@@ -644,7 +669,7 @@ def report_to_dict(report: AuditReport) -> dict:
     }
 
 
-def _append_log(log_path: Path, payload: dict) -> None:
+def _append_log(log_path: Path, payload: dict[str, object]) -> None:
     """Append one JSON line -- best-effort, mirrors the cache's own
     degrade-on-failure durability contract (telemetry is a nice-to-have,
     never a requirement for the audit itself to have run)."""
@@ -699,7 +724,7 @@ def run_audit(
     return report
 
 
-def add_parsers(sub) -> None:
+def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     p = sub.add_parser(
         "worktree-status-audit",
         help=(

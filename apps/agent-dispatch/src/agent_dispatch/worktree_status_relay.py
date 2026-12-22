@@ -14,9 +14,9 @@ import logging
 import sqlite3
 import time
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, SupportsFloat, SupportsIndex, cast
 
-from .queue import worker_id_for
+from .queue_common import worker_id_for
 
 log = logging.getLogger("agent-dispatch.worktree-status-relay")
 
@@ -172,9 +172,9 @@ def claimed_identity(task: Mapping[str, object]) -> tuple[str | None, str | None
     """The task's actual claimant identity, preferring ``owner`` over pins."""
     owner = str(task.get("owner") or "")
     if owner:
-        machine, _sep, worktree = owner.partition("/")
-        if machine and worktree:
-            return machine, worktree
+        owner_machine, _sep, owner_worktree = owner.partition("/")
+        if owner_machine and owner_worktree:
+            return owner_machine, owner_worktree
     machine = str(task.get("target_machine") or "").strip() or None
     worktree = str(task.get("target_worktree") or "").strip() or None
     return machine, worktree
@@ -187,15 +187,19 @@ def claimed_worker_id(task: Mapping[str, object]) -> str | None:
     return worker_id_for(machine, worktree)
 
 
+def _wire_float(value: object) -> float:
+    return float(cast(str | bytes | bytearray | SupportsFloat | SupportsIndex, value))
+
+
 def entry_is_fresh(entry: Mapping[str, object] | None, *, now: float) -> bool:
     if not entry:
         return False
     try:
-        fetched_at = float(entry.get("fetched_at") or 0.0)
+        fetched_at = _wire_float(entry.get("fetched_at") or 0.0)
     except (TypeError, ValueError):
         return False
     try:
-        poll_interval = float(entry.get("poll_interval_seconds") or 0.0)
+        poll_interval = _wire_float(entry.get("poll_interval_seconds") or 0.0)
     except (TypeError, ValueError):
         poll_interval = 0.0
     stale_after = max(DEFAULT_STALE_AFTER_SECONDS, poll_interval * 2.0)
@@ -224,7 +228,7 @@ def _fact_body(name: str, fact: Mapping[str, object] | None, *, stale: bool) -> 
     observed_at = fact.get("observed_at")
     observed = ""
     try:
-        observed = f" — observed {int(max(0.0, time.time() - float(observed_at)))}s ago"
+        observed = f" — observed {int(max(0.0, time.time() - _wire_float(observed_at)))}s ago"
     except (TypeError, ValueError):
         observed = ""
     return (
@@ -319,7 +323,7 @@ def board_fields_for_task(
     if relay_entry and relay_entry.get("fetched_at") is not None:
         try:
             age_note = (
-                f"\n- Relay fetched {int(max(0.0, now - float(relay_entry['fetched_at'])))}s ago"
+                f"\n- Relay fetched {int(max(0.0, now - _wire_float(relay_entry['fetched_at'])))}s ago"
             )
         except (TypeError, ValueError):
             age_note = ""
@@ -327,6 +331,10 @@ def board_fields_for_task(
         [
             f"- Repo: `{repo_name}`\n- Worktree: `{worktree_id}`{age_note}",
             _fact_body("Git state", facts.get("git_state"), stale=stale),
+            *(
+                [_fact_body("Owned source and PR obligations", facts["downstream_obligations"], stale=stale)]
+                if "downstream_obligations" in facts else []
+            ),
             _fact_body("Liveness", facts.get("liveness"), stale=stale),
             _fact_body("Session lineage", facts.get("lineage"), stale=stale),
             _fact_body("Session length", facts.get("session_length"), stale=stale),

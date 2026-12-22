@@ -142,6 +142,7 @@ if TYPE_CHECKING:
     from single_instance_lease import SingleInstance
     from .config_cache import ConfigCacheSession
     from .closure_descriptor import ClosureDescriptor
+    from .downstream_obligations import DownstreamProjection, Observation
     from .prune import CleanupDisposition
     from .finalize_lock import FinalizeLock
     from .mux_link import ManagedMuxCache
@@ -417,6 +418,7 @@ if TYPE_CHECKING:
             evidence_mode: str = "refreshed", evidence_complete: bool = True,
             turn_count: int = 0, repo_fetch_fresh: bool = False, cross_machine_claims: int = 0,
             finalized_checkout_current: bool = False, settled_sessions: int | None = None, now: str | None = None,
+            downstream: DownstreamProjection | None = None,
         ) -> ClosureDescriptor: ...
 
 
@@ -1240,6 +1242,7 @@ def _worktree_to_dict(
     include_profile_assignment_history: bool = False,
     current_only: bool = False,
     claim_records: dict[tuple[str, str, str], tracking.WorktreeRecord] | None = None,
+    downstream_observation: Observation | None = None,
 ) -> dict[str, Any]:
     """Serialize a WorktreeRecord to a JSON-friendly dict.
 
@@ -1423,14 +1426,7 @@ def _worktree_to_dict(
             paired_sibling_final=prune.default_paired_sibling_final,
         )
         d["cleanup_bucket"] = _disposition.bucket
-        # Closure evidence and durable lifecycle display remain separate.
-        # "refreshed" requires a fetch to have both been requested AND
-        # succeeded (`state_info.fetch_requested and not
-        # state_info.fetch_failed`, Phase 5 follow-up) -- `fetch_failed`
-        # alone is insufficient, since it stays False when no fetch was ever
-        # attempted (every current caller here classifies with
-        # `fetch=False`), which would otherwise let an ordinary fetch-free
-        # `list --json --classify` masquerade as refreshed evidence.
+        # A local, fetch-free classification never confirms upstream freshness.
         _fetch_fresh = state_info.fetch_requested and not state_info.fetch_failed
         if _fetch_fresh:
             # Phase 9: this call's own fresh fetch also counts as current
@@ -1438,7 +1434,7 @@ def _worktree_to_dict(
             # the repo-scoped ledger rather than letting only this call
             # benefit from it.
             cast(Callable[[str], None], getattr(tracking, "record_repo_fetch_confirmed"))(rec.repo)
-        from . import finalized_checkout, session_lease
+        from . import downstream_obligations, finalized_checkout, session_lease
         assemble_closure_descriptor: _AssembleClosureDescriptor = getattr(prune, "assemble_closure_descriptor")
         d["closure"] = assemble_closure_descriptor(
             rec,
@@ -1449,6 +1445,9 @@ def _worktree_to_dict(
             evidence_mode="refreshed" if _fetch_fresh else "cached",
             turn_count=_turns, repo_fetch_fresh=cast(Callable[[str], bool], getattr(tracking, "is_repo_fetch_fresh"))(rec.repo),
             cross_machine_claims=prune.cross_machine_claim_count(rec),
+            downstream=downstream_obligations.project(
+                rec, state_info.state, observation=downstream_observation,
+            ),
             finalized_checkout_current=(
                 (not git_ops._windows_observation() or state_info.state != git_ops.WorktreeState.UNKNOWN)
                 and finalized_checkout.matches(rec)
