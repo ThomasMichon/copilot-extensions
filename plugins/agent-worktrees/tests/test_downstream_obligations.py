@@ -389,3 +389,34 @@ def test_incremental_publish_refreshes_transitive_claim_ancestors_on_git_change(
         assert derive._state(rows["gp"]) == "MERGED"
     finally:
         runtime.shutdown()
+
+
+def test_cache_only_picker_load_reuses_loaded_descendants_without_reloading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees.picker_support import data_local
+
+    gp = _record("gp", claims=[_edge("parent")])
+    parent = _record("parent", claims=[_edge("child")])
+    child = _record("child", state="dirty")
+    for rec in (gp, parent, child):
+        checkout = tmp_path / rec.worktree_id
+        checkout.mkdir()
+        (checkout / ".git").write_text("gitdir: /tmp/fake\n", encoding="utf-8")
+        rec.worktree_path = str(checkout)
+    monkeypatch.setattr(config, "tracking_dir", lambda *a, **k: tmp_path)
+    monkeypatch.setattr(config, "detect_platform", lambda: "linux")
+    monkeypatch.setattr(config, "project_name", lambda: "proj")
+    monkeypatch.setattr(tracking, "list_records", lambda *a, **k: [gp, parent, child])
+
+    def unexpected_load(*args: object, **kwargs: object) -> None:
+        pytest.fail("cache-only first paint should reuse already-loaded descendants")
+
+    monkeypatch.setattr(tracking, "load_record_by_id", unexpected_load)
+    rows = {
+        str(row["selection_id"]).split("\x1f", 1)[1]: row
+        for row in data_local.load("machine", "linux", classify=False)
+    }
+    assert rows["gp"]["state"] == "DIRTY*"
+    assert rows["parent"]["state"] == "DIRTY*"
+    assert rows["child"]["state"] == "DIRTY"

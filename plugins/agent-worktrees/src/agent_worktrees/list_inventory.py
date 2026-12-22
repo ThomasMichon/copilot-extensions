@@ -150,6 +150,7 @@ def attach_local_closure(
     rec: tracking.WorktreeRecord,
     *,
     allow_git_probe: bool = True,
+    downstream_observation: Any = None,
 ) -> None:
     """Attach a bounded cached closure descriptor to ``row`` when absent."""
     if isinstance(row.get("closure"), dict):
@@ -191,7 +192,9 @@ def attach_local_closure(
         cross_machine_claims=prune.cross_machine_claim_count(rec),
         finalized_checkout_current=finalized_current,
         settled_sessions=session_lease.effective_settled_session_count(rec),
-        downstream=downstream_obligations.project(rec, git_state),
+        downstream=downstream_obligations.project(
+            rec, git_state, observation=downstream_observation,
+        ),
     )
     row["closure"] = desc.to_dict()
 

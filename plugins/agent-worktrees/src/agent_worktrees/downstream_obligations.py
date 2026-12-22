@@ -188,6 +188,7 @@ def changed_git_claim_ancestors(
     claim_parents: Mapping[str, set[str]],
     *,
     excluded_ids: set[str] | frozenset[str],
+    removed_ids: set[str] | frozenset[str] = frozenset(),
 ) -> set[str]:
     """Return transitive in-project claim ancestors whose descendant Git state changed."""
     changed = [
@@ -200,7 +201,7 @@ def changed_git_claim_ancestors(
         child: set(owners) for child, owners in claim_parents.items()
     }
     for wid, record in records_by_id.items():
-        if wid in excluded_ids:
+        if wid in removed_ids:
             continue
         local_machine = record.execution_machine or ""
         for claim in record.resources:
@@ -245,7 +246,7 @@ def expand_git_change_ancestors(
     excluded = frozenset(dirty_ids) | removed_ids
     ancestors = changed_git_claim_ancestors(
         project, dirty_state_map, previous_state_map, records_by_id,
-        snapshot.claim_parents, excluded_ids=excluded,
+        snapshot.claim_parents, excluded_ids=excluded, removed_ids=removed_ids,
     )
     if not ancestors:
         return frozenset(dirty_ids), dirty_records, dirty_session_ctx

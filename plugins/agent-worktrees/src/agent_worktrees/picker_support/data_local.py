@@ -343,6 +343,7 @@ def load(
         # resolve_bound (process table), no mux probe, no git classify. Rows
         # render from the session-render cache; never-populated -> Unknown.
         out = []
+        downstream = Observation(records)
         for rec in records:
             raw = _worktree_to_dict(rec)
             _overlay_cached_state(raw, rec)
@@ -351,7 +352,9 @@ def load(
                     claim.kind in ("worktree", "pr") and claim.is_unsettled for claim in rec.resources
                 )
             ):
-                attach_local_closure(raw, rec, allow_git_probe=False)
+                attach_local_closure(
+                    raw, rec, allow_git_probe=False, downstream_observation=downstream,
+                )
             out.append(derive.norm(raw, machine, env, **norm_source))
         return out
 
