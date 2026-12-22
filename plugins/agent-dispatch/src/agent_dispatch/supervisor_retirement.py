@@ -92,6 +92,14 @@ def _settle_local_work(
         retry = True
 
 
+def _status_writer_pending(daemon: Any) -> bool:
+    for field in ("_cycle_status_future", "_progress_future"):
+        future = getattr(daemon, field, None)
+        if future is not None and not future.done():
+            return True
+    return False
+
+
 def finish_serving(daemon: Any, *, single_instance: bool) -> None:
     interrupted = sys.exc_info()[1]
     pools: set[Executor] = set()
@@ -129,12 +137,16 @@ def finish_serving(daemon: Any, *, single_instance: bool) -> None:
     except BaseException as exc:
         if interrupted is None:
             interrupted = exc
-    try:
-        if single_instance:
-            daemon.release_singleton()
-    except BaseException as exc:
-        if interrupted is None:
-            interrupted = exc
+    retain_lock_until_exit = (
+        daemon.self_update_triggered and not drained and _status_writer_pending(daemon)
+    )
+    if not retain_lock_until_exit:
+        try:
+            if single_instance:
+                daemon.release_singleton()
+        except BaseException as exc:
+            if interrupted is None:
+                interrupted = exc
     if daemon.self_update_triggered and not drained:
         log.warning(
             "supervisor self-update: local worker outlived shutdown "
@@ -147,5 +159,12 @@ def finish_serving(daemon: Any, *, single_instance: bool) -> None:
                 interrupted = exc
         # A returned/refused force-exit is not actual old-process termination.
         interrupted = _settle_local_work(daemon, interrupted, pools=pools)
+        if retain_lock_until_exit:
+            try:
+                if single_instance:
+                    daemon.release_singleton()
+            except BaseException as exc:
+                if interrupted is None:
+                    interrupted = exc
     if interrupted is not None:
         raise interrupted
