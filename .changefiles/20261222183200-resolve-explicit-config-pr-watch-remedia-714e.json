@@ -1,0 +1,9 @@
+{
+  "comment": "Resolve explicit --config targets without ambient control-plane PR binding collisions in pr-watch reply, requeue, wait, and cursor.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
