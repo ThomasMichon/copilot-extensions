@@ -1,7 +1,7 @@
 {
   "name": "agent-pull-requests",
   "description": "Canonical author-side and cross-repository pull-request CLI (`agent-pull-requests <verb>` / `<repo> pull-requests <verb>`) for worktree and checkout-free create/push/update/status/wait/merge flows across GitHub, Gitea, and Azure DevOps.",
-  "version": "0.21.8-dev1",
+  "version": "0.21.8-dev2",
   "skills": [
     "skills/"
   ],
