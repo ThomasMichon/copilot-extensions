@@ -76,7 +76,9 @@ def read_get(
     if not 100 <= status <= 599 or len(body.encode("utf-8")) > max_body_bytes:
         raise ObservationCredentialError("invalid direct observation response", transient=True)
     if status in (401, 403):
-        raise ObservationCredentialError("observation authorization lost", transient=True)
+        raise ObservationCredentialError(
+            "observation authorization lost", transient=True, details={"http_status": status},
+        )
     if capture_links:
         try:
             return linked_response(status, body, url)

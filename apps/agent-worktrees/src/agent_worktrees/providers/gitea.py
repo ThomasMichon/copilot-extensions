@@ -15,6 +15,7 @@ from typing import Any, TypedDict
 from urllib.parse import quote
 
 from ..pr_bar import Snapshot as BarSnapshot
+from ..pr_checks import ChecksReport
 from ..pr_contract import (
     Comment, CommentThread, PRDiff, PRSnapshot, RepoPolicy, Review,
     ReviewNudgeResult, ThreadsResult,
@@ -611,39 +612,16 @@ class GiteaProvider:
         )
 
     def _combined_status_state(
-        self, repo: str, sha: str, api_base: str, token: str
+        self, repo: str, sha: str, api_base: str, token: str | ObservationCredentials
     ) -> str:
-        """CI rollup: success/failure/pending/none; unreadable status stays ""."""
-        if not sha:
-            return ""
-        try:
-            status, body = self._curl(
-                "GET",
-                self._api(api_base, f"/repos/{repo}/commits/{sha}/status"),
-                token,
-            )
-            if status != 200:
-                return ""
-            data = json.loads(body)
-        except (json.JSONDecodeError, OSError):
-            return ""
-        if not isinstance(data, dict):
-            return ""
-        # Some versions report "pending" even with no statuses attached.
-        statuses = data.get("statuses")
-        if not isinstance(statuses, list):
-            return ""
-        if isinstance(statuses, list) and not statuses:
-            return "none"
-        raw = str(data.get("state", "")).strip().lower()
-        # Gitea states: success | pending | failure | error | warning.
-        if raw in ("failure", "error"):
-            return "failure"
-        if raw == "success":
-            return "success"
-        if raw in ("pending", "warning"):
-            return "pending"
-        return ""
+        from .gitea_checks import read_combined_status_state
+        return read_combined_status_state(self, repo, sha, api_base, token)
+
+    def _combined_status_report(
+        self, repo: str, sha: str, api_base: str, token: str | ObservationCredentials,
+    ) -> ChecksReport:
+        from .gitea_checks import read_combined_status
+        return read_combined_status(self, repo, sha, api_base, token)
 
     def _all_review_objs(
         self, repo: str, number: int, api_base: str, token: str | ObservationCredentials
