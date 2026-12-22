@@ -33,11 +33,11 @@ def test_driver_stamps_survive_stale_full_record_saves(
     tracking.save_record(sample_record, path)
     legacy = path.read_bytes()
     stale = tracking.load_record(path)
-    assert stale.driven_by is None
-    assert session_driver.stamp_driven_by(sample_record.worktree_id, None, path=path)
+    assert stale.driven_by is None and stale.driven_by_revision == 0
     tracking.save_record(stale, path)
     assert path.read_bytes() == legacy
     assert "driven_by" not in yaml.safe_load(legacy)
+    assert "driven_by_revision" not in yaml.safe_load(legacy)
 
     label = "agent: west"
     assert session_driver.stamp_driven_by(sample_record.worktree_id, label, path=path)
@@ -50,8 +50,25 @@ def test_driver_stamps_survive_stale_full_record_saves(
     assert session_driver.stamp_driven_by(sample_record.worktree_id, None, path=path)
     before_clear.summary = "unrelated write before clear"
     tracking.save_record(before_clear, path)
-    assert tracking.load_record(path).driven_by is None
+    cleared = tracking.load_record(path)
+    assert cleared.driven_by is None and cleared.driven_by_revision > 0
     assert "driven_by" not in yaml.safe_load(path.read_bytes())
+    assert yaml.safe_load(path.read_bytes())["driven_by_revision"] == cleared.driven_by_revision
+
+
+def test_explicit_clear_on_legacy_record_records_cleared_revision(
+    sample_record: tracking.WorktreeRecord, tmp_path: Path,
+) -> None:
+    path = tmp_path / "legacy.yaml"
+    tracking.save_record(sample_record, path)
+    assert session_driver.stamp_driven_by(sample_record.worktree_id, None, path=path)
+    rec = tracking.load_record(path)
+    assert rec.driven_by is None and rec.driven_by_revision == 1
+    env = {"AGENT_BRIDGE_DRIVEN_BY": "repo-default"}
+    assert session_driver.apply_saved(env, rec) is None
+    assert env["AGENT_BRIDGE_DRIVEN_BY"] == ""
+    assert session_driver.stamp_driven_by(sample_record.worktree_id, None, path=path)
+    assert tracking.load_record(path).driven_by_revision == 1
 
 
 def test_driver_stamp_does_not_create_missing_record(tmp_path: Path) -> None:
@@ -94,9 +111,18 @@ def test_mux_session_env_var_is_best_effort(
     assert sessions.mux_session_env_var("test", "KEY") is None
 
 
+@pytest.mark.parametrize(
+    ("stamp", "expected_env"),
+    [
+        ("recovery-driver", "recovery-driver"),
+        (None, ""),
+        ("unset", "repo-default"),
+    ],
+)
 def test_native_restart_reads_driver_under_record_lock(
     monkeypatch: pytest.MonkeyPatch, sample_record: tracking.WorktreeRecord,
     tmp_path: Path, capfd: pytest.CaptureFixture[str],
+    stamp: str | None, expected_env: str,
 ) -> None:
     worktree_id = sample_record.worktree_id
     path = tmp_path / f"{worktree_id}.yaml"
@@ -119,17 +145,18 @@ def test_native_restart_reads_driver_under_record_lock(
     monkeypatch.setattr(native_restart_receipt, "read", lambda _: None)
     monkeypatch.setattr(native_restart_receipt, "write", lambda *_, **kwargs: None)
     monkeypatch.setattr(handoff_cli, "_build_launch_cmd", lambda *_, **kwargs: ["copilot"])
-    monkeypatch.setattr(handoff_cli, "_repo_session_env", lambda *_: {})
-    monkeypatch.setattr(handoff_cli, "_build_env", lambda *_, **kwargs: {})
+    monkeypatch.setattr(handoff_cli, "_repo_session_env", lambda *_: {"AGENT_BRIDGE_DRIVEN_BY": "repo-default"})
+    monkeypatch.setattr(handoff_cli, "_build_env", lambda _p, session_env, **kwargs: dict(session_env))
 
     def preflight(*_: object) -> SimpleNamespace:
-        assert session_driver.stamp_driven_by(worktree_id, "recovery-driver", path=path)
+        if stamp != "unset":
+            assert session_driver.stamp_driven_by(worktree_id, stamp, path=path)
         return SimpleNamespace(error=None)
 
     def launch(
         _worktree_id: str, _cwd: str, _command: list[str], env: dict[str, str],
     ) -> dict[str, bool]:
-        assert env["AGENT_BRIDGE_DRIVEN_BY"] == "recovery-driver"
+        assert env["AGENT_BRIDGE_DRIVEN_BY"] == expected_env
         return {"ok": True, "created": True}
 
     monkeypatch.setattr(handoff_cli, "_preflight_launch", preflight)

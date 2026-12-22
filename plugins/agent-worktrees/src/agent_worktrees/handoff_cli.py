@@ -674,9 +674,12 @@ def _cmd_embody_anchor(args: argparse.Namespace, config: cfg.Config, target: dic
         config, args, work_dir, profile=None, preflight=launch_preflight,
     )
     env = _build_env(None, _repo_session_env(config, work_dir), work_dir=work_dir)
-    driver = (getattr(args, "driver", None) or "").strip() or None
-    if driver:
-        env[session_driver.ENV_VAR] = driver
+    raw_driver = getattr(args, "driver", None)
+    if raw_driver is None:
+        driver = (env.get(session_driver.ENV_VAR) or "").strip() or None
+    else:
+        driver = raw_driver.strip() or None
+        env[session_driver.ENV_VAR] = driver or ""
     _apply_bridge_scope(env, args)
 
     # No worktree record, no repo.worktree_root-scoped lifecycle lock to

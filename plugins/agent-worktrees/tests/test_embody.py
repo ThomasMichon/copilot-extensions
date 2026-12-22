@@ -905,13 +905,21 @@ class TestCmdEmbody:
                     "error": None}
         monkeypatch.setattr(sessions, "mux_new_session", _spawn)
 
-        for raw, expected in [
-            (" orchestrator ", "orchestrator"), (None, "orchestrator"), ("", None), (None, None),
+        monkeypatch.setattr(
+            m, "_build_env", lambda *a, **kw: {"AGENT_BRIDGE_DRIVEN_BY": "repo-default"},
+        )
+        for raw, expected_driver, expected_env in [
+            (None, "repo-default", "repo-default"),
+            (" orchestrator ", "orchestrator", "orchestrator"),
+            (None, "orchestrator", "orchestrator"),
+            ("", None, ""),
+            (None, None, ""),
         ]:
             assert m.cmd_embody(_ns(worktree_id=wt_id, driver=raw)) == 0
-            assert captured_env.get("AGENT_BRIDGE_DRIVEN_BY") == expected
-            assert json.loads(capfd.readouterr().out)["driven_by"] == expected
-            assert tracking.load_record(path).driven_by == expected
+            assert captured_env.get("AGENT_BRIDGE_DRIVEN_BY") == expected_env
+            assert json.loads(capfd.readouterr().out)["driven_by"] == expected_driver
+            saved_expected = None if expected_driver == "repo-default" else expected_driver
+            assert tracking.load_record(path).driven_by == saved_expected
 
     def test_new_creates_worktree_first(self, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
         _stub_config(monkeypatch)

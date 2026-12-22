@@ -235,8 +235,7 @@ def cmd_embody(args: argparse.Namespace) -> int:
             with tracking._RecordLock(path, require_sidecar=True):
                 if reason := _refusal(request, path):
                     raise ValueError(reason)
-                if driver := tracking.load_record(path).driven_by:
-                    env[session_driver.ENV_VAR] = driver
+                session_driver.apply_saved(env, tracking.load_record(path))
                 receipt = {
                     "schema": "native-restart-launch", "version": 1, "request": request,
                     "state": "launch-uncertain", "seed_acknowledged": False,
