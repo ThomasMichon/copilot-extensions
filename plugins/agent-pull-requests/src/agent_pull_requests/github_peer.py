@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -115,9 +116,43 @@ def _state_home() -> Path:
     return Path(raw) if raw else Path.home()
 
 
+def _install_footprint(home: Path) -> str | None:
+    """Return ``'new'``, ``'legacy'``, or ``None`` if the selector is invalid/unreadable."""
+    selector = home / ".copilot-extensions" / "install-footprint"
+    try:
+        info = selector.lstat()
+    except FileNotFoundError:
+        return "legacy"
+    except OSError:
+        return None
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or getattr(info, "st_file_attributes", 0) & 0x400
+        or info.st_size > 64
+    ):
+        return None
+    try:
+        raw = selector.read_bytes()
+    except OSError:
+        return None
+    if raw in (b"new", b"new\n", b"new\r\n"):
+        return "new"
+    if raw in (b"legacy", b"legacy\n", b"legacy\r\n"):
+        return "legacy"
+    return None
+
+
 def _standalone_legacy_slot() -> tuple[Path, Path] | None:
-    """Locate the active standalone ``~/.agent-worktrees/versions/<ver>`` slot, if any."""
-    root = _state_home() / ".agent-worktrees"
+    """Locate the active standalone ``agent-worktrees`` slot for the selected footprint."""
+    home = _state_home()
+    footprint = _install_footprint(home)
+    if footprint is None:
+        return None
+    root = (
+        home / ".copilot-extensions" / "apps" / "agent-worktrees"
+        if footprint == "new"
+        else home / ".agent-worktrees"
+    )
     marker = root / "current-version"
     try:
         if marker.is_symlink() or not marker.is_file():

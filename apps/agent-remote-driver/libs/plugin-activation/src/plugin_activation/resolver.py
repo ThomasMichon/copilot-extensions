@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import os
 import shutil as shutil
+import stat
 import subprocess as subprocess
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
@@ -197,6 +198,23 @@ def _local_candidates(
             raise
 
 
+def _default_worktrees_home(user_home: Path) -> Path:
+    """Select the suite registry under ``install-footprint=new``, else legacy ``~/.agent-worktrees``."""
+    selector = user_home / ".copilot-extensions" / "install-footprint"
+    try:
+        info = selector.lstat()
+        if (
+            stat.S_ISREG(info.st_mode)
+            and not (getattr(info, "st_file_attributes", 0) & 0x400)
+            and info.st_size <= 64
+        ):
+            if selector.read_bytes() in (b"new", b"new\n", b"new\r\n"):
+                return user_home / ".copilot-extensions" / "registry"
+    except OSError:
+        pass
+    return user_home / ".agent-worktrees"  # marketplace-isolation: allow registry
+
+
 def resolve_active_plugins(
     *,
     home: str | Path | None = None,
@@ -230,7 +248,7 @@ def resolve_active_plugins(
     agent_worktrees_home = (
         Path(worktrees_home).expanduser()
         if worktrees_home is not None
-        else user_home / ".agent-worktrees"  # marketplace-isolation: allow registry
+        else _default_worktrees_home(user_home)
     )
     registry_findings: list[Finding] = []
     scopes: dict[str, set[str]] = defaultdict(set)

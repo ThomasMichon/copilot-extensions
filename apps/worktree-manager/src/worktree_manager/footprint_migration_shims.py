@@ -513,9 +513,36 @@ def _is_stale_legacy_door(path: Path, app: str) -> bool:
     return f".{app}" in text
 
 
-def _collect_targets(home: Path) -> list[tuple[Path, bytes, bool]]:
+def _original_bytes_for_wrapped_target(
+    target: Path, entries: dict[str, dict[str, Any]],
+) -> bytes | None:
+    """Return unshimmed bytes for a wrapped target, preferring its verified ledger backup."""
+    entry = entries.get(str(target))
+    if isinstance(entry, dict) and entry.get("existed"):
+        backup_raw = entry.get("backup")
+        expected_sha = entry.get("sha256")
+        if isinstance(backup_raw, str) and backup_raw:
+            backup = Path(backup_raw)
+            if backup.is_file() and not backup.is_symlink():
+                try:
+                    data = backup.read_bytes()
+                    if not isinstance(expected_sha, str) or hashlib.sha256(data).hexdigest() == expected_sha:
+                        return data
+                except OSError:
+                    pass
+    try:
+        current = target.read_bytes()
+        return service_shims.strip_legacy_runtime_launcher_wrapper(current, marker=SHIM_MARKER)
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _collect_targets(
+    home: Path, *, entries: dict[str, dict[str, Any]] | None = None,
+) -> list[tuple[Path, bytes, bool]]:
     """Return ``(path, content_bytes, executable)`` for all shims to install."""
     targets: list[tuple[Path, bytes, bool]] = []
+    ledger = entries if entries is not None else {}
     apps = _installed_apps(home)
     app_names = {name for name, _ in apps}
     if "agent-worktrees" in app_names:
@@ -555,6 +582,29 @@ def _collect_targets(home: Path) -> list[tuple[Path, bytes, bool]]:
             ])
             if (slot / "bin").is_dir() or os.name != "nt":
                 targets.append((slot / "bin" / app, sh, True))
+            if app == "agent-worktrees":
+                versions_dir = legacy_root / "versions"
+                bootstrap_dir = slot / ".runtime-bootstrap"
+                launcher = bootstrap_dir / "runtime_launcher.py"
+                if (
+                    copying.classify(legacy_root) == "directory"
+                    and copying.classify(versions_dir) == "directory"
+                    and not any(
+                        copying.indirect(p)
+                        for p in (legacy_root, versions_dir, slot, bootstrap_dir, launcher)
+                    )
+                    and launcher.is_file()
+                ):
+                    original = _original_bytes_for_wrapped_target(launcher, ledger)
+                    if original is not None:
+                        try:
+                            wrapped = service_shims.wrap_legacy_runtime_launcher(
+                                original, marker=SHIM_MARKER,
+                            )
+                        except UnicodeDecodeError:
+                            wrapped = None
+                        if wrapped is not None:
+                            targets.append((launcher, wrapped, False))
         if (legacy_root / "bin").is_dir():
             targets.extend([
                 (legacy_root / "bin" / f"{app}.ps1", ps1, False),
@@ -672,7 +722,7 @@ def install(home: Path, *, enabled: bool | None = None) -> dict[str, Any]:
     backups.mkdir(parents=True, exist_ok=True)
     pending: list[tuple[Path, bytes, bool]] = []
     ledger_dirty = False
-    for target, content, executable in _collect_targets(home):
+    for target, content, executable in _collect_targets(home, entries=entries):
         key = str(target)
         if target.is_symlink() or target.is_dir():
             continue

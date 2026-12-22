@@ -1983,6 +1983,160 @@ def test_bridge_retained_posix_service_shim_moves_interpreter_and_config_roots_w
     assert (bridge_bin / "start-agent-bridge").read_text(encoding="utf-8") == orig_start
 
 
+def test_legacy_runtime_launcher_shim_refuses_legacy_daemon_under_new_footprint_and_rolls_back(
+    tmp_path: Path,
+) -> None:
+    """Legacy ~/.agent-worktrees/versions/<v>/.runtime-bootstrap/runtime_launcher.py
+    is wrapped with a reversible guard that refuses legacy resident daemon launches
+    while install-footprint=new, preserves non-daemon & legacy-selector execution,
+    and restores byte-for-byte on rollback."""
+    import sys
+
+    home = tmp_path / "home"
+    suite = home / ".copilot-extensions"
+    selector = suite / "install-footprint"
+    selector.parent.mkdir(parents=True)
+    selector.write_text("new\n", encoding="utf-8")
+
+    new_aw = suite / "apps" / "agent-worktrees"
+    new_slot = new_aw / "versions" / "1.51.20-dev1"
+    new_slot.mkdir(parents=True)
+    (new_aw / "current-version").write_text("1.51.20-dev1\n", encoding="utf-8")
+
+    legacy_aw = home / ".agent-worktrees"
+    (legacy_aw / "bin").mkdir(parents=True)
+    legacy_slot = legacy_aw / "versions" / "1.44.1-dev1"
+    bootstrap = legacy_slot / ".runtime-bootstrap"
+    bootstrap.mkdir(parents=True)
+    (legacy_aw / "current-version").write_text("1.44.1-dev1\n", encoding="utf-8")
+    launcher = bootstrap / "runtime_launcher.py"
+    marker_out = tmp_path / "launcher-ran.txt"
+    original_launcher = (
+        '"""Slot-local bootstrap."""\n'
+        "\n"
+        "from __future__ import annotations\n"
+        "\n"
+        "import sys\n"
+        f"with open({str(marker_out)!r}, 'a', encoding='utf-8') as _f:\n"
+        "    _f.write(' '.join(sys.argv[1:]) + '\\n')\n"
+    )
+    launcher.write_text(original_launcher, encoding="utf-8")
+
+    first = shims.install(home)
+    assert first["status"] == "installed"
+    assert first["installed"] > 0
+    wrapped_text = launcher.read_text(encoding="utf-8")
+    assert shims.SHIM_MARKER in wrapped_text
+
+    # Idempotent second run writes zero files.
+    second = shims.install(home)
+    assert second["status"] == "installed"
+    assert second["installed"] == 0
+
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"COPILOT_EXTENSIONS_CONTEXT", "AGENT_RT_FOLLOW"}
+    }
+    env["HOME"] = str(home)
+    env["USERPROFILE"] = str(home)
+
+    # Legacy status-monitor (direct, --runtime-identity, and supported CLI prefixes) is refused under new.
+    for argv in (
+        ["-m", "agent_worktrees", "status-monitor"],
+        ["--runtime-identity", "a" * 32 + ":" + "b" * 64, "-m", "agent_worktrees", "status-monitor"],
+        ["-m", "agent_worktrees", "agent-worktrees", "status-monitor"],
+        ["-m", "agent_worktrees", "--project", "demo", "status-monitor"],
+        ["-m", "agent_worktrees", "--project=demo", "status-monitor"],
+        ["-m", "agent_worktrees", "-p", "demo", "status-monitor"],
+        ["-m", "agent_worktrees", "-pdemo", "status-monitor"],
+        ["-m", "agent_worktrees", "agent-worktrees", "--project", "demo", "status-monitor"],
+        ["-m", "agent_worktrees", "--project", "demo", "agent-worktrees", "status-monitor"],
+        ["-m", "agent_worktrees", "worktrees", "status-monitor"],
+        ["-m", "agent_worktrees", "worktree", "status-monitor"],
+        ["-m", "agent_worktrees", "--project", "demo", "worktree", "status-monitor"],
+        ["-m", "agent_worktrees", "--force-tty", "status-monitor"],
+        ["-m", "agent_worktrees", "-p", "demo", "worktrees", "--force-tty", "status-monitor"],
+        ["-m", "agent_worktrees.__main__", "--project=demo", "status-monitor-restart"],
+        ["-m", "agent_worktrees", "status-updater"],
+    ):
+        proc = subprocess.run(
+            [sys.executable, "-I", "-S", "-B", str(launcher), *argv],
+            env=env, capture_output=True, text=True, timeout=15, check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "refused legacy ~/.agent-worktrees" in proc.stderr
+    assert not marker_out.exists()
+
+    # Non-daemon invocations still execute the retained launcher.
+    non_daemon = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", str(launcher), "-m", "agent_worktrees", "list"],
+        env=env, capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert non_daemon.returncode == 0, non_daemon.stderr
+    assert marker_out.read_text(encoding="utf-8").strip() == "-m agent_worktrees list"
+
+    # Switching selector back to legacy allows status-monitor even before restore runs.
+    selector.write_text("legacy\n", encoding="utf-8")
+    legacy_run = subprocess.run(
+        [sys.executable, "-I", "-S", "-B", str(launcher), "-m", "agent_worktrees", "status-monitor"],
+        env=env, capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert legacy_run.returncode == 0, legacy_run.stderr
+    assert "-m agent_worktrees status-monitor" in marker_out.read_text(encoding="utf-8")
+
+    # Rollback restores runtime_launcher.py byte-for-byte.
+    assert shims.remove(home)["status"] == "removed"
+    assert launcher.read_text(encoding="utf-8") == original_launcher
+
+
+@pytest.mark.parametrize("alias_kind", ["legacy-root", "versions-dir"])
+def test_legacy_runtime_launcher_shim_skips_aliased_active_app_tree(
+    tmp_path: Path, alias_kind: str,
+) -> None:
+    """When ~/.agent-worktrees or ~/.agent-worktrees/versions aliases the active
+    apps/agent-worktrees tree via a symlink or Windows junction, shims.install()
+    must never wrap the active footprint's runtime_launcher.py."""
+    home = tmp_path / "home"
+    suite = home / ".copilot-extensions"
+    selector = suite / "install-footprint"
+    selector.parent.mkdir(parents=True)
+    selector.write_text("new\n", encoding="utf-8")
+
+    new_aw = suite / "apps" / "agent-worktrees"
+    new_slot = new_aw / "versions" / "1.51.20-dev1"
+    active_bootstrap = new_slot / ".runtime-bootstrap"
+    active_bootstrap.mkdir(parents=True)
+    (new_aw / "current-version").write_text("1.51.20-dev1\n", encoding="utf-8")
+    active_launcher = active_bootstrap / "runtime_launcher.py"
+    original_active = '"""Active app launcher."""\nfrom __future__ import annotations\nprint("active")\n'
+    active_launcher.write_text(original_active, encoding="utf-8")
+
+    legacy_aw = home / ".agent-worktrees"
+    if alias_kind == "legacy-root":
+        link_path = legacy_aw
+        target_path = new_aw
+    else:
+        legacy_aw.mkdir(parents=True)
+        (legacy_aw / "current-version").write_text("1.51.20-dev1\n", encoding="utf-8")
+        link_path = legacy_aw / "versions"
+        target_path = new_aw / "versions"
+
+    if os.name == "nt":
+        proc = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link_path), str(target_path)],
+            capture_output=True, text=True, check=False,
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+    else:
+        link_path.symlink_to(target_path, target_is_directory=True)
+
+    result = shims.install(home)
+    assert result["status"] == "installed"
+    assert active_launcher.read_text(encoding="utf-8") == original_active
+    assert shims.SHIM_MARKER not in active_launcher.read_text(encoding="utf-8")
+
+
 
 
 

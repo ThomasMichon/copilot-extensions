@@ -1924,3 +1924,28 @@ def test_project_identity_memo_unit_windows_handle_cleanup(
         with pytest.raises(OSError):
             _project_identity._windows_write_version(Path("synthetic"))
     assert closed == ([] if failure == "open" else [42])
+
+
+def test_default_worktrees_home_uses_suite_registry_under_new_footprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user = tmp_path / "user"
+    suite = user / ".copilot-extensions"
+    suite.mkdir(parents=True)
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+
+    visited: list[Path] = []
+
+    def capture_roots(aw_home: Path) -> tuple[list[tuple[str, Path]], list[Any], ScanAuthority]:
+        visited.append(aw_home)
+        return [], [], ScanAuthority.COMPLETE
+
+    monkeypatch.setattr(resolver, "_verified_project_roots", capture_roots)
+    resolve_active_plugins(home=user)
+    assert visited == [suite / "registry"]
+
+    # Explicit worktrees_home override still takes precedence.
+    custom = tmp_path / "custom-aw"
+    visited.clear()
+    resolve_active_plugins(home=user, worktrees_home=custom)
+    assert visited == [custom]
