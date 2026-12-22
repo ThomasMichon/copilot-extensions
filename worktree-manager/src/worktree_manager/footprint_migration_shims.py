@@ -583,13 +583,17 @@ def _collect_targets(
             if (slot / "bin").is_dir() or os.name != "nt":
                 targets.append((slot / "bin" / app, sh, True))
             if app == "agent-worktrees":
+                versions_dir = legacy_root / "versions"
                 bootstrap_dir = slot / ".runtime-bootstrap"
                 launcher = bootstrap_dir / "runtime_launcher.py"
                 if (
-                    not copying.indirect(slot)
-                    and not copying.indirect(bootstrap_dir)
+                    copying.classify(legacy_root) == "directory"
+                    and copying.classify(versions_dir) == "directory"
+                    and not any(
+                        copying.indirect(p)
+                        for p in (legacy_root, versions_dir, slot, bootstrap_dir, launcher)
+                    )
                     and launcher.is_file()
-                    and not copying.indirect(launcher)
                 ):
                     original = _original_bytes_for_wrapped_target(launcher, ledger)
                     if original is not None:

@@ -451,3 +451,29 @@ def test_session_start_hook_powershell_resolves_new_footprint_slot_not_legacy(
     assert proc.returncode == 0, proc.stderr
     assert recorded.is_file()
     assert Path(recorded.read_text(encoding="utf-8")).resolve() == expected_py.resolve()
+
+    # When payload hook_client.py and apps/agent-worktrees/bin/hook_client.py are both
+    # missing under install-footprint=new, degrade to {} instead of executing legacy hook code.
+    (plugin_root / "scripts" / "hook_client.py").unlink()
+    (plugin_root / "scripts" / "managed-session.ps1").write_text(
+        "function Test-ManagedWorktreesSession { param([string]$Raw) return $true }\n",
+        encoding="utf-8",
+    )
+    legacy_ran = tmp_path / "legacy-hook-ran.txt"
+    (legacy / "bin").mkdir(parents=True, exist_ok=True)
+    (legacy / "bin" / "hook_client.py").write_text(
+        f"open({str(legacy_ran)!r}, 'w', encoding='utf-8').write('legacy')\n",
+        encoding="utf-8",
+    )
+    missing_proc = subprocess.run(
+        [pwsh, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps_cmd],
+        input="{}",
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert missing_proc.returncode == 0, missing_proc.stderr
+    assert missing_proc.stdout.strip() == "{}"
+    assert not legacy_ran.exists()

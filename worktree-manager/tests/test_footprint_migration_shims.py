@@ -2077,6 +2077,53 @@ def test_legacy_runtime_launcher_shim_refuses_legacy_daemon_under_new_footprint_
     assert launcher.read_text(encoding="utf-8") == original_launcher
 
 
+@pytest.mark.parametrize("alias_kind", ["legacy-root", "versions-dir"])
+def test_legacy_runtime_launcher_shim_skips_aliased_active_app_tree(
+    tmp_path: Path, alias_kind: str,
+) -> None:
+    """When ~/.agent-worktrees or ~/.agent-worktrees/versions aliases the active
+    apps/agent-worktrees tree via a symlink or Windows junction, shims.install()
+    must never wrap the active footprint's runtime_launcher.py."""
+    home = tmp_path / "home"
+    suite = home / ".copilot-extensions"
+    selector = suite / "install-footprint"
+    selector.parent.mkdir(parents=True)
+    selector.write_text("new\n", encoding="utf-8")
+
+    new_aw = suite / "apps" / "agent-worktrees"
+    new_slot = new_aw / "versions" / "1.51.20-dev1"
+    active_bootstrap = new_slot / ".runtime-bootstrap"
+    active_bootstrap.mkdir(parents=True)
+    (new_aw / "current-version").write_text("1.51.20-dev1\n", encoding="utf-8")
+    active_launcher = active_bootstrap / "runtime_launcher.py"
+    original_active = '"""Active app launcher."""\nfrom __future__ import annotations\nprint("active")\n'
+    active_launcher.write_text(original_active, encoding="utf-8")
+
+    legacy_aw = home / ".agent-worktrees"
+    if alias_kind == "legacy-root":
+        link_path = legacy_aw
+        target_path = new_aw
+    else:
+        legacy_aw.mkdir(parents=True)
+        (legacy_aw / "current-version").write_text("1.51.20-dev1\n", encoding="utf-8")
+        link_path = legacy_aw / "versions"
+        target_path = new_aw / "versions"
+
+    if os.name == "nt":
+        proc = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link_path), str(target_path)],
+            capture_output=True, text=True, check=False,
+        )
+        assert proc.returncode == 0, proc.stderr + proc.stdout
+    else:
+        link_path.symlink_to(target_path, target_is_directory=True)
+
+    result = shims.install(home)
+    assert result["status"] == "installed"
+    assert active_launcher.read_text(encoding="utf-8") == original_active
+    assert shims.SHIM_MARKER not in active_launcher.read_text(encoding="utf-8")
+
+
 
 
 
