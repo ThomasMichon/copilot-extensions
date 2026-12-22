@@ -50,22 +50,26 @@ from .client import (
 )
 from .config import load_config
 from .ipc import (
+    IpcFrameTooLarge,
     _HAS_AF_UNIX,
     _TCP_HOST,
     _connect,
     _endpoint_path,
+    _is_limit_overrun,
     _join_cleanup,
     _read_endpoint,
+    _read_frame,
     aclose_writer,
     call_via_socket,
     default_socket_path,
+    ipc_frame_limit,
     open_attached_session,
     request_via_socket,
     serve_socket_if_available,
 )
+from .pipeline import error_response
 from .session import BridgeSession
 from .request_context import CONTEXT_VERSION, request_root
-from .custody_wire import MAX_FRAME
 from .warm_pool import _DEFAULT_IDLE_TIMEOUT, WarmPool
 
 
@@ -147,6 +151,7 @@ class Server:
                  version: str | None = None) -> None:
         self.socket_path = Path(os.path.abspath(socket_path))
         self.pool = pool or WarmPool(idle_timeout=idle_timeout)
+        self._frame_limit = ipc_frame_limit()
         self._idle_timeout = idle_timeout
         self._stop = asyncio.Event()
         self._server: asyncio.AbstractServer | None = None
@@ -215,7 +220,7 @@ class Server:
         self._connections.add(owner)
         try:
             while not self._closing and not reader.at_eof():
-                line = await reader.readline()
+                line = await _read_frame(reader, self._frame_limit, "request")
                 if not line:
                     break
                 try:
@@ -225,8 +230,13 @@ class Server:
                     continue
                 self._busy_connections.add(owner)
                 if isinstance(req, dict) and req.get("op") == "backend":
-                    await backend.run_backend(  # type: ignore[no-untyped-call]
-                        self, req, reader, writer)
+                    try:
+                        await backend.run_backend(self, req, reader, writer)
+                    except (asyncio.LimitOverrunError, ValueError) as exc:
+                        if not _is_limit_overrun(exc):
+                            raise
+                        log.warning("backend request exceeds IPC frame limit (%d bytes)",
+                                    self._frame_limit)
                     return
                 # A full-session attach hands the whole connection over to a
                 # resident BridgeSession (the work-coalescing multiplexer, #744):
@@ -254,6 +264,10 @@ class Server:
                 if req.get("op") == "shutdown" and resp.get("ok"):
                     self._stop.set()
                     break
+        except IpcFrameTooLarge as exc:
+            log.warning("%s", exc)
+            with contextlib.suppress(OSError):
+                await self._send(writer, {"ok": False, "error": str(exc)})
         except (ConnectionResetError, BrokenPipeError):
             pass
         finally:
@@ -275,7 +289,7 @@ class Server:
             return {
                 **incoming.ping_reply(self), "configuration_context": CONTEXT_VERSION,
                 "caller_path": True,
-                **backend.capability(self),  # type: ignore[no-untyped-call]
+                **backend.capability(self),
             }
         if op == "shutdown":
             return {"ok": True}
@@ -331,9 +345,14 @@ class Server:
                 return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
         return {"ok": False, "error": f"unknown op: {op!r}"}
 
-    @staticmethod
-    async def _send(writer: asyncio.StreamWriter, obj: dict[str, Any]) -> None:
-        writer.write((json.dumps(obj) + "\n").encode())
+    def _response_limit_error(self) -> str:
+        return f"response exceeds IPC frame limit ({self._frame_limit} bytes)"
+
+    async def _send(self, writer: asyncio.StreamWriter, obj: dict[str, Any]) -> None:
+        data = (json.dumps(obj) + "\n").encode()
+        if len(data) > self._frame_limit:
+            data = (json.dumps({"ok": False, "error": self._response_limit_error()}) + "\n").encode()
+        writer.write(data)
         await writer.drain()
 
     async def _run_session(self, req: dict[str, Any], reader: asyncio.StreamReader,
@@ -392,6 +411,17 @@ class Server:
         async def sink(msg: dict[str, Any]) -> None:
             data = (json.dumps(msg) + "\n").encode()
             async with write_lock:
+                if len(data) > self._frame_limit:
+                    if "id" in msg and "method" not in msg:
+                        data = (json.dumps(error_response(msg, self._response_limit_error())) + "\n").encode()
+                    else:
+                        log.warning("closing attached session %s: %s", bridge, self._response_limit_error())
+                        writer.close()
+                        return
+                    if len(data) > self._frame_limit:
+                        log.warning("closing attached session %s: %s", bridge, self._response_limit_error())
+                        writer.close()
+                        return
                 writer.write(data)
                 try:
                     await writer.drain()
@@ -414,7 +444,7 @@ class Server:
             log.info("session attached: %s (%d decorators; %d live)", bridge,
                      session.decorator_count, self._attached)
             while not reader.at_eof():
-                line = await reader.readline()
+                line = await _read_frame(reader, self._frame_limit, "attached request")
                 if not line:
                     break
                 text = line.strip()
@@ -427,6 +457,8 @@ class Server:
                                 bridge, text[:200])
                     continue
                 session.submit(msg)
+        except IpcFrameTooLarge as exc:
+            log.warning("%s", exc)
         except (ConnectionResetError, BrokenPipeError):
             pass
         finally:
@@ -540,12 +572,12 @@ class Server:
                         self.socket_path.unlink()
                     # Unix-only API: absent from the Windows stubs, unreachable there.
                     self._server = await asyncio.start_unix_server(  # type: ignore[attr-defined,unused-ignore]
-                        self._handle, path=str(self.socket_path), limit=MAX_FRAME)
+                        self._handle, path=str(self.socket_path), limit=self._frame_limit)
                     log.info("serving on unix:%s", self.socket_path)
                 else:
                     self._token = secrets.token_hex(16)
                     self._server = await asyncio.start_server(
-                        self._handle, host=_TCP_HOST, port=0, limit=MAX_FRAME)
+                        self._handle, host=_TCP_HOST, port=0, limit=self._frame_limit)
                     port = self._server.sockets[0].getsockname()[1]
                     self._token_port = port
                     self._write_endpoint(port, self._token)

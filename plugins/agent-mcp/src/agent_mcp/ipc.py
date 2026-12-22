@@ -24,9 +24,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
+import os
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, cast
 
+from .custody_wire import MAX_FRAME
 from .request_context import BRIDGE_OPS, capture_context, supports_context
 from .sockio import (
     _TCP_HOST,
@@ -55,11 +59,62 @@ __all__ = [
     "call_via_socket",
     "default_home_dir",
     "default_socket_path",
+    "ipc_frame_limit",
     "list_tools_via_socket",
     "open_attached_session",
     "request_via_socket",
     "serve_socket_if_available",
 ]
+
+
+_FRAME_LIMIT_ENV = "AGENT_MCP_IPC_MAX_FRAME_BYTES"
+_MIN_FRAME = 1024  # Leave room for handshake and error replies.
+log = logging.getLogger("agent-mcp.ipc")
+
+
+@lru_cache(maxsize=1)
+def _parse_frame_limit(raw: str) -> int:
+    if not raw:
+        return MAX_FRAME
+    try:
+        limit = int(raw)
+        if _MIN_FRAME <= limit <= MAX_FRAME:
+            return limit
+    except ValueError:
+        pass
+    log.warning("%s must be an integer from %d to %d bytes; using %d",
+                _FRAME_LIMIT_ENV, _MIN_FRAME, MAX_FRAME, MAX_FRAME)
+    return MAX_FRAME
+
+
+def ipc_frame_limit() -> int:
+    """Return the maximum IPC line size in bytes, including its newline."""
+    return _parse_frame_limit(os.environ.get(_FRAME_LIMIT_ENV, "").strip())
+
+
+class IpcFrameTooLarge(OSError):
+    """A line exceeded the transport's frame budget."""
+
+
+def _is_limit_overrun(exc: BaseException) -> bool:
+    return isinstance(exc, asyncio.LimitOverrunError) or (
+        isinstance(exc, ValueError)
+        and isinstance(exc.__cause__ or exc.__context__, asyncio.LimitOverrunError)
+    )
+
+
+async def _read_frame(reader: asyncio.StreamReader, limit: int, kind: str) -> bytes:
+    message = f"{kind} exceeds IPC frame limit ({limit} bytes)"
+    try:
+        line = await reader.readline()
+    except (asyncio.LimitOverrunError, ValueError) as exc:
+        if _is_limit_overrun(exc):
+            raise IpcFrameTooLarge(message) from exc
+        raise
+    # asyncio's separator does not count toward its reader limit.
+    if len(line) > limit:
+        raise IpcFrameTooLarge(message)
+    return line
 
 
 async def _join_cleanup(task: asyncio.Task[Any]) -> None:
@@ -97,10 +152,10 @@ async def _connect(
     daemon's shared secret on the loopback-TCP transport. Raises ``OSError`` when
     the daemon can't be reached so callers fall back to the cold path.
     """
-    options = {} if limit is None else {"limit": limit}
+    limit = ipc_frame_limit() if limit is None else limit
     if _HAS_AF_UNIX:
         open_unix = getattr(asyncio, "open_unix_connection")
-        reader, writer = await open_unix(str(socket_path), **options)
+        reader, writer = await open_unix(str(socket_path), limit=limit)
         return reader, writer, None
     ep = _read_endpoint(socket_path)
     if ep is None:
@@ -117,7 +172,7 @@ async def _connect(
     attempts, delay = 5, 0.05
     for attempt in range(attempts):
         try:
-            reader, writer = await asyncio.open_connection(_TCP_HOST, ep["port"], **options)
+            reader, writer = await asyncio.open_connection(_TCP_HOST, ep["port"], limit=limit)
             return reader, writer, ep.get("token")
         except ConnectionRefusedError:
             if attempt == attempts - 1:
@@ -148,24 +203,29 @@ async def request_via_socket(
         if admission is not None:
             req["generation"] = admission.generation
             req["runtime_root"] = admission.root
-    reader, writer, token = await _connect(socket_path)
+    limit = ipc_frame_limit()
+    reader, writer, token = await _connect(socket_path, limit=limit)
     sent = False
     try:
-        req = await _qualified_request(reader, writer, token, req)
+        req = await _qualified_request(reader, writer, token, req, limit=limit)
         if token is not None:
             req["token"] = token
         sent = True
         writer.write((json.dumps(req) + "\n").encode())
         await writer.drain()
-        line = await reader.readline()
+        line = await _read_frame(reader, limit, "response")
         if not line:
             if req.get("op") == "call":
                 raise incoming.OutcomeUnknown("warm call outcome unknown; no cold replay")
             return None
         reply = json.loads(line)
         if req.get("op") == "call":
-            return cast("dict[str, Any]", incoming.validate_call_reply(reply))  # type: ignore[no-untyped-call]
+            return incoming.validate_call_reply(reply)
         return cast("dict[str, Any] | None", reply)
+    except (incoming.OutcomeUnknown, IpcFrameTooLarge) as exc:
+        if isinstance(exc, IpcFrameTooLarge) and sent and req.get("op") == "call":
+            raise incoming.OutcomeUnknown(f"{exc}; warm call outcome unknown; no cold replay") from exc
+        raise
     except (OSError, ValueError) as exc:
         if sent and req.get("op") == "call":
             raise incoming.OutcomeUnknown("warm call outcome unknown; no cold replay") from exc
@@ -176,7 +236,7 @@ async def request_via_socket(
 
 async def _qualified_request(
     reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
-    token: str | None, request: dict[str, Any],
+    token: str | None, request: dict[str, Any], *, limit: int,
 ) -> dict[str, Any]:
     req = dict(request)
     if req.get("op") not in BRIDGE_OPS:
@@ -186,7 +246,7 @@ async def _qualified_request(
         hello["token"] = token
     writer.write((json.dumps(hello) + "\n").encode())
     await writer.drain()
-    line = await reader.readline()
+    line = await _read_frame(reader, limit, "capability response")
     try:
         ping_reply = json.loads(line) if line else None
         capable = supports_context(ping_reply)
@@ -219,7 +279,7 @@ async def call_via_socket(socket_path: str | Path, bridge: str, tool: str,
     )
     from .incoming import validate_call_reply
 
-    validated = cast("dict[str, Any]", validate_call_reply(resp))  # type: ignore[no-untyped-call]
+    validated = validate_call_reply(resp)
     if validated["ok"] is False and validated.get("shared_execution") is False:
         from .execution_context import SharingUnavailable
 
@@ -262,31 +322,29 @@ async def open_attached_session(
 
     admission = await asyncio.to_thread(incoming.ensure_current, socket_path)
     fields = await asyncio.to_thread(execution_context.request_fields, socket_path, str(bridge))
-    reader, writer, token = await _connect(socket_path)
+    limit = ipc_frame_limit()
+    reader, writer, token = await _connect(socket_path, limit=limit)
     req: dict[str, Any] = {"op": "attach", "bridge": str(bridge)}
     req.update(fields)
     if admission is not None:
         req.update(generation=admission.generation, runtime_root=admission.root)
     try:
-        req = await _qualified_request(reader, writer, token, req)
+        req = await _qualified_request(reader, writer, token, req, limit=limit)
+        if token is not None:
+            req["token"] = token
+        writer.write((json.dumps(req) + "\n").encode())
+        await writer.drain()
+        line = await _read_frame(reader, limit, "attach ack")
+        if not line:
+            raise OSError("serve closed before attach ack")
+        try:
+            ack = json.loads(line)
+        except (ValueError, TypeError) as exc:
+            raise OSError(f"bad attach ack: {exc}") from exc
+        if not (isinstance(ack, dict) and ack.get("ok") and ack.get("attached")):
+            reason = ack.get("error") if isinstance(ack, dict) else ack
+            raise OSError(f"attach refused: {reason}")
     except BaseException:
         await aclose_writer(writer)
         raise
-    if token is not None:
-        req["token"] = token
-    writer.write((json.dumps(req) + "\n").encode())
-    await writer.drain()
-    line = await reader.readline()
-    if not line:
-        await aclose_writer(writer)
-        raise OSError("serve closed before attach ack")
-    try:
-        ack = json.loads(line)
-    except (ValueError, TypeError) as exc:
-        await aclose_writer(writer)
-        raise OSError(f"bad attach ack: {exc}") from exc
-    if not (isinstance(ack, dict) and ack.get("ok") and ack.get("attached")):
-        await aclose_writer(writer)
-        reason = ack.get("error") if isinstance(ack, dict) else ack
-        raise OSError(f"attach refused: {reason}")
     return reader, writer
