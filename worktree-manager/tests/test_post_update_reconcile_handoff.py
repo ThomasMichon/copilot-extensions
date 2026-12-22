@@ -227,7 +227,10 @@ def test_run_update_steps_preserves_updated_slot_shims_after_partial_child_execu
 def test_run_update_steps_runs_in_process_reconcile_when_manager_already_current(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _wire_update_steps(monkeypatch, tmp_path, action="already-current")
+    _wire_update_steps(
+        monkeypatch, tmp_path, action="already-current",
+        new_version="0.20.37-dev1", previous_version="0.20.37-dev1",
+    )
     in_process_shims: list[Path] = []
     monkeypatch.setattr(
         footprint_migration_shims, "install",
@@ -235,7 +238,7 @@ def test_run_update_steps_runs_in_process_reconcile_when_manager_already_current
     )
 
     def fail_subprocess(*_a: Any, **_k: Any) -> Any:
-        raise AssertionError("subprocess handoff must not run when Manager did not update")
+        raise AssertionError("subprocess handoff must not run when running slot already matches selected slot")
 
     monkeypatch.setattr(subprocess, "run", fail_subprocess)
     run = _FakeRun()
@@ -244,6 +247,42 @@ def test_run_update_steps_runs_in_process_reconcile_when_manager_already_current
     )
     assert rc == 0
     assert len(in_process_shims) == 1
+
+
+def test_run_update_steps_delegates_already_current_when_running_slot_is_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A queued update submitted under slot A running after another request
+    already activated slot B sees already-current, and must still delegate
+    post-update reconciliation to B rather than running A's stale shim templates."""
+    root = _wire_update_steps(
+        monkeypatch, tmp_path, action="already-current",
+        new_version="0.20.37-dev1", previous_version="0.20.35-dev1",
+    )
+    in_process_shims: list[Path] = []
+    monkeypatch.setattr(
+        footprint_migration_shims, "install",
+        lambda home: in_process_shims.append(home),
+    )
+    seen: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(list(argv))
+        return subprocess.CompletedProcess(
+            argv, 0,
+            json.dumps({"action": "post-update-reconcile", "ok": True, "messages": []}),
+            "",
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    run = _FakeRun()
+    rc = update_orchestration.run_update_steps(
+        [], run, version="0.20.35-dev1",  # type: ignore[arg-type]
+    )
+    assert rc == 0
+    assert in_process_shims == []
+    assert len(seen) == 1
+    assert str(root / "versions" / "0.20.37-dev1" / ".runtime-bootstrap" / "runtime_launcher.py") in seen[0]
 
 
 def test_run_update_steps_skips_reconcile_and_handoff_when_context_bound(

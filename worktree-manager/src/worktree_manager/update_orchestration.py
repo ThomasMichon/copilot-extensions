@@ -544,7 +544,7 @@ def run_update_steps(
             return 1
     if rc == 0 and not _is_context_bound(environment):
         handoff_outcome: _PostUpdateHandoffOutcome = "unsupported"
-        if su.action == "updated" and not fresh_manager and not reexecuted:
+        if su.action in {"updated", "already-current"} and not fresh_manager and not reexecuted:
             from . import runtime_identity
 
             running_slot = runtime_identity.running_slot()
