@@ -148,12 +148,13 @@ def _prepare_project_adoption_evidence(
     )
     if probe.returncode == 0:
         return
+    legacy = _strict_legacy_alias(adoption)
+    if legacy is not None:
+        _write_adoption_evidence(legacy, evidence, advisory_supported=False)
+        return
     adoption.verify()
     entries = tuple(sorted(adoption.registry.glob("*.json")))
     registrations = tuple(path.name for path in entries)
-    if adoption.advisory_cards == "legacy-alias" and registrations == adoption.registrations and len(registrations) == 1:
-        _write_adoption_evidence(replace(adoption, advisory_cards=""), evidence, advisory_supported=False)
-        return
     if adoption.advisory_cards == "canonical" and entries == (adoption.registry / "worktree-manager.json",):
         card = entries[0]
         body = _read(card)
@@ -180,6 +181,51 @@ def _prepare_project_adoption_evidence(
                     _write_adoption_evidence(strict, evidence, advisory_supported=False)
                     return
     raise RecoveryRefused("Selected Manager reader cannot verify advisory registration evidence")
+
+
+def _strict_legacy_alias(adoption: Adoption) -> Adoption | None:
+    if adoption.advisory_cards != "legacy-alias" or len(adoption.registrations) != 1:
+        return None
+    alias = adoption.registry / adoption.registrations[0]
+    if not any(path == alias and digest is not None for path, digest in adoption.evidence):
+        return None
+    strict = replace(adoption, advisory_cards="")
+    if tuple(path.name for path in sorted(strict.registry.glob("*.json"))) != strict.registrations:
+        return None
+    strict.verify()
+    return strict
+
+
+def _negotiate_source_recovery(
+    adoption: Adoption, entry: Path, snapshot: Path, python: str, env: dict[str, str],
+) -> Adoption:
+    def supports(advisory: bool) -> bool:
+        options = ("--advisory-evidence",) if advisory else ()
+        protocol = _run([
+            python, "-I", "-S", "-B", "-X", "utf8", str(entry), "--describe-recovery", *options,
+        ], cwd=snapshot, env=env, timeout=30)
+        try:
+            descriptor = json.loads(protocol.stdout)
+        except ValueError:
+            return False
+        expected = {
+            "schema": "copilot-extensions.manager-recovery-entry",
+            "version": 1, "provider": "worktree-manager",
+        }
+        if advisory:
+            expected["advisory_evidence"] = 1
+        return bool(
+            not protocol.returncode and isinstance(descriptor, dict)
+            and all(type(descriptor.get(key)) is type(value) for key, value in expected.items())
+            and descriptor == expected
+        )
+
+    if supports(bool(adoption.advisory_cards)):
+        return adoption
+    legacy = _strict_legacy_alias(adoption)
+    if legacy is not None and supports(False):
+        return legacy
+    raise RecoveryRefused("Selected Manager source has an incompatible recovery protocol")
 
 
 def _write_adoption_evidence(
@@ -789,31 +835,10 @@ def _repair(adoption: Adoption, env: dict[str, str]) -> RecoveryResult:
         ):
             raise RecoveryRefused("Selected Manager source does not satisfy its registered package/version contract")
         python = getattr(sys, "_base_executable", sys.executable)
-        advisory = ("--advisory-evidence",) if adoption.advisory_cards else ()
-        protocol = _run([
-            str(python), "-I", "-S", "-B", "-X", "utf8", str(entry), "--describe-recovery",
-            *advisory,
-        ], cwd=snapshot, env=env, timeout=30)
-        try:
-            descriptor = json.loads(protocol.stdout)
-        except ValueError as error:
-            raise RecoveryRefused("Selected Manager source has no canonical recovery protocol") from error
-        expected_protocol = {
-            "schema": "copilot-extensions.manager-recovery-entry", "version": 1,
-            "provider": "worktree-manager",
-        }
-        if advisory:
-            expected_protocol["advisory_evidence"] = 1
-        if (
-            protocol.returncode or not isinstance(descriptor, dict)
-            or type(descriptor.get("version")) is not int
-            or advisory and type(descriptor.get("advisory_evidence")) is not int
-            or descriptor != expected_protocol
-        ):
-            raise RecoveryRefused("Selected Manager source has an incompatible recovery protocol")
+        adoption = _negotiate_source_recovery(adoption, entry, snapshot, str(python), env)
         adoption.verify()
         evidence = snapshot / "adoption.json"
-        _write_adoption_evidence(adoption, evidence, advisory_supported=bool(advisory))
+        _write_adoption_evidence(adoption, evidence, advisory_supported=bool(adoption.advisory_cards))
         result = _run([
             str(python), "-I", "-S", "-B", "-X", "utf8", str(entry),
             "--root", str(adoption.root), "--payload", str(payload),

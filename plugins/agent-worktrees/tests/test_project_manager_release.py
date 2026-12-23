@@ -165,6 +165,52 @@ def test_retained_reader_advisory_evidence_preserves_the_registry_binding(
         assert observed["evidence"] == [[str(bound), hashlib.sha256(bound.read_bytes()).hexdigest()]]
 
 
+@pytest.mark.parametrize("changed", [None, "extra", "modified", "unbound"])
+def test_pinned_v1_source_requires_the_one_unchanged_legacy_alias(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str | None,
+) -> None:
+    registry = tmp_path / "providers"
+    registry.mkdir()
+    alias = registry / "registered-manager.json"
+    alias.write_bytes(b"fixture source evidence")
+    adoption = manager_recovery.Adoption(
+        tmp_path, (str(tmp_path / "worktree-manager"),),
+        () if changed == "unbound" else ((alias, hashlib.sha256(alias.read_bytes()).hexdigest()),),
+        registry, (alias.name,), (0, 1, 0, 21), advisory_cards="legacy-alias",
+    )
+    probes: list[bool] = []
+
+    def run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert "--describe-recovery" in argv
+        advisory = "--advisory-evidence" in argv
+        probes.append(advisory)
+        if advisory:
+            if changed == "modified":
+                alias.write_bytes(b"changed")
+            elif changed == "extra":
+                (registry / "worktree-manager.json").touch()
+            return subprocess.CompletedProcess(argv, 2, "", "unsupported option")
+        return subprocess.CompletedProcess(argv, 0, json.dumps({
+            "schema": "copilot-extensions.manager-recovery-entry",
+            "version": 1, "provider": "worktree-manager",
+        }), "")
+
+    monkeypatch.setattr(manager_recovery, "_run", run)
+    arguments: tuple[manager_recovery.Adoption, Path, Path, str, dict[str, str]] = (
+        adoption, tmp_path / "runtime_install.py", tmp_path, "python", {},
+    )
+    if changed:
+        with pytest.raises(manager_recovery.RecoveryRefused):
+            manager_recovery._negotiate_source_recovery(*arguments)
+        assert probes == [True]
+    else:
+        strict = manager_recovery._negotiate_source_recovery(*arguments)
+        assert probes == [True, False] and not strict.advisory_cards
+        evidence = tmp_path / "adoption.json"
+        manager_recovery._write_adoption_evidence(strict, evidence, advisory_supported=False)
+        assert json.loads(evidence.read_bytes())["version"] == 1
+
+
 @pytest.mark.parametrize("valid", [True, False], ids=["published-release", "invalid-release"])
 def test_project_update_admits_release_before_manager_handoff(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, valid: bool,

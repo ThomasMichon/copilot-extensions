@@ -41,6 +41,26 @@ def admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Admission:
     return api, home, commands, repo / "worktree-manager"
 
 
+def test_unreadable_historical_declaration_does_not_veto_current_renderer(
+    admission: _Admission, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api, home, _, _ = admission
+    root = home / "manager"
+    slot = root / "versions" / "1.0.0"
+    slot.mkdir(parents=True)
+    declaration = slot / "application.json"
+    declaration.write_text("{}", encoding="utf-8")
+    read = Path.read_bytes
+
+    def read_bytes(path: Path) -> bytes:
+        if path == declaration:
+            raise PermissionError("test historical declaration denied")
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    assert api["_application_launcher_bytes"](root, slot) == api["_application_launcher_bytes"](root, None)
+
+
 def test_unregistered_canonical_launcher_is_admitted_without_writes(
     admission: _Admission, canonical_launcher: tuple[str, bytes],
 ) -> None:

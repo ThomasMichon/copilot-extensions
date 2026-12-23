@@ -70,12 +70,13 @@ def test_publication_and_transactional_callback_need_no_task_adoption(
 
     def publish(
         root: Path, version: str, *, expected: Any,
-        before_publish: Callable[[], Any], forward_only: Callable[[], bool],
+        before_publish: Callable[[], Any], forward_only: Callable[[], bool], after_publish: Callable[[], None],
     ) -> None:
         assert events == ["validate"]
         events.append("publication-lease")
         before_publish()
         assert forward_only() is True
+        after_publish()
 
     def callback(slot: Path) -> None:
         assert events == [

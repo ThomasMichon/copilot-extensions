@@ -614,6 +614,7 @@ def _slot_package_version(slot: Path) -> str | None:
 
 def _deploy_binstubs(
     *, application_slot: Path | None = None, _published: dict[Path, Any] | None = None,
+    _retain: Callable[[Path], None] | None = None,
 ) -> list[Path]:
     lb = local_bin()
     lb.mkdir(parents=True, exist_ok=True)
@@ -634,17 +635,21 @@ def _deploy_binstubs(
             publication = _runtime_installer().runtime._runtime_component("versioned_runtime_publication")
             temporary = p.with_name(f".{p.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
             try:
-                with temporary.open("xb") as stream:
+                with os.fdopen(publication._created_file(temporary), "wb") as stream:
                     stream.write(body.encode("utf-8"))
                     stream.flush()
                     os.fsync(stream.fileno())
                 if os.name != "nt":
                     temporary.chmod(0o755)
                 created = publication.state_path(temporary)
+                if _retain is not None:
+                    _retain(p)
                 replace = publication.replace_selector if application_slot is None else _replace_with_retry
-                replace(temporary, p)
-                if _published is not None:
-                    _published[p] = created
+                try:
+                    replace(temporary, p)
+                finally:
+                    if _published is not None and not temporary.exists():
+                        _published[p] = created
                 if created is None or publication.state_path(p) != created:
                     raise RuntimeError(f"Manager command changed during publication: {p}")
             finally:
@@ -712,7 +717,7 @@ def _acquire_install_cutover_lease(root: Path) -> tuple[Any, ModuleType]:
 
 
 from .self_install_recovery import reap_stranded_cutover_passive as _reap_stranded_cutover_passive  # noqa: F401 -- compatibility test seam
-from .self_install_recovery import recover_frontdoors
+from .self_install_recovery import FrontdoorTransaction, settle_frontdoors
 
 
 # ── legacy artifact recognition + cleanup ────────────────────────────────
@@ -898,26 +903,17 @@ def _complete_slot(
 ) -> SelfInstallResult:
     stubs: list[Path] = []
     application_slot = slot if (slot / "application.json").is_file() else None
-    baseline: dict[Path, Any] = {}
-    contents: dict[Path, bytes | None] = {}
-    published: dict[Path, Any] = {}
-    started, leased = False, False
+    installer = _runtime_installer()
+    publication = installer.runtime._runtime_component("versioned_runtime_publication")
+    frontdoors = FrontdoorTransaction(publication)
+    started = leased = selected = False
     interrupted: BaseException | None = None
 
     def publish_frontdoors() -> None:
         nonlocal stubs, started, leased, interrupted
-        publication = installer.runtime._runtime_component("versioned_runtime_publication")
-        targets = list(_expected_frontdoor_contents(application_slot))
         if not leased:
-            publication_custody.enter_context(publication.target_leases(root, targets))
+            publication_custody.enter_context(publication.target_leases(root, list(_expected_frontdoor_contents(application_slot))))
             leased = True
-        if application_slot is not None and not baseline:
-            for path in targets:
-                baseline[path] = publication.state_path(path)
-                contents[path] = (
-                    publication.CopyPublication._bytes(path, baseline[path])
-                    if baseline[path] is not None else None
-                )
         if not started:
             if before_publish is not None:
                 before_publish()
@@ -927,30 +923,35 @@ def _complete_slot(
                 except installer.ActivationStarted as committed:
                     interrupted = committed.interruption
                 started = True
-        stubs = _deploy_binstubs(application_slot=application_slot, _published=published)
-    installer = _runtime_installer()
+        stubs = _deploy_binstubs(
+            application_slot=application_slot, _published=frontdoors.created, _retain=frontdoors.retain,
+        )
+
+    def mark_selected() -> None:
+        nonlocal selected
+        if after_activate is not None and not transactional_activation:
+            after_activate(slot)
+        selected = True
+
+    def finish_publication() -> None:
+        if stubs:
+            ownership = importlib.import_module("runtime_uninstall")
+            ownership.record_frontdoor_publication(root, slot.name, {p: frontdoors.created[p] for p in stubs})
+        _reconcile_control_plane_provider_manifest(payload, root)
+
     if before_publish is not None:
         before_publish()
-    try:
-        with ExitStack() as publication_custody:
-            installer.activate(
+    with ExitStack() as publication_custody:
+        settle_frontdoors(
+            frontdoors, lambda: installer.activate(
                 root, slot.name, expected=previous, before_publish=publish_frontdoors,
-                forward_only=lambda: started,
-            )
-            if interrupted is not None:
-                raise interrupted
-            if after_activate is not None and not transactional_activation:
-                after_activate(slot)
-            started = True
-            if stubs:
-                ownership = importlib.import_module("runtime_uninstall")
-                ownership.record_frontdoor_publication(root, slot.name, {path: published[path] for path in stubs})
-            _reconcile_control_plane_provider_manifest(payload, root)
-    except BaseException:
-        if application_slot is not None and published and not started:
-            publication = installer.runtime._runtime_component("versioned_runtime_publication")
-            recover_frontdoors(publication, root, baseline, contents, published, _replace_with_retry)
-        raise
+                after_publish=mark_selected, forward_only=lambda: started,
+            ),
+            finish_publication, selected=lambda: selected, started=lambda: started,
+            after_activation=after_activate if not transactional_activation else None, slot=slot,
+        )
+    if interrupted is not None:
+        raise interrupted
     return SelfInstallResult(
         version=version, action="already-current"
         if was_current and reused and previous == slot.name else "installed",

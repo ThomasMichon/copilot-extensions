@@ -615,6 +615,73 @@ def test_owned_frontdoors_do_not_require_discovery(
     assert (card.read_bytes() if card.exists() else None) == card_bytes
 
 
+def test_uncommitted_publication_restores_the_original_shared_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = tmp_path / "manager"
+    slot = fixture_slot(root)
+    before = tree_bytes(tmp_path)
+
+    def refuse(_root: Path, _generation: str, **options: Any) -> None:
+        options["before_publish"]()
+        raise RuntimeError("selector publication refused")
+
+    monkeypatch.setattr(si._runtime_installer(), "activate", refuse)
+    with pytest.raises(RuntimeError, match="selector publication refused"):
+        si._complete_slot(slot, slot / "payload", slot.name, root,
+                          previous=slot.name, was_current=True, reused=True)
+    assert tree_bytes(tmp_path) == before
+    assert removal.uninstall(root, apply=True, as_json=True) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "removed"
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_committed_activation_interruption_still_records_ownership(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], deferred: bool,
+) -> None:
+    root = tmp_path / "manager"
+    slot = fixture_slot(root)
+    installer = si._runtime_installer()
+    activate = installer.activate
+
+    def interrupt(_root: Path, _generation: str, **options: Any) -> None:
+        activate(_root, _generation, **options)
+        if deferred:
+            raise KeyboardInterrupt
+
+    def startup(_slot: Path) -> None:
+        if not deferred:
+            raise installer.ActivationStarted(KeyboardInterrupt(), {})
+
+    monkeypatch.setattr(installer, "activate", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        si._complete_slot(slot, slot / "payload", slot.name, root, previous=slot.name,
+                          was_current=True, reused=True, after_activate=startup, transactional_activation=True)
+    assert removal.uninstall(root, apply=True, as_json=True) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "removed"
+
+
+def test_proof_write_failure_does_not_report_committed_install_as_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    root = tmp_path / "manager"
+    slot = fixture_slot(root)
+    card = si._control_plane_provider_manifest_path(root=root)
+    card.unlink()
+
+    def deny(*args: object) -> None:
+        raise PermissionError("test proof storage denied")
+
+    monkeypatch.setattr(removal, "_store_frontdoor_proof", deny)
+    result = si._complete_slot(slot, slot / "payload", slot.name, root,
+                               previous=slot.name, was_current=True, reused=True)
+    assert result.action == "already-current" and card.is_file()
+    assert "could not record launcher ownership for uninstall" in caplog.text
+    assert removal.uninstall(root, apply=True, as_json=True) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "refused"
+
+
 def test_legacy_inventory_without_shared_frontdoors_preserves_registration(
     tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:

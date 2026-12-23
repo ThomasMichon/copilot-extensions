@@ -7,6 +7,7 @@ import argparse
 import importlib
 import importlib.util
 import json
+import logging
 import os
 import re
 import stat
@@ -331,8 +332,6 @@ def _validate_inventory(slot: Path) -> dict[str, Any]:
 def record_frontdoor_publication(root: Path, generation: str, created: dict[Path, Any]) -> None:
     """Persist the created shared commands while their publication leases are held."""
     publication = runtime._runtime_component("versioned_runtime_publication")
-    path = root / FRONTDOOR_PROOF
-    before = publication.state_path(path, private=True, max_bytes=FRONTDOOR_LIMIT)
     if any(publication.state_path(command) != state for command, state in created.items()):
         raise ValueError("Manager frontdoor changed before ownership was recorded")
     record = {
@@ -340,6 +339,16 @@ def record_frontdoor_publication(root: Path, generation: str, created: dict[Path
         "generation": generation, "frontdoors": {command.name: asdict(state)
                                                   for command, state in created.items()},
     }
+    try:
+        _store_frontdoor_proof(root / FRONTDOOR_PROOF, publication, record)
+    except (OSError, ValueError) as error:
+        logging.getLogger(__name__).warning(
+            "Manager activated; could not record launcher ownership for uninstall: %s", error,
+        )
+
+
+def _store_frontdoor_proof(path: Path, publication: ModuleType, record: dict[str, Any]) -> None:
+    before = publication.state_path(path, private=True, max_bytes=FRONTDOOR_LIMIT)
     fd, temporary = publication._temporary_file(path.parent, ".manager-frontdoors-")
     stage = Path(temporary)
     try:

@@ -384,7 +384,9 @@ def _parse_control_plane_provider_manifest(
         declared_root = Path(provider_root)
         if declared_root.is_absolute():
             roots.append(declared_root)
-        operands = tuple(part for part in (*command[1:], *resident_command[1:]) if (
+        fixed = (part.split("=", 1)[1] if part.startswith("--") and "=" in part else part
+                 for part in (*command[1:], *resident_command[1:]))
+        operands = tuple(part for part in fixed if (
             Path(part).is_absolute() or not part.startswith("-") and ("/" in part or "\\" in part)
         ))
         if any(

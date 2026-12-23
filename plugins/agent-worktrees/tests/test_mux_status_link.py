@@ -6,6 +6,7 @@ import json
 import os
 import sys
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ def isolated_start_attempts(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> 
     monkeypatch.setenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDERS_DIR", str(tmp_path / "providers"))
     monkeypatch.delenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", raising=False)
     monkeypatch.setattr(mux_status_link, "_startup_after", {}, raising=False)
+    monkeypatch.setattr(mux_status_link, "_serving_selection", None)
     monkeypatch.setattr(mux_status_link, "_invoke_manager_ensure",
                         lambda *args: pytest.fail("test must stub any Manager lifecycle command"),
                         raising=False)
@@ -201,6 +203,49 @@ def test_status_and_discovery_share_the_legacy_root_conflict_in_one_scan(
     with mux_status_link.manager_mux_scan():
         assert mux_status_link._mux_selection()[2] == ""
     assert calls == [default, registered]
+
+
+@pytest.mark.parametrize("event", ["expiry", "registry-edit", "startup"])
+def test_serving_application_memo_rechecks_changes_and_never_admits_startup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, event: str,
+) -> None:
+    root, _ = _selected_provider(monkeypatch, tmp_path)
+    card = tmp_path / "providers" / "worktree-manager.json"
+    original = control_plane_providers._parse_control_plane_provider_manifest(
+        json.loads(card.read_bytes()), source_path=str(card), selected_root=root,
+    )
+    manifest = replace(original, layout_bound=True)
+    calls: list[Path] = []
+    now = [100.0]
+    monkeypatch.setattr(control_plane_providers, "_manager_application_root", lambda: root)
+    monkeypatch.setattr(mux_status_link, "_now", lambda: now[0])
+
+    def select(path: Path) -> tuple[_Manifest | None, str]:
+        calls.append(path)
+        if event == "startup" and len(calls) > 1:
+            return replace(manifest, binding_unavailable=True), ""
+        return manifest, ""
+
+    monkeypatch.setattr(mux_status_link, "_selected_manager", select)
+    for _ in range(2):
+        with mux_status_link.manager_mux_scan():
+            assert mux_status_link._mux_selection() == (root, manifest, "")
+    assert calls == [root]
+    if event == "expiry":
+        now[0] += mux_status_link._SERVING_SELECTION_TTL
+    elif event == "registry-edit":
+        card.write_bytes(card.read_bytes() + b"\n")
+    else:
+        monkeypatch.setattr(mux_status_link, "_endpoint_available", lambda _root: False)
+        with mux_status_link.manager_mux_scan():
+            assert mux_status_link.push_discovery_via_daemon(_connected_payload(tmp_path)) == {
+                "applied": False, "reason": "selected-manager-binding-changed",
+            }
+        assert calls == [root, root]
+        return
+    with mux_status_link.manager_mux_scan():
+        assert mux_status_link._mux_selection() == (root, manifest, "")
+    assert calls == [root, root]
 
 
 def test_discovery_distinguishes_optional_absence_from_unavailable_manager(

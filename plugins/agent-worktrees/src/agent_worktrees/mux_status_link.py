@@ -10,6 +10,8 @@ client seam; it deliberately does not import ``worktree_manager`` in-process.
 from __future__ import annotations
 
 import json
+import os
+import stat
 import subprocess
 import sys
 import threading
@@ -39,6 +41,8 @@ _startup_lock = threading.Lock()
 _now = time.monotonic
 _ManagerSelection = tuple[Path, control_plane_providers._ControlPlaneProviderManifest | None, str]
 _scan_selection: ContextVar[list[_ManagerSelection] | None] = ContextVar("mux_manager_scan_selection", default=None)
+_serving_selection: tuple[float, tuple[object, ...], _ManagerSelection] | None = None
+_SERVING_SELECTION_TTL = 15.0
 
 
 class _WorktreeIdResolver(Protocol):
@@ -90,13 +94,51 @@ def manager_mux_scan() -> Iterator[None]:
         _scan_selection.reset(token)
 
 
+def _selection_stamp(root: Path) -> tuple[object, ...] | None:
+    directory = control_plane_providers._machine_control_plane_providers_dir()
+    layout = control_plane_providers._manager_layout_root()
+    launcher = control_plane_providers._application_binstub_path()
+    entries: list[object] = [
+        root, layout, directory, os.environ.get("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER"),
+    ]
+    try:
+        for path in (directory, root / "current-version", layout / "current-version", launcher,
+                     *sorted(directory.glob("*.json"))):
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                entries.append((path, None))
+                continue
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                return None
+            entries.append((path, info.st_dev, info.st_ino, info.st_mode, info.st_size,
+                            info.st_mtime_ns, info.st_ctime_ns))
+    except OSError:
+        return None
+    return tuple(entries)
+
+
 def _mux_selection() -> _ManagerSelection:
+    global _serving_selection
     cached = _scan_selection.get()
     if cached:
         return cached[0]
     root = _default_root()
-    manifest, diagnostic = _selected_manager(root)
-    result = (root, manifest, diagnostic)
+    stamp = (_selection_stamp(root)
+             if cached is not None and control_plane_providers._application_layout_selected() else None)
+    recent = _serving_selection
+    now = _now()
+    if stamp is not None and recent is not None and now < recent[0] and stamp == recent[1]:
+        result = recent[2]
+    else:
+        manifest, diagnostic = _selected_manager(root)
+        result = (root, manifest, diagnostic)
+        if stamp is not None:
+            _serving_selection = (
+                (now + _SERVING_SELECTION_TTL, stamp, result)
+                if manifest is not None and manifest.layout_bound and not manifest.binding_unavailable and not diagnostic
+                else None
+            )
     if cached is not None:
         cached.append(result)
     return result
@@ -227,6 +269,10 @@ def push_discovery_via_daemon(payload: dict[str, Any]) -> dict[str, Any] | None:
             and payload["mux_session"] == "wt-" + payload["worktree_id"].replace(".", "_")
         ):
             return {"applied": False, "reason": "no-attributable-connected-demand"}
+        if manifest.layout_bound:
+            live, diagnostic = _selected_manager(root)
+            if diagnostic or live != manifest or _default_root() != root:
+                return {"applied": False, "reason": diagnostic or "selected-manager-binding-changed"}
         startup = _ensure_selected_manager(manifest, root)
         if not startup["applied"]:
             return startup

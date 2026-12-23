@@ -280,7 +280,7 @@ def _historical_application_renderer(root: Path, slot: Path) -> bytes | None:
     _ordinary_within(declaration, root)
     try:
         record = json.loads(declaration.read_bytes())
-    except (FileNotFoundError, ValueError, RecursionError):
+    except (OSError, ValueError, RecursionError):
         return None
     if (
         not isinstance(record, dict) or record.get("name") != "worktree-manager"
