@@ -15,7 +15,7 @@ from zdd import breadcrumb, routing
 
 from . import rendezvous
 from .config import CoordinatorStarting
-from .install_paths import legacy_install_dir
+from .install_paths import install_dir, legacy_install_dir
 from .source_start import _path_name, _route_owner_state
 
 
@@ -110,7 +110,7 @@ def selected_url(root: Path, run: Path, *, recover_empty: bool = False) -> str |
         if root.is_relative_to(legacy_root) or run.is_relative_to(legacy_root):
             raise OwnerUnresolved("application discovery directories point into the legacy installation")
         legacy = legacy_root if (
-            root == machine_app and run == root / "run" and not os.environ.get("COPILOT_EXTENSIONS_CONTEXT")
+            _path_name(install_dir().resolve()) == machine_app and not os.environ.get("COPILOT_EXTENSIONS_CONTEXT")
         ) else None
         table = routing.read_table(root, strict=True)
         raw = (table or {}).get("active")

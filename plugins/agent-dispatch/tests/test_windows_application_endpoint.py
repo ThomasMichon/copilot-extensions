@@ -66,6 +66,7 @@ def test_split_receipts_leave_live_legacy_owner_untouched(
                 with pytest.raises(OwnerUnresolved, match="legacy coordinator"):
                     probe()
             monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", "\\\\?\\" + str(app))
+            monkeypatch.setenv(config.RUN_DIR_ENV, str(app / "alternate-run"))
             with pytest.raises(OwnerUnresolved, match="legacy coordinator"):
                 cli._lazy_start_coordinator()
             for args in (["print-endpoint"], ["--local", "health"], ["--local", "deploy", "--json"]):
@@ -110,6 +111,7 @@ def test_absent_application_route_does_not_invent_a_port(
     assert config.client_url() == "http://127.0.0.1:45678"
     (app.parent.parent / "install-footprint").write_text("new", encoding="ascii")
     assert not installation_policy.windows_policy(legacy)["start_coordinator"]
+    assert not installation_policy.windows_policy(Path("\\\\?\\" + str(legacy)))["start_coordinator"]
 
 
 def test_lazy_start_waits_for_selected_listener_then_health(

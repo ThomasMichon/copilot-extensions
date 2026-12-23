@@ -489,7 +489,7 @@ def primary_responsive(probe: Callable[[], bool]) -> bool:
 def _windows_application_discovery() -> bool:
     from .install_paths import uses_application_install_dir
 
-    return os.name == "nt" and uses_application_install_dir(install_dir()) and not (
+    return os.name == "nt" and uses_application_install_dir(install_dir().resolve()) and not (
         os.environ.get(ENDPOINT_ENV) or os.environ.get("AGENT_DISPATCH_PORT")
     )
 
