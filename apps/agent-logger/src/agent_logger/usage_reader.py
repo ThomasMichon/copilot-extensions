@@ -26,7 +26,12 @@ from agent_logger.session_codecs import (
 )
 from agent_logger.sessions import EVENTS_MEMBER, SessionRef, codec_for_archive
 from agent_logger.sync.publication_directory import publication_directory
-from agent_logger.usage_ledger import UsageEvidenceError
+from agent_logger.usage_ledger import (
+    MAX_BYTES as MAX_EVIDENCE_BYTES,
+    MAX_SHARDS as MAX_EVIDENCE_SHARDS,
+    UsageEvidenceError,
+    is_usage_evidence_member,
+)
 from agent_logger.usage_transcript import MAX_EVENTS, MAX_LINE_BYTES, MAX_TRANSCRIPT_BYTES
 
 
@@ -87,6 +92,113 @@ def read_session_member(
         raise
     except (OSError, ValueError, EOFError, tarfile.TarError, zipfile.BadZipFile, zlib.error) as exc:
         raise UsageEvidenceError(f"cannot read bounded session member: {exc}") from exc
+
+
+def read_session_evidence_members(ref: SessionRef) -> dict[str, bytes]:
+    """Read ``usage-evidence.json`` and its canonical shards in one archive pass.
+
+    Enforces ``MAX_EVIDENCE_BYTES`` per member before buffering so an oversized
+    shard cannot consume memory beyond the single-artifact ceiling.
+    """
+    if ref.kind != "archive":
+        raise UsageEvidenceError(f"unsupported archive reference kind: {ref.kind!r}")
+    from agent_logger.session_codecs import (
+        TarGzCodec,
+        _check_tar_trailer,
+        _copy_and_digest,
+        _open_bounded_tar,
+        _open_zip,
+        _validate_tar_entry,
+        _zip_members,
+    )
+
+    max_total = MAX_EVIDENCE_BYTES * (MAX_EVIDENCE_SHARDS + 1)
+    try:
+        codec = codec_for_archive(ref.path)
+        if isinstance(codec, TarGzCodec):
+            members: dict[str, bytes] = {}
+            names: set[str] = set()
+            total = 0
+            selected_total = 0
+            with _open_bounded_tar(ref.path) as tar:
+                for info in tar:
+                    name = _validate_tar_entry(info, names, total)
+                    if name is None:
+                        continue
+                    source = tar.extractfile(info)
+                    if source is None:
+                        raise UsageEvidenceError(f"missing session archive member: {info.name!r}")
+                    if is_usage_evidence_member(name):
+                        if info.size > MAX_EVIDENCE_BYTES:
+                            raise UsageEvidenceError("accounting artifact byte limit exceeded")
+                        selected_total += info.size
+                        if selected_total > max_total:
+                            raise UsageEvidenceError("session evidence exceeds aggregate byte budget")
+                        buf = io.BytesIO()
+                        with source:
+                            copied = _copy_and_digest(source, buf, info.size, digest=False)
+                        if copied.size != info.size:
+                            raise UsageEvidenceError(
+                                f"truncated session archive member: {info.name!r}"
+                            )
+                        members[name] = buf.getvalue()
+                        buf.close()
+                        total += copied.size
+                    else:
+                        with source:
+                            copied = _copy_and_digest(source, None, info.size, digest=False)
+                        if copied.size != info.size:
+                            raise UsageEvidenceError(
+                                f"truncated session archive member: {info.name!r}"
+                            )
+                        total += copied.size
+                _check_tar_trailer(tar)
+            return members
+
+        if codec.name == "zip":
+            members = {}
+            selected_total = 0
+            with _open_zip(ref.path) as zf:
+                zip_index = _zip_members(zf)
+                for name, zinfo in zip_index.items():
+                    if not is_usage_evidence_member(name):
+                        continue
+                    if zinfo.file_size > MAX_EVIDENCE_BYTES:
+                        raise UsageEvidenceError("accounting artifact byte limit exceeded")
+                    selected_total += zinfo.file_size
+                    if selected_total > max_total:
+                        raise UsageEvidenceError("session evidence exceeds aggregate byte budget")
+                    with zf.open(zinfo) as zsrc:
+                        data = zsrc.read(zinfo.file_size + 1)
+                    if len(data) != zinfo.file_size:
+                        raise UsageEvidenceError(f"truncated session archive member: {name!r}")
+                    members[name] = data
+            return members
+
+        members = codec.read_members_bounded(
+            ref.path,
+            is_usage_evidence_member,
+            max_bytes=max_total,
+        )
+    except UsageEvidenceError:
+        raise
+    except _ARCHIVE_ERRORS as exc:
+        raise UsageEvidenceError(f"cannot read bounded session evidence: {exc}") from exc
+    if not isinstance(members, dict):
+        raise UsageEvidenceError("codec violated its bounded member read contract")
+    total = 0
+    for name, data in members.items():
+        if (
+            not isinstance(name, str)
+            or not is_usage_evidence_member(name)
+            or not isinstance(data, bytes)
+            or len(data) > MAX_EVIDENCE_BYTES
+        ):
+            raise UsageEvidenceError("codec violated its bounded member read contract")
+        total += len(data)
+        if total > max_total:
+            raise UsageEvidenceError("session evidence exceeds aggregate byte budget")
+    return members
 
 
 def _invalid_constant(value: str) -> NoReturn:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import os
 import zipfile
 from collections import defaultdict
@@ -34,6 +35,12 @@ from agent_logger.session_codecs import (
     _validate_member_name,
     _validate_tar_entry,
     _zip_members,
+)
+from agent_logger.usage_ledger import (
+    SCHEMA as _USAGE_EVIDENCE_SCHEMA,
+    UsageEvidenceError,
+    load_sharded_evidence_manifest,
+    usage_evidence_shard_number,
 )
 
 MAX_META_SIDECAR_BYTES = 1 * 1024 * 1024  # 1 MiB for workspace.yaml / origin.json
@@ -189,14 +196,25 @@ def open_tar_member_bounded(
             source = tar.extractfile(info)
             if source is None:
                 raise ValueError(f"missing session archive member: {info.name!r}")
-            if capture_meta is not None and name in capture_meta:
+            should_capture = capture_meta is not None and (
+                name in capture_meta
+                or (
+                    "usage-evidence.json" in capture_meta
+                    and "/" not in name
+                    and usage_evidence_shard_number(name) is not None
+                )
+            )
+            if should_capture and capture_meta is not None:
                 mlimit = META_MEMBER_LIMITS.get(name, MAX_USAGE_EVIDENCE_BYTES)
                 if info.size > mlimit:
                     msg = (
                         f"session archive member {name!r} exceeds byte budget "
                         f"({info.size} > {mlimit})"
                     )
-                    if capture_errors is None or name != "usage-evidence.json":
+                    is_ue_member = name == "usage-evidence.json" or (
+                        "/" not in name and usage_evidence_shard_number(name) is not None
+                    )
+                    if capture_errors is None or not is_ue_member:
                         raise ValueError(msg)
                     capture_errors[name] = msg
                     with source:
@@ -362,6 +380,8 @@ def read_tar_metadata_single_pass(
     archive: Path,
     session_id: str,
     wanted: frozenset[str],
+    *,
+    member_limit: int | None = None,
 ) -> dict[str, bytes]:
     """Resolve wrapper layout and read bounded *wanted* metadata in ONE TAR scan."""
     wrap_candidate = f"{session_id}/"
@@ -392,7 +412,11 @@ def read_tar_metadata_single_pass(
             if source is None:
                 raise ValueError(f"missing session archive member: {info.name!r}")
             if target_map is not None and err_map is not None:
-                mlimit = META_MEMBER_LIMITS.get(logical, MAX_META_SIDECAR_BYTES)
+                mlimit = (
+                    member_limit
+                    if member_limit is not None
+                    else META_MEMBER_LIMITS.get(logical, MAX_META_SIDECAR_BYTES)
+                )
                 if info.size > mlimit:
                     err_map[logical] = (
                         f"session archive member {name!r} exceeds byte budget "
@@ -449,7 +473,14 @@ def stage_archive_selected(
     )
 
     def _want_logical(logical: str) -> bool:
-        return is_journal_segment_name(logical) or logical in active_meta
+        return (
+            is_journal_segment_name(logical)
+            or logical in active_meta
+            or (
+                "usage-evidence.json" in active_meta
+                and usage_evidence_shard_number(logical) is not None
+            )
+        )
 
     def _mapper(member: str) -> str | None:
         if wrapper_prefix is not None:
@@ -467,13 +498,20 @@ def stage_archive_selected(
                 return f"wrapped/{logical}"
         return None
 
+    def _limit_for_logical(logical: str) -> int | None:
+        if logical in META_MEMBER_LIMITS:
+            return META_MEMBER_LIMITS[logical]
+        if usage_evidence_shard_number(logical) is not None:
+            return MAX_USAGE_EVIDENCE_BYTES
+        return None
+
     def _member_limit(member: str) -> int | None:
         if "/" not in member:
-            return META_MEMBER_LIMITS.get(member)
+            return _limit_for_logical(member)
         if member.startswith(wrap_candidate):
             logical = member[len(wrap_candidate) :]
             if "/" not in logical:
-                return META_MEMBER_LIMITS.get(logical)
+                return _limit_for_logical(logical)
         return None
 
     oversized_raw: dict[str, str] = {}
@@ -622,3 +660,96 @@ def select_archive_refs_wrapper_aware(
                 pair_cache_dirty.append(True)
         refs.append(chosen)
     return refs
+
+
+def parse_usage_evidence_bytes(
+    raw: bytes | None,
+    *,
+    read_shard: Callable[[str, int], bytes | None] | None = None,
+    session_id: str | None = None,
+) -> list[dict[str, Any]]:
+    if not raw:
+        return []
+    try:
+        payload = json.loads(raw.lstrip(b"\xef\xbb\xbf"))
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+        return []
+    if not isinstance(payload, dict):
+        return []
+    if (
+        payload.get("schema") == _USAGE_EVIDENCE_SCHEMA
+        and type(payload.get("version")) is int
+        and payload.get("version") == 2
+    ):
+        if read_shard is None:
+            raise UsageEvidenceError("sharded usage evidence requires a shard reader")
+        records, _, _ = load_sharded_evidence_manifest(
+            payload,
+            read_shard,
+            expected_session_id=session_id,
+            case_insensitive_session_id=True,
+        )
+    else:
+        raw_records = payload.get("records")
+        if not isinstance(raw_records, list):
+            return []
+        records = raw_records
+    by_source: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for rec in records:
+        if isinstance(rec, dict) and isinstance(rec.get("source"), str):
+            by_source[rec["source"]].append(rec)
+    if by_source.get("session-store"):
+        return by_source["session-store"]
+    return by_source.get("transcript", [])
+
+
+def parse_usage_evidence_for_ref(
+    ref: sessions.SessionRef,
+    raw: bytes | None,
+    *,
+    read_adjacent: Callable[[str, int], bytes | None],
+    read_fallback: Callable[[str, int], bytes | None],
+) -> list[dict[str, Any]]:
+    """Parse v1 or sharded v2 usage evidence, batching TAR.GZ shards in one pass."""
+    if not raw:
+        return []
+    try:
+        payload = json.loads(raw.lstrip(b"\xef\xbb\xbf"))
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+        return []
+    if not (
+        isinstance(payload, dict)
+        and payload.get("schema") == _USAGE_EVIDENCE_SCHEMA
+        and type(payload.get("version")) is int
+        and payload.get("version") == 2
+    ):
+        return parse_usage_evidence_bytes(raw, session_id=ref.id)
+
+    shards_raw = payload.get("shards")
+    wanted = frozenset(
+        entry["name"]
+        for entry in (shards_raw if isinstance(shards_raw, list) else [])
+        if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+    )
+    reader = read_fallback
+    if ref.is_archive and wanted:
+        codec = sessions.codec_for_archive(ref.path)
+        if isinstance(codec, TarGzCodec):
+            cached = read_tar_metadata_single_pass(
+                ref.path,
+                ref.id,
+                wanted,
+                member_limit=MAX_USAGE_EVIDENCE_BYTES,
+            )
+
+            def _read_cached(name: str, limit: int) -> bytes | None:
+                sidecar = read_adjacent(name, limit)
+                if sidecar is not None:
+                    return sidecar
+                data = cached.get(name)
+                if data is not None and len(data) > limit:
+                    raise ValueError(f"{name} exceeds byte budget (> {limit})")
+                return data
+
+            reader = _read_cached
+    return parse_usage_evidence_bytes(raw, read_shard=reader, session_id=ref.id)

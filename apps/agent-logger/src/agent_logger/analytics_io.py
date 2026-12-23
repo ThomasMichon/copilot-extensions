@@ -7,7 +7,6 @@ import json
 import shutil
 import stat
 import tempfile
-from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -44,6 +43,12 @@ from agent_logger.session_codecs import (
     _zip_members,
 )
 from agent_logger.sync.provenance import is_link_or_reparse
+from agent_logger.usage_ledger import (
+    UsageEvidenceError,
+    is_usage_evidence_member,
+)
+
+_parse_usage_evidence_bytes = _aio.parse_usage_evidence_bytes
 
 _MAX_META_SIDECAR_BYTES = _aio.MAX_META_SIDECAR_BYTES
 _MAX_USAGE_EVIDENCE_BYTES = _aio.MAX_USAGE_EVIDENCE_BYTES
@@ -81,11 +86,13 @@ def _read_file_bounded(path: Path, max_bytes: int, label: str) -> bytes:
     return data
 
 
-def _adjacent_usage_evidence(ref: sessions.SessionRef) -> Path | None:
-    """Return regular non-link adjacent ``<id>.usage-evidence.json`` beside an archive."""
+def _adjacent_usage_evidence(
+    ref: sessions.SessionRef, member: str = "usage-evidence.json",
+) -> Path | None:
+    """Return regular non-link adjacent ``<id>.<member>`` beside an archive."""
     if not ref.is_archive or ref.store is None:
         return None
-    cand = ref.store / f"{ref.id}.usage-evidence.json"
+    cand = ref.store / f"{ref.id}.{member}"
     try:
         info = cand.lstat()
     except OSError:
@@ -109,27 +116,6 @@ def _parse_origin_bytes(raw: bytes | None, *, strict: bool = False) -> dict[str,
             raise ValueError("origin.json must be a JSON object")
         return {}
     return parsed
-
-
-def _parse_usage_evidence_bytes(raw: bytes | None) -> list[dict[str, Any]]:
-    if not raw:
-        return []
-    try:
-        payload = json.loads(raw)
-    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
-        return []
-    if not isinstance(payload, dict):
-        return []
-    records = payload.get("records")
-    if not isinstance(records, list):
-        return []
-    by_source: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for rec in records:
-        if isinstance(rec, dict) and isinstance(rec.get("source"), str):
-            by_source[rec["source"]].append(rec)
-    if by_source.get("session-store"):
-        return by_source["session-store"]
-    return by_source.get("transcript", [])
 
 
 def _read_sidecars_presence(
@@ -245,7 +231,7 @@ def read_member_compat(
         if max_bytes is not None
         else (
             _MAX_USAGE_EVIDENCE_BYTES
-            if member == "usage-evidence.json"
+            if is_usage_evidence_member(member)
             else _MAX_META_SIDECAR_BYTES
             if member in ("workspace.yaml", "origin.json")
             else None
@@ -253,12 +239,20 @@ def read_member_compat(
     )
     if ref.kind == "live":
         p = ref.path / member
+        try:
+            info = p.lstat()
+        except OSError:
+            return None
+        if is_usage_evidence_member(member) and (
+            is_link_or_reparse(p, info.st_mode) or not stat.S_ISREG(info.st_mode)
+        ):
+            raise UsageEvidenceError(f"unsafe usage evidence path: {member}")
         if not p.is_file():
             return None
         return _read_file_bounded(p, limit, member) if limit is not None else p.read_bytes()
     sidecar = (
-        _adjacent_usage_evidence(ref)
-        if member == "usage-evidence.json"
+        _adjacent_usage_evidence(ref, member)
+        if is_usage_evidence_member(member)
         else ref._sidecar(member)
     )
     if sidecar is not None and sidecar.is_file():
@@ -345,11 +339,36 @@ def read_workspace_and_origin_compat(
     return workspace, origin
 
 
+def _read_adjacent_shard(ref: sessions.SessionRef, name: str, limit: int) -> bytes | None:
+    shard_sidecar = _adjacent_usage_evidence(ref, name)
+    if shard_sidecar is None:
+        return None
+    return _read_file_bounded(shard_sidecar, limit, name)
+
+
+def _parse_usage_evidence_for_ref(
+    ref: sessions.SessionRef,
+    raw: bytes | None,
+    *,
+    wrapper_prefix: str | None = None,
+) -> list[dict[str, Any]]:
+    return _aio.parse_usage_evidence_for_ref(
+        ref,
+        raw,
+        read_adjacent=lambda name, limit: _read_adjacent_shard(ref, name, limit),
+        read_fallback=lambda name, limit: read_member_compat(
+            ref, name, wrapper_prefix=wrapper_prefix, max_bytes=limit
+        ),
+    )
+
+
 def read_usage_evidence_fallback(
     ref: sessions.SessionRef, *, wrapper_prefix: str | None = None
 ) -> list[dict[str, Any]]:
-    return _parse_usage_evidence_bytes(
-        read_member_compat(ref, "usage-evidence.json", wrapper_prefix=wrapper_prefix)
+    return _parse_usage_evidence_for_ref(
+        ref,
+        read_member_compat(ref, "usage-evidence.json", wrapper_prefix=wrapper_prefix),
+        wrapper_prefix=wrapper_prefix,
     )
 
 
@@ -488,7 +507,9 @@ def open_analytics_session(
                     return _parse_usage_evidence_bytes(
                         _read_file_bounded(
                             ue_sidecar, _MAX_USAGE_EVIDENCE_BYTES, "usage-evidence.json"
-                        )
+                        ),
+                        read_shard=lambda name, limit: _read_adjacent_shard(ref, name, limit),
+                        session_id=ref.id,
                     )
                 ue_raw = _zip_read_member_bounded(
                     zf,
@@ -496,7 +517,13 @@ def open_analytics_session(
                     f"{resolved_wrap}usage-evidence.json",
                     max_bytes=_MAX_USAGE_EVIDENCE_BYTES,
                 )
-                return _parse_usage_evidence_bytes(ue_raw)
+                return _parse_usage_evidence_bytes(
+                    ue_raw,
+                    read_shard=lambda name, limit: _zip_read_member_bounded(
+                        zf, members, f"{resolved_wrap}{name}", max_bytes=limit
+                    ),
+                    session_id=ref.id,
+                )
 
             yield PreparedAnalyticsSession(
                 workspace=workspace,
@@ -556,12 +583,26 @@ def open_analytics_session(
                 return _parse_usage_evidence_bytes(
                     _read_file_bounded(
                         ue_sidecar, _MAX_USAGE_EVIDENCE_BYTES, "usage-evidence.json"
-                    )
+                    ),
+                    read_shard=lambda name, limit: _read_adjacent_shard(ref, name, limit),
+                    session_id=ref.id,
                 )
             if "usage-evidence.json" in ue_errors:
                 raise ValueError(ue_errors["usage-evidence.json"])
             if meta_done and "usage-evidence.json" in meta_captured:
-                return _parse_usage_evidence_bytes(meta_captured["usage-evidence.json"])
+                def _read_captured_shard(name: str, limit: int) -> bytes | None:
+                    if name in ue_errors:
+                        raise ValueError(ue_errors[name])
+                    data = meta_captured.get(name)
+                    if data is not None and len(data) > limit:
+                        raise ValueError(f"{name} exceeds byte budget (> {limit})")
+                    return data
+
+                return _parse_usage_evidence_bytes(
+                    meta_captured["usage-evidence.json"],
+                    read_shard=_read_captured_shard,
+                    session_id=ref.id,
+                )
             return read_usage_evidence_fallback(ref, wrapper_prefix=prepared.wrapper_prefix)
 
         prepared = PreparedAnalyticsSession(
@@ -634,15 +675,27 @@ def open_analytics_session(
                 return _parse_usage_evidence_bytes(
                     _read_file_bounded(
                         ue_sidecar, _MAX_USAGE_EVIDENCE_BYTES, "usage-evidence.json"
-                    )
+                    ),
+                    read_shard=lambda name, limit: _read_adjacent_shard(ref, name, limit),
+                    session_id=ref.id,
                 )
             if ue_oversized_err is not None:
                 raise ValueError(ue_oversized_err)
             if ue_path is not None and ue_path.is_file():
+                def _read_staged_shard(name: str, limit: int) -> bytes | None:
+                    if name in oversized_meta:
+                        raise ValueError(oversized_meta[name])
+                    shard_path = staged.get(name)
+                    if shard_path is None or not shard_path.is_file():
+                        return None
+                    return _read_file_bounded(shard_path, limit, name)
+
                 return _parse_usage_evidence_bytes(
                     _read_file_bounded(
                         ue_path, _MAX_USAGE_EVIDENCE_BYTES, "usage-evidence.json"
-                    )
+                    ),
+                    read_shard=_read_staged_shard,
+                    session_id=ref.id,
                 )
             return []
 
@@ -810,14 +863,10 @@ def iter_events_lines(
                 meta_sink.update(capture_meta)
                 if meta_done_sink is not None:
                     meta_done_sink.append(True)
-            if (
-                capture_errs
-                and usage_evidence_error_sink is not None
-                and "usage-evidence.json" in capture_errs
-            ):
-                usage_evidence_error_sink["usage-evidence.json"] = capture_errs[
-                    "usage-evidence.json"
-                ]
+            if capture_errs and usage_evidence_error_sink is not None:
+                for err_name, err_msg in capture_errs.items():
+                    if is_usage_evidence_member(err_name):
+                        usage_evidence_error_sink[err_name] = err_msg
             return
 
     # Either canonical head is rotated OR canonical head is absent (possibly wrapped):
@@ -836,10 +885,10 @@ def iter_events_lines(
         for req_name in ("workspace.yaml", "origin.json"):
             if req_name in wanted_meta and req_name in oversized_meta:
                 raise ValueError(oversized_meta[req_name])
-        if usage_evidence_error_sink is not None and "usage-evidence.json" in oversized_meta:
-            usage_evidence_error_sink["usage-evidence.json"] = oversized_meta[
-                "usage-evidence.json"
-            ]
+        if usage_evidence_error_sink is not None:
+            for err_name, err_msg in oversized_meta.items():
+                if is_usage_evidence_member(err_name):
+                    usage_evidence_error_sink[err_name] = err_msg
         if meta_sink is not None:
             for mname in wanted_meta:
                 if mname == "usage-evidence.json" and mname in oversized_meta:
@@ -851,6 +900,15 @@ def iter_events_lines(
                     if mpath is not None and mpath.is_file()
                     else None
                 )
+            if "usage-evidence.json" in wanted_meta:
+                for mname, mpath in staged.items():
+                    if mname == "usage-evidence.json" or not is_usage_evidence_member(mname):
+                        continue
+                    if mname in oversized_meta or not mpath.is_file():
+                        continue
+                    meta_sink[mname] = _read_file_bounded(
+                        mpath, _MAX_USAGE_EVIDENCE_BYTES, mname
+                    )
             if meta_done_sink is not None:
                 meta_done_sink.append(True)
         if wrapper_prefix_sink is not None and not found_canonical:
