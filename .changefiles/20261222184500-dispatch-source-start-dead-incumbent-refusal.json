@@ -1,0 +1,9 @@
+{
+  "comment": "Source startup now refuses a routing table that names a dead coordinator of another version with an explicit owner-led-recovery message, instead of probing the dead endpoint until the request times out.",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}
