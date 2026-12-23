@@ -173,6 +173,18 @@ def test_healthy_application_does_not_acquire_or_repair(
     assert not (application.root / ".installer-inputs").exists()
 
 
+def test_unhealthy_application_is_not_repaired_with_a_raw_legacy_payload(
+    application: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(recovery, "_healthy", lambda *_args: False)
+    monkeypatch.setattr(recovery, "_runtime_api", lambda: pytest.fail("raw recovery acquired runtime custody"))
+    before = (application.root / "current-version").read_bytes()
+    with pytest.raises(recovery.RecoveryRefused, match="requires prepared application inputs"):
+        recovery.recover()
+    assert (application.root / "current-version").read_bytes() == before
+    assert not (application.root / ".installer-inputs").exists()
+
+
 @pytest.mark.parametrize("dependency", [
     "another-package==0.6.35.dev1",
     "copilot-extensions-worktree-manager==0.6.34.dev1",

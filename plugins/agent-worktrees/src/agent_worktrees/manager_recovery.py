@@ -169,6 +169,9 @@ class Adoption:
     ref: str = ""
     advisory_cards: str = ""
 
+    def selected_application(self, slot: Path) -> bool:
+        return any(path == slot / "application.json" for path, _ in self.evidence)
+
     def verify(self) -> None:
         if self.advisory_cards:
             selected, entries = _registration(self.registry, root=self.root)
@@ -517,10 +520,14 @@ def _health_probe(
 
 
 def _healthy(adoption: Adoption, env: dict[str, str]) -> bool:
-    if dict(adoption.evidence).get(Path(adoption.command[0])) is None:
+    stub = Path(adoption.command[0])
+    stub_digest = dict(adoption.evidence).get(stub)
+    if stub_digest is None:
         return False
     slot = _slot(adoption.root, _read(adoption.root / "current-version"))
     if slot is None:
+        return False
+    if adoption.selected_application(slot) and stub_digest in _OWNED_STUBS.get(stub.name, ()):
         return False
     python = slot / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     bootstrap = slot / ".runtime-bootstrap" / "runtime_launcher.py"
@@ -582,6 +589,13 @@ def recover() -> dict[str, str]:
     if _healthy(adoption, env):
         adoption.verify()
         return {"status": "current"}
+    slot = _slot(adoption.root, _read(adoption.root / "current-version"))
+    if slot is not None and adoption.selected_application(slot):
+        adoption.verify()
+        raise RecoveryRefused(
+            "Manager application repair requires prepared application inputs; "
+            "use the Manager application update owner instead of raw-payload recovery",
+        )
     adoption = adoption.with_source()
     runtime = _runtime_api()
     with ExitStack() as custody:

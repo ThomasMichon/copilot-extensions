@@ -103,6 +103,10 @@ Bootstrap verifies the selected package and independently attributable bytes
 for every command it may replace. Explicitly selected alternate providers
 are not replaced.
 
+An application Manager is repaired through the Manager application update
+owner with prepared inputs. Worktrees refuses raw-payload recovery for a
+selected application instead of replacing its frontdoor with a legacy one.
+
 **Preparing the Manager footprint.**
 
 The repository tooling entry `tools/application_footprint.py` prepares the

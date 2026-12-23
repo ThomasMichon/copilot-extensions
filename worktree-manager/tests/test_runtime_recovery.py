@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from pathlib import Path
+import runpy
 import sys
 from types import SimpleNamespace
 
@@ -41,6 +42,24 @@ def test_adoption_snapshot_detects_registry_change(adoption: SimpleNamespace) ->
     (adoption.registry / "new.json").write_text("{}")
     with pytest.raises(RuntimeError, match="registrations changed"):
         recovery.verify_adoption(adoption.path, adoption.root)
+
+
+def test_raw_recovery_entry_refuses_a_selected_application_before_construction(
+    adoption: SimpleNamespace,
+) -> None:
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    entry = runpy.run_path(str(scripts / "runtime_install.py"))
+    slot = adoption.root / "versions" / "0.6.35-dev1"
+    slot.mkdir(parents=True)
+    (slot / "application.json").write_text("{}", encoding="utf-8")
+    args = SimpleNamespace(root=adoption.root, recover_adopted=adoption.path)
+    with pytest.raises(RuntimeError, match="requires prepared application inputs"):
+        entry["_install_selected_payload"](
+            args, adoption.root, before_publish=lambda: pytest.fail("raw recovery began publication"),
+            reconcile=True, wheel_inputs=None, local_packages=None, application=None,
+            native_wheel_inputs=None,
+        )
+    assert adoption.marker.read_bytes() == b"0.6.35-dev1\r\n"
 
 
 def test_application_registry_snapshot_ignores_only_manager_advertisements(
