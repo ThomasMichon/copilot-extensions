@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import stat
+import time
 from pathlib import Path
+from subprocess import TimeoutExpired
 
 import yaml
 
 from . import (
-    app_footprint, config_authority, execution_spaces, project_state, session_projection,
-    tracking, tracking_claims,
+    app_footprint, config_authority, execution_spaces, git_acquisition_budget,
+    project_state, session_projection, tracking, tracking_claims,
 )
 
 SCHEMA = "agent-worktrees.telemetry-origin.v1"
 _MAX_RECORD_BYTES = 1024 * 1024
+_ANCHOR_GIT_BUDGET_SECONDS = 3
 
 
 def _read_record(
@@ -61,10 +64,13 @@ def _has_delegation(record: tracking.WorktreeRecord, state_root: Path) -> bool:
     ref = tracking_claims.parse_claim_ref(record.owner_ref)
     if not (ref and ref.is_anchor and ref.project == record.repo and not ref.session):
         return True
-    config = config_authority.load_project_authority_config(
-        record.repo, path=state_root / "config.yaml",
-    )
-    local = execution_spaces.current_execution_context(config)
+    with git_acquisition_budget.acquisition_budget(
+        time.monotonic() + _ANCHOR_GIT_BUDGET_SECONDS, no_replace_objects=True,
+    ):
+        config = config_authority.load_project_authority_config(
+            record.repo, path=state_root / "config.yaml", record=record,
+        )
+        local = execution_spaces.current_execution_context(config)
     if ref.machine != local.execution_machine:
         return True
     return any(
@@ -128,7 +134,10 @@ def origin_report(session_id: str | None) -> dict[str, object]:
     """Project a direct origin for an exact, owner-supplied session identity."""
     try:
         origin = _direct_origin(session_id) if session_id else None
-    except (execution_spaces.ExecutionSpaceError, OSError, TypeError, ValueError, yaml.YAMLError):
+    except (
+        execution_spaces.ExecutionSpaceError, TimeoutExpired, OSError, TypeError,
+        ValueError, yaml.YAMLError,
+    ):
         origin = None
     return {
         "schema": SCHEMA,
