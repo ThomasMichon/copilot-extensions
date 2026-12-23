@@ -551,9 +551,6 @@ def select_archive_refs_wrapper_aware(
         stem = sessions.archive_stem(entry)
         if stem is None:
             continue
-        live_lookup = stem.casefold() if cross_ci else stem
-        if live_lookup in seen_keys:
-            continue
         skey = stem.casefold() if ci else stem
         if validate_ref_fn is None and not entry.is_file():
             continue
@@ -561,6 +558,8 @@ def select_archive_refs_wrapper_aware(
             sessions.SessionRef(id=stem, kind="archive", path=entry, store=archived_root)
         )
     for skey, cand_refs in sorted(by_key.items()):
+        if any((r.id.casefold() if cross_ci else r.id) in seen_keys for r in cand_refs):
+            continue
         if validate_source is not None:
             validate_source()
         if validate_ref_fn is not None:

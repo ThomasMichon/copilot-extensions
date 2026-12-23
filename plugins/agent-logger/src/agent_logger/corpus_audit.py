@@ -275,7 +275,7 @@ def _audit_source(
                                 f"linked or non-regular rotated journal segment: {child}"
                             )
                         rotated_segs.append((seg_num, dirent.name))
-                if rotated_segs or dir_budget_exceeded:
+                if rotated_segs:
                     live_sessions[_cross_key(name)] = entry
                     stats["live_sessions"] += 1
                     stats["broken_journal_chains"] += 1
@@ -293,6 +293,18 @@ def _audit_source(
                             "invalid_predecessor": None,
                             "limit_exceeded": dir_budget_exceeded,
                             "unverified_entry_budget_exceeded": dir_budget_exceeded,
+                        },
+                    })
+                elif dir_budget_exceeded:
+                    findings.append({
+                        "kind": "unverified_live_dir",
+                        "source_key": source.key,
+                        "session_id": name,
+                        "path": str(entry),
+                        "action": None,
+                        "details": {
+                            "reason": "entry_budget_exceeded",
+                            "entry_budget": _MAX_TREE_FILES,
                         },
                     })
                 elif _file_stamp(entry / "usage-evidence.json") is not None:
@@ -588,8 +600,15 @@ def _audit_source(
                     },
                 })
 
-        live_match_key = _cross_key(sid)
-        if live_match_key in live_sessions and arc_paths and archived_root is not None:
+        live_match_key = next(
+            (
+                _cross_key(arc_sid)
+                for arc_sid, _ in arc_items
+                if _cross_key(arc_sid) in live_sessions
+            ),
+            None,
+        )
+        if live_match_key is not None and arc_paths and archived_root is not None:
             stats["overlaps"] += 1
             live_dir = live_sessions[live_match_key]
             if not all_logical_agree:

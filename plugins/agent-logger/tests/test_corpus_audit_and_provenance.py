@@ -1889,3 +1889,39 @@ def test_round14_missing_head_adjacent_ue_ws_day_bounded_body_warm_policy_and_au
     r14_mixed = audit_corpus(r14_corpus, source_filter="host-r14", writers_quiesced=True)
     by_mix = {(f["kind"], f["session_id"]): f for f in r14_mixed["findings"]}
     assert ("live_archive_overlap_divergent", "Session-UE") in by_mix
+
+    # 8. Group archives before live shadowing (mixed CS live + CI archived -> no double count)
+    #    and headless non-journal dir hitting scan budget emits unverified_live_dir!
+    mc_corpus = tmp_path / "mc_corpus"
+    mc_ss = mc_corpus / "host-mc" / "session-state"
+    mc_arc = mc_corpus / "host-mc" / "archived"
+    s_mc = _make_live_session(mc_ss, "Session-MC", _sample_events("Session-MC"), age_hours=72)
+    sessions.archive_session(s_mc, mc_arc, codec="targz")
+    sessions.get_codec("zip").archive_dir(s_mc, mc_arc / "session-mc.zip")
+    monkeypatch.setattr(
+        analytics_archive_io,
+        "store_is_case_insensitive",
+        lambda p: p.name == "archived",
+    )
+    monkeypatch.setattr(
+        analytics_daily,
+        "store_is_case_insensitive",
+        lambda p: p.name == "archived",
+    )
+    mc_daily = compile_daily_analytics(
+        out_dir=tmp_path / "mc_out", corpus_root=mc_corpus, machine="host-mc"
+    )
+    assert mc_daily["errors"] == []
+    assert mc_daily["sessions_included"] == 1
+
+    # Headless non-journal dir exceeding entry budget -> unverified_live_dir, NOT broken chain!
+    noisy_dir = mc_ss / "sess-noisy-headless"
+    noisy_dir.mkdir(parents=True)
+    for idx in range(5):
+        (noisy_dir / f"junk-{idx}.txt").write_text("x", encoding="utf-8")
+    monkeypatch.setattr("agent_logger.corpus_audit._MAX_TREE_FILES", 3)
+    mc_audit = audit_corpus(mc_corpus, source_filter="host-mc")
+    by_mc = {(f["kind"], f["session_id"]): f for f in mc_audit["findings"]}
+    assert ("unverified_live_dir", "sess-noisy-headless") in by_mc
+    assert ("broken_journal_chain", "sess-noisy-headless") not in by_mc
+    assert mc_audit["sources"][0]["broken_journal_chains"] == 0
