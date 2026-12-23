@@ -1,0 +1,13 @@
+{
+  "comment": "Scale the update-driver TrustedRunner timeout for full-suite worktree-manager and agent-worktrees updates from combined phase budgets (prep + Manager self-update + engine reconcile/closeout) while preserving 7200s for targeted, phased, and --no-manager runs",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

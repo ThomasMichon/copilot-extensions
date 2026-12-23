@@ -1958,3 +1958,49 @@ def test_actual_queued_automatic_update_sanitizes_a_foreground_drivers_environme
     journaled = json.dumps([(asdict(request.spec), asdict(request.runner)) for request in requests])
     assert "foreground-driver-session-token" not in journaled
     assert all("CE_UPDATE_UNATTENDED" not in dict(request.spec.context) for request in requests)
+
+
+def test_suite_runner_timeout_exceeds_combined_phase_budgets() -> None:
+    from worktree_manager import runtime_application_update, runtime_source_update
+
+    assert runtime_source_update.SUITE_RUNNER_TIMEOUT_S == (
+        runtime_source_update.SUITE_PREPARATION_MAX_S
+        + runtime_application_update.MANAGER_SELF_UPDATE_BUDGET_S
+        + runtime_source_update.SUITE_ENGINE_AND_CLOSEOUT_BUDGET_S
+    )
+    assert runtime_source_update.SUITE_RUNNER_TIMEOUT_S == 12000.0
+    assert (
+        runtime_source_update.SUITE_RUNNER_TIMEOUT_S
+        > runtime_source_update.SUITE_PREPARATION_MAX_S
+        + runtime_application_update.MANAGER_SELF_UPDATE_BUDGET_S
+    )
+
+
+@pytest.mark.parametrize("flags,expected_timeout", [
+    ([], 12000.0),
+    (["--auto"], 12000.0),
+    (["--unattended"], 12000.0),
+    (["--project", "example"], 12000.0),
+    (["--engine-acquisition-timeout", "180"], 12000.0),
+    (["--engine-acquisition-timeout", "1800"], 13620.0),
+    (["--target", "worktree-manager"], 7200.0),
+    (["--target", "agent-bridge", "--unattended"], 7200.0),
+])
+def test_update_request_scales_runner_timeout_for_full_suite_only(
+    queued: Queued, monkeypatch: pytest.MonkeyPatch,
+    flags: list[str], expected_timeout: float,
+) -> None:
+    seen, _request = queued
+    monkeypatch.delenv("WORKTREE_MANAGER_ENGINE_ACQUISITION_TIMEOUT_SEC", raising=False)
+    assert driver.cmd_update_request(flags) == 6
+    assert seen["runner"].timeout == expected_timeout
+
+
+def test_ambient_engine_acquisition_timeout_extends_suite_runner_ceiling(
+    queued: Queued, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen, _request = queued
+    monkeypatch.setenv("WORKTREE_MANAGER_ENGINE_ACQUISITION_TIMEOUT_SEC", "600")
+    assert driver.cmd_update_request([]) == 6
+    assert seen["runner"].timeout == 12420.0
+
