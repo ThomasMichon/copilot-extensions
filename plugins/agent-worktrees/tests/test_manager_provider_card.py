@@ -117,6 +117,27 @@ def test_manager_slot_cannot_disguise_itself_as_another_installation_root(
         providers._parse_control_plane_provider_manifest(card, source_path=str(tmp_path / "manager.json"))
 
 
+def test_relative_slot_pin_stays_in_provider_selection_as_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(providers, "_application_layout_selected", lambda: False)
+    monkeypatch.setattr(providers, "_registered_manager_root", lambda: tmp_path / "manager")
+    monkeypatch.delenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", raising=False)
+    card = _card(tmp_path)
+    card["command"] = [str(Path("manager") / "versions" / "1.0.0" / "worktree-manager")]
+    card.pop("resident_picker")
+    (tmp_path / "worktree-manager.json").write_text(json.dumps(card), encoding="utf-8")
+    (tmp_path / "alternate.json").write_text(json.dumps({
+        **card, "provider": "alternate", "command": ["alternate"],
+    }), encoding="utf-8")
+    chosen, reason = manager_launch_cli._control_plane_provider_selection(directory=tmp_path)
+    assert chosen is None and "Multiple control-plane providers" in reason
+    monkeypatch.setenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", "worktree-manager")
+    chosen, reason = manager_launch_cli._control_plane_provider_selection(directory=tmp_path)
+    assert chosen is None and "unavailable" in reason
+
+
 def test_legacy_recovery_refuses_a_slot_pin_under_an_alternate_card_name(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -216,9 +237,17 @@ def test_legacy_worktrees_with_app_profile_requires_the_application_binstub(
     expected = tmp_path / ".local" / "bin" / name
     card["command"] = [str(expected)]
     write_application_binstub(expected, suite / "apps" / "worktree-manager", monkeypatch)
+    (registry / "a-stale-manager.json").write_text(
+        json.dumps({**card, "command": [str(tmp_path / "invalid-wrapper")]}), encoding="utf-8",
+    )
+    (registry / "b-valid-manager.json").write_text(json.dumps(card), encoding="utf-8")
     card_path.write_text(json.dumps(card), encoding="utf-8")
     found = providers._discover_control_plane_provider_manifests(directory=registry)["worktree-manager"]
     assert found.layout_bound and Path(found.provider_root) == suite / "apps" / "worktree-manager"
+    assert Path(found.source_path) == card_path
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(tmp_path / "cell-receipt.json"))
+    assert not providers._application_layout_selected()
+    assert providers._registered_manager_root() == tmp_path / ".worktree-manager"
 
 
 def test_application_handoff_normalizes_the_root_passed_to_the_binstub(

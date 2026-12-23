@@ -242,6 +242,33 @@ def test_discovery_uses_existing_authenticated_endpoint(
         server.close()
 
 
+def test_stale_application_binstub_cannot_block_a_serving_manager(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    root, _ = _selected_provider(monkeypatch, tmp_path)
+    monkeypatch.setattr(control_plane_providers, "_manager_application_root", lambda: root)
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    (root / "current-version").write_text("1.0.0\n", encoding="utf-8")
+    payload = _connected_payload(tmp_path)
+    assert mux_status_link.push_discovery_via_daemon(payload) == {
+        "applied": False, "reason": "daemon-unavailable",
+    }
+    server = CoalescingServer(lambda kind, payload: {"applied": True}, linger_seconds=1, subscriber_ttl=3)
+    server.start()
+    try:
+        rendezvous = server.rendezvous()
+        mux_status_link.lock_path(root).write_text(json.dumps({
+            "manager_mux_endpoint": rendezvous["endpoint"],
+            "manager_mux_token": rendezvous["token"],
+        }), encoding="utf-8")
+        assert mux_status_link.push_discovery_via_daemon(payload) == {"applied": True}
+        assert mux_status_link.push_status_via_daemon({
+            **payload, "rendered_at": "2026-10-22T12:00:00Z", "values": {"@aw_ctx": "status"},
+        }) == {"applied": True}
+    finally:
+        server.close()
+
+
 def test_old_manager_unsupported_discovery_is_visibly_deferred(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, caplog: pytest.LogCaptureFixture,
 ) -> None:

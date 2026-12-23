@@ -82,7 +82,7 @@ def _select_control_plane_provider_manifest() -> _ControlPlaneProviderManifest |
 
 
 def _control_plane_provider_selection(
-    *, directory: Path | None = None,
+    *, directory: Path | None = None, allow_unavailable_application: bool = False,
 ) -> tuple[_ControlPlaneProviderManifest | None, str]:
     # Preserve the upstream selection result; recovery also binds the standalone
     # machine registry explicitly, as the Terminal-profile consumer already does.
@@ -91,18 +91,24 @@ def _control_plane_provider_selection(
         _discover_control_plane_provider_manifests,
     )
     manifests = discover(directory=directory) if directory is not None else discover()
+
+    def unavailable(manifest: _ControlPlaneProviderManifest) -> bool:
+        return bool(getattr(manifest, "binding_unavailable", False)) and not (
+            allow_unavailable_application and manifest.layout_bound
+        )
+
     selected = os.environ.get(_CONTROL_PLANE_PROVIDER_ENV, "").strip()
     if selected:
         manifest = manifests.get(selected)
         diagnostic = "" if manifest is not None else (
             f"Selected control-plane provider {bounded(selected, 120)!r} is not registered."
         )
-        if manifest is not None and getattr(manifest, "binding_unavailable", False):
+        if manifest is not None and unavailable(manifest):
             return None, "Selected Worktree Manager application binstub is unavailable."
         return manifest, diagnostic
     if len(manifests) == 1:
         manifest = next(iter(manifests.values()))
-        if getattr(manifest, "binding_unavailable", False):
+        if unavailable(manifest):
             return None, "Selected Worktree Manager application binstub is unavailable."
         return manifest, ""
     if manifests:

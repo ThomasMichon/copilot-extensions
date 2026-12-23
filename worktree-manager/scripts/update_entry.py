@@ -296,6 +296,8 @@ def _application_launcher_bytes(root: Path, slot: Path) -> dict[str, set[bytes]]
     historical = slot / "runtime_application_binstubs.py"
     try:
         _ordinary_within(historical, root)
+        if not stat.S_ISREG(historical.lstat().st_mode):
+            raise OSError("historical Manager renderer is not a regular file")
         with historical.open("rb") as stream:
             body = stream.read((128 << 10) + 1)
     except (OSError, RuntimeError):

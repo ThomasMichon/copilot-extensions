@@ -93,10 +93,14 @@ def _manager_application_root() -> Path | None:
     return app.suite / "apps" / _MANAGER if app is not None else None
 
 
-def _application_layout_selected() -> bool:
+def _profile_manager_application_selected() -> bool:
     from agent_procutil.footprint import install_footprint
 
     return _manager_application_root() is not None or install_footprint() == "new"
+
+
+def _application_layout_selected() -> bool:
+    return not os.environ.get("COPILOT_EXTENSIONS_CONTEXT") and _profile_manager_application_selected()
 
 
 def _manager_root_override(root: Path | None) -> Path | None:
@@ -122,6 +126,8 @@ def _manager_layout_root() -> Path:
     """Resolve the installation independently of the discovery card."""
     from agent_procutil.footprint import peer_root
 
+    if os.environ.get("COPILOT_EXTENSIONS_CONTEXT"):
+        return Path.home() / ".worktree-manager"
     return _manager_application_root() or peer_root(_MANAGER, respect_env=False)
 
 
@@ -130,7 +136,13 @@ def _version_slot_path(value: str, selected_root: Path) -> bool:
 
     path = strip_extended_prefix(Path(value))
     if not path.is_absolute():
-        return bool(path.parts and path.parts[0].casefold() == "versions")
+        if not path.parts:
+            return False
+        if path.parts[0].casefold() == "versions":
+            return True
+        if len(path.parts) == 1 and not any(separator in value for separator in ("/", "\\")):
+            return False
+        path = path.absolute()
     versions = strip_extended_prefix(selected_root) / "versions"
     normalized = Path(os.path.normpath(path))
     if normalized.is_relative_to(Path(os.path.normpath(versions))):
@@ -237,6 +249,12 @@ class _LeakedTestTmpPathManifestError(ValueError):
     """
 
 
+class _ManagerSlotRegistrationError(ValueError):
+    def __init__(self, manifest: _ControlPlaneProviderManifest) -> None:
+        super().__init__("Manager registration must not point into a version slot")
+        self.manifest = manifest
+
+
 def _pytest_sandbox_marker(value: str) -> str | None:
     """Return the ``pytest-of-<user>/pytest-<n>`` segment in ``value``, if any."""
     match = re.search(r"pytest-of-[^/\\]+[/\\]pytest-\d+", value.replace("\\", "/"), re.IGNORECASE)
@@ -336,22 +354,11 @@ def _parse_control_plane_provider_manifest(
             "sandbox; delete it and re-run the real install/update to repair."
         )
     if provider == _MANAGER:
-        if launch_validation:
-            roots = [selected_root if selected_root is not None else _registered_manager_root()]
-            declared_root = Path(provider_root)
-            if declared_root.is_absolute():
-                roots.append(declared_root)
-            if any(
-                _version_slot_path(path, root)
-                for root in roots
-                for path in (command[0], *resident_command[:1], provider_root, session_root)
-            ):
-                raise ValueError("Manager registration must not point into a version slot")
         floor = _parse_comparable_version(_MANAGER_VERSION_FLOOR)
         if floor is not None and minimum_version < floor:
             minimum_version = floor
             minimum_version_text = _MANAGER_VERSION_FLOOR
-    return _ControlPlaneProviderManifest(
+    manifest = _ControlPlaneProviderManifest(
         provider=provider,
         command=tuple(command),
         minimum_version=minimum_version,
@@ -362,6 +369,18 @@ def _parse_control_plane_provider_manifest(
         resident_picker_command=resident_command,
         resident_picker_session_root=session_root,
     )
+    if provider == _MANAGER and launch_validation:
+        roots = [selected_root if selected_root is not None else _registered_manager_root()]
+        declared_root = Path(provider_root)
+        if declared_root.is_absolute():
+            roots.append(declared_root)
+        if any(
+            _version_slot_path(path, root)
+            for root in roots
+            for path in (command[0], *resident_command[:1], provider_root, session_root)
+        ):
+            raise _ManagerSlotRegistrationError(manifest)
+    return manifest
 
 
 def _discover_control_plane_provider_manifests(
@@ -392,12 +411,23 @@ def _discover_control_plane_provider_manifests(
         except _LeakedTestTmpPathManifestError as exc:
             output.warn(f"Ignoring a corrupt control-plane provider manifest at {path}: {exc}")
             continue
+        except _ManagerSlotRegistrationError as exc:
+            manifest = replace(exc.manifest, binding_unavailable=True, resident_picker_command=())
         except (OSError, ValueError, TypeError, RecursionError):
             continue
         if manager_app and manifest.provider == _MANAGER:
             try:
-                manifest = _bind_manager_application_card(manifest)
+                if not manifest.binding_unavailable:
+                    manifest = _bind_manager_application_card(manifest)
             except (OSError, ValueError, TypeError, RecursionError):
                 manifest = replace(manifest, binding_unavailable=True, resident_picker_command=())
-        manifests.setdefault(manifest.provider, manifest)
+            if manifest.binding_unavailable:
+                manifest = replace(manifest, layout_bound=True, provider_root=str(_registered_manager_root()))
+        incumbent = manifests.get(manifest.provider)
+        if incumbent is None or manifest.provider == _MANAGER and (
+            incumbent.binding_unavailable and not manifest.binding_unavailable
+            or incumbent.binding_unavailable == manifest.binding_unavailable
+            and path.name == "worktree-manager.json"
+        ):
+            manifests[manifest.provider] = manifest
     return manifests

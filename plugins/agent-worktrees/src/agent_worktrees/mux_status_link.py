@@ -56,12 +56,13 @@ def _selected_manager(
 
     manifest, diagnostic = manager_launch_cli._control_plane_provider_selection(
         directory=control_plane_providers._machine_control_plane_providers_dir(),
+        allow_unavailable_application=True,
     )
     if manifest is not None and manifest.provider != "worktree-manager":
         return None, "selected-provider-does-not-own-manager-mux"
     if not diagnostic and (
         not _absolute_install_root(root)
-        or manifest is not None and not Path(manifest.command[0]).is_absolute()
+        or manifest is not None and not manifest.binding_unavailable and not Path(manifest.command[0]).is_absolute()
     ):
         return None, "selected-manager-identity-unavailable"
     if manifest is not None and not manifest.layout_bound:
@@ -215,7 +216,7 @@ def push_discovery_via_daemon(payload: dict[str, Any]) -> dict[str, Any] | None:
         else:
             return {"applied": False, "reason": "selected-manager-registration-unavailable"}
         return None
-    if manifest is not None and not _endpoint_available(root):
+    if manifest is not None and not manifest.binding_unavailable and not _endpoint_available(root):
         if not (
             isinstance(payload.get("attached_clients"), int)
             and not isinstance(payload["attached_clients"], bool)

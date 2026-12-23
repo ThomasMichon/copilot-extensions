@@ -286,7 +286,11 @@ def test_owned_application_launcher_can_be_repaired_without_current_card(
             api["validate_manager_ownership"](root, staged)
         other.unlink()
 
-    installed.write_text("raise AssertionError('unverified installed code ran')", encoding="utf-8")
+    if card_state == "nonregular":
+        installed.mkdir()
+        api["validate_manager_ownership"](root, staged)
+    else:
+        installed.write_text("raise AssertionError('unverified installed code ran')", encoding="utf-8")
     if card_state == "indirect":
         prior_link_check = owner["_is_link_or_reparse_point"]
         monkeypatch.setitem(
