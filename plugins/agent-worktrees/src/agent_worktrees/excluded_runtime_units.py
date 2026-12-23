@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -12,7 +13,7 @@ import shlex
 import stat
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -309,9 +310,9 @@ def _owned_target(plugin: str, unit: str, argv: list[str], root: Path) -> tuple[
     if plugin == "agent-dispatch":
         gate, supervisor = root / "bin" / "runtime-gate.sh", root / "supervise-service.sh"
         if argv == ["/usr/bin/env", "AGENT_DISPATCH_COMMAND_MODULE=agent_dispatch", "/bin/bash", gate.as_posix(), "serve"]:
-            return (gate,), False
+            return (gate,), True
         if argv == [supervisor.as_posix(), "--systemd-unit", unit]:
-            return (supervisor,), False
+            return (supervisor,), True
     if plugin == "agent-vault":
         vault_script = root / "bin" / "vault-service.sh"
         if (
@@ -412,12 +413,104 @@ def _slot_exists(root: Path) -> bool:
     return any(_existing_target(slot / "bin" / name) for slot in slots for name in sorted(_PYTHON))
 
 
+def _canonical_roots(plugin: str, unit: str, home: Path) -> tuple[Path, Path]:
+    if plugin == "agent-index" and unit == "agent-index-engine.service":
+        return (
+            home / ".agent-index" / "engine",
+            home / ".copilot-extensions" / "apps" / "agent-index" / "engine",
+        )
+    return (home / f".{plugin}", home / ".copilot-extensions" / "apps" / plugin)
+
+
+def _wrapper_effective_root(plugin: str, unit: str, root: Path, home: Path) -> Path:
+    if plugin == "agent-index" and unit == "agent-index-engine.service":
+        return root
+    legacy = home / f".{plugin}"
+    if root != legacy:
+        return root
+    suite = home / ".copilot-extensions"
+    selector = suite / "install-footprint"
+    if _lstat(selector) is None:
+        return root
+    data, _ = _read_ordinary(selector, "invalid-install-footprint")
+    if data.decode("utf-8").rstrip("\r\n") != "new":
+        return root
+    candidate = suite / "apps" / plugin
+    marker = candidate / "current-version"
+    _check_directories(candidate)
+    info = _lstat(marker)
+    if info is None:
+        return root
+    if _indirect(info) or not stat.S_ISREG(info.st_mode):
+        raise _Ambiguous("invalid-install-footprint", "The selected application footprint marker is not an ordinary file.")
+    return candidate
+
+
+@contextlib.contextmanager
+def _hold_install_lock(root: Path) -> Iterator[str]:
+    info = _lstat(root)
+    if info is None:
+        yield "ok"
+        return
+    if _indirect(info) or not stat.S_ISDIR(info.st_mode):
+        yield "indirect"
+        return
+    lock_path = root / ".install.lock"
+    lock_info = _lstat(lock_path)
+    if lock_info is not None and (_indirect(lock_info) or not stat.S_ISREG(lock_info.st_mode)):
+        yield "indirect"
+        return
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd: int | None = None
+    locked = False
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            yield "indirect"
+            return
+        if sys.platform == "win32":
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            locked = True
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locked = True
+        yield "ok"
+    except OSError:
+        yield "contended"
+    finally:
+        if fd is not None:
+            if locked:
+                try:
+                    if sys.platform == "win32":
+                        import msvcrt
+
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def _inspect_unit(
-    plugin: str, path: Path, roots: tuple[Path, Path], systemctl: _Systemctl,
-    pid_alive: Callable[[object], bool],
+    plugin: str, path: Path, home: Path, systemctl: _Systemctl,
+    pid_alive: Callable[[object], bool], *, require_enabled: bool = True,
 ) -> ExcludedUnitAssessment | None:
     root = None
     fingerprint = None
+    roots = _canonical_roots(plugin, path.name, home)
 
     def found(disposition: str, reason: str, message: str) -> ExcludedUnitAssessment:
         return ExcludedUnitAssessment(plugin, path.name, path, root, disposition, reason, message, fingerprint)
@@ -438,7 +531,7 @@ def _inspect_unit(
         active = values["ActiveState"]
         restarting = values["SubState"] == "auto-restart"
         enabled = linked or values["UnitFileState"] in _ENABLED
-        if not enabled and active == "inactive" and not restarting and values["LoadState"] in {"loaded", "not-found"}:
+        if require_enabled and not enabled and active == "inactive" and not restarting and values["LoadState"] in {"loaded", "not-found"}:
             return None
         if not ordinary:
             return found("refused-ambiguous", "unit-not-ordinary-file", "The unit is not an ordinary file.")
@@ -460,7 +553,7 @@ def _inspect_unit(
             raise _Ambiguous("invalid-manager-properties", "The effective activity state is unknown.")
         if _pid(values["MainPID"]) > 0:
             return found("preserved-serving", "unit-main-pid-present", "The user manager reports a main process.")
-        if not enabled and active != "activating" and not restarting:
+        if require_enabled and not enabled and active != "activating" and not restarting:
             return None
         custody = _runtime_custody(root, pid_alive)
         if custody is not None:
@@ -474,7 +567,13 @@ def _inspect_unit(
         wrapper_info = _lstat(executables[0])
         if wrapper_info is None or _indirect(wrapper_info) or not stat.S_ISREG(wrapper_info.st_mode):
             raise _Ambiguous("indirect-unit-wrapper", "The installer wrapper is not an ordinary file.")
-        if _slot_exists(root):
+        effective_root = _wrapper_effective_root(plugin, path.name, root, home)
+        if effective_root != root:
+            _check_directories(effective_root)
+            effective_custody = _runtime_custody(effective_root, pid_alive)
+            if effective_custody is not None:
+                return found(*effective_custody)
+        if _slot_exists(effective_root):
             return found("preserved-active-root", "unit-runtime-slot-present", "A runtime interpreter still exists.")
         return found("retire-candidate", "orphaned-unit-runtime-absent", "The installer wrapper has no runtime interpreter.")
     except _Ambiguous as error:
@@ -492,11 +591,15 @@ def inspect_excluded_runtime_units(
         return ()
     directory = home / ".config" / "systemd" / "user"
     names = _UNITS[plugin]
-    if plugin == "agent-dispatch":
+    dynamic_pattern = {
+        "agent-dispatch": r"agent-dispatch-supervisor-[A-Za-z0-9_.@-]+\.service",
+        "agent-vault": r"agent-vault-[A-Za-z0-9_.@-]+\.service",
+    }.get(plugin)
+    if dynamic_pattern is not None:
         try:
             names += tuple(sorted(
                 path.name for path in directory.iterdir()
-                if re.fullmatch(r"agent-dispatch-supervisor-[A-Za-z0-9_.@-]+\.service", path.name)
+                if re.fullmatch(dynamic_pattern, path.name) and path.name not in names
             ))
         except OSError:
             pass
@@ -507,10 +610,9 @@ def inspect_excluded_runtime_units(
         from .reconcile import _pid_alive
 
         pid_alive = _pid_alive
-    roots = (home / f".{plugin}", home / ".copilot-extensions" / "apps" / plugin)
     return tuple(
         result for path in paths
-        if (result := _inspect_unit(plugin, path, roots, systemctl or _systemctl, pid_alive)) is not None
+        if (result := _inspect_unit(plugin, path, home, systemctl or _systemctl, pid_alive)) is not None
     )
 
 
@@ -523,40 +625,69 @@ def retire_excluded_runtime_unit(
         return ExcludedUnitRetirementResult(unit, disposition == "retired", disposition, reason, message)
 
     systemctl = systemctl or _systemctl
-    assessment = next((item for item in inspect_excluded_runtime_units(
-        plugin, home=home, systemctl=systemctl, platform_name=platform_name, pid_alive=pid_alive,
-    ) if item.unit == unit), None)
-    if assessment is None:
+    if pid_alive is None:
+        from .reconcile import _pid_alive
+
+        pid_alive = _pid_alive
+    if plugin not in _UNITS:
         return result("refused-ambiguous", "registration-not-found", "No enabled or restarting registration was verified.")
-    if assessment.disposition != "retire-candidate":
-        return result(assessment.disposition, assessment.reason, assessment.message)
-    fingerprint = assessment.fingerprint
-    if fingerprint is None or (expected_fingerprint is not None and expected_fingerprint != fingerprint):
-        return result("refused-ambiguous", "unit-changed", "The unit changed since the retirement plan.")
-    try:
-        _, before = _read_ordinary(assessment.unit_path, "unit-changed")
-        if before != fingerprint:
-            raise _Ambiguous("unit-changed", "The unit changed during inspection.")
-    except (OSError, ValueError):
-        return result("refused-ambiguous", "unit-changed", "The unit changed during inspection.")
-    try:
-        if systemctl(("disable", "--now", unit))[0]:
-            return result("refused-ambiguous", "disable-failed", "The user manager could not disable the unit.")
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-        return result("refused-ambiguous", "disable-failed", "The user manager could not disable the unit.")
-    try:
-        _, after = _read_ordinary(assessment.unit_path, "unit-changed")
-        if after != fingerprint:
-            raise _Ambiguous("unit-changed", "The unit changed during disable.")
-        assessment.unit_path.unlink()
-    except (OSError, ValueError):
-        return result("refused-ambiguous", "unit-changed", "The disabled unit could not be verified and removed.")
-    for args in (("reset-failed", unit), ("daemon-reload",)):
+    lock_roots = _canonical_roots(plugin, unit, home)
+    with contextlib.ExitStack() as locks:
+        for candidate in lock_roots:
+            lock_state = locks.enter_context(_hold_install_lock(candidate))
+            if lock_state == "indirect":
+                return result(
+                    "refused-ambiguous", "indirect-path",
+                    "The registration or runtime has indirect ancestry.",
+                )
+            if lock_state != "ok":
+                return result(
+                    "refused-ambiguous", "active-install-lock",
+                    "Another installation or lifecycle operation holds this runtime lock.",
+                )
+        assessment = next((item for item in inspect_excluded_runtime_units(
+            plugin, home=home, systemctl=systemctl, platform_name=platform_name, pid_alive=pid_alive,
+        ) if item.unit == unit), None)
+        if assessment is None:
+            return result("refused-ambiguous", "registration-not-found", "No enabled or restarting registration was verified.")
+        if assessment.disposition != "retire-candidate":
+            return result(assessment.disposition, assessment.reason, assessment.message)
+        fingerprint = assessment.fingerprint
+        if fingerprint is None or (expected_fingerprint is not None and expected_fingerprint != fingerprint):
+            return result("refused-ambiguous", "unit-changed", "The unit changed since the retirement plan.")
         try:
-            systemctl(args)
+            _, before = _read_ordinary(assessment.unit_path, "unit-changed")
+            if before != fingerprint:
+                raise _Ambiguous("unit-changed", "The unit changed during inspection.")
+        except (OSError, ValueError):
+            return result("refused-ambiguous", "unit-changed", "The unit changed during inspection.")
+        try:
+            if systemctl(("disable", "--now", unit))[0]:
+                return result("refused-ambiguous", "disable-failed", "The user manager could not disable the unit.")
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-            pass
-    return result("retired", assessment.reason, "Disabled and removed the obsolete registration.")
+            return result("refused-ambiguous", "disable-failed", "The user manager could not disable the unit.")
+        recheck = _inspect_unit(
+            plugin, assessment.unit_path, home, systemctl, pid_alive, require_enabled=False,
+        )
+        if recheck is None:
+            return result("refused-ambiguous", "unit-changed", "The disabled unit could not be verified and removed.")
+        if recheck.disposition != "retire-candidate":
+            return result(recheck.disposition, recheck.reason, recheck.message)
+        if recheck.fingerprint != fingerprint:
+            return result("refused-ambiguous", "unit-changed", "The unit changed during disable.")
+        try:
+            _, after = _read_ordinary(assessment.unit_path, "unit-changed")
+            if after != fingerprint:
+                raise _Ambiguous("unit-changed", "The unit changed during disable.")
+            assessment.unit_path.unlink()
+        except (OSError, ValueError):
+            return result("refused-ambiguous", "unit-changed", "The disabled unit could not be verified and removed.")
+        for args in (("reset-failed", unit), ("daemon-reload",)):
+            try:
+                systemctl(args)
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                pass
+        return result("retired", assessment.reason, "Disabled and removed the obsolete registration.")
 
 
 def plan_excluded_runtime_step(

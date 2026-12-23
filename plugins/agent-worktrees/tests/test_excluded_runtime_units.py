@@ -27,7 +27,8 @@ class Registration:
         self.home = home
         self.plugin = plugin
         self.unit = unit
-        self.root = home / ".copilot-extensions" / "apps" / plugin if app else home / f".{plugin}"
+        base = home / ".copilot-extensions" / "apps" / plugin if app else home / f".{plugin}"
+        self.root = base / "engine" if plugin == "agent-index" and unit == "agent-index-engine.service" else base
         self.root.mkdir(parents=True)
         self.python = self.root / "versions" / "1.2.3" / "bin" / "python"
         self.path = home / ".config" / "systemd" / "user" / unit
@@ -104,7 +105,9 @@ def test_retire_enabled_orphan_preserves_configuration_and_session_data(tmp_path
     result = reg.retire(assessment.fingerprint)
     assert result.retired and result.disposition == "retired"
     assert reg.calls[1][0] == "show"
-    assert reg.calls[2:] == [("disable", "--now", reg.unit), ("reset-failed", reg.unit), ("daemon-reload",)]
+    assert reg.calls[2] == ("disable", "--now", reg.unit)
+    assert reg.calls[3][0] == "show"
+    assert reg.calls[4:] == [("reset-failed", reg.unit), ("daemon-reload",)]
     assert not reg.path.exists() and reg.root.is_dir()
     assert configuration.read_text() == "configuration" and session.read_text() == "session data"
 
@@ -115,6 +118,7 @@ def test_retire_enabled_orphan_preserves_configuration_and_session_data(tmp_path
     ("agent-bridge", "agent-bridge.service", "/bin/bash bin/start-agent-bridge", "bin/start-agent-bridge", False),
     ("agent-index", "agent-index.service", "/bin/bash service.sh", "service.sh", False),
     ("agent-index", "agent-index-engine.service", "/bin/bash engine.sh", "engine.sh", False),
+    ("agent-index", "agent-index-engine.service", "/bin/bash engine.sh", "engine.sh", True),
 ])
 def test_wrappers_without_slots_are_obsolete(
     tmp_path: Path, plugin: str, unit: str, command: str, target: str, app: bool,
@@ -128,24 +132,104 @@ def test_wrappers_without_slots_are_obsolete(
     assert reg.retire().retired and script.exists()
 
 
-@pytest.mark.parametrize(("plugin", "unit", "command"), [
+@pytest.mark.parametrize(("plugin", "unit", "command", "app"), [
     ("agent-dispatch", "agent-dispatch.service",
-     '/usr/bin/env AGENT_DISPATCH_COMMAND_MODULE=agent_dispatch /bin/bash {root}/bin/runtime-gate.sh serve'),
-    ("agent-dispatch", "agent-dispatch-supervisor.service", "{root}/supervise-service.sh --systemd-unit {unit}"),
-    ("agent-dispatch", "agent-dispatch-supervisor-scheduler.service", "{root}/supervise-service.sh --systemd-unit {unit}"),
+     '/usr/bin/env AGENT_DISPATCH_COMMAND_MODULE=agent_dispatch /bin/bash {root}/bin/runtime-gate.sh serve', False),
+    ("agent-dispatch", "agent-dispatch-supervisor.service", "{root}/supervise-service.sh --systemd-unit {unit}", False),
+    ("agent-dispatch", "agent-dispatch-supervisor-scheduler.service", "{root}/supervise-service.sh --systemd-unit {unit}", False),
     ("agent-vault", "agent-vault.service",
      "/bin/sh {root}/bin/vault-service.sh {python} {root} --foreground --persistent --handoff-stdin "
-     "--configuration-root {root} --native-default-owner"),
+     "--configuration-root {root} --native-default-owner", False),
+    ("agent-vault", "agent-vault-a1b2c3d4e5f6.service",
+     "/bin/sh {root}/bin/vault-service.sh {python} {root} --foreground --persistent --handoff-stdin "
+     "--configuration-root {root} --native-default-owner", True),
 ])
-def test_direct_installer_forms_are_attributed(tmp_path: Path, plugin: str, unit: str, command: str) -> None:
-    reg = Registration(tmp_path, plugin, unit)
+def test_direct_installer_forms_are_attributed(
+    tmp_path: Path, plugin: str, unit: str, command: str, app: bool,
+) -> None:
+    reg = Registration(tmp_path, plugin, unit, app=app)
     reg.write_unit(command.format(root=reg.root.as_posix(), unit=unit, python=reg.python.as_posix()))
     if plugin == "agent-vault":
         # Keeping vault-service.sh present while its pinned versioned Python slot is absent must still retire.
         reg.put("bin/vault-service.sh", "#!/bin/sh\n")
+    elif plugin == "agent-dispatch":
+        # Retained launcher scripts without any runtime Python slot must still be classified as obsolete.
+        reg.put("bin/runtime-gate.sh" if unit == "agent-dispatch.service" else "supervise-service.sh", "#!/bin/bash\n")
     assessment, = reg.inspect()
     assert assessment.disposition == "retire-candidate"
     assert reg.retire().retired
+
+
+@pytest.mark.parametrize(("unit", "command", "launcher"), [
+    ("agent-dispatch.service",
+     "/usr/bin/env AGENT_DISPATCH_COMMAND_MODULE=agent_dispatch /bin/bash {root}/bin/runtime-gate.sh serve",
+     "bin/runtime-gate.sh"),
+    ("agent-dispatch-supervisor.service", "{root}/supervise-service.sh --systemd-unit {unit}", "supervise-service.sh"),
+])
+def test_dispatch_launcher_preserves_when_slot_exists(
+    tmp_path: Path, unit: str, command: str, launcher: str,
+) -> None:
+    reg = Registration(tmp_path, "agent-dispatch", unit)
+    reg.write_unit(command.format(root=reg.root.as_posix(), unit=unit))
+    reg.put(launcher, "#!/bin/bash\n")
+    reg.put("versions/1.2.3/bin/python", "")
+    _assert_preserved(reg, "preserved-active-root", "unit-runtime-slot-present")
+
+
+@pytest.mark.parametrize("mode", ["slot-present", "live-process", "no-slot"])
+def test_legacy_wrapper_checks_effective_new_footprint_runtime(tmp_path: Path, mode: str) -> None:
+    reg = Registration(tmp_path, start=_WRAPPER)
+    reg.properties.update(ActiveState="inactive", SubState="dead")
+    reg.put("bin/codespaces-owner.sh", "#!/bin/sh\n")
+    suite = tmp_path / ".copilot-extensions"
+    app_root = suite / "apps" / _PLUGIN
+    app_root.mkdir(parents=True)
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+    (app_root / "current-version").write_text("2.0.0\n", encoding="utf-8")
+    if mode == "slot-present":
+        python = app_root / "versions" / "2.0.0" / "bin" / "python"
+        python.parent.mkdir(parents=True)
+        python.write_text("", encoding="utf-8")
+        _assert_preserved(reg, "preserved-active-root", "unit-runtime-slot-present")
+    elif mode == "live-process":
+        (app_root / "running-version.json").write_text('{"pid": 4242}', encoding="utf-8")
+        _assert_preserved(reg, "preserved-serving", "live-runtime-process")
+    else:
+        assessment, = reg.inspect()
+        assert assessment.disposition == "retire-candidate" and assessment.reason == "orphaned-unit-runtime-absent"
+        assert reg.retire().retired
+
+
+@pytest.mark.parametrize("recovery", ["executable-restored", "unit-activated"])
+def test_refuse_unlink_when_runtime_recovers_during_disable(tmp_path: Path, recovery: str) -> None:
+    reg = Registration(tmp_path)
+    assessment, = reg.inspect()
+    assert assessment.fingerprint is not None
+
+    def recover() -> None:
+        if recovery == "executable-restored":
+            reg.put("versions/1.2.3/bin/python", "")
+        else:
+            reg.properties.update(ActiveState="active", SubState="running", MainPID="4242")
+
+    reg.after_disable = recover
+    result = reg.retire(assessment.fingerprint)
+    assert not result.retired and reg.path.exists()
+    if recovery == "executable-restored":
+        assert (result.disposition, result.reason) == ("preserved-active-root", "unit-executable-present")
+    else:
+        assert (result.disposition, result.reason) == ("preserved-serving", "unit-active")
+
+
+def test_refuse_retirement_when_install_lock_is_held(tmp_path: Path) -> None:
+    reg = Registration(tmp_path)
+    assessment, = reg.inspect()
+    with units._hold_install_lock(reg.root) as lock_state:
+        assert lock_state == "ok"
+        result = reg.retire(assessment.fingerprint)
+    assert not result.retired and reg.path.exists()
+    assert (result.disposition, result.reason) == ("refused-ambiguous", "active-install-lock")
+    assert not any(args[0] == "disable" for args in reg.calls)
 
 
 @pytest.mark.parametrize("foreign_directory", [True, False])
