@@ -572,7 +572,7 @@ def _deploy_binstubs(
             if os.name != "nt":
                 p.chmod(0o755)
         else:
-            with staged_output(p, body.encode("utf-8"), executable=True) as temporary:
+            with staged_output(p, body.encode("utf-8"), mode=None if os.name == "nt" else 0o755) as temporary:
                 publication = (
                     _runtime_installer().runtime._runtime_component("versioned_runtime_publication")
                     if application_slot is not None else None

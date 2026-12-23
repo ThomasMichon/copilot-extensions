@@ -6,6 +6,7 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -76,6 +77,20 @@ def test_windows_profile_frontdoors_do_not_inherit_the_default_descriptor(
     install._deploy_binstubs(application_slot=slot)
     provider = install._write_control_plane_provider_manifest(root=slot.parent.parent)
     assert json.loads(provider.read_text(encoding="utf-8")) == {"provider": "example"}
+    outputs = [provider, *install._expected_frontdoor_contents(slot)]
+    before = {path: path.read_bytes() for path in outputs}
+
+    def fail_after_frontdoors(_root, _version, **options):
+        options["before_publish"]()
+        raise RuntimeError("selector publication failed")
+
+    monkeypatch.setattr(install._runtime_installer(), "activate", fail_after_frontdoors)
+    with pytest.raises(RuntimeError, match="selector publication failed"):
+        install._complete_candidate(
+            SimpleNamespace(slot=slot, reused=False), slot, slot.parent.parent,
+            previous=None, was_current=False,
+        )
+    assert {path: path.read_bytes() for path in outputs} == before
 
     security = c.WinDLL("advapi32", use_last_error=True)
     kernel = c.WinDLL("kernel32", use_last_error=True)
@@ -89,7 +104,7 @@ def test_windows_profile_frontdoors_do_not_inherit_the_default_descriptor(
     kernel.LocalFree.restype = w.LPVOID
     user = owner._current_sids(os.getpid())[0]
     app_bin = slot.parent.parent / "bin"
-    for path in (global_bin, app_bin, registry.parent, registry, provider, *install._expected_frontdoor_contents(slot)):
+    for path in (global_bin, app_bin, registry.parent, registry, *outputs):
         assert owner._path_owner_sid(path) == user
         descriptor, control, revision = w.LPVOID(), w.USHORT(), w.DWORD()
         assert security.GetNamedSecurityInfoW(str(path), 1, 4, None, None, None, None, c.byref(descriptor)) == 0

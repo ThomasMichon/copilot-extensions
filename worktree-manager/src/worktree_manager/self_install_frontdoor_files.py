@@ -45,8 +45,10 @@ def ensure_output_directory(path: Path) -> None:
 
 
 @contextmanager
-def staged_output(target: Path, data: bytes, *, executable: bool = False) -> Iterator[Path]:
-    temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+def staged_output(
+    target: Path, data: bytes, *, mode: int | None = None, suffix: str = ".tmp",
+) -> Iterator[Path]:
+    temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}{suffix}")
     if is_windows_profile_output(target):
         stream = os.fdopen(open_private(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY), "wb")
     else:
@@ -56,8 +58,8 @@ def staged_output(target: Path, data: bytes, *, executable: bool = False) -> Ite
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        if executable and os.name != "nt":
-            temporary.chmod(0o755)
+        if mode is not None:
+            temporary.chmod(mode)
         yield temporary
     finally:
         temporary.unlink(missing_ok=True)

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-import uuid
+
+from .self_install_frontdoor_files import staged_output
 
 log = logging.getLogger(__name__)
 
@@ -19,13 +20,10 @@ def recover_frontdoors(publication, root, baseline, contents, published, replace
             if baseline[path] is None:
                 path.unlink()
             else:
-                temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.recover")
-                try:
-                    temporary.write_bytes(contents[path])
-                    temporary.chmod(baseline[path].mode & 0o7777)
+                with staged_output(
+                    path, contents[path], mode=baseline[path].mode & 0o7777, suffix=".recover",
+                ) as temporary:
                     replace(temporary, path)
-                finally:
-                    temporary.unlink(missing_ok=True)
 
 
 def reap_stranded_cutover_passive(root: Path, slot: Path, mux_daemon_cutover) -> str | None:
