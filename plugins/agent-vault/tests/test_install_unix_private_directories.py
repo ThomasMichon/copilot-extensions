@@ -48,7 +48,7 @@ def packaged_installer(stamp_home: Path) -> Path:
 
 def _invoke(
     home: Path, *args: str, packaged: Path | None = None, action: str | None = None,
-    colliding_stage: bool = False,
+    colliding_stage: bool = False, deadline_variable: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     bash = shutil.which("bash")
     if bash is None:
@@ -63,6 +63,8 @@ def _invoke(
     }
     if "UV_PYTHON_INSTALL_DIR" in os.environ:
         env["UV_PYTHON_INSTALL_DIR"] = os.environ["UV_PYTHON_INSTALL_DIR"]
+    if deadline_variable is not None:
+        env[deadline_variable] = "1"
     if packaged is not None and action is None:
         env["COPILOT_PLUGIN_INSTALL_SMOKE"] = "1"
         env["COPILOT_PLUGIN_INSTALL_SMOKE_SLEEP"] = "0"
@@ -75,7 +77,7 @@ def _invoke(
         )
     return subprocess.run(
         [bash, "-c", launch, "_", bash, *command],
-        capture_output=True, text=True, timeout=120, env=env, cwd=home.parent,
+        capture_output=True, text=True, timeout=12 if deadline_variable else 120, env=env, cwd=home.parent,
     )
 
 
@@ -278,6 +280,45 @@ def test_marketplace_uninstall_preview_does_not_stage_or_change_legacy_home(
     assert state.read_text(encoding="utf-8") == "retained"
 
 
+@pytest.mark.parametrize(("action", "deadline_variable"), [
+    ("status", "AGENT_VAULT_INSTALL_DEADLINE_SEC"),
+    ("stop", "AGENT_VAULT_INSTALL_DEADLINE_SEC"),
+    ("uninstall", "COPILOT_PLUGIN_INSTALL_DEADLINE_SEC"),
+])
+def test_stage_free_marketplace_command_retains_deadline(
+    stamp_home: Path, packaged_installer: Path, action: str, deadline_variable: str,
+) -> None:
+    root = stamp_home / ".agent-vault"
+    root.mkdir()
+    root.chmod(0o775)
+    tools = stamp_home / "test-bin"
+    tools.mkdir(mode=0o700)
+    (tools / "python3").symlink_to(sys.executable)
+    fake_systemctl = tools / "systemctl"
+    fake_systemctl.write_text(
+        '#!/bin/sh\nprintf started > "$HOME/slow-command"\nexec sleep 30\n', encoding="utf-8",
+    )
+    fake_systemctl.chmod(0o700)
+    unit = stamp_home / ".config/systemd/user/agent-vault.service"
+    unit.parent.mkdir(parents=True)
+    unit.touch()
+    packaged_installer.with_name("installer_engine_uninstall.py").write_text(
+        "import os, pathlib, time\n"
+        "pathlib.Path(os.environ['HOME'], 'slow-command').write_text('started')\n"
+        "time.sleep(30)\n",
+        encoding="utf-8",
+    )
+    args = ("--dry-run",) if action == "uninstall" else ()
+
+    result = _invoke(stamp_home, *args, packaged=packaged_installer, action=action,
+                     deadline_variable=deadline_variable)
+    assert result.returncode == 124, result.stdout + result.stderr
+    assert "exceeded 1s deadline" in result.stderr
+    assert (stamp_home / "slow-command").read_text(encoding="utf-8") == "started"
+    assert not list(root.iterdir())
+    assert stat.S_IMODE(root.stat().st_mode) == 0o775
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_packaged_installer_uses_a_private_stage_without_changing_parent(
     stamp_home: Path, packaged_installer: Path, legacy: bool,
@@ -325,20 +366,15 @@ def test_packaged_installer_does_not_reuse_an_existing_invocation(
     assert not (root / "smoke.json").exists()
 
 
-@pytest.mark.parametrize("access_acl", [
-    False, pytest.param(True, marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux access ACL")),
-])
-def test_packaged_installer_refuses_a_stage_with_extended_access_controls(
+@pytest.mark.skipif(sys.platform != "linux", reason="native Linux staging ACL")
+@pytest.mark.parametrize("access_acl", [False, True])
+def test_packaged_installer_refuses_a_stage_with_linux_acl(
     stamp_home: Path, packaged_installer: Path, access_acl: bool,
 ) -> None:
     stage = stamp_home / ".agent-vault" / ".install-stage"
     stage.parent.mkdir(mode=0o700)
     stage.mkdir(mode=0o700)
-    if sys.platform == "darwin":
-        args = ["chmod", "+a", "everyone deny writeextattr", str(stage)]
-        configured = subprocess.run(args, capture_output=True, text=True, timeout=10)
-        assert configured.returncode == 0, configured.stderr
-    elif sys.platform == "linux":
+    if sys.platform == "linux":
         # Linux's ACL xattr format keeps this native test independent of setfacl.
         entries = [(1, 7, 0xFFFFFFFF), (4, 0, 0xFFFFFFFF), (32, 0, 0xFFFFFFFF)]
         if access_acl:
@@ -349,6 +385,24 @@ def test_packaged_installer_refuses_a_stage_with_extended_access_controls(
         os.setxattr(stage, name, acl)
     else:
         pytest.skip("native ACL fixture requires Linux or macOS")
+
+    result = _invoke(stamp_home, packaged=packaged_installer)
+    assert result.returncode != 0
+    assert "unverifiable access control entries" in result.stderr
+    assert not list(stage.iterdir())
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="native macOS staging ACL")
+def test_packaged_installer_refuses_a_stage_with_unexpected_macos_acl(
+    stamp_home: Path, packaged_installer: Path,
+) -> None:
+    stage = stamp_home / ".agent-vault" / ".install-stage"
+    stage.parent.mkdir(mode=0o700)
+    stage.mkdir(mode=0o700)
+    configured = subprocess.run(
+        ["chmod", "+a", "everyone deny writeextattr", str(stage)], capture_output=True, text=True, timeout=10,
+    )
+    assert configured.returncode == 0, configured.stderr
 
     result = _invoke(stamp_home, packaged=packaged_installer)
     assert result.returncode != 0

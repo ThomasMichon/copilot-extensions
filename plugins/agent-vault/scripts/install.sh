@@ -174,7 +174,49 @@ _install_self_stage_directory() {
     mkdir -m 700 -- "$stage"
 }
 
+_vault_finish_stage_free_command() {
+    local result="$1" interrupted="$2"
+    trap '' INT TERM USR1
+    if [[ -n "$timer" ]]; then
+        kill -TERM -- "-$timer" 2>/dev/null || true
+        wait "$timer" 2>/dev/null || true
+    fi
+    if [[ "$interrupted" == 1 && -n "$child" ]]; then
+        kill -KILL -- "-$child" 2>/dev/null || true
+        wait "$child" 2>/dev/null || true
+    fi
+    trap - INT TERM USR1
+    return "$result"
+}
+
+_vault_marketplace_command() {
+    if [[ "$stage_free_marketplace" != 1 ]]; then
+        "$@"
+        return
+    fi
+    local deadline="${AGENT_VAULT_INSTALL_DEADLINE_SEC:-${COPILOT_PLUGIN_INSTALL_DEADLINE_SEC:-480}}"
+    [[ "$deadline" =~ ^-?[0-9]+$ ]] || deadline=480
+    if [[ "$deadline" == -* || "$deadline" =~ ^0+$ ]]; then
+        "$@"
+        return
+    fi
+    local owner=$$ child="" timer="" rc=0
+    trap '_vault_finish_stage_free_command 130 1; exit 130' INT
+    trap '_vault_finish_stage_free_command 143 1; exit 143' TERM
+    trap '_fail "Vault marketplace command exceeded ${deadline}s deadline"; _vault_finish_stage_free_command 124 1; exit 124' USR1
+    # Keep both the command and its timer in installer-owned process groups, with no stage or marker.
+    set -m
+    "$@" &
+    child=$!
+    (sleep "$deadline" && kill -USR1 "$owner") &
+    timer=$!
+    set +m
+    wait "$child" || rc=$?
+    _vault_finish_stage_free_command "$rc" 0
+}
+
 # Read-only previews and shell-only handlers do not write a Vault stage.
+stage_free_marketplace=0
 if [[ -n "${COPILOT_PLUGIN_INSTALL_SMOKE:-}" ]] ||
    [[ "$ACTION" != status && "$ACTION" != stop && "$ACTION:$DRY_RUN" != uninstall:1 ]]; then
     if [[ "$PLUGIN_DIR" == */.copilot/installed-plugins/* ]]; then
@@ -329,6 +371,8 @@ INSTALL_WATCHDOG
     esac
 fi
 # === end install-contract:v4 self-stage ===
+elif [[ "$PLUGIN_DIR" == */.copilot/installed-plugins/* ]]; then
+    stage_free_marketplace=1
 fi
 
 # === install-contract:v4 smoke seam (test-only) -- keep byte-identical ===
@@ -1594,9 +1638,9 @@ case "$ACTION" in
     provision) do_install || exit 1 ;;
     update)    do_update || exit 1 ;;
     start)     do_start ;;
-    stop)      do_stop ;;
-    status)    do_status ;;
-    uninstall) do_uninstall ;;
+    stop)      _vault_marketplace_command do_stop ;;
+    status)    _vault_marketplace_command do_status ;;
+    uninstall) _vault_marketplace_command do_uninstall ;;
     *) _fail "Unknown action: $ACTION (use: install|stamp|provision|update|status|start|stop|uninstall)"; exit 2 ;;
 esac
 exit 0
