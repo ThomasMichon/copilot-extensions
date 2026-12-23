@@ -16,6 +16,7 @@ from worktree_manager import __main__ as manager
 from worktree_manager import agent_plugin_runtime, automatic_updates_autostart
 from worktree_manager import automatic_updates_cli as private
 from worktree_manager import automatic_updates_enrollment_cli as enrollment
+from worktree_manager import automatic_updates_legacy as legacy_inventory
 from worktree_manager import automatic_updates_observation_cli as observation
 from worktree_manager import automatic_updates_policy as policy
 from worktree_manager import automatic_updates_process as worker
@@ -138,3 +139,43 @@ def test_apply_preserves_admission_and_observes_committed_policy(
         "external_controller": "example-controller", "provenance": "user:operator declaration",
         "user_disabled": False, "interval_seconds": 3600, "project": None,
     }
+
+
+def test_revoke_and_explicit_reassignment_preserve_a_disabled_period(
+    account: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = account / ".worktree-manager"
+    monkeypatch.setattr(worker, "worker_status", lambda root: {"running": False})
+    monkeypatch.setattr(legacy_inventory, "require_legacy_retired", lambda *, external_root: None)
+    original = arguments(root)
+    replacement = [value if value != "example-controller" else "replacement" for value in original]
+    disable = ["automatic-updates", "disable", "--root", str(root), "--json"]
+    assert manager.main(original + ["--after-disable", "--apply"]) == 1
+    assert not (root / policy.POLICY_NAME).exists()
+    assert manager.main(original + ["--apply"]) == 0
+    assert manager.main(replacement + ["--apply"]) == 1
+    assert policy.load_policy(root).external_controller == "example-controller"
+    capsys.readouterr()
+
+    assert manager.main(disable) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "planned"
+    assert policy.load_policy(root).owner == "external"
+    assert manager.main(disable + ["--apply"]) == 0
+    retired = policy.load_policy(root)
+    assert retired.owner == "disabled" and retired.user_disabled and retired.external_controller is None
+    assert manager.main(replacement + ["--apply"]) == 1
+    assert policy.load_policy(root) == retired
+    assert manager.main(replacement + ["--after-disable", "--apply"]) == 0
+    assert policy.load_policy(root).external_controller == "replacement"
+    assert not policy.load_policy(root).user_disabled
+
+
+def test_explicit_reassignment_cannot_clear_a_different_local_hold(
+    account: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = account / ".worktree-manager"
+    held = policy.configure(root, owner="disabled", provenance="user")
+    monkeypatch.setattr(worker, "worker_status", forbidden)
+    monkeypatch.setattr(legacy_inventory, "require_legacy_retired", forbidden)
+    assert manager.main(arguments(root) + ["--after-disable", "--apply"]) == 1
+    assert policy.load_policy(root) == held

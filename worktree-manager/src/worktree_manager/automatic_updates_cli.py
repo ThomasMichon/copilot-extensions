@@ -175,6 +175,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--project", help="registered installation project for canonical updates")
     parser.add_argument("--controller", help="exclusive external automatic-update controller")
     parser.add_argument("--provenance", help="source of the operator's external owner declaration")
+    parser.add_argument("--after-disable", action="store_true")
     parser.add_argument("--interval-seconds", type=int, default=3600)
     parser.add_argument("--standby", help=argparse.SUPPRESS)
     return parser
@@ -278,10 +279,13 @@ def _execute_result(
         raise PolicyError("trusted setup enrollment requires --harness provenance")
     if args.harness and args.action != "enroll":
         raise PolicyError("--harness is valid only for explicit setup enrollment")
+    declaring = args.action == "external" and args.external_control
     if args.provenance is not None and not (
-        args.declare_external and args.provenance.strip()
+        declaring and args.provenance.strip()
     ):
         raise PolicyError("--provenance must name the source of the external owner declaration")
+    if args.after_disable and not declaring:
+        raise PolicyError("--after-disable is valid only for Linux external ownership")
     if args.action == "external" and not args.controller:
         raise PolicyError("external ownership requires --controller")
     if args.action != "external" and args.controller:
@@ -289,15 +293,20 @@ def _execute_result(
     owner: Owner = "disabled" if args.action == "disable" else (
         "external" if args.action == "external" else "manager"
     )
+    provenance = f"harness:{args.harness}" if args.harness else "user"
+    if args.external_control:
+        from .automatic_updates_external import REVOCATION_PROVENANCE, validate_external_transition
+
+        validate_external_transition(
+            current, declaring=declaring, after_disable=args.after_disable,
+        )
+        provenance = f"user:{args.provenance}" if declaring else REVOCATION_PROVENANCE
     planned = {
         "action": args.action, "owner": owner, "root": str(root),
         "interval_seconds": args.interval_seconds, "project": args.project,
-        "provenance": (
-            f"user:{args.provenance}" if args.declare_external else
-            f"harness:{args.harness}" if args.harness else "user"
-        ),
+        "provenance": provenance,
     }
-    if args.declare_external:
+    if declaring:
         planned["external_controller"] = args.controller
     if args.action == "enroll" and args.apply and current.user_disabled:
         return {
@@ -311,13 +320,10 @@ def _execute_result(
         user_disabled=owner == "disabled",
     )))
     legacy_root = root
-    if owner != "disabled":
-        legacy_root = (
-            require_legacy_root_binding(root, allow_application=True)
-            if args.declare_external else root
-        )
-        if not args.declare_external:
-            require_legacy_root_binding(root)
+    if args.external_control:
+        legacy_root = require_legacy_root_binding(root, allow_application=True)
+    elif owner != "disabled":
+        require_legacy_root_binding(root)
     if not args.apply:
         return {"state": "planned", "requested": planned, "policy": asdict(current)}
     if owner != "disabled":
@@ -329,6 +335,17 @@ def _execute_result(
     legacy_blocker = None
     selected_receiver = None
     with CutoverLock(state_dir(root) / "update-transaction") as transaction:
+        if args.external_control:
+            from .automatic_updates_external import require_external_root_clear
+
+            if legacy_root.resolve() != root.resolve():
+                selection_custody.enter_context(
+                    CutoverLock(state_dir(legacy_root) / "update-transaction"),
+                )
+            validate_external_transition(
+                load_policy(root), declaring=declaring, after_disable=args.after_disable,
+            )
+            require_external_root_clear(root, legacy_root)
         if owner != "disabled":
             from .automatic_updates_legacy import require_legacy_retired
 
@@ -340,14 +357,8 @@ def _execute_result(
 
                     selected_receiver = require_windows_worker(root)
                 require_engine_admission(args.project)
-            if args.declare_external:
-                from .automatic_updates_external import require_external_declaration
-
-                if legacy_root.resolve() != root.resolve():
-                    selection_custody.enter_context(
-                        CutoverLock(state_dir(legacy_root) / "update-transaction"),
-                    )
-                require_external_declaration(root, legacy_root)
+            if declaring:
+                require_legacy_retired(external_root=root)
             else:
                 require_legacy_retired()
         if selected_receiver is not None:
@@ -366,7 +377,10 @@ def _execute_result(
             from .automatic_updates_legacy import require_legacy_retired
 
             try:
-                require_legacy_retired()
+                if args.external_control:
+                    require_legacy_retired(external_root=root)
+                else:
+                    require_legacy_retired()
             except OwnedCleanupError:
                 raise
             except (PolicyError, OSError, subprocess.SubprocessError) as exc:
@@ -386,6 +400,8 @@ def _execute_result(
                 "Manager preference is disabled, but legacy controllers require verification "
                 f"or explicit retirement: {legacy_blocker}"
                 if legacy_blocker else
+                "external ownership revoked; no controller was stopped"
+                if args.external_control and owner == "disabled" else
                 "existing Manager worker drains any active update before exiting"
             ),
         }
@@ -416,21 +432,20 @@ def _execute_result(
 
 
 def main(
-    argv: list[str], *, schema: str | None = None, declare_external: bool = False,
+    argv: list[str], *, schema: str | None = None, external_control: bool = False,
 ) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
-    args.declare_external = declare_external
+    args.external_control = external_control
     root = (args.root or default_root()).expanduser().absolute()
     progress: dict[str, object] | None = {} if schema is not None else None
     try:
-        if args.apply and args.action in ("enable", "enroll", "external") and (
+        if args.apply and external_control:
+            require_legacy_root_binding(root, allow_application=True)
+        elif args.apply and args.action in ("enable", "enroll", "external") and (
             args.action != "enroll" or not load_policy(root).user_disabled
         ):
-            if declare_external:
-                require_legacy_root_binding(root, allow_application=True)
-            else:
-                require_legacy_root_binding(root)
+            require_legacy_root_binding(root)
         if args.action == "run":
             from .automatic_updates_runtime import run_worker
 

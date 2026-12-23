@@ -100,7 +100,8 @@ removes no legacy form and introduces no effectful probe/fallback retry.
 The executing Linux Manager advertises `linux-external-automatic-owner-v1`:
 
 ```text
-worktree-manager automatic-updates external --controller NAME --provenance SOURCE [--root PATH] [--apply] [--json]
+worktree-manager automatic-updates external --controller NAME --provenance SOURCE [--after-disable] [--root PATH] [--apply] [--json]
+worktree-manager automatic-updates disable [--root PATH] [--apply] [--json]
 worktree-manager automatic-updates ownership [--root PATH] --json
 ```
 
@@ -122,6 +123,14 @@ sweep, Agent Machines skips the suite phase and retains repository and
 maintenance-safe machine reconciliation. Absent ownership retains the
 standalone sweep behavior. The update receiver's admission and origin rules
 are unchanged.
+
+On Linux, `disable` previews revocation of a previously declared external
+controller and records an explicit disabled policy only with `--apply`.
+It does not stop or uninstall the controller. To record a replacement after
+that revocation, use `external --after-disable` with the new controller and
+provenance, plus `--apply` to commit. This flag cannot clear any other explicit
+disable or replace a still-declared owner. Other Linux Manager enrollment
+controls remain unavailable.
 
 The selected Agent Machines runtime must support
 `fleet-update inventory --external-handoff --json` and return version-1

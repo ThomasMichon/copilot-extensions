@@ -61,6 +61,8 @@ def main(argv: list[str]) -> int:
         if action == "external":
             control.add_argument("--controller", required=True)
             control.add_argument("--provenance", required=True)
+            control.add_argument("--after-disable", action="store_true",
+                                 help="declare a new owner after explicitly revoking an external owner")
     for action in ("ensure", "run"):
         worker = commands.add_parser(action, allow_abbrev=False)
         worker.add_argument("--root", type=Path)

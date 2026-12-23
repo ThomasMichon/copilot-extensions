@@ -11,7 +11,8 @@ SCHEMA = "copilot-extensions.automatic-update-enrollment"
 
 def execute(argv: list[str], args: argparse.Namespace) -> int:
     external = args.action == "external"
-    if sys.platform != ("linux" if external else "win32"):
+    external_control = sys.platform == "linux" and args.action in {"external", "disable"}
+    if not external_control and (external or sys.platform != "win32"):
         print(json.dumps({
             "schema": SCHEMA, "version": 1, "state": "blocked",
             "reason": (
@@ -23,4 +24,4 @@ def execute(argv: list[str], args: argparse.Namespace) -> int:
         return 1
     from .automatic_updates_cli import main
 
-    return main(argv, schema=SCHEMA, declare_external=external)
+    return main(argv, schema=SCHEMA, external_control=external_control)
