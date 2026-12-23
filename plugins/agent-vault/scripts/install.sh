@@ -175,42 +175,33 @@ _install_self_stage_directory() {
 }
 
 _vault_cleanup_stage_free_command() {
-    local interrupted="$1"
     trap '' HUP INT TERM
-    # This is the dispatcher's last action. Bash can report a killed job
-    # after wait restores its redirections, so keep stderr drained until exit.
+    # Bash can report a killed job after wait restores its redirections.
     exec 2>/dev/null
-    if [[ -n "$timer" ]]; then
-        kill -KILL -- "-$timer" || true
-    fi
-    if [[ "$interrupted" == 1 && -n "$child" ]]; then
-        kill -KILL -- "-$child" || true
-    fi
-    if [[ -n "$timer" ]]; then
-        wait "$timer" || true
-    fi
-    if [[ "$interrupted" == 1 && -n "$child" ]]; then
-        wait "$child" || true
-    fi
+    exec 23>&-
+    [[ -z "$guardian" ]] || wait "$guardian" || true
+    exec 22<&- 24<&- 25>&-
     if [[ -n "$channel_dir" ]]; then
-        rm -f -- "$channel_dir/result" || true
+        rm -f -- "$channel_dir/lifetime" "$channel_dir/result" || true
         rmdir -- "$channel_dir" || true
     fi
-    trap - HUP INT TERM
 }
 
 _vault_interrupt_stage_free_command() {
     [[ "$pending" != 0 ]] || pending="$1"
     [[ "$launching" == 0 ]] || return 0
-    _vault_cleanup_stage_free_command 1
+    _vault_cleanup_stage_free_command
     exit "$pending"
 }
 
-_vault_open_stage_free_channel() {
+_vault_open_stage_free_channels() {
     channel_dir="$(mktemp -d /tmp/agent-vault-deadline.XXXXXXXX)" || return
-    mkfifo -m 600 "$channel_dir/result" &&
-        exec 9<>"$channel_dir/result" &&
-        rm -f -- "$channel_dir/result" &&
+    mkfifo -m 600 "$channel_dir/lifetime" "$channel_dir/result" &&
+        # Temporary read/write opens let us acquire disjoint ends without blocking.
+        { exec 22<"$channel_dir/lifetime" 23>"$channel_dir/lifetime" \
+               24<"$channel_dir/result" 25>"$channel_dir/result"; } \
+               20<>"$channel_dir/lifetime" 21<>"$channel_dir/result" &&
+        rm -f -- "$channel_dir/lifetime" "$channel_dir/result" &&
         rmdir -- "$channel_dir" || return
     channel_dir=""
 }
@@ -218,61 +209,63 @@ _vault_open_stage_free_channel() {
 _vault_report_stage_free_command() (
     # Keep errexit in the action and the result descriptor out of it.
     set +e
-    (set -e; "$@") 9>&-
-    printf 'command:%s\n' "$?" >&9
+    (set -e; "$@") 25>&-
+    printf 'command:%s\n' "$?" >&25
 )
 
 _vault_report_stage_free_timeout() {
-    if sleep "$deadline" 9>&-; then
-        printf 'timeout:124\n' >&9
+    if sleep "$deadline" 25>&-; then
+        printf 'timeout:124\n' >&25
     else
-        printf 'timeout:%s\n' "$?" >&9
+        printf 'timeout:%s\n' "$?" >&25
     fi
+}
+
+_vault_own_stage_free_group() {
+    local owner_pid="${BASHPID:-}" ignored
+    # Bash 3.2 lacks BASHPID; the exec'd shell observes this live owner as its parent.
+    [[ -n "$owner_pid" ]] || owner_pid="$(exec /bin/sh -c 'printf "%s" "$PPID"')"
+    [[ "$owner_pid" =~ ^[1-9][0-9]*$ && "$owner_pid" != 1 && "$owner_pid" != "$$" ]] || return 1
+    set +m
+    _vault_report_stage_free_command "$@" 22<&- &
+    if [[ "$timed" == 1 ]]; then
+        _vault_report_stage_free_timeout 22<&- &
+    fi
+    exec 25>&-
+    # Closing the lifeline lets the still-live leader cancel its own group.
+    IFS= read -r ignored <&22 || true
+    kill -KILL -- "-$owner_pid"
 }
 
 _vault_marketplace_command() {
     local deadline="${AGENT_VAULT_INSTALL_DEADLINE_SEC:-${COPILOT_PLUGIN_INSTALL_DEADLINE_SEC:-480}}"
     [[ "$deadline" =~ ^-?[0-9]+$ ]] || deadline=480
-    local child="" timer="" rc=0 launching=1 pending=0 timed=0 channel_dir="" result
+    local guardian="" launching=1 pending=0 timed=0 channel_dir="" result
     trap '_vault_interrupt_stage_free_command 129' HUP
     trap '_vault_interrupt_stage_free_command 130' INT
     trap '_vault_interrupt_stage_free_command 143' TERM
     if [[ "$deadline" != -* && ! "$deadline" =~ ^0+$ ]]; then
-        if ! _vault_open_stage_free_channel; then
-            launching=0
-            _vault_interrupt_stage_free_command 1
-        fi
         timed=1
     fi
-    # Record every installer-owned job before honoring an interrupt.
-    set -m
-    if [[ "$timed" == 1 ]]; then
-        _vault_report_stage_free_command "$@" &
-        child=$!
-        _vault_report_stage_free_timeout &
-        timer=$!
-    else
-        "$@" &
-        child=$!
+    if ! _vault_open_stage_free_channels 2>/dev/null; then
+        launching=0
+        _vault_interrupt_stage_free_command 1
     fi
+    # The monitored background job is the process-group leader.
+    set -m
+    _vault_own_stage_free_group "$@" 23>&- 24<&- &
+    guardian=$!
     set +m
+    exec 22<&- 25>&-
     launching=0
     [[ "$pending" == 0 ]] || _vault_interrupt_stage_free_command "$pending"
-    if [[ "$timed" == 1 ]]; then
-        # Both records fit in an atomic pipe write; the first completion wins.
-        IFS= read -r result <&9 || _vault_interrupt_stage_free_command 1
-        case "$result" in
-            command:*) rc="${result#command:}" ;;
-            timeout:*) _vault_interrupt_stage_free_command "${result#timeout:}" ;;
-            *) _vault_interrupt_stage_free_command 1 ;;
-        esac
-        wait "$child" || true
-        exec 9>&-
-    else
-        wait "$child" || rc=$?
-    fi
-    _vault_cleanup_stage_free_command 0
-    return "$rc"
+    # Both records fit in an atomic pipe write; the first completion wins.
+    IFS= read -r result <&24 || _vault_interrupt_stage_free_command 1
+    _vault_cleanup_stage_free_command
+    case "$result" in
+        command:*|timeout:*) return "${result#*:}" ;;
+        *) return 1 ;;
+    esac
 }
 
 # Read-only previews and shell-only handlers do not write a Vault stage.

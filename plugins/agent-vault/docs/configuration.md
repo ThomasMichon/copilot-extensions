@@ -323,10 +323,11 @@ staging and uses the existing read-only removal and service checks, including
 on legacy directories that would not pass write admission. After routing,
 these marketplace commands run setup and execution under the same installer
 deadline and return exit code `124` on timeout without waiting to write a
-diagnostic. Timed actions use a private system-temporary completion pipe
-unlinked before the action starts; no coordination file is left in the Vault
-home. A non-positive deadline disables the timer, not cancellation of
-installer-owned helper processes. On macOS,
+diagnostic. These commands use private system-temporary completion and
+cancellation pipes unlinked before the action starts. The group leader cancels
+its own helpers when the dispatcher closes the cancellation pipe; no saved
+process-group ID or file in the Vault home is needed. A non-positive deadline
+disables the timer, not cancellation. On macOS,
 the standard non-inheriting `everyone deny delete` ACL is allowed on ancestors.
 The final Vault home, staging and rendezvous directories must be readable,
 writable and searchable by their owner. The installer leaves existing

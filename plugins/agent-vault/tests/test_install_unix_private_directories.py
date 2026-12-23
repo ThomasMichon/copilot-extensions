@@ -336,9 +336,55 @@ def _assert_exited(pid: int) -> None:
         time.sleep(0.05)
 
 
+@contextmanager
+def _full_stderr() -> Iterator[int]:
+    if sys.platform == "win32":
+        pytest.skip("native POSIX pipe")
+    reader, writer = os.pipe()
+    try:
+        os.set_blocking(writer, False)
+        with pytest.raises(BlockingIOError):
+            while True:
+                os.write(writer, b"x" * 512)
+        os.set_blocking(writer, True)
+        yield writer
+    finally:
+        os.close(writer)
+        os.close(reader)
+
+
+@pytest.mark.parametrize("failure", ["mktemp", "mkfifo"])
+def test_stage_free_marketplace_command_channel_failure_does_not_wait_on_stderr(
+    stamp_home: Path, packaged_installer: Path, failure: str,
+) -> None:
+    tools = stamp_home / "test-bin"
+    tools.mkdir(mode=0o700)
+    for name in ("mktemp", "mkfifo"):
+        tool = tools / name
+        if name == failure:
+            body = 'printf "channel creation failed\\n" >&2\nexit 1\n'
+        else:
+            body = 'mkdir -m 700 "$HOME/channel"\nprintf "%s\\n" "$HOME/channel"\n'
+        tool.write_text(f"#!/bin/sh\n{body}", encoding="utf-8")
+        tool.chmod(0o700)
+    env = {
+        "PATH": os.pathsep.join((str(tools), os.environ.get("PATH", os.defpath))),
+        "HOME": str(stamp_home),
+        "XDG_CONFIG_HOME": str(stamp_home / ".config"),
+    }
+    with _full_stderr() as stderr:
+        result = subprocess.run(
+            ["bash", str(packaged_installer), "stop"], cwd=stamp_home.parent,
+            env=env, stdout=subprocess.DEVNULL, stderr=stderr, timeout=5,
+        )
+    assert result.returncode == 1
+    assert not (stamp_home / "channel").exists()
+    assert not (stamp_home / ".agent-vault").exists()
+
+
 @pytest.mark.parametrize("scenario", [
     "timeout", "setup-timeout", "ignored-usr1-timeout", "near-deadline-timeout",
-    "hangup", "hangup-no-timer", "launch-child", "launch-timer",
+    "hangup", "hangup-no-timer", "launch-guardian", "launch-timer",
 ])
 def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     stamp_home: Path, packaged_installer: Path, scenario: str,
@@ -377,69 +423,79 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         "AGENT_VAULT_INSTALL_DEADLINE_SEC": "0" if without_timer else ("2" if timed_out else "30"),
     }
     during_launch = scenario.startswith("launch-")
-    if during_launch or near_deadline:
-        debug = stamp_home / "installer-debug.sh"
-        debug.write_text(
-            "set -T\n"
-            "trap 'case \"$BASH_COMMAND\" in\n"
-            "    \"child=\\$!\"|\"timer=\\$!\")\n"
-            "        slot=${BASH_COMMAND%%=*}\n"
-            "        printf \"%s\\n\" \"$!\" > \"$HOME/$slot.pid\"\n"
-            "        if [[ \"$slot\" == \"$FIXTURE_HUP_SLOT\" ]]; then kill -HUP \"$$\"; fi ;;\n"
-            "esac' DEBUG\n",
-            encoding="utf-8",
-        )
-        env["BASH_ENV"] = str(debug)
-        env["FIXTURE_HUP_SLOT"] = scenario.removeprefix("launch-") if during_launch else ""
+    debug = stamp_home / "installer-debug.sh"
+    debug.write_text(
+        "set -T\n"
+        "fixture_event() {\n"
+        "    local slot= pid=\n"
+        "    case \"$1\" in\n"
+        "        'guardian=$!') slot=guardian; pid=$! ;;\n"
+        "        'sleep \"$deadline\" 25>&-') slot=timer-start ;;\n"
+        "        'printf '\\''timeout:124\\n'\\'''*) slot=timer-report ;;\n"
+        "        'printf '\\''command:%s\\n'\\'''*) slot=command-report ;;\n"
+        "    esac\n"
+        "    [[ -n \"$slot\" ]] || return 0\n"
+        "    [[ -n \"$pid\" ]] || pid=\"$(exec /bin/sh -c 'printf \"%s\" \"$PPID\"')\"\n"
+        "    printf '%s\\n' \"$pid\" > \"$HOME/$slot.pid\"\n"
+        "    if [[ \"$slot\" == \"$FIXTURE_HUP_SLOT\" ]]; then kill -HUP \"$$\"; fi\n"
+        "}\n"
+        "trap 'fixture_event \"$BASH_COMMAND\"' DEBUG\n",
+        encoding="utf-8",
+    )
+    env["BASH_ENV"] = str(debug)
+    env["FIXTURE_HUP_SLOT"] = {"launch-guardian": "guardian", "launch-timer": "timer-start"}.get(scenario, "")
     if near_deadline:
         env["FIXTURE_FINISH_ON_EOF"] = "1"
     lifetime_reader, lifetime_writer = os.pipe()
-    if lifetime_reader == 9:
-        spare = os.dup(lifetime_reader)
-        os.close(lifetime_reader)
-        lifetime_reader = spare
+    reserved: list[int] = []
+    while 20 <= lifetime_reader <= 25:
+        reserved.append(lifetime_reader)
+        lifetime_reader = os.dup(lifetime_reader)
+    for fd in reserved:
+        os.close(fd)
     env["FIXTURE_LIFETIME_READER"] = str(lifetime_reader)
-    read_end, write_end = os.pipe()
     pids: dict[str, int] = {}
     argv = ["bash", str(packaged_installer), "stop"]
     if scenario == "ignored-usr1-timeout":
         argv = ["bash", "-c", 'trap "" USR1; exec "$@"', "bash", *argv]
+    if near_deadline:
+        argv = ["bash", "-c", 'unset BASHPID; . "$1" stop', "bash", str(packaged_installer)]
+
+    def observe_pid(name: str) -> int:
+        until = time.monotonic() + 5
+        pid_file = stamp_home / f"{name}.pid"
+        while not pid_file.exists() or not (value := pid_file.read_text(encoding="utf-8").strip()):
+            assert time.monotonic() < until, f"fixture did not start {name}"
+            time.sleep(0.05)
+        return int(value)
+
     try:
-        os.set_blocking(write_end, False)
-        with pytest.raises(BlockingIOError):
-            while True:
-                os.write(write_end, b"x" * 512)
-        os.set_blocking(write_end, True)
-        with subprocess.Popen(
+        with _full_stderr() as stderr, subprocess.Popen(
             argv, cwd=stamp_home.parent,
-            env=env, stdout=subprocess.DEVNULL, stderr=write_end, pass_fds=(lifetime_reader,),
+            env=env, stdout=subprocess.DEVNULL, stderr=stderr, pass_fds=(lifetime_reader,),
         ) as process:
             try:
-                if during_launch:
-                    assert process.wait(timeout=6) == 129
-                until = time.monotonic() + 5
                 names: tuple[str, ...]
                 if during_launch:
-                    names = ("child", "timer")
-                elif near_deadline:
-                    names = ("systemctl", "sleep", "child", "timer")
+                    assert process.wait(timeout=6) == 129
+                    names = ("timer-start",) if scenario == "launch-timer" else ()
                 else:
                     names = (command,) if without_timer else (command, "sleep")
+                pids["guardian"] = observe_pid("guardian")
                 for name in names:
-                    pid_file = stamp_home / f"{name}.pid"
-                    while not pid_file.exists() or not (value := pid_file.read_text(encoding="utf-8").strip()):
-                        assert time.monotonic() < until, f"fixture did not start {name}"
-                        time.sleep(0.05)
-                    pids[name] = int(value)
+                    pids[name] = observe_pid(name)
+                    if not during_launch:
+                        assert os.getpgid(pids[name]) == pids["guardian"]
                 if near_deadline:
                     # Hold the dispatcher across both events: timer first, completed action second.
                     process.send_signal(signal.SIGSTOP)
                     try:
-                        _assert_exited(pids["timer"])
+                        _assert_exited(observe_pid("timer-report"))
                         os.close(lifetime_writer)
                         lifetime_writer = -1
-                        _assert_exited(pids["child"])
+                        _assert_exited(observe_pid("command-report"))
                         assert (stamp_home / "command-finished").exists()
+                        assert psutil.Process(pids["guardian"]).status() != psutil.STATUS_ZOMBIE
                     finally:
                         process.send_signal(signal.SIGCONT)
                 if scenario.startswith("hangup"):
@@ -464,8 +520,6 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         if lifetime_writer != -1:
             os.close(lifetime_writer)
         os.close(lifetime_reader)
-        os.close(write_end)
-        os.close(read_end)
 
 
 @pytest.mark.parametrize("legacy", [False, True])
