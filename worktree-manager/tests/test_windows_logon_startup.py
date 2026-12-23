@@ -417,12 +417,12 @@ def test_post_update_recovers_vault_configuration_root_from_applied_journal_and_
     assert _is_run_enabled(fake_reg, "agent-dispatch")
 
 
-def test_reconcile_persists_unavailable_vault_root_and_carries_unledgered_legacy_disable(
+def test_reconcile_persists_unavailable_vault_root_and_respects_unledgered_legacy_disable(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "h"
     _write_selector(home, "new")
-    _make_app_slot(home, "agent-dispatch")
+    dispatch_root = _make_app_slot(home, "agent-dispatch")
     _make_app_slot(home, "agent-vault")
     offline_vault_cfg = tmp_path / "not-yet-mounted-vault-cfg"
     assert not offline_vault_cfg.exists()
@@ -443,24 +443,38 @@ def test_reconcile_persists_unavailable_vault_root_and_carries_unledgered_legacy
         enforce_length_limit=False,
     )
     assert report["status"] == "ok"
-    assert report["registered"] == ["agent-dispatch", "agent-vault"]
-
     # 1. Unavailable explicit Vault configuration root is persisted so logon suppresses startup until available.
     cfg_doc = json.loads((home / ".copilot-extensions" / "apps" / "agent-vault" / "logon-config.json").read_text(encoding="utf-8"))
     assert cfg_doc["configuration_root"] == str(offline_vault_cfg)
-
-    # 2. Unledgered legacy Task Manager disable carries forward to copilot-extensions-agent-dispatch.
-    assert not _is_run_enabled(fake_reg, "copilot-extensions-agent-dispatch")
     assert _is_run_enabled(fake_reg, "copilot-extensions-agent-vault")
+
+    # 2. Under default preserve, an unledgered manually-disabled legacy Run\agent-dispatch is NOT consent.
+    assert "copilot-extensions-agent-dispatch" not in _run_map(fake_reg)
+    assert {"app": "agent-dispatch", "reason": "no-prior-autostart-consent"} in report["skipped"]
+
+    # 3. Even if windows_scheduled_task='enabled' is later set, the unledgered legacy disable carries forward.
+    (dispatch_root / "installation.json").write_text(
+        json.dumps({
+            "version": 1,
+            "installation": {
+                "root": str(dispatch_root),
+                "local": {"windows_scheduled_task": "enabled", "start_coordinator": True},
+            },
+        }),
+        encoding="utf-8",
+    )
+    report2 = logon.reconcile(home, backend=backend, enforce_length_limit=False)
+    assert report2["registered"] == ["agent-dispatch"]
+    assert not _is_run_enabled(fake_reg, "copilot-extensions-agent-dispatch")
     assert regs.read_ledger(home) == {}
 
 
-def test_dispatch_preserve_policy_requires_prior_autostart_consent_or_explicit_enabled(
+def test_dispatch_preserve_policy_requires_enabled_or_held_consent_and_retires_on_absent(
     tmp_path: Path,
 ) -> None:
-    """Under default windows_scheduled_task='preserve' with no prior Dispatch autostart,
-    reconcile must NOT install an HKCU Run substitute; explicit 'enabled' or a prior
-    legacy Dispatch Scheduled Task/Run registration consents to replacement."""
+    """Under default windows_scheduled_task='preserve', only enabled or migration-held
+    legacy Dispatch registrations count as consent (never an unledgered disabled task);
+    transitioning to windows_scheduled_task='absent' retires the owned Run entry."""
     home = tmp_path / "h"
     _write_selector(home, "new")
     dispatch_root = _make_app_slot(home, "agent-dispatch")
@@ -474,18 +488,8 @@ def test_dispatch_preserve_policy_requires_prior_autostart_consent_or_explicit_e
     assert {"app": "agent-dispatch", "reason": "no-prior-autostart-consent"} in r1["skipped"]
     assert "copilot-extensions-agent-dispatch" not in _run_map(fake_reg)
 
-    # 2. Explicit windows_scheduled_task='absent' -> opted out even if legacy task exists.
-    (dispatch_root / "installation.json").write_text(
-        json.dumps({
-            "version": 1,
-            "installation": {
-                "root": str(dispatch_root),
-                "local": {"windows_scheduled_task": "absent", "start_coordinator": True},
-            },
-        }),
-        encoding="utf-8",
-    )
-    tasks_with_legacy = FakeTasks([
+    # 2. Default preserve + unledgered manually-disabled legacy Scheduled Task -> NOT consent!
+    disabled_legacy_task = FakeTasks([
         {
             "path": "\\",
             "name": "agent-dispatch",
@@ -496,18 +500,55 @@ def test_dispatch_preserve_policy_requires_prior_autostart_consent_or_explicit_e
             "actions": [{"execute": "conhost.exe", "arguments": f'-File "{home}\\.agent-dispatch\\serve-service.ps1"', "directory": ""}],
         }
     ])
-    backend_with_task = backends.WindowsBackend(powershell=tasks_with_legacy, registry=fake_reg)
-    r2 = logon.reconcile(home, backend=backend_with_task, enforce_length_limit=False)
-    assert {"app": "agent-dispatch", "reason": "opted-out-by-installation-policy"} in r2["skipped"]
+    backend_disabled = backends.WindowsBackend(powershell=disabled_legacy_task, registry=fake_reg)
+    r2 = logon.reconcile(home, backend=backend_disabled, enforce_length_limit=False)
+    assert r2["registered"] == []
+    assert {"app": "agent-dispatch", "reason": "no-prior-autostart-consent"} in r2["skipped"]
     assert "copilot-extensions-agent-dispatch" not in _run_map(fake_reg)
 
-    # 3. Default preserve + prior legacy Scheduled Task -> consents and registers replacement.
-    (dispatch_root / "installation.json").unlink()
-    r3 = logon.reconcile(home, backend=backend_with_task, enforce_length_limit=False)
+    # 3. Migration-held legacy Scheduled Task in registrations.json -> consents and registers replacement.
+    mig_root = home / ".copilot-extensions" / "footprint-migration"
+    mig_root.mkdir(parents=True, exist_ok=True)
+    (mig_root / "registrations.json").write_text(
+        json.dumps({
+            "schema": regs.LEDGER_SCHEMA,
+            "version": 1,
+            "held": {
+                "scheduled-task:\\agent-dispatch": {
+                    "kind": backends.TASK,
+                    "name": "\\agent-dispatch",
+                    "command": f'conhost.exe -File "{home}\\.agent-dispatch\\serve-service.ps1"',
+                    "apps": ["agent-dispatch"],
+                    "side": regs.LEGACY,
+                    "restoreOn": regs.LEGACY,
+                    "restore": {},
+                    "heldBy": "m-1",
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    r3 = logon.reconcile(home, backend=backend_disabled, enforce_length_limit=False)
     assert r3["registered"] == ["agent-dispatch"]
     assert _is_run_enabled(fake_reg, "copilot-extensions-agent-dispatch")
 
-    # 4. Explicit windows_scheduled_task='enabled' with no prior legacy autostart -> consents.
+    # 4. Transitioning windows_scheduled_task to 'absent' retires the owned Run entry cleanly.
+    (dispatch_root / "installation.json").write_text(
+        json.dumps({
+            "version": 1,
+            "installation": {
+                "root": str(dispatch_root),
+                "local": {"windows_scheduled_task": "absent", "start_coordinator": True},
+            },
+        }),
+        encoding="utf-8",
+    )
+    r4 = logon.reconcile(home, backend=backend_disabled, enforce_length_limit=False)
+    assert r4["retired"] == ["agent-dispatch"]
+    assert {"app": "agent-dispatch", "reason": "opted-out-by-installation-policy"} in r4["skipped"]
+    assert "copilot-extensions-agent-dispatch" not in _run_map(fake_reg)
+
+    # 5. Explicit windows_scheduled_task='enabled' with no prior legacy autostart -> consents.
     fake_reg2 = FakeWinreg()
     backend_no_legacy = backends.WindowsBackend(powershell=FakeTasks(), registry=fake_reg2)
     (dispatch_root / "installation.json").write_text(
@@ -520,8 +561,8 @@ def test_dispatch_preserve_policy_requires_prior_autostart_consent_or_explicit_e
         }),
         encoding="utf-8",
     )
-    r4 = logon.reconcile(home, backend=backend_no_legacy, enforce_length_limit=False)
-    assert r4["registered"] == ["agent-dispatch"]
+    r5 = logon.reconcile(home, backend=backend_no_legacy, enforce_length_limit=False)
+    assert r5["registered"] == ["agent-dispatch"]
     assert _is_run_enabled(fake_reg2, "copilot-extensions-agent-dispatch")
 
 
@@ -632,11 +673,27 @@ def test_generated_logon_ps1_launches_all_three_services_and_fails_closed_on_hol
     assert by_mod["agent_bridge"]["argv"] == ["__source-start"]
     assert by_mod["agent_bridge"]["AGENT_BRIDGE_INSTALL_DIR"] == str(app_roots["agent-bridge"])
 
-    # 2. Dispatch automatic admission inhibition exits 3 without invoking __source-start.
+    # 2. Dispatch automatic admission inhibition exits 3 without invoking __source-start,
+    #    and windows_scheduled_task='absent' exits 0 without invoking __source-start.
     out_log.unlink()
     inhibited = _run_script("agent-dispatch", extra_env={"LOGON_TEST_INHIBIT_DISPATCH": "1"})
     assert inhibited.returncode == 3
     assert not out_log.exists()
+
+    dispatch_policy = app_roots["agent-dispatch"] / "installation.json"
+    dispatch_policy.write_text(
+        json.dumps({
+            "version": 1,
+            "installation": {
+                "root": str(app_roots["agent-dispatch"]),
+                "local": {"windows_scheduled_task": "absent", "start_coordinator": True},
+            },
+        }),
+        encoding="utf-8",
+    )
+    assert _run_script("agent-dispatch").returncode == 0
+    assert not out_log.exists()
+    dispatch_policy.unlink()
 
     # 3. Fail closed on legacy selector, active fence, unresolved recovery (corrupt selector),
     #    canonical enter_maintenance() marker/sidecar, and active maintenance notice.

@@ -175,7 +175,11 @@ def _has_prior_dispatch_autostart(
     backend: backends.WindowsBackend,
     held_ledger: dict[str, dict[str, Any]],
 ) -> bool:
-    """True when an existing or held legacy Windows autostart registration exists for Dispatch."""
+    """True when an enabled or migration-held legacy Windows autostart exists for Dispatch.
+
+    Unledgered manually-disabled legacy tasks/Run values are operator opt-outs
+    and never count as consent to create an enabled replacement.
+    """
     for entry in held_ledger.values():
         if isinstance(entry, dict):
             apps = entry.get("apps")
@@ -183,6 +187,8 @@ def _has_prior_dispatch_autostart(
                 return True
     matcher = registrations_mod.Matcher(home, windows=True)
     for reg in backend._run_values():
+        if not reg.enabled:
+            continue
         match = matcher.match(reg.command)
         if match is not None and match.side == registrations_mod.LEGACY and "agent-dispatch" in match.apps:
             return True
@@ -191,6 +197,8 @@ def _has_prior_dispatch_autostart(
     except (OSError, backends.RegistrationError):
         return False
     for reg in tasks:
+        if not reg.enabled:
+            continue
         match = matcher.match(reg.command)
         if match is not None and match.side == registrations_mod.LEGACY and "agent-dispatch" in match.apps:
             return True
@@ -279,6 +287,20 @@ def render_logon_script(spec: ResidentServiceSpec) -> str:
 
     if spec.app == "agent-dispatch":
         admission_block = (
+            "$instPolicyPath = Join-Path $appRoot 'installation.json'\n"
+            "if (Test-Path -LiteralPath $instPolicyPath) {\n"
+            "    try {\n"
+            "        if (-not (Test-OrdinaryPath $instPolicyPath)) { exit 0 }\n"
+            "        $instItem = Get-Item -LiteralPath $instPolicyPath -Force -ErrorAction Stop\n"
+            "        if ($instItem.Length -gt 65536) { exit 0 }\n"
+            "        $instDoc = [IO.File]::ReadAllText($instItem.FullName) | ConvertFrom-Json -ErrorAction Stop\n"
+            "        $instLocal = if ($instDoc -is [pscustomobject] -and $instDoc.installation -is [pscustomobject]) { $instDoc.installation.local } else { $null }\n"
+            "        if ($instLocal -is [pscustomobject]) {\n"
+            "            if ([string]$instLocal.windows_scheduled_task -ceq 'absent') { exit 0 }\n"
+            "            if ($instLocal.start_coordinator -eq $false -and $instLocal.start_supervisor -eq $false) { exit 0 }\n"
+            "        }\n"
+            "    } catch { exit 0 }\n"
+            "}\n"
             "& $python -I -B -X utf8 -c \"from agent_dispatch.action_controls import action_decision; "
             "d = action_decision('automatic-runtime-reconcile', automatic=True); "
             "raise SystemExit(3 if d.inhibited or d.error else 0)\"\n"
@@ -463,6 +485,17 @@ def _write_run_value(registry: Any, name: str, command: str) -> None:
         registry.SetValueEx(key, name, 0, reg_sz, command)
 
 
+def _delete_run_value(registry: Any, name: str) -> None:
+    for key_path in (backends.RUN_KEY, backends.APPROVED_KEY):
+        try:
+            with registry.OpenKey(
+                registry.HKEY_CURRENT_USER, key_path, 0, registry.KEY_SET_VALUE,
+            ) as key:
+                registry.DeleteValue(key, name)
+        except FileNotFoundError:
+            pass
+
+
 def _is_owned_script_command(command: object, expected_cmd: str) -> bool:
     """True only when ``command`` equals the canonical managed Run command (ignoring slash/case)."""
     if not isinstance(command, str):
@@ -583,6 +616,7 @@ def reconcile(
     }
     registered: list[str] = []
     unchanged: list[str] = []
+    retired: list[str] = []
     skipped: list[dict[str, str]] = []
     errors: list[str] = []
 
@@ -596,21 +630,6 @@ def reconcile(
         if not has_complete_slot(app_root):
             skipped.append({"app": spec.app, "reason": "no-complete-slot"})
             continue
-        matched_entry = existing_by_fold.get(spec.run_name.casefold())
-        existing_name = matched_entry[0] if matched_entry is not None else spec.run_name
-        current_val = matched_entry[1] if matched_entry is not None else None
-        if spec.app == "agent-dispatch":
-            sched_mode, start_enabled = _dispatch_scheduling_policy(app_root)
-            if not start_enabled or sched_mode == "absent":
-                skipped.append({"app": spec.app, "reason": "opted-out-by-installation-policy"})
-                continue
-            if (
-                sched_mode == "preserve"
-                and current_val is None
-                and not _has_prior_dispatch_autostart(home, backend, initial_ledger)
-            ):
-                skipped.append({"app": spec.app, "reason": "no-prior-autostart-consent"})
-                continue
         script_path = app_root / LOGON_SCRIPT_NAME
         try:
             if enforce_length_limit:
@@ -623,6 +642,29 @@ def reconcile(
         except ValueError as error:
             errors.append(f"{spec.app}: {error}")
             continue
+
+        matched_entry = existing_by_fold.get(spec.run_name.casefold())
+        existing_name = matched_entry[0] if matched_entry is not None else spec.run_name
+        current_val = matched_entry[1] if matched_entry is not None else None
+        if spec.app == "agent-dispatch":
+            sched_mode, start_enabled = _dispatch_scheduling_policy(app_root)
+            if not start_enabled or sched_mode == "absent":
+                if current_val is not None and _is_owned_script_command(current_val, expected_cmd):
+                    try:
+                        _delete_run_value(registry, existing_name)
+                        existing_by_fold.pop(spec.run_name.casefold(), None)
+                        retired.append(spec.app)
+                    except OSError as error:
+                        errors.append(f"{spec.app}: {type(error).__name__}: {error}")
+                skipped.append({"app": spec.app, "reason": "opted-out-by-installation-policy"})
+                continue
+            if (
+                sched_mode == "preserve"
+                and current_val is None
+                and not _has_prior_dispatch_autostart(home, backend, initial_ledger)
+            ):
+                skipped.append({"app": spec.app, "reason": "no-prior-autostart-consent"})
+                continue
 
         if current_val is not None and not _is_owned_script_command(current_val, expected_cmd):
             skipped.append({"app": spec.app, "reason": "foreign-run-value"})
@@ -678,6 +720,7 @@ def reconcile(
         "status": "error" if errors else "ok",
         "registered": registered,
         "unchanged": unchanged,
+        "retired": retired,
         "heldLegacyRun": held_legacy,
         "skipped": skipped,
         "errors": errors,
