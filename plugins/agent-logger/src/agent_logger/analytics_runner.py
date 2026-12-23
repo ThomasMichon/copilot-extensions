@@ -104,15 +104,56 @@ def _terminate_tree(proc: subprocess.Popen[bytes], job: JobHandle | None) -> Non
 
     deadline = time.monotonic() + _CLEANUP_RESERVE_SECONDS
     if sys.platform != "win32":
+        pgid = proc.pid
         try:
-            os.killpg(proc.pid, signal.SIGTERM)
+            os.killpg(pgid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
         except OSError:
             pass
-    else:
+        grace_delta = min(3.0, max(0.1, _CLEANUP_RESERVE_SECONDS / 2.0))
+        grace_end = min(deadline, time.monotonic() + grace_delta)
         try:
-            proc.terminate()
-        except OSError:
+            proc.wait(timeout=max(0.05, grace_end - time.monotonic()))
+        except subprocess.TimeoutExpired:
             pass
+        # Wait briefly for every remaining member of our dedicated process group
+        # (a wrapper can exit on SIGTERM while a SIGTERM-ignoring descendant survives).
+        group_alive = True
+        while time.monotonic() < grace_end:
+            try:
+                os.killpg(pgid, 0)
+            except ProcessLookupError:
+                group_alive = False
+                break
+            except OSError:
+                group_alive = False
+                break
+            time.sleep(0.05)
+        if group_alive or proc.poll() is None:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                pass
+            remaining = max(0.1, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                pass
+            while time.monotonic() < deadline:
+                try:
+                    os.killpg(pgid, 0)
+                except (ProcessLookupError, OSError):
+                    break
+                time.sleep(0.05)
+        return
+
+    try:
+        proc.terminate()
+    except OSError:
+        pass
     grace = min(3.0, max(0.1, _CLEANUP_RESERVE_SECONDS / 2.0))
     try:
         proc.wait(timeout=grace)
@@ -120,16 +161,10 @@ def _terminate_tree(proc: subprocess.Popen[bytes], job: JobHandle | None) -> Non
     except subprocess.TimeoutExpired:
         pass
     if proc.poll() is None:
-        if sys.platform != "win32":
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except OSError:
-                pass
-        else:
-            try:
-                proc.kill()
-            except OSError:
-                pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
         remaining = max(0.1, deadline - time.monotonic())
         try:
             proc.wait(timeout=remaining)

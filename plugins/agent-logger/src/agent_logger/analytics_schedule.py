@@ -484,6 +484,12 @@ def reconcile_analytics_scheduled_task(
 
     logon_type = desired_logon_type()
     execute, arguments = desired_analytics_task_action(home, pythonw=pythonw)
+    work_timeout = max(60, (limit_minutes - 5) * 60)
+
+    if not dry_run:
+        # Refresh owned launcher even when task registration itself is unchanged,
+        # matching application_start.reconcile_windows_scheduled_task.
+        write_analytics_task_launcher(home, work_timeout_seconds=work_timeout)
 
     if (
         existing is not None
@@ -499,9 +505,6 @@ def reconcile_analytics_scheduled_task(
 
     if dry_run:
         return "would-update" if existing is not None else "would-register"
-
-    work_timeout = max(60, (limit_minutes - 5) * 60)
-    write_analytics_task_launcher(home, work_timeout_seconds=work_timeout)
 
     res = _register_analytics_task(
         task_name,

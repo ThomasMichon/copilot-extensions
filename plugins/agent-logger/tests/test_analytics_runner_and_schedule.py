@@ -339,12 +339,22 @@ def test_timed_out_trigger_terminates_wrapper_and_descendant_tree(tmp_path: Path
     _write_sample_corpus(corpus)
 
     child_pid_file = tmp_path / "child.pid"
+    child_script = tmp_path / "term_resistant_child.py"
+    child_script.write_text(
+        """\
+import signal, sys, time
+if sys.platform != "win32":
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+time.sleep(60)
+""",
+        encoding="utf-8",
+    )
     wrapper_script = tmp_path / "slow_wrapper.py"
     wrapper_script.write_text(
         f"""\
-import pathlib, subprocess, sys, time
+import pathlib, subprocess, sys
 child = subprocess.Popen(
-    [sys.executable, "-c", "import time; time.sleep(60)"],
+    [sys.executable, {str(child_script)!r}],
     stdin=subprocess.DEVNULL,
 )
 pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid), encoding="utf-8")
@@ -459,10 +469,13 @@ def test_reconcile_analytics_scheduled_task_lifecycle_and_legacy_migration(
     assert "-RepetitionInterval (New-TimeSpan -Hours 6)" in registered_scripts[-1]
     assert "-MultipleInstances IgnoreNew" in registered_scripts[-1]
 
-    # 3. Second call is idempotent -> unchanged
+    # 3. Second call is idempotent -> unchanged AND refreshes missing launcher
+    launcher.unlink()
+    assert not launcher.exists()
     assert (
         reconcile_analytics_scheduled_task(home, pythonw=pythonw, runner=_fake_ps) == "unchanged"
     )
+    assert launcher.is_file()
 
     # 3b. Changing ONLY start_minute (20 -> 40) detects drift (dry-run & apply)
     _write_config(
