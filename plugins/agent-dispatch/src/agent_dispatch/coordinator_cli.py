@@ -697,17 +697,8 @@ def _cmd_cutover(
     try:
         if not admitted():
             return 3
-        if _config._windows_application_discovery() and not getattr(args, "recover", False):
-            from .windows_application_endpoint import OwnerUnresolved, selected_url
-
-            try:
-                route = selected_url(captured_routing_dir, _config.run_dir())
-            except OwnerUnresolved as error:
-                return refusal(str(error))
-            print(
-                f"agent-dispatch: coordinator reconciliation: {route or 'no live selected application route'}",
-                file=sys.stderr, flush=True,
-            )
+        if not getattr(args, "recover", False) and (error := _config.reconcile_route_error(captured_routing_dir)):
+            return refusal(error)
         if source_replacement or reconcile_existing:
             from .source_start import run_coordinator
 

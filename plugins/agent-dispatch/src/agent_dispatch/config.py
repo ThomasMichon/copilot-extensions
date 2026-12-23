@@ -482,6 +482,20 @@ def _windows_application_discovery() -> bool:
     )
 
 
+def reconcile_route_error(root: Path) -> str | None:
+    if _windows_application_discovery():
+        import sys
+        from .windows_application_endpoint import OwnerUnresolved, selected_url
+
+        try:
+            route = selected_url(root, run_dir())
+        except OwnerUnresolved as error:
+            return str(error)
+        print(f"agent-dispatch: coordinator reconciliation: {route or 'no live selected application route'}",
+              file=sys.stderr, flush=True)
+    return None
+
+
 def has_live_local_coordinator(*, token: str | None = None) -> bool:
     """True if a local coordinator is discoverable **and** answering its probe.
 
