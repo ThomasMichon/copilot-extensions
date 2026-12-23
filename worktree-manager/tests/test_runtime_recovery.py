@@ -71,14 +71,17 @@ def test_raw_recovery_entry_refuses_a_selected_application_before_construction(
     assert adoption.marker.read_bytes() == b"0.6.35-dev1\r\n"
 
 
+@pytest.mark.parametrize("filename", ["worktree-manager.json", pytest.param(
+    "worktree-Manager.json", marks=pytest.mark.skipif(sys.platform != "win32", reason="Windows card path spelling"),
+)])
 def test_application_registry_snapshot_ignores_only_manager_advertisements(
-    adoption: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+    adoption: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, filename: str,
 ) -> None:
     record = json.loads(adoption.path.read_text(encoding="utf-8"))
     record.update(version=2, advisory_cards="application", effective_registrations=[])
     adoption.path.write_text(json.dumps(record), encoding="utf-8")
     (adoption.registry / "old-advertisement.json").write_text('{"provider":"worktree-manager"}', encoding="utf-8")
-    canonical = adoption.registry / "worktree-manager.json"
+    canonical = adoption.registry / filename
     canonical.mkdir()
     read = Path.read_bytes
 

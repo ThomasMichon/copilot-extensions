@@ -218,8 +218,11 @@ def test_legacy_fixed_launcher_arguments_are_not_allowed_on_the_application_card
         providers._bind_manager_application_card(parsed)
 
 
+@pytest.mark.parametrize("filename", ["worktree-manager.json", pytest.param(
+    "worktree-Manager.json", marks=pytest.mark.skipif(os.name != "nt", reason="Windows card path spelling"),
+)])
 def test_legacy_worktrees_with_app_profile_requires_the_application_binstub(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, filename: str,
 ) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
@@ -231,7 +234,7 @@ def test_legacy_worktrees_with_app_profile_requires_the_application_binstub(
     selector = suite / "install-footprint"
     registry = tmp_path / "providers"
     registry.mkdir()
-    card_path = registry / "worktree-manager.json"
+    card_path = registry / filename
     card = _card(tmp_path)
     card["command"] = [str(tmp_path / "legacy-wrapper"), "--legacy-config"]
     card.pop("resident_picker")

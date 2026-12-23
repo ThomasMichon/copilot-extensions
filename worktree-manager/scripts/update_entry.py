@@ -358,6 +358,7 @@ def validate_manager_ownership(
     ))
     _ordinary(registry)
     registrations = sorted(registry.glob("*.json"))
+    canonical_manager_card = registry / "worktree-manager.json"
     selected = os.environ.get("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", "").strip()
     if selected and selected != "worktree-manager":
         raise RuntimeError("Update bootstrap cannot replace a selected alternate provider")
@@ -371,11 +372,11 @@ def validate_manager_ownership(
                 raise RuntimeError(f"Control-plane registration is not a regular file: {path}")
             document = json.loads(path.read_bytes())
         except (OSError, ValueError, RuntimeError):
-            if path.name != "worktree-manager.json":
+            if path != canonical_manager_card:
                 raise
             document = None
         provider = document.get("provider") if isinstance(document, dict) else None
-        if path.name == "worktree-manager.json" and (not isinstance(provider, str) or not provider.strip()):
+        if path == canonical_manager_card and (not isinstance(provider, str) or not provider.strip()):
             if manager_seen and not application:
                 raise RuntimeError("Duplicate Manager registration")
             manager_seen = True
@@ -398,7 +399,7 @@ def validate_manager_ownership(
             and document.get("provider_root") == str(root.absolute())
             and document.get("command") == [str(local_bin / primary)]
         )
-        if not manager_bound and path.name != "worktree-manager.json":
+        if not manager_bound and path != canonical_manager_card:
             raise RuntimeError("Manager registration does not own the selected installation")
     commands: dict[Path, bytes | None] = {}
     for name in ("worktree-manager", "worktree-manager.cmd", "worktree-manager.ps1", "worktree-manager.sh"):

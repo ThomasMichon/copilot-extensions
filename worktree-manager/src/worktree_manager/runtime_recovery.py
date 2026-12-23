@@ -14,8 +14,9 @@ from .runtime_identity import running_slot
 
 def _effective_registrations(registry: Path, advisory: str) -> list[str]:
     result = []
+    canonical_manager_card = registry / "worktree-manager.json"
     for path in sorted(registry.glob("*.json")):
-        canonical = path.name == "worktree-manager.json"
+        canonical = path == canonical_manager_card
         if canonical or advisory == "application":
             try:
                 if (

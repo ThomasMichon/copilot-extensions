@@ -90,6 +90,25 @@ def test_bom_does_not_hide_an_alternate_provider_from_bootstrap(admission: _Admi
     assert card.read_bytes() == body
 
 
+def test_bootstrap_recognizes_the_canonical_card_using_native_path_identity(admission: _Admission) -> None:
+    api, home, commands, payload = admission
+    root = home / ".worktree-manager"
+    card = home / ".agent-worktrees/control-plane-providers.d/WORKTREE-MANAGER.json"
+    card.parent.mkdir(parents=True)
+    card.write_text("{stale", encoding="utf-8")
+    frontdoor = commands / "worktree-manager"
+    body = runtime_launchers._sh_binstub().encode("utf-8")
+    frontdoor.write_bytes(body)
+    if os.name == "nt":
+        assert api["validate_manager_ownership"](root, payload)[frontdoor] == body
+        card.write_text('{"provider":"alternate"}', encoding="utf-8")
+        with pytest.raises(RuntimeError, match="cannot replace another control-plane provider"):
+            api["validate_manager_ownership"](root, payload)
+    else:
+        with pytest.raises(json.JSONDecodeError):
+            api["validate_manager_ownership"](root, payload)
+
+
 @pytest.mark.parametrize("change", ["append", "prepend", "replace", "truncate"])
 def test_unregistered_edited_canonical_launcher_is_preserved(
     admission: _Admission, canonical_launcher: tuple[str, bytes], change: str,

@@ -413,6 +413,7 @@ def _discover_control_plane_provider_manifests(
     except OSError:
         return manifests
     manager_app = _application_layout_selected()
+    canonical_manager_card = root / "worktree-manager.json"
     for path in entries:
         try:
             if not path.is_file():
@@ -440,7 +441,7 @@ def _discover_control_plane_provider_manifests(
         if incumbent is None or manifest.provider == _MANAGER and (
             incumbent.binding_unavailable and not manifest.binding_unavailable
             or incumbent.binding_unavailable == manifest.binding_unavailable
-            and path.name == "worktree-manager.json"
+            and path == canonical_manager_card
         ):
             manifests[manifest.provider] = manifest
     return manifests
