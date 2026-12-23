@@ -1,0 +1,13 @@
+{
+  "comment": "Allow out-of-repo agent-vault __source-start and resident daemon startup on machine-configured and multi-repo hosts while keeping unscoped credential resolution fail-closed, and report plain idle cache_warm status on locked machine-scoped daemons",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "patch"
+    },
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

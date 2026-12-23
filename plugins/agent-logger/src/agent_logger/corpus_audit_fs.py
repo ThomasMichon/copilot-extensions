@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import stat
 import tarfile
 import tempfile
 import zipfile
 import zlib
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -19,6 +20,12 @@ from agent_logger.analytics_io import detect_archive_wrapper_prefix
 from agent_logger.session_codecs import ArchiveMemberDigest, Codec
 from agent_logger.source_roots import SourceLayoutError
 from agent_logger.sync.provenance import existing_real_directory, is_link_or_reparse
+from agent_logger.usage_ledger import (
+    ARTIFACT,
+    MAX_BYTES,
+    SCHEMA,
+    usage_evidence_shard_number,
+)
 
 _MAX_TREE_FILES = 20_000
 _MAX_ABANDONED_CHILDREN = 20
@@ -51,6 +58,11 @@ def parse_sidecar_filename(
         target = suffix.casefold() if case_insensitive else suffix
         if folded.endswith(target) and len(name) > len(suffix):
             return name[: -len(suffix)], member
+    pos = folded.rfind(".usage-evidence.")
+    if pos > 0:
+        logical = folded[pos + 1 :]
+        if usage_evidence_shard_number(logical) is not None:
+            return name[:pos], logical
     return None
 
 
@@ -233,6 +245,50 @@ def compare_live_to_archive(
     return extra_in_live, extra_in_archive, mismatched, len(comparable_live)
 
 
+def _required_adjacent_manifest_shards(
+    sc_path: Path, expected: ArchiveMemberDigest, st: FileStamp
+) -> set[str] | None:
+    """Return shard names required beside an adjacent v2 manifest, or ``None`` if invalid."""
+    if expected.size > MAX_BYTES:
+        return None
+    try:
+        with sc_path.open("rb") as fh:
+            raw = fh.read(expected.size + 1)
+    except OSError:
+        return None
+    if (
+        len(raw) != expected.size
+        or hashlib.sha256(raw).hexdigest() != expected.sha256
+        or file_stamp(sc_path) != st
+    ):
+        return None
+    if b'"shards"' not in raw:
+        return set()
+    try:
+        doc = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeError, RecursionError):
+        return None
+    if (
+        not isinstance(doc, dict)
+        or doc.get("schema") != SCHEMA
+        or type(doc.get("version")) is not int
+        or doc.get("version") != 2
+    ):
+        return set()
+    shards = doc.get("shards")
+    if not isinstance(shards, list) or not shards:
+        return None
+    required: set[str] = set()
+    for entry in shards:
+        if not isinstance(entry, dict):
+            return None
+        name = entry.get("name")
+        if not isinstance(name, str) or usage_evidence_shard_number(name) is None:
+            return None
+        required.add(name)
+    return required
+
+
 def sidecars_agree_with_archive_hashed(
     archived_root: Path,
     session_id: str,
@@ -242,45 +298,79 @@ def sidecars_agree_with_archive_hashed(
 ) -> tuple[bool, list[str], dict[Path, FileStamp], dict[str, str]]:
     """Verify every existing reader-preferred archive sidecar matches the archive bytes.
 
-    Includes ``usage-evidence.json`` alongside ``sessions.SIDECAR_MEMBERS``
-    because analytics prefers adjacent ``<id>.usage-evidence.json`` over an
-    embedded archive member. Checks archive-member presence and exact byte size
-    before reading so stale oversized sidecars are never hashed to EOF, and
-    returns ``(ok, mismatches, sidecar_stamps, verified_sha256_by_path)`` so
-    callers keep the exact raw hash from the verified read without a second
-    TOCTOU window.
+    Includes ``usage-evidence.json`` and canonical evidence shards alongside
+    ``sessions.SIDECAR_MEMBERS`` because analytics prefers adjacent evidence
+    files over embedded archive members, and requires every shard referenced by
+    an adjacent v2 manifest to be present and matching before live retirement.
+    Checks archive-member presence and exact byte size before reading so stale
+    oversized sidecars are never hashed to EOF, and returns
+    ``(ok, mismatches, sidecar_stamps, verified_sha256_by_path)`` so callers
+    keep the exact raw hash from the verified read without a second TOCTOU window.
     """
     mismatches: list[str] = []
     sidecar_stamps: dict[Path, FileStamp] = {}
     sidecar_hashes: dict[str, str] = {}
-    for member in READER_PREFERRED_SIDECARS:
+    required_adjacent_shards: set[str] = set()
+    resolved_paths = (
+        sidecar_paths
+        if sidecar_paths is not None
+        else sidecar_paths_for_id(archived_root, session_id)
+    )
+
+    def _check_member(member: str, *, required: bool) -> bool:
         sc_path = (
-            sidecar_paths[member]
-            if sidecar_paths is not None and member in sidecar_paths
+            resolved_paths[member]
+            if member in resolved_paths
             else archived_root / f"{session_id}.{member}"
         )
         try:
             sc_path.lstat()
         except FileNotFoundError:
-            continue
+            if required:
+                mismatches.append(member)
+            return False
         st = file_stamp(sc_path)
         if st is None:
             mismatches.append(member)
-            continue
+            return False
         sidecar_stamps[sc_path] = st
         expected = archive_digests.get(member)
         if expected is None or st[2] != expected.size:
             mismatches.append(member)
-            continue
+            return False
         try:
             sc_digest = hash_regular_file(sc_path, expected_size=expected.size)
         except (OSError, SourceLayoutError):
             mismatches.append(member)
-            continue
+            return False
         if sc_digest != expected or file_stamp(sc_path) != st:
             mismatches.append(member)
-            continue
+            return False
         sidecar_hashes[str(sc_path)] = sc_digest.sha256
+        if member == ARTIFACT:
+            req = _required_adjacent_manifest_shards(sc_path, expected, st)
+            if req is None:
+                mismatches.append(member)
+                return False
+            required_adjacent_shards.update(req)
+        return True
+
+    for member in READER_PREFERRED_SIDECARS:
+        _check_member(member, required=False)
+
+    extra_members = sorted(
+        {
+            *(m for m in resolved_paths if m not in READER_PREFERRED_SIDECARS),
+            *(
+                m
+                for m in archive_digests
+                if usage_evidence_shard_number(m) is not None
+            ),
+            *required_adjacent_shards,
+        }
+    )
+    for member in extra_members:
+        _check_member(member, required=member in required_adjacent_shards)
     return not mismatches, mismatches, sidecar_stamps, sidecar_hashes
 
 
@@ -399,7 +489,9 @@ class ArchivedStoreIndex:
         found.sort(key=lambda p: p.name)
         return found
 
-    def sidecars_for(self, session_id: str) -> dict[str, Path]:
+    def sidecars_for(
+        self, session_id: str, *, extra_members: Iterable[str] = ()
+    ) -> dict[str, Path]:
         self._ensure_fresh()
         key = self._key(session_id)
         found: dict[str, Path] = {}
@@ -411,9 +503,10 @@ class ArchivedStoreIndex:
             if is_link_or_reparse(existing, info.st_mode) or not stat.S_ISREG(info.st_mode):
                 raise SourceLayoutError(f"session sidecar is not regular: {existing}")
             found[member] = existing
-        # O(1) direct probe for unindexed reader-preferred sidecars catches
-        # same-tick concurrent creations even when directory mtime is unchanged.
-        for member in READER_PREFERRED_SIDECARS:
+        # O(1) direct probe for unindexed reader-preferred sidecars and known
+        # archive evidence shards catches same-tick concurrent creations even
+        # when directory mtime is unchanged, without extra directory scans.
+        for member in (*READER_PREFERRED_SIDECARS, *extra_members):
             if member in found:
                 continue
             cand = self.root / f"{session_id}.{member}"
@@ -472,11 +565,14 @@ def sidecar_paths_for_id(
     session_id: str,
     *,
     store_index: ArchivedStoreIndex | None = None,
+    extra_members: Iterable[str] = (),
 ) -> dict[str, Path]:
     """Return ``{member_name: path}`` for all recognized sidecars of *session_id*."""
     if store_index is not None and store_index.root == archived_root:
-        return store_index.sidecars_for(session_id)
-    return ArchivedStoreIndex(archived_root).sidecars_for(session_id)
+        return store_index.sidecars_for(session_id, extra_members=extra_members)
+    return ArchivedStoreIndex(archived_root).sidecars_for(
+        session_id, extra_members=extra_members
+    )
 
 
 def read_present_sidecars_bounded(

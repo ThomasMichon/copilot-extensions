@@ -34,7 +34,8 @@ def snapshot_app(
     data: dict[str, Any] = {
         "worktrees_complete": True, "sessions_available": True, "live_available": True,
         "rows": [], "loopback_rows": [], "loopback_cold": False, "warm_calls": [],
-        "live_count": 5, "inventory_rows": [], "expected_owners": {"local-0", "local-1"},
+        "live_count": 5, "inventory_rows": [], "inventory_complete": True,
+        "expected_owners": {"local-0", "local-1"},
         "live_registered_at": 100.0,
     }
     candidates = {
@@ -104,7 +105,7 @@ def snapshot_app(
             "carrier": missing,
             "local-0": fresh if data["worktrees_complete"] else missing,
             "local-1": missing if data["loopback_cold"] else fresh,
-            "inventory-only": fresh,
+            "inventory-only": fresh if data["inventory_complete"] else missing,
         }}
 
     cache = LocalCache()
@@ -239,6 +240,63 @@ async def test_registered_inventory_without_a_spawn_agent_remains_authoritative(
     assert {row["id"] for row in frame.worktrees} == {"inventory-row"}
     assert len(frame.agents) == (8 if enabled_roster else 0)
     assert all(row["name"] != "inventory-only" for row in frame.agents)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_partial_local_worktrees_reach_cold_hub_and_preserve_unobserved_rows(
+    snapshot_app: tuple[FastAPI, dict[str, Any]], legacy: bool,
+) -> None:
+    app, data = snapshot_app
+    app.state.resolver.inventory_sources["inventory-only"] = AgentConfig(
+        name="inventory-only", project="inventory", worktree_discovery=True,
+    )
+    data["expected_owners"].add("inventory-only")
+    data.update(
+        rows=[{"id": "owned-1", "path": "/first"}],
+        inventory_rows=[{"id": "unconfirmed"}],
+        inventory_complete=False,
+    )
+    runtime = _runtime(app)
+    runtime.client._connected_event.set()
+    store = FederationHubStore()
+    capabilities = {} if legacy else {COLLECTION_SNAPSHOTS: 1}
+    hello = runtime.client._build_hello().model_copy(update={"capabilities": capabilities})
+    ack = store.register_spoke(hello).model_copy(update={"capabilities": capabilities})
+
+    def apply_delivered() -> None:
+        while not runtime.client._outbound.empty():
+            frame = parse_wire_frame(runtime.client._outbound.get_nowait())
+            if isinstance(frame, SnapshotFrame):
+                assert not legacy
+                assert store.apply_snapshot(frame)
+            else:
+                assert isinstance(frame, StateDeltaFrame)
+                assert store.apply_delta(frame)
+
+    await runtime._handle_connected(ack)
+    apply_delivered()
+    assert {row["id"] for row in store.list_worktrees()} == {"owned-1"}
+    if not legacy:
+        assert store.list_spokes()[0]["collection_completeness"]["worktrees"] == "incomplete"
+
+    data.update(rows=[{"id": "owned-1", "path": "/elsewhere"}, {"id": "owned-2"}])
+    await runtime._sync_once()
+    apply_delivered()
+    assert {row["id"]: row.get("path") for row in store.list_worktrees()} == {
+        "owned-1": "/first", "owned-2": None,
+    }
+
+    data.update(
+        rows=[{"id": "owned-2"}],
+        inventory_complete=True,
+        inventory_rows=[{"id": "confirmed"}],
+    )
+    await runtime._sync_once()
+    apply_delivered()
+    assert {row["id"] for row in store.list_worktrees()} == {"owned-2", "confirmed"}
+    if not legacy:
+        assert store.list_spokes()[0]["collection_completeness"]["worktrees"] == "complete"
 
 
 @pytest.mark.asyncio

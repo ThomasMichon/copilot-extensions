@@ -693,3 +693,232 @@ def test_republish_tombstone_clears_real_managed_mux_cache_and_unblocks_reclaim(
     finally:
         cache.close()
         server.close()
+
+
+@pytest.mark.parametrize(
+    "outage_result",
+    [
+        {"applied": False, "reason": "monitor-unavailable"},
+        {"applied": False, "reason": "closed"},
+        {"applied": False},
+    ],
+)
+def test_republish_continues_past_stale_revision_rejection_and_retries_outages(
+    tmp_path: Path, outage_result: dict[str, Any],
+) -> None:
+    """A per-entry stale_revision rejection must not head-of-line block later
+    valid mappings, while genuine monitor outages and unclassified failures
+    still return False so the caller retries them."""
+    registry = mux_mapping_registry.MuxMappingRegistry(tmp_path / "mux-mapping.json")
+    assert registry.register(
+        _entry("wt-stale-a", mux_bin="tmux", session_incarnation="$1:100", mapping_revision=2)
+    )["applied"]
+    assert registry.register(
+        _entry("wt-stale-b", mux_bin="tmux", session_incarnation="$2:200", mapping_revision=1)
+    )["applied"]
+    assert registry.register(
+        _entry("wt-valid", mux_bin="tmux", session_incarnation="$3:300", mapping_revision=2)
+    )["applied"]
+
+    live_map: dict[str, str | None] = {
+        "wt-stale-a": "$1:100", "wt-stale-b": "$2:200", "wt-valid": "$3:300",
+    }
+    republisher = mux_daemon_live.LiveMappingRepublisher()
+
+    # Pass 1: stale_revision on earlier rows must not block wt-valid, and pass completes.
+    attempted: list[str] = []
+
+    def publish_with_stale(entry: dict[str, Any], *, ensure_monitor: bool = False) -> dict[str, Any]:
+        wid = str(entry["worktree_id"])
+        attempted.append(wid)
+        if wid == "wt-stale-a":
+            return {"applied": False, "reason": "stale_revision", "current_revision": 5}
+        if wid == "wt-stale-b":
+            return {"applied": False, "reason": "stale_revision", "current_revision": 14}
+        return {"applied": True, "revision": int(entry["mapping_revision"])}
+
+    assert republisher.republish(
+        registry, ensure_monitor=False, publish=publish_with_stale,
+        enumerate_sessions=lambda _: live_map,
+    ) is True
+    assert attempted == ["wt-stale-a", "wt-stale-b", "wt-valid"]
+    # Registry revisions remain untouched (no revision reset or fencing bypass).
+    assert _require_entry(registry, "proj", "wt-stale-a")["mapping_revision"] == 2
+    assert _require_entry(registry, "proj", "wt-stale-b")["mapping_revision"] == 1
+
+    # Pass 2: a genuine outage or unclassified non-applied result still fails the pass for retry.
+    attempted.clear()
+
+    def publish_with_outage(entry: dict[str, Any], *, ensure_monitor: bool = False) -> dict[str, Any]:
+        wid = str(entry["worktree_id"])
+        attempted.append(wid)
+        if wid == "wt-stale-a":
+            return {"applied": False, "reason": "stale_revision", "current_revision": 5}
+        if wid == "wt-stale-b":
+            return dict(outage_result)
+        return {"applied": True, "revision": int(entry["mapping_revision"])}
+
+    assert republisher.republish(
+        registry, ensure_monitor=False, publish=publish_with_outage,
+        enumerate_sessions=lambda _: live_map,
+    ) is False
+    assert attempted == ["wt-stale-a", "wt-stale-b"]
+
+
+def test_republish_stale_revision_tombstone_does_not_stick_pending_queue(
+    tmp_path: Path,
+) -> None:
+    """A stale_revision rejection on a tombstone means the monitor already holds
+    a newer revision; neither initial retirement nor pending retry should trap
+    the tombstone in _pending_tombstones forever."""
+    registry = mux_mapping_registry.MuxMappingRegistry(tmp_path / "mux-mapping.json")
+    assert registry.register(
+        _entry("wt-stale-dead", mux_bin="tmux", session_incarnation="$1:100", mapping_revision=2)
+    )["applied"]
+    assert registry.register(
+        _entry("wt-retry-dead", mux_bin="tmux", session_incarnation="$2:200", mapping_revision=1)
+    )["applied"]
+    assert registry.register(
+        _entry("wt-alive", mux_bin="tmux", session_incarnation="$3:300", mapping_revision=2)
+    )["applied"]
+
+    now = [100.0]
+    republisher = mux_daemon_live.LiveMappingRepublisher(
+        verify_interval_s=20.0, clock=lambda: now[0],
+    )
+    retry_outage = [True]
+    published: list[tuple[str, bool]] = []
+
+    def publish(entry: dict[str, Any], *, ensure_monitor: bool = False) -> dict[str, Any]:
+        wid = str(entry["worktree_id"])
+        published.append((wid, bool(entry["live"])))
+        if wid == "wt-stale-dead":
+            return {"applied": False, "reason": "stale_revision", "current_revision": 5}
+        if wid == "wt-retry-dead":
+            if retry_outage[0]:
+                return {"applied": False, "reason": "monitor-unavailable"}
+            return {"applied": False, "reason": "stale_revision", "current_revision": 3}
+        return {"applied": True, "revision": int(entry["mapping_revision"])}
+
+    # Pass 1: wt-stale-dead is terminally fenced (not queued); wt-retry-dead hits outage (queued).
+    assert republisher.republish(
+        registry, ensure_monitor=False, publish=publish,
+        enumerate_sessions=lambda _: {"wt-alive": "$3:300"},
+    ) is False
+    assert ("wt-alive", True) in published
+    assert republisher.has_pending_tombstones is True
+
+    # Pass 2: monitor recovers and reports stale_revision for wt-retry-dead -> queue drains.
+    now[0] = 101.0
+    retry_outage[0] = False
+    published.clear()
+    assert republisher.republish(
+        registry, ensure_monitor=False, publish=publish,
+        enumerate_sessions=lambda _: {"wt-alive": "$3:300"},
+    ) is True
+    assert published == [("wt-retry-dead", False), ("wt-alive", True)]
+    assert republisher.has_pending_tombstones is False
+
+
+def test_republish_real_managed_mux_cache_preserves_fencing_and_publishes_later_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real consumer proof over mux-live-v1 -> ManagedMuxCache: a leading stale
+    revision keeps its higher cached revision fenced while later valid rows
+    (including reviving an older cached tombstone) still publish and advance
+    the daemon's backstop cadence without spin-looping."""
+    monkeypatch.syspath_prepend(str(_AGENT_WORKTREES_SRC))
+    mux_link = importlib.import_module("agent_worktrees.mux_link")
+
+    cache = mux_link.ManagedMuxCache(tmp_path / "mux-cache.json")
+    assert cache.apply_observation({
+        "project": "proj",
+        "worktree_id": "wt-stale",
+        "mux_session": "wt-stale",
+        "session_incarnation": "$1:500",
+        "panes": [{"pane_id": "%1", "role": "head", "live": True}],
+        "attached_clients": 1,
+        "live": True,
+        "mapping_revision": 5,
+    }) == {"applied": True, "revision": 5}
+    assert cache.apply_observation({
+        "project": "proj",
+        "worktree_id": "wt-revive",
+        "mux_session": "wt-revive",
+        "session_incarnation": "$2:100",
+        "panes": [{"pane_id": "%2", "role": "head", "live": False}],
+        "attached_clients": 0,
+        "live": False,
+        "mapping_revision": 1,
+    }) == {"applied": True, "revision": 1}
+
+    server = CoalescingServer(mux_link.build_compute(cache), linger_seconds=5.0, subscriber_ttl=30.0)
+    server.start()
+    lock = tmp_path / "status-monitor.lock"
+    rv = server.rendezvous()
+    lock.write_text(json.dumps({
+        "managed_mux_endpoint": rv["endpoint"],
+        "managed_mux_token": rv["token"],
+        "managed_mux_generation": rv["generation"],
+    }), encoding="utf-8")
+
+    registry = mux_mapping_registry.MuxMappingRegistry(mux_daemon.registry_path(tmp_path))
+    assert registry.register(
+        _entry("wt-stale", mux_session="wt-stale", mux_bin="tmux",
+               session_incarnation="$1:200", mapping_revision=2)
+    )["applied"]
+    assert registry.register(
+        _entry("wt-revive", mux_session="wt-revive", mux_bin="tmux",
+               session_incarnation="$2:200", mapping_revision=2)
+    )["applied"]
+    assert registry.register(
+        _entry("wt-new", mux_session="wt-new", mux_bin="tmux",
+               session_incarnation="$3:100", mapping_revision=1)
+    )["applied"]
+
+    monkeypatch.setattr(
+        mux_discovery, "run_mux_child",
+        lambda argv, **kw: subprocess.CompletedProcess(
+            argv, 0,
+            stdout="wt-stale\t$1:200\nwt-revive\t$2:200\nwt-new\t$3:100\n",
+            stderr="",
+        ),
+    )
+    monkeypatch.setattr(mux_daemon, "_status_monitor_lock_path", lambda: lock)
+    monkeypatch.setattr(mux_attached_clients.AttachedClientObserver, "observe", lambda self, reg: None)
+    monkeypatch.setattr(restart_observer.RestartObserver, "observe", lambda self, reg: None)
+
+    republish_calls: list[bool] = []
+    real_republish = mux_daemon._republish_live_mappings
+
+    def spy_republish(*args: Any, **kwargs: Any) -> bool:
+        outcome = real_republish(*args, **kwargs)
+        republish_calls.append(outcome)
+        return outcome
+
+    monkeypatch.setattr(mux_daemon, "_republish_live_mappings", spy_republish)
+
+    try:
+        assert mux_daemon.run_daemon_foreground(
+            tmp_path, poll_interval_s=0, max_iterations=4, backstop_interval_s=20.0,
+        ) == 0
+        # Daemon completed the pass on tick 1 and did not spin on ticks 2..4.
+        assert republish_calls == [True]
+        # Revision fencing preserved on wt-stale (remained at rev 5, not regressed to rev 2).
+        stale_cached = cache.get("proj", "wt-stale")
+        assert stale_cached is not None
+        assert stale_cached["mapping_revision"] == 5
+        assert stale_cached["session_incarnation"] == "$1:500"
+        # Later valid rows published despite leading stale_revision rejection.
+        revived_cached = cache.get("proj", "wt-revive")
+        assert revived_cached is not None
+        assert revived_cached["live"] is True
+        assert revived_cached["mapping_revision"] == 2
+        new_cached = cache.get("proj", "wt-new")
+        assert new_cached is not None
+        assert new_cached["live"] is True
+        assert new_cached["mapping_revision"] == 1
+        assert {"wt-revive", "wt-new"}.issubset(cache.live_session_names())
+    finally:
+        cache.close()
+        server.close()

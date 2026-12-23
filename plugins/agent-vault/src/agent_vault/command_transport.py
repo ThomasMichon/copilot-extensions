@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 from .cache_warm_selection import KEY_ACTIONS, MUTATION_ACTIONS, PASSWORD_ACTIONS, READ_ACTIONS
+from .rendezvous import is_local_native_endpoint
 
 if TYPE_CHECKING:
     from .config import ResolvedVault
@@ -102,6 +103,7 @@ class CommandRoute:
     sender: Sender | None = None
     host_owned_selection: bool = False
     delegated_core: bool = False
+    native_local_only: bool = False
 
     def qualify_health(self, reply: dict[str, Any]) -> dict[str, Any]:
         # These flags describe the local connector, not properties supplied by the peer.
@@ -195,8 +197,12 @@ def send_command(
 
     host, port = boundary.host, context.port
     discovery_error: RuntimeError | None = None
+    native_local_only = _route is not None and _route.native_local_only
     try:
-        discovered = boundary.discover(context, strict=strict_endpoint)
+        if native_local_only:
+            discovered = boundary.discover(context, strict=True, native_local_only=True)
+        else:
+            discovered = boundary.discover(context, strict=strict_endpoint)
     except (boundary.unavailable, boundary.invalid) as error:
         if not strict_endpoint:
             raise
@@ -204,7 +210,7 @@ def send_command(
     discovered_unix: str | None = None
     discovered_pipe: str | None = None
     if discovered is not None:
-        if boundary.is_wsl:
+        if boundary.is_wsl and not native_local_only:
             # A host pipe/socket is not dialable from the guest; use its advertised TCP alternate.
             usable = discovered.usable(lambda transport: transport == "tcp")
             if usable is not None:
@@ -266,6 +272,20 @@ def send_command(
             )
         remember(sender, transport, result)
         return tag(result, transport)
+
+    if native_local_only:
+        if discovery_error is not None:
+            raise discovery_error
+        if discovered is None or not is_local_native_endpoint(discovered, is_windows=boundary.is_windows):
+            return None
+        request = project(request)
+        if discovered_pipe is not None and boundary.is_windows:
+            pipe = discovered_pipe
+            return native(lambda raw, wait: boundary.pipe_send(pipe, raw, wait), "discovered-pipe")
+        if discovered_unix is not None and not boundary.is_windows:
+            path = discovered_unix
+            return native(lambda raw, wait: boundary.socket_send(raw, wait, path=path), "discovered-unix")
+        return None
 
     request = project(request)
     extension_context = boundary.transport_context(

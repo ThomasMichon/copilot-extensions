@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any, cast
 
 from . import __version__, daemon_health
 from .core_install import core_status
@@ -96,6 +97,14 @@ def _print_alignment(cov: Coverage) -> None:
 
 
 def cmd_doctor(rest: list[str]) -> int:
+    if "--footprint-convergence" in rest:
+        import argparse
+        from . import footprint_convergence
+
+        parser = argparse.ArgumentParser(prog="worktree-manager doctor", allow_abbrev=False)
+        parser.add_argument("--footprint-convergence", action="store_true")
+        footprint_convergence.add_options(parser)
+        return footprint_convergence.render(parser.parse_args(rest))
     apply_daemon_health = "--apply-daemon-health" in rest
     json_mode = "--json" in rest
     statuses = detect_baseline()
@@ -213,8 +222,7 @@ def cmd_doctor(rest: list[str]) -> int:
         print(f"  mux-daemon health ({label}):")
         before = daemon_report.get("before")
         detail_source = before if apply_daemon_health and isinstance(before, dict) else daemon_report
-        details = detail_source.get("findings")
-        for finding in details if isinstance(details, list) else []:
+        for finding in cast(list[dict[str, Any]], detail_source.get("findings", [])):
             summary = finding.get("summary") or finding.get("kind", "unknown")
             targets = finding.get("targets") or []
             target_bits = ", ".join(
@@ -224,8 +232,7 @@ def cmd_doctor(rest: list[str]) -> int:
             )
             suffix = f" -> {target_bits}" if target_bits else ""
             print(f"    ! {summary}{suffix}")
-        actions = daemon_report.get("actions")
-        for action in actions if isinstance(actions, list) else []:
+        for action in cast(list[dict[str, Any]], daemon_report.get("actions", [])):
             if action.get("blocked"):
                 print(f"      - {action.get('kind')}: blocked ({action.get('reason')})")
                 continue

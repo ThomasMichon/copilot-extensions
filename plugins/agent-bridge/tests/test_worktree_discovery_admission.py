@@ -15,6 +15,7 @@ from agent_procutil._interpreter import physical_executable
 from agent_bridge.agent_registry import AgentConfig, AgentResolver
 from agent_bridge.routes import worktree_refresh as refresh
 from agent_bridge.routes import worktrees as wt
+from agent_bridge.routes.worktree_entry import WorktreeEntry
 from agent_bridge.worktree_refresh_runtime import FrozenRefresh, capture_refresh
 
 pytestmark = [pytest.mark.guard, pytest.mark.asyncio]
@@ -37,6 +38,69 @@ def _valid_payload(worktree_id: str = "w1") -> str:
             "status": "active",
         }],
     })
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+async def test_local_refresh_waits_for_same_source_but_not_other_fleet_reads(
+    monkeypatch: pytest.MonkeyPatch, shutdown: bool,
+) -> None:
+    resolver = _resolver("local", "peer")
+    cache = wt.WorktreeDiscoveryCache()
+    cache.start(resolver)
+    starts = {name: asyncio.Event() for name in resolver.agents}
+    releases = {name: asyncio.Event() for name in resolver.agents}
+    local_calls: list[bool] = []
+    second_entered = asyncio.Event()
+    original = cache._crawl_agent
+
+    async def read(
+        project: str, args: list[str], *, timeout: float | None = None,
+    ) -> tuple[str | None, str]:
+        classified = "--classify" in args
+        if project == "local":
+            local_calls.append(classified)
+        if classified:
+            starts[project].set()
+            await releases[project].wait()
+        return _valid_payload("local-classified" if classified else "local-only"), ""
+
+    async def crawl_agent(
+        name: str, config: AgentConfig, resolver: AgentResolver, *,
+        epoch: int | None = None, classify: bool = True,
+    ) -> list[WorktreeEntry]:
+        if name == "local" and not classify:
+            second_entered.set()
+        return await original(name, config, resolver, epoch=epoch, classify=classify)
+
+    monkeypatch.setattr(wt, "_run_local_ex", read)
+    monkeypatch.setattr(cache, "_crawl_agent", crawl_agent)
+    fleet = asyncio.create_task(cache.crawl(resolver))
+    try:
+        await asyncio.wait_for(starts["local"].wait(), timeout=2)
+        await asyncio.wait_for(starts["peer"].wait(), timeout=2)
+        local = cache.warm_local_if_stale({"local"})
+        assert local is not None
+        await asyncio.wait_for(second_entered.wait(), timeout=2)
+        assert local_calls == [True]
+        assert not local.done()
+
+        if shutdown:
+            await cache.stop()
+            assert not local.done()
+
+        releases["local"].set()
+        await asyncio.wait_for(asyncio.shield(local), timeout=2)
+        assert local_calls == ([True] if shutdown else [True, False])
+        assert not fleet.done()
+        releases["peer"].set()
+        await asyncio.wait_for(asyncio.shield(fleet), timeout=2)
+        if not shutdown:
+            assert [row.id for row in cache.get_all()["local"]] == ["local-only"]
+    finally:
+        for event in releases.values():
+            event.set()
+        await fleet
+        await cache.stop()
 
 
 async def test_two_native_timeouts_open_circuit_preserve_rows_and_suppress_during_cooldown(

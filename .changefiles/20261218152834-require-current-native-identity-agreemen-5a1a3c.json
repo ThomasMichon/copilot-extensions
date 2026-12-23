@@ -1,0 +1,9 @@
+{
+  "comment": "Require current native identity agreement before handing off durable managed messages accepted before a native session was assigned.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

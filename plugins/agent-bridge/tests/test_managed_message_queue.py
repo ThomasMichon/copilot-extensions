@@ -363,33 +363,55 @@ async def test_queue_consumption_rolls_back_with_failed_turn_write(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("changed", ["holder", "stored", "client"])
+@pytest.mark.parametrize("changed", ["holder", "stored", "client", "none"])
+@pytest.mark.parametrize("original_native", [True, False])
 async def test_consumer_requires_original_native_in_memory_and_storage(
     session_manager: SessionManager, spawn_target: SpawnTarget,
     mock_acp_client: MagicMock, _patch_spawn: Any, _patch_acp: Any, changed: str,
+    original_native: bool,
 ) -> None:
     session = await session_manager.start_session(spawn_target)
     assert session.acp_session_id
     mock_acp_client.is_running = False
+    if not original_native:
+        session.acp_session_id = None
+        mock_acp_client.acp_session_id = None
+        session_manager.db.execute_write(
+            "UPDATE sessions SET acp_session_id=NULL WHERE id=?", (session.session_id,),
+        )
     path = f"/api/v1/sessions/{session.session_id}/messages"
     payload = {"prompt": "original native only", "idempotency_key": "churn"}
     async with _client(session_manager) as client:
         accepted = await client.post(path, json=payload)
         assert accepted.status_code == 202
+        if not original_native:
+            assert accepted.json()["native_session_id"] is None
+            session.acp_session_id = "first-native"
+            mock_acp_client.acp_session_id = "first-native"
+            session_manager.db.execute_write(
+                "UPDATE sessions SET acp_session_id=? WHERE id=?", ("first-native", session.session_id),
+            )
         if changed == "holder":
             session.acp_session_id = "other-native"
         elif changed == "client":
             mock_acp_client.acp_session_id = "other-native"
-        else:
+        elif changed == "stored":
             session_manager.db.execute_write(
                 "UPDATE sessions SET acp_session_id=? WHERE id=?", ("other-native", session.session_id),
             )
         mock_acp_client.is_running = True
         await session_manager._drain_pending_prompts(session)
         recovered = await client.post(path, json=payload)
-        assert recovered.json()["delivery_state"] == "target_changed"
+        assert recovered.json()["delivery_state"] == (
+            "handoff_committed" if changed == "none" else "target_changed"
+        )
         assert recovered.json()["queue_id"] == accepted.json()["queue_id"]
-        mock_acp_client.send_prompt.assert_not_awaited()
+        if changed == "none":
+            assert session._prompt_task is not None
+            await session._prompt_task
+            mock_acp_client.send_prompt.assert_awaited_once_with(payload["prompt"])
+        else:
+            mock_acp_client.send_prompt.assert_not_awaited()
 
 
 @pytest.mark.asyncio

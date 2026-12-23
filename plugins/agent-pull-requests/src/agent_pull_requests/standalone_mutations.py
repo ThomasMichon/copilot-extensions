@@ -37,6 +37,7 @@ from .standalone_cli import (
     resolve_target,
     run_author_capabilities,
     run_bar,
+    run_bundle,
     run_cursor,
     run_diff,
     run_file,
@@ -162,6 +163,8 @@ def dispatch_standalone_verb(
         return run_diff(args, watch_request=watch_request, state_root=root)
     if cmd == "file":
         return run_file(args, watch_request=watch_request, state_root=root)
+    if cmd == "bundle":
+        return run_bundle(args, watch_request=watch_request, state_root=root)
     if cmd == "threads":
         return run_threads(args, watch_request=watch_request, state_root=root)
     if cmd == "cursor":

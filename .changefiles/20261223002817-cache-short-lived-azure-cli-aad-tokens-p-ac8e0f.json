@@ -1,0 +1,9 @@
+{
+  "comment": "Cache short-lived Azure CLI AAD tokens, parallelize ADO diff blob fetches, and add single-process standalone bundle verb.",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}

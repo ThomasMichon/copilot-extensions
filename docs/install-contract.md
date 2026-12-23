@@ -6618,6 +6618,11 @@ construction retry when an existing candidate has a classified content or
 health repair requirement. Retained incoming inputs are checked again before
 that attempt, using the same acquisition/construction deadline. A healthy
 selected repair generation for the same source/profile can be reused.
+For agent-containers, removing the former no-op `__source-start` callback is a
+classified repair when every other declaration field is identical. This lets a
+retained source select its intended declaration in a distinct slot without
+replaying the removed callback or rewriting the completed slot. Other valid
+callback differences still require explicit repair.
 Malformed incumbent selection metadata is not an admission requirement.
 Explicit `--repair` starts directly with a distinct generation and does not
 add another repair attempt. Fresh-construction failures, changed incoming

@@ -183,7 +183,10 @@ async def _connect(
 
 
 async def request_via_socket(
-    socket_path: str | Path, request: dict[str, Any],
+    socket_path: str | Path,
+    request: dict[str, Any],
+    *,
+    skip_admission: bool = False,
 ) -> dict[str, Any] | None:
     """Send one op ``request`` to the serve daemon; return the parsed response.
 
@@ -196,10 +199,24 @@ async def request_via_socket(
     req = dict(request)
     application = req.get("op") in {"call", "list"}
     if application:
-        admission = await asyncio.to_thread(incoming.ensure_current, socket_path)
-        req.update(await asyncio.to_thread(
-            execution_context.request_fields, socket_path, str(req.get("bridge") or ""),
-        ))
+        if skip_admission:
+            layout = await asyncio.to_thread(incoming.require_selected)
+            admission = (
+                incoming.Admission(generation=layout[0], root=str(layout[2]))
+                if layout is not None
+                else None
+            )
+            req.update(await asyncio.to_thread(
+                execution_context.request_fields,
+                socket_path,
+                str(req.get("bridge") or ""),
+                scoped=True,
+            ))
+        else:
+            admission = await asyncio.to_thread(incoming.ensure_current, socket_path)
+            req.update(await asyncio.to_thread(
+                execution_context.request_fields, socket_path, str(req.get("bridge") or ""),
+            ))
         if admission is not None:
             req["generation"] = admission.generation
             req["runtime_root"] = admission.root
@@ -266,8 +283,10 @@ async def _qualified_request(
     return req
 
 
-async def call_via_socket(socket_path: str | Path, bridge: str, tool: str,
-                          arguments: dict[str, Any]) -> dict[str, Any]:
+async def call_via_socket(
+    socket_path: str | Path, bridge: str, tool: str, arguments: dict[str, Any],
+    *, skip_admission: bool = False,
+) -> dict[str, Any]:
     """Send one ``call`` over the serve socket and return the parsed response.
 
     Raises ``OSError`` if the socket can't be reached (caller falls back to the
@@ -276,6 +295,7 @@ async def call_via_socket(socket_path: str | Path, bridge: str, tool: str,
     resp = await request_via_socket(
         socket_path,
         {"op": "call", "bridge": bridge, "tool": tool, "arguments": arguments},
+        skip_admission=skip_admission,
     )
     from .incoming import validate_call_reply
 
@@ -287,7 +307,9 @@ async def call_via_socket(socket_path: str | Path, bridge: str, tool: str,
     return validated
 
 
-async def list_tools_via_socket(socket_path: str | Path, bridge: str) -> dict[str, Any]:
+async def list_tools_via_socket(
+    socket_path: str | Path, bridge: str, *, skip_admission: bool = False,
+) -> dict[str, Any]:
     """Send one ``list`` over the serve socket and return the parsed response.
 
     Returns the bridge's tool catalog exactly as a live session would see it
@@ -301,6 +323,7 @@ async def list_tools_via_socket(socket_path: str | Path, bridge: str) -> dict[st
     resp = await request_via_socket(
         socket_path,
         {"op": "list", "bridge": bridge},
+        skip_admission=skip_admission,
     )
     if resp is None:
         raise OSError("serve socket closed without a response")

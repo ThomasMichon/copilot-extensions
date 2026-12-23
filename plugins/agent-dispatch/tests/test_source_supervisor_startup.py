@@ -122,6 +122,41 @@ def _command(
     return lambda: source_start.command(argparse.Namespace(json=True))
 
 
+@pytest.mark.parametrize("denied", [True, False])
+def test_source_start_refuses_mixed_token_before_launcher_or_cutover(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    denied: bool,
+) -> None:
+    from agent_dispatch import config, installation_policy, source_start
+    from agent_dispatch import windows_coordinator_owner as owner
+    from zdd import routing
+
+    command = _command(monkeypatch, tmp_path)
+    monkeypatch.setattr(config, "routing_dir", lambda: tmp_path)
+    monkeypatch.setattr(installation_policy, "windows_policy", lambda *a, **k: {
+        "start_coordinator": True, "windows_scheduled_task": "enabled",
+    })
+    monkeypatch.setattr(source_start, "prepare_scheduled_launchers", lambda *_a, **_kw: (
+        pytest.fail("token refusal must precede launcher changes")
+    ))
+    monkeypatch.setattr(owner, "is_windows", lambda: True)
+    route = routing.Endpoint("127.0.0.1", 9847, 42, process_start_time="100")
+    monkeypatch.setattr(routing, "read_table", lambda *_a, **_kw: {"active": route.to_dict()})
+
+    def observe(pid: int, birth: str) -> bool:
+        assert (pid, birth) == (42, "100")
+        if denied:
+            raise PermissionError("access denied")
+        return False
+
+    monkeypatch.setattr(owner, "_same_process_token", observe)
+    assert command() == 3
+    captured = capsys.readouterr()
+    assert "token-context refusal" in captured.err
+    assert "existing update owner" in captured.err
+    assert '"ok": false' in captured.out
+
+
 def test_unknown_supervisor_source_preflight_preserves_coordinator(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
