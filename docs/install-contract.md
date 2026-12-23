@@ -2772,9 +2772,11 @@ validates the staging ancestry and creates its invocation directory exclusively
 with mode `0700`; an existing invocation path aborts staging without copying
 or changing it. Other Unix installers retain their existing staging setup.
 Vault's pre-stage and stage-free watchdogs use anonymous pipes, with no temp
-directory or FIFO files to create or remove. A reparented launcher signals
-dispatcher loss to the watchdog, even when its deadline is disabled. The
-separate staged-child watchdog keeps its existing deadline.
+directory or FIFO files to create or remove. Closing the dispatcher's lifeline
+requests cancellation even when the deadline is disabled. A signaled dispatcher
+waits for group cleanup before returning, and the watchdog rejects results
+received after expiry. The separate staged-child watchdog keeps its existing
+deadline.
 PowerShell copies ordinary files
 through the native .NET file API rather than paying provider overhead per file.
 The complete tree is retained, including hidden entries, empty directories and

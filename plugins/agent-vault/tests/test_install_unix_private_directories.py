@@ -466,8 +466,9 @@ def test_stage_free_marketplace_command_bounds_blocked_output(
 
 @pytest.mark.parametrize("scenario", [
     "normal-completion", "timeout", "setup-timeout", "ignored-usr1-timeout", "ignored-term-timeout",
-    "near-deadline-timeout", "forced-timeout",
-    "descendant-timeout", "inherited-tmout-timeout", "hangup", "hangup-no-timer", "launch-guardian", "launch-timer",
+    "near-deadline-timeout", "late-result-timeout", "forced-timeout",
+    "descendant-timeout", "inherited-tmout-timeout", "hangup", "hangup-no-timer", "interrupt", "terminate",
+    "launch-guardian", "launch-timer",
     "dispatcher-loss", "dispatcher-loss-no-timer",
 ])
 def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
@@ -500,10 +501,15 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     timed_out = scenario.endswith("timeout")
     without_timer = scenario.endswith("-no-timer")
     near_deadline = scenario == "near-deadline-timeout"
+    late_result = scenario == "late-result-timeout"
     normal_completion = scenario == "normal-completion"
     force_stop = scenario == "forced-timeout"
     stubborn_descendant = scenario == "descendant-timeout"
     dispatcher_loss = scenario.startswith("dispatcher-loss")
+    cancellation = {
+        "hangup": signal.SIGHUP, "hangup-no-timer": signal.SIGHUP,
+        "interrupt": signal.SIGINT, "terminate": signal.SIGTERM,
+    }.get(scenario)
     tool_names = ("systemctl", "sleep", "tr") if command == "tr" else ("systemctl", "sleep")
     for name in tool_names:
         tool = tools / name
@@ -538,13 +544,15 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         "    [[ -n \"$pid\" ]] || pid=\"$(exec /bin/sh -c 'printf \"%s\" \"$PPID\"')\"\n"
         "    printf '%s\\n' \"$pid\" > \"$HOME/$slot.pid\"\n"
         "    if [[ \"$slot\" == \"$FIXTURE_HUP_SLOT\" ]]; then kill -HUP \"$$\"; fi\n"
+        "    if [[ \"$slot\" == \"$FIXTURE_STOP_SLOT\" ]]; then kill -STOP \"$pid\"; fi\n"
         "}\n"
         "trap 'fixture_event \"$BASH_COMMAND\"' DEBUG\n",
         encoding="utf-8",
     )
     env["BASH_ENV"] = str(debug)
     env["FIXTURE_HUP_SLOT"] = {"launch-guardian": "guardian", "launch-timer": "timer-start"}.get(scenario, "")
-    if near_deadline or normal_completion:
+    env["FIXTURE_STOP_SLOT"] = "timer-start" if late_result else ""
+    if near_deadline or late_result or normal_completion:
         env["FIXTURE_FINISH_ON_EOF"] = "1"
     if force_stop:
         env["FIXTURE_IGNORE_TERM"] = "1"
@@ -552,7 +560,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         env["FIXTURE_STUBBORN_DESCENDANT"] = "1"
     lifetime_reader, lifetime_writer = os.pipe()
     reserved: list[int] = []
-    while lifetime_reader in (22, 23, 24, 26):
+    while lifetime_reader in (22, 23, 24, 25, 26):
         reserved.append(lifetime_reader)
         lifetime_reader = os.dup(lifetime_reader)
     for fd in reserved:
@@ -610,12 +618,31 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                         assert not (stamp_home / "command-finished").exists()
                     finally:
                         process.send_signal(signal.SIGCONT)
-                if scenario.startswith("hangup"):
+                if late_result:
+                    owner = observe_pid("timer-start")
+                    try:
+                        time.sleep(2.15)
+                        os.close(lifetime_writer)
+                        lifetime_writer = -1
+                        observe_pid("command-report")
+                        assert (stamp_home / "command-finished").exists()
+                    finally:
+                        os.kill(owner, signal.SIGCONT)
+                if cancellation is not None:
                     assert os.getpgid(process.pid) == process.pid
-                    os.killpg(process.pid, signal.SIGHUP)
+                    guardian = pids["guardian"]
+                    os.kill(guardian, signal.SIGSTOP)
+                    try:
+                        os.killpg(process.pid, cancellation)
+                        with pytest.raises(subprocess.TimeoutExpired):
+                            process.wait(timeout=0.25)
+                    finally:
+                        os.kill(guardian, signal.SIGCONT)
                 if dispatcher_loss:
                     process.kill()
                     expected = -signal.SIGKILL
+                elif cancellation is not None:
+                    expected = 128 + cancellation
                 else:
                     expected = 124 if timed_out else (0 if normal_completion else 129)
                 assert process.wait(timeout=6) == expected

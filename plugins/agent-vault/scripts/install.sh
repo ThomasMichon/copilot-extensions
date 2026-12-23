@@ -201,7 +201,10 @@ _install_self_stage_directory() {
 _vault_interrupt_stage_free_command() {
     [[ "$pending" != 0 ]] || pending="$1"
     [[ "$launching" == 0 ]] || return 0
+    local discarded
     trap '' HUP INT TERM
+    exec 25>&-
+    while IFS= TMOUT=0 read -r discarded <&24; do :; done
     exec 24<&-
     exit "$pending"
 }
@@ -214,20 +217,32 @@ _vault_report_stage_free_command() {
 }
 
 _vault_stage_free_dispatcher_alive() {
-    local parent_pid
-    # A reparented launcher proves the dispatcher is gone, even with no timer.
-    parent_pid="$(/bin/ps -o ppid= -p "$launcher_pid")" || return 1
-    [[ "$parent_pid" =~ ^[[:blank:]]*${dispatcher_pid}[[:blank:]]*$ ]]
+    local parent_pid state
+    read -r parent_pid state < <(/bin/ps -o ppid= -o stat= -p "$lifeline_pid") || return 1
+    [[ "$parent_pid" == "$dispatcher_pid" && "$state" != Z* ]]
+}
+
+_vault_stage_free_lifeline_pid() {
+    local processes pid parent state
+    processes="$(/bin/ps -A -o pid= -o ppid= -o stat=)" || return 1
+    # Bash 3.2 does not expose the lifeline as a waitable job. It is the only
+    # other child of the dispatcher, beside the launcher.
+    while read -r pid parent state; do
+        [[ "$parent" == "$dispatcher_pid" && "$pid" != "$launcher_pid" && "$state" != Z* ]] || continue
+        [[ -z "$lifeline_pid" ]] || return 1
+        lifeline_pid="$pid"
+    done <<< "$processes"
+    [[ "$lifeline_pid" =~ ^[1-9][0-9]*$ ]]
 }
 
 _vault_own_stage_free_group() {
-    local owner_pid pgid outcome tick
+    local owner_pid pgid outcome tick finished lifeline_pid=
     SECONDS=0
     owner_pid="$(exec /bin/sh -c 'printf "%s" "$PPID"')" || return 1
     [[ "$owner_pid" =~ ^[1-9][0-9]*$ && "$owner_pid" != 1 && "$owner_pid" != "$$" ]] || return 1
     pgid="$(/bin/ps -o pgid= -p "$owner_pid")" || return 1
     [[ "$pgid" =~ ^[[:blank:]]*${owner_pid}[[:blank:]]*$ ]] || return 1
-    _vault_stage_free_dispatcher_alive || return 1
+    _vault_stage_free_lifeline_pid && _vault_stage_free_dispatcher_alive || return 1
     set +m
     exec 26< <(_vault_report_stage_free_command "$@")
     exec 22>&- 23>&-
@@ -235,15 +250,28 @@ _vault_own_stage_free_group() {
     trap '' PIPE
     while :; do
         tick="$SECONDS"
-        if IFS= read -r -t 1 outcome <&26; then
-            printf '%s\n' "$outcome" && return 0
+        finished=0
+        if [[ "$timed" == 1 ]] && (( tick >= deadline )); then
+            printf 'timeout:124\n' || true
             break
+        fi
+        # One tick fits the remaining whole-second budget; expiry wins after read.
+        if IFS= read -r -t 1 outcome <&26; then
+            finished=1
         fi
         if [[ "$timed" == 1 ]] && (( SECONDS >= deadline )); then
             printf 'timeout:124\n' || true
             break
         fi
         _vault_stage_free_dispatcher_alive || break
+        if [[ "$finished" == 1 ]]; then
+            if [[ "$timed" != 1 ]] || (( SECONDS < deadline )); then
+                printf '%s\n' "$outcome" && return 0
+            else
+                printf 'timeout:124\n' || true
+            fi
+            break
+        fi
         # Bash 3.2 also returns 1 for EOF. A closed reporter pipe does not wait a tick.
         if (( SECONDS == tick )); then
             printf 'command:1\n' || true
@@ -298,16 +326,20 @@ _vault_marketplace_command() {
         deadline="${deadline#"${deadline%%[!0]*}"}"
         [[ ${#deadline} -le 18 ]] || deadline=480
     fi
-    # Anonymous pipes keep all supervision independent of temporary directories.
+    # Closing the cancellation pipe ends the lifeline; the result pipe drains cleanup.
+    exec 25> >(IFS= TMOUT=0 read -r _)
     exec 22>&1 23>&2
-    exec 24< <(_vault_launch_stage_free_guard "$@" 2>/dev/null)
+    exec 24< <(
+        exec 25>&-
+        _vault_launch_stage_free_guard "$@" 2>/dev/null
+    )
     exec 22>&- 23>&-
     launching=0
     [[ "$pending" == 0 ]] || _vault_interrupt_stage_free_command "$pending"
     IFS= TMOUT=0 read -r result <&24 || _vault_interrupt_stage_free_command 1
     # The guard drains its owned group before closing the result pipe.
     IFS= TMOUT=0 read -r extra <&24 && result=invalid
-    exec 24<&-
+    exec 24<&- 25>&-
     trap - HUP INT TERM
     case "$result" in
         command:*|timeout:*) return "${result#*:}" ;;
