@@ -324,15 +324,15 @@ def test_stage_free_marketplace_command_retains_deadline(
     assert stat.S_IMODE(root.stat().st_mode) == 0o775
 
 
-def _assert_exited(pid: int) -> None:
+def _assert_exited(pid: int, *, reaped: bool = False) -> None:
     deadline = time.monotonic() + 3
     while True:
         try:
-            if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+            if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE and not reaped:
                 return
         except psutil.NoSuchProcess:
             return
-        assert time.monotonic() < deadline, f"fixture process {pid} is still running"
+        assert time.monotonic() < deadline, f"fixture process {pid} did not {'reap' if reaped else 'exit'}"
         time.sleep(0.05)
 
 
@@ -383,7 +383,7 @@ def test_stage_free_marketplace_command_channel_failure_does_not_wait_on_stderr(
 
 
 @pytest.mark.parametrize("scenario", [
-    "timeout", "setup-timeout", "ignored-usr1-timeout", "near-deadline-timeout",
+    "normal-completion", "timeout", "setup-timeout", "ignored-usr1-timeout", "near-deadline-timeout", "forced-timeout",
     "hangup", "hangup-no-timer", "launch-guardian", "launch-timer",
 ])
 def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
@@ -394,8 +394,12 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     tools = stamp_home / "test-bin"
     tools.mkdir(mode=0o700)
     stand_in = (
-        "import os, pathlib, select, sys\n"
+        "import os, pathlib, select, signal, sys\n"
         "name, duration = sys.argv[1:3]\n"
+        "if os.environ.get('FIXTURE_IGNORE_TERM'):\n"
+        "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        "else:\n"
+        "    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))\n"
         "pathlib.Path(os.environ['HOME'], name + '.pid').write_text(str(os.getpid()))\n"
         "lifetime = int(os.environ['FIXTURE_LIFETIME_READER'])\n"
         "closed = select.select([lifetime], [], [], float(duration))[0]\n"
@@ -407,6 +411,8 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     timed_out = scenario.endswith("timeout")
     without_timer = scenario == "hangup-no-timer"
     near_deadline = scenario == "near-deadline-timeout"
+    normal_completion = scenario == "normal-completion"
+    force_stop = scenario == "forced-timeout"
     tool_names = ("systemctl", "sleep", "tr") if command == "tr" else ("systemctl", "sleep")
     for name in tool_names:
         tool = tools / name
@@ -430,8 +436,10 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         "    local slot= pid=\n"
         "    case \"$1\" in\n"
         "        'guardian=$!') slot=guardian; pid=$! ;;\n"
-        "        'sleep \"$deadline\" 25>&-') slot=timer-start ;;\n"
-        "        'printf '\\''timeout:124\\n'\\'''*) slot=timer-report ;;\n"
+        "        'owner=$!') slot=group-owner; pid=$! ;;\n"
+        "        'reporter=$!') slot=reporter; pid=$! ;;\n"
+        "        'IFS= read -r -t \"$deadline\" outcome '*) slot=timer-start ;;\n"
+        "        'IFS= read -r outcome '*) slot=timer-reported ;;\n"
         "        'printf '\\''command:%s\\n'\\'''*) slot=command-report ;;\n"
         "    esac\n"
         "    [[ -n \"$slot\" ]] || return 0\n"
@@ -444,8 +452,10 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     )
     env["BASH_ENV"] = str(debug)
     env["FIXTURE_HUP_SLOT"] = {"launch-guardian": "guardian", "launch-timer": "timer-start"}.get(scenario, "")
-    if near_deadline:
+    if near_deadline or normal_completion:
         env["FIXTURE_FINISH_ON_EOF"] = "1"
+    if force_stop:
+        env["FIXTURE_IGNORE_TERM"] = "1"
     lifetime_reader, lifetime_writer = os.pipe()
     reserved: list[int] = []
     while 20 <= lifetime_reader <= 25:
@@ -475,36 +485,38 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
             env=env, stdout=subprocess.DEVNULL, stderr=stderr, pass_fds=(lifetime_reader,),
         ) as process:
             try:
-                names: tuple[str, ...]
+                pids["guardian"] = observe_pid("guardian")
+                pids["group-owner"] = observe_pid("group-owner")
                 if during_launch:
                     assert process.wait(timeout=6) == 129
-                    names = ("timer-start",) if scenario == "launch-timer" else ()
                 else:
-                    names = (command,) if without_timer else (command, "sleep")
-                pids["guardian"] = observe_pid("guardian")
-                for name in names:
-                    pids[name] = observe_pid(name)
-                    if not during_launch:
-                        assert os.getpgid(pids[name]) == pids["guardian"]
+                    pids["reporter"] = observe_pid("reporter")
+                    pids[command] = observe_pid(command)
+                    for name in ("reporter", command):
+                        assert os.getpgid(pids[name]) == pids["group-owner"]
+                    assert os.getpgid(pids["guardian"]) != pids["group-owner"]
+                if normal_completion:
+                    os.close(lifetime_writer)
+                    lifetime_writer = -1
                 if near_deadline:
                     # Hold the dispatcher across both events: timer first, completed action second.
                     process.send_signal(signal.SIGSTOP)
                     try:
-                        _assert_exited(observe_pid("timer-report"))
+                        assert observe_pid("timer-reported") == pids["group-owner"]
                         os.close(lifetime_writer)
                         lifetime_writer = -1
-                        _assert_exited(observe_pid("command-report"))
+                        _assert_exited(observe_pid("command-report"), reaped=True)
                         assert (stamp_home / "command-finished").exists()
-                        assert psutil.Process(pids["guardian"]).status() != psutil.STATUS_ZOMBIE
+                        assert psutil.Process(pids["group-owner"]).status() != psutil.STATUS_ZOMBIE
                     finally:
                         process.send_signal(signal.SIGCONT)
                 if scenario.startswith("hangup"):
                     process.send_signal(signal.SIGHUP)
-                assert process.wait(timeout=6) == (124 if timed_out else 129)
-                for pid in pids.values():
-                    _assert_exited(pid)
-                if without_timer:
-                    assert not (stamp_home / "sleep.pid").exists()
+                assert process.wait(timeout=6) == (124 if timed_out else (0 if normal_completion else 129))
+                for name, pid in pids.items():
+                    reaped = name in ("guardian", "group-owner") or not (force_stop or command == "tr")
+                    _assert_exited(pid, reaped=reaped)
+                assert not (stamp_home / "sleep.pid").exists()
                 if scenario == "setup-timeout":
                     assert not (stamp_home / "systemctl.pid").exists()
             finally:

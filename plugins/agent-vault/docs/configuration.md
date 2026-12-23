@@ -324,10 +324,12 @@ on legacy directories that would not pass write admission. After routing,
 these marketplace commands run setup and execution under the same installer
 deadline and return exit code `124` on timeout without waiting to write a
 diagnostic. These commands use private system-temporary completion and
-cancellation pipes unlinked before the action starts. The group leader cancels
-its own helpers when the dispatcher closes the cancellation pipe; no saved
-process-group ID or file in the Vault home is needed. A non-positive deadline
-disables the timer, not cancellation. On macOS,
+cancellation pipes unlinked before the action starts. The group leader uses
+a timed shell read rather than a timer process. Normal completion reaps the
+workers without signaling them; cancellation allows them to exit and reap
+before escalating to a group kill. The guardian waits outside that group
+to reap its leader even on escalation. A non-positive deadline disables the
+timer, not cancellation. On macOS,
 the standard non-inheriting `everyone deny delete` ACL is allowed on ancestors.
 The final Vault home, staging and rendezvous directories must be readable,
 writable and searchable by their owner. The installer leaves existing

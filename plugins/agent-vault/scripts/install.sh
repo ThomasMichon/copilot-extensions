@@ -178,6 +178,10 @@ _vault_cleanup_stage_free_command() {
     trap '' HUP INT TERM
     # Bash can report a killed job after wait restores its redirections.
     exec 2>/dev/null
+    if [[ "${1:-}" == command ]]; then
+        trap '' PIPE
+        printf 'complete\n' >&23 || true
+    fi
     exec 23>&-
     [[ -z "$guardian" ]] || wait "$guardian" || true
     exec 22<&- 24<&- 25>&-
@@ -209,32 +213,59 @@ _vault_open_stage_free_channels() {
 _vault_report_stage_free_command() (
     # Keep errexit in the action and the result descriptor out of it.
     set +e
-    (set -e; "$@") 25>&-
+    trap ':' TERM
+    (set -e; trap ':' TERM; "$@") 25>&-
     printf 'command:%s\n' "$?" >&25
 )
 
-_vault_report_stage_free_timeout() {
-    if sleep "$deadline" 25>&-; then
-        printf 'timeout:124\n' >&25
-    else
-        printf 'timeout:%s\n' "$?" >&25
-    fi
-}
-
 _vault_own_stage_free_group() {
-    local owner_pid="${BASHPID:-}" ignored
+    local owner_pid="${BASHPID:-}" reporter outcome="" read_status=0 result
     # Bash 3.2 lacks BASHPID; the exec'd shell observes this live owner as its parent.
     [[ -n "$owner_pid" ]] || owner_pid="$(exec /bin/sh -c 'printf "%s" "$PPID"')"
     [[ "$owner_pid" =~ ^[1-9][0-9]*$ && "$owner_pid" != 1 && "$owner_pid" != "$$" ]] || return 1
     set +m
-    _vault_report_stage_free_command "$@" 22<&- &
+    _vault_report_stage_free_command "$@" 22<&- 24<&- &
+    reporter=$!
+    exec 2>/dev/null
     if [[ "$timed" == 1 ]]; then
-        _vault_report_stage_free_timeout 22<&- &
+        IFS= read -r -t "$deadline" outcome <&22 || read_status=$?
+        if (( read_status > 128 )); then
+            printf 'timeout:124\n' >&25
+            IFS= read -r outcome <&22 || true
+        fi
+    else
+        IFS= read -r outcome <&22 || true
     fi
     exec 25>&-
-    # Closing the lifeline lets the still-live leader cancel its own group.
-    IFS= read -r ignored <&22 || true
+    if [[ "$outcome" == complete ]]; then
+        wait "$reporter" || true
+        return 0
+    fi
+
+    # Keep the owner and reporter alive to reap on TERM; escalate only after grace.
+    trap '' TERM
+    kill -TERM -- "-$owner_pid" || true
+    while :; do
+        read_status=0
+        IFS= read -r -t 1 result <&24 || read_status=$?
+        if [[ "$read_status" == 1 || "$result" == command:* ]]; then
+            wait "$reporter" || true
+            return 0
+        fi
+        [[ "$result" == timeout:* ]] || break
+    done
     kill -KILL -- "-$owner_pid"
+}
+
+_vault_guard_stage_free_command() {
+    local owner
+    set -m
+    _vault_own_stage_free_group "$@" &
+    owner=$!
+    exec 2>/dev/null
+    set +m
+    exec 22<&- 24<&- 25>&-
+    wait "$owner" || true
 }
 
 _vault_marketplace_command() {
@@ -251,17 +282,15 @@ _vault_marketplace_command() {
         launching=0
         _vault_interrupt_stage_free_command 1
     fi
-    # The monitored background job is the process-group leader.
-    set -m
-    _vault_own_stage_free_group "$@" 23>&- 24<&- &
+    # The guardian stays outside the command group to reap its leader even on escalation.
+    _vault_guard_stage_free_command "$@" 23>&- &
     guardian=$!
-    set +m
     exec 22<&- 25>&-
     launching=0
     [[ "$pending" == 0 ]] || _vault_interrupt_stage_free_command "$pending"
     # Both records fit in an atomic pipe write; the first completion wins.
     IFS= read -r result <&24 || _vault_interrupt_stage_free_command 1
-    _vault_cleanup_stage_free_command
+    _vault_cleanup_stage_free_command "${result%%:*}"
     case "$result" in
         command:*|timeout:*) return "${result#*:}" ;;
         *) return 1 ;;
