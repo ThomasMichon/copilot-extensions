@@ -430,7 +430,7 @@ def test_posix_generation_probe_uses_the_selected_isolated_runtime(
         script = scripts / "install.sh"
         script.write_text(
             prefix + '[[ "$(umask)" =~ ^0*2$ ]] || exit 91\n'
-            + f'[[ "$INSTALL_DIR" == {shlex.quote(str(project / "relative-vault"))} ]] || exit 92\n'
+            + f'[[ "$INSTALL_DIR" == {shlex.quote(str(home / "relative-vault"))} ]] || exit 92\n'
             + suffix, encoding="utf-8",
         )
     else:

@@ -307,6 +307,11 @@ _vault_marketplace_command() {
     esac
 }
 
+if [[ "$PLUGIN_DIR" == */.copilot/installed-plugins/* && -n "$INSTALL_DIR" && "$INSTALL_DIR" != /* ]]; then
+    INSTALL_DIR="${HOME%/}/$INSTALL_DIR"
+    set -- "$@" --install-dir "$INSTALL_DIR"
+fi
+
 # Read-only previews and shell-only handlers do not write a Vault stage.
 stage_free_marketplace=0
 if [[ -n "${COPILOT_PLUGIN_INSTALL_SMOKE:-}" ]] ||
@@ -314,10 +319,6 @@ if [[ -n "${COPILOT_PLUGIN_INSTALL_SMOKE:-}" ]] ||
     if [[ "$PLUGIN_DIR" == */.copilot/installed-plugins/* ]]; then
         stage_payload_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$PLUGIN_DIR/plugin.json" | head -1)"
         [[ "$stage_payload_name" == agent-vault ]] || { _fail 'Vault staging requires the agent-vault plugin identity'; exit 1; }
-        if [[ -n "$INSTALL_DIR" && "$INSTALL_DIR" != /* ]]; then
-            INSTALL_DIR="$PWD/$INSTALL_DIR"
-            set -- "$@" --install-dir "$INSTALL_DIR"
-        fi
     fi
 
 # === install-contract:v4 self-stage -- keep byte-identical across plugins ===

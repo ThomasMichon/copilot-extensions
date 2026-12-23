@@ -304,6 +304,8 @@ package. The executing runtime advertises `native-unlock-broker-v1` in
 
 On Unix, the installer creates missing Vault home components (including for a
 custom `--install-dir`) with mode `0700` before opening the transaction lock.
+Relative marketplace `--install-dir` values are resolved from `$HOME`, including
+for commands that do not stage. Source-checkout commands use the caller's directory.
 The marketplace installer also verifies the default Vault home and creates
 a private directory for each payload copy under `.install-stage`. A protected
 legacy `.install-stage` directory can be used without changing its mode.

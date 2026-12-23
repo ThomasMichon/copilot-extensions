@@ -224,7 +224,7 @@ def test_marketplace_uninstall_dispatches_removal_without_managed_bootstrap(
 ) -> None:
     args: tuple[str, ...]
     if custom:
-        parent = stamp_home.parent / "custom"
+        parent = stamp_home / "custom"
         parent.mkdir(mode=0o700)
         root = parent / "vault"
         args = ("--install-dir", "custom/vault")
@@ -253,17 +253,19 @@ def test_marketplace_uninstall_dispatches_removal_without_managed_bootstrap(
     result = _invoke(stamp_home, *args, packaged=packaged_installer, action="uninstall")
     assert result.returncode == 0, result.stdout + result.stderr
     assert (stamp_home / ".agent-vault" / ".install-stage").is_dir()
-    assert not (stamp_home / "custom").exists()
+    assert not (stamp_home.parent / "custom").exists()
     assert (root / "removal.calls").read_text(encoding="utf-8").splitlines() == ["--check", "--remove-runtime"]
     assert state.read_text(encoding="utf-8") == "retained"
     assert not (stamp_home / "uv-called").exists()
 
 
+@pytest.mark.parametrize("custom", [False, True])
 def test_marketplace_uninstall_preview_does_not_stage_or_change_legacy_home(
-    stamp_home: Path, packaged_installer: Path,
+    stamp_home: Path, packaged_installer: Path, custom: bool,
 ) -> None:
-    root = stamp_home / ".agent-vault"
-    root.mkdir()
+    root = stamp_home / ("custom/vault" if custom else ".agent-vault")
+    root.mkdir(parents=True)
+    args = ("--install-dir", "custom/vault") if custom else ()
     root.chmod(0o775)
     state = root / "state"
     state.write_text("retained", encoding="utf-8")
@@ -277,13 +279,16 @@ def test_marketplace_uninstall_preview_does_not_stage_or_change_legacy_home(
         "import sys\nassert sys.argv[1] in ('capture', 'pids')\n", encoding="utf-8",
     )
 
-    result = _invoke(stamp_home, "--dry-run", packaged=packaged_installer, action="uninstall")
+    result = _invoke(stamp_home, "--dry-run", *args, packaged=packaged_installer, action="uninstall")
     assert result.returncode == 0, result.stdout + result.stderr
     assert "checked finite removal" in result.stdout
+    assert f"state at {root} would be kept" in result.stdout
     assert "dry run complete -- nothing was changed" in result.stdout
     assert list(root.iterdir()) == [state]
     assert stat.S_IMODE(root.stat().st_mode) == 0o775
     assert state.read_text(encoding="utf-8") == "retained"
+    assert not (stamp_home.parent / "custom").exists()
+    assert not (stamp_home / ".agent-vault" / ".install-stage").exists()
 
 
 @pytest.mark.parametrize(("action", "deadline_variable"), [
