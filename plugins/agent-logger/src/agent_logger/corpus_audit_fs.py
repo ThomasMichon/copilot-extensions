@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import stat
 import tarfile
@@ -19,7 +20,12 @@ from agent_logger.analytics_io import detect_archive_wrapper_prefix
 from agent_logger.session_codecs import ArchiveMemberDigest, Codec
 from agent_logger.source_roots import SourceLayoutError
 from agent_logger.sync.provenance import existing_real_directory, is_link_or_reparse
-from agent_logger.usage_ledger import usage_evidence_shard_number
+from agent_logger.usage_ledger import (
+    ARTIFACT,
+    MAX_BYTES,
+    SCHEMA,
+    usage_evidence_shard_number,
+)
 
 _MAX_TREE_FILES = 20_000
 _MAX_ABANDONED_CHILDREN = 20
@@ -239,6 +245,50 @@ def compare_live_to_archive(
     return extra_in_live, extra_in_archive, mismatched, len(comparable_live)
 
 
+def _required_adjacent_manifest_shards(
+    sc_path: Path, expected: ArchiveMemberDigest, st: FileStamp
+) -> set[str] | None:
+    """Return shard names required beside an adjacent v2 manifest, or ``None`` if invalid."""
+    if expected.size > MAX_BYTES:
+        return None
+    try:
+        with sc_path.open("rb") as fh:
+            raw = fh.read(expected.size + 1)
+    except OSError:
+        return None
+    if (
+        len(raw) != expected.size
+        or hashlib.sha256(raw).hexdigest() != expected.sha256
+        or file_stamp(sc_path) != st
+    ):
+        return None
+    if b'"shards"' not in raw:
+        return set()
+    try:
+        doc = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeError, RecursionError):
+        return None
+    if (
+        not isinstance(doc, dict)
+        or doc.get("schema") != SCHEMA
+        or type(doc.get("version")) is not int
+        or doc.get("version") != 2
+    ):
+        return set()
+    shards = doc.get("shards")
+    if not isinstance(shards, list) or not shards:
+        return None
+    required: set[str] = set()
+    for entry in shards:
+        if not isinstance(entry, dict):
+            return None
+        name = entry.get("name")
+        if not isinstance(name, str) or usage_evidence_shard_number(name) is None:
+            return None
+        required.add(name)
+    return required
+
+
 def sidecars_agree_with_archive_hashed(
     archived_root: Path,
     session_id: str,
@@ -248,33 +298,26 @@ def sidecars_agree_with_archive_hashed(
 ) -> tuple[bool, list[str], dict[Path, FileStamp], dict[str, str]]:
     """Verify every existing reader-preferred archive sidecar matches the archive bytes.
 
-    Includes ``usage-evidence.json`` alongside ``sessions.SIDECAR_MEMBERS``
-    because analytics prefers adjacent ``<id>.usage-evidence.json`` over an
-    embedded archive member. Checks archive-member presence and exact byte size
-    before reading so stale oversized sidecars are never hashed to EOF, and
-    returns ``(ok, mismatches, sidecar_stamps, verified_sha256_by_path)`` so
-    callers keep the exact raw hash from the verified read without a second
-    TOCTOU window.
+    Includes ``usage-evidence.json`` and canonical evidence shards alongside
+    ``sessions.SIDECAR_MEMBERS`` because analytics prefers adjacent evidence
+    files over embedded archive members, and requires every shard referenced by
+    an adjacent v2 manifest to be present and matching before live retirement.
+    Checks archive-member presence and exact byte size before reading so stale
+    oversized sidecars are never hashed to EOF, and returns
+    ``(ok, mismatches, sidecar_stamps, verified_sha256_by_path)`` so callers
+    keep the exact raw hash from the verified read without a second TOCTOU window.
     """
     mismatches: list[str] = []
     sidecar_stamps: dict[Path, FileStamp] = {}
     sidecar_hashes: dict[str, str] = {}
+    required_adjacent_shards: set[str] = set()
     resolved_paths = (
         sidecar_paths
         if sidecar_paths is not None
         else sidecar_paths_for_id(archived_root, session_id)
     )
-    extra_members = sorted(
-        {
-            *(m for m in resolved_paths if m not in READER_PREFERRED_SIDECARS),
-            *(
-                m
-                for m in archive_digests
-                if usage_evidence_shard_number(m) is not None
-            ),
-        }
-    )
-    for member in (*READER_PREFERRED_SIDECARS, *extra_members):
+
+    def _check_member(member: str, *, required: bool) -> bool:
         sc_path = (
             resolved_paths[member]
             if member in resolved_paths
@@ -283,25 +326,51 @@ def sidecars_agree_with_archive_hashed(
         try:
             sc_path.lstat()
         except FileNotFoundError:
-            continue
+            if required:
+                mismatches.append(member)
+            return False
         st = file_stamp(sc_path)
         if st is None:
             mismatches.append(member)
-            continue
+            return False
         sidecar_stamps[sc_path] = st
         expected = archive_digests.get(member)
         if expected is None or st[2] != expected.size:
             mismatches.append(member)
-            continue
+            return False
         try:
             sc_digest = hash_regular_file(sc_path, expected_size=expected.size)
         except (OSError, SourceLayoutError):
             mismatches.append(member)
-            continue
+            return False
         if sc_digest != expected or file_stamp(sc_path) != st:
             mismatches.append(member)
-            continue
+            return False
         sidecar_hashes[str(sc_path)] = sc_digest.sha256
+        if member == ARTIFACT:
+            req = _required_adjacent_manifest_shards(sc_path, expected, st)
+            if req is None:
+                mismatches.append(member)
+                return False
+            required_adjacent_shards.update(req)
+        return True
+
+    for member in READER_PREFERRED_SIDECARS:
+        _check_member(member, required=False)
+
+    extra_members = sorted(
+        {
+            *(m for m in resolved_paths if m not in READER_PREFERRED_SIDECARS),
+            *(
+                m
+                for m in archive_digests
+                if usage_evidence_shard_number(m) is not None
+            ),
+            *required_adjacent_shards,
+        }
+    )
+    for member in extra_members:
+        _check_member(member, required=member in required_adjacent_shards)
     return not mismatches, mismatches, sidecar_stamps, sidecar_hashes
 
 

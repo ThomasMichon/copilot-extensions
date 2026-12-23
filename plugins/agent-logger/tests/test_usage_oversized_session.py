@@ -1529,8 +1529,31 @@ def test_corpus_audit_and_normalize_check_adjacent_evidence_shards_before_retire
         for p in [*live_dir.iterdir(), live_dir, *arc_dir.iterdir(), arc_dir]:
             _os.utime(p, (old, old))
 
-    # 1. Matching adjacent manifest + DIVERGENT adjacent shard blocks retirement in audit and apply.
+    # 1. Manifest-only adjacent v2 sidecar (missing referenced shards) blocks retirement in audit and apply.
     (arc_dir / f"{sid}.{ARTIFACT}").write_bytes((live_dir / ARTIFACT).read_bytes())
+    _age_all()
+    report_missing_shards = audit_corpus(corpus, min_settle_hours=24.0, writers_quiesced=True)
+    assert any(
+        f["kind"] == "live_archive_overlap_divergent"
+        and f["details"].get("reason") == "archive_sidecar_disagreement"
+        and shard1_name in f["details"].get("mismatched_sidecars", [])
+        and shard2_name in f["details"].get("mismatched_sidecars", [])
+        for f in report_missing_shards["findings"]
+        if f["session_id"] == sid
+    )
+    journal_path = tmp_path / "norm-journal.jsonl"
+    res_missing = normalize_corpus(
+        corpus,
+        apply=True,
+        actions=["retire_identical_live_overlap"],
+        min_settle_hours=24.0,
+        writers_quiesced=True,
+        journal_path=journal_path,
+    )
+    assert res_missing["outcome_counts"].get("applied", 0) == 0
+    assert live_dir.is_dir()
+
+    # 2. Matching adjacent manifest + DIVERGENT adjacent shard blocks retirement in audit and apply.
     (arc_dir / f"{sid}.{shard1_name}").write_bytes((live_dir / shard1_name).read_bytes())
     (arc_dir / f"{sid}.{shard2_name}").write_bytes(b'{"divergent": true}\n')
     _age_all()
@@ -1543,7 +1566,6 @@ def test_corpus_audit_and_normalize_check_adjacent_evidence_shards_before_retire
         and shard2_name in f["details"].get("mismatched_sidecars", [])
         for f in div_findings
     )
-    journal_path = tmp_path / "norm-journal.jsonl"
     res_div = normalize_corpus(
         corpus,
         apply=True,
