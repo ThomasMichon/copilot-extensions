@@ -681,6 +681,9 @@ def _execute_runtime_installer_step(step: update_runtime_plan.RuntimeUpdateStep)
 
     if step.status:
         return step.status
+    if step.phase == "runtime_retirement" and step.retire_units:
+        from .excluded_runtime_units import execute_excluded_runtime_retirements
+        return execute_excluded_runtime_retirements(step.name, step.retire_units, home=reconcile._home(), assessments=step.retirement_assessments)
     output.header(f"Updating Runtime: {step.name}")
     receipt = functools.partial(
         reconcile.runtime_deployed_version, step.name, root=step.runtime_root,
@@ -699,7 +702,6 @@ def _execute_runtime_installer_step(step: update_runtime_plan.RuntimeUpdateStep)
             )
 
     published_target = False
-
     def execute(argv: tuple[str, ...]) -> str:
         nonlocal published_target
         try:
