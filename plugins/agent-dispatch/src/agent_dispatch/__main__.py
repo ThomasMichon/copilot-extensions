@@ -267,10 +267,11 @@ def _resolve_client_target(args: argparse.Namespace, *, read_only: bool = False)
         raise DispatchError(409, "read-only policy requires an explicit task authority")
     url = getattr(args, "url", None)
     token = getattr(args, "token", None)
+    discovery = {"token": token} if token else {}
     if url:
         return url, (token or client_token())
     if authority == "local":
-        return client_url(local=True), (token or client_token())
+        return client_url(local=True, **discovery), (token or client_token())
     if authority == "central":
         surl = shared_url()
         if not surl:
@@ -290,9 +291,9 @@ def _resolve_client_target(args: argparse.Namespace, *, read_only: bool = False)
     # probe (and only fall back) when a shared URL is configured, so the common
     # single-machine case pays nothing and behaves exactly as before.
     surl = shared_url()
-    if surl and not primary_responsive(has_live_local_coordinator):
+    if surl and not primary_responsive(lambda: has_live_local_coordinator(**discovery)):
         return surl, (token or shared_token())
-    return client_url(), (token or client_token())
+    return client_url(**discovery), (token or client_token())
 
 
 def _should_ssh_failover(args: argparse.Namespace) -> str | None:
@@ -315,7 +316,8 @@ def _should_ssh_failover(args: argparse.Namespace) -> str | None:
 
     if not remote_dispatch.is_peer_machine(machine):
         return None
-    if primary_responsive(has_live_local_coordinator):
+    token = getattr(args, "token", None)
+    if primary_responsive(lambda: has_live_local_coordinator(**({"token": token} if token else {}))):
         return None
     return machine
 
@@ -424,7 +426,7 @@ def _spawn_coordinator_process() -> None:
     )
 
 
-def _lazy_start_coordinator(*, timeout: float = 20.0, automatic: bool = True) -> bool:
+def _lazy_start_coordinator(*, timeout: float = 20.0, automatic: bool = True, token: str | None = None) -> bool:
     """Start a local coordinator if none answers, then wait until it does.
 
     Serialized across concurrent CLI processes via an exclusive lock file so a
@@ -436,7 +438,7 @@ def _lazy_start_coordinator(*, timeout: float = 20.0, automatic: bool = True) ->
 
     def ready() -> bool | None:
         try:
-            return config.has_live_local_coordinator()
+            return config.has_live_local_coordinator(token=token) if token else config.has_live_local_coordinator()
         except config.CoordinatorStarting:
             return None
 
@@ -523,10 +525,12 @@ def _ensure_local_coordinator(args: argparse.Namespace, *, automatic: bool = Tru
     except Exception:
         pass
     try:
+        token = getattr(args, "token", None)
+        discovery = {"token": token} if token else {}
         if automatic:
-            _lazy_start_coordinator()
+            _lazy_start_coordinator(**discovery)
         else:
-            _lazy_start_coordinator(automatic=False)
+            _lazy_start_coordinator(automatic=False, **discovery)
     except Exception:
         pass
 
@@ -552,11 +556,15 @@ def _cmd_stop_coordinator(args: argparse.Namespace) -> int:
     error (a best-effort teardown aid for the installer, never a hard
     requirement). Not part of the public CLI surface.
     """
-    from .config import has_live_local_coordinator
+    from .config import _windows_application_discovery, has_live_local_coordinator
 
-    if not has_live_local_coordinator():
-        return 0
     try:
+        live = (
+            has_live_local_coordinator(client_observation=False)
+            if _windows_application_discovery() else has_live_local_coordinator()
+        )
+        if not live:
+            return 0
         from .client_authority import local_service_args
 
         with _client(local_service_args(args), ensure=False) as c:

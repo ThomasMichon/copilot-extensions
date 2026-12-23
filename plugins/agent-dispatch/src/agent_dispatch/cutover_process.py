@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import shlex
+from typing import Any, cast
 
 from zdd.diagnostics import process_start_time, terminate_pid_if_identity
 
@@ -73,7 +74,8 @@ def _identity_running(pid: int, token: str | None) -> bool | None:
     import ctypes
     from ctypes import wintypes
 
-    api = ctypes.WinDLL("kernel32", use_last_error=True)
+    win: Any = ctypes
+    api = win.WinDLL("kernel32", use_last_error=True)
     api.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     api.OpenProcess.restype = wintypes.HANDLE
     api.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
@@ -81,7 +83,7 @@ def _identity_running(pid: int, token: str | None) -> bool | None:
     api.CloseHandle.argtypes = [wintypes.HANDLE]
     handle = api.OpenProcess(0x00100000 | 0x1000, False, pid)
     if not handle:
-        return False if ctypes.get_last_error() == 87 else None
+        return False if win.get_last_error() == 87 else None
     try:
         current = process_start_time(pid)
         if not current or not token:
@@ -102,13 +104,14 @@ class CoordinatorProcess:
     zdd reads pid again at publication, so no shared cutover redesign is needed.
     """
 
-    def __init__(self, launcher):
+    def __init__(self, launcher: Any, *, require_same_token: bool = False) -> None:
         self.launcher = launcher
         self.pid = launcher.pid
         self.launcher_token = process_start_time(self.pid)
         self.server_token = self.launcher_token
+        self.require_same_token = require_same_token
 
-    def accept_health(self, payload: dict) -> bool:
+    def accept_health(self, payload: dict[str, Any]) -> bool:
         slot = payload.get("slot")
         pid = slot.get("pid") if isinstance(slot, dict) else None
         try:
@@ -123,18 +126,22 @@ class CoordinatorProcess:
             pair = verified_pair(self.launcher.pid, self.launcher_token)
             if pid not in pair:
                 raise RuntimeError("healthy server is not the spawned coordinator")
+            if self.require_same_token:
+                from .windows_coordinator_owner import require_same_owner
+
+                require_same_owner(pid, pair[pid], successor=True)
             self.pid, self.server_token = pid, pair[pid]
             return True
         except (OSError, RuntimeError, ValueError) as exc:
             log.warning("cutover server identity refused: %s", exc)
             return False
 
-    def poll(self):
+    def poll(self) -> int | None:
         if self.pid != self.launcher.pid and _identity_running(self.pid, self.server_token) is not False:
             return None
-        return self.launcher.poll()
+        return cast(int | None, self.launcher.poll())
 
-    def terminate(self):
+    def terminate(self) -> None:
         pair = (
             {self.pid: self.server_token} if self.pid != self.launcher.pid
             else verified_pair(self.launcher.pid, self.launcher_token)
