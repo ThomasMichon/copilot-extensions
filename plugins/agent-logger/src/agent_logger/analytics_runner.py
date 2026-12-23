@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import signal
 import subprocess
 import sys
 import tempfile
@@ -21,6 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_procutil import JobHandle, no_window_kwargs, spawn_sync_in_kill_on_close_job
+from agent_procutil.owned_process import run_owned
 
 from agent_logger.aggregate_machine import default_machine_identity
 from agent_logger.analytics_daily import compile_daily_analytics
@@ -89,138 +89,84 @@ def _expand_trigger_argv(template_argv: list[str], tokens: dict[str, str | None]
     return expanded
 
 
-def _terminate_tree(proc: subprocess.Popen[bytes], job: JobHandle | None) -> None:
-    """Terminate *proc* and every descendant before returning or releasing locks."""
-    if job is not None:
-        try:
-            job.terminate_and_wait(_CLEANUP_RESERVE_SECONDS)
-        finally:
-            job.close()
-        try:
-            proc.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            pass
-        return
+def _windows_job_active_processes(job: JobHandle) -> int:
+    """Return ``ActiveProcesses`` in Windows *job* via ``QueryInformationJobObject``."""
+    if sys.platform != "win32":  # pragma: no cover - Windows only
+        return 0
+    import ctypes
+    from ctypes import wintypes
 
-    deadline = time.monotonic() + _CLEANUP_RESERVE_SECONDS
-    if sys.platform != "win32":
-        pgid = proc.pid
-        try:
-            os.killpg(pgid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        except OSError:
-            pass
-        grace_delta = min(3.0, max(0.1, _CLEANUP_RESERVE_SECONDS / 2.0))
-        grace_end = min(deadline, time.monotonic() + grace_delta)
-        try:
-            proc.wait(timeout=max(0.05, grace_end - time.monotonic()))
-        except subprocess.TimeoutExpired:
-            pass
-        # Wait briefly for every remaining member of our dedicated process group
-        # (a wrapper can exit on SIGTERM while a SIGTERM-ignoring descendant survives).
-        group_alive = True
-        while time.monotonic() < grace_end:
-            try:
-                os.killpg(pgid, 0)
-            except ProcessLookupError:
-                group_alive = False
-                break
-            except OSError:
-                group_alive = False
-                break
-            time.sleep(0.05)
-        if group_alive or proc.poll() is None:
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            except OSError:
-                pass
-            remaining = max(0.1, deadline - time.monotonic())
-            try:
-                proc.wait(timeout=remaining)
-            except subprocess.TimeoutExpired:
-                pass
-            while time.monotonic() < deadline:
-                try:
-                    os.killpg(pgid, 0)
-                except (ProcessLookupError, OSError):
-                    break
-                time.sleep(0.05)
-        return
+    class _JobBasicAccounting(ctypes.Structure):
+        _fields_ = [
+            ("TotalUserTime", ctypes.c_int64),
+            ("TotalKernelTime", ctypes.c_int64),
+            ("ThisPeriodTotalUserTime", ctypes.c_int64),
+            ("ThisPeriodTotalKernelTime", ctypes.c_int64),
+            ("TotalPageFaultCount", ctypes.c_uint32),
+            ("TotalProcesses", ctypes.c_uint32),
+            ("ActiveProcesses", ctypes.c_uint32),
+            ("TotalTerminatedProcesses", ctypes.c_uint32),
+        ]
 
-    try:
-        proc.terminate()
-    except OSError:
-        pass
-    grace = min(3.0, max(0.1, _CLEANUP_RESERVE_SECONDS / 2.0))
-    try:
-        proc.wait(timeout=grace)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    if proc.poll() is None:
-        try:
-            proc.kill()
-        except OSError:
-            pass
-        remaining = max(0.1, deadline - time.monotonic())
-        try:
-            proc.wait(timeout=remaining)
-        except subprocess.TimeoutExpired:
-            pass
+    handle = job.handle
+    if not handle:
+        return 0
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.QueryInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel.QueryInformationJobObject.restype = wintypes.BOOL
+    accounting = _JobBasicAccounting()
+    returned = wintypes.DWORD()
+    if not kernel.QueryInformationJobObject(
+        handle, 1, ctypes.byref(accounting), ctypes.sizeof(accounting), ctypes.byref(returned)
+    ):
+        raise ctypes.WinError()
+    return int(accounting.ActiveProcesses)
 
 
-def _run_owned_process_tree(
+def _run_windows_job_tree(
     argv: list[str], *, timeout: int
 ) -> subprocess.CompletedProcess[str]:
-    """Run *argv* headlessly in a kill-on-close job/process group and settle the full tree.
-
-    Redirects stdout/stderr to temporary files rather than pipes so descendants
-    retaining inherited handles cannot stall timeout cleanup on Windows.
-    """
+    """Run *argv* in a Windows Job, wait for all descendants within *timeout*, else kill+fail."""
     with (
         tempfile.TemporaryFile() as out_fh,
         tempfile.TemporaryFile() as err_fh,
     ):
-        extra: dict[str, Any] = {}
-        if os.name != "nt":
-            extra["start_new_session"] = True
         job: JobHandle | None = None
         proc, job = spawn_sync_in_kill_on_close_job(
             argv,
-            require_job=(os.name == "nt"),
+            require_job=True,
             allow_breakaway=False,
             stdin=subprocess.DEVNULL,
             stdout=out_fh,
             stderr=err_fh,
             **no_window_kwargs(),
-            **extra,
         )
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + float(timeout)
         try:
-            returncode = proc.wait(timeout=timeout)
-            # Even after the direct wrapper exits cleanly, settle any lingering
-            # descendants in the dedicated POSIX process group within `timeout`
-            # (or kill them on expiry) so no child outlives the analytics lock.
-            if sys.platform != "win32":
-                pgid = proc.pid
-                while True:
-                    try:
-                        os.killpg(pgid, 0)
-                    except (ProcessLookupError, OSError):
-                        break
-                    if time.monotonic() >= deadline:
+            returncode = proc.wait(timeout=float(timeout))
+            if job is not None:
+                while _windows_job_active_processes(job) > 0:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
                         raise subprocess.TimeoutExpired(argv, timeout)
-                    time.sleep(0.05)
-            elif job is not None:
-                job.terminate_and_wait(_CLEANUP_RESERVE_SECONDS)
-                job.close()
-                job = None
+                    time.sleep(min(0.05, remaining))
         except BaseException:
-            _terminate_tree(proc, job)
-            job = None
+            if job is not None:
+                try:
+                    job.terminate_and_wait(_CLEANUP_RESERVE_SECONDS)
+                finally:
+                    job.close()
+                job = None
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
             raise
         finally:
             if job is not None:
@@ -230,6 +176,36 @@ def _run_owned_process_tree(
         stdout = out_fh.read(_MAX_CAPTURE_READ_BYTES).decode("utf-8", errors="replace")
         stderr = err_fh.read(_MAX_CAPTURE_READ_BYTES).decode("utf-8", errors="replace")
         return subprocess.CompletedProcess(argv, returncode, stdout=stdout, stderr=stderr)
+
+
+def _run_owned_process_tree(
+    argv: list[str], *, timeout: int
+) -> subprocess.CompletedProcess[str]:
+    """Run *argv* headlessly with full process-tree settlement.
+
+    - On Windows, waits for all descendants in the owned Job to exit within
+      *timeout* (never interrupting working children prematurely) and terminates
+      + raises ``TimeoutExpired`` if unfinished work outlives *timeout*.
+    - On POSIX, delegates to ``agent_procutil.owned_process.run_owned()`` so
+      the group leader remains unreaped until process-group retirement completes,
+      preventing PGID-reuse races.
+    """
+    if sys.platform == "win32":
+        return _run_windows_job_tree(argv, timeout=timeout)
+    completed = run_owned(
+        argv,
+        timeout=float(timeout),
+        capture=True,
+        errors="replace",
+    )
+    stdout = completed.stdout if isinstance(completed.stdout, str) else ""
+    stderr = completed.stderr if isinstance(completed.stderr, str) else ""
+    return subprocess.CompletedProcess(
+        argv,
+        completed.returncode,
+        stdout=stdout,
+        stderr=stderr,
+    )
 
 
 def _plan_post_compile_trigger(
@@ -303,7 +279,7 @@ def _run_post_compile_trigger(
         argv = _expand_trigger_argv(list(on_complete["command"]), tokens)
         try:
             proc = _invoke_trigger(argv, timeout=timeout, runner=runner)
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except (OSError, subprocess.SubprocessError) as exc:
             return {
                 "mode": "command",
                 "status": "error",
@@ -343,7 +319,7 @@ def _run_post_compile_trigger(
     argv = ["schtasks.exe", "/Run", "/TN", task_name]
     try:
         proc = _invoke_trigger(argv, timeout=min(timeout, 60), runner=runner)
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
         return {
             "mode": "scheduled_task",
             "status": "error",

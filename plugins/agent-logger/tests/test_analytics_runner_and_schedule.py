@@ -392,12 +392,47 @@ child.wait()
 
 
 def test_early_exiting_wrapper_settles_descendant_before_releasing_lock(tmp_path: Path) -> None:
-    """An early-exiting wrapper cannot leave a descendant running past the lock."""
+    """Fast child of an early-exiting wrapper completes; lingering child times out and dies."""
     home = tmp_path / "home"
     corpus = tmp_path / "sessions"
     out_dir = tmp_path / "analytics"
     _write_sample_corpus(corpus)
 
+    # (a) Fast child completes work within timeout even after wrapper exits 0 immediately
+    fast_marker = tmp_path / "fast_child.done"
+    fast_child = tmp_path / "fast_child.py"
+    fast_child.write_text(
+        f"import pathlib, time\ntime.sleep(0.3)\n"
+        f"pathlib.Path({str(fast_marker)!r}).write_text('done', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    fast_wrapper = tmp_path / "fast_exit_wrapper.py"
+    fast_wrapper.write_text(
+        f"import subprocess, sys\n"
+        f"subprocess.Popen([sys.executable, {str(fast_child)!r}], stdin=subprocess.DEVNULL)\n"
+        f"sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    _write_config(
+        home,
+        {
+            "analytics": {
+                "enabled": True,
+                "corpus_root": str(corpus),
+                "out_dir": str(out_dir),
+                "on_complete": {
+                    "mode": "command",
+                    "command": [sys.executable, str(fast_wrapper)],
+                    "timeout_seconds": 10,
+                },
+            }
+        },
+    )
+    res_fast = run_configured_analytics(load_config(home=home, include_repo=False))
+    assert res_fast["status"] == "ok"
+    assert fast_marker.is_file() and fast_marker.read_text(encoding="utf-8") == "done"
+
+    # (b) Lingering child that outlives timeout is terminated and reported as trigger_failed
     child_pid_file = tmp_path / "orphan_child.pid"
     early_wrapper = tmp_path / "early_exit_wrapper.py"
     early_wrapper.write_text(
@@ -430,15 +465,49 @@ sys.exit(0)
     cfg = load_config(home=home, include_repo=False)
 
     res = run_configured_analytics(cfg)
+    assert res["status"] == "trigger_failed"
     assert (out_dir / "reports" / "latest.json").is_file()
-    if sys.platform != "win32":
-        assert res["status"] == "trigger_failed"
     assert child_pid_file.is_file()
     child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
     deadline = time.monotonic() + 2.0
     while _pid_is_alive(child_pid) and time.monotonic() < deadline:
         time.sleep(0.05)
     assert not _pid_is_alive(child_pid), f"early-exit descendant pid={child_pid} survived"
+
+
+def test_posix_trigger_delegates_to_run_owned_and_refuses_reused_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """POSIX path uses run_owned() so reused/released child custody fails closed."""
+    home = tmp_path / "home"
+    corpus = tmp_path / "sessions"
+    out_dir = tmp_path / "analytics"
+    _write_sample_corpus(corpus)
+    _write_config(
+        home,
+        {
+            "analytics": {
+                "enabled": True,
+                "corpus_root": str(corpus),
+                "out_dir": str(out_dir),
+                "on_complete": {"mode": "command", "command": ["render-tool"]},
+            }
+        },
+    )
+    cfg = load_config(home=home, include_repo=False)
+
+    monkeypatch.setattr("agent_logger.analytics_runner.sys.platform", "linux")
+    seen: list[list[str]] = []
+
+    def _refuse_reused(argv: list[str], **kwargs: Any) -> Any:
+        seen.append(argv)
+        raise subprocess.SubprocessError("native child identity changed")
+
+    monkeypatch.setattr("agent_logger.analytics_runner.run_owned", _refuse_reused)
+    res = run_configured_analytics(cfg)
+    assert seen == [["render-tool"]]
+    assert res["status"] == "trigger_failed"
+    assert "identity changed" in res["trigger"]["error"]
 
 
 def test_reconcile_analytics_scheduled_task_lifecycle_and_legacy_migration(
