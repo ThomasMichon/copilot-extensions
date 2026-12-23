@@ -1,0 +1,9 @@
+{
+  "comment": "Resolve terminal status-monitor reads from the selected shared application footprint without a migration map.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "dev"
+    }
+  ]
+}
