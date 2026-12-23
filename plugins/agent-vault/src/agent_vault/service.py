@@ -340,7 +340,8 @@ class VaultService:
         expire_passwords(self)
 
     def initialize(self) -> None:
-        kpdb = canonical_kpdb(resolve_kpdb(required=False) or "")
+        from .configuration import resident_startup_context
+        kpdb = canonical_kpdb(resident_startup_context().kpdb or "")
         self._default_kpdb = kpdb or None
         log.info("Initializing - KPDB=%s, CLI=%s", kpdb or "<unset>", self.cli._cli_path)
         if not kpdb:
@@ -1279,10 +1280,9 @@ def _run_resident(
             password_ttl=password_ttl,
         )
         if args.foreground:
-            print(
-                f"Vault service starting (cli={service.cli.status(resolve_kpdb(required=False))}, "
-                f"TCP bind 127.0.0.1:{args.tcp_port if args.tcp_port is not None else daemon_bind_port(resolve_context())})"
-            )
+            from .configuration import resident_startup_context as _startup_ctx
+            ctx = _startup_ctx()
+            print(f"Vault service starting (cli={service.cli.status(ctx.kpdb or '')}, TCP bind 127.0.0.1:{args.tcp_port if args.tcp_port is not None else daemon_bind_port(ctx)})")
 
         def sig_handler(signum: int, frame: FrameType | None) -> None:
             service._shutdown = True

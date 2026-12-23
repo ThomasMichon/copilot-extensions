@@ -361,3 +361,330 @@ def test_actual_cli_rejects_source_callback_without_starting(
     assert "application startup failed" in result.stderr
     assert "invalid choice" not in result.stderr
     assert not (tmp_path / "unused").exists()
+
+
+def _write_test_registry(
+    home: Path,
+    repos: dict[str, dict[str, str]],
+    *,
+    projects: list[str],
+) -> None:
+    reg_dir = home / ".copilot-extensions" / "registry"
+    reg_dir.mkdir(parents=True, exist_ok=True)
+    lines = ["repos:"]
+    for name, entry in repos.items():
+        lines.append(f"  {name}:")
+        for key, value in entry.items():
+            lines.append(f"    {key}: {json.dumps(value)}")
+    (reg_dir / "repos.yaml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    proj_lines = ["projects:", *[f"  {name}: {{}}" for name in projects]]
+    (reg_dir / "projects.yaml").write_text("\n".join(proj_lines) + "\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("with_competing_repos", (False, True))
+def test_source_start_succeeds_from_non_repo_slot_with_machine_default_vault(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    with_competing_repos: bool,
+) -> None:
+    from configuration_context import RepositoryContextRequired
+    from agent_vault import cache_targets, config, configuration_scope, repo_discovery, service
+
+    home = tmp_path / "isolated-home"
+    root = home / ".copilot-extensions" / "apps" / "agent-vault"
+    slot = root / "versions" / "1.0.0+source.example.profile.example"
+    prefix = slot / ".venv"
+    package = prefix / "site-packages" / "agent_vault" / "source_start.py"
+    package.parent.mkdir(parents=True)
+    package.write_text("", encoding="utf-8")
+    helper = slot / ".runtime-bootstrap" / "versioned_runtime.py"
+    helper.parent.mkdir()
+    helper.write_text(
+        "def is_complete(root, generation):\n"
+        "    return (root / 'versions' / generation / 'fixture-complete').is_file()\n",
+        encoding="utf-8",
+    )
+    (slot / "fixture-complete").touch()
+    (root / "current-version").write_text(slot.name + "\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    monkeypatch.setattr(source_start, "__file__", str(package))
+    monkeypatch.setenv("AGENT_VAULT_HOME", str(root))
+
+    kpdb_path = tmp_path / "personal.kdbx"
+    native = home / "config.json"
+    native.write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "default_vault": "personal",
+                "vaults": {
+                    "personal": {"kpdb": str(kpdb_path)},
+                    "alpha": {"kpdb": str(tmp_path / "alpha.kdbx")},
+                    "beta": {"kpdb": str(tmp_path / "beta.kdbx")},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("AGENT_VAULT_CONFIG", str(native))
+    monkeypatch.setenv("COPILOT_EXTENSIONS_HOME", str(home / ".copilot-extensions"))
+    for key in (
+        "AGENT_VAULT",
+        "KPDB",
+        "VAULT_GROUP",
+        "AGENT_RT_ROOT",
+        "AGENT_WORKTREES_HOME",
+        "AGENT_HOME",
+        "AGENT_VAULT_NO_REPO_DISCOVERY",
+        "AGENT_CONFIGURATION_CONTEXT",
+        "COPILOT_EXTENSIONS_CONTEXT",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(configuration_scope, "_SERVICE_CONFIGURATION_ROOT", None)
+    monkeypatch.setattr(configuration_scope, "_SERVICE_NATIVE_DEFAULT", False)
+    monkeypatch.setattr(config, "_ext_config", lambda _cwd: {})
+    monkeypatch.setattr(configuration, "runtime_enabled", _REAL_RUNTIME_ENABLED)
+
+    if with_competing_repos:
+        plat = repo_discovery.detect_platform()
+        r1, r2 = tmp_path / "repos" / "r1", tmp_path / "repos" / "r2"
+        for repo, vault in ((r1, "alpha"), (r2, "beta")):
+            repo.mkdir(parents=True)
+            (repo / ".agent-vault.json").write_text(
+                json.dumps({"enabled": True, "vault": vault, "cache_entries": ["repo/only"]}),
+                encoding="utf-8",
+            )
+        _write_test_registry(
+            home,
+            {
+                "r1": {"class": "worktree", plat: str(r1)},
+                "r2": {"class": "worktree", plat: str(r2)},
+            },
+            projects=["r1", "r2"],
+        )
+
+    # Simulate an installed Worktrees peer rejecting the non-repo version-slot CWD.
+    def reject_non_repo(_root: Path, *, native_default: bool = False) -> dict[str, object] | None:
+        raise RepositoryContextRequired()
+
+    monkeypatch.setattr(configuration, "owner_report", reject_non_repo)
+    monkeypatch.chdir(slot)
+
+    assert configuration.runtime_activation() is True
+    snapshot = configuration.service_configuration_snapshot()
+    assert Path(snapshot["root"]).samefile(slot)
+
+    spawned_args: list[list[str]] = []
+
+    def fake_spawn(args: list[str]) -> None:
+        # Exercise the real service_configuration_root() qualification inside spawn_service.
+        resolved_root = configuration.service_configuration_root()
+        assert Path(resolved_root).samefile(slot)
+        spawned_args.append(args)
+
+    def fake_ensure(*, timeout: float) -> bool:
+        assert timeout == 300.0
+        fake_spawn(["--foreground", "--persistent"])
+        return True
+
+    monkeypatch.setattr(service_generation, "ensure_selected", fake_ensure)
+    assert cli.main(["__source-start"]) == 0
+    assert spawned_args == [["--foreground", "--persistent"]]
+
+    # Resident bound to the slot snapshot resolves machine default_vault without importing repo anchors.
+    config.bind_service_configuration(snapshot["root"])
+    try:
+        ctx = config.resolve_context(strict=True)
+        assert ctx.vault_name == "personal"
+        assert ctx.kpdb == str(kpdb_path)
+        assert cache_targets.configured()["cache_entries"] == []
+        vault_svc = service.VaultService()
+        vault_svc.initialize()
+        assert vault_svc._default_kpdb is not None
+        assert Path(vault_svc._default_kpdb).resolve() == kpdb_path.resolve()
+    finally:
+        monkeypatch.setattr(configuration_scope, "_SERVICE_CONFIGURATION_ROOT", None)
+
+
+@pytest.mark.parametrize("machine_enabled", (None, True))
+def test_source_start_succeeds_from_non_repo_slot_on_multi_repo_host_without_default_vault(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    machine_enabled: bool | None,
+) -> None:
+    from configuration_context import RepositoryContextRequired
+    from agent_vault import config, configuration_scope, repo_discovery, service
+
+    home = tmp_path / "isolated-home"
+    root = home / ".copilot-extensions" / "apps" / "agent-vault"
+    slot = root / "versions" / "1.0.0+source.example.profile.example"
+    prefix = slot / ".venv"
+    package = prefix / "site-packages" / "agent_vault" / "source_start.py"
+    package.parent.mkdir(parents=True)
+    package.write_text("", encoding="utf-8")
+    helper = slot / ".runtime-bootstrap" / "versioned_runtime.py"
+    helper.parent.mkdir()
+    helper.write_text(
+        "def is_complete(root, generation):\n"
+        "    return (root / 'versions' / generation / 'fixture-complete').is_file()\n",
+        encoding="utf-8",
+    )
+    (slot / "fixture-complete").touch()
+    (root / "current-version").write_text(slot.name + "\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    monkeypatch.setattr(source_start, "__file__", str(package))
+    monkeypatch.setenv("AGENT_VAULT_HOME", str(root))
+
+    native_doc: dict[str, object] = {
+        "vaults": {
+            "alpha": {"kpdb": str(tmp_path / "alpha.kdbx")},
+            "beta": {"kpdb": str(tmp_path / "beta.kdbx")},
+        }
+    }
+    if machine_enabled is not None:
+        native_doc["enabled"] = machine_enabled
+    native = home / "config.json"
+    native.write_text(json.dumps(native_doc), encoding="utf-8")
+
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("AGENT_VAULT_CONFIG", str(native))
+    monkeypatch.setenv("COPILOT_EXTENSIONS_HOME", str(home / ".copilot-extensions"))
+    for key in (
+        "AGENT_VAULT",
+        "KPDB",
+        "VAULT_GROUP",
+        "AGENT_RT_ROOT",
+        "AGENT_WORKTREES_HOME",
+        "AGENT_HOME",
+        "AGENT_VAULT_NO_REPO_DISCOVERY",
+        "AGENT_CONFIGURATION_CONTEXT",
+        "COPILOT_EXTENSIONS_CONTEXT",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(configuration_scope, "_SERVICE_CONFIGURATION_ROOT", None)
+    monkeypatch.setattr(configuration_scope, "_SERVICE_NATIVE_DEFAULT", False)
+    monkeypatch.setattr(config, "_ext_config", lambda _cwd: {})
+    monkeypatch.setattr(configuration, "runtime_enabled", _REAL_RUNTIME_ENABLED)
+
+    plat = repo_discovery.detect_platform()
+    r1, r2 = tmp_path / "repos" / "r1", tmp_path / "repos" / "r2"
+    for repo, vault, grp in ((r1, "alpha", "GroupA"), (r2, "beta", "GroupB")):
+        repo.mkdir(parents=True)
+        (repo / ".agent-vault.json").write_text(
+            json.dumps({"enabled": True, "vault": vault, "group": grp}),
+            encoding="utf-8",
+        )
+    _write_test_registry(
+        home,
+        {
+            "r1": {"class": "worktree", plat: str(r1)},
+            "r2": {"class": "worktree", plat: str(r2)},
+        },
+        projects=["r1", "r2"],
+    )
+
+    known_repos = {r1.resolve(), r2.resolve()}
+
+    def reject_non_repo(target: Path, *, native_default: bool = False) -> dict[str, object] | None:
+        if target.resolve() in known_repos:
+            return None
+        raise RepositoryContextRequired()
+
+    monkeypatch.setattr(configuration, "owner_report", reject_non_repo)
+    monkeypatch.chdir(slot)
+
+    # 1. Activation and service_configuration_root succeed without guessing any repo.
+    assert configuration.runtime_activation() is True
+    snapshot = configuration.service_configuration_snapshot()
+    assert Path(snapshot["root"]).samefile(slot)
+    monkeypatch.setattr(service_generation, "ensure_selected", lambda *, timeout: True)
+    assert cli.main(["__source-start"]) == 0
+
+    # 2. Resident startup gets a neutral context (no guessed vault/group), while credential
+    #    resolution (`resolve_context`) continues to fail closed with RepositoryContextRequired.
+    config.bind_service_configuration(snapshot["root"])
+    try:
+        startup_ctx = configuration.resident_startup_context()
+        assert startup_ctx.vault_name is None
+        assert startup_ctx.kpdb is None
+        assert startup_ctx.group is None
+        vault_svc = service.VaultService()
+        vault_svc.initialize()
+        assert vault_svc._default_kpdb is None
+        with pytest.raises(RepositoryContextRequired):
+            config.resolve_context(strict=True)
+        # Explicit repo-scoped context still resolves exact ownership.
+        ctx_r1 = config.resolve_context(str(r1), strict=True)
+        assert ctx_r1.vault_name == "alpha" and ctx_r1.group == "GroupA"
+    finally:
+        monkeypatch.setattr(configuration_scope, "_SERVICE_CONFIGURATION_ROOT", None)
+
+    # 3. Explicit machine enabled=false still overrides multi-repo opt-in.
+    native.write_text(json.dumps({**native_doc, "enabled": False}), encoding="utf-8")
+    assert configuration.runtime_activation() is False
+
+    # 4. Malformed repo config still fails activation loudly (exit 3), never silently inactive.
+    native.write_text(json.dumps(native_doc), encoding="utf-8")
+    (r2 / ".agent-vault.json").write_text("{not-json", encoding="utf-8")
+    if machine_enabled is None:
+        assert cli.main(["__source-start"]) == 3
+
+
+def test_service_configuration_root_and_resident_startup_fail_closed_when_unconfigured_or_unowned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from configuration_context import RepositoryContextRequired
+    from agent_vault import config, configuration_scope
+
+    home = tmp_path / "home"
+    neutral = tmp_path / "neutral"
+    unowned = tmp_path / "unowned-repo"
+    for directory in (home, neutral, unowned):
+        directory.mkdir()
+    native = home / "config.json"
+    native.write_text(json.dumps({"vaults": {}}), encoding="utf-8")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("AGENT_VAULT_CONFIG", str(native))
+    monkeypatch.setenv("AGENT_VAULT_NO_REPO_DISCOVERY", "1")
+    for key in (
+        "AGENT_VAULT",
+        "KPDB",
+        "AGENT_CONFIGURATION_CONTEXT",
+        "COPILOT_EXTENSIONS_CONTEXT",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(configuration_scope, "_SERVICE_CONFIGURATION_ROOT", None)
+    monkeypatch.setattr(configuration_scope, "_SERVICE_NATIVE_DEFAULT", False)
+    monkeypatch.setattr(config, "_ext_config", lambda _cwd: {})
+
+    def reject_non_repo(_root: Path, *, native_default: bool = False) -> dict[str, object] | None:
+        raise RepositoryContextRequired()
+
+    monkeypatch.setattr(configuration, "owner_report", reject_non_repo)
+
+    # Unconfigured host with 0 opted-in repos and no machine selection fails closed.
+    with pytest.raises(RepositoryContextRequired):
+        configuration.service_configuration_root(str(neutral))
+    with pytest.raises(RepositoryContextRequired):
+        configuration.resident_startup_context(str(neutral))
+
+    # Unowned .agent-vault.json at CWD fails closed even when machine default_vault is set.
+    native.write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "default_vault": "personal",
+                "vaults": {"personal": {"kpdb": str(tmp_path / "p.kdbx")}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (unowned / ".agent-vault.json").write_text(json.dumps({"enabled": True}), encoding="utf-8")
+    with pytest.raises(RepositoryContextRequired):
+        configuration.service_configuration_root(str(unowned))
+    with pytest.raises(RepositoryContextRequired):
+        configuration.resident_startup_context(str(unowned))

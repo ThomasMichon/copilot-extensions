@@ -228,7 +228,12 @@ class CacheWarmQueue:
                 return self._refused[1].describe()
             request = self._records.get(key)
             if request is None and selected_group is None:
-                return WarmState("idle", "context-unavailable").describe()
+                has_other_group_work = any(
+                    rec_kpdb == kpdb for rec_kpdb, _, _ in self._records
+                )
+                if has_other_group_work or self.service.cli.has_password(kpdb):
+                    return WarmState("idle", "context-unavailable").describe()
+                return WarmState("idle").describe()
             if request is not None and self._epochs.get(kpdb) is not request.token:
                 return WarmState("not-queued", "unlock-generation-changed").describe()
             return (request.progress if request is not None else WarmState("idle")).describe()

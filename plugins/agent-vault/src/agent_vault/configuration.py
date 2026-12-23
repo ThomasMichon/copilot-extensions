@@ -9,7 +9,10 @@ import time
 from pathlib import Path
 from collections.abc import Callable, Mapping
 from types import ModuleType
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
+
+if TYPE_CHECKING:
+    from .config import ResolvedVault
 
 from configuration_context import context_from_owner, delivered_context, read_owner_context, ready_owner_prefix
 from configuration_context.footprint import same_owner
@@ -82,36 +85,59 @@ def service_configuration_root(cwd: str | None = None) -> str:
     """Qualify the native discovery directory before a resident changes cwd."""
     from configuration_context import RepositoryContextRequired
 
-    from .config import configuration_selection, load_global_config
-    from .repo_discovery import eligible_discovered_repo
+    from .config import (
+        _discover_repo_config,
+        _validate_config_data,
+        configuration_selection,
+        load_global_config,
+    )
+    from .repo_discovery import (
+        eligible_discovered_repo,
+        has_multi_repo_opt_in,
+        has_native_selection,
+    )
 
     selected, native_default = configuration_selection(cwd, strict=True)
     root = Path(selected or os.getcwd())
     if not root.is_absolute() or not root.is_dir():
         raise ConfigurationError("service configuration root must be an existing absolute directory")
 
-    def _eligible_discovered() -> Path | None:
+    def _validated_machine() -> dict[str, Any]:
         machine = load_global_config(strict=True)
+        _validate_config_data(machine, "global vault configuration", allow_native_only=True)
+        return machine
+
+    def _eligible_discovered(machine: Mapping[str, Any]) -> Path | None:
         found = eligible_discovered_repo(cwd, global_data=machine, strict=True)
         return found.path if found is not None else None
 
     try:
         report = owner_report(root, native_default=True) if native_default else owner_report(root)
     except RepositoryContextRequired:
-        discovered = _eligible_discovered()
-        if discovered is None:
+        repo_path, _ = _discover_repo_config(cwd, strict=True)
+        if repo_path is not None:
             raise
-        try:
-            discovered_report = owner_report(discovered)
-        except RepositoryContextRequired:
-            discovered_report = None
-        if discovered_report is not None:
-            context_from_owner(discovered_report)
+        machine = _validated_machine()
+        discovered = _eligible_discovered(machine)
+        if discovered is not None:
+            try:
+                discovered_report = owner_report(discovered)
+            except RepositoryContextRequired:
+                discovered_report = None
+            if discovered_report is not None:
+                context_from_owner(discovered_report)
+        elif not (
+            has_native_selection(machine)
+            or machine.get("enabled") is True
+            or ("enabled" not in machine and has_multi_repo_opt_in(cwd, global_data=machine, strict=True))
+        ):
+            raise
     else:
         if report is not None:
             context_from_owner(report)
         elif not native_default:
-            discovered = _eligible_discovered()
+            machine = _validated_machine()
+            discovered = _eligible_discovered(machine)
             if discovered is not None:
                 try:
                     discovered_report = owner_report(discovered)
@@ -123,6 +149,48 @@ def service_configuration_root(cwd: str | None = None) -> str:
     if any(ord(character) < 32 for character in root_text):
         raise ConfigurationError("service configuration root contains control characters")
     return root_text
+
+
+def resident_startup_context(cwd: str | None = None) -> ResolvedVault:
+    """Resolve daemon startup context without guessing a vault on multi-repo hosts.
+
+    Returns the normal resolved context when a single repository or explicit
+    machine selection applies. When the resident starts outside a repository on
+    a machine-enabled or multi-repo host without a default vault, returns a
+    neutral empty context so the daemon can serve explicitly scoped client
+    requests while unscoped credential calls continue to fail closed.
+    """
+    from configuration_context import RepositoryContextRequired
+
+    from .config import (
+        DEFAULT_TCP_PORT,
+        ResolvedVault,
+        _discover_repo_config,
+        _validate_config_data,
+        load_global_config,
+        resolve_context,
+    )
+    from .repo_discovery import has_multi_repo_opt_in
+
+    try:
+        return resolve_context(cwd)
+    except RepositoryContextRequired:
+        repo_path, _ = _discover_repo_config(cwd, strict=True)
+        if repo_path is not None:
+            raise
+        machine = load_global_config(strict=True)
+        _validate_config_data(machine, "global vault configuration", allow_native_only=True)
+        if machine.get("enabled") is True or (
+            "enabled" not in machine and has_multi_repo_opt_in(cwd, global_data=machine, strict=True)
+        ):
+            return ResolvedVault(
+                vault_name=None,
+                kpdb=None,
+                group=None,
+                port=DEFAULT_TCP_PORT,
+                sources=dict.fromkeys(("vault", "kpdb", "group", "port"), "default"),
+            )
+        raise
 
 
 def service_configuration_snapshot(cwd: str | None = None) -> dict[str, str]:
@@ -431,7 +499,7 @@ def runtime_enabled(cwd: str | None = None) -> bool:
     _validate_config_data(machine, "global vault configuration", allow_native_only=True)
     from configuration_context import RepositoryContextRequired
 
-    from .repo_discovery import eligible_discovered_repo
+    from .repo_discovery import eligible_discovered_repo, has_multi_repo_opt_in
 
     def _discovered_enabled() -> bool | None:
         if path is not None:
@@ -463,6 +531,8 @@ def runtime_enabled(cwd: str | None = None) -> bool:
             return discovered_flag
         if "enabled" in machine:
             return cast(bool, machine["enabled"])
+        if path is None and has_multi_repo_opt_in(cwd, global_data=machine, strict=True):
+            return True
         if "enabled" in repository:
             return cast(bool, repository["enabled"])
         raise
@@ -473,6 +543,8 @@ def runtime_enabled(cwd: str | None = None) -> bool:
         return discovered_flag
     if "enabled" in machine:
         return cast(bool, machine["enabled"])
+    if path is None and has_multi_repo_opt_in(cwd, global_data=machine, strict=True):
+        return True
     if "enabled" in repository:
         return cast(bool, repository["enabled"])
     return False
