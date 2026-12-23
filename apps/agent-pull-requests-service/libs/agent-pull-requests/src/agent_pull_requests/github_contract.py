@@ -151,6 +151,12 @@ UNRESOLVE_THREAD_MUTATION = (
     "thread { id isResolved } } }"
 )
 
+ADD_THREAD_REPLY_MUTATION = (
+    "mutation($threadId: ID!, $body: String!) { "
+    "addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $threadId, body: $body}) { "
+    "comment { id url } } }"
+)
+
 
 def parse_repo_slug(value: str) -> tuple[str, str]:
     owner, sep, name = value.partition("/")
