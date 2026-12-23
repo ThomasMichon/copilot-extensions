@@ -758,7 +758,7 @@ def promote_local(
 
                     mirror_txn = _publish_fp.begin_constant_target_mirror(
                         target, staged, has_marketplace=marketplace_receipt is not None,
-                        deadline=effective_deadline, retained_out=retained_paths,
+                        deadline=effective_deadline, retained_out=retained_paths, verify_prior_marketplace=True,
                     )
                     validator.validate_local_manifest(manifest)
                     temp_manifest = _fs.write_selector_temp(target, manifest)

@@ -470,7 +470,7 @@ def test_promote_local_rebuilds_when_closure_project_and_artifacts_deleted(
     assert (output / "wheels" / "beta-app" / "beta_app-0.1.0-py3-none-any.whl").is_file()
 
 
-def test_promote_local_rebuilds_when_marketplace_metadata_is_incomplete(
+def test_promote_local_repairs_missing_marketplace_file_without_an_existing_backup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo, _main_commit, _dev_commit = _make_repo(tmp_path)
@@ -491,17 +491,66 @@ def test_promote_local_rebuilds_when_marketplace_metadata_is_incomplete(
 
     first = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
     assert first["action"] == "promoted"
-    assert (output / "marketplace" / "plugins" / "efforts" / "plugin.json").is_file()
+    assert "previous_backup" not in first
+    plugin = output / "marketplace" / "plugins" / "efforts" / "plugin.json"
+    original = plugin.read_bytes()
 
     # Complete marketplace passes reuse validation.
     unchanged = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
     assert unchanged["action"] == "unchanged"
 
-    # Removing an exported payload-only plugin manifest invalidates reuse and repairs constant target.
-    (output / "marketplace" / "plugins" / "efforts" / "plugin.json").unlink()
-    rebuilt = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
-    assert rebuilt["action"] == "promoted"
-    assert (output / "marketplace" / "plugins" / "efforts" / "plugin.json").is_file()
+    # A failed publication must still restore the exact incumbent, including its missing file.
+    selector = (output / "promoted-footprint.json").read_bytes()
+    plugin.unlink()
+
+    def fail_selector(_source: Path, _destination: Path) -> None:
+        raise OSError("selector replacement failed")
+
+    with monkeypatch.context() as attempt:
+        attempt.setattr(producer, "_replace_selector", fail_selector)
+        with pytest.raises(OSError, match="selector replacement failed"):
+            producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert (output / "promoted-footprint.json").read_bytes() == selector
+    assert not plugin.exists()
+
+    repaired = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert repaired["action"] == "promoted"
+    assert "previous_backup" not in repaired
+    assert plugin.read_bytes() == original
+
+
+@pytest.mark.parametrize("unexpected_artifact", (None, "file", "directory"))
+def test_promote_legacy_flat_footprint_without_marketplace_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unexpected_artifact: str | None,
+) -> None:
+    repo, _main_commit, dev_commit = _make_repo(tmp_path)
+    _install_fake_pipeline(monkeypatch)
+    output = tmp_path / "promoted"
+    producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    selector = output / "promoted-footprint.json"
+    manifest = json.loads(selector.read_text(encoding="utf-8"))
+    assert manifest.get("marketplace_dir") is None
+    del manifest["composition_tree"]
+    selector.write_text(json.dumps(manifest), encoding="utf-8")
+    rogue_receipt = output / "marketplace-manifest.json"
+    if unexpected_artifact == "file":
+        rogue_receipt.write_text("{}", encoding="utf-8")
+    elif unexpected_artifact == "directory":
+        rogue_receipt.mkdir()
+        (rogue_receipt / "unexpected.json").write_text("{}", encoding="utf-8")
+
+    promoted = producer.promote_local(
+        repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv", force=True,
+    )
+    assert promoted["action"] == "promoted"
+    assert not rogue_receipt.exists()
+    if unexpected_artifact:
+        assert "previous_backup" not in promoted
+    else:
+        backup = Path(promoted["previous_backup"])
+        restored = producer.restore_local(tmp_path / "restored", backup)
+        assert restored["action"] == "restored"
+        assert "composition_tree" not in restored["manifest"]
 
 
 def test_promote_local_reader_lease_blocks_mirror_until_released(
