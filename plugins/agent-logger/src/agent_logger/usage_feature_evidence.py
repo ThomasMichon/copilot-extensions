@@ -2,48 +2,58 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
+from typing import Any
 
 from agent_logger.sessions import SessionRef
 from agent_logger.usage_features import _identifier, _tokens
-from agent_logger.usage_ledger import MAX_BYTES, MAX_RECORDS, SCHEMA, UsageEvidenceError, validate_values
+from agent_logger.usage_ledger import (
+    MAX_SESSION_RECORDS,
+    UsageEvidenceError,
+    load_session_evidence_from_reader,
+    validate_values,
+)
 
 
 def enrich_features(
-    features: dict, ref: SessionRef, *, usage_store: Path | None = None,
-    additional_records: list[dict] | None = None,
-) -> dict:
+    features: dict[str, Any], ref: SessionRef, *, usage_store: Path | None = None,
+    additional_records: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     from agent_logger.usage_reader import read_session_member
-    from agent_logger.usage_sqlite import read_sqlite_usage
+    from agent_logger.usage_sqlite import (
+        UsageRowLimitError,
+        iter_sqlite_session_usage_pages,
+        read_sqlite_usage,
+    )
 
-    records: list[dict] = list(additional_records or [])
-    saved = read_session_member(ref, "usage-evidence.json", max_bytes=MAX_BYTES)
-    if saved is not None:
-        try:
-            artifact = json.loads(saved)
-        except (ValueError, UnicodeError) as exc:
-            raise UsageEvidenceError("invalid usage evidence artifact") from exc
-        if (
-            not isinstance(artifact, dict) or artifact.get("schema") != SCHEMA
-            or artifact.get("version") != 1
-            or str(artifact.get("session_id", "")).lower() not in (ref.id.lower(), features["session_id"])
-            or not isinstance(artifact.get("records"), list)
-            or len(artifact["records"]) > MAX_RECORDS
-        ):
-            raise UsageEvidenceError("incompatible usage evidence artifact")
-        records.extend(artifact["records"])
+    records: list[dict[str, Any]] = list(additional_records or [])
+    saved_records, _, _ = load_session_evidence_from_reader(
+        None,
+        lambda name, limit: read_session_member(ref, name, max_bytes=limit),
+        accepted_session_ids=frozenset({ref.id.lower(), features["session_id"].lower()}),
+        case_insensitive_session_id=True,
+        require_coverage=False,
+    )
+    records.extend(saved_records)
     if usage_store is not None:
-        rows = read_sqlite_usage(usage_store, {ref.id, features["session_id"]})
-        records.extend(row for batch in rows.values() for row in batch)
+        ids = {ref.id, features["session_id"]}
+        try:
+            rows = read_sqlite_usage(usage_store, ids)
+            records.extend(row for batch in rows.values() for row in batch)
+        except UsageRowLimitError:
+            for sid in sorted(ids):
+                for page in iter_sqlite_session_usage_pages(usage_store, sid):
+                    records.extend(page)
     return pair_measured_features(features, records)
 
 
-def pair_measured_features(features: dict, records: list[dict]) -> dict:
+def pair_measured_features(
+    features: dict[str, Any], records: list[dict[str, Any]],
+) -> dict[str, Any]:
     """Only a unique API ID match is defensible for external scalar evidence."""
-    if len(records) > MAX_RECORDS:
+    if len(records) > MAX_SESSION_RECORDS:
         raise UsageEvidenceError("calibration evidence record limit exceeded")
-    index: dict[str, list[dict]] = {}
+    index: dict[str, list[dict[str, Any]]] = {}
     for call in features["calls"]:
         if call["api_call_id"]:
             index.setdefault(call["api_call_id"], []).append(call)
@@ -81,7 +91,8 @@ def pair_measured_features(features: dict, records: list[dict]) -> dict:
                 if call[target] is not None and call[target] != value:
                     raise UsageEvidenceError("conflicting measured feature tokens")
                 call[target] = value
-        paired.setdefault(record["source"], set()).add(api)
+        if api is not None:
+            paired.setdefault(record["source"], set()).add(api)
     features["evidence_join"] = {
         "paired_calls_by_source": {source: len(ids) for source, ids in sorted(paired.items())},
         "unmatched_records": unmatched, "ambiguous_records": ambiguous,

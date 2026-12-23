@@ -10,6 +10,7 @@ import weakref
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -42,7 +43,7 @@ def _session(tmp_path: Path, sid: str = "s1") -> Path:
     return session
 
 
-def _record(input_tokens: int | None = 10) -> dict:
+def _record(input_tokens: int | None = 10) -> dict[str, Any]:
     return {
         "source": "session-store", "session_id": "s1", "values": {
             "created_at": "2026-01-01T00:00:00Z", "model": "model-a",
@@ -51,7 +52,7 @@ def _record(input_tokens: int | None = 10) -> dict:
     }
 
 
-def _coverage() -> dict:
+def _coverage() -> dict[str, str]:
     return {"session-store": "captured", "transcript": "captured"}
 
 
@@ -112,12 +113,17 @@ def test_usage_capture_splits_large_corpus_without_raising_reader_budget(tmp_pat
         assert published.read_bytes() == (session / ARTIFACT).read_bytes()
 
 
-def test_usage_capture_retains_oversized_session_failure_and_captures_siblings(tmp_path: Path) -> None:
+def test_usage_capture_retains_oversized_session_failure_and_captures_siblings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_logger import usage_sqlite
+
+    monkeypatch.setattr(usage_sqlite, "MAX_SESSION_PAGES", 1)
     sessions = _large_store(tmp_path, {"healthy": 2, "oversized": 20001})
     result = capture_usage(tmp_path, None)
     assert result.updated == 1
     assert result.failures == (
-        "oversized: session-store capture: accounting store read exceeded row budget",
+        "oversized: session-store capture: accounting store read exceeded paged session row budget",
     )
     assert not (sessions["oversized"] / ARTIFACT).exists()
     assert (sessions["healthy"] / ARTIFACT).is_file()
@@ -125,17 +131,17 @@ def test_usage_capture_retains_oversized_session_failure_and_captures_siblings(t
 
 @pytest.mark.parametrize("error", [UsageRowLimitError, UsageTimeLimitError])
 def test_usage_split_releases_failed_reader_buffers_before_retry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: type[Exception],
 ) -> None:
     from agent_logger import usage_capture
 
     class DiscardedRows:
         pass
 
-    live = weakref.WeakSet()
-    calls = []
+    live: weakref.WeakSet[DiscardedRows] = weakref.WeakSet()
+    calls: list[int] = []
 
-    def read_store(path: Path, session_ids: set[str]) -> dict:
+    def read_store(path: Path, session_ids: set[str]) -> dict[str, Any]:
         assert not live, "a failed reader's traceback still retains its row buffer"
         calls.append(len(session_ids))
         discarded = DiscardedRows()
@@ -158,9 +164,9 @@ def test_usage_capture_partitions_expired_scope_without_widening_reader_limits(
     from agent_logger import usage_capture
 
     sessions = _large_store(tmp_path, {f"s{index}": 2 for index in range(4)})
-    calls = []
+    calls: list[int] = []
 
-    def expired_scope(path: Path, session_ids: set[str], **kwargs) -> dict:
+    def expired_scope(path: Path, session_ids: set[str], **kwargs: Any) -> dict[str, Any]:
         assert not kwargs
         calls.append(len(session_ids))
         if len(session_ids) > 1:
@@ -188,9 +194,9 @@ def test_usage_time_partition_retains_last_good_and_stops_at_individual_scope(
     sessions = _large_store(tmp_path, {f"s{index}": 2 for index in range(4)})
     assert capture_usage(tmp_path, None).complete
     retained = (sessions["s2"] / ARTIFACT).read_bytes()
-    calls = []
+    calls: list[frozenset[str]] = []
 
-    def expired_scope(path: Path, session_ids: set[str]) -> dict:
+    def expired_scope(path: Path, session_ids: set[str]) -> dict[str, Any]:
         calls.append(frozenset(session_ids))
         if len(session_ids) > 1 or "s2" in session_ids:
             return read_sqlite_usage(path, session_ids, timeout=1e-12)
@@ -213,9 +219,9 @@ def test_usage_time_partition_has_finite_worst_case_and_does_not_retry_other_err
     from agent_logger import usage_capture
 
     _large_store(tmp_path, {f"s{index}": 1 for index in range(32)})
-    calls = []
+    calls: list[int] = []
 
-    def expired(path: Path, session_ids: set[str]) -> dict:
+    def expired(path: Path, session_ids: set[str]) -> dict[str, Any]:
         calls.append(len(session_ids))
         raise UsageTimeLimitError("time budget")
 
@@ -227,7 +233,7 @@ def test_usage_time_partition_has_finite_worst_case_and_does_not_retry_other_err
 
     calls.clear()
 
-    def unsafe(path: Path, session_ids: set[str]) -> dict:
+    def unsafe(path: Path, session_ids: set[str]) -> dict[str, Any]:
         calls.append(len(session_ids))
         raise UsageReadError("unsafe source")
 
@@ -238,7 +244,9 @@ def test_usage_time_partition_has_finite_worst_case_and_does_not_retry_other_err
 
 
 @pytest.mark.parametrize("include", [None, {"s1"}])
-def test_usage_ignores_internal_metadata_directories(tmp_path: Path, include) -> None:
+def test_usage_ignores_internal_metadata_directories(
+    tmp_path: Path, include: set[str] | None,
+) -> None:
     session = _session(tmp_path)
     _db(tmp_path)
     metadata = [
@@ -500,7 +508,7 @@ def test_usage_store_coverage_uses_error_type_not_message(
     session = _session(tmp_path)
     error = UsageStoreMissingError if missing_store else UsageReadError
 
-    def fail_store(*args: object, **kwargs: object) -> dict:
+    def fail_store(*args: object, **kwargs: object) -> dict[str, Any]:
         raise error("different wording" if missing_store else "accounting store is missing")
 
     monkeypatch.setattr(usage_capture, "read_sqlite_usage", fail_store)
@@ -510,7 +518,7 @@ def test_usage_store_coverage_uses_error_type_not_message(
     assert (session / ARTIFACT).exists() is missing_store
 
 
-def test_usage_bounds_preserve_prior(tmp_path: Path, monkeypatch) -> None:
+def test_usage_bounds_preserve_prior(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_logger import usage_ledger, usage_transcript
 
     session = _session(tmp_path)
@@ -530,7 +538,7 @@ def test_usage_bounds_preserve_prior(tmp_path: Path, monkeypatch) -> None:
     "char(0) || printf('%.*c',8388608,'x')",
 ])
 def test_usage_sqlite_bounds_values_before_python_materialization(
-    tmp_path: Path, monkeypatch, expression: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expression: str,
 ) -> None:
     from agent_logger import usage_sqlite
 
@@ -553,14 +561,16 @@ def test_usage_sqlite_bounds_values_before_python_materialization(
 def test_usage_engine_capture_precedes_signatures_and_syncs_sidecar(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from agent_logger.sync.targets import build_target
+
     cfg = _cfg(tmp_path)
     session = _session(cfg.sync_source)
     _db(cfg.sync_source)
-    target = engine.build_target(cfg.sync_target, cfg.target_options(cfg.sync_target))
+    target = build_target(cfg.sync_target, cfg.target_options(cfg.sync_target))
     original_push = target.push
-    pushed = []
+    pushed: list[Any] = []
 
-    def push(*args, **kwargs):
+    def push(*args: Any, **kwargs: Any) -> Any:
         pushed.append(args[2])
         return original_push(*args, **kwargs)
 
@@ -619,7 +629,9 @@ def test_usage_incomplete_capture_still_delivers_existing_archives(
         with (session / "events.jsonl").open("ab") as stream:
             stream.write(b"{}\n")
         monkeypatch.setattr(usage_transcript, "MAX_EVENTS", 1)
-    target = engine.build_target(cfg.sync_target, cfg.target_options(cfg.sync_target))
+    from agent_logger.sync.targets import build_target
+
+    target = build_target(cfg.sync_target, cfg.target_options(cfg.sync_target))
 
     def forbidden(*args: object, **kwargs: object) -> None:
         pytest.fail("incomplete accounting allowed compaction or reconciliation")
@@ -641,14 +653,16 @@ def test_usage_engine_dry_run_has_no_accounting_artifact(tmp_path: Path) -> None
     assert not evidence_lock_path(session).exists()
 
 
-def test_usage_engine_failure_keeps_raw_push_but_blocks_compaction(tmp_path: Path, monkeypatch) -> None:
+def test_usage_engine_failure_keeps_raw_push_but_blocks_compaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_logger.sync import compact
 
     cfg = _cfg(tmp_path)
     cfg._data["sync"]["compact"] = {"enabled": True}
     session = _session(cfg.sync_source)
     (cfg.sync_source / "session-store.db").write_bytes(b"corrupt")
-    called = []
+    called: list[bool] = []
     monkeypatch.setattr(compact, "compact_local", lambda *a, **kw: called.append(True))
     assert engine.run_sync(cfg) == 1
     assert not called
@@ -658,7 +672,7 @@ def test_usage_engine_failure_keeps_raw_push_but_blocks_compaction(tmp_path: Pat
 
 @pytest.mark.parametrize("store_present", [True, False])
 def test_usage_engine_compaction_requires_complete_capture(
-    tmp_path: Path, monkeypatch, store_present: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, store_present: bool,
 ) -> None:
     from agent_logger.sync import compact
 
@@ -667,9 +681,9 @@ def test_usage_engine_compaction_requires_complete_capture(
     session = _session(cfg.sync_source)
     if store_present:
         _db(cfg.sync_source)
-    called = []
+    called: list[bool] = []
 
-    def compact_after_capture(*args, **kwargs):
+    def compact_after_capture(*args: Any, **kwargs: Any) -> SimpleNamespace:
         assert (session / ARTIFACT).is_file()
         called.append(True)
         return SimpleNamespace(compacted=0, failed=[])

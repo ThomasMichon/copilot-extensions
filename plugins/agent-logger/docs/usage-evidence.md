@@ -18,12 +18,18 @@ SQLite immutable mode. Repo admission applies before selecting store rows.
 
 ## Artifact contract
 
-The JSON schema is `agent-logger.usage-evidence`, version `1`. Each artifact
-contains its session identity, current source coverage and normalized records
-with a source-qualified key, scalar values and observed multiplicity. Store
-rows and transcript observations remain separate: consumers must not sum
-competing sources or interpret an observation key as a cross-source billable
-call identity.
+The JSON schema is `agent-logger.usage-evidence`, version `1` for sessions that
+fit within one bounded artifact (`<= 20,000` records and `<= 16 MiB`), or
+version `2` for oversized sessions that span bounded shards. Each version `1`
+artifact contains its session identity, current source coverage and normalized
+records with a source-qualified key, scalar values and observed multiplicity.
+A version `2` `usage-evidence.json` is a bounded manifest listing immutable
+content-addressed sibling shards (`usage-evidence.<n>.<sha256-16>.json`, schema
+`agent-logger.usage-evidence-shard`, version `1`), each individually capped at
+20,000 records and 16 MiB, with exact per-shard byte length, record count and
+SHA-256 digest verification. Store rows and transcript observations remain
+separate: consumers must not sum competing sources or interpret an observation
+key as a cross-source billable call identity.
 
 Values allow only model, original timestamp, call/session/agent lineage,
 integer token buckets, duration, request multiplier and provider nano-AIU
@@ -59,8 +65,17 @@ Corrupt prior artifacts are never reset to empty. Failed reads, conflicts, unsaf
 or exceeded limits retain the last-good artifact.
 
 One pass admits at most 100,000 directory entries and 20,000 selected store
-rows. A ledger has at most 20,000 distinct records and 16 MiB. Transcript
-scans stop before exceeding 64 MiB, 200,000 events or a 4 MiB JSON line.
+rows per SQLite read. When a single session exceeds 20,000 store rows,
+`usage_capture` reads that session inside one read-only SQLite transaction via
+bounded `rowid` keyset pages (at most 20,000 rows and one wall-budget slice per
+page, up to 64 pages) and writes immutable content-addressed shards before
+atomically committing the version `2` `usage-evidence.json` manifest. Every
+individual artifact or shard stays capped at 20,000 distinct records and
+16 MiB (at most 64 shards per session); unreferenced prior shards are removed
+only after manifest commit, and any mid-pass read failure, snapshot-file swap,
+conflict or budget exhaustion preserves the last-good artifact and its shards.
+Transcript scans stop before exceeding 64 MiB, 200,000 events or a 4 MiB JSON
+line.
 An unfinished tail or concurrent transcript change is incomplete evidence,
 not a truncated successful capture. Accounting strings are bounded to 2,048
 characters, with an additional 8,192-byte SQLite projection limit so embedded

@@ -120,8 +120,9 @@ def test_clean_pass_reports_transfer_and_accounting_ok(
 
 
 def test_mixed_outcome_exposes_transfer_ok_and_accounting_breakdown_preserving_last_good(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
+    from agent_logger import usage_sqlite
     from agent_logger.usage_transcript import MAX_TRANSCRIPT_BYTES
 
     cfg = _cfg(tmp_path)
@@ -132,6 +133,9 @@ def test_mixed_outcome_exposes_transfer_ok_and_accounting_breakdown_preserving_l
     assert engine.run_sync(cfg) == 0
     _ = capsys.readouterr()
     last_good_over = (s_over / ARTIFACT).read_bytes()
+
+    # Bound single-session paging to 1 page so 20,001 rows still exhausts the finite row budget.
+    monkeypatch.setattr(usage_sqlite, "MAX_SESSION_PAGES", 1)
 
     # Now introduce a realistic mixed pass:
     # - 2 sessions with missing transcripts
@@ -586,6 +590,9 @@ def test_full_reconciliation_preserves_earlier_batch_deferral_when_final_batch_i
 def test_post_notify_observes_persisted_pass_outcome_before_callback_runs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
+    from agent_logger import usage_sqlite
+
+    monkeypatch.setattr(usage_sqlite, "MAX_SESSION_PAGES", 1)
     data = _cfg(tmp_path).as_dict()
     data["sync"]["notify"] = {"url": "https://example.test/hook", "timeout": 1}
     cfg = Config(data, tmp_path / "home")

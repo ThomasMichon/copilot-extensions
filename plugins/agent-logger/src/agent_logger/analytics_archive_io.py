@@ -35,6 +35,7 @@ from agent_logger.session_codecs import (
     _validate_tar_entry,
     _zip_members,
 )
+from agent_logger.usage_ledger import usage_evidence_shard_number
 
 MAX_META_SIDECAR_BYTES = 1 * 1024 * 1024  # 1 MiB for workspace.yaml / origin.json
 MAX_USAGE_EVIDENCE_BYTES = 16 * 1024 * 1024  # 16 MiB matching usage_reader bounds
@@ -449,7 +450,14 @@ def stage_archive_selected(
     )
 
     def _want_logical(logical: str) -> bool:
-        return is_journal_segment_name(logical) or logical in active_meta
+        return (
+            is_journal_segment_name(logical)
+            or logical in active_meta
+            or (
+                "usage-evidence.json" in active_meta
+                and usage_evidence_shard_number(logical) is not None
+            )
+        )
 
     def _mapper(member: str) -> str | None:
         if wrapper_prefix is not None:
@@ -467,13 +475,20 @@ def stage_archive_selected(
                 return f"wrapped/{logical}"
         return None
 
+    def _limit_for_logical(logical: str) -> int | None:
+        if logical in META_MEMBER_LIMITS:
+            return META_MEMBER_LIMITS[logical]
+        if usage_evidence_shard_number(logical) is not None:
+            return MAX_USAGE_EVIDENCE_BYTES
+        return None
+
     def _member_limit(member: str) -> int | None:
         if "/" not in member:
-            return META_MEMBER_LIMITS.get(member)
+            return _limit_for_logical(member)
         if member.startswith(wrap_candidate):
             logical = member[len(wrap_candidate) :]
             if "/" not in logical:
-                return META_MEMBER_LIMITS.get(logical)
+                return _limit_for_logical(logical)
         return None
 
     oversized_raw: dict[str, str] = {}
