@@ -8,6 +8,12 @@ from typing import Any
 
 from .cutover_process import is_windows
 
+_QUERY_LIMITED = 0x1000
+_CONTROL_ACCESS = _QUERY_LIMITED | 0x00100000 | 0x0001
+_ACCESS_DENIED = 5
+_INVALID_PARAMETER = 87
+_STILL_ACTIVE = 259
+
 
 class CoordinatorTokenContextError(RuntimeError):
     """The selected coordinator cannot be managed in this token context."""
@@ -54,6 +60,8 @@ def _kernel() -> tuple[Any, Any]:
     kernel.CloseHandle.restype = wintypes.BOOL
     kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     kernel.WaitForSingleObject.restype = wintypes.DWORD
+    kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel.GetExitCodeProcess.restype = wintypes.BOOL
     kernel.GetProcessTimes.argtypes = [wintypes.HANDLE, *([ctypes.POINTER(wintypes.FILETIME)] * 4)]
     kernel.GetProcessTimes.restype = wintypes.BOOL
     advapi.OpenProcessToken.argtypes = [
@@ -70,28 +78,51 @@ def _kernel() -> tuple[Any, Any]:
     return kernel, advapi
 
 
-def _same_process_token(pid: int, expected_birth: str) -> bool | None:
-    """Return None only for a positively absent, exited or replaced identity."""
+def _birth(kernel: Any, process: Any) -> str:
     from ctypes import wintypes
 
     win: Any = ctypes
+    creation, exit_time, kernel_time, user_time = (wintypes.FILETIME() for _ in range(4))
+    if not kernel.GetProcessTimes(
+        process, ctypes.byref(creation), ctypes.byref(exit_time),
+        ctypes.byref(kernel_time), ctypes.byref(user_time),
+    ):
+        raise win.WinError(win.get_last_error())
+    return str((creation.dwHighDateTime << 32) | creation.dwLowDateTime)
+
+
+def _recorded_owner_gone(kernel: Any, pid: int, expected_birth: str) -> bool:
+    from ctypes import wintypes
+
+    win: Any = ctypes
+    process = kernel.OpenProcess(_QUERY_LIMITED, False, pid)
+    if not process:
+        return bool(win.get_last_error() == _INVALID_PARAMETER)
+    try:
+        if _birth(kernel, process) != expected_birth:
+            return True
+        code = wintypes.DWORD()
+        return bool(kernel.GetExitCodeProcess(process, ctypes.byref(code)) and code.value != _STILL_ACTIVE)
+    finally:
+        kernel.CloseHandle(process)
+
+
+def _same_process_token(pid: int, expected_birth: str) -> bool | None:
+    """Return None only for a positively absent, exited or replaced identity."""
+    win: Any = ctypes
     kernel, advapi = _kernel()
-    # Querying a birth timestamp alone is not evidence that this caller owns
-    # the process control needed by a same-owner replacement.
-    process = kernel.OpenProcess(0x1000 | 0x00100000 | 0x0001, False, pid)
+    process = kernel.OpenProcess(_CONTROL_ACCESS, False, pid)
     if not process:
         error = win.get_last_error()
-        if error == 87:
+        if error == _INVALID_PARAMETER:
+            return None
+        # A query-only handle can disprove a recorded identity, never admit
+        # control over a live matching one.
+        if error == _ACCESS_DENIED and _recorded_owner_gone(kernel, pid, expected_birth):
             return None
         raise win.WinError(error)
     try:
-        creation, exit_time, kernel_time, user_time = (wintypes.FILETIME() for _ in range(4))
-        if not kernel.GetProcessTimes(
-            process, ctypes.byref(creation), ctypes.byref(exit_time),
-            ctypes.byref(kernel_time), ctypes.byref(user_time),
-        ):
-            raise win.WinError(win.get_last_error())
-        if str((creation.dwHighDateTime << 32) | creation.dwLowDateTime) != expected_birth:
+        if _birth(kernel, process) != expected_birth:
             return None
         wait = kernel.WaitForSingleObject(process, 0)
         if wait == 0:

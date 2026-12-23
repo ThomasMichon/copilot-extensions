@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
 import os
 from types import SimpleNamespace
 
@@ -7,6 +9,45 @@ import pytest
 from zdd.diagnostics import process_start_time
 
 from agent_dispatch import cutover_process, windows_coordinator_owner as owner
+
+
+@pytest.mark.parametrize(("observed_birth", "exit_code", "refused"), [
+    ("101", 259, False), ("100", 0, False), ("100", 259, True),
+])
+def test_query_only_handle_never_authorizes_control_of_matching_live_owner(
+    monkeypatch: pytest.MonkeyPatch, observed_birth: str, exit_code: int, refused: bool,
+) -> None:
+    access: list[int] = []
+    closed: list[int] = []
+
+    def open_process(rights: int, _inherit: bool, pid: int) -> int:
+        assert pid == 42
+        access.append(rights)
+        return 17 if rights == 0x1000 else 0
+
+    def get_exit(handle: int, output: ctypes.c_void_p) -> bool:
+        assert handle == 17
+        ctypes.cast(output, ctypes.POINTER(wintypes.DWORD)).contents.value = exit_code
+        return True
+
+    kernel = SimpleNamespace(
+        OpenProcess=open_process, CloseHandle=closed.append, GetExitCodeProcess=get_exit,
+    )
+    win = SimpleNamespace(
+        byref=ctypes.byref, get_last_error=lambda: 5, WinError=lambda code: PermissionError(code),
+    )
+    monkeypatch.setattr(owner, "ctypes", win)
+    monkeypatch.setattr(owner, "_kernel", lambda: (kernel, None))
+    monkeypatch.setattr(owner, "_birth", lambda *_: observed_birth)
+    monkeypatch.setattr(owner, "is_windows", lambda: True)
+
+    if refused:
+        with pytest.raises(owner.CoordinatorTokenContextError, match="token-context refusal"):
+            owner.require_same_owner(42, "100")
+    else:
+        owner.require_same_owner(42, "100")
+    assert access == [0x00101001, 0x1000]
+    assert closed == [17]
 
 
 @pytest.mark.parametrize("authorized", [True, False])
