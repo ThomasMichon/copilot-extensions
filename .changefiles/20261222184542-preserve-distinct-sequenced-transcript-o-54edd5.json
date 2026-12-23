@@ -1,0 +1,9 @@
+{
+  "comment": "Preserve distinct sequenced transcript observations with the same usage ID without duplicating replays.",
+  "changes": [
+    {
+      "plugin": "agent-logger",
+      "type": "patch"
+    }
+  ]
+}

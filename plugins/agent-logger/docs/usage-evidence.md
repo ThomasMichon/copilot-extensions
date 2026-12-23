@@ -37,7 +37,11 @@ text, raw tool arguments, token-details blobs, account identities or consumer
 rate cards enter this artifact. Checkpoint and shutdown cumulative totals are
 not inserted as per-call usage.
 
-Native usage/event identities suppress replay. Without a native identity,
+Native usage/event identities suppress replay. When a transcript observation
+has both a usage ID and a sequence, the sequence distinguishes observations
+with the same usage ID and source-session ID. Replaying the same sequence does
+not add another record, and these observations do not imply separate billable
+calls. Without a native identity,
 source timestamp/model/call-lineage fields identify observations conservatively:
 identical weak rows retain their maximum observed multiplicity across snapshots.
 Incompatible facts under one source-qualified identity are explicit conflicts,

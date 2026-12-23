@@ -79,6 +79,8 @@ def normalize_record(record: object, session_id: str) -> dict:
         raise UsageEvidenceError("accounting timestamp is unavailable")
     if values.get("usage_id"):
         identity = {key: values.get(key) for key in ("usage_id", "source_session_id")}
+        if source == "transcript" and values.get("sequence") is not None:
+            identity["sequence"] = values["sequence"]
     elif values.get("event_id"):
         identity = {"event_id": values["event_id"]}
     else:
