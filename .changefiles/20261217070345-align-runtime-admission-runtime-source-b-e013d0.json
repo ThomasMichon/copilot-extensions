@@ -1,9 +1,0 @@
-{
-  "comment": "Align _runtime_admission runtime_source bulk Git timeout cap, env override, and staging cleanup",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "dev"
-    }
-  ]
-}

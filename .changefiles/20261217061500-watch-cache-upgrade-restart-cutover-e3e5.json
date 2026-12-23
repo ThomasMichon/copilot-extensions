@@ -1,9 +1,0 @@
-{
-  "comment": "Add upgrade-restart cutover for resident terminal watch-cache daemons during runtime activation and periodic version-drift checks",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

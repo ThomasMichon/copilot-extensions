@@ -1,9 +1,0 @@
-{
-  "comment": "Require strict durable HostIndex admission before awaited far-side stops in idle reap and explicit end",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

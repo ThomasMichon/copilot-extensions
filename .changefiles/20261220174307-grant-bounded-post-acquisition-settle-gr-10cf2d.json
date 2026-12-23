@@ -1,9 +1,0 @@
-{
-  "comment": "Grant bounded post-acquisition settle grace in ensure_supervisor when any verified incoming-version candidate holds the singleton lock before status.json updates",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

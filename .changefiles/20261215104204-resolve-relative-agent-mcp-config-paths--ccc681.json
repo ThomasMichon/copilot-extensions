@@ -1,9 +1,0 @@
-{
-  "comment": "Resolve relative agent-mcp --config paths against verified process CWD during footprint migration (E36b)",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Restore dispatch task session route tests and cover resolution and errors in required CI.",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

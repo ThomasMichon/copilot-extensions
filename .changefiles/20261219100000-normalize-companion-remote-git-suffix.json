@@ -1,9 +1,0 @@
-{
-  "comment": "Normalize existing repos.yaml companion remotes via bootstrap_harness.repository_remote() in harness_onboarding.register_companion and bind_companion so trailing .git suffixes match cleanly",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Add opt-in preflight_gate and auth-expiry teardown support to NativeReceiver via SupervisedRelayForward (#16542).",
-  "changes": [
-    {
-      "plugin": "agent-ssh",
-      "type": "minor"
-    }
-  ]
-}

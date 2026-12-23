@@ -1,9 +1,0 @@
-{
-  "comment": "Include canonical rotated events.<n>.jsonl segments and usage-evidence.json in session_files: essential projection",
-  "changes": [
-    {
-      "plugin": "agent-logger",
-      "type": "patch"
-    }
-  ]
-}

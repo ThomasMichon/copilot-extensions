@@ -1,9 +1,0 @@
-{
-  "comment": "Pick up expanded PR failure-reason enum in process-telemetry (#16692)",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Wire related_plugins metadata on trusted driver-exec venues and reject restricted effective security profiles",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Distinguish public codename-only worktree aliases from legacy machine-named IDs in publication guidance.",
-  "changes": [
-    {
-      "plugin": "ai-attribution",
-      "type": "patch"
-    }
-  ]
-}

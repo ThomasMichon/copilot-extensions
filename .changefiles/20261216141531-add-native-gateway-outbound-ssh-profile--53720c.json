@@ -1,9 +1,0 @@
-{
-  "comment": "Add native-Gateway outbound SSH profile convergence and same-identity directory updates",
-  "changes": [
-    {
-      "plugin": "agent-ssh",
-      "type": "minor"
-    }
-  ]
-}

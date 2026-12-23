@@ -1,9 +1,0 @@
-{
-  "comment": "Distinguish sync-folder file copies from the stricter native output allocator.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

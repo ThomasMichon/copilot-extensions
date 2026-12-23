@@ -1,9 +1,0 @@
-{
-  "comment": "Fix warm-host IPC for large tool results and catalogs, with a configurable frame limit and no replay after oversized replies.",
-  "changes": [
-    {
-      "plugin": "agent-mcp",
-      "type": "patch"
-    }
-  ]
-}

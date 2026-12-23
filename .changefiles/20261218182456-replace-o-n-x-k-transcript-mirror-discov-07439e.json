@@ -1,9 +1,0 @@
-{
-  "comment": "Replace O(N x K) transcript mirror discovery with durable indexed cursors and bounded paged discovery (#7950)",
-  "changes": [
-    {
-      "plugin": "agent-codespaces",
-      "type": "patch"
-    }
-  ]
-}

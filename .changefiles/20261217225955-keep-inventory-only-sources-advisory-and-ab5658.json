@@ -1,9 +1,0 @@
-{
-  "comment": "Keep inventory-only sources advisory and explain unbound live Host identities",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

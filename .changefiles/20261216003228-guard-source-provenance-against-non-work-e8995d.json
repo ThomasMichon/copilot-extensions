@@ -1,9 +1,0 @@
-{
-  "comment": "Guard source_provenance against non-worktree git directories such as .git/copilot-venue-plugins",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

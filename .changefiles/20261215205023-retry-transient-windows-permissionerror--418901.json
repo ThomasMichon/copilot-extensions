@@ -1,9 +1,0 @@
-{
-  "comment": "Retry transient Windows PermissionError on os.replace and avoid redundant legacy-shims.json rewrites during update (#16506)",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

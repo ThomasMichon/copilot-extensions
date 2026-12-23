@@ -1,9 +1,0 @@
-{
-  "comment": "Add canonical pull-requests skill and update README/CLI reference for worktree and '<repo> pull-requests' author workflow",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

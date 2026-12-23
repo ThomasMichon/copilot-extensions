@@ -1,9 +1,0 @@
-{
-  "comment": "Read warm live FleetMirrorStore peers via fleet-mirror-read and parallelize direct SSH probes in agent-worktrees fleet",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Record an exact eligible linked-work event against the original standing owner",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

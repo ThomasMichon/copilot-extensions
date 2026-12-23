@@ -1,9 +1,0 @@
-{
-  "comment": "Install curl and ca-certificates in services/pr/Containerfile runtime stage required by github_batch_http and azure_devops observation providers.",
-  "changes": [
-    {
-      "plugin": "fleet-manager",
-      "type": "patch"
-    }
-  ]
-}

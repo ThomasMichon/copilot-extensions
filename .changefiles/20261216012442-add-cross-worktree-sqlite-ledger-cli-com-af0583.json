@@ -1,9 +1,0 @@
-{
-  "comment": "Add cross-worktree SQLite ledger CLI, composable 3-layer checklist, reliability-adaptive scheduling, and tracked action items with fix-driver status to maintain-agent-infrastructure (#16545)",
-  "changes": [
-    {
-      "plugin": "agent-roles",
-      "type": "patch"
-    }
-  ]
-}

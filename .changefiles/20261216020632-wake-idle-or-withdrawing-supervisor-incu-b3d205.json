@@ -1,9 +1,0 @@
-{
-  "comment": "Wake idle or withdrawing supervisor incumbents promptly on supersession and allow prepared candidate handoff during spawn cooldown",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

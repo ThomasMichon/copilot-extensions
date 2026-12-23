@@ -1,9 +1,0 @@
-{
-  "comment": "Disable Git hooks when checking out a frozen promotion candidate.",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

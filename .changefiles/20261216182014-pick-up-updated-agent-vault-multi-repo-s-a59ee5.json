@@ -1,9 +1,0 @@
-{
-  "comment": "Pick up updated agent-vault multi-repo scoping and agent-worktrees app-footprint sibling routing",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

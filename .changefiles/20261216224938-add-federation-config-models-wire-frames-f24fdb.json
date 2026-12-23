@@ -1,9 +1,0 @@
-{
-  "comment": "Add federation config models, wire frames, two-writer sanitizer, and hub state store",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

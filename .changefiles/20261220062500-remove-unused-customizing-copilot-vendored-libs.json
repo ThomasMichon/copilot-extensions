@@ -1,9 +1,0 @@
-{
-  "comment": "Remove unused vendored dropin-registry, plugin-resolve, and single-instance-lease copies from plugins/customizing-copilot/libs and shrink prose-only-plugins-baseline.json from 45 to 39 entries",
-  "changes": [
-    {
-      "plugin": "customizing-copilot",
-      "type": "patch"
-    }
-  ]
-}

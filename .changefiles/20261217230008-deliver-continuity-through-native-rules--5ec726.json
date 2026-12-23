@@ -1,9 +1,0 @@
-{
-  "comment": "Deliver continuity through native rules without a Python writer or duplicate session file.",
-  "changes": [
-    {
-      "plugin": "context-handoff",
-      "type": "patch"
-    }
-  ]
-}

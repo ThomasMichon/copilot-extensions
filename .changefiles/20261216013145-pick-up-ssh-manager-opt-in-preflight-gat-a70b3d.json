@@ -1,9 +1,0 @@
-{
-  "comment": "Pick up ssh-manager opt-in preflight_gate and auth-expiry teardown support in SupervisedRelayForward (#16542).",
-  "changes": [
-    {
-      "plugin": "agent-containers",
-      "type": "patch"
-    }
-  ]
-}

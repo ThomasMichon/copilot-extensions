@@ -1,9 +1,0 @@
-{
-  "comment": "Prefer native WSL Copilot and report the exact early pane exit",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

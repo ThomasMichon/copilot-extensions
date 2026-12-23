@@ -1,9 +1,0 @@
-{
-  "comment": "Add report-first footprint/config-evolution doctor (doctor-footprint) and carrier-backed per-machine mechanical maintenance queue (queue/maintain)",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "minor"
-    }
-  ]
-}

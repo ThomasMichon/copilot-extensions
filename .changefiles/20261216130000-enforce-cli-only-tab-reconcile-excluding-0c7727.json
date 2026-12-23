@@ -1,9 +1,0 @@
-{
-  "comment": "Enforce CLI-only tab reconcile (excluding ACP), machine+env+age sorting, focus preservation, manual-close cooldown, duplicate-agent dedup, --if-active login launch, and zero-blank-tab WezTerm startup",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

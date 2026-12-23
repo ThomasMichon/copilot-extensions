@@ -1,9 +1,0 @@
-{
-  "comment": "Synthesize bounded Azure DevOps unified diffs with exact merge-base lineage and add the provider-neutral bounded file read verb across Azure DevOps, GitHub, and Gitea",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

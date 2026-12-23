@@ -1,9 +1,0 @@
-{
-  "comment": "Keep native resume receipts usable for legacy records without a creation nonce",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

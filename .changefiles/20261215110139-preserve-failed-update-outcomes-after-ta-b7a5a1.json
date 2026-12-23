@@ -1,9 +1,0 @@
-{
-  "comment": "Preserve failed update outcomes after target receipt publication instead of masking them with an install retry.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

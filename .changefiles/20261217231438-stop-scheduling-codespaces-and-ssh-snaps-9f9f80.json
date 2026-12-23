@@ -1,9 +1,0 @@
-{
-  "comment": "Stop scheduling Codespaces and SSH snapshot writers at session start; preserve command launchers.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

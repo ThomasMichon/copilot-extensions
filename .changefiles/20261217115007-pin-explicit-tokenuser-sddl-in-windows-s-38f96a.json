@@ -1,9 +1,0 @@
-{
-  "comment": "Pin explicit TokenUser SDDL in Windows S4U staged snapshots and private directories",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

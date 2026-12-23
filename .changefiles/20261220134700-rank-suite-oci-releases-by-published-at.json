@@ -1,9 +1,0 @@
-{
-  "comment": "Rank matching suite-oci releases in select_latest_suite_release by parsed published_at (with created_at, release id, and list-order fallbacks) so GitHub lexicographic tag sorting on same-day releases cannot freeze Komodo reconciliation on an older tag",
-  "changes": [
-    {
-      "plugin": "fleet-manager",
-      "type": "patch"
-    }
-  ]
-}

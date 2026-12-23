@@ -1,9 +1,0 @@
-{
-  "comment": "Preserve durable root session.context_cleared and session.compaction_complete ordinals, post-clear CAR witnesses, fail-closed recovery parity verification, and idempotent offline --repair in session-sync chunk-events",
-  "changes": [
-    {
-      "plugin": "agent-logger",
-      "type": "patch"
-    }
-  ]
-}

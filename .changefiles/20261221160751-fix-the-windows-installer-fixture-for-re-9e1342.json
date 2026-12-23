@@ -1,9 +1,0 @@
-{
-  "comment": "Fix the Windows installer fixture for reserved coordinator exit codes.",
-  "changes": [
-    {
-      "plugin": "agent-index",
-      "type": "patch"
-    }
-  ]
-}

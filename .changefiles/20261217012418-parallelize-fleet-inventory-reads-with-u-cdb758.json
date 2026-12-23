@@ -1,9 +1,0 @@
-{
-  "comment": "Parallelize fleet inventory reads with unreachable-host cooldown and warm local-only worktree discovery",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

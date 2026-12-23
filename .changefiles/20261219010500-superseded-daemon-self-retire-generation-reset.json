@@ -1,7 +1,0 @@
-{
-  "comment": "Ensure superseded mux-daemon and status-monitor processes self-retire cleanly even after routing-table generation resets, unpromoted passive startup, or lingering drain busy reasons past the self-retire grace ceiling",
-  "changes": [
-    { "plugin": "agent-worktrees", "type": "patch" },
-    { "plugin": "worktree-manager", "type": "patch" }
-  ]
-}

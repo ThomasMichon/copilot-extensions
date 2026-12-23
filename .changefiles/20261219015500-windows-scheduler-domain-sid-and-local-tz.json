@@ -1,9 +1,0 @@
-{
-  "comment": "Verify Windows Scheduled Task principal ownership via COM XML SID matching for domain/Entra accounts and convert offset-bearing StartBoundary values to local time before phase comparison",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Verify target HTTP protocol version on serving activation and confirm serving readiness on classic and cold-start updates.",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

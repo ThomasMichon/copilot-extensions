@@ -1,9 +1,0 @@
-{
-  "comment": "Align monitor-agent-fleet standing charter with continuous round-robin, controlled cycle-out, stash/child WIP checks, tick digest, context rollover ceiling, and ledger steering",
-  "changes": [
-    {
-      "plugin": "agent-roles",
-      "type": "patch"
-    }
-  ]
-}

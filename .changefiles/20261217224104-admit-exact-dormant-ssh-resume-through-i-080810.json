@@ -1,9 +1,0 @@
-{
-  "comment": "Admit exact dormant SSH resume through its enforcing Worktrees receiver",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

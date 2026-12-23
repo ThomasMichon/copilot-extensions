@@ -1,9 +1,0 @@
-{
-  "comment": "Isolate and prune stale/remapped CodeSpace account bindings, prevent stale bindings from breaking list/doctor/status, and report shared lease-listing timeouts explicitly during allocation admission.",
-  "changes": [
-    {
-      "plugin": "agent-codespaces",
-      "type": "patch"
-    }
-  ]
-}

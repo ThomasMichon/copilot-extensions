@@ -1,9 +1,0 @@
-{
-  "comment": "Retire co-running legacy status-monitor daemons and surface legacy agent-bridge daemons after install-footprint=new updates",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "dev"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Pin TokenUser ownership and explicit ACLs across Windows private directory and daemon-instance roots for S4U compatibility",
-  "changes": [
-    {
-      "plugin": "agent-mcp",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Add remote ACP interactive carrier operations and HTTP routes (paging, range, read-only SSE, turns, queue, interrupt, attention, ask-user, permission)",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Add prompt omnibox",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

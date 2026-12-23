@@ -1,9 +1,0 @@
-{
-  "comment": "Add a default-off scoped cached read and bounded protected outage backup for a central Vault owner.",
-  "changes": [
-    {
-      "plugin": "agent-vault",
-      "type": "patch"
-    }
-  ]
-}

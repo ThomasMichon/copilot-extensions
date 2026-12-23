@@ -1,9 +1,0 @@
-{
-  "comment": "Allow doctor --repair-orphaned-owner on non-live parent sidecar residue and paired harness external owners, and admit pre-nonce Git-retired historical pairs in paired cleanup",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

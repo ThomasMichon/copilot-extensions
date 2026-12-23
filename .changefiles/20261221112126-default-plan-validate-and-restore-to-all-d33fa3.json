@@ -1,9 +1,0 @@
-{
-  "comment": "Default plan, validate, and restore to all projects when run outside a Git repository without a repository selector.",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

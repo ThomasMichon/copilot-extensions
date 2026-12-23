@@ -1,9 +1,0 @@
-{
-  "comment": "Document default installed Copilot plugin.json path and conditional .claude-plugin alternative in diagnosing-copilot-extensions",
-  "changes": [
-    {
-      "plugin": "copilot-extensions-harness",
-      "type": "patch"
-    }
-  ]
-}

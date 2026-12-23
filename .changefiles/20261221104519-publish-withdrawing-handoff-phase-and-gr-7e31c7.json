@@ -1,9 +1,0 @@
-{
-  "comment": "Publish withdrawing handoff_phase and grant bounded 150s withdrawing-predecessor handoff ceiling in ensure_supervisor",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Add opt-in spoke federation client and runtime (WebSocket primary with HTTP/SSE fallback, snapshot/delta sync, event streaming, and in-process ASGI RPC execution)",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

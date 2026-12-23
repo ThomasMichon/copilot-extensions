@@ -1,9 +1,0 @@
-{
-  "comment": "Support sub-directory targeting (--subdir) and isolated plugin policy (--plugin-policy) on create and resume (#16609)",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

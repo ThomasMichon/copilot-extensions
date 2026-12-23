@@ -1,9 +1,0 @@
-{
-  "comment": "Reconcile manually tracked Azure DevOps PRs during finalize through the configured organization or, for a direct-push repository, its own Git remote; require the response to name the repository, report unverified closure accurately, read the provider outside the record lock, and read each repository's Git remote once per reconciliation batch.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

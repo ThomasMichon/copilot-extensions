@@ -1,9 +1,0 @@
-{
-  "comment": "Record logical idle posture against the original accepted standing charter owner",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

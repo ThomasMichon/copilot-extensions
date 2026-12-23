@@ -1,9 +1,0 @@
-{
-  "comment": "Fix local-only 503 bridge_inventory_incomplete caused by raw-hostname execution_identity_mismatch, expired warm local reads, and fleet-crawl starvation (#16760)",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

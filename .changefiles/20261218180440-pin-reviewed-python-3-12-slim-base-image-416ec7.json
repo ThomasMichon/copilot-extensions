@@ -1,9 +1,0 @@
-{
-  "comment": "Pin reviewed python:3.12-slim base image digest in fleet-manager/suite-oci-base.json for automated GHCR OCI suite release publication.",
-  "changes": [
-    {
-      "plugin": "fleet-manager",
-      "type": "patch"
-    }
-  ]
-}

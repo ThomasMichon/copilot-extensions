@@ -1,9 +1,0 @@
-{
-  "comment": "Exclude redundant local-loopback aliases from cached local worktree groups so stale fleet-crawl entries do not poison complete_strict",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

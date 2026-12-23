@@ -1,9 +1,0 @@
-{
-  "comment": "Support sparse-checkout worktrees on create (--sparse-path/--sparse-mode and sparse-anchor inheritance)",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

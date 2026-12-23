@@ -1,9 +1,0 @@
-{
-  "comment": "Add declarative Podman-native Gateway SSH role setup and declared-member auto-admission",
-  "changes": [
-    {
-      "plugin": "fleet-manager",
-      "type": "patch"
-    }
-  ]
-}

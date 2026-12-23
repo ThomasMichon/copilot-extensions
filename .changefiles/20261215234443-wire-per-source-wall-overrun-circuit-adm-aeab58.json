@@ -1,9 +1,0 @@
-{
-  "comment": "Wire per-source wall-overrun circuit admission and bounded crawl fan-out into worktree discovery",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

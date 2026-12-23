@@ -1,9 +1,0 @@
-{
-  "comment": "Publish advisory Bridge inventory freshness and liveness through the authenticated federation feed",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

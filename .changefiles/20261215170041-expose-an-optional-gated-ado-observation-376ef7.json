@@ -1,9 +1,0 @@
-{
-  "comment": "Expose an optional gated ADO observation credential adapter preserving real token expiry.",
-  "changes": [
-    {
-      "plugin": "agent-codespaces",
-      "type": "patch"
-    }
-  ]
-}

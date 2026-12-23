@@ -1,9 +1,0 @@
-{
-  "comment": "Add a default-off retained Vault holder qualification seam for staged client selection.",
-  "changes": [
-    {
-      "plugin": "agent-vault",
-      "type": "patch"
-    }
-  ]
-}

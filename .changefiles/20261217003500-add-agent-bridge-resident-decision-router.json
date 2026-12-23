@@ -1,9 +1,0 @@
-{
-  "comment": "Add resident decision-model prompt router, programmatic FleetSnapshotProvider with two-tier conversation excerpts, 3-tier tournament scaling, and /api/v1/decisions/* endpoints",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

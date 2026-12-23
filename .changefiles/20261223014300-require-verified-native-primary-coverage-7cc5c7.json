@@ -1,9 +1,0 @@
-{
-  "comment": "Require verified native primary coverage in an opt-in cache inspection",
-  "changes": [
-    {
-      "plugin": "agent-vault",
-      "type": "patch"
-    }
-  ]
-}

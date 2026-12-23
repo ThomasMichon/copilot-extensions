@@ -1,9 +1,0 @@
-{
-  "comment": "Update worktree skills and CLI reference to recommend agent-pull-requests and note legacy PR verb deprecation",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

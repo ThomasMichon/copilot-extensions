@@ -1,9 +1,0 @@
-{
-  "comment": "Add read-only GET /control-readiness endpoint and agent-dispatch control-readiness CLI probe with redacted source/authority diagnostics",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

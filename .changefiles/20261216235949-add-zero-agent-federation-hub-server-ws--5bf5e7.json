@@ -1,9 +1,0 @@
-{
-  "comment": "Add zero-agent federation hub server, WS/SSE fan-out, RPC router, CLI, and Dockerfile",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

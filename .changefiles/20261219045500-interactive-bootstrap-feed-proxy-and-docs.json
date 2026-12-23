@@ -1,9 +1,0 @@
-{
-  "comment": "Add interactive target repo and srcroot prompts, -FeedProxy/--feed-proxy override, and local toolchain.conf discovery to install/new-footprint bootstrap; remove README placeholders and add troubleshooting/recovery guidance",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

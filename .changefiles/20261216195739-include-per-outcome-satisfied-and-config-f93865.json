@@ -1,9 +1,0 @@
-{
-  "comment": "Include per-outcome satisfied and configurationEmpty fields in installation-repair evidence",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

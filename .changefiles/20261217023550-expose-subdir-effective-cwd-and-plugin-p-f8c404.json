@@ -1,9 +1,0 @@
-{
-  "comment": "Expose subdir, effective_cwd, and plugin_policy on session readback and support capability-gated driver-exec container subdir targeting",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Surface non-fatal SSH driver-dependencies optional-incomplete warnings during runtime update",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

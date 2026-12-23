@@ -1,9 +1,0 @@
-{
-  "comment": "Pin TokenUser ownership and repair legacy OWNER RIGHTS DACLs during Windows local-promoted-footprint publication",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}
