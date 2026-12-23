@@ -776,26 +776,19 @@ def _fallback_post(payload: Payload, home: Path) -> Payload:
     tracking_lookup = None
     find_tracking = getattr(nudge, "_find_tracking_yaml", None)
     if callable(find_tracking):
-        records: dict[str, tuple[str, Path]] = {}
+        records: dict[tuple[str, str], tuple[str, Path] | None] = {}
         session_bound = getattr(nudge, "_session_bound_tracking_yaml", None)
 
         def tracking_lookup(cwd: str | None, state_home: Path) -> tuple[str, Path] | None:
             raw_cwd = cwd or os.getcwd()
             try:
-                key = str(Path(raw_cwd).resolve())
+                norm_cwd = str(Path(raw_cwd).resolve())
             except OSError:
-                key = raw_cwd
+                norm_cwd = raw_cwd
+            key = (norm_cwd, str(state_home))
             if key not in records:
-                found = (
-                    session_bound(payload, raw_cwd, home)
-                    if callable(session_bound) else None
-                )
-                if found is None:
-                    found = find_tracking(cwd, state_home)
-                # The legacy resolver also returns None for resolution failures.
-                if found is None:
-                    return None
-                records[key] = cast(tuple[str, Path], found)
+                found = session_bound(payload, raw_cwd, home, state_home=state_home) if callable(session_bound) else None
+                records[key] = cast(tuple[str, Path] | None, found if found is not None else find_tracking(cwd, state_home))
             return records[key]
 
     if nudge is not None:

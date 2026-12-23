@@ -298,7 +298,7 @@ def _query_repos_worktree_index(
 
 
 def _session_bound_tracking_yaml(
-    payload: Mapping[str, Any], cwd: str, home: Path,
+    payload: Mapping[str, Any], cwd: str, home: Path, *, state_home: Path | None = None,
 ) -> tuple[str, Path] | None:
     """Resolve tracking YAML in O(1) from the session's published worktree binding."""
     session_id = str(payload.get("sessionId") or "").strip()
@@ -335,7 +335,7 @@ def _session_bound_tracking_yaml(
     yml = Path(proj_root) / "worktrees" / f"{wt_id}.yaml"
     if not yml.is_file():
         return None
-    followed = _follow(home, yml, project=True)
+    followed = _follow(state_home if state_home is not None else home, yml, project=True)
     return (wt_id, followed) if followed is not None and followed.is_file() else None
 
 
@@ -702,7 +702,7 @@ def decide(
         tracking_lookup(cwd, state_home)
         if tracking_lookup is not None
         else (
-            _session_bound_tracking_yaml(payload, cwd, home)
+            _session_bound_tracking_yaml(payload, cwd, home, state_home=state_home)
             or _find_tracking_yaml(cwd, state_home)
         )
     ) if tracking_record is _UNSET else cast(tuple[str, Path] | None, tracking_record)

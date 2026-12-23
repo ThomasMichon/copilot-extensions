@@ -396,6 +396,40 @@ def test_nudge_status_uses_app_and_repos_roots_on_cold_new_footprint(
     assert (_app(home) / "nudge-state" / "wt-direct-1.json").is_file()
     assert not (home / ".agent-worktrees").exists()
 
+    # Two-home regression: binding lives under real `home`, while `AGENT_HOME` owns the
+    # state suite. When the owning `AGENT_HOME` suite refuses writer leases, `_fallback_post`
+    # must check fences against `AGENT_HOME` and write nothing there (including bind-nudge).
+    agent_home = tmp_path / "agent-home"
+    (agent_home / ".copilot-extensions").mkdir(parents=True)
+    (agent_home / ".copilot-extensions" / "install-footprint").write_text("new\n", encoding="ascii")
+    (agent_home / ".copilot-extensions" / "footprint-writers").write_text("", encoding="ascii")
+    ah_checkout = tmp_path / "src" / "demo.worktrees" / "wt-ah-1"
+    ah_checkout.mkdir(parents=True)
+    ah_tracking = (
+        agent_home / ".copilot-extensions" / "repos" / "demo" / "worktrees" / "wt-ah-1.yaml"
+    )
+    ah_tracking.parent.mkdir(parents=True)
+    ah_tracking.write_text("status: active\nstatus_note_at: '2026-12-22T00:00:00Z'\n", encoding="utf-8")
+    ah_binding_dir = home / ".copilot" / "session-state" / "sess-ah-1"
+    ah_binding_dir.mkdir(parents=True)
+    (ah_binding_dir / "worktree-binding.json").write_text(
+        json.dumps({
+            "sessionId": "sess-ah-1",
+            "worktreeId": "wt-ah-1",
+            "hookFacts": {
+                "version": 1,
+                "projectRoot": str(agent_home / ".copilot-extensions" / "repos" / "demo"),
+                "workspace": str(ah_checkout),
+            },
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGENT_HOME", str(agent_home))
+    ah_result = hook_client._fallback_post({"cwd": str(ah_checkout), "sessionId": "sess-ah-1"}, home)
+    assert ah_result == {}
+    assert not (ah_tracking.parent / "wt-ah-1.bind-nudge-at").exists()
+    assert not (_app(agent_home) / "nudge-state").exists()
+
 
 def test_invoke_payload_runtime_refuses_legacy_self_provision_on_cold_new_footprint(
     tmp_path: Path,

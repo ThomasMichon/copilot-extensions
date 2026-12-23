@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import re
 import sys
 import time
@@ -60,17 +61,19 @@ def decide(
     tracking_lookup: Callable[[str, Path], tuple[str, Path] | None] | None = None,
 ) -> str | None:
     home = Path(home) if home is not None else Path.home()
+    agent_home = str(os.environ.get("AGENT_HOME") or "").strip()
+    state_home = Path(agent_home) if agent_home else home
     cwd = str(payload.get("workingDirectory") or payload.get("cwd") or "")
     if tracking_lookup is None:
         lookup = _load_nudge_module()
         if lookup is None:
             return None
         session_bound = getattr(lookup, "_session_bound_tracking_yaml", None)
-        found = session_bound(payload, cwd, home) if callable(session_bound) else None
+        found = session_bound(payload, cwd, home, state_home=state_home) if callable(session_bound) else None
         if found is None:
-            found = lookup._find_tracking_yaml(cwd, home)
+            found = lookup._find_tracking_yaml(cwd, state_home)
     else:
-        found = tracking_lookup(cwd, home)
+        found = tracking_lookup(cwd, state_home)
     if not found:
         return None
     worktree_id, yaml_path = found
