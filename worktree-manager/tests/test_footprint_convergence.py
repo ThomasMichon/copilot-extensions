@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import runpy
 import shutil
+import subprocess
+from typing import Any
 
 import pytest
 
@@ -13,8 +17,20 @@ from worktree_manager.footprint_migration_processes import ProcessInfo
 
 def _write(path: Path, text: str) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    path.write_text(text, encoding="utf-8", newline="")
     return path
+
+
+def _marketplace(market: Path) -> None:
+    _write(market / ".github/plugin/marketplace.json", json.dumps({
+        "name": "copilot-extensions", "plugins": [{"name": "example", "source": "plugins/example"}],
+    }))
+    _write(market / "plugins/example/plugin.json", '{"name":"example"}')
+
+
+def _file_inventory(root: Path) -> dict[Path, bytes | None]:
+    return {path.relative_to(root): path.read_bytes() if path.is_file() else None
+            for path in root.rglob("*")}
 
 
 def test_plan_distinguishes_launcher_marketplace_and_runtime_evidence(
@@ -25,10 +41,7 @@ def test_plan_distinguishes_launcher_marketplace_and_runtime_evidence(
     checkout = tmp_path / "checkout"
     footprint = suite / "local-promoted-footprint"
     market = footprint / "marketplace"
-    _write(market / ".github/plugin/marketplace.json", json.dumps({
-        "name": "copilot-extensions", "plugins": [{"name": "example", "source": "plugins/example"}],
-    }))
-    _write(market / "plugins/example/plugin.json", '{"name":"example"}')
+    _marketplace(market)
     (footprint / "apps/worktree-manager").mkdir(parents=True)
     (footprint / "wheels").mkdir()
     _write(footprint / "promoted-footprint.json", json.dumps({
@@ -57,21 +70,28 @@ def test_plan_distinguishes_launcher_marketplace_and_runtime_evidence(
         r'@"%USERPROFILE%\.copilot\installed-plugins\copilot-extensions\agent-bridge\bin\run.cmd"'
     ))
     app = suite / "apps/agent-dispatch"
-    command = 'version=$(cat "$root/current-version")'
-    _write(app / "bin/agent-dispatch", command)
-    clean_door = _write(tmp_path / ".local/bin/agent-dispatch", command)
+    global_bin = tmp_path / ".local/bin"
+    canonical = Path(__file__).resolve().parents[2] / "libs/installer-engine/runtime_application_binstubs.py"
+    renderer = runpy.run_path(str(canonical))["global_binstubs"]
+    for name, script in renderer("agent-dispatch", "AGENT_DISPATCH_HOME", ".agent-dispatch", root=app).items():
+        _write(global_bin / name, script)
+    clean_door = global_bin / "agent-dispatch"
     _write(app / "current-version", "2.0\n")
     _write(app / "last-known-good", "1.0\n")
     for version in ("1.0", "2.0"):
         (app / "versions" / version).mkdir(parents=True)
+    _write(app / "versions/2.0/application.json", json.dumps({
+        "name": "agent-dispatch", "commands": ["agent-dispatch"],
+        "root_environment": "AGENT_DISPATCH_HOME", "default_directory": ".agent-dispatch",
+    }))
+    _write(app / "versions/2.0/runtime_application_binstubs.py", "raise AssertionError('not trusted')")
     legacy = suite / "agent-mcp"
     legacy.mkdir()
     monkeypatch.delenv(promoted_footprint.OVERRIDE_ENV, raising=False)
     monkeypatch.delenv(promoted_footprint.OVERRIDE_DISABLE_ENV, raising=False)
     monkeypatch.setattr(shutil, "which", lambda name: str(door) if name == "agent-bridge" else None)
 
-    before = {path.relative_to(tmp_path): path.read_bytes() if path.is_file() else None
-              for path in tmp_path.rglob("*")}
+    before = _file_inventory(tmp_path)
     document = convergence.plan(
         tmp_path, copilot, checkout, enumerate_processes=lambda: [
             ProcessInfo(-1, None, None, f'"{cache}/agent-bridge/run" private-argument', 500),
@@ -79,9 +99,7 @@ def test_plan_distinguishes_launcher_marketplace_and_runtime_evidence(
             ProcessInfo(-3, None, str(app / "versions/1.0/bin/agent-dispatch"), "private-argument", 501),
         ],
     )
-    after = {path.relative_to(tmp_path): path.read_bytes() if path.is_file() else None
-             for path in tmp_path.rglob("*")}
-    assert before == after
+    assert before == _file_inventory(tmp_path)
     assert document["selector"]["value"] == "new"
     assert document["promoted_source"]["commit"] == "a" * 40
     assert document["user_marketplace"]["state"] == "remote-registration"
@@ -107,6 +125,58 @@ def test_plan_distinguishes_launcher_marketplace_and_runtime_evidence(
     assert not live["proves_unused"]
     assert "private-argument" not in json.dumps(document)
     assert "example.com" not in json.dumps(document)
+
+
+@pytest.mark.parametrize("mirror", [False, True])
+def test_source_provenance_preview_never_calls_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mirror: bool,
+) -> None:
+    suite = tmp_path / ".copilot-extensions"
+    copilot = tmp_path / ".copilot"
+    market = suite / "main-marketplace" if mirror else tmp_path / "promoted-checkout"
+    _marketplace(market)
+    _write(market / ".github/release-pipeline-state.json", json.dumps({
+        "last_promotion": {"dev_head": "a" * 40},
+    }))
+    _write(suite / "install-footprint", "new\n")
+    _write(copilot / "settings.json", json.dumps({
+        "extraKnownMarketplaces": {
+            "copilot-extensions": {"source": {"source": "directory", "path": str(market)}},
+        },
+    }))
+    monkeypatch.delenv(promoted_footprint.OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(promoted_footprint.OVERRIDE_DISABLE_ENV, raising=False)
+    if mirror:
+        _write(suite / "main-marketplace-state.json", json.dumps({
+            "schema": "copilot-extensions.main-marketplace", "version": 1,
+            "commit": "b" * 40, "tree": "c" * 40, "dev_head": "a" * 40, "path": str(market),
+        }))
+    else:
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        subprocess.run(
+            ["git", "-C", str(market), "init", "--quiet", "--template="],
+            env=env, check=True, timeout=30, capture_output=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        _write(suite / "promoted-footprint-override.json", json.dumps({
+            "schema": "copilot-extensions.promoted-footprint-override", "version": 1,
+            "path": str(market),
+        }))
+
+    def forbid_process(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("marketplace preview must not invoke a subprocess")
+
+    monkeypatch.setattr(subprocess, "run", forbid_process)
+    before = _file_inventory(tmp_path)
+    result = convergence.plan(tmp_path, copilot, None, enumerate_processes=list)
+    assert before == _file_inventory(tmp_path)
+    assert result["user_marketplace"]["state"] == "matches-promoted"
+    assert result["promoted_source"]["commit"] == ("b" if mirror else "a") * 40
+    assert result["promoted_source"]["revision_role"] == ("mirror-commit" if mirror else "pipeline-dev-head")
+    if mirror:
+        monkeypatch.setenv(promoted_footprint.OVERRIDE_ENV, str(tmp_path / "missing"))
+        overridden = convergence.plan(tmp_path, copilot, None, enumerate_processes=list)
+        assert overridden["promoted_source"]["state"] == "unknown"
 
 
 def test_unreadable_evidence_is_not_absence_or_retirement_authority(

@@ -39,14 +39,19 @@ worktree-manager doctor --footprint-convergence --checkout /path/to/checkout --j
 
 Omit `--json` for a summary. Run without `--checkout` for the neutral profile,
 then select an anchor or worktree explicitly to inspect its settings over the
-user registration. This does not execute launchers, fetch a remote marketplace,
-or call the migration, overlay, or cleanup writers. The
+user registration. With no override, a new-footprint profile can select the
+Manager-owned Main mirror; its sibling receipt supplies commit provenance.
+For a checkout override, the report labels the observed pipeline Dev head
+without running Git or asserting full install-source qualification. The preview
+does not execute launchers, fetch a remote marketplace, or call the migration,
+overlay, or cleanup writers. The
 `copilot-extensions.footprint-convergence` v1 report keeps the intended
 promoted source, observed command frontdoors, registration layers, application
 markers, and process references separate; a successful command means the
 report was produced, not that the profile is converged.
 
-The plan reports a legacy reference or a matching application frontdoor, not
+The plan compares published frontdoors against the running Manager's trusted
+installer renderer and the selected application's declaration. A match is not
 command execution or ownership to overwrite it. Process evidence covers
 visible images and command lines; empty or partial results do **not** make a
 slot or directory disposable. The native installation and GC owners must

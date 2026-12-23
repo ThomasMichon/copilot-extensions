@@ -3,28 +3,33 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import stat
 import subprocess
-import time
-from typing import Any
+from typing import Any, cast
 
+from plugin_resolve import resolve_promoted_marketplace_override
 from plugin_resolve.conventions import LOCAL_MARKETPLACE_SOURCE_KINDS, REMOTE_MARKETPLACE_SOURCE_KINDS, SETTINGS_RELS
 from plugin_resolve.settings import RepoPluginSettings, local_marketplace_path
 
 from . import footprint_migration_processes as processes
+from . import main_marketplace
 from . import promoted_footprint as promoted
 from .footprint_migration_state import suite_root
 from .harness_state import copilot_home
+from .self_install import _runtime_scripts
 
 MARKETPLACE = "copilot-extensions"
 SCHEMA = "copilot-extensions.footprint-convergence"
 _APP = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
 _SLOT = re.compile(r"[0-9][A-Za-z0-9._+-]{0,127}")
+_SHA = re.compile(r"[0-9a-f]{40}")
 _FRONTDOORS = ("", ".sh", ".cmd", ".ps1")
 _MAX_ENTRIES = 4096
 _MAX_APPS = 64
@@ -92,20 +97,43 @@ def _selector(path: Path, pattern: re.Pattern[str]) -> dict[str, Any]:
 
 def _source(root: Path) -> dict[str, Any]:
     try:
-        selected = promoted.resolve_promoted_footprint_override(
-            root=root, deadline=time.monotonic() + 10,
-        )
+        selected = resolve_promoted_marketplace_override(root=root)
         if selected is None:
             return {"state": "not-configured"}
-        directory, metadata = selected
-        market = promoted.promoted_marketplace_dir(directory, metadata)
-        manifest = metadata.get("manifest", {})
+        directory = selected.footprint_root
+        is_mirror = directory == root / main_marketplace.MAIN_MARKETPLACE_DIR_NAME
+        state = "observed"
+        commit: str | None = selected.source_commit
+        kind = "local-promotion" if (directory / promoted.LOCAL_MANIFEST_NAME).is_file() else "promoted-checkout"
+        revision_role = "source-commit" if kind == "local-promotion" else "pipeline-dev-head"
+        details: dict[str, Any] = {}
+        if is_mirror:
+            kind = "main-mirror"
+            revision_role = "mirror-commit"
+            receipt = root / main_marketplace.MAIN_MARKETPLACE_STATE_NAME
+            promoted._ordinary(receipt)
+            data = main_marketplace._read_state(receipt) or {}
+            sha = data.get("commit")
+            tree = data.get("tree")
+            if (
+                not isinstance(sha, str) or not _SHA.fullmatch(sha)
+                or not isinstance(tree, str) or not _SHA.fullmatch(tree)
+                or data.get("dev_head") != selected.source_commit
+                or data.get("path") != str(directory)
+            ):
+                state, commit = "unknown", None
+            else:
+                commit = sha
+                details["tree"] = tree
+            details["state_file"] = str(receipt)
         return {
-            "state": "observed" if market is not None else "no-marketplace",
+            "state": state,
             "footprint": str(directory),
-            "marketplace": str(market) if market is not None else None,
-            "commit": metadata.get("commit") or manifest.get("source_commit"),
-            "kind": metadata.get("kind"),
+            "marketplace": str(selected.marketplace_dir),
+            "kind": kind,
+            "commit": commit,
+            "revision_role": revision_role,
+            **details,
         }
     except (OSError, ValueError, TimeoutError, subprocess.SubprocessError):
         return {"state": "unknown", "reason": "promoted-source-unavailable"}
@@ -153,7 +181,7 @@ def _registration(
     return result
 
 
-def _frontdoor(path: Path, counterpart: Path, cache: Path) -> dict[str, Any]:
+def _frontdoor(path: Path, expected: bytes | None, app: Path, cache: Path) -> dict[str, Any]:
     result = {"path": str(path)}
     try:
         value = _read_file(path, _MAX_FRONTDOOR_BYTES)
@@ -166,13 +194,60 @@ def _frontdoor(path: Path, counterpart: Path, cache: Path) -> dict[str, Any]:
         ):
             return {
                 **result, "state": "legacy-cache-reference", "reference": str(cache),
-                "proposed_frontdoor": str(counterpart), "owner": "application-installer",
+                "proposed_app_root": str(app), "owner": "application-installer",
             }
-        if "current-version" in body and value == _read_file(counterpart, _MAX_FRONTDOOR_BYTES):
-            return {**result, "state": "matches-application-frontdoor", "target": str(counterpart)}
+        if expected is not None and value == expected:
+            return {**result, "state": "matches-application-frontdoor", "target": str(app)}
         return {**result, "state": "unknown", "reason": "unattributed-content"}
     except (OSError, ValueError):
         return {**result, "state": "unknown", "reason": "frontdoor-unreadable"}
+
+
+def _launcher_renderer() -> Callable[..., dict[str, str]] | None:
+    # Load code from the running Manager's own resources, not the diagnosed slot.
+    packaged = _runtime_scripts() / "runtime-input-provider/libs/installer-engine/runtime_application_binstubs.py"
+    repo = Path(__file__).resolve().parents[3]
+    source = repo / "libs/installer-engine/runtime_application_binstubs.py"
+    path = packaged if packaged.is_file() else source if (repo / ".git").exists() else None
+    if path is not None:
+        try:
+            promoted._ordinary(path)
+            return cast(Callable[..., dict[str, str]], runpy.run_path(str(path))["global_binstubs"])
+        except (OSError, ValueError, ImportError, SyntaxError, KeyError):
+            return None
+    return None
+
+
+def _expected_frontdoors(
+    app: Path, current: dict[str, Any], renderer: Callable[..., dict[str, str]] | None,
+) -> dict[str, bytes]:
+    if renderer is None or current["state"] != "observed":
+        return {}
+    declaration = app / "versions" / current["value"] / "application.json"
+    try:
+        data = _read_file(declaration, promoted.MAX_METADATA_BYTES)
+        if data is None:
+            return {}
+        record = json.loads(data, object_pairs_hook=promoted._unique_object_pairs)
+        if not isinstance(record, dict) or record.get("name") != app.name:
+            return {}
+        commands = record.get("commands")
+        environment = record.get("root_environment")
+        default = record.get("default_directory")
+        if (
+            not isinstance(commands, list) or not 1 <= len(commands) <= 64
+            or any(not isinstance(cmd, str) or not _APP.fullmatch(cmd) for cmd in commands)
+            or len(set(commands)) != len(commands)
+            or not isinstance(environment, str) or not isinstance(default, str)
+        ):
+            return {}
+        return {
+            filename: content.encode("utf-8")
+            for command in commands
+            for filename, content in renderer(command, environment, default, root=app).items()
+        }
+    except (OSError, ValueError):
+        return {}
 
 
 def _applications(home: Path, root: Path, cache: Path) -> tuple[list[dict[str, Any]], bool]:
@@ -184,24 +259,25 @@ def _applications(home: Path, root: Path, cache: Path) -> tuple[list[dict[str, A
         complete = False
     names = expected.union(other[:_MAX_APPS - len(expected)])
     global_bin = home / ".local" / "bin"
+    renderer = _launcher_renderer()
     rows = []
     for name in sorted(names):
         app = root / "apps" / name
         found, slots_complete = _directories(app / "versions", _SLOT)
-        aliases = {
-            global_bin / (name + suffix) for suffix in _FRONTDOORS
-        }
+        current = _selector(app / "current-version", _SLOT)
+        rendered = _expected_frontdoors(app, current, renderer)
+        aliases = {global_bin / filename for filename in rendered}
+        aliases.update(global_bin / (name + suffix) for suffix in _FRONTDOORS)
         selected = shutil.which(name)
         if selected:
             aliases.add(Path(selected).absolute())
-        current = _selector(app / "current-version", _SLOT)
         rollback = _selector(app / "last-known-good", _SLOT)
         rows.append({
             "application": name,
             "root": str(app),
             "path_lookup": selected,
             "global_frontdoors": [
-                _frontdoor(alias, app / "bin" / alias.name, cache) for alias in sorted(aliases)
+                _frontdoor(alias, rendered.get(alias.name), app, cache) for alias in sorted(aliases)
             ],
             "current": current,
             "rollback": rollback,
