@@ -891,3 +891,35 @@ def test_discovery_timeout_backoff_bounds_master_attempts_across_status_and_wait
     payload = json.loads(capsys.readouterr().out)
     assert payload["master_fallback_reason"] == "master_timeout"
     assert payload["transitions"] == ["merged"]
+
+
+@pytest.mark.parametrize(
+    ("provider", "endpoint"),
+    [("github", ""), ("", "https://github.com"), ("bitbucket", "https://bitbucket.org")],
+)
+def test_refine_config_rejects_empty_endpoint_or_unsupported_provider_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    endpoint: str,
+) -> None:
+    malformed = _FakeMasterClient(provider=provider, endpoint=endpoint, repo="org/sample")
+    monkeypatch.setattr(
+        "agent_pull_requests.master_cli.resolve_client_for_args",
+        lambda *_a, **_k: malformed,
+    )
+    inferred = ResolvedRepoConfig(
+        repo="org/sample",
+        protocol="github",
+        perspective="reviewer",
+        source="inferred",
+        binding_concrete=False,
+    )
+    with pytest.raises(MasterUnavailableError) as exc_info:
+        refine_config_from_master(
+            SimpleNamespace(protocol=None, api_base=None, master_config=None),
+            "org/sample",
+            inferred,
+            state_root=tmp_path,
+        )
+    assert exc_info.value.code == "master_identity_mismatch"

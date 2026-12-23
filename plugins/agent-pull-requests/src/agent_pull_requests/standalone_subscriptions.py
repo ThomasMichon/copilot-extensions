@@ -693,12 +693,19 @@ def refine_config_from_master(
                 f"expected {repo!r}, got {bound_repo!r}",
             )
 
-    proto = normalize_protocol(binding.provider)
+    proto = normalize_protocol(getattr(binding, "provider", None))
     if proto is None:
-        return config, scoped
-    norm_ep = _normalize_api_base(binding.endpoint)
-    if proto == "github" and norm_ep in {"https://github.com", "https://api.github.com"}:
-        norm_ep = ""
+        raise MasterUnavailableError(
+            "master_identity_mismatch",
+            f"unsupported or missing master provider {getattr(binding, 'provider', None)!r} for {repo!r}",
+        )
+    raw_ep = _normalize_api_base(getattr(binding, "endpoint", "") or "")
+    if not raw_ep:
+        raise MasterUnavailableError(
+            "master_identity_mismatch",
+            f"missing master endpoint for {repo!r} (provider={proto!r})",
+        )
+    norm_ep = "" if (proto == "github" and raw_ep in {"https://github.com", "https://api.github.com"}) else raw_ep
 
     # Treat both explicit CLI flags and already-concrete inferred bindings (such as a
     # checkout remote or an ADO org/Project/repo slug) as constraints before promoting.
