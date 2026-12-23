@@ -9,6 +9,9 @@ import py_compile
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
+from types import SimpleNamespace
+from typing import Any, TypeVar
 
 import pytest
 from agent_procutil import no_window_kwargs
@@ -20,10 +23,14 @@ SOURCE = Path(__file__).resolve().parents[1]
 INSTALLER = SOURCE / "scripts" / "runtime_install.py"
 si._runtime_installer()
 import runtime_uninstall as removal  # noqa: E402
+import versioned_runtime as runtime  # noqa: E402
+from installer_dependency_config import native_retained_path  # noqa: E402
+
+T = TypeVar("T")
 
 
 @pytest.fixture(autouse=True)
-def private_home(tmp_path, monkeypatch):
+def private_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
@@ -31,11 +38,11 @@ def private_home(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDERS_DIR", str(home / "providers"))
     monkeypatch.delenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", raising=False)
     monkeypatch.delenv("WORKTREE_MANAGER_ROOT", raising=False)
+    monkeypatch.setattr(sys, "pycache_prefix", None)
 
 
-def fixture_slot(root, version="1.2.3", *, python_source=False):
+def fixture_slot(root: Path, version: str = "1.2.3", *, python_source: bool = False) -> Path:
     """Seal real fixture files through the production construction inventory."""
-    runtime = removal.runtime
     slot = root / "versions" / version
     with runtime.construction_lease(root, version):
         payload = slot / "payload"
@@ -59,18 +66,20 @@ def fixture_slot(root, version="1.2.3", *, python_source=False):
         runtime.mark_complete(root, version, payload_hash="a" * 64)
     (root / "current-version").write_text(version + "\n", encoding="utf-8")
     (root / "last-known-good").write_text(version + "\n", encoding="utf-8")
-    si._deploy_binstubs()
-    si._write_control_plane_provider_manifest(root=root)
+    si._complete_slot(slot, slot / "payload", version, root,
+                      previous=version, was_current=False, reused=False)
     return slot
 
 
-def tree_bytes(root):
+def tree_bytes(root: Path) -> dict[str, bytes]:
     return {str(path.relative_to(root)): path.read_bytes()
             for path in root.rglob("*") if path.is_file()}
 
 
 @pytest.mark.parametrize("failed_sink", [False, True])
-def test_inventory_progress_follows_verified_entries_before_sealing(tmp_path, monkeypatch, failed_sink):
+def test_inventory_progress_follows_verified_entries_before_sealing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed_sink: bool,
+) -> None:
     slot = tmp_path / "versions" / "1.2.3"
     payload = slot / "payload"
     (payload / "references").mkdir(parents=True)
@@ -80,52 +89,54 @@ def test_inventory_progress_follows_verified_entries_before_sealing(tmp_path, mo
     )
     shutil.copyfile(SOURCE / "references" / "uninstall-contract.json",
                     payload / "references" / "uninstall-contract.json")
-    checked, completed = [], []
+    checked: list[Path] = []
+    completed: list[Path] = []
     original = removal._state
 
-    def inspect(path):
+    def inspect(path: Path) -> removal.ArtifactState:
         state = original(path)
         checked.append(path)
         return state
 
-    def progress():
+    def progress() -> None:
         completed.append(checked[-1])
         assert not (slot / removal.INVENTORY).exists()
         if failed_sink:
             raise OSError("inventory progress failed")
 
     monkeypatch.setattr(removal, "_state", inspect)
-    options = dict(frontdoors={}, provider={}, on_progress=progress)
     if failed_sink:
         with pytest.raises(OSError, match="inventory progress failed"):
-            removal.seal_inventory(slot, **options)
+            removal.seal_inventory(slot, frontdoors={}, provider={}, on_progress=progress)
         assert not (slot / removal.INVENTORY).exists()
     else:
-        removal.seal_inventory(slot, **options)
+        removal.seal_inventory(slot, frontdoors={}, provider={}, on_progress=progress)
         assert completed == checked[1:]
         record = json.loads((slot / removal.INVENTORY).read_text(encoding="utf-8"))
         assert len(completed) == len(record["entries"])
         assert record["entries"] == removal._tree(slot)
-    assert not (slot / removal.runtime.COMPLETE_MARKER).exists()
+    assert not (slot / runtime.COMPLETE_MARKER).exists()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows legacy path-length behavior")
-def test_inventory_inspects_long_wheel_assets_without_system_long_paths(tmp_path, monkeypatch):
+def test_inventory_inspects_long_wheel_assets_without_system_long_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     slot = tmp_path / "versions" / ("source-" + "a" * 130)
     directory = slot / ".venv" / "Lib" / "site-packages" / "worktree_manager" / "_runtime_assets"
     while len(str(directory)) < 270:
         directory /= "nested-assets"
-    native_directory = Path(removal.native_retained_path(directory))
+    native_directory = Path(native_retained_path(directory))
     native_directory.mkdir(parents=True)
     artifact = directory / "installer_engine_uninstall_controllers.py"
     contents = b"retained operational asset\n"
-    Path(removal.native_retained_path(artifact)).write_bytes(contents)
+    Path(native_retained_path(artifact)).write_bytes(contents)
     original_lstat = Path.lstat
     original_open = Path.open
     original_iterdir = Path.iterdir
 
-    def legacy_call(operation):
-        def call(path, *args, **kwargs):
+    def legacy_call(operation: Callable[..., T]) -> Callable[..., T]:
+        def call(path: Path, *args: Any, **kwargs: Any) -> T:
             if len(str(path)) >= 260 and not str(path).startswith("\\\\?\\"):
                 raise FileNotFoundError("legacy Windows path exceeds MAX_PATH")
             return operation(path, *args, **kwargs)
@@ -139,11 +150,11 @@ def test_inventory_inspects_long_wheel_assets_without_system_long_paths(tmp_path
     assert inventory[relative]["kind"] == "file"
     assert inventory[relative]["digest"] == hashlib.sha256(contents).hexdigest()
     assert all(not name.startswith("\\\\?\\") for name in inventory)
-    Path(removal.native_retained_path(artifact)).write_bytes(b"changed")
+    Path(native_retained_path(artifact)).write_bytes(b"changed")
     assert removal._tree(slot)[relative] != inventory[relative]
 
 
-def invoke(*args, installer=INSTALLER):
+def invoke(*args: str | Path, installer: Path = INSTALLER) -> subprocess.CompletedProcess[str]:
     return run_owned(
         [getattr(sys, "_base_executable", sys.executable), "-I", "-S", "-B",
          str(installer), *map(str, args)], timeout=15,
@@ -151,7 +162,7 @@ def invoke(*args, installer=INSTALLER):
 
 
 @pytest.mark.parametrize("apply", [False, True])
-def test_absent_target_never_constructs_or_creates_root(tmp_path, apply):
+def test_absent_target_never_constructs_or_creates_root(tmp_path: Path, apply: bool) -> None:
     root = tmp_path / "absent"
     result = invoke("--root", root, "--uninstall", "--json", *(["--apply"] if apply else []))
     assert result.returncode == 0, result.stderr
@@ -164,7 +175,7 @@ def test_absent_target_never_constructs_or_creates_root(tmp_path, apply):
     ["--uninstall", "--repair-update"], ["--uninstall", "--recover-for-repair"],
     ["--uninstall", "--", "--version"], ["--uninstall", "update"],
 ])
-def test_strict_parser_refuses_before_construction(tmp_path, arguments):
+def test_strict_parser_refuses_before_construction(tmp_path: Path, arguments: list[str]) -> None:
     root = tmp_path / "absent"
     result = invoke("--root", root, *arguments)
     assert result.returncode == 2, (result.stdout, result.stderr)
@@ -176,7 +187,9 @@ def test_strict_parser_refuses_before_construction(tmp_path, arguments):
     dict(removal.CONTRACT, generation=2),
     dict(removal.CONTRACT, supported_callers=[2]),
 ])
-def test_selected_provider_expansion_and_rollback_preserve_legacy_syntax(tmp_path, declaration):
+def test_selected_provider_expansion_and_rollback_preserve_legacy_syntax(
+    tmp_path: Path, declaration: dict[str, Any] | None,
+) -> None:
     provider = tmp_path / "provider"
     scripts = provider / "scripts"
     scripts.mkdir(parents=True)
@@ -206,7 +219,7 @@ def test_selected_provider_expansion_and_rollback_preserve_legacy_syntax(tmp_pat
     assert json.loads(rollback.stdout)["status"] == "refused"
 
 
-def test_preview_and_removal_preserve_durable_bytes(tmp_path, capsys):
+def test_preview_and_removal_preserve_durable_bytes(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     root = tmp_path / "manager"
     slot = fixture_slot(root)
     (root / "config.toml").write_text("[source]\nref='custom'\n", encoding="utf-8")
@@ -220,6 +233,7 @@ def test_preview_and_removal_preserve_durable_bytes(tmp_path, capsys):
     assert not slot.exists()
     assert not (root / "current-version").exists()
     assert not (root / "last-known-good").exists()
+    assert not (root / removal.FRONTDOOR_PROOF).exists()
     assert (root / "config.toml").read_bytes() == before["manager\\config.toml" if os.name == "nt" else "manager/config.toml"]
     assert (root / "projects.json").read_text(encoding="utf-8") == '{"retained":true}'
     assert not si.binstub_present()
@@ -231,25 +245,27 @@ def test_preview_and_removal_preserve_durable_bytes(tmp_path, capsys):
 
 @pytest.mark.skipif(os.name != "nt", reason="Native broker component ownership")
 @pytest.mark.parametrize("confirmed", [False, True])
-def test_owned_broker_removal_retains_action_until_confirmed(tmp_path, monkeypatch, capsys, confirmed):
+def test_owned_broker_removal_retains_action_until_confirmed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], confirmed: bool,
+) -> None:
     from agent_procutil import windows_broker_installation as installation
     from agent_procutil import windows_broker_retention as retention
     from agent_procutil import windows_task_broker as broker
-    from types import SimpleNamespace
 
+    monkeypatch.setattr(removal, "SCRIPTS", INSTALLER.parent)
     root = tmp_path / "manager"
     slot = fixture_slot(root)
     metadata = root / "windows-launch-broker.json"
     metadata.write_text("{}")
     adopted = SimpleNamespace(entrypoint=slot / "broker.py")
     monkeypatch.setattr(installation, "load", lambda path: adopted)
-    monkeypatch.setattr(retention, "runtime_component", lambda config, name: removal.runtime)
-    calls = []
+    monkeypatch.setattr(retention, "runtime_component", lambda config, name: runtime)
+    calls: list[bool] = []
 
-    def remove(config):
+    def remove(config: SimpleNamespace) -> None:
         assert config is adopted and slot.is_dir()
         assert (root / "current-version").is_file()
-        leases = removal.runtime._runtime_component("versioned_runtime_leases")
+        leases = runtime._runtime_component("versioned_runtime_leases")
         with pytest.raises(TimeoutError):
             with leases.batch_removal_custody(root, [slot.name]):
                 pytest.fail("broker action generation was not retained")
@@ -267,7 +283,9 @@ def test_owned_broker_removal_retains_action_until_confirmed(tmp_path, monkeypat
     assert metadata.exists() is not confirmed
 
 
-def test_pending_broker_publication_refuses_before_artifact_withdrawal(tmp_path, capsys):
+def test_pending_broker_publication_refuses_before_artifact_withdrawal(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
     root = tmp_path / "manager"
     fixture_slot(root)
     (root / "windows-launch-broker.pending.json").write_text("{}")
@@ -280,7 +298,9 @@ def test_pending_broker_publication_refuses_before_artifact_withdrawal(tmp_path,
 
 @pytest.mark.parametrize("mode", list(py_compile.PycInvalidationMode))
 @pytest.mark.parametrize("optimization", [0, 1, 2])
-def test_post_construction_bytecode_is_removed_without_resealing(tmp_path, capsys, mode, optimization):
+def test_post_construction_bytecode_is_removed_without_resealing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], mode: py_compile.PycInvalidationMode, optimization: int,
+) -> None:
     root = tmp_path / "manager"
     slot = fixture_slot(root, python_source=True)
     source = slot / "Lib" / "site-packages" / "sample" / "__init__.py"
@@ -304,28 +324,34 @@ def test_post_construction_bytecode_is_removed_without_resealing(tmp_path, capsy
     assert not slot.exists()
 
 
-def test_bytecode_from_another_cpython_tag_is_still_source_bound(tmp_path, capsys):
+def compile_cache(source: Path, **options: Any) -> Path:
+    compiled = py_compile.compile(str(source), doraise=True, **options)
+    assert compiled is not None
+    return Path(compiled)
+
+
+def test_bytecode_from_another_cpython_tag_is_still_source_bound(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
     root = tmp_path / "manager"
     slot = fixture_slot(root, python_source=True)
     source = slot / "Lib" / "site-packages" / "sample" / "__init__.py"
-    cache = Path(py_compile.compile(
-        str(source), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH,
-    ))
+    cache = compile_cache(source, invalidation_mode=py_compile.PycInvalidationMode.CHECKED_HASH)
     cache.rename(cache.with_name("__init__.cpython-999.pyc"))
     assert removal.uninstall(root, apply=True, as_json=True) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "removed"
     assert not slot.exists()
 
 
-def test_bytecode_change_after_planning_refuses_before_withdrawal(tmp_path, monkeypatch, capsys):
+def test_bytecode_change_after_planning_refuses_before_withdrawal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     root = tmp_path / "manager"
     slot = fixture_slot(root, python_source=True)
-    cache = Path(py_compile.compile(
-        str(slot / "Lib" / "site-packages" / "sample" / "__init__.py"), doraise=True,
-    ))
+    cache = compile_cache(slot / "Lib" / "site-packages" / "sample" / "__init__.py")
     original = removal._remove
 
-    def race(root, plan, removed):
+    def race(root: Path, plan: dict[str, Any], removed: list[str]) -> None:
         cache.write_bytes(cache.read_bytes() + b"changed")
         original(root, plan, removed)
 
@@ -339,7 +365,9 @@ def test_bytecode_change_after_planning_refuses_before_withdrawal(tmp_path, monk
 
 @pytest.mark.parametrize("apply", [False, True])
 @pytest.mark.parametrize("state", [None, {}, {"kind": "file"}])
-def test_missing_sealed_entry_refuses_before_withdrawal(tmp_path, capsys, apply, state):
+def test_missing_sealed_entry_refuses_before_withdrawal(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], apply: bool, state: dict[str, str] | None,
+) -> None:
     root = tmp_path / "manager"
     slot = fixture_slot(root, python_source=True)
     record = json.loads((slot / removal.INVENTORY).read_text(encoding="utf-8"))
@@ -356,11 +384,13 @@ def test_missing_sealed_entry_refuses_before_withdrawal(tmp_path, capsys, apply,
     "unknown-file", "empty-directory", "unsealed-source", "source-changed",
     "bad-header", "bad-binding", "sealed-cache-changed",
 ])
-def test_added_cache_does_not_hide_unowned_or_changed_artifacts(tmp_path, capsys, change):
+def test_added_cache_does_not_hide_unowned_or_changed_artifacts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], change: str,
+) -> None:
     root = tmp_path / "manager"
     slot = fixture_slot(root, python_source=True)
     source = slot / "Lib" / "site-packages" / "sample" / "__init__.py"
-    cache = Path(py_compile.compile(str(source), doraise=True))
+    cache = compile_cache(source)
     if change == "unknown-file":
         (cache.parent / "notes.txt").write_bytes(b"retain")
     elif change == "empty-directory":
@@ -390,7 +420,9 @@ def test_added_cache_does_not_hide_unowned_or_changed_artifacts(tmp_path, capsys
 
 
 @pytest.mark.parametrize("absolute", [False, True])
-def test_cli_normalizes_parent_components_before_ownership_comparison(tmp_path, monkeypatch, absolute):
+def test_cli_normalizes_parent_components_before_ownership_comparison(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, absolute: bool,
+) -> None:
     root = tmp_path / "manager"
     slot = fixture_slot(root)
     caller = tmp_path / "caller"
@@ -411,7 +443,9 @@ def test_cli_normalizes_parent_components_before_ownership_comparison(tmp_path, 
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX directory symlink")
-def test_root_indirection_is_refused_before_canonicalization(tmp_path, capsys):
+def test_root_indirection_is_refused_before_canonicalization(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
     root = tmp_path / "manager"
     fixture_slot(root)
     alias = tmp_path / "alias"
@@ -425,10 +459,12 @@ def test_root_indirection_is_refused_before_canonicalization(tmp_path, capsys):
 
 
 @pytest.mark.parametrize("apply", [False, True])
-def test_unreliable_process_enumeration_refuses_without_effects(tmp_path, monkeypatch, capsys, apply):
+def test_unreliable_process_enumeration_refuses_without_effects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], apply: bool,
+) -> None:
     root = tmp_path / "manager"
     fixture_slot(root)
-    monkeypatch.setattr(removal.runtime, "_reliable_process_enumeration", lambda: False)
+    monkeypatch.setattr(runtime, "_reliable_process_enumeration", lambda: False)
     before = tree_bytes(tmp_path)
     assert removal.uninstall(root, apply=apply, as_json=True) == 1
     result = json.loads(capsys.readouterr().out)
@@ -439,7 +475,9 @@ def test_unreliable_process_enumeration_refuses_without_effects(tmp_path, monkey
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX file creation modes and umask")
 @pytest.mark.parametrize("mask", [0o002, 0o000])
-def test_permissive_umask_still_creates_private_removable_inventory(tmp_path, capsys, mask):
+def test_permissive_umask_still_creates_private_removable_inventory(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], mask: int,
+) -> None:
     root = tmp_path / "manager"
     previous = os.umask(mask)
     try:
@@ -447,6 +485,7 @@ def test_permissive_umask_still_creates_private_removable_inventory(tmp_path, ca
     finally:
         os.umask(previous)
     assert (slot / removal.INVENTORY).stat().st_mode & 0o777 == 0o600
+    assert (root / removal.FRONTDOOR_PROOF).stat().st_mode & 0o777 == 0o600
     before = tree_bytes(tmp_path)
     assert removal.uninstall(root, apply=False, as_json=True) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "planned"
@@ -457,7 +496,9 @@ def test_permissive_umask_still_creates_private_removable_inventory(tmp_path, ca
 
 
 @pytest.mark.parametrize("change", ["artifact", "extra", "inventory", "selector", "frontdoor", "service", "legacy"])
-def test_unknown_or_changed_ownership_refuses_without_effects(tmp_path, capsys, change):
+def test_unknown_or_changed_ownership_refuses_without_effects(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], change: str,
+) -> None:
     root = tmp_path / "manager"
     slot = fixture_slot(root)
     if change == "artifact":
@@ -469,7 +510,9 @@ def test_unknown_or_changed_ownership_refuses_without_effects(tmp_path, capsys, 
     elif change == "selector":
         (root / "last-known-good").write_text("foreign", encoding="utf-8")
     elif change == "frontdoor":
-        si.binstub_present().write_bytes(b"foreign")
+        stub = si.binstub_present()
+        assert stub is not None
+        stub.write_bytes(b"foreign")
     elif change == "service":
         (root / "mux-daemon.lock").write_text("{}", encoding="utf-8")
     else:
@@ -480,34 +523,117 @@ def test_unknown_or_changed_ownership_refuses_without_effects(tmp_path, capsys, 
     assert tree_bytes(tmp_path) == before
 
 
-def test_target_interpreter_refuses_before_lock_or_frontdoor_effects(tmp_path, monkeypatch, capsys):
+def test_target_interpreter_refuses_before_lock_or_frontdoor_effects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     root = tmp_path / "manager"
     slot = fixture_slot(root)
     before = tree_bytes(tmp_path)
-    monkeypatch.setattr(removal.sys, "executable", str(slot / "Scripts" / "python.exe"))
+    monkeypatch.setattr(sys, "executable", str(slot / "Scripts" / "python.exe"))
     assert removal.uninstall(root, apply=True, as_json=True) == 1
     result = json.loads(capsys.readouterr().out)
     assert result["status"] == "refused"
-    assert str(INSTALLER) in result["reason"]
+    assert str(removal.SCRIPTS / "runtime_install.py") in result["reason"]
     assert tree_bytes(tmp_path) == before
 
 
-@pytest.mark.parametrize("missing", [False, True])
-def test_shared_frontdoors_require_current_registration(tmp_path, capsys, missing):
+def test_byte_identical_republication_refuses_previous_root_with_stale_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     root = tmp_path / "manager"
     fixture_slot(root)
-    fixture_slot(tmp_path / "other-manager")
-    if missing:
-        si._control_plane_provider_manifest_path(root=root).unlink()
+    card = si._control_plane_provider_manifest_path(root=root)
+    stale = card.read_bytes()
+    commands = {p.name: (p.stat().st_ino, p.read_bytes())
+                for p in (si.local_bin() / name for name in si._expected_binstub_contents())}
+
+    def stale_registration(*args: object, **kwargs: object) -> Path:
+        raise PermissionError("fixture cannot update provider registration")
+
+    monkeypatch.setattr(si, "_write_control_plane_provider_manifest", stale_registration)
+    other = tmp_path / "other-manager"
+    fixture_slot(other)
+    assert card.read_bytes() == stale
+    for name, (inode, content) in commands.items():
+        path = si.local_bin() / name
+        assert path.stat().st_ino != inode
+        assert path.read_bytes() == content
     before = tree_bytes(tmp_path)
     assert removal.uninstall(root, apply=True, as_json=True) == 1
     result = json.loads(capsys.readouterr().out)
-    assert result["status"] == "refused"
+    assert result["status"] == "refused" and "foreign Manager frontdoor" in result["reason"]
     assert tree_bytes(tmp_path) == before
+    assert removal.uninstall(other, apply=True, as_json=True) == 0
+    assert card.read_bytes() == stale
+
+
+@pytest.mark.parametrize("problem", ["missing", "root", "generation", "file", "malformed"])
+def test_unproven_shared_frontdoors_refuse_without_effects(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], problem: str,
+) -> None:
+    root = tmp_path / "manager"
+    slot = fixture_slot(root)
+    proof = root / removal.FRONTDOOR_PROOF
+    if problem == "missing":
+        proof.unlink()
+    elif problem == "malformed":
+        proof.write_bytes(b"[" * 1500 + b"0" + b"]" * 1500)
+    else:
+        record = json.loads(proof.read_bytes())
+        if problem == "file":
+            record["frontdoors"][si._primary_binstub_name()]["modified"] += 1
+        else:
+            record[problem] += "-foreign"
+        proof.write_text(json.dumps(record), encoding="utf-8")
+    before = tree_bytes(tmp_path)
+    assert removal.uninstall(root, apply=True, as_json=True) == 1
+    assert json.loads(capsys.readouterr().out)["status"] == "refused"
+    assert tree_bytes(tmp_path) == before
+    if problem == "missing":
+        inventory = (slot / removal.INVENTORY).read_bytes()
+        si._complete_slot(slot, slot / "payload", slot.name, root,
+                          previous=slot.name, was_current=True, reused=True)
+        assert (slot / removal.INVENTORY).read_bytes() == inventory
+        assert removal.uninstall(root, apply=True, as_json=True) == 0
+        assert json.loads(capsys.readouterr().out)["status"] == "removed"
+
+
+@pytest.mark.parametrize("card_bytes", [None, b"{"])
+def test_owned_frontdoors_do_not_require_discovery(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], card_bytes: bytes | None,
+) -> None:
+    root = tmp_path / "manager"
+    slot = fixture_slot(root)
+    card = si._control_plane_provider_manifest_path(root=root)
+    if card_bytes is None:
+        card.unlink()
+    else:
+        card.write_bytes(card_bytes)
+    assert removal.uninstall(root, apply=True, as_json=True) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "removed"
+    assert not si.binstub_present() and not slot.exists()
+    assert (card.read_bytes() if card.exists() else None) == card_bytes
+
+
+def test_legacy_inventory_without_shared_frontdoors_preserves_registration(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = tmp_path / "manager"
+    slot = fixture_slot(root)
+    (root / removal.FRONTDOOR_PROOF).unlink()
+    card = si._control_plane_provider_manifest_path(root=root)
+    before = card.read_bytes()
+    for name in si._expected_binstub_contents():
+        (si.local_bin() / name).unlink()
+    assert removal.uninstall(root, apply=True, as_json=True) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "removed"
+    assert not slot.exists() and card.read_bytes() == before
 
 
 @pytest.mark.parametrize("directory", ["", "~/providers", "~/provider registrations"])
-def test_home_relative_provider_override_matches_installer(tmp_path, monkeypatch, capsys, directory):
+def test_home_relative_provider_override_matches_installer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], directory: str,
+) -> None:
     monkeypatch.setenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDERS_DIR", directory)
     root = tmp_path / "manager"
     slot = fixture_slot(root)
@@ -528,7 +654,9 @@ def test_home_relative_provider_override_matches_installer(tmp_path, monkeypatch
 @pytest.mark.parametrize("selected", [
     "", " ", "worktree-manager", " worktree-manager ", "different-provider", " different-provider ",
 ])
-def test_provider_selection_preserves_empty_and_foreign_semantics(tmp_path, monkeypatch, capsys, selected):
+def test_provider_selection_preserves_empty_and_foreign_semantics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], selected: str,
+) -> None:
     root = tmp_path / "manager"
     slot = fixture_slot(root)
     monkeypatch.setenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", selected)
@@ -543,7 +671,7 @@ def test_provider_selection_preserves_empty_and_foreign_semantics(tmp_path, monk
         assert not slot.exists()
 
 
-def test_settled_daemon_routing_history_is_preserved(tmp_path, capsys):
+def test_settled_daemon_routing_history_is_preserved(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     from worktree_manager import mux_daemon_process
     from zdd import routing
 
@@ -568,7 +696,7 @@ def test_settled_daemon_routing_history_is_preserved(tmp_path, capsys):
     assert (root / "mux-daemon.spawn.lock").is_file()
 
 
-def test_real_daemon_spawn_lease_refuses_removal(tmp_path, capsys):
+def test_real_daemon_spawn_lease_refuses_removal(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     root = tmp_path / "manager"
     fixture_slot(root)
     code = (
@@ -587,6 +715,7 @@ def test_real_daemon_spawn_lease_refuses_removal(tmp_path, capsys):
         **no_window_kwargs(),
     ) as child:
         try:
+            assert child.stdout is not None
             assert child.stdout.readline().strip() == "held"
             assert removal.uninstall(root, apply=True, as_json=True) == 1
             assert json.loads(capsys.readouterr().out)["status"] == "refused"
@@ -597,7 +726,7 @@ def test_real_daemon_spawn_lease_refuses_removal(tmp_path, capsys):
 
 
 @pytest.mark.parametrize("kind", ["construction", "retention", "publication"])
-def test_real_competing_kernel_custody_refuses(tmp_path, capsys, kind):
+def test_real_competing_kernel_custody_refuses(tmp_path: Path, capsys: pytest.CaptureFixture[str], kind: str) -> None:
     root = tmp_path / "manager"
     fixture_slot(root)
     code = (
@@ -613,6 +742,7 @@ def test_real_competing_kernel_custody_refuses(tmp_path, capsys, kind):
         **no_window_kwargs(),
     ) as child:
         try:
+            assert child.stdout is not None
             assert child.stdout.readline().strip() == "held"
             assert removal.uninstall(root, apply=True, as_json=True) == 1
             assert json.loads(capsys.readouterr().out)["status"] == "refused"
@@ -622,15 +752,17 @@ def test_real_competing_kernel_custody_refuses(tmp_path, capsys, kind):
         assert child.returncode == 0
 
 
-def test_partial_failure_is_not_success_or_automatic_rollback(tmp_path, monkeypatch, capsys):
+def test_partial_failure_is_not_success_or_automatic_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     root = tmp_path / "manager"
     slot = fixture_slot(root)
     original = Path.unlink
 
-    def fail(path, *args, **kwargs):
+    def fail(path: Path, missing_ok: bool = False) -> None:
         if path.is_relative_to(slot):
             raise PermissionError("fixture sharing violation")
-        return original(path, *args, **kwargs)
+        original(path, missing_ok=missing_ok)
 
     monkeypatch.setattr(Path, "unlink", fail)
     assert removal.uninstall(root, apply=True, as_json=True) == 1
@@ -640,7 +772,9 @@ def test_partial_failure_is_not_success_or_automatic_rollback(tmp_path, monkeypa
     assert not (root / "current-version").exists()
 
 
-def test_new_provider_missing_declaration_has_no_effects(tmp_path, monkeypatch, capsys):
+def test_new_provider_missing_declaration_has_no_effects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     root = tmp_path / "manager"
     fixture_slot(root)
     external = tmp_path / "external" / "scripts"
@@ -652,13 +786,12 @@ def test_new_provider_missing_declaration_has_no_effects(tmp_path, monkeypatch, 
     assert tree_bytes(tmp_path) == before
 
 
-def test_publication_callback_runs_inside_existing_selector_custody(tmp_path):
+def test_publication_callback_runs_inside_existing_selector_custody(tmp_path: Path) -> None:
     root = tmp_path / "manager"
     fixture_slot(root)
-    runtime = removal.runtime
-    called = []
+    called: list[bool] = []
 
-    def publish():
+    def publish() -> None:
         with pytest.raises(runtime.RetentionTimeout):
             with runtime._publication_lease(root, timeout=0):
                 pytest.fail("frontdoor callback was outside selector custody")
@@ -668,7 +801,7 @@ def test_publication_callback_runs_inside_existing_selector_custody(tmp_path):
     assert called == [True]
 
 
-def test_slot_replacement_does_not_inherit_inventory_authority(tmp_path, capsys):
+def test_slot_replacement_does_not_inherit_inventory_authority(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     root = tmp_path / "manager"
     slot = fixture_slot(root)
     retired = tmp_path / "retired"
@@ -680,7 +813,9 @@ def test_slot_replacement_does_not_inherit_inventory_authority(tmp_path, capsys)
     assert tree_bytes(tmp_path) == before
 
 
-def test_batch_removes_distinct_current_and_last_known_good(tmp_path, capsys):
+def test_batch_removes_distinct_current_and_last_known_good(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
     root = tmp_path / "manager"
     previous = fixture_slot(root, "1.2.3")
     selected = fixture_slot(root, "1.2.4")
@@ -691,7 +826,9 @@ def test_batch_removes_distinct_current_and_last_known_good(tmp_path, capsys):
     assert not list((root / "versions").iterdir())
 
 
-def test_missing_root_and_additive_invalid_contract_are_explicit(tmp_path, monkeypatch, capsys):
+def test_missing_root_and_additive_invalid_contract_are_explicit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     result = invoke("--uninstall")
     assert result.returncode == 2
     external = tmp_path / "external"

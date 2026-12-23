@@ -1,10 +1,12 @@
-"""Manager publishes its versionless registration outside activation custody."""
+"""Manager reconciles its versionless registration after selector publication."""
 
 from __future__ import annotations
 
 import json
 import os
 import shutil
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -53,14 +55,25 @@ def test_registration_is_reconciled_only_after_marker_publication(
     state_path = publication.state_path
     target_leases = publication.target_leases
     replace = install._replace_with_retry
+    frontdoors_held = False
 
     def prove_frontdoor(path: Path, **options: Any) -> Any:
         assert path != card
         return state_path(path, **options)
 
     def lease_frontdoors(base: Path, targets: list[Path]) -> Any:
+        @contextmanager
+        def held() -> Iterator[None]:
+            nonlocal frontdoors_held
+            with target_leases(base, targets):
+                frontdoors_held = True
+                try:
+                    yield
+                finally:
+                    frontdoors_held = False
+
         assert card not in targets
-        return target_leases(base, targets)
+        return held()
 
     def activate(base: Path, version: str, **options: Any) -> None:
         options["before_publish"]()
@@ -70,6 +83,7 @@ def test_registration_is_reconciled_only_after_marker_publication(
     def publish(source: Path, target: Path) -> None:
         if target == card:
             assert install.current_version(root) == slot.name
+            assert frontdoors_held and (root / ".manager-frontdoors.json").is_file()
             if fail_write:
                 raise PermissionError("fixture cannot update provider registration")
         replace(source, target)

@@ -619,14 +619,14 @@ def _deploy_binstubs(
     lb.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
     contents = _expected_frontdoor_contents(application_slot)
-    if application_slot is not None:
+    if application_slot is not None or _published is not None:
         for path in contents:
             if path.is_symlink() or (path.exists() and not path.is_file()):
                 raise RuntimeError(f"Foreign Manager command preserved: {path}")
     # Explicit installation owns these named outputs, not their historical byte template.
     for p, body in contents.items():
         p.parent.mkdir(parents=True, exist_ok=True)
-        if application_slot is None:
+        if application_slot is None and _published is None:
             p.write_text(body, encoding="utf-8", newline="")
             if os.name != "nt":
                 p.chmod(0o755)
@@ -641,10 +641,11 @@ def _deploy_binstubs(
                 if os.name != "nt":
                     temporary.chmod(0o755)
                 created = publication.state_path(temporary)
-                _replace_with_retry(temporary, p)
+                replace = publication.replace_selector if application_slot is None else _replace_with_retry
+                replace(temporary, p)
                 if _published is not None:
                     _published[p] = created
-                if publication.state_path(p) != created:
+                if created is None or publication.state_path(p) != created:
                     raise RuntimeError(f"Manager command changed during publication: {p}")
             finally:
                 temporary.unlink(missing_ok=True)
@@ -906,10 +907,7 @@ def _complete_slot(
     def publish_frontdoors() -> None:
         nonlocal stubs, started, leased, interrupted
         publication = installer.runtime._runtime_component("versioned_runtime_publication")
-        targets = list(
-            _expected_frontdoor_contents(application_slot)
-            if application_slot is not None else (local_bin() / name for name in _binstub_files())
-        )
+        targets = list(_expected_frontdoor_contents(application_slot))
         if not leased:
             publication_custody.enter_context(publication.target_leases(root, targets))
             leased = True
@@ -929,10 +927,7 @@ def _complete_slot(
                 except installer.ActivationStarted as committed:
                     interrupted = committed.interruption
                 started = True
-        stubs = (
-            _deploy_binstubs(application_slot=application_slot, _published=published)
-            if application_slot is not None else _deploy_binstubs()
-        )
+        stubs = _deploy_binstubs(application_slot=application_slot, _published=published)
     installer = _runtime_installer()
     if before_publish is not None:
         before_publish()
@@ -942,16 +937,20 @@ def _complete_slot(
                 root, slot.name, expected=previous, before_publish=publish_frontdoors,
                 forward_only=lambda: started,
             )
-        if interrupted is not None:
-            raise interrupted
-        if after_activate is not None and not transactional_activation:
-            after_activate(slot)
+            if interrupted is not None:
+                raise interrupted
+            if after_activate is not None and not transactional_activation:
+                after_activate(slot)
+            started = True
+            if stubs:
+                ownership = importlib.import_module("runtime_uninstall")
+                ownership.record_frontdoor_publication(root, slot.name, {path: published[path] for path in stubs})
+            _reconcile_control_plane_provider_manifest(payload, root)
     except BaseException:
         if application_slot is not None and published and not started:
             publication = installer.runtime._runtime_component("versioned_runtime_publication")
             recover_frontdoors(publication, root, baseline, contents, published, _replace_with_retry)
         raise
-    _reconcile_control_plane_provider_manifest(payload, root)
     return SelfInstallResult(
         version=version, action="already-current"
         if was_current and reused and previous == slot.name else "installed",

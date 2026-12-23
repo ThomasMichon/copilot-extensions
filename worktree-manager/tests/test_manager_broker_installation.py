@@ -52,7 +52,7 @@ def test_publication_and_transactional_callback_need_no_task_adoption(
     events: list[str] = []
     monkeypatch.setattr(self_install, "payload_version", lambda payload: "1.2.3")
     monkeypatch.setattr(self_install, "clean_legacy_artifacts", lambda root: [])
-    monkeypatch.setattr(self_install, "_deploy_binstubs", lambda: ())
+    monkeypatch.setattr(self_install, "_deploy_binstubs", lambda **_: [])
     monkeypatch.setattr(self_install, "_write_control_plane_provider_manifest", lambda *a, **k: None)
     adopt = Mock(side_effect=AssertionError("normal construction must not adopt a Task"))
     monkeypatch.setattr(state.adapter, "adopt_broker", adopt)

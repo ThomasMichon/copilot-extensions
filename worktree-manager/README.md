@@ -3099,8 +3099,12 @@ deleted. Added ordinary CPython bytecode caches are removable only beside an
 unchanged inventory-owned Python source, with canonical cache names and matching
 timestamp/size or source-hash headers. Their observed identities join the
 in-memory removal plan; the sealed inventory is never rewritten. Unknown cache
-contents, links and changes to sealed entries still refuse. Generic frontdoor bytes alone do not establish ownership: removing
-shared commands requires the matching current Manager registration.
+contents, links and changes to sealed entries still refuse. Removing shared
+commands requires the root-local publication proof for the selected generation
+and exact files, even when launcher bytes are identical. A discovery card is
+not proof and may be absent, stale, or foreign. For a sealed legacy install
+that still has shared commands, republish them through the updated installer
+before retrying removal. Older uninstallers do not enforce this proof.
 An interpreter or installer inside the target refuses apply before effects,
 including on Windows; use the external invocation above instead of delayed
 self-deletion. Missing capability metadata is unsupported uninstall, not

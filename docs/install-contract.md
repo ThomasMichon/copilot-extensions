@@ -83,13 +83,16 @@ the receiving effort retains those pending gates.
 The built-in Manager provider registration is a regenerable, versionless
 discovery card. It names the stable binstub and a constant compatibility
 floor, not a selected slot or a content proof. The installer reconciles
-the card after activation and warns if it cannot refresh it. The card
-is not leased, proved, or restored with the frontdoor transaction.
+the card after selector publication, while still holding the frontdoor
+leases, and warns if it cannot refresh it. The card itself is not a
+transactional target or an ownership proof.
 Doctor reports a missing, stale, or foreign-owned card as a separate
 diagnostic without marking the installed core unavailable.
-Uninstall still requires a matching registration before withdrawing shared
-frontdoors: matching versionless launcher bytes alone do not identify which
-installation owns those commands.
+Uninstall uses private, root- and generation-bound publication evidence for
+the exact shared files the installer created. Matching versionless launcher
+bytes and a discovery card cannot prove that those files still belong to that
+installation. Missing or foreign cards are preserved and do not block
+withdrawal of otherwise proved commands.
 Worktrees derives the Manager installation root from its own selected
 layout (or an explicit root override) for slot lookup, resident Picker
 attachment, and mux status and discovery. Registration that pins a slot
@@ -2710,7 +2713,14 @@ self-reexecution, disable bytecode writes to preserve that seal.
 Removal validates all present generations and integrations, then revalidates
 under canonical construction, exclusive retention and publication custody.
 Manager frontdoor publication uses that same publication authority. The
-daemon's existing spawn lease prevents ordinary service startup during removal;
+publisher atomically replaces shared launchers even when their bytes are
+unchanged and records their physical identities in a private root-local
+`.manager-frontdoors.json` outside the sealed slot. Current removal refuses
+present shared frontdoors without a valid matching proof; a legacy sealed
+installation must republish its own frontdoors with an updated installer
+before retrying removal. An older installer or uninstaller does not enforce
+the new proof contract. The daemon's existing spawn lease prevents ordinary
+service startup during removal;
 live/unknown lifecycle custody refuses, while settled routing history and
 persistent control files remain intact. No parallel selector, service or
 force-cleared lock is introduced.
