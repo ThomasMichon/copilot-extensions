@@ -59,8 +59,10 @@ queued receipt; this recovers a response lost between commit and wake, without
 requiring the sender to replay input or creating another delivery worker.
 Stopped or unavailable carriers remain dormant.
 
-At handoff the consumer checks both its actual native identity and the stored
-session identity against the original binding. Queue removal, terminal
+At handoff the consumer requires its current native identity to agree with the
+stored session identity, even when the receipt was accepted before a native ID
+was assigned. A receipt that already names a native ID must still match it.
+Queue removal, terminal
 receipt and turn insertion commit together with FULL synchronization. A failed
 turn write retains the original queue entry. After a committed handoff,
 uncertain effects stay with the existing turn/effect owner; they are never
