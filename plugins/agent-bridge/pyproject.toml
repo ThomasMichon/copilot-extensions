@@ -18,7 +18,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "agent-bridge"
-version = "0.23.29-dev1"
+version = "0.23.30-dev1"
 description = "Persistent inter-agent communication service for Copilot CLI"
 readme = "README.md"
 license = "MIT"
@@ -33,11 +33,10 @@ dependencies = [
     "agent-update-driver",
     "agent-repository-policy",
     "agent-process-telemetry[command]",
-    "fastapi>=0.141.1",
-    # fastapi==0.165.1 calls _logs.get_logger() with 3 positional args in
-    # fastapi/telemetry/_asgi.py:332, which crashes with TypeError/HTTP 500
-    # under opentelemetry-api==1.46.0.
-    "opentelemetry-api>=1.44.0,<1.46.0",
+    # fastapi>=0.166.0 avoids the fastapi==0.165.1 TypeError/HTTP 500 in
+    # fastapi/telemetry/_asgi.py:332 under opentelemetry-api>=1.46.0.
+    "fastapi>=0.166.0",
+    "opentelemetry-api>=1.44.0,<1.47.0",
     # Plain uvicorn (not the [standard] extra) so the HTTP path stays pure
     # Python (h11) on every platform. agent-bridge serves low-traffic localhost
     # SSE -- it uses none of [standard]'s optional speedups (httptools, uvloop,
@@ -49,12 +48,12 @@ dependencies = [
     # client uses the explicitly bounded HTTP/2 and WebSocket libraries below.
     "wsproto>=1.2",
     "httpx[http2]>=0.28.1,<1",
-    "websockets>=15,<16",
+    "websockets>=15,<18",
     "pyyaml>=6.0",
     "packaging>=25.0",
     "pydantic>=2.0",
     "typing-extensions>=4.12",
-    "agent-client-protocol>=0.12.0,<1",
+    "agent-client-protocol>=0.12.0,<2",
     "agent-ssh-manager",
     "agent-credential-relay",
     "agent-zdd",

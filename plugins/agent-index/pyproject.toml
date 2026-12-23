@@ -12,7 +12,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "agent-index"
-version = "0.12.57-dev1"
+version = "0.12.58-dev1"
 description = "Portable indexing and semantic-search engine for a harness repo and its immediate ecosystem."
 readme = "README.md"
 license = "MIT"
@@ -77,7 +77,7 @@ store = [
     "pyarrow>=25.0.1",
     "lancedb",
     # Qualified index-only maintenance; never substitute combined prune/compact.
-    "pylance>=13.0.0,<15",
+    "pylance>=13.0.0,<16",
     "tree-sitter>=0.26.0,<1.0",
     "tree-sitter-python>=0.25.0,<1.0",
     "tree-sitter-javascript>=0.25.0,<1.0",
@@ -103,9 +103,10 @@ server = [
     # extra is the version-coupled index/query HTTP service), which
     # declares its own fastapi/uvicorn/pydantic dependency directly rather
     # than relying on this extra.
-    "fastapi>=0.110",
-    # Avoid fastapi/telemetry/_asgi.py:332 TypeError under opentelemetry-api==1.46.0.
-    "opentelemetry-api>=1.44.0,<1.46.0",
+    # fastapi>=0.166.0 avoids the fastapi==0.165.1 TypeError/HTTP 500 in
+    # fastapi/telemetry/_asgi.py:332 under opentelemetry-api>=1.46.0.
+    "fastapi>=0.166.0",
+    "opentelemetry-api>=1.44.0,<1.47.0",
     "uvicorn>=0.52.3",
     "pydantic>=2.0",
 ]

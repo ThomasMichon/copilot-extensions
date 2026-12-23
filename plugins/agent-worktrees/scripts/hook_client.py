@@ -77,6 +77,7 @@ def _selected_registry_context(home: Path) -> Payload | None:
 
 
 def _selected_runtime_root(home: Path) -> Path | None:
+    # footprint-follow: 1 -- live sessions follow a footprint migration (hook_runtime).
     fn = getattr(_RUNTIME, "selected_runtime_root", None)
     return cast(Path | None, fn(home, load_sibling=_load_sibling)) if callable(fn) else None
 
@@ -775,16 +776,19 @@ def _fallback_post(payload: Payload, home: Path) -> Payload:
     tracking_lookup = None
     find_tracking = getattr(nudge, "_find_tracking_yaml", None)
     if callable(find_tracking):
-        records: dict[str, tuple[str, Path]] = {}
+        records: dict[tuple[str, str], tuple[str, Path] | None] = {}
+        session_bound = getattr(nudge, "_session_bound_tracking_yaml", None)
 
-        def tracking_lookup(cwd: str | None, home: Path) -> tuple[str, Path] | None:
-            key = cwd or os.getcwd()
+        def tracking_lookup(cwd: str | None, state_home: Path) -> tuple[str, Path] | None:
+            raw_cwd = cwd or os.getcwd()
+            try:
+                norm_cwd = str(Path(raw_cwd).resolve())
+            except OSError:
+                norm_cwd = raw_cwd
+            key = (norm_cwd, str(state_home))
             if key not in records:
-                found = find_tracking(cwd, home)
-                # The legacy resolver also returns None for resolution failures.
-                if found is None:
-                    return None
-                records[key] = cast(tuple[str, Path], found)
+                found = session_bound(payload, raw_cwd, home, state_home=state_home) if callable(session_bound) else None
+                records[key] = cast(tuple[str, Path] | None, found if found is not None else find_tracking(cwd, state_home))
             return records[key]
 
     if nudge is not None:

@@ -28,7 +28,13 @@
 AW_PY=""
 AW_FENCED=""
 _aw_trace_buffer=""
-_awr="${AGENT_RT_ROOT:-$HOME/.agent-worktrees}"
+_aw_explicit_root=0
+if [ -n "${AGENT_RT_ROOT:-}" ]; then
+  _aw_explicit_root=1
+  _awr="$AGENT_RT_ROOT"
+else
+  _awr="$HOME/.agent-worktrees"
+fi
 
 # footprint-follow: 1
 # After `worktree-manager footprint migrate` switches footprints, live sessions
@@ -56,10 +62,18 @@ _aw_fence_active() {
 }
 
 _aw_follow_selector() {
-  if [ ! -e "$_aw_suite/install-footprint" ]; then printf legacy; return 0; fi
-  _aw_fsel=$(cat "$_aw_suite/install-footprint" 2>/dev/null) || return 0
+  if [ ! -e "$_aw_suite/install-footprint" ] && [ ! -L "$_aw_suite/install-footprint" ]; then printf legacy; return 0; fi
+  [ -f "$_aw_suite/install-footprint" ] && [ ! -L "$_aw_suite/install-footprint" ] || return 0
+  _aw_fline=""
+  _aw_fextra=""
+  {
+    IFS= read -r _aw_fline || [ -n "$_aw_fline" ] || return 0
+    if IFS= read -r _aw_fextra || [ -n "$_aw_fextra" ]; then
+      return 0
+    fi
+  } < "$_aw_suite/install-footprint" 2>/dev/null || return 0
   _aw_cr=$(printf '\r')
-  case "$_aw_fsel" in
+  case "$_aw_fline" in
     new|"new$_aw_cr") printf new ;;
     legacy|"legacy$_aw_cr") printf legacy ;;
   esac
@@ -134,6 +148,13 @@ if [ "${AGENT_RT_FOLLOW:-}" != 0 ] && [ -n "${HOME:-}" ]; then
       elif [ "$_aw_fsel" = legacy ] && [ "$_aw_side" = new ]; then
         _awr="$_aw_home/.agent-worktrees"
       fi
+    elif [ "$_aw_follow_blocked" = 0 ] && [ "$_aw_explicit_root" = 0 ] &&
+         [ "$_aw_side" = legacy ] && [ "$_aw_fsel" = new ]; then
+      _awr="$_aw_suite/apps/agent-worktrees"
+    fi
+  elif [ "$_aw_explicit_root" = 0 ] && [ "$_aw_side" = legacy ]; then
+    if [ "$(_aw_follow_selector)" = new ]; then
+      _awr="$_aw_suite/apps/agent-worktrees"
     fi
   fi
 fi
