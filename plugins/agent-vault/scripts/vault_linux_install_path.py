@@ -25,6 +25,16 @@ def _check_acl(path: PurePosixPath) -> None:
         raise ValueError(f"Vault directory path has unverifiable access control entries: {path}")
 
 
+def _check_ancestor(path: PurePosixPath, info: os.stat_result, owner: int) -> None:
+    if info.st_uid not in (0, owner):
+        raise ValueError(f"Vault directory path has an untrusted owner: {path}")
+    mode = info.st_mode
+    # A sticky ancestor protects its trusted child entries (e.g. /tmp).
+    if mode & 0o022 and not mode & stat.S_ISVTX:
+        raise ValueError(f"Vault directory path is group- or world-writable; {_RECOVERY}: {path}")
+    _check_acl(path)
+
+
 def _prepare(raw: str) -> None:
     if sys.platform != "linux":
         raise ValueError("This Vault directory admission helper requires Linux")
@@ -34,7 +44,7 @@ def _prepare(raw: str) -> None:
         raise ValueError(f"Vault directory requires the serving user and an unredirected path: {raw}")
     expected = PurePosixPath("/")
     os.chdir(expected)
-    _check_acl(expected)
+    _check_ancestor(expected, os.stat("."), owner)
     os.umask(0o077)
     for part in path.parts[1:]:
         expected /= part
@@ -56,14 +66,8 @@ def _prepare(raw: str) -> None:
                 raise ValueError(f"Vault directory requires an unredirected path: {expected}")
         except OSError as error:
             raise ValueError(f"Cannot open an unredirected Vault directory: {expected}: {error.strerror}") from error
-        if info.st_uid not in (0, owner):
-            raise ValueError(f"Vault directory path has an untrusted owner: {expected}")
-        mode = info.st_mode
-        # A sticky ancestor protects its trusted child entries (e.g. /tmp).
-        if mode & 0o022 and not mode & stat.S_ISVTX:
-            raise ValueError(f"Vault directory path is group- or world-writable; {_RECOVERY}: {expected}")
-        _check_acl(expected)
-    if info.st_uid != owner or mode & 0o722 != 0o700 or not os.access(".", os.R_OK | os.W_OK | os.X_OK):
+        _check_ancestor(expected, info, owner)
+    if info.st_uid != owner or info.st_mode & 0o722 != 0o700 or not os.access(".", os.R_OK | os.W_OK | os.X_OK):
         raise ValueError(f"Vault directory requires safe serving-user ownership and permissions; {_RECOVERY}: {raw}")
 
 

@@ -1,5 +1,5 @@
 {
-  "comment": "Create POSIX installer invocation directories exclusively with private permissions; refuse collisions without copying.",
+  "comment": "Allow installer-specific POSIX stage admission while preserving the default staging behavior.",
   "changes": [
     {
       "plugin": "agent-bridge",

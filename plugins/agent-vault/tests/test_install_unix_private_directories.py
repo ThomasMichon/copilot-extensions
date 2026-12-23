@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import json
 import os
+import runpy
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -138,6 +141,26 @@ def test_stamp_refuses_writable_custom_parent(stamp_home: Path) -> None:
     assert not (stamp_home / ".local").exists()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux directory admission")
+@pytest.mark.parametrize(("uid", "mode", "message"), [
+    (-1, 0o755, "untrusted owner: /$"),
+    (0, 0o777, "group- or world-writable; inspect and recover it explicitly: /$"),
+])
+def test_linux_filesystem_root_must_be_admissible(
+    stamp_home: Path, monkeypatch: pytest.MonkeyPatch, uid: int, mode: int, message: str,
+) -> None:
+    prepare = runpy.run_path(str(INSTALLER.with_name("vault_linux_install_path.py")))["_prepare"]
+    monkeypatch.chdir(stamp_home)
+    root_os = SimpleNamespace(
+        geteuid=lambda: 1001, getuid=lambda: 1001, chdir=os.chdir,
+        stat=lambda _path: SimpleNamespace(st_uid=uid, st_mode=stat.S_IFDIR | mode),
+    )
+    monkeypatch.setitem(prepare.__globals__, "os", root_os)
+    with pytest.raises(ValueError, match=message):
+        prepare(str(stamp_home / ".agent-vault"))
+    assert not (stamp_home / ".agent-vault").exists()
+
+
 def test_service_provision_refusal_preserves_selected_profile_and_unit(stamp_home: Path) -> None:
     root = stamp_home / ".agent-vault"
     root.mkdir(mode=0o700)
@@ -187,10 +210,19 @@ def test_shell_only_marketplace_commands_do_not_need_a_stage_or_bootstrap(
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux ACL preflight and native removal")
+@pytest.mark.parametrize("custom", [False, True])
 def test_marketplace_uninstall_dispatches_removal_without_managed_bootstrap(
-    stamp_home: Path, packaged_installer: Path,
+    stamp_home: Path, packaged_installer: Path, custom: bool,
 ) -> None:
-    root = stamp_home / ".agent-vault"
+    args: tuple[str, ...]
+    if custom:
+        parent = stamp_home.parent / "custom"
+        parent.mkdir(mode=0o700)
+        root = parent / "vault"
+        args = ("--install-dir", "custom/vault")
+    else:
+        root = stamp_home / ".agent-vault"
+        args = ()
     root.mkdir(mode=0o700)
     tools = stamp_home / "test-bin"
     tools.mkdir()
@@ -210,12 +242,40 @@ def test_marketplace_uninstall_dispatches_removal_without_managed_bootstrap(
     state = root / "state"
     state.write_text("retained", encoding="utf-8")
 
-    result = _invoke(stamp_home, packaged=packaged_installer, action="uninstall")
+    result = _invoke(stamp_home, *args, packaged=packaged_installer, action="uninstall")
     assert result.returncode == 0, result.stdout + result.stderr
-    assert (root / ".install-stage").is_dir()
+    assert (stamp_home / ".agent-vault" / ".install-stage").is_dir()
+    assert not (stamp_home / "custom").exists()
     assert (root / "removal.calls").read_text(encoding="utf-8").splitlines() == ["--check", "--remove-runtime"]
     assert state.read_text(encoding="utf-8") == "retained"
     assert not (stamp_home / "uv-called").exists()
+
+
+def test_marketplace_uninstall_preview_does_not_stage_or_change_legacy_home(
+    stamp_home: Path, packaged_installer: Path,
+) -> None:
+    root = stamp_home / ".agent-vault"
+    root.mkdir()
+    root.chmod(0o775)
+    state = root / "state"
+    state.write_text("retained", encoding="utf-8")
+    tools = stamp_home / "test-bin"
+    tools.mkdir(mode=0o700)
+    (tools / "python3").symlink_to(sys.executable)
+    packaged_installer.with_name("installer_engine_uninstall.py").write_text(
+        "import sys\nassert sys.argv[-1] == '--check'\nprint('checked finite removal')\n", encoding="utf-8",
+    )
+    packaged_installer.with_name("installer_engine_stop.py").write_text(
+        "import sys\nassert sys.argv[1] in ('capture', 'pids')\n", encoding="utf-8",
+    )
+
+    result = _invoke(stamp_home, "--dry-run", packaged=packaged_installer, action="uninstall")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "checked finite removal" in result.stdout
+    assert "dry run complete -- nothing was changed" in result.stdout
+    assert list(root.iterdir()) == [state]
+    assert stat.S_IMODE(root.stat().st_mode) == 0o775
+    assert state.read_text(encoding="utf-8") == "retained"
 
 
 @pytest.mark.parametrize("legacy", [False, True])
@@ -276,14 +336,19 @@ def test_packaged_installer_refuses_a_stage_with_extended_access_controls(
     stage.mkdir(mode=0o700)
     if sys.platform == "darwin":
         args = ["chmod", "+a", "everyone deny writeextattr", str(stage)]
+        configured = subprocess.run(args, capture_output=True, text=True, timeout=10)
+        assert configured.returncode == 0, configured.stderr
+    elif sys.platform == "linux":
+        # Linux's ACL xattr format keeps this native test independent of setfacl.
+        entries = [(1, 7, 0xFFFFFFFF), (4, 0, 0xFFFFFFFF), (32, 0, 0xFFFFFFFF)]
+        if access_acl:
+            entries[1:1] = [(2, 5, 65534)]
+            entries.insert(3, (16, 5, 0xFFFFFFFF))
+        acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in entries)
+        name = "system.posix_acl_access" if access_acl else "system.posix_acl_default"
+        os.setxattr(stage, name, acl)
     else:
-        setfacl = shutil.which("setfacl")
-        if setfacl is None:
-            pytest.skip("setfacl unavailable")
-        acl = "u:65534:r-x" if access_acl else "d:u::rwx,d:g::---,d:o::---"
-        args = [setfacl, "-m", acl, str(stage)]
-    configured = subprocess.run(args, capture_output=True, text=True, timeout=10)
-    assert configured.returncode == 0, configured.stderr
+        pytest.skip("native ACL fixture requires Linux or macOS")
 
     result = _invoke(stamp_home, packaged=packaged_installer)
     assert result.returncode != 0
@@ -306,3 +371,25 @@ def test_packaged_installer_accepts_standard_macos_ancestor_acl(
     result = _invoke(stamp_home, packaged=packaged_installer)
     assert result.returncode == 0, result.stdout + result.stderr
     assert subprocess.check_output(listing, text=True, timeout=10).splitlines()[1:] == acl
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="native macOS directory admission")
+def test_packaged_installer_rejects_unsafe_macos_root(stamp_home: Path, packaged_installer: Path) -> None:
+    fake_stat = stamp_home / "test-bin/stat"
+    fake_stat.parent.mkdir(mode=0o700)
+    fake_stat.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$(pwd -P)\" = / ]; then\n"
+        "    [ \"$1\" = -f ] || exit 1\n"
+        "    printf '0 777\\n'\n"
+        "else\n"
+        "    exec /usr/bin/stat \"$@\"\n"
+        "fi\n",
+        encoding="utf-8",
+    )
+    fake_stat.chmod(0o700)
+
+    result = _invoke(stamp_home, packaged=packaged_installer)
+    assert result.returncode != 0
+    assert "group- or world-writable; inspect and recover it explicitly: /\n" in result.stderr
+    assert not (stamp_home / ".agent-vault").exists()

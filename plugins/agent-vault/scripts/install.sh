@@ -106,23 +106,7 @@ _prepare_vault_directory_macos() (
     local path="$1" component expected attributes owner mode listing permissions delete_denial=0
     local mac_home_acl='^[[:blank:]]*0:[[:blank:]]+(group:)?everyone[[:blank:]]+deny[[:blank:]]+delete$'
     local -a components
-    if [[ "$UID" != "$EUID" || "$path" != /* || "$path" == *$'\n'* || "$path/" == */../* ]]; then
-        _fail "Vault directory requires the serving user and an unredirected path: $path"
-        return 1
-    fi
-    cd -P / || return 1
-    IFS=/ read -r -a components <<< "$path"
-    owner=0 mode=0
-    for component in "${components[@]}"; do
-        [[ -n "$component" && "$component" != . ]] || continue
-        expected="${PWD%/}/$component"
-        if [[ ! -e "./$component" && ! -L "./$component" ]]; then
-            mkdir -m 700 -- "./$component" || [[ -d "./$component" ]] || return 1
-        fi
-        if [[ -L "./$component" ]] || ! cd -P -- "./$component" || [[ "$PWD" != "$expected" ]]; then
-            _fail "Vault directory requires an unredirected path: $expected"
-            return 1
-        fi
+    _check_vault_macos_ancestor() {
         attributes="$(stat -c '%u %a' . 2>/dev/null || stat -f '%u %Lp' .)" || {
             _fail "Cannot verify Vault directory ownership and permissions: $expected"; return 1;
         }
@@ -149,6 +133,27 @@ _prepare_vault_directory_macos() (
                 return 1
             fi
         fi
+    }
+
+    if [[ "$UID" != "$EUID" || "$path" != /* || "$path" == *$'\n'* || "$path/" == */../* ]]; then
+        _fail "Vault directory requires the serving user and an unredirected path: $path"
+        return 1
+    fi
+    cd -P / || return 1
+    expected=/
+    _check_vault_macos_ancestor || return 1
+    IFS=/ read -r -a components <<< "$path"
+    for component in "${components[@]}"; do
+        [[ -n "$component" && "$component" != . ]] || continue
+        expected="${PWD%/}/$component"
+        if [[ ! -e "./$component" && ! -L "./$component" ]]; then
+            mkdir -m 700 -- "./$component" || [[ -d "./$component" ]] || return 1
+        fi
+        if [[ -L "./$component" ]] || ! cd -P -- "./$component" || [[ "$PWD" != "$expected" ]]; then
+            _fail "Vault directory requires an unredirected path: $expected"
+            return 1
+        fi
+        _check_vault_macos_ancestor || return 1
     done
     if (( delete_denial )); then
         _fail "Vault directory path has unverifiable access control entries: $PWD"
@@ -161,8 +166,17 @@ _prepare_vault_directory_macos() (
     fi
 )
 
-# These shell-only handlers do not consume the payload or write a Vault stage.
-if [[ "$ACTION" != status && "$ACTION" != stop ]] || [[ -n "${COPILOT_PLUGIN_INSTALL_SMOKE:-}" ]]; then
+_install_self_stage_directory() {
+    local stage="$1" parent="${1%/*}"
+    [[ "$parent" == "$HOME/.agent-vault/.install-stage" ]] || return 1
+    _prepare_vault_directory "$HOME/.agent-vault" || return 1
+    _prepare_vault_directory "$parent" || return 1
+    mkdir -m 700 -- "$stage"
+}
+
+# Read-only previews and shell-only handlers do not write a Vault stage.
+if [[ -n "${COPILOT_PLUGIN_INSTALL_SMOKE:-}" ]] ||
+   [[ "$ACTION" != status && "$ACTION" != stop && "$ACTION:$DRY_RUN" != uninstall:1 ]]; then
     if [[ "$PLUGIN_DIR" == */.copilot/installed-plugins/* ]]; then
         stage_payload_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$PLUGIN_DIR/plugin.json" | head -1)"
         [[ "$stage_payload_name" == agent-vault ]] || { _fail 'Vault staging requires the agent-vault plugin identity'; exit 1; }
@@ -170,8 +184,6 @@ if [[ "$ACTION" != status && "$ACTION" != stop ]] || [[ -n "${COPILOT_PLUGIN_INS
             INSTALL_DIR="$PWD/$INSTALL_DIR"
             set -- "$@" --install-dir "$INSTALL_DIR"
         fi
-        _prepare_vault_directory "$HOME/.agent-vault" || exit 1
-        _prepare_vault_directory "$HOME/.agent-vault/.install-stage" || exit 1
     fi
 
 # === install-contract:v4 self-stage -- keep byte-identical across plugins ===
@@ -216,8 +228,11 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
                 fi
                 __ss_root="$HOME/.$__ss_name/.install-stage"
                 __ss_stage="$__ss_root/$(date -u +%Y%m%dT%H%M%S)-$$"
-                if mkdir -p -- "$__ss_root" && mkdir -m 700 -- "$__ss_stage" &&
-                   cp -a "$__ss_payload" "$__ss_stage/"; then
+                if { if declare -F _install_self_stage_directory >/dev/null; then
+                         _install_self_stage_directory "$__ss_stage"
+                     else
+                         mkdir -p "$__ss_stage"
+                     fi; } && cp -a "$__ss_payload" "$__ss_stage/"; then
                     __ss_staged_payload="$__ss_stage/$(basename "$__ss_payload")"
                     __ss_entry="$__ss_staged_payload/scripts/$(basename "${BASH_SOURCE[0]}")"
                     # Reap prior stage dirs; NEVER touch a live one. Remove only a

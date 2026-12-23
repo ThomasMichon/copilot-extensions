@@ -312,12 +312,15 @@ directory before selecting a runtime; `start` checks it before starting a
 service. Client-only (`--no-service`) install, update and provision do not
 require a rendezvous directory.
 
-The installer refuses redirected paths, untrusted ownership, unverifiable
-ACLs, and paths that allow another user to replace components. Linux uses
+The installer checks from the filesystem root and refuses redirected paths,
+untrusted ownership, unverifiable ACLs, and paths that allow another user to
+replace components. Linux uses
 one native access and default ACL walk per checked directory. It uses the
 prepared Python for setup, or the same external interpreter as runtime
 removal for uninstall. Marketplace `status` and `stop` do not stage the
-payload or require a prepared interpreter. On macOS,
+payload or require a prepared interpreter. `uninstall --dry-run` also skips
+staging and uses the existing read-only removal and service checks, including
+on legacy directories that would not pass write admission. On macOS,
 the standard non-inheriting `everyone deny delete` ACL is allowed on ancestors.
 The final Vault home, staging and rendezvous directories must be readable,
 writable and searchable by their owner. The installer leaves existing
