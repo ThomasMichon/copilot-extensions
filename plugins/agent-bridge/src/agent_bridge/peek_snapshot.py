@@ -565,6 +565,25 @@ def snapshot_local(
     return parse_peek_result(proc.stdout)
 
 
+def _parse_ts(value: Any) -> float | None:
+    from datetime import datetime, timezone
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    if isinstance(value, str) and value.strip():
+        raw = value.strip()
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    return None
+
+
 def _epoch_to_iso(value: Any) -> str | None:
     from datetime import datetime, timezone
 
@@ -582,6 +601,84 @@ def _clip_msg(text: str, msg_chars: int) -> str:
 
 def _norm_msg(text: str) -> str:
     return " ".join(text.split())[:120]
+
+
+def _pick_newer_iso(current: str | None, candidate: str | None) -> str | None:
+    if not candidate:
+        return current
+    if not current:
+        return candidate
+    cur_ts, cand_ts = _parse_ts(current), _parse_ts(candidate)
+    if cur_ts is not None and cand_ts is not None:
+        return candidate if cand_ts > cur_ts else current
+    return candidate if candidate > current else current
+
+
+def _merge_messages_chronologically(
+    disk_msgs: list[dict[str, Any]],
+    live_msgs: list[dict[str, Any]],
+    *,
+    recent_messages: int,
+    disk_last_ts: float | None,
+    newest_live_ts: float | None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Merge disk and live messages in chronological order without displacing newer entries."""
+    disk_entries: list[tuple[float | None, int, dict[str, Any]]] = []
+    running_ts: float | None = None
+    for idx, msg in enumerate(disk_msgs):
+        ts = _parse_ts(msg.get("at"))
+        if ts is not None:
+            running_ts = ts
+        disk_entries.append((ts if ts is not None else running_ts, idx, msg))
+
+    existing_keys: list[tuple[Any, str, float | None]] = [
+        (msg.get("role"), _norm_msg(str(msg.get("text") or "")), ts)
+        for ts, _idx, msg in disk_entries
+    ]
+    combined: list[tuple[float | None, int, int, dict[str, Any]]] = [
+        (ts, 0, idx, msg) for ts, idx, msg in disk_entries
+    ]
+    added = False
+    for idx, msg in enumerate(live_msgs):
+        role = msg.get("role")
+        norm = _norm_msg(str(msg.get("text") or ""))
+        ts = _parse_ts(msg.get("at"))
+        duplicate = any(
+            erole == role
+            and enorm == norm
+            and (ts is None or ets is None or abs(ts - ets) <= 2.0)
+            for erole, enorm, ets in existing_keys
+        )
+        if duplicate:
+            continue
+        if ts is None:
+            # Avoid appending an untimestamped live aggregate after newer disk entries.
+            if disk_last_ts is not None and (newest_live_ts is None or newest_live_ts <= disk_last_ts):
+                continue
+            sort_ts = newest_live_ts
+        else:
+            sort_ts = ts
+        combined.append((sort_ts, 1, idx, msg))
+        existing_keys.append((role, norm, sort_ts))
+        added = True
+
+    if not added:
+        return disk_msgs, False
+
+    def _sort_key(entry: tuple[float | None, int, int, dict[str, Any]]) -> tuple[int, float, int, int]:
+        ts, source, order, _msg = entry
+        return (0 if ts is not None else 1, ts if ts is not None else 0.0, source, order)
+
+    combined.sort(key=_sort_key)
+    merged: list[dict[str, Any]] = []
+    for _ts, _source, _order, msg in combined:
+        if merged and (
+            merged[-1].get("role") == msg.get("role")
+            and _norm_msg(str(merged[-1].get("text") or "")) == _norm_msg(str(msg.get("text") or ""))
+        ):
+            continue
+        merged.append(msg)
+    return merged[-recent_messages:], True
 
 
 def merge_live_represented_snapshot(
@@ -610,21 +707,27 @@ def merge_live_represented_snapshot(
     live_msgs: list[dict[str, Any]] = []
     live_tools: list[dict[str, Any]] = []
     newest_ts: str | None = _epoch_to_iso((live_registration or {}).get("last_activity_at"))
+    settled_ts: str | None = _epoch_to_iso((live_registration or {}).get("last_turn_completed_at"))
+    newest_item_msg_ts: float | None = None
 
     for item in items:
         if not isinstance(item, dict):
             continue
         kind = item.get("kind")
         ts = _epoch_to_iso(item.get("timestamp"))
-        if ts and (newest_ts is None or ts > newest_ts):
-            newest_ts = ts
+        newest_ts = _pick_newer_iso(newest_ts, ts)
+        if kind == "turn_complete":
+            settled_ts = _pick_newer_iso(settled_ts, ts)
         summary = item.get("summary")
         if not isinstance(summary, str) or not summary.strip():
             continue
-        if kind in ("user_message", "agent_message"):
+        if kind in ("user_message", "assistant_message", "agent_message"):
             role = "user" if kind == "user_message" else "assistant"
             live_msgs.append({"role": role, "at": ts, "text": _clip_msg(summary, message_chars)})
-        elif kind == "tool_call":
+            parsed_ts = _parse_ts(ts)
+            if parsed_ts is not None and (newest_item_msg_ts is None or parsed_ts > newest_item_msg_ts):
+                newest_item_msg_ts = parsed_ts
+        elif kind in ("tool_started", "tool_finished", "tool_call"):
             live_tools.append({
                 "title": summary.strip()[:120],
                 "kind": str(item.get("status") or "")[:40],
@@ -634,13 +737,25 @@ def merge_live_represented_snapshot(
     latest_result: dict[str, Any] = raw_latest if isinstance(raw_latest, dict) else {}
     raw_latest_val = latest_result.get("value")
     latest_val: dict[str, Any] = raw_latest_val if isinstance(raw_latest_val, dict) else {}
+    latest_completed = _epoch_to_iso(latest_val.get("completed_at"))
+    settled_ts = _pick_newer_iso(settled_ts, latest_completed)
     latest_text = latest_val.get("text")
     if isinstance(latest_text, str) and latest_text.strip():
         latest_at = _epoch_to_iso(latest_val.get("completed_at") or latest_val.get("started_at"))
-        if latest_at and (newest_ts is None or latest_at > newest_ts):
-            newest_ts = latest_at
+        newest_ts = _pick_newer_iso(newest_ts, latest_at)
+        latest_ts_num = _parse_ts(latest_at)
         clipped = _clip_msg(latest_text, message_chars)
-        if not live_msgs or live_msgs[-1]["role"] != "assistant" or _norm_msg(live_msgs[-1]["text"]) != _norm_msg(clipped):
+        has_live_assistant = any(m["role"] == "assistant" for m in live_msgs)
+        # Only use latest_result when incremental items carried no assistant message
+        # or when latest_result is strictly newer than the incremental message tail.
+        if (
+            not has_live_assistant
+            or (
+                latest_ts_num is not None
+                and newest_item_msg_ts is not None
+                and latest_ts_num > newest_item_msg_ts
+            )
+        ):
             live_msgs.append({"role": "assistant", "at": latest_at, "text": clipped})
 
     raw_active = state.get("active_work")
@@ -652,6 +767,7 @@ def merge_live_represented_snapshot(
     if active_tool:
         title = str(active_tool.get("title") or active_tool.get("kind") or "tool")[:120]
         kind_val = str(active_tool.get("kind") or "running")[:40]
+        newest_ts = _pick_newer_iso(newest_ts, _epoch_to_iso(active_tool.get("started_at")))
         if not live_tools or live_tools[-1].get("title") != title:
             live_tools.append({"title": title, "kind": kind_val})
 
@@ -671,24 +787,20 @@ def merge_live_represented_snapshot(
         }
 
     disk_msgs = list(base.get("recent_messages") or [])
-    disk_last_ts = base.get("last_activity_at") if isinstance(base.get("last_activity_at"), str) else None
-    seen_tail = {(m.get("role"), _norm_msg(str(m.get("text") or ""))) for m in disk_msgs[-recent_messages:]}
-    added_msgs = 0
-    for msg in live_msgs:
-        key = (msg["role"], _norm_msg(msg["text"]))
-        msg_ts = msg.get("at")
-        is_newer = bool(isinstance(msg_ts, str) and (disk_last_ts is None or msg_ts > disk_last_ts))
-        if key in seen_tail and not is_newer:
-            continue
-        if disk_msgs and (disk_msgs[-1].get("role"), _norm_msg(str(disk_msgs[-1].get("text") or ""))) == key:
-            continue
-        disk_msgs.append(msg)
-        seen_tail.add(key)
-        added_msgs += 1
-    if added_msgs:
-        base["recent_messages"] = disk_msgs[-recent_messages:]
+    disk_last_ts_str = base.get("last_activity_at") if isinstance(base.get("last_activity_at"), str) else None
+    disk_last_ts_num = _parse_ts(disk_last_ts_str)
+    newest_live_ts_num = _parse_ts(newest_ts)
+    merged_msgs, msgs_changed = _merge_messages_chronologically(
+        disk_msgs,
+        live_msgs,
+        recent_messages=recent_messages,
+        disk_last_ts=disk_last_ts_num,
+        newest_live_ts=newest_live_ts_num,
+    )
+    if msgs_changed:
+        base["recent_messages"] = merged_msgs
         if (base.get("turns") or 0) == 0:
-            base["turns"] = sum(1 for m in base["recent_messages"] if m.get("role") == "user")
+            base["turns"] = sum(1 for m in merged_msgs if m.get("role") == "user")
 
     if live_tools:
         disk_tools = list(base.get("recent_tool_calls") or [])
@@ -697,18 +809,27 @@ def merge_live_represented_snapshot(
                 disk_tools.append(tool)
         base["recent_tool_calls"] = disk_tools[-recent_messages:]
 
-    if newest_ts and (not isinstance(base.get("last_activity_at"), str) or newest_ts > base["last_activity_at"]):
-        base["last_activity_at"] = newest_ts
+    merged_last = _pick_newer_iso(disk_last_ts_str, newest_ts)
+    if merged_last:
+        base["last_activity_at"] = merged_last
 
     if not base.get("model") and state.get("usage_model"):
         base["model"] = state.get("usage_model")
+
+    disk_presence = base.get("presence") if isinstance(base.get("presence"), dict) else None
+    disk_state = disk_presence.get("state") if disk_presence else None
+    disk_mode = disk_presence.get("mode") if disk_presence else None
+    disk_presence_ts = _parse_ts(disk_presence.get("last_event_at")) if disk_presence else None
 
     raw_att = state.get("attention")
     attention: dict[str, Any] = raw_att if isinstance(raw_att, dict) else {}
     att_val = attention.get("value")
     at_rest = state.get("at_rest")
     turn_state = (live_registration or {}).get("turn_state")
+    has_live_busy = turn_state == "running" or active_tool is not None
     live_presence: dict[str, Any] | None = None
+    live_presence_ts: float | None = None
+
     if att_val in ("permission_required", "input_required"):
         live_presence = {
             "state": "awaiting_input",
@@ -720,39 +841,66 @@ def merge_live_represented_snapshot(
             ),
             "last_event": att_val,
             "last_event_at": newest_ts,
-            "mode": None,
+            "mode": disk_mode,
             "pending_permissions": 1 if att_val == "permission_required" else 0,
         }
-    elif at_rest is False or turn_state == "running":
+        live_presence_ts = _parse_ts(newest_ts)
+    elif has_live_busy:
         live_presence = {
             "state": "busy",
             "confidence": "live",
             "reason": "mid-turn (live stream)",
             "last_event": "live_turn_running",
             "last_event_at": newest_ts,
-            "mode": None,
+            "mode": disk_mode,
             "pending_permissions": 0,
         }
+        live_presence_ts = _parse_ts(newest_ts)
     elif at_rest is True:
-        live_presence = {
-            "state": "idle",
-            "confidence": "live",
-            "reason": "the turn ended (live stream)",
-            "last_event": "live_turn_idle",
-            "last_event_at": newest_ts,
-            "mode": None,
-            "pending_permissions": 0,
-        }
+        settle_iso = settled_ts or newest_ts
+        live_presence_ts = _parse_ts(settle_iso)
+        if disk_mode in ("autopilot", "headless"):
+            live_presence = {
+                "state": "idle",
+                "confidence": "live",
+                "reason": "the turn ended (autopilot; live stream)",
+                "last_event": "live_turn_idle",
+                "last_event_at": settle_iso,
+                "mode": disk_mode,
+                "pending_permissions": 0,
+            }
+        elif disk_mode is not None:
+            live_presence = {
+                "state": "awaiting_input",
+                "confidence": "live",
+                "reason": "the turn ended and the session is interactive (live stream)",
+                "last_event": "live_turn_idle",
+                "last_event_at": settle_iso,
+                "mode": disk_mode,
+                "pending_permissions": 0,
+            }
+        else:
+            live_presence = {
+                "state": "awaiting_input",
+                "confidence": "heuristic",
+                "reason": "the turn ended; no mode signal, so assumed interactive (live stream)",
+                "last_event": "live_turn_idle",
+                "last_event_at": settle_iso,
+                "mode": "interactive",
+                "pending_permissions": 0,
+            }
 
-    disk_presence = base.get("presence") if isinstance(base.get("presence"), dict) else None
-    disk_state = disk_presence.get("state") if disk_presence else None
-    if live_presence is not None and (
-        disk_state in (None, "absent", "unknown")
-        or (live_presence["state"] in ("busy", "awaiting_input") and disk_state != live_presence["state"])
-    ):
-        if disk_presence and disk_presence.get("mode"):
-            live_presence["mode"] = disk_presence["mode"]
-        base["presence"] = live_presence
+    if live_presence is not None:
+        live_is_newer = (
+            live_presence_ts is not None
+            and (disk_presence_ts is None or live_presence_ts > disk_presence_ts)
+        )
+        if (
+            disk_state in (None, "absent", "unknown")
+            or live_is_newer
+            or (disk_presence_ts is None and live_presence["state"] in ("busy", "awaiting_input"))
+        ):
+            base["presence"] = live_presence
 
     base["live_stream_merged"] = True
     return base

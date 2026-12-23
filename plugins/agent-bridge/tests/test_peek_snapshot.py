@@ -950,7 +950,12 @@ def test_peek_overlays_live_represented_stream_over_stale_or_shutdown_disk_trans
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """When on-disk events.jsonl lags behind the live driver-core pushed stream,
-    peek merges newer live messages, tools, model, and busy presence."""
+    peek consumes the actual build_represented_result_snapshot() kinds
+    (assistant_message, tool_started, tool_finished) and merges newer messages,
+    tools, and busy presence."""
+    from agent_bridge.live_representation import LiveEventStore
+    from agent_bridge.result_snapshot import build_represented_result_snapshot
+
     monkeypatch.setenv("COPILOT_HOME", str(tmp_path))
     _write_session(
         str(tmp_path / "session-state"),
@@ -964,42 +969,27 @@ def test_peek_overlays_live_represented_stream_over_stale_or_shutdown_disk_trans
         "turn_state": "running",
         "last_activity_at": 1798025000.0,
     }
-    live_result = {
-        "state": {
-            "session_status": "live",
-            "at_rest": False,
-            "usage_model": "gemini-4-neon",
-            "attention": {"availability": "partial", "value": None},
-            "active_work": {
-                "availability": "available",
-                "value": {"tool": {"title": "powershell", "kind": "powershell"}},
-            },
-        },
-        "latest_result": {
-            "availability": "partial",
-            "value": {
-                "text": "Fresh live assistant update from driver-core",
-                "started_at": "2026-12-23T11:23:18Z",
-                "completed_at": None,
-            },
-        },
-        "incremental": {
-            "items": [
-                {
-                    "event_id": 10,
-                    "kind": "user_message",
-                    "summary": "Live steer message",
-                    "timestamp": 1798024995.0,
-                },
-                {
-                    "event_id": 11,
-                    "kind": "agent_message",
-                    "summary": "Fresh live assistant update from driver-core",
-                    "timestamp": 1798024998.0,
-                },
-            ]
-        },
-    }
+    store = LiveEventStore()
+    store.ingest(_ACP, [
+        {"type": "user.message", "id": "live-1", "timestamp": 1798024990.0,
+         "data": {"content": "Earlier live prompt"}},
+        {"type": "assistant.message", "id": "live-2", "timestamp": 1798024992.0,
+         "data": {"content": "Previous completed turn answer"}},
+        {"type": "assistant.turn_end", "id": "live-3", "timestamp": 1798024993.0, "data": {}},
+        {"type": "assistant.message", "id": "live-4", "timestamp": 1798024998.0,
+         "data": {"content": "Fresh live assistant update from driver-core"}},
+        {"type": "tool.execution_start", "id": "live-5", "timestamp": 1798024999.0,
+         "data": {"toolCallId": "tc-live-1", "toolName": "powershell", "arguments": {"command": "echo ok"}}},
+    ])
+    event_log = store.get(_ACP)
+    assert event_log is not None
+    live_result = build_represented_result_snapshot(
+        registration=active_live,
+        event_log=event_log,
+        requested_ref=_ACP,
+        position=None,
+    ).model_dump(mode="json")
+
     _set_client(
         monkeypatch,
         get_live_session=lambda sid: active_live if sid == _ACP else {},
@@ -1014,9 +1004,82 @@ def test_peek_overlays_live_represented_stream_over_stale_or_shutdown_disk_trans
     assert snap["presence"]["state"] == "busy"
     assert snap["usage"]["premium_requests"] == 2  # disk usage retained
     texts = [m["text"] for m in snap["recent_messages"]]
-    assert "Live steer message" in texts
-    assert "Fresh live assistant update from driver-core" in texts
+    assert texts[-1] == "Fresh live assistant update from driver-core"
     assert any(t["title"] == "powershell" for t in snap["recent_tool_calls"])
+
+
+def test_merge_live_snapshot_orders_chronologically_and_respects_unset_or_settled_state() -> None:
+    """Older live latest_result never displaces a newer disk prompt; unset turn_state
+    never invents busy presence; and newer live settlement clears stale disk busy
+    while preserving interactive vs autopilot mode semantics."""
+    from agent_bridge.events import EventLog
+    from agent_bridge.result_snapshot import build_represented_result_snapshot
+
+    # 1. Older latest_result (T=100) must sort BEFORE newer disk user prompt (T=200).
+    disk_snap: dict[str, Any] = {
+        "ok": True,
+        "last_activity_at": "2026-10-06T00:03:20Z",
+        "recent_messages": [
+            {"role": "user", "at": "2026-10-06T00:03:20Z", "text": "Current new prompt"},
+        ],
+        "recent_tool_calls": [],
+        "presence": {
+            "state": "idle", "confidence": "scanned", "reason": "ended",
+            "last_event": "assistant.turn_end", "last_event_at": "2026-10-06T00:03:00Z",
+            "mode": "autopilot", "pending_permissions": 0,
+        },
+    }
+    unset_reg = {"session_id": _ACP, "status": "live", "turn_state": None}
+    empty_log = EventLog()
+    unset_payload = build_represented_result_snapshot(
+        registration=unset_reg, event_log=empty_log, requested_ref=_ACP, position=None,
+    ).model_dump(mode="json")
+    unset_payload["latest_result"] = {
+        "availability": "available",
+        "value": {
+            "text": "Previous completed turn answer",
+            "started_at": "2026-10-06T00:01:30Z",
+            "completed_at": "2026-10-06T00:01:40Z",
+        },
+    }
+    merged_unset = ps.merge_live_represented_snapshot(
+        disk_snap, unset_payload, live_registration=unset_reg, recent_messages=8,
+    )
+    assert [m["text"] for m in merged_unset["recent_messages"]] == [
+        "Previous completed turn answer",
+        "Current new prompt",
+    ]
+    # Unset turn_state with no active tool must NOT overwrite disk idle with busy.
+    assert merged_unset["presence"]["state"] == "idle"
+
+    # 2. Newer live settlement clears stale disk busy/awaiting_input, honoring mode.
+    for mode, expected_state in (("autopilot", "idle"), ("interactive", "awaiting_input")):
+        stale_busy: dict[str, Any] = {
+            "ok": True,
+            "last_activity_at": "2026-10-06T00:01:00Z",
+            "recent_messages": [],
+            "recent_tool_calls": [],
+            "presence": {
+                "state": "busy", "confidence": "scanned", "reason": "mid-turn",
+                "last_event": "tool.execution_start", "last_event_at": "2026-10-06T00:01:00Z",
+                "mode": mode, "pending_permissions": 0,
+            },
+        }
+        settled_reg = {
+            "session_id": _ACP,
+            "status": "live",
+            "turn_state": "idle",
+            "last_activity_at": 1791245100.0,         # 2026-10-06T00:05:00Z
+            "last_turn_completed_at": 1791245100.0,   # strictly newer than disk 00:01:00Z
+        }
+        settled_payload = build_represented_result_snapshot(
+            registration=settled_reg, event_log=empty_log, requested_ref=_ACP, position=None,
+        ).model_dump(mode="json")
+        merged_settled = ps.merge_live_represented_snapshot(
+            stale_busy, settled_payload, live_registration=settled_reg,
+        )
+        assert merged_settled["presence"]["state"] == expected_state
+        assert merged_settled["presence"]["mode"] == mode
 
 
 def test_snapshot_local_recovers_model_and_messages_past_hook_and_tool_flood(
