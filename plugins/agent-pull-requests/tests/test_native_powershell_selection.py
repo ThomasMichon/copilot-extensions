@@ -61,3 +61,18 @@ def test_alias_is_not_admitted_as_a_native_powershell_image(
         else:
             assert native_command.run_command(command, timeout=1).returncode == 0
             assert len(seen) == 1 and seen[0][0] == str(expected)
+
+
+@pytest.mark.parametrize("lookup", ["direct", "after-alias"])
+def test_relative_path_entries_bind_to_the_callers_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lookup: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    executable = Path("tools") / "pwsh.exe"
+    executable.parent.mkdir()
+    executable.touch()
+    monkeypatch.setenv("PATH", str(executable.parent))
+    monkeypatch.setattr(
+        shutil, "which", lambda name: str(executable if lookup == "direct" else Path("WindowsApps") / "pwsh.exe"),
+    )
+    assert native_command._windows_powershell() == str(tmp_path / executable)

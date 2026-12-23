@@ -29,9 +29,10 @@ _APP_EXECUTION_ALIAS = 0x8000001B  # IO_REPARSE_TAG_APPEXECLINK
 
 
 def _native_executable(path: Path) -> str | None:
-    if not path.is_absolute() or path.suffix.casefold() != ".exe":
+    if path.suffix.casefold() != ".exe":
         return None
     try:
+        path = path.absolute()
         info = path.lstat()
         if getattr(info, "st_reparse_tag", 0) == _APP_EXECUTION_ALIAS:
             return None
