@@ -16,6 +16,7 @@ on:
       - plugins/agent-vault/scripts/vault_linux_install_path.py
       - plugins/agent-vault/src/agent_vault/service_generation.py
       - plugins/agent-vault/tests/test_install_service_failures.py
+      - plugins/agent-vault/tests/test_install_transaction_lock.py
       - plugins/agent-vault/tests/test_posix_selected_generation.py
       - plugins/agent-vault/tests/test_install_unix_private_directories.py
       - plugins/agent-vault/tests/test_selected_service_management.py
@@ -48,11 +49,12 @@ jobs:
         run: >-
           python tools/run-plugin-tests.py agent-vault
           --test-file tests/test_install_service_failures.py
+          --test-file tests/test_install_transaction_lock.py
           --test-file tests/test_posix_selected_generation.py
           --test-file tests/test_install_unix_private_directories.py
           --test-file tests/test_selected_service_management.py
           --test-file tests/test_management_cutover_native.py
-          -k 'not macos_'
+          -k 'not macos_ and (not test_install_transaction_lock or not powershell)'
           --allow-explicit-tiers --max-files-per-sub-suite 1
           --timeout 180 --plugin-timeout 240 --test-timeout 30
           --max-memory-mb 1024 --max-processes 64

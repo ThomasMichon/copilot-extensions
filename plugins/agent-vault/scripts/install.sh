@@ -232,9 +232,9 @@ _vault_report_stage_free_command() (
 )
 
 _vault_own_stage_free_group() {
-    local owner_pid="${BASHPID:-}" reporter outcome="" ignored
-    # Bash 3.2 lacks BASHPID; the exec'd shell observes this live owner as its parent.
-    [[ -n "$owner_pid" ]] || owner_pid="$(exec /bin/sh -c 'printf "%s" "$PPID"')"
+    local owner_pid reporter outcome="" ignored
+    # The exec'd shell observes the live group leader rather than an inherited variable.
+    owner_pid="$(exec /bin/sh -c 'printf "%s" "$PPID"')" || return 1
     [[ "$owner_pid" =~ ^[1-9][0-9]*$ && "$owner_pid" != 1 && "$owner_pid" != "$$" ]] || return 1
     set +m
     _vault_report_stage_free_command "$@" 22<&- 24<&- 26>&- &

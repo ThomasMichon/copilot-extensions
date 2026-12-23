@@ -524,7 +524,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     if scenario == "ignored-usr1-timeout":
         argv = ["bash", "-c", 'trap "" USR1; exec "$@"', "bash", *argv]
     if near_deadline or force_stop:
-        legacy_read = 'unset BASHPID; read() { builtin read "$@" || return 1; }; . "$1" stop'
+        legacy_read = 'unset BASHPID; BASHPID=1; read() { builtin read "$@" || return 1; }; . "$1" stop'
         argv = ["bash", "-c", legacy_read, "bash", str(packaged_installer)]
 
     def observe_pid(name: str) -> int:
