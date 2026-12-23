@@ -7,13 +7,17 @@ from pathlib import Path
 
 import yaml
 
-from . import app_footprint, project_state, session_projection, tracking, tracking_claims
+from . import (
+    app_footprint, project_state, record_reporting, session_projection, tracking, tracking_claims,
+)
 
 SCHEMA = "agent-worktrees.telemetry-origin.v1"
 _MAX_RECORD_BYTES = 1024 * 1024
 
 
-def _read_record(path: Path, project: str, worktree_id: str) -> tracking.WorktreeRecord | None:
+def _read_record(
+    path: Path, project: str, worktree_id: str, session_id: str,
+) -> tracking.WorktreeRecord | None:
     if (
         project_state._is_link_or_reparse(path.parent)
         or project_state._is_link_or_reparse(path)
@@ -29,20 +33,44 @@ def _read_record(path: Path, project: str, worktree_id: str) -> tracking.Worktre
         not isinstance(data, dict)
         or data.get("repo") != project
         or data.get("worktree_id") != worktree_id
+        or data.get("status") not in {"active", "complete", "completed", "pushed"}
         or ("origin" in data and data["origin"] != "user")
         or data.get("kind", "session") not in {"session", "bridge"}
     ):
         return None
-    return tracking.parse_record_data(data, path=path)
+    rows = data.get("sessions")
+    if not isinstance(rows, list):
+        return None
+    matches = [
+        row for row in rows if isinstance(row, dict) and row.get("session_id") == session_id
+    ]
+    if len(matches) != 1 or matches[0].get("state", "active") != "active":
+        return None
+    try:
+        return tracking.parse_record_data(data, path=path)
+    except (AttributeError, KeyError, OverflowError):
+        return None
 
 
-def _legacy_delegation(record: tracking.WorktreeRecord) -> bool:
+def _has_delegation(record: tracking.WorktreeRecord) -> bool:
     if record.parent_session and record.session_entry(record.parent_session) is None:
         return True
-    if record.owner_ref:
-        ref = tracking_claims.parse_claim_ref(record.owner_ref)
-        return not (ref and ref.is_anchor and ref.project == record.repo and not ref.session)
-    return False
+    if not record.owner_ref:
+        return bool(record.controllers)
+    ref = tracking_claims.parse_claim_ref(record.owner_ref)
+    if not (ref and ref.is_anchor and ref.project == record.repo and not ref.session):
+        return True
+    local = record_reporting.current_context(record.repo)
+    if ref.machine != local.execution_machine:
+        return True
+    return any(
+        relation.kind != "worktree"
+        or relation.source != "owner-ref"
+        or relation.controller_session_id is not None
+        or not relation.controller_ref
+        or tracking_claims.parse_claim_ref(relation.controller_ref) != ref
+        for relation in record.controllers
+    )
 
 
 def _direct_origin(session_id: str) -> dict[str, str] | None:
@@ -55,7 +83,7 @@ def _direct_origin(session_id: str) -> dict[str, str] | None:
     if projection is None:
         return None
     metadata = session_projection.projection_metadata(projection)
-    if metadata["overflow"] or metadata["omitted_relations"]:
+    if metadata["relation_set_incomplete"]:
         return None
     bound = [item for item in projection["relations"] if item.get("role") == "bound"]
     if len(bound) != 1:
@@ -68,16 +96,16 @@ def _direct_origin(session_id: str) -> dict[str, str] | None:
         return None
 
     root = project_state._cell_state_root(project)
-    record = _read_record(root / "worktrees" / f"{worktree_id}.yaml", project, worktree_id)
+    record = _read_record(
+        root / "worktrees" / f"{worktree_id}.yaml", project, worktree_id, session_id,
+    )
     if (
         record is None
-        or record.status not in {"active", "complete", "completed", "pushed"}
-        or record.active_controllers
         or record.controller_metadata_opaque
         or record.caller_worktree
         or record.dispatch_attempt is not None
         or record.dispatch_attempt_opaque
-        or _legacy_delegation(record)
+        or _has_delegation(record)
     ):
         return None
     entry = record.session_entry(session_id)

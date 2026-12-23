@@ -1151,7 +1151,7 @@ respects the selected update authority.
 
 `session-binding --session-id <sid> --telemetry-origin` reports `schema: agent-worktrees.telemetry-origin.v1`. A `direct` result includes the canonical `repository_id` and `worktree_id` in `origin`. Worktrees matches the session projection to the worktree's current session record and checks that the repository identity receipt matches the registry. It does not use the caller's directory or the mux pane's directory.
 
-This mode supports cell installations that store worktree records under a verified repository identity. Name-keyed legacy and app-footprint installations cannot prove the original repository identity and return `state: unknown` with `origin: null`. An unavailable, stale, ambiguous, restored, or delegated binding also returns `unknown`. Unmanaged sessions, including sessions run directly in an anchor checkout, do not have this binding.
+This mode supports cell installations that store worktree records under a verified repository identity. Name-keyed legacy and app-footprint installations cannot prove the original repository identity and return `state: unknown` with `origin: null`. An unavailable, incomplete, invalid, stale, ambiguous, restored, or delegated binding also returns `unknown`. Unmanaged sessions, including sessions run directly in an anchor checkout, do not have this binding.
 
 Use the session ID that the application verified when it accepted the operation. Do not use a session ID from an event or a target label. Read the origin once for the operation, not for each event. This result identifies the local origin; it does not prove that the process is still running, that another operation acts on its behalf, or that a sink can receive its events.
 

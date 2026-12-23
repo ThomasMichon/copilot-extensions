@@ -5,19 +5,23 @@ from pathlib import Path
 
 import pytest
 import yaml
+from machine_transport import LocalExecutionContext
 
 from agent_worktrees import __main__ as cli
 from agent_worktrees import (
-    app_footprint, project_state, registry_paths, repos, session_projection, sessions, tracking,
+    app_footprint, project_state, record_reporting, registry_paths, repos, session_projection,
+    sessions, tracking, tracking_controller_relations,
 )
 
 
 @pytest.mark.parametrize(
     "evidence",
     [
-        "direct", "same_repo_anchor", "own_parent_session", "missing", "stale", "ambiguous",
-        "restored", "delegated", "unregistered", "re_registered", "legacy", "legacy_owner",
-        "legacy_parent", "missing_repo", "invalid_origin", "unknown_controller", "inaccessible",
+        "direct", "same_repo_anchor", "remote_anchor", "own_parent_session", "missing",
+        "stale", "ambiguous", "rebuilt", "restored", "delegated", "unregistered",
+        "re_registered", "legacy", "legacy_owner", "legacy_parent", "missing_repo",
+        "missing_branch", "invalid_origin", "unknown_controller", "inaccessible",
+        "invalid_session_state", "duplicate_session",
     ],
 )
 def test_session_binding_telemetry_origin(
@@ -34,6 +38,10 @@ def test_session_binding_telemetry_origin(
     registry.write_text(f"repos:\n  example:\n    remote: {remote}\n", encoding="utf-8")
     monkeypatch.setattr(repos, "_repos_yaml_path", lambda: registry)
     monkeypatch.setattr(app_footprint, "current", lambda: None)
+    monkeypatch.setattr(
+        record_reporting, "current_context",
+        lambda project: LocalExecutionContext("test", "test", "windows", "test"),
+    )
     monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(tmp_path / "context.json"))
     monkeypatch.setattr(registry_paths, "registry_root", lambda legacy_root=None: tmp_path)
     monkeypatch.setattr(
@@ -44,16 +52,21 @@ def test_session_binding_telemetry_origin(
     project_tracking.mkdir()
 
     path = project_tracking / "wt-a.yaml"
-    data = {
+    session = {"session_id": "session-a", "started_at": "2026-01-01T00:00:00"}
+    data: dict[str, object] = {
         "worktree_id": "wt-a", "branch": "worktree/wt-a", "repo": "example",
         "worktree_path": str(tmp_path / "checkout"), "status": "active",
-        "sessions": [{"session_id": "session-a", "started_at": "2026-01-01T00:00:00"}],
+        "sessions": [session],
     }
     record = tracking.parse_record_data(data, path=path)
     if evidence != "missing":
-        assert session_projection.sync_bound(record, "session-a") == "written"
+        assert session_projection.sync_bound(
+            record, "session-a", initial_registration=evidence != "rebuilt",
+        ) == "written"
     if evidence == "missing_repo":
         del data["repo"]
+    elif evidence == "missing_branch":
+        del data["branch"]
     elif evidence == "invalid_origin":
         data["origin"] = "unrecognized"
     elif evidence == "unknown_controller":
@@ -64,10 +77,25 @@ def test_session_binding_telemetry_origin(
         data["parent_session"] = "another-session"
     elif evidence == "delegated":
         data["caller_worktree"] = "parent-wt"
-    elif evidence == "same_repo_anchor":
-        data["owner_ref"] = "test/example/@anchor"
+    elif evidence in {"same_repo_anchor", "remote_anchor"}:
+        machine = "test" if evidence == "same_repo_anchor" else "another-host"
+        owner_ref = f"{machine}/example/@anchor"
+        data["owner_ref"] = owner_ref
+        relations, revision = tracking_controller_relations._derive_initial_controller_relations(
+            machine=machine, project="example", owner_ref=owner_ref, caller_worktree=None,
+            parent_session=None, created_at="2026-01-01T00:00:00",
+        )
+        data["controllers"] = [
+            tracking_controller_relations.controller_relation_to_dict(relation)
+            for relation in relations
+        ]
+        data["controller_revision"] = revision
     elif evidence == "own_parent_session":
         data["parent_session"] = "session-a"
+    elif evidence == "invalid_session_state":
+        session["state"] = "unrecognized"
+    elif evidence == "duplicate_session":
+        data["sessions"] = [session, session]
     path.write_text(yaml.safe_dump(data), encoding="utf-8")
     if evidence in {"stale", "ambiguous"}:
         sidecar = session_dir / session_projection.SIDECAR_NAME
