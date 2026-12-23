@@ -1747,9 +1747,10 @@ def build_plan(
     runtime operation. The launcher runs them in order and re-invokes for a
     second pass (so a freshly installed payload's runtime is picked up).
     """
-    now = time.time() if now is None else now
+    from .excluded_runtime_units import reconcile_excluded_units
     from .machine_identity import repository_config
 
+    now = time.time() if now is None else now
     config = repository_config(repo_dir)
     if machine is None:
         machine = cfg.detect_machine(
@@ -1810,7 +1811,6 @@ def build_plan(
                 })
                 entry["last_payload_update"] = now
 
-        # Runtime reconciliation (local, version-keyed, gated).
         scope = manifest_runtime_scope(pdir) or "none"
         if scope != "none" and runtime_allowed(
             scope, name, machine, gate, gate_present=gate_present, repo_dir=repo_dir,
@@ -1915,6 +1915,10 @@ def build_plan(
                         },
                         "unset_environment": list(_RUNTIME_ENV_UNSET),
                     })
+        elif scope == "machine-gated":
+            retirement, preserved = reconcile_excluded_units(name, scope, _home(), _RUNTIME_ENV_UNSET)
+            updates.extend(retirement)
+            diagnostics.extend(preserved)
 
     if save:
         save_cache(cache)
@@ -1943,18 +1947,11 @@ def apply_plan(
 
     Native launchers submit ``launch-update reconcile`` and session hooks use
     ``reconcile-plugins --apply`` through the durable execution driver.
-    The second pass picks up a freshly
-    acquired payload's runtime without a second native command executor. The
-    ``provision-check`` sessionStart shim spawns ``reconcile-plugins --apply``
-    (which calls this) **detached**, so a slow first-run venv build never blocks
-    session start.
-
-    Best-effort: a step failure is logged and the loop continues; nothing here
-    raises for a bad step. A ``copilot ...`` step is skipped when ``copilot`` is
-    unavailable (mirrors the launcher, which cannot install a payload without
-    the CLI). The summary retains executed steps and terminal planning
-    diagnostics/skips; best-effort execution does not imply a successful result.
+    The second pass picks up runtimes for newly acquired payloads. The
+    ``provision-check`` hook runs this detached to avoid blocking session start.
+    Step failures and skips are recorded without stopping unrelated steps.
     """
+    from .excluded_runtime_units import apply_excluded_unit_retirement
     _log = log or (lambda _m: None)
 
     def _default_runner(argv: Sequence[str], update: dict[str, Any]) -> int:
@@ -2034,6 +2031,11 @@ def apply_plan(
                 argv[0] = copilot
             _log(f"provision: {service} [{upd.get('reason', '?')}] -> {' '.join(argv)}")
             try:
+                if upd.get("phase") == "runtime-retirement" and runner is None:
+                    record, retired = apply_excluded_unit_retirement(upd, _home(), _log)
+                    executed.append(record)
+                    completed_action = completed_action or retired
+                    continue
                 execution_error = execution_diagnostic(upd)
                 if execution_error is not None:
                     _log(

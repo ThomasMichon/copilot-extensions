@@ -22,7 +22,8 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from . import reconcile
-from .update_gate import MACHINE_GATED_SKIP, MachineDetectionError
+from .excluded_runtime_units import ExcludedUnitAssessment, plan_excluded_runtime_step as _plan_machine_excluded_step
+from .update_gate import MachineDetectionError
 from .update_runtime_application import plan_step as _application_step
 
 if TYPE_CHECKING:
@@ -81,6 +82,8 @@ class RuntimeUpdateStep:
     project_root: Path | None = None
     repository_contexts: tuple[Path, ...] | None = None
     profile_owner: Path | None = None
+    retire_units: tuple[str, ...] = ()
+    retirement_assessments: tuple[ExcludedUnitAssessment, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "environment", MappingProxyType(dict(self.environment)))
@@ -193,7 +196,7 @@ def _resolve_activation_payload(primary: Path, fallback: Path | None, script_nam
 def _select_inputs(
     step: RuntimeUpdateStep, source: PreparedRuntimeSource | None,
     project: Path | None = None,
-    *, repository_contexts: tuple[Path, ...] = (),
+    *, repository_contexts: tuple[Path, ...] = (), platform_name: str | None = None,
 ) -> RuntimeUpdateStep:
     step = dataclasses.replace(step, repository_contexts=repository_contexts)
     try:
@@ -228,7 +231,7 @@ def _select_inputs(
             try:
                 per_repo_gate = step.name == "agent-vault" and len(repository_contexts) > 1
                 if not per_repo_gate and _machine_gate_blocks(step.name, scope, project):
-                    return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False, source=source)
+                    return _plan_machine_excluded_step(step, platform_name, source=source)
             except MachineDetectionError as error:
                 return dataclasses.replace(step, status=f"machine detection failed: {error}")
             if step.name != "agent-index":
@@ -263,7 +266,7 @@ def _select_inputs(
                 if not _vault_inactive(vault_payload, candidate, environment) and selected is None:
                     selected = candidate
             if not allowed:
-                return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False, source=source)
+                return _plan_machine_excluded_step(step, platform_name, source=source)
             if selected is None:
                 return dataclasses.replace(step, status=CONFIGURATION_EMPTY_SKIP, eligible=False, source=source)
             project = install_project = selected
@@ -612,16 +615,16 @@ def _plan_registered_scoped(
     multi_index = name == "agent-index" and len(repository_contexts) > 1
     try:
         if not _multi_repository(name, repository_contexts) and _machine_gate_blocks(name, scope, gate_context):
-            return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False, source=source)
+            return _plan_machine_excluded_step(step, platform_name, source=source)
     except MachineDetectionError as error:
         return dataclasses.replace(step, status=f"machine detection failed: {error}")
-    step = _select_inputs(step, source, gate_context, repository_contexts=repository_contexts)
-    if step.status:
+    step = _select_inputs(step, source, gate_context, repository_contexts=repository_contexts, platform_name=platform_name)
+    if step.status or step.retire_units:
         return step
     if multi_index:
         try:
             if _machine_gate_blocks(name, scope, step.project_root):
-                return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False, source=source)
+                return _plan_machine_excluded_step(step, platform_name, source=source)
         except MachineDetectionError as error:
             return dataclasses.replace(step, status=f"machine detection failed: {error}")
     pdir, environment, pver = step.artifact, step.environment, step.target_version
@@ -747,16 +750,16 @@ def plan_module(
     multi_index = name == "agent-index" and len(repository_contexts) > 1
     try:
         if not _multi_repository(name, repository_contexts) and _machine_gate_blocks(name, scope, gate_context):
-            return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False, source=source)
+            return _plan_machine_excluded_step(step, platform_name, source=source)
     except MachineDetectionError as error:
         return dataclasses.replace(step, status=f"machine detection failed: {error}")
-    step = _select_inputs(step, source, gate_context, repository_contexts=repository_contexts)
-    if step.status:
+    step = _select_inputs(step, source, gate_context, repository_contexts=repository_contexts, platform_name=platform_name)
+    if step.status or step.retire_units:
         return step
     if multi_index:
         try:
             if _machine_gate_blocks(name, scope, step.project_root):
-                return dataclasses.replace(step, status=MACHINE_GATED_SKIP, eligible=False, source=source)
+                return _plan_machine_excluded_step(step, platform_name, source=source)
         except MachineDetectionError as error:
             return dataclasses.replace(step, status=f"machine detection failed: {error}")
     pdir, environment, pver = step.artifact, step.environment, step.target_version

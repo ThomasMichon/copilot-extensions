@@ -1,0 +1,371 @@
+"""Reconcile obsolete autostart registrations without touching runtime custody."""
+
+from __future__ import annotations
+
+import os
+import stat
+from collections.abc import Callable, Sequence
+from pathlib import Path
+
+import pytest
+
+from agent_worktrees import excluded_runtime_units as units
+from agent_worktrees import reconcile, update_runtime, update_runtime_plan
+from agent_worktrees.update_gate import MACHINE_GATED_SKIP
+
+
+_PLUGIN = "agent-codespaces"
+_UNIT = "agent-codespaces-owner.service"
+_WRAPPER = "/bin/sh bin/codespaces-owner.sh"
+
+
+class Registration:
+    def __init__(
+        self, home: Path, plugin: str = _PLUGIN, unit: str = _UNIT, *, app: bool = False,
+        start: str | None = None,
+    ) -> None:
+        self.home = home
+        self.plugin = plugin
+        self.unit = unit
+        self.root = home / ".copilot-extensions" / "apps" / plugin if app else home / f".{plugin}"
+        self.root.mkdir(parents=True)
+        self.python = self.root / "versions" / "1.2.3" / "bin" / "python"
+        self.path = home / ".config" / "systemd" / "user" / unit
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.calls: list[tuple[str, ...]] = []
+        self.properties = {
+            "LoadState": "loaded", "ActiveState": "activating", "SubState": "auto-restart",
+            "UnitFileState": "enabled", "FragmentPath": self.path.as_posix(), "DropInPaths": "",
+            "MainPID": "0", "Result": "exit-code", "ExecMainStatus": "203",
+        }
+        self.after_disable: Callable[[], None] | None = None
+        self.disable_rc = 0
+        self.show_rc = 0
+        self.show_suffix = ""
+        self.write_unit(start or f"{self.python.as_posix()} -I -B -m agent_codespaces owner")
+
+    def write_unit(self, start: str, workdir: Path | None = None) -> None:
+        directory = (workdir or self.root).as_posix()
+        self.path.write_text(
+            f"[Service]\nWorkingDirectory={directory.replace('%', '%%')}/.\nExecStart={start}\n",
+            encoding="utf-8",
+        )
+        self.properties["WorkingDirectory"] = directory + "/."
+        self.properties["ExecStart"] = (
+            f"{{ path={start.split()[0]} ; argv[]={start} ; ignore_errors=no ; pid=0 ; code=exited ; status=203 }}"
+        )
+
+    def systemctl(self, args: Sequence[str]) -> tuple[int, str]:
+        self.calls.append(tuple(args))
+        if args[0] == "show":
+            return self.show_rc, "\n".join(f"{key}={value}" for key, value in self.properties.items()) + self.show_suffix
+        if args[0] == "disable" and self.after_disable is not None:
+            self.after_disable()
+        return (self.disable_rc if args[0] == "disable" else 0), ""
+
+    def inspect(self) -> tuple[units.ExcludedUnitAssessment, ...]:
+        return units.inspect_excluded_runtime_units(
+            self.plugin, home=self.home, platform_name="linux", systemctl=self.systemctl,
+            pid_alive=lambda pid: pid == 4242,
+        )
+
+    def retire(self, fingerprint: tuple[int, int, str] | None = None) -> units.ExcludedUnitRetirementResult:
+        return units.retire_excluded_runtime_unit(
+            self.plugin, self.unit, home=self.home, platform_name="linux", systemctl=self.systemctl,
+            pid_alive=lambda pid: pid == 4242, expected_fingerprint=fingerprint,
+        )
+
+    def put(self, path: str, data: str = "") -> Path:
+        file = self.root / path
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(data, encoding="utf-8")
+        return file
+
+
+def _assert_preserved(reg: Registration, disposition: str, reason: str) -> None:
+    before = reg.path.read_bytes()
+    assessment, = reg.inspect()
+    assert (assessment.disposition, assessment.reason) == (disposition, reason)
+    result = reg.retire()
+    assert not result.retired and (result.disposition, result.reason) == (disposition, reason)
+    assert not any(args[0] == "disable" for args in reg.calls)
+    assert reg.path.read_bytes() == before
+
+
+def test_retire_enabled_orphan_preserves_configuration_and_session_data(tmp_path: Path) -> None:
+    reg = Registration(tmp_path)
+    configuration = reg.put("config.yaml", "configuration")
+    session = reg.put("sessions/session.json", "session data")
+    reg.put("running-version.json", '{"pid": 7}')
+    assessment, = reg.inspect()
+    assert assessment.disposition == "retire-candidate"
+    assert assessment.reason == "orphaned-unit-executable-absent"
+    assert assessment.runtime_root == reg.root and assessment.fingerprint is not None
+    result = reg.retire(assessment.fingerprint)
+    assert result.retired and result.disposition == "retired"
+    assert reg.calls[1][0] == "show"
+    assert reg.calls[2:] == [("disable", "--now", reg.unit), ("reset-failed", reg.unit), ("daemon-reload",)]
+    assert not reg.path.exists() and reg.root.is_dir()
+    assert configuration.read_text() == "configuration" and session.read_text() == "session data"
+
+
+@pytest.mark.parametrize(("plugin", "unit", "command", "target", "app"), [
+    (_PLUGIN, _UNIT, _WRAPPER, "bin/codespaces-owner.sh", False),
+    (_PLUGIN, _UNIT, _WRAPPER, "bin/codespaces-owner.sh", True),
+    ("agent-bridge", "agent-bridge.service", "/bin/bash bin/start-agent-bridge", "bin/start-agent-bridge", False),
+    ("agent-index", "agent-index.service", "/bin/bash service.sh", "service.sh", False),
+    ("agent-index", "agent-index-engine.service", "/bin/bash engine.sh", "engine.sh", False),
+])
+def test_wrappers_without_slots_are_obsolete(
+    tmp_path: Path, plugin: str, unit: str, command: str, target: str, app: bool,
+) -> None:
+    reg = Registration(tmp_path, plugin, unit, start=command, app=app)
+    missing, = reg.inspect()
+    assert missing.reason == "orphaned-unit-wrapper-absent"
+    script = reg.put(target, "wrapper")
+    obsolete, = reg.inspect()
+    assert obsolete.disposition == "retire-candidate" and obsolete.reason == "orphaned-unit-runtime-absent"
+    assert reg.retire().retired and script.exists()
+
+
+@pytest.mark.parametrize(("plugin", "unit", "command"), [
+    ("agent-dispatch", "agent-dispatch.service",
+     '/usr/bin/env AGENT_DISPATCH_COMMAND_MODULE=agent_dispatch /bin/bash {root}/bin/runtime-gate.sh serve'),
+    ("agent-dispatch", "agent-dispatch-supervisor.service", "{root}/supervise-service.sh --systemd-unit {unit}"),
+    ("agent-dispatch", "agent-dispatch-supervisor-scheduler.service", "{root}/supervise-service.sh --systemd-unit {unit}"),
+    ("agent-vault", "agent-vault.service",
+     "/bin/sh {root}/bin/vault-service.sh {python} {root} --foreground --persistent --handoff-stdin "
+     "--configuration-root {root} --native-default-owner"),
+])
+def test_direct_installer_forms_are_attributed(tmp_path: Path, plugin: str, unit: str, command: str) -> None:
+    reg = Registration(tmp_path, plugin, unit)
+    reg.write_unit(command.format(root=reg.root.as_posix(), unit=unit, python=reg.python.as_posix()))
+    if plugin == "agent-vault":
+        # Keeping vault-service.sh present while its pinned versioned Python slot is absent must still retire.
+        reg.put("bin/vault-service.sh", "#!/bin/sh\n")
+    assessment, = reg.inspect()
+    assert assessment.disposition == "retire-candidate"
+    assert reg.retire().retired
+
+
+@pytest.mark.parametrize("foreign_directory", [True, False])
+def test_preserve_same_name_user_unit(tmp_path: Path, foreign_directory: bool) -> None:
+    reg = Registration(tmp_path)
+    reg.write_unit("/usr/bin/sleep infinity", workdir=tmp_path if foreign_directory else None)
+    reason = "foreign-working-directory" if foreign_directory else "foreign-exec-start"
+    _assert_preserved(reg, "preserved-user-owned", reason)
+
+
+@pytest.mark.parametrize(("property_values", "reason"), [
+    ({"ActiveState": "active", "SubState": "running", "MainPID": "4242"}, "unit-active"),
+    ({"ActiveState": "activating", "SubState": "start"}, "unit-active"),
+    ({"ActiveState": "failed", "SubState": "failed", "MainPID": "4242"}, "unit-main-pid-present"),
+])
+def test_preserve_live_manager_state(tmp_path: Path, property_values: dict[str, str], reason: str) -> None:
+    reg = Registration(tmp_path)
+    reg.properties.update(property_values)
+    _assert_preserved(reg, "preserved-serving", reason)
+
+
+@pytest.mark.parametrize("target", ["direct", "current-version", "last-known-good", "fallback"])
+def test_preserve_existing_executables(tmp_path: Path, target: str) -> None:
+    reg = Registration(tmp_path)
+    reg.properties.update(ActiveState="inactive", SubState="dead")
+    reg.put("versions/1.2.3/bin/python")
+    if target != "direct":
+        reg.write_unit(_WRAPPER)
+        reg.put("bin/codespaces-owner.sh")
+        if target != "fallback":
+            reg.put(target, "1.2.3\n")
+    reason = "unit-executable-present" if target == "direct" else "unit-runtime-slot-present"
+    _assert_preserved(reg, "preserved-active-root", reason)
+
+
+@pytest.mark.parametrize(("file", "content", "disposition", "reason"), [
+    ("running-version.json", '{"pid": 4242}', "preserved-serving", "live-runtime-process"),
+    ("owner.pid", "4242\n", "preserved-serving", "live-runtime-process"),
+    ("leases/retained.json", "", "preserved-serving", "active-runtime-leases"),
+    ("connection-owner.live.json", "{}", "preserved-serving", "active-connection-owner-state"),
+    ("sockets/socket-info", "", "preserved-serving", "active-transport-state"),
+    ("dev-claim.json", "{}", "preserved-active-root", "active-dev-claim"),
+    ("runtime-deployment.json", "{}", "refused-ambiguous", "managed-or-cell-ownership"),
+    ("running-version.json", "{}", "refused-ambiguous", "invalid-runtime-pid"),
+])
+def test_preserve_runtime_custody(tmp_path: Path, file: str, content: str, disposition: str, reason: str) -> None:
+    reg = Registration(tmp_path)
+    marker = reg.put(file, content)
+    _assert_preserved(reg, disposition, reason)
+    assert marker.exists()
+
+
+@pytest.mark.parametrize(("key", "value", "reason"), [
+    ("DropInPaths", "/state/custom.conf", "drop-in-overrides-present"),
+    ("FragmentPath", "/other/owner.service", "effective-unit-mismatch"),
+    ("WorkingDirectory", "/other/runtime", "effective-unit-mismatch"),
+    ("ExecStart", "{ path=/bin/sh ; argv[]=/bin/sh bin/codespaces-owner.sh ; ignore_errors=no ; }",
+     "effective-exec-start-mismatch"),
+    ("MainPID", "unknown", "invalid-runtime-pid"),
+])
+def test_refuse_ambiguous_manager_settings(tmp_path: Path, key: str, value: str, reason: str) -> None:
+    reg = Registration(tmp_path)
+    reg.properties[key] = value
+    _assert_preserved(reg, "refused-ambiguous", reason)
+
+
+@pytest.mark.parametrize("indirect", ["unit", "unit-directory", "runtime-root"])
+def test_refuse_indirect_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, indirect: str) -> None:
+    reg = Registration(tmp_path)
+    path = {"unit": reg.path, "unit-directory": reg.path.parent.parent, "runtime-root": reg.root}[indirect]
+    original = units._lstat
+
+    def fake_symlink(candidate: Path) -> os.stat_result | None:
+        info = original(candidate)
+        if candidate == path and info is not None:
+            return os.stat_result((stat.S_IFLNK, *tuple(info)[1:]))
+        return info
+
+    monkeypatch.setattr(units, "_lstat", fake_symlink)
+    reason = "unit-not-ordinary-file" if indirect == "unit" else "indirect-path"
+    _assert_preserved(reg, "refused-ambiguous", reason)
+
+
+@pytest.mark.parametrize("case", ["error", "duplicate", "unknown", "missing"])
+def test_refuse_unverified_manager_response(tmp_path: Path, case: str) -> None:
+    reg = Registration(tmp_path)
+    reason = "invalid-manager-properties"
+    if case == "error":
+        reg.show_rc = 1
+        reason = "systemctl-show-failed"
+    elif case == "missing":
+        del reg.properties["Result"]
+    else:
+        reg.show_suffix = "\nMainPID=0" if case == "duplicate" else "\nUnknownProperty=value"
+    _assert_preserved(reg, "refused-ambiguous", reason)
+
+
+@pytest.mark.parametrize("mutation", ["before-disable", "during-disable", "disable-failed"])
+def test_revalidate_unit_and_never_unlink_after_failed_disable(tmp_path: Path, mutation: str) -> None:
+    reg = Registration(tmp_path)
+    assessment, = reg.inspect()
+    assert assessment.fingerprint is not None
+
+    def change() -> None:
+        reg.path.write_bytes(reg.path.read_bytes() + b"# unit changed\n")
+
+    if mutation == "before-disable":
+        change()
+    elif mutation == "during-disable":
+        reg.after_disable = change
+    else:
+        reg.disable_rc = 1
+    result = reg.retire(assessment.fingerprint)
+    assert not result.retired and result.disposition == "refused-ambiguous" and reg.path.exists()
+    assert result.reason == ("disable-failed" if mutation == "disable-failed" else "unit-changed")
+    assert any(args[0] == "disable" for args in reg.calls) is (mutation != "before-disable")
+    assert not any(args[0] == "daemon-reload" for args in reg.calls)
+
+
+def _patch_lifecycle(reg: Registration, monkeypatch: pytest.MonkeyPatch) -> Path:
+    payload = reg.home / "payload"
+    payload.mkdir()
+    (payload / "plugin.json").write_text('{"runtimeScope": "machine-gated"}', encoding="utf-8")
+    monkeypatch.setattr(reconcile, "_home", lambda: reg.home)
+    monkeypatch.setattr(reconcile, "core_installed_payload_dir", lambda _name: payload)
+    monkeypatch.setattr(reconcile, "read_enabled_plugins", lambda _repo: [reg.plugin])
+    monkeypatch.setattr(reconcile, "load_runtime_gate", lambda _repo: {reg.plugin: {"other"}})
+    monkeypatch.setattr(reconcile, "gate_manifest_present", lambda _repo: True)
+    monkeypatch.setattr(reconcile, "load_cache", dict)
+    monkeypatch.setattr(reconcile, "save_cache", lambda _cache: None)
+    monkeypatch.setattr("agent_worktrees.machine_identity.repository_config", lambda _repo: None)
+    monkeypatch.setattr("agent_worktrees.machine_identity.runtime_policy_physical_machine", lambda *_args, **_kw: "local")
+    monkeypatch.setattr(update_runtime_plan, "_machine_gate_blocks", lambda *_args: True)
+    monkeypatch.setattr(update_runtime_plan, "_resolve_non_override_payload_dir", lambda *_args: (False, payload))
+    monkeypatch.setattr(units, "_systemctl", reg.systemctl)
+    inspect = units.inspect_excluded_runtime_units
+
+    def linux_inspect(
+        name: str, *, home: Path, systemctl: Callable[[Sequence[str]], tuple[int, str]] | None = None,
+        platform_name: str | None = None, pid_alive: Callable[[object], bool] | None = None,
+    ) -> tuple[units.ExcludedUnitAssessment, ...]:
+        return inspect(name, home=home, platform_name=platform_name or "linux", systemctl=systemctl, pid_alive=pid_alive)
+
+    monkeypatch.setattr(units, "inspect_excluded_runtime_units", linux_inspect)
+    return payload
+
+
+@pytest.mark.parametrize("state", ["orphan", "user", "disabled"])
+def test_reconcile_plan_and_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str) -> None:
+    reg = Registration(tmp_path)
+    _patch_lifecycle(reg, monkeypatch)
+    if state == "user":
+        reg.write_unit("/usr/bin/sleep infinity")
+    if state == "disabled":
+        reg.properties.update(UnitFileState="disabled", ActiveState="inactive", SubState="dead")
+    plan = reconcile.build_plan(tmp_path, machine="local", save=False)
+    logs: list[str] = []
+    if state == "orphan":
+        update, = plan["updates"]
+        assert update["phase"] == "runtime-retirement" and update["unit"] == reg.unit
+        custom_commands: list[Sequence[str]] = []
+        def custom_runner(argv: Sequence[str]) -> int:
+            custom_commands.append(argv)
+            return 0
+
+        assert reconcile.apply_plan(tmp_path, machine="local", passes=1, runner=custom_runner)["executed"][0]["ok"]
+        assert custom_commands == [update["argv"]] and reg.path.exists()
+        execution, = reconcile.apply_plan(tmp_path, machine="local", log=logs.append)["executed"]
+        assert execution["ok"] and execution["disposition"] == "retired" and not reg.path.exists()
+        assert "[retired]" in "\n".join(logs)
+    else:
+        assert plan["action"] == "continue"
+        assert not reconcile.apply_plan(tmp_path, machine="local", log=logs.append)["executed"]
+        if state == "user":
+            diagnostic, = plan["diagnostics"]
+            assert diagnostic["reason"] == "preserved-user-owned"
+            assert "preserved-user-owned" in "\n".join(logs)
+        else:
+            assert "diagnostics" not in plan
+        assert reg.path.exists()
+
+
+@pytest.mark.parametrize("planner", ["registered", "module"])
+@pytest.mark.parametrize("state", ["orphan", "user", "serving", "disabled", "non-linux", "disable-fails"])
+def test_update_planner_and_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, planner: str, state: str,
+) -> None:
+    reg = Registration(tmp_path)
+    payload = _patch_lifecycle(reg, monkeypatch)
+    if state == "user":
+        reg.write_unit("/usr/bin/sleep infinity")
+    elif state == "serving":
+        reg.properties.update(ActiveState="active", SubState="running", MainPID="4242")
+    elif state == "disabled":
+        reg.properties.update(UnitFileState="disabled", ActiveState="inactive", SubState="dead")
+    elif state == "disable-fails":
+        reg.disable_rc = 1
+    platform_name = "win32" if state == "non-linux" else "linux"
+    step = (
+        update_runtime_plan.plan_registered(reg.plugin, platform_name, force=True)
+        if planner == "registered"
+        else update_runtime_plan.plan_module(reg.plugin, payload, platform_name, force=True)
+    )
+    assert not step.eligible
+    status = update_runtime._execute_runtime_step(step)
+    if state in {"orphan", "disable-fails"}:
+        assert step.phase == "runtime_retirement" and step.retire_units == (reg.unit,)
+        if state == "orphan":
+            assert status.startswith("OK (excluded runtime; retired obsolete unit(s): ")
+            assert not reg.path.exists()
+        else:
+            assert status.startswith("FAILED") and "disable-failed" in status and reg.path.exists()
+    else:
+        assert step.retire_units == () and reg.path.exists()
+        assert not any(args[0] == "disable" for args in reg.calls)
+        if state == "user":
+            assert "preserved-user-owned" in status
+        elif state == "serving":
+            assert "preserved-serving" in status
+        else:
+            assert status == MACHINE_GATED_SKIP
+        if state == "non-linux":
+            assert reg.calls == []
