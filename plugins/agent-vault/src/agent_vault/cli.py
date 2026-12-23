@@ -190,7 +190,7 @@ def _read_windows_endpoint(
 def _discover_endpoint(
     context: ResolvedVault,
     *,
-    strict: bool = False,
+    strict: bool = False, native_local_only: bool = False,
 ) -> "rendezvous.Endpoint | None":
     """Discover the daemon endpoint via the rendezvous ladder, or ``None``.
 
@@ -203,6 +203,8 @@ def _discover_endpoint(
     if override == "" and config.PINNED_CONTEXT_ENV in os.environ:
         override = None
     expected_installation = config.installation_id()
+    if native_local_only:
+        return rendezvous.discover_local_native(config.run_dir(), override, expected_installation, is_windows=IS_WINDOWS)
     endpoint: rendezvous.Endpoint | None
     if strict:
         if override is not None:
