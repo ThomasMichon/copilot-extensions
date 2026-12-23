@@ -169,6 +169,23 @@ def test_body_only_does_not_require_known_title_prefix_or_draft(backend: Backend
     assert backend.pr["body"] == MARKER + "\n" and backend.pr["title"] == "custom before"
 
 
+@pytest.mark.parametrize("private", [True, False])
+def test_raw_origin_uses_verified_base_visibility_not_the_editors_identity(
+    backend: Backend, monkeypatch: pytest.MonkeyPatch, private: bool,
+) -> None:
+    from agent_worktrees import auto_attribution
+
+    monkeypatch.setattr(auto_attribution, "resolve_source_and_agent_records", lambda *a, **kw: (None,) * 5)
+    monkeypatch.setattr(auto_attribution, "_resolve_target_policy", lambda *a, **kw: (True, True))
+    monkeypatch.setattr(auto_attribution, "auto_attribution_enabled", lambda **kw: True)
+    backend.pr["base"]["repo"]["private"] = private
+    backend.pr["head"]["repo"] = {"private": not private}
+    raw = "<!-- agent-worktrees:source worktree=original machine=host head=" + "a" * 40 + " -->"
+    backend.pr["body"] = "before\n\n" + raw
+    assert update(description="after", fallback_marker=MARKER)["ok"]
+    assert backend.pr["body"] == "after\n\n" + (raw if private else MARKER) + "\n"
+
+
 def test_large_body_uses_stdin_instead_of_one_oversized_process_argument(backend: Backend) -> None:
     body = "\u03bb" * 25000
     assert update(description=body)["ok"]

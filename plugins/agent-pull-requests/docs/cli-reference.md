@@ -214,6 +214,32 @@ Reads one GitHub pull request and reports:
 
 ## `create`
 
+For a tracked local source, native `create` uses the Worktrees owner's
+read-only `attribution-prepare` operation before pushing. The PR client
+still publishes through its configured provider. Supply the description
+without a source marker. Public codename mode never falls back to private
+fields. Disabled attribution and unmanaged default-mode checkouts do not
+require that peer.
+
+For closed systems using `pr.source_attribution: true`, the opening body
+must carry a plaintext worktree, machine and opening commit, plus session
+when available. Native private creation requires a matching registered
+destination, positive repository privacy evidence from GitHub or Gitea,
+uniquely tracked source and verified checkout head; `--no-attribution` is not a
+substitute. A reused PR keeps its original marker. If the source cannot be
+verified, reconcile through its owner or use the explicitly bound
+`--worktrees-command` route, including for delegated `--head` creation.
+Never infer the source from branch text or copy raw markers across hosts.
+Native `create --dry-run` checks the same source policy and reports
+`source_attribution_ok` without returning the marker or publishing.
+Push-only (`--no-open`) previews and completed keyed replays skip that check.
+Worktrees-backed Gitea description updates use the verified base repository's
+visibility to preserve a permitted opening marker, not the editor's identity
+or a fork's visibility. A visibility change during the edit requires reconciliation.
+Only a standalone Markdown HTML comment counts. Quoted and fenced examples
+are not ownership evidence. Close open code fences and HTML comments before
+submitting a description so the appended marker remains readable.
+
 ```text
 agent-pull-requests create --repo <owner/repo> --head <branch> [--base <branch>] --title <t> [--body <b>] [--draft] [--claimant-dir <abs-path>] [--json]
 ```

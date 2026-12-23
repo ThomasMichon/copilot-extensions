@@ -96,11 +96,13 @@ def find_local_worktree_record(
     project: str | None = None,
     home: Path | None = None,
     worktrees_home: Path | None = None,
+    require_unique: bool = False,
 ) -> tuple[Path, dict[str, Any]] | None:
-    """Locate the local tracking YAML whose ``worktree_path`` matches ``cwd`` (or an ancestor)."""
+    """Find the nearest tracked root; ownership proofs may require a unique match."""
     target = (cwd or Path.cwd()).resolve()
     target_norm = _norm_path(target)
     best: tuple[int, Path, dict[str, Any]] | None = None
+    tied = False
 
     for wt_dir in _tracking_dirs(project=project, home=home, worktrees_home=worktrees_home):
         try:
@@ -122,7 +124,10 @@ def find_local_worktree_record(
                 score = len(wt_norm)
                 if best is None or score > best[0]:
                     best = (score, path, loaded)
-    if best is None:
+                    tied = False
+                elif score == best[0]:
+                    tied = True
+    if best is None or (require_unique and tied):
         return None
     return best[1], best[2]
 
