@@ -278,7 +278,8 @@ def _prepare_members(
                     # full companion cleanup-identity runs under _retained_scope once nonces exist.
                     live = sessions.verify_worktree_active(member, strict=True)
                     if live.active or not live.probes_ok or not live.mux_probe_ok:
-                        raise ValueError(f"{member.worktree_id}: execution is live or unknown")
+                        from . import cleanup_liveness
+                        raise ValueError(cleanup_liveness.format_verdict_refusal(member, live))
                     if Path(member.worktree_path).exists():
                         if reason := procs.checkout_retirement_blocker(member.worktree_path):
                             raise ValueError(f"{member.worktree_id}: {reason}")
@@ -355,7 +356,8 @@ def _inactive(record: tracking.WorktreeRecord) -> None:
     require_cleanup_identity(record, receiving.default_repo.anchor)
     live = sessions.verify_worktree_active(record, strict=True)
     if live.active or not live.probes_ok or not live.mux_probe_ok:
-        raise ValueError(f"{record.worktree_id}: execution is live or unknown")
+        from . import cleanup_liveness
+        raise ValueError(cleanup_liveness.format_verdict_refusal(record, live))
     if Path(record.worktree_path).exists():
         if reason := procs.checkout_retirement_blocker(record.worktree_path):
             raise ValueError(f"{record.worktree_id}: {reason}")
@@ -559,6 +561,8 @@ def reap_pair(
                     include_conversations=include_conversations, reap=remove_companion,
                 )
                 if not child_result.cleanable or child_result.failures:
+                    if not child_result.reaped and child_result.bucket:
+                        result["bucket"] = child_result.bucket
                     return 1, child_result.warnings or [child_result.reason]
                 return 0, child_result.warnings
 
@@ -573,6 +577,8 @@ def reap_pair(
             if not result["ok"]:
                 result["reason"] = "; ".join(primary_result.warnings) or primary_result.reason
                 result["warnings"] = primary_result.warnings
+                if not primary_result.reaped and primary_result.bucket:
+                    result["bucket"] = primary_result.bucket
     except _REPAIR_ERRORS as exc:
         result["reason"] = str(exc)
     return result

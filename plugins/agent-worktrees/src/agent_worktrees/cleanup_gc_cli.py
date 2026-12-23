@@ -334,6 +334,9 @@ def _revalidate_cleanup_safety(
                     "mux-unknown",
                 )
             fresh_info, active_paths, session_ctx = _fresh_liveness(latest, retired)
+            from . import cleanup_liveness
+            if unknown_reason := cleanup_liveness.unconfirmed_liveness_reason(latest, session_ctx, mux):
+                return RevalidationResult(False, unknown_reason, "liveness-unknown")
             if sessions.mux_session_name(latest.worktree_id) in mux and session_lease.pane_holds_checkout(
                 latest, active_paths, session_ctx.active_sessions,
             ):
@@ -531,6 +534,10 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
             )
             cleanable = disp.cleanable
             skip_reason = _cleanup_per_item_skip_reason(disp)
+            if disp.bucket == "active" and norm in session_ctx.unavailable_paths:
+                from . import cleanup_liveness
+                if unknown_reason := cleanup_liveness.unconfirmed_liveness_reason(rec, session_ctx, sessions._list_mux_sessions()):
+                    skip_reason = unknown_reason
             if skip_reason:
                 # worktree-finality-and-obligations Phase 4: enrich with any
                 # OTHER concurrently-true blocker cleanup_disposition's own

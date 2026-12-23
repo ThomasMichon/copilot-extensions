@@ -106,6 +106,8 @@ def test_degrades_when_reclaim_raises(caplog: pytest.LogCaptureFixture) -> None:
     # narrower than the aggregate `probes_ok` above, which also goes False
     # here purely because of the UNRELATED reclaim failure.
     assert v.mux_probe_ok is True
+    assert v.bound_probe_ok is False
+    assert v.unavailable_observations == ["boom"]
     assert "Could not verify registered Copilot bindings: boom" in caplog.text
 
 
@@ -119,6 +121,8 @@ def test_degrades_when_mux_raises(caplog: pytest.LogCaptureFixture) -> None:
     assert v.source == "lock" and v.bare is True
     assert v.probes_ok is False  # the mux probe raised
     assert v.mux_probe_ok is False  # the mux probe itself is what raised here
+    assert v.bound_probe_ok is True
+    assert v.unavailable_observations == ["mux presence: blocked"]
     assert "Could not verify worktree mux presence: blocked" in caplog.text
 
 

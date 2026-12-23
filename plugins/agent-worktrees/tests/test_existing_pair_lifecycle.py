@@ -28,6 +28,7 @@ from agent_worktrees import reap_cli
 
 _creation_anchor_seed = fixture_source._creation_anchor_seed
 _native_verify_worktree_active = sessions.verify_worktree_active
+_native_scan_sessions_fast = sessions.scan_sessions_fast
 
 
 @pytest.fixture
@@ -630,11 +631,67 @@ def test_finalized_live_harness_vetoes_joint_removal(
         )
     code, report = _joint_cli(parent, capsys)
     assert code == 1 and not report["removed"]
-    expected_reason = "fixture process" if signal == "process" else "execution is live or unknown"
+    if signal == "process":
+        expected_reason = "fixture process"
+    elif signal == "unknown":
+        expected_reason = "bound-session liveness is unconfirmed (not observed active)"
+    else:
+        expected_reason = "active execution observed"
     assert expected_reason in report["reason"], json.dumps(report)
+    if signal == "unknown":
+        assert "became active" not in report["reason"], json.dumps(report)
+        assert f"list --worktree-id {parent.worktree_id} --refresh --json" in report["reason"]
+        assert f"worktree-status-bundle --worktree {parent.worktree_id} --force-refresh --json" in report["reason"]
+        assert f"cleanup --worktree-id {parent.worktree_id} --paired" in report["reason"]
     assert Path(parent.worktree_path).exists() and Path(child.worktree_path).exists()
     assert cache.read_bytes() == before
     assert not paired_cleanup.journal_path(parent).exists()
+
+
+def test_joint_cleanup_unconfirmed_bound_liveness_distinguishes_unknown_from_active(
+    existing: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], tmp_path: Path,
+) -> None:
+    from agent_worktrees import session_liveness
+
+    parent, child = _finalized_pair(existing)
+    sid = "11111111-1111-4111-8111-111111111101"
+    state_dir = tmp_path / "session-state"
+    entry = state_dir / sid
+    entry.mkdir(parents=True)
+    (entry / "inuse.999999.lock").touch()
+    (entry / "workspace.yaml").write_text(
+        json.dumps({"cwd": parent.worktree_path}), encoding="utf-8",
+    )
+    parent.sessions = [tracking.SessionEntry(session_id=sid, started_at="")]
+    parent.mux_live = False
+    parent.bound_live = None
+    tracking.save_record(parent, parent.yaml_path)
+
+    monkeypatch.setattr(sessions, "scan_sessions_fast", _native_scan_sessions_fast)
+    monkeypatch.setattr(sessions, "verify_worktree_active", _native_verify_worktree_active)
+    monkeypatch.setattr(sessions, "_session_state_dir", lambda: state_dir)
+    monkeypatch.setattr(sessions, "_list_mux_sessions", lambda: {})
+    monkeypatch.setattr(sessions, "mux_status_many", lambda ids, **_k: {i: sessions.MuxInfo() for i in ids})
+    monkeypatch.setattr(session_liveness, "lock_pid_state", lambda *_a, **_k: None)
+
+    code, report = _joint_cli(parent, capsys)
+    assert code == 1 and not report["removed"], json.dumps(report)
+    assert report.get("bucket") == "liveness-unknown", json.dumps(report)
+    assert "became active" not in report["reason"], json.dumps(report)
+    assert "bound-session liveness is unconfirmed (not observed active)" in report["reason"]
+    assert "Registered session process observation is unavailable" in report["reason"]
+    assert f"list --worktree-id {parent.worktree_id} --refresh --json" in report["reason"]
+    assert f"worktree-status-bundle --worktree {parent.worktree_id} --force-refresh --json" in report["reason"]
+    assert f"cleanup --worktree-id {parent.worktree_id} --paired" in report["reason"]
+    assert Path(parent.worktree_path).exists() and Path(child.worktree_path).exists()
+    assert not paired_cleanup.journal_path(parent).exists()
+
+    # Once liveness observation succeeds and confirms inactivity, retry removes both.
+    monkeypatch.setattr(session_liveness, "lock_pid_state", lambda *_a, **_k: False)
+    code, report = _joint_cli(parent, capsys)
+    assert code == 0 and report["removed"], json.dumps(report)
+    assert not Path(parent.worktree_path).exists() and not Path(child.worktree_path).exists()
 
 
 def test_joint_cleanup_admits_both_members_and_removes_together(
