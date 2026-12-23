@@ -417,6 +417,44 @@ def test_post_update_recovers_vault_configuration_root_from_applied_journal_and_
     assert _is_run_enabled(fake_reg, "agent-dispatch")
 
 
+def test_reconcile_persists_unavailable_vault_root_and_carries_unledgered_legacy_disable(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "h"
+    _write_selector(home, "new")
+    _make_app_slot(home, "agent-dispatch")
+    _make_app_slot(home, "agent-vault")
+    offline_vault_cfg = tmp_path / "not-yet-mounted-vault-cfg"
+    assert not offline_vault_cfg.exists()
+
+    # Legacy Run\agent-dispatch was manually disabled in Task Manager (no ledger entry).
+    fake_reg = FakeWinreg()
+    legacy_cmd = f'conhost.exe --headless powershell.exe -File "{home}\\.agent-dispatch\\serve-service.ps1"'
+    fake_reg.keys[backends.RUN_KEY] = {"agent-dispatch": (legacy_cmd, FakeWinreg.REG_SZ)}
+    fake_reg.keys[backends.APPROVED_KEY] = {
+        "agent-dispatch": (backends._disabled_approval(), FakeWinreg.REG_BINARY),
+    }
+    backend = backends.WindowsBackend(powershell=FakeTasks(), registry=fake_reg)
+
+    report = logon.reconcile(
+        home,
+        backend=backend,
+        vault_options=("--configuration-root", str(offline_vault_cfg)),
+        enforce_length_limit=False,
+    )
+    assert report["status"] == "ok"
+    assert report["registered"] == ["agent-dispatch", "agent-vault"]
+
+    # 1. Unavailable explicit Vault configuration root is persisted so logon suppresses startup until available.
+    cfg_doc = json.loads((home / ".copilot-extensions" / "apps" / "agent-vault" / "logon-config.json").read_text(encoding="utf-8"))
+    assert cfg_doc["configuration_root"] == str(offline_vault_cfg)
+
+    # 2. Unledgered legacy Task Manager disable carries forward to copilot-extensions-agent-dispatch.
+    assert not _is_run_enabled(fake_reg, "copilot-extensions-agent-dispatch")
+    assert _is_run_enabled(fake_reg, "copilot-extensions-agent-vault")
+    assert regs.read_ledger(home) == {}
+
+
 def test_reconcile_preserves_manual_operator_disable_and_enforces_260_unit_limit(
     tmp_path: Path,
 ) -> None:

@@ -17,7 +17,7 @@ when the selected slot lacks a valid ``.install-complete.json``.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 import json
 import os
@@ -161,8 +161,26 @@ def _dispatch_startup_opted_out(app_root: Path) -> bool:
     return local.get("start_coordinator") is False and local.get("start_supervisor") is False
 
 
+def _has_reparse_component(path: Path) -> bool:
+    for part in (path, *path.parents):
+        try:
+            info = part.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        if stat.S_ISLNK(info.st_mode) or bool(getattr(info, "st_file_attributes", 0) & 0x400):
+            return True
+    return False
+
+
 def _vault_configuration_root(options: Sequence[str]) -> str | None:
-    """Extract a validated absolute ``--configuration-root`` path from restart options."""
+    """Extract a validated absolute ``--configuration-root`` path from restart options.
+
+    Persists the explicit absolute path even if the directory is temporarily
+    unavailable during reconciliation; ``logon.ps1`` suppresses Vault startup
+    until the directory exists and is ordinary.
+    """
     for index, token in enumerate(options):
         candidate: str | None = None
         if token == "--configuration-root" and index + 1 < len(options):
@@ -171,12 +189,14 @@ def _vault_configuration_root(options: Sequence[str]) -> str | None:
             candidate = token.partition("=")[2]
         if candidate is None:
             continue
-        if any(ch in candidate for ch in ("\r", "\n", "\0")):
+        if not candidate or any(ch in candidate for ch in ("\r", "\n", "\0")):
             return None
         path = Path(candidate)
-        if path.is_absolute() and _ordinary_dir(path):
-            return str(path)
-        return None
+        if not path.is_absolute() or ".." in path.parts or _has_reparse_component(path):
+            return None
+        if path.exists() and not path.is_dir():
+            return None
+        return str(path)
     return None
 
 
@@ -414,6 +434,29 @@ def _is_owned_script_command(command: object, expected_cmd: str) -> bool:
     return command.replace("/", "\\").casefold() == expected_cmd.replace("/", "\\").casefold()
 
 
+def _unledgered_legacy_disabled_apps(
+    home: Path,
+    backend: backends.WindowsBackend,
+    held_ledger: dict[str, dict[str, Any]],
+) -> set[str]:
+    """Return managed apps whose legacy HKCU Run entry was disabled outside the migration ledger."""
+    matcher = registrations_mod.Matcher(home, windows=True)
+    manually_disabled: set[str] = set()
+    active_or_held: set[str] = set()
+    for reg in backend._run_values():
+        match = matcher.match(reg.command)
+        if match is None or match.side != registrations_mod.LEGACY:
+            continue
+        for app in match.apps:
+            if app not in _MANAGED_APPS:
+                continue
+            if reg.enabled or reg.key in held_ledger:
+                active_or_held.add(app)
+            else:
+                manually_disabled.add(app)
+    return manually_disabled - active_or_held
+
+
 def _hold_stale_legacy_run_values(
     home: Path,
     backend: backends.WindowsBackend,
@@ -509,6 +552,8 @@ def reconcile(
 
     effective_vault_options = tuple(vault_options) if vault_options else _persisted_vault_options(home)
     vault_config_root = _vault_configuration_root(effective_vault_options)
+    initial_ledger = registrations_mod.read_ledger(home)
+    legacy_operator_disabled = _unledgered_legacy_disabled_apps(home, backend, initial_ledger)
 
     for spec in RESIDENT_SERVICES:
         app_root = apps_root / spec.app
@@ -547,6 +592,12 @@ def reconcile(
             if run_changed:
                 _write_run_value(registry, existing_name, expected_cmd)
                 existing_by_fold[spec.run_name.casefold()] = (existing_name, expected_cmd)
+                if current_val is None and spec.app in legacy_operator_disabled:
+                    # Carry forward an unledgered operator Task Manager disable of the legacy entry.
+                    backend.disable(
+                        backends.Registration(backends.RUN_VALUE, existing_name, expected_cmd, enabled=True),
+                        {},
+                    )
             # Re-enable if a prior rollback held this exact new-footprint entry in the ledger;
             # never override a manual Task Manager disable that has no ledger entry.
             reenabled = False
