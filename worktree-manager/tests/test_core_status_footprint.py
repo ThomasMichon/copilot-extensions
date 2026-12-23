@@ -182,6 +182,44 @@ def test_new_footprint_with_deploy_manifest_only_still_resolves(
 
 
 @pytest.mark.parametrize(
+    ("slot_version", "with_manifest", "expected_installed"),
+    [
+        ("1.51.24-dev1.repair." + "a" * 32, False, True),
+        ("1.51.24-dev1+repair." + "0123456789abcdef" * 2, True, True),
+        ("1.51.24-dev1.repair.short", False, False),
+        ("1.51.24-dev1.repair." + "A" * 32, False, False),
+        ("1.51.25-dev1.repair." + "a" * 32, False, False),
+    ],
+)
+def test_new_footprint_repair_suffixed_slot_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    slot_version: str,
+    with_manifest: bool,
+    expected_installed: bool,
+) -> None:
+    suite = _setup_home(monkeypatch, tmp_path, footprint="new")
+    app = suite / "apps" / "agent-worktrees"
+    _write_slot(
+        app,
+        version=slot_version,
+        with_application_json=True,
+        application_payload={
+            "name": "agent-worktrees",
+            "commands": ["agent-worktrees"],
+            "root_environment": "AGENT_WORKTREES_ROOT",
+            "construction": {"runtime_version": "1.51.24-dev1"},
+        },
+        with_deploy_manifest=with_manifest,
+    )
+
+    st = core_install.core_status(home=tmp_path)
+    assert st.installed is expected_installed
+    assert st.state == ("installed" if expected_installed else "partial")
+    assert st.runtime_dir == str(app)
+
+
+@pytest.mark.parametrize(
     ("case", "expected_state"),
     [
         ("missing-app", "absent"),

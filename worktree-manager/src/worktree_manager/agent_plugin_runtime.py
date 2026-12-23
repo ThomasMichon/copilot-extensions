@@ -521,8 +521,17 @@ def _validated_application_declaration(
         construction = data["construction"]
         if not isinstance(construction, dict):
             return False
-        if "runtime_version" in construction and construction["runtime_version"] != version:
-            return False
+        if "runtime_version" in construction:
+            declared_version = construction["runtime_version"]
+            if (
+                not isinstance(declared_version, str)
+                or re.fullmatch(
+                    re.escape(declared_version) + r"(?:[.+]repair\.[0-9a-f]{32})?",
+                    version,
+                )
+                is None
+            ):
+                return False
     if "commands" in data:
         commands = data["commands"]
         if not isinstance(commands, list) or plugin_id not in commands:
