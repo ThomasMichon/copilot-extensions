@@ -182,6 +182,24 @@ def _resolve_worktree_owner(
     return None
 
 
+def _prefer_active_live(
+    session: dict[str, Any], live: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Never report an active registered live session as ``[ended]`` from a stale bridge row."""
+    if live is None or not _is_active_session(live) or _is_active_session(session):
+        return session
+    merged = {
+        **session,
+        **live,
+        "agent_name": live.get("agent_name") or session.get("agent_name") or "",
+    }
+    live_sid = _peek_session_id(live)
+    bridge_acp = session.get("acp_session_id")
+    if bridge_acp and live_sid and bridge_acp != live_sid:
+        merged["acp_session_id"] = None
+    return merged
+
+
 def _resolve_peek_session(client: Any, target: str) -> tuple[dict[str, Any], dict[str, Any] | None]:
     from .client import BridgeClientError
     from .target_exec import codespace_name
@@ -207,13 +225,13 @@ def _resolve_peek_session(client: Any, target: str) -> tuple[dict[str, Any], dic
         # The bridge can resolve an escrow ID for a live session registered
         # under its native ID. Check for its venue before reading any transcript.
         identity = _peek_identity(bridge)
-        if identity != target:
+        if identity != target and not live:
             live = lookup("get_live_session", identity)
-        if not live or _peek_identity(live) != identity:
+        if not live:
             live = next((s for s in lookup("list_live_sessions") or []
                          if _peek_identity(s) == identity), None)
-        return bridge, live
-    if target and live and target in _peek_ids(live):
+        return _prefer_active_live(bridge, live), live
+    if target and live and (target in _peek_ids(live) or _is_active_session(live)):
         return live, live
 
     owned = ([bridge] if bridge else []) + (lookup("list_sessions") or [])
@@ -224,7 +242,7 @@ def _resolve_peek_session(client: Any, target: str) -> tuple[dict[str, Any], dic
         s for s in sessions if not _is_active_session(s)
     ]
     if target:
-        exact = next((s for s in sessions if target in _peek_ids(s)), None)
+        exact = next((s for s in prioritized if target in _peek_ids(s)), None)
         if exact is None and any(s.get("worktree_id") == target for s in sessions):
             exact = _resolve_worktree_owner(client, target, prioritized)
             if exact is None:
@@ -235,7 +253,8 @@ def _resolve_peek_session(client: Any, target: str) -> tuple[dict[str, Any], dic
             name = target.removeprefix("codespace:")
             exact = next((s for s in prioritized if name and codespace_name(s) == name), None)
         if exact is not None:
-            return exact, live_by_id.get(_peek_identity(exact))
+            matched_live = live_by_id.get(_peek_identity(exact))
+            return _prefer_active_live(exact, matched_live), matched_live
 
         matches: dict[str, dict[str, Any]] = {}
         for s in prioritized:
@@ -243,7 +262,8 @@ def _resolve_peek_session(client: Any, target: str) -> tuple[dict[str, Any], dic
                 matches.setdefault(_peek_identity(s), s)
         if len(matches) == 1:
             identity, session = next(iter(matches.items()))
-            return session, live_by_id.get(identity)
+            matched_live = live_by_id.get(identity)
+            return _prefer_active_live(session, matched_live), matched_live
         if matches:
             print(f"[FAIL] ambiguous session prefix '{target}' (matches {', '.join(sorted(matches))})",
                   file=sys.stderr)
@@ -251,6 +271,44 @@ def _resolve_peek_session(client: Any, target: str) -> tuple[dict[str, Any], dic
     print(f"[FAIL] no session found for '{target}' (pass a session ID, worktree ID, or agent name)",
           file=sys.stderr)
     sys.exit(1)
+
+
+def _overlay_live_stream(
+    client: Any,
+    live: dict[str, Any] | None,
+    snap: dict[str, Any],
+    args: argparse.Namespace,
+) -> dict[str, Any]:
+    """Best-effort merge of live ``driver-core`` represented events over disk peek."""
+    from . import peek_snapshot as ps
+
+    if live is None or not _is_active_session(live):
+        return snap
+    reader = getattr(client, "get_live_result_snapshot", None)
+    if not callable(reader):
+        return snap
+    live_sid = _peek_session_id(live)
+    if not live_sid:
+        return snap
+    recent = int(getattr(args, "recent", ps.DEFAULT_RECENT_MESSAGES))
+    msg_chars = int(getattr(args, "message_chars", ps.DEFAULT_MESSAGE_CHARS))
+    try:
+        live_result = reader(
+            live_sid,
+            max_items=max(20, recent * 4),
+            max_text_chars=12000,
+        )
+    except Exception:
+        return snap
+    if not isinstance(live_result, dict) or not live_result:
+        return snap
+    return ps.merge_live_represented_snapshot(
+        snap,
+        live_result,
+        live_registration=live,
+        recent_messages=recent,
+        message_chars=msg_chars,
+    )
 
 
 def _peek_target(args: argparse.Namespace) -> tuple[dict[str, Any], str, str, str | None, dict[str, Any] | None]:
@@ -261,11 +319,16 @@ def _peek_target(args: argparse.Namespace) -> tuple[dict[str, Any], str, str, st
     from . import peek_snapshot as ps
     from . import target_exec as tx
 
-    session, live = _resolve_peek_session(_core()._get_client(), args.target)
+    client = _core()._get_client()
+    session, live = _resolve_peek_session(client, args.target)
     sid = _peek_session_id(session)
     agent = session.get("agent_name") or ""
     durable = session.get("durable_session_id")
     transcript_id = session.get("acp_session_id") or None
+    if live is not None and _is_active_session(live):
+        live_sid = _peek_session_id(live)
+        if live_sid and (not transcript_id or (not _is_active_session(session) and transcript_id != live_sid)):
+            transcript_id = live_sid
     if not transcript_id:
         if live is not None or session.get("mode") == "cli":
             native = live if live is not None else session
@@ -295,6 +358,7 @@ def _peek_target(args: argparse.Namespace) -> tuple[dict[str, Any], str, str, st
     except tx.TargetExecError as exc:
         print(f"[FAIL] peek transport error: {exc}", file=sys.stderr)
         sys.exit(1)
+    snap = _overlay_live_stream(client, live, snap, args)
     return session, sid, agent, transcript_id, snap
 
 
