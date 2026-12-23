@@ -43,11 +43,13 @@ class LegacyUpdateArtifact:
         return {**asdict(self), "blocks_adoption": self.blocks_adoption}
 
 
-def inventory_legacy_updates(*, home: Path | None = None) -> list[LegacyUpdateArtifact]:
+def inventory_legacy_updates(
+    *, home: Path | None = None, external_handoff: bool = False,
+) -> list[LegacyUpdateArtifact]:
     """Observe both sweep paths without loading units or resolving packages.
 
-    Loaded units have unknown cached definitions/activity. Windows remains
-    unqualified until its native scheduler-observation prerequisite is met.
+    Only external handoff can use an independently verified loaded self-sweep.
+    Windows remains unqualified for this scheduler observation.
     """
     artifacts: list[LegacyUpdateArtifact] = []
     for kind, tasks in (("fleet", fleet_update_tasks), ("self", self_update_tasks)):
@@ -59,9 +61,23 @@ def inventory_legacy_updates(*, home: Path | None = None) -> list[LegacyUpdateAr
                     "legacy scheduler inventory is not qualified on this platform"
                 )
             identity += ".timer"
-            lock_pid = live_tier_lock_owner(kind, "sweep", home)
+            lock_pid = lock_pid or live_tier_lock_owner(kind, "sweep", home)
             observed = read_linux_scheduler_presence(kind, "sweep", home=home)
             present = observed.definition_present or observed.loaded or observed.activation_present
+            if (
+                kind == "self" and external_handoff
+                and (observed.loaded or observed.definition_present)
+            ):
+                from .linux_sweep_handoff import retained_self_sweep_body
+
+                body = retained_self_sweep_body(observed, home if home is not None else Path.home())
+                lock_pid = live_tier_lock_owner(kind, "sweep", home)
+                artifacts.append(LegacyUpdateArtifact(
+                    kind, identity, True, None, lock_pid is not None, None, False,
+                    "guarded self-sweep remains registered; no artifacts were changed",
+                    lock_pid, arguments=body,
+                ))
+                continue
             if observed.loaded or (observed.activation_present and not observed.definition_present):
                 observed.verify_files()
                 artifacts.append(LegacyUpdateArtifact(

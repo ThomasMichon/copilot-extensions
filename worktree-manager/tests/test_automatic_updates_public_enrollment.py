@@ -68,7 +68,7 @@ def test_enrollment_capability_tracks_executing_platform(
 def test_unqualified_platform_refuses_before_private_adapter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], action: str,
 ) -> None:
-    monkeypatch.setattr(cli, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(cli, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(private, "main", forbidden)
     assert manager.main(arguments(action, tmp_path) + ["--apply"]) == 1
     reply = json.loads(capsys.readouterr().out)

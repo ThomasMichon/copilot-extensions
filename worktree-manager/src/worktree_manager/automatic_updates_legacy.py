@@ -17,7 +17,7 @@ from .automatic_updates_absence import (
     path_present,
     read_linux_absence,
 )
-from .automatic_updates_policy import PolicyError
+from .automatic_updates_policy import POLICY_NAME, PolicyError
 
 _MACHINES_CAPABILITIES = {
     "self-sweep-automatic-ownership/v1",
@@ -79,24 +79,55 @@ def require_engine_admission(project: str) -> None:
         )
 
 
-def installed_inventory() -> dict[str, Any] | None:
+def installed_inventory(*, external_root: Path | None = None) -> dict[str, Any] | None:
     """Use Agent Machines' public read-only seam when it is installed."""
     from . import agent_plugin_runtime
     from .automatic_updates_process import update_environment
     from .self_install import default_root
 
-    base = agent_plugin_runtime.resolve_installed_plugin_command("agent-machines")
-    if base is None:
-        root = agent_plugin_runtime.legacy_plugin_root("agent-machines")
-        if any(path_present(root / name) for name in ("current-version", "deploy-manifest.json")):
-            raise PolicyError("Agent Machines installation exists but its inventory runtime is unavailable")
-        return None
-    completed = subprocess.run(
-        [*base, "fleet-update", "inventory", "--json"],
-        capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=90, check=False,
-        env=update_environment(default_root()), **no_window_kwargs(),
+    environment = update_environment(external_root or default_root())
+    if external_root is not None:
+        for key in (
+            "AGENT_MACHINES_HOME", "AGENT_MACHINES_ROOT", "AGENT_RT_FOLLOW",
+            "BASH_ENV", "ENV", "PYTHONHOME", "PYTHONPATH",
+        ):
+            environment.pop(key, None)
+    base = (
+        agent_plugin_runtime.resolve_installed_plugin_command(
+            "agent-machines", environment=environment, allow_shared_application=True,
+        ) if external_root is not None else
+        agent_plugin_runtime.resolve_installed_plugin_command("agent-machines")
     )
-    if completed.returncode != 0:
+    if base is None:
+        roots = [agent_plugin_runtime.legacy_plugin_root("agent-machines")]
+        if external_root is not None and external_root.name == "worktree-manager":
+            roots.append(external_root.with_name("agent-machines"))
+        if any(
+            path_present(root / name)
+            for root in roots for name in ("current-version", "deploy-manifest.json")
+        ):
+            raise PolicyError("Agent Machines installation exists but its inventory runtime is unavailable")
+        if external_root is not None and path_present(Path.home() / ".local" / "bin" / "agent-machines"):
+            raise PolicyError("scheduled Agent Machines launcher is present but its inventory runtime is unavailable")
+        return None
+    if external_root is not None:
+        from .automatic_updates_scheduled_peer import scheduled_inventory_command
+
+        base = scheduled_inventory_command(Path.home(), base)
+        environment.update({
+            "AGENT_MACHINES_NO_SELFPROVISION": "1",
+            "COPILOT_EXTENSIONS_BOOT_TRACE_LOG_PATH": os.devnull,
+            "PYTHONDONTWRITEBYTECODE": "1",
+        })
+    flags = ["--external-handoff"] if external_root is not None else []
+    completed = subprocess.run(
+        [*base, "fleet-update", "inventory", "--json", *flags],
+        capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=90, check=False,
+        env=environment, **no_window_kwargs(),
+    )
+    if completed.returncode != 0 and not (
+        external_root is not None and completed.stdout.strip()
+    ):
         raise PolicyError(
             "installed Agent Machines cannot provide legacy update inventory; "
             "update it through the canonical installer before enrollment: "
@@ -127,8 +158,15 @@ def installed_inventory() -> dict[str, Any] | None:
             "installed Agent Machines lacks guarded self-sweep, runtime repair or fleet "
             "registration support; update it through the canonical installer before enrollment"
         )
+    if external_root is not None:
+        ownership = result.get("ownership")
+        if (
+            result.get("purpose") != "external-handoff" or not isinstance(ownership, dict)
+            or ownership.get("path") != str(external_root / POLICY_NAME)
+        ):
+            raise PolicyError("Agent Machines did not verify external handoff at the declaration root")
     if (
-        result["ok"] is not True or result["adoption_ready"] is not True
+        completed.returncode != 0 or result["ok"] is not True or result["adoption_ready"] is not True
         or any(
             item.get("blocks_adoption") is not False
             or item.get("inspection_complete") is not True
@@ -154,8 +192,11 @@ def legacy_triggers() -> list[str]:
     return read_linux_absence(Path.home(), config)
 
 
-def require_legacy_retired() -> None:
-    if installed_inventory() is not None:
+def require_legacy_retired(*, external_root: Path | None = None) -> None:
+    inventory = installed_inventory() if external_root is None else installed_inventory(
+        external_root=external_root,
+    )
+    if inventory is not None:
         return
     # An orphaned old manual run needs its owning inventory implementation.
     legacy_state = Path.home() / ".agent-machines"  # marketplace-isolation: allow legacy-compatibility
