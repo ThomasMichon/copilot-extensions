@@ -786,11 +786,10 @@ def iter_events_lines(
                             body_oversized = True
 
                         try:
-                            if not first_unclassified:
-                                yield from pending
-                                yield from iter_bounded_lines(
-                                    text, on_oversized=_mark_head_body_oversized
-                                )
+                            yield from pending
+                            yield from iter_bounded_lines(
+                                text, on_oversized=_mark_head_body_oversized
+                            )
                         finally:
                             status = JournalChainStatus(
                                 segments=(HEAD_SEGMENT,),

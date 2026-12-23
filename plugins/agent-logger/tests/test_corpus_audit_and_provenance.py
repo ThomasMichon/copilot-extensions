@@ -1109,8 +1109,13 @@ def test_bounded_tar_limits_with_sidecars_single_pass_audit_and_oversized_checkp
     assert sink_cap and sink_cap[0].prefix_oversized is True
     assert sink_cap[0].prefix_unclassified is True
     assert sink_cap[0].complete is None
-    # Unclassified head & seg2 emit ZERO fragments/checkpoints; only clean seg1 replays!
-    assert [json.loads(ln)["type"] for ln in cap_lines if ln.strip()] == ["session.start"]
+    # Oversized checkpoints are drained in chunks, normal checkpoints are still skipped,
+    # and all valid body events across seg1, seg2, and head still replay cleanly!
+    assert [json.loads(ln)["type"] for ln in cap_lines if ln.strip()] == [
+        "session.start",
+        "user.message",
+        "assistant.turn_start",
+    ]
 
     # 3. Single-pass, zero-temp-disk corpus_audit: 1 ZIP CD scan, 1 bounded TAR open, 0 mkdtemp!
     corpus_sp = tmp_path / "corpus_sp"
@@ -1925,3 +1930,57 @@ def test_round14_missing_head_adjacent_ue_ws_day_bounded_body_warm_policy_and_au
     assert ("unverified_live_dir", "sess-noisy-headless") in by_mc
     assert ("broken_journal_chain", "sess-noisy-headless") not in by_mc
     assert mc_audit["sources"][0]["broken_journal_chains"] == 0
+
+    # 9. Matching headless ZIP + TAR.GZ pair does NOT drop unrelated sessions in daily analytics,
+    #    and oversized first line in canonical TAR still replays later valid usage records!
+    hl_corpus = tmp_path / "hl_corpus"
+    hl_arc = hl_corpus / "host-hl" / "archived"
+    hl_arc.mkdir(parents=True)
+    with zipfile.ZipFile(hl_arc / "sess-hl.zip", "w") as zf:
+        zf.writestr("workspace.yaml", b"id: sess-hl\n")
+    with tarfile.open(hl_arc / "sess-hl.tar.gz", "w:gz") as tf:
+        mi = tarfile.TarInfo(name="workspace.yaml")
+        mi.size = len(b"id: sess-hl\n")
+        tf.addfile(mi, io.BytesIO(b"id: sess-hl\n"))
+    (hl_arc / "sess-hl.usage-evidence.json").write_text(
+        json.dumps({
+            "records": [{
+                "source": "session-store",
+                "values": {
+                    "model": "model-alpha",
+                    "input_tokens": 50,
+                    "output_tokens": 25,
+                    "created_at": "2026-12-15T10:00:05Z",
+                },
+            }]
+        }),
+        encoding="utf-8",
+    )
+    hl_res = compile_daily_analytics(
+        out_dir=tmp_path / "hl_out", corpus_root=hl_corpus, machine="host-hl"
+    )
+    assert hl_res["errors"] == []
+    assert hl_res["sessions_included"] == 1
+    assert hl_res["totals"]["total_tokens"] == 75
+
+    # Oversized first line in canonical TAR stream drains cleanly & keeps later usage record!
+    ov_tar = hl_arc / "sess-ov-first.tar.gz"
+    ov_body = (
+        ("{" + ("Q" * 900) + "}\n")
+        + json.dumps({"type": "user.message", "checkpoint": True, "data": {"content": "skip"}})
+        + "\n"
+        + "\n".join(json.dumps(e) for e in _sample_events("sess-ov-first")[2:])
+        + "\n"
+    ).encode()
+    with tarfile.open(ov_tar, "w:gz") as tf:
+        mi = tarfile.TarInfo(name="events.jsonl")
+        mi.size = len(ov_body)
+        tf.addfile(mi, io.BytesIO(ov_body))
+    (hl_arc / "sess-ov-first.workspace.yaml").write_text("id: sess-ov-first\n")
+    (hl_arc / "sess-ov-first.origin.json").write_text('{"machine": "host-hl"}')
+    monkeypatch.setattr("agent_logger.journal_chain._MAX_PREFIX_LINE_CHARS", 128)
+    monkeypatch.setattr("agent_logger.journal_chain._MAX_REPLAY_PREFIX_LINE_CHARS", 600)
+    doc_ovf = analyze_session(ov_tar)
+    assert doc_ovf["limits"]["complete"] is False
+    assert doc_ovf["turns"]["user_messages"] == 0
+    assert doc_ovf["usage"]["totals"]["total_tokens"] == 4500

@@ -588,8 +588,6 @@ def select_archive_refs_wrapper_aware(
                 if wrap
                 else raw_digests
             )
-            if sessions.EVENTS_MEMBER not in logical:
-                raise ValueError(f"session archive lacks {sessions.EVENTS_MEMBER}: {ref.path}")
             if not wrap and canonical_choice is None:
                 canonical_choice = ref
             if expected is None:

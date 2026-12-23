@@ -387,6 +387,19 @@ def _finish_line_for_replay(
     return chunk, len(chunk) > max_replay_chars
 
 
+def _drain_line_remainder(stream: _TextLines | Iterator[str], chunk: str) -> None:
+    """Discard the rest of an oversized line in bounded chunks without unbounded memory."""
+    if chunk.endswith("\n"):
+        return
+    readline = getattr(stream, "readline", None)
+    if not callable(readline):
+        return
+    while True:
+        piece = readline(1024 * 1024)
+        if not isinstance(piece, str) or not piece or piece.endswith("\n"):
+            return
+
+
 def _read_prefix_status(
     lines: Iterable[str],
     *,
@@ -404,9 +417,10 @@ def _read_prefix_status(
     and stop immediately on an oversized line, reporting ``oversized=True`` and
     ``unclassified=True``.
     During history replay (``full_checkpoint_filter=True``), oversized lines
-    are read up to the explicit ``max_replay_line_chars`` bound, preserving
-    ``oversized=True`` while marking ``unclassified=True`` only when the replay
-    limit itself prevents classifying the prefix.
+    are read up to ``max_replay_line_chars``; if a prefix line exceeds that cap,
+    only that oversized line is drained in bounded chunks, ``unclassified=True``
+    is preserved, contiguous ``checkpoint: true`` records continue to be
+    filtered, and replay resumes cleanly at the next non-checkpoint event.
     """
     eff_line_chars = _MAX_PREFIX_LINE_CHARS if max_line_chars is None else max_line_chars
     eff_replay_chars = (
@@ -423,10 +437,12 @@ def _read_prefix_status(
     first_raw = ""
     first = ""
     saw_oversized = False
+    unclassified = False
+    oversized_first = False
     while True:
         line, oversized = _next_bounded_line(stream, eff_line_chars)
         if line is None:
-            return None, None, False, 0, saw_oversized, False, []
+            return None, None, False, 0, saw_oversized, unclassified, []
         count += 1
         if oversized:
             saw_oversized = True
@@ -436,57 +452,66 @@ def _read_prefix_status(
                 stream, line, eff_replay_chars
             )
             if replay_exceeded:
-                return None, None, False, 0, True, True, []
+                _drain_line_remainder(stream, line)
+                unclassified = True
+                oversized_first = True
+                break
         stripped = line.strip().strip("\0")
         if stripped:
             first_raw = line
             first = stripped
             break
-    pending_first = [first_raw] if capture_pending else []
-    link = _json_object(first)
-    if (
-        link is None
-        or link.get("type") != "session.journal_link"
-        or link.get("checkpoint") is True
-    ):
-        return None, None, False, 0, saw_oversized, False, pending_first
-    data = link.get("data")
-    raw_prev = data.get("previousFile") if isinstance(data, dict) else None
-    valid_prev: str | None
-    invalid_prev: str | None
-    if isinstance(raw_prev, str) and segment_number(raw_prev) is not None:
-        valid_prev = raw_prev
-        invalid_prev = None
-        if stop_on_valid_link:
-            return valid_prev, None, True, count, saw_oversized, False, []
-    else:
-        # Fixed content-free diagnostic: never copy raw/arbitrary previousFile values,
-        # and still skip the malformed link plus its contiguous checkpoint copies.
-        valid_prev = None
-        invalid_prev = "invalid-journal-link"
+
+    valid_prev: str | None = None
+    invalid_prev: str | None = None
+    declared = False
+    if not oversized_first:
+        pending_first = [first_raw] if capture_pending else []
+        link = _json_object(first)
+        if (
+            link is None
+            or link.get("type") != "session.journal_link"
+            or link.get("checkpoint") is True
+        ):
+            return None, None, False, 0, saw_oversized, unclassified, pending_first
+        declared = True
+        data = link.get("data")
+        raw_prev = data.get("previousFile") if isinstance(data, dict) else None
+        if isinstance(raw_prev, str) and segment_number(raw_prev) is not None:
+            valid_prev = raw_prev
+            if stop_on_valid_link:
+                return valid_prev, None, True, count, saw_oversized, unclassified, []
+        else:
+            # Fixed content-free diagnostic: never copy raw/arbitrary previousFile values,
+            # and still skip the malformed link plus its contiguous checkpoint copies.
+            invalid_prev = "invalid-journal-link"
+
     skip = count
     while True:
         line, oversized = _next_bounded_line(stream, eff_line_chars)
         if line is None:
-            return valid_prev, invalid_prev, True, skip, saw_oversized, False, []
+            return valid_prev, invalid_prev, declared, skip, saw_oversized, unclassified, []
         if oversized:
             saw_oversized = True
             if not full_checkpoint_filter:
-                return valid_prev, invalid_prev, True, skip, True, True, []
+                return valid_prev, invalid_prev, declared, skip, True, True, []
             line, replay_exceeded = _finish_line_for_replay(
                 stream, line, eff_replay_chars
             )
             if replay_exceeded:
-                return valid_prev, invalid_prev, True, skip, True, True, []
+                _drain_line_remainder(stream, line)
+                unclassified = True
+                skip += 1
+                continue
         event = _json_object(line.strip())
         if event is None or event.get("checkpoint") is not True:
             return (
                 valid_prev,
                 invalid_prev,
-                True,
+                declared,
                 skip,
                 saw_oversized,
-                False,
+                unclassified,
                 ([line] if capture_pending else []),
             )
         skip += 1
@@ -778,10 +803,7 @@ def iter_history_lines_with_status(
             body_oversized = True
 
         try:
-            for name, skip, seg_unclassified in reversed(plan):
-                if seg_unclassified:
-                    replayed.append(name)
-                    continue
+            for name, skip, _seg_unclassified in reversed(plan):
                 with open_segment(name) as lines:
                     if lines is None:
                         if missing is None:
@@ -794,13 +816,12 @@ def iter_history_lines_with_status(
                         on_oversized=_mark_body_oversized,
                         skip_lines=skip,
                     )
-            if not head_unclassified:
-                yield from pending
-                yield from iter_bounded_lines(
-                    head_lines,
-                    max_line_chars=max_replay_line_chars,
-                    on_oversized=_mark_body_oversized,
-                )
+            yield from pending
+            yield from iter_bounded_lines(
+                head_lines,
+                max_line_chars=max_replay_line_chars,
+                on_oversized=_mark_body_oversized,
+            )
         finally:
             status_sink.append(
                 JournalChainStatus(
