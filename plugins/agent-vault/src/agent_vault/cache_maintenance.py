@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 from . import config, service_cache
 from .cache import cache_enabled
+from .cache_write import CacheWriteReport, CacheWriteStage
 from .credential_fields import canonical_field
 from .service_cache_store import ServiceCacheStore
 
@@ -24,10 +25,11 @@ def describe() -> dict[str, object]:
         "operations": ["populate", "verify"],
         "owner": "selected-service",
         "returns_credentials": False,
+        "write_diagnostics": "stage-v1",
     }
 
 
-def _failure(code: str) -> dict[str, Any]:
+def _failure(code: str, stage: CacheWriteStage | None = None) -> dict[str, Any]:
     messages = {
         "invalid_request": "invalid protected-cache maintenance request",
         "cache_unavailable": "selected service protected cache is unavailable",
@@ -40,6 +42,7 @@ def _failure(code: str) -> dict[str, Any]:
         "code": code,
         "error": messages[code],
         **({"needs_unlock": True} if code == "needs_unlock" else {}),
+        **({"write_stage": stage.value} if stage is not None else {}),
     }
 
 
@@ -80,24 +83,36 @@ def handle(
         value: str | None = None
         generation = 0
         if operation == "populate":
-            prior = getattr(vault._request_ctx, "require_existing_unlock", False)
-            vault._request_ctx.require_existing_unlock = True
+            context = vault._request_ctx
+            report = CacheWriteReport()
+            prior_unlock = getattr(context, "require_existing_unlock", False)
+            prior_report = getattr(context, "cache_write_report", None)
+            context.require_existing_unlock = True
+            context.cache_write_report = report
             try:
                 value, generation = vault.get_with_generation(
                     kpdb, entry, field, selected.group, refresh=True,
                 )
             finally:
-                vault._request_ctx.require_existing_unlock = prior
+                context.require_existing_unlock = prior_unlock
+                context.cache_write_report = prior_report
             if value is None:
                 return _failure("entry_missing" if vault.cli.has_password(kpdb) else "needs_unlock")
+            if report.stage is not None:
+                return _failure("cache_write_failed", report.stage)
         service_cache.require_binding(vault, service_cache.binding_for(
             kpdb, selected.group, config.normalize_entry(entry, selected.group), field,
         ))
-        record = selected.record(entry, field, max_age_seconds=max_age)
+        try:
+            record = selected.record(entry, field, max_age_seconds=max_age)
+        except (OSError, RuntimeError, ValueError, ImportError):
+            return _failure(
+                "cache_unavailable", CacheWriteStage.READBACK if operation == "populate" else None,
+            )
         if operation == "populate" and (
             record is None or record["value"] != value or record["generation"] != generation
         ):
-            return _failure("cache_write_failed")
+            return _failure("cache_write_failed", CacheWriteStage.READBACK)
     except (OSError, RuntimeError, ValueError, ImportError):
         return _failure("cache_unavailable")
     return {

@@ -7,6 +7,7 @@ import subprocess
 import sys
 from typing import Any
 
+from .cache_write import CacheWriteStage
 from .command_transport import CommandRoute
 
 CONTRACT = "agent-vault.cache-maintenance"
@@ -44,6 +45,24 @@ def _result(response: object) -> bool:
     )
 
 
+def _write_failure(response: object) -> str | None:
+    if not isinstance(response, dict) or response.get("ok") is not False:
+        return None
+    code = response.get("code")
+    stage = response.get("write_stage")
+    if code == "cache_unavailable" and stage == CacheWriteStage.READBACK.value:
+        return "selected service protected cache is unavailable (cache_unavailable); write_stage=readback"
+    if code != "cache_write_failed":
+        return None
+    message = "selected service could not verify its protected cache write (cache_write_failed)"
+    if isinstance(stage, str):
+        try:
+            return f"{message}; write_stage={CacheWriteStage(stage).value}"
+        except ValueError:
+            pass
+    return message
+
+
 def command(args: Any, entries: list[tuple[str, str]], operation: str) -> int:
     from . import cli, config
 
@@ -76,10 +95,11 @@ def command(args: Any, entries: list[tuple[str, str]], operation: str) -> int:
                 "entry": entry, "field": field,
             }, timeout=15.0, strict_endpoint=True, require_endpoint=True, _context=context, _route=route)
             if not _result(response):
+                diagnostic = _write_failure(response) if operation == "populate" else None
                 if isinstance(response, dict) and response.get("needs_unlock") is True:
                     message = "selected service requires an existing operator unlock"
                 else:
-                    message = "selected service cache maintenance was not confirmed"
+                    message = diagnostic or "selected service cache maintenance was not confirmed"
                 return _failure(f"{message}; verified {present}/{len(entries)} protected records")
             assert response is not None
             if response["present"]:
