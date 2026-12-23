@@ -554,10 +554,10 @@ def resolve_installed_plugin_slot(
                 version = marker.read_text(encoding="utf-8").strip()
                 if not re.fullmatch(r"[0-9][A-Za-z0-9._+-]*", version):
                     return None
-                slot = app / "versions" / version
-                complete = slot / ".install-complete.json"
+                app_slot = app / "versions" / version
+                complete = app_slot / ".install-complete.json"
                 check_ordinary_path(complete, root=app)
-                return slot if complete.is_file() and _slot_python(slot) is not None else None
+                return app_slot if complete.is_file() and _slot_python(app_slot) is not None else None
         except (OSError, ValueError):
             return None
     if _validated_legacy_root(legacy_root, plugin_id) is not None:
