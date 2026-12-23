@@ -133,6 +133,8 @@ def test_legacy_alias_publication_ignores_only_its_matching_generated_card(adopt
     }
     canonical.write_text(json.dumps(generated), encoding="utf-8")
     recovery.verify_adoption(adoption.path, adoption.root)
+    canonical.write_text("{", encoding="utf-8")
+    recovery.verify_adoption(adoption.path, adoption.root)
     generated["provider_root"] = str(adoption.root.parent / "stale")
     generated["resident_picker"]["session"]["root"] = generated["provider_root"]
     canonical.write_text(json.dumps(generated), encoding="utf-8")

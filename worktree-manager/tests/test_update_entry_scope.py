@@ -41,7 +41,10 @@ def admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Admission:
     return api, home, commands, repo / "worktree-manager"
 
 
-@pytest.mark.parametrize("problem", ["stat-error", "read-error", "indirect"])
+@pytest.mark.parametrize("problem", [
+    "stat-error", "read-error", "indirect",
+    pytest.param("fifo", marks=pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="POSIX FIFO")),
+])
 def test_unreadable_historical_declaration_does_not_veto_current_renderer(
     admission: _Admission, monkeypatch: pytest.MonkeyPatch, problem: str,
 ) -> None:
@@ -50,7 +53,10 @@ def test_unreadable_historical_declaration_does_not_veto_current_renderer(
     slot = root / "versions" / "1.0.0"
     slot.mkdir(parents=True)
     declaration = slot / "application.json"
-    declaration.write_text("{}", encoding="utf-8")
+    if problem == "fifo":
+        getattr(os, "mkfifo")(declaration)
+    else:
+        declaration.write_text("{}", encoding="utf-8")
     read = Path.read_bytes
     lstat = Path.lstat
     link = api["_historical_application_renderer"].__globals__["_is_link_or_reparse_point"]
@@ -196,6 +202,11 @@ def test_bootstrap_accepts_its_generated_card_alongside_the_matching_alias(
     }
     card.write_text(json.dumps(generated), encoding="utf-8")
     assert api["validate_manager_ownership"](root, payload)[commands / primary] is None
+    card.write_text("{", encoding="utf-8")
+    assert api["validate_manager_ownership"](root, payload)[commands / primary] is None
+    card.write_text(json.dumps({**generated, "provider": "alternate"}), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="another control-plane provider|unambiguous Manager provider"):
+        api["validate_manager_ownership"](root, payload)
     generated["provider_root"] = str(home / "other-root")
     card.write_text(json.dumps(generated), encoding="utf-8")
     with pytest.raises(RuntimeError, match="Duplicate Manager registration|unambiguous Manager provider"):

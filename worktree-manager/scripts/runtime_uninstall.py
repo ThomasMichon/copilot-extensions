@@ -454,21 +454,21 @@ def _integration(root: Path, record: dict[str, Any]) -> tuple[dict[Path, Any], A
     shareable = _shared_frontdoor_names(root / "versions" / record["generation"])
     if set(record["frontdoors"]) - shareable:
         raise ValueError("Inventory names an unknown frontdoor")
-    proof, states = _frontdoor_proof(root, record, publication)
-    owned = {}
-    if local_bin.exists():
-        for name in sorted(shareable | set(LEGACY_FRONTDOORS)):
-            path = local_bin / name
-            state = publication.state_path(path)
-            if state is None:
-                continue
-            if proof is None:
-                raise ValueError("Missing Manager frontdoor publication proof; republish before removal")
-            if state != states.get(name) or state.digest != record["frontdoors"].get(name):
-                raise ValueError(f"Changed or foreign Manager frontdoor preserved: {path}")
-            owned[path] = state
-    if owned and (registration := _owned_provider_registration(home, expected, publication)):
-        owned[registration[0]] = registration[1]
+    owned = {
+        path: state for name in sorted(shareable | set(LEGACY_FRONTDOORS))
+        if (state := publication.state_path(path := local_bin / name)) is not None
+    }
+    try:
+        proof, states = _frontdoor_proof(root, record, publication)
+    except (OSError, ValueError, RuntimeError, TypeError):
+        if owned:
+            raise
+        proof, states = None, {}
+    for path, state in owned.items():
+        if proof is None:
+            raise ValueError("Missing Manager frontdoor publication proof; republish before removal")
+        if state != states.get(path.name) or state.digest != record["frontdoors"].get(path.name):
+            raise ValueError(f"Changed or foreign Manager frontdoor preserved: {path}")
     return owned, proof
 
 
@@ -558,6 +558,7 @@ def _plan(root: Path, *, daemon_held: bool = False) -> dict[str, Any]:
         with _daemon_custody(root, create=False):
             _quiescent(root)
     return {"versions": versions, "selectors": selectors, "integrations": list(integrations),
+            "provider": records[selected["current-version"]]["provider"],
             "frontdoor_proof": frontdoor_proof,
             "inventories": records,
             "control_states": {
@@ -599,10 +600,28 @@ def _remove(root: Path, plan: dict[str, Any], removed: list[str]) -> None:
     with _daemon_custody(root, create=True):
         if _plan(root, daemon_held=True) != plan:
             raise ValueError("Manager selection or artifacts changed before broker removal")
+        home = Path(os.environ.get("USERPROFILE") or Path.home())
+        registration = _owned_provider_registration(home, plan["provider"], publication)
         _remove_broker(root, removed)
         with leases.batch_removal_custody(root, plan["versions"]):
             with publication.target_leases(root, plan["integrations"]):
                 _remove_locked(root, plan, removed, publication)
+            if registration is not None:
+                _remove_provider_registration(root, registration, removed, publication)
+
+
+def _remove_provider_registration(
+    root: Path, registration: tuple[Path, Any], removed: list[str], publication: ModuleType,
+) -> None:
+    path, expected = registration
+    try:
+        with publication.target_leases(root, [path]):
+            if publication.state_path(path, max_bytes=FRONTDOOR_LIMIT) != expected:
+                raise ValueError("provider card identity changed")
+            path.unlink()
+            removed.append(str(path))
+    except (OSError, RuntimeError, ValueError) as error:
+        logging.getLogger(__name__).warning("Manager removed; could not clean up provider registration: %s", error)
 
 
 def _remove_locked(

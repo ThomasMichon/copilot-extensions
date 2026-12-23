@@ -280,6 +280,8 @@ def _historical_application_renderer(root: Path, slot: Path) -> bytes | None:
     declaration = slot / "application.json"
     try:
         _ordinary_within(declaration, root)
+        if not stat.S_ISREG(declaration.lstat().st_mode):
+            return None
         record = json.loads(declaration.read_bytes())
     except (OSError, ValueError, RuntimeError):
         return None
@@ -395,8 +397,9 @@ def validate_manager_ownership(
             _ordinary(metadata)
             project = tomllib.loads(metadata.read_text(encoding="utf-8")).get("project", {})
             name = project.get("name", "")
-            application = is_application_slot(slot) or os.path.lexists(slot / "application.json")
-            if not isinstance(name, str) or re.sub(r"[-_.]+", "-", name).lower() != (
+            package = re.sub(r"[-_.]+", "-", name).lower() if isinstance(name, str) else ""
+            application = is_application_slot(slot) or package == "uv-application-copilot-extensions-worktree-manager"
+            if package != (
                 "uv-application-copilot-extensions-worktree-manager"
                 if application else "copilot-extensions-worktree-manager"
             ):
@@ -427,8 +430,11 @@ def validate_manager_ownership(
     generated = registered_cards.get(canonical_manager_card)
     generated_root = generated.get("provider_root") if isinstance(generated, dict) else None
     if (
-        not application and isinstance(generated_root, str) and Path(generated_root).is_absolute()
-        and _generated_manager_card_binds(generated, Path(generated_root), manager_command)
+        not application and canonical_manager_card in registered_cards
+        and (generated is None or (
+            isinstance(generated_root, str) and Path(generated_root).is_absolute()
+            and _generated_manager_card_binds(generated, Path(generated_root), manager_command)
+        ))
     ):
         aliases = [
             path for path, document in registered_cards.items()
@@ -449,7 +455,7 @@ def validate_manager_ownership(
         if not isinstance(document, dict):
             raise RuntimeError("Control-plane provider registration is not an object")
         if provider != "worktree-manager":
-            if not selected:
+            if not selected or path == canonical_manager_card:
                 raise RuntimeError("Update bootstrap cannot replace another control-plane provider")
             continue
         if manager_seen and not application:

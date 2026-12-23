@@ -174,6 +174,20 @@ def test_selected_other_provider_is_not_manager_adoption(
     assert recovery.recover() == {"status": "not-adopted"}
 
 
+def test_legacy_registration_ignores_invalid_canonical_card_but_not_an_alternate(
+    adopted: SimpleNamespace,
+) -> None:
+    alias = adopted.manifest.with_name("registered-manager.json")
+    alias.write_bytes(adopted.manifest.read_bytes())
+    adopted.manifest.write_text("{", encoding="utf-8")
+    selected = recovery.adopted_manager()
+    assert selected is not None and selected.registrations == (alias.name,)
+    adopted.manifest.write_text('{"provider":"alternate","schema_version":1,"command":["other"],'
+                                '"minimum_version":"0.1.0"}', encoding="utf-8")
+    with pytest.raises(recovery.RecoveryRefused, match="Multiple control-plane providers"):
+        selected.verify()
+
+
 def _controller_integration(
     adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[ModuleType, list[tuple[list[str], dict[str, str]]]]:

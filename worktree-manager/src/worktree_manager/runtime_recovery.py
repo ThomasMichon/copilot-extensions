@@ -18,7 +18,7 @@ def _effective_registrations(
     for path in sorted(registry.glob("*.json")):
         canonical = path == canonical_manager_card
         if canonical or advisory == "application":
-            ignore_unknown_card = canonical and advisory != "legacy-alias"
+            ignore_unknown_card = canonical
             try:
                 if (
                     not stat.S_ISREG(path.lstat().st_mode)
@@ -29,6 +29,8 @@ def _effective_registrations(
                 else:
                     document = json.loads(path.read_bytes())
                     provider = document.get("provider") if isinstance(document, dict) else None
+                    if canonical and (not isinstance(provider, str) or not provider.strip()):
+                        continue
                     if advisory == "legacy-alias":
                         resident = document.get("resident_picker") if isinstance(document, dict) else None
                         session = resident.get("session") if isinstance(resident, dict) else None
@@ -46,9 +48,7 @@ def _effective_registrations(
                             and Path(session["root"]) == Path(document["provider_root"])
                         ):
                             continue
-                    elif provider == "worktree-manager" or (
-                        ignore_unknown_card and (not isinstance(provider, str) or not provider.strip())
-                    ):
+                    elif provider == "worktree-manager":
                         continue
             except (OSError, RuntimeError, ValueError):
                 if ignore_unknown_card:

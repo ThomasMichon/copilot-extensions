@@ -2732,12 +2732,16 @@ unchanged and records their physical identities in a private root-local
 `.manager-frontdoors.json` outside the sealed slot. Current removal refuses
 present shared frontdoors without a valid matching proof; a legacy sealed
 installation must republish its own frontdoors with an updated installer
-before retrying removal. An older installer or uninstaller does not enforce
-the new proof contract. Before starting an incoming Manager, the installer
+before retrying removal. When no shared launcher remains, damaged or stale
+proof is preserved without blocking removal of verified slots. An owned
+discovery card is cleaned up separately after required removal; a changed or
+read-only registration cannot make removal incomplete. An older installer or
+uninstaller does not enforce the new proof contract. Before starting an incoming Manager, the installer
 retains incumbent launchers under publication custody. Private rollback
-records let the next installer safely release an interrupted attempt's
-retained files. Rollback restores the original file identities. A committed
-installation with unavailable proof storage
+records bind the replacement and both selector preimages so the next installer
+can restore the original identity after an uncommitted replacement or release
+it after confirmed selection. Ambiguous changes preserve the rollback evidence.
+A committed installation with unavailable proof storage
 warns without undoing selection; republishing repairs the proof before removal.
 The daemon's existing spawn lease prevents ordinary
 service startup during removal;

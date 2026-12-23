@@ -18,6 +18,7 @@ import uuid
 
 log = logging.getLogger(__name__)
 _ESCROW_SCHEMA = "worktree-manager.frontdoor-rollback-v1"
+_SELECTORS = ("current-version", "last-known-good")
 _ESCROW_LIMIT = 8192
 
 
@@ -25,9 +26,7 @@ def _journal(path: Path) -> Path:
     return path.with_name(f".{path.name}.manager-rollback.json")
 
 
-def _reserve_backup(path: Path, original: Any, publication: ModuleType) -> Path:
-    backup = path.with_name(f".{path.name}.{uuid.uuid4().hex}.rollback")
-    record = {"schema": _ESCROW_SCHEMA, "target": str(path), "backup": backup.name, "original": asdict(original)}
+def _write_journal(path: Path, record: dict[str, Any], publication: ModuleType, before: Any = None) -> None:
     fd, name = publication._temporary_file(path.parent, ".manager-rollback-")
     stage = Path(name)
     try:
@@ -35,7 +34,13 @@ def _reserve_backup(path: Path, original: Any, publication: ModuleType) -> Path:
             stream.write((json.dumps(record, sort_keys=True) + "\n").encode())
             stream.flush()
             os.fsync(stream.fileno())
-        publication._publish_receipt(stage, _journal(path))
+        journal = _journal(path)
+        if before is None:
+            publication._publish_receipt(stage, journal)
+        else:
+            if publication.state_path(journal, private=True, max_bytes=_ESCROW_LIMIT) != before:
+                raise ValueError(f"Manager frontdoor rollback record changed: {journal}")
+            publication.replace_selector(stage, journal)
         if sys.platform != "win32":
             directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
             try:
@@ -44,6 +49,13 @@ def _reserve_backup(path: Path, original: Any, publication: ModuleType) -> Path:
                 os.close(directory)
     finally:
         stage.unlink(missing_ok=True)
+
+
+def _reserve_backup(path: Path, original: Any, publication: ModuleType) -> Path:
+    backup = path.with_name(f".{path.name}.{uuid.uuid4().hex}.rollback")
+    _write_journal(path, {
+        "schema": _ESCROW_SCHEMA, "target": str(path), "backup": backup.name, "original": asdict(original),
+    }, publication)
     return backup
 
 
@@ -58,23 +70,32 @@ def _check_link(path: Path, original: Any, *, links: int, exact: bool = True) ->
         raise ValueError(f"Manager original frontdoor changed before publication: {path}")
 
 
-def _retire_backup(path: Path, publication: ModuleType) -> None:
+def _load_journal(path: Path, publication: ModuleType) -> tuple[Any, dict[str, Any]]:
     journal = _journal(path)
     state = publication.state_path(journal, private=True, max_bytes=_ESCROW_LIMIT)
     if state is None:
-        return
+        return None, {}
     try:
         record = json.loads(publication.CopyPublication._bytes(journal, state), object_pairs_hook=publication._pairs)
     except RecursionError as error:
         raise ValueError(f"Invalid Manager frontdoor rollback record: {journal}") from error
     if (
-        not isinstance(record, dict) or set(record) != {"schema", "target", "backup", "original"}
+        not isinstance(record, dict)
+        or set(record) - {"selectors", "generation", "root", "replacement"} != {"schema", "target", "backup", "original"}
         or record["schema"] != _ESCROW_SCHEMA
         or not isinstance(record["target"], str) or Path(record["target"]) != path
         or not isinstance(record["backup"], str)
         or re.fullmatch(re.escape(f".{path.name}.") + r"[0-9a-f]{32}\.rollback", record["backup"]) is None
     ):
         raise ValueError(f"Invalid Manager frontdoor rollback record: {journal}")
+    return state, record
+
+
+def _retire_backup(path: Path, publication: ModuleType, *, root: Path | None, settled: bool) -> None:
+    journal = _journal(path)
+    state, record = _load_journal(path, publication)
+    if state is None:
+        return
     backup = path.with_name(record["backup"])
     original = publication.PhysicalState.parse(record["original"])
     try:
@@ -82,31 +103,84 @@ def _retire_backup(path: Path, publication: ModuleType) -> None:
     except FileNotFoundError:
         pass
     else:
+        restore = False
         if info.st_nlink == 2:
             # An interrupted publisher may not yet have replaced the live name.
             _check_link(path, original, links=2, exact=False)
             _check_link(backup, original, links=2, exact=False)
         else:
-            _check_link(backup, original, links=1, exact=False)
+            _check_link(backup, original, links=1, exact=not settled)
+            if not settled:
+                if publication.state_path(backup, owned=False) != original:
+                    raise ValueError(f"Manager frontdoor rollback preimage changed: {backup}")
+                restore = not _selector_commit(path, root, record, publication)
         if publication.state_path(journal, private=True, max_bytes=_ESCROW_LIMIT) != state:
             raise ValueError(f"Manager frontdoor rollback record changed: {journal}")
-        backup.unlink()
+        if restore:
+            publication.replace_selector(backup, path)
+            if publication.state_path(path, owned=False) != original:
+                raise RuntimeError(f"Manager restored frontdoor changed: {path}")
+        else:
+            backup.unlink()
     if publication.state_path(journal, private=True, max_bytes=_ESCROW_LIMIT) != state:
         raise ValueError(f"Manager frontdoor rollback record changed: {journal}")
     journal.unlink()
 
 
+def _selector_commit(path: Path, root: Path | None, record: dict[str, Any], publication: ModuleType) -> bool:
+    selectors, generation = record.get("selectors"), record.get("generation")
+    if (
+        root is None or record.get("root") != str(root) or not isinstance(generation, str)
+        or not isinstance(selectors, dict) or set(selectors) != set(_SELECTORS)
+        or "replacement" not in record
+    ):
+        raise ValueError(f"Manager frontdoor replacement has no attributable selector outcome: {path}")
+    replacement = publication.PhysicalState.parse(record["replacement"])
+    if publication.state_path(path) != replacement:
+        raise ValueError(f"Manager frontdoor replacement changed before recovery: {path}")
+    before = {name: publication.PhysicalState.parse(value) if value is not None else None
+              for name, value in selectors.items()}
+    current = {name: publication.state_path(root / name) for name in _SELECTORS}
+    if current == before:
+        return False
+    digest = hashlib.sha256((generation + "\n").encode()).hexdigest()
+    if all(state is not None and state != before[name] and state.digest == digest for name, state in current.items()):
+        return True
+    raise ValueError(f"Manager selector outcome is ambiguous; frontdoor rollback preserved: {path}")
+
+
 class FrontdoorTransaction:
     """Keep the original file identities until selection settles under target leases."""
 
-    def __init__(self, publication: ModuleType) -> None:
+    def __init__(self, publication: ModuleType, root: Path | None = None, generation: str | None = None) -> None:
         self.publication = publication
+        self.root, self.generation = root, generation
         self.created: dict[Path, Any] = {}
         self.originals: dict[Path, tuple[Path, Any] | None] = {}
         self.admitted: dict[Path, bytes | None] = {}
 
     def admit_incumbents(self, evidence: dict[Path, bytes | None] | None) -> None:
         self.admitted = dict(evidence or {})
+
+    def has_rollback(self, targets: list[Path]) -> bool:
+        return any(os.path.lexists(_journal(path)) for path in targets)
+
+    def reconcile(self, targets: list[Path]) -> None:
+        for path in targets:
+            _retire_backup(path, self.publication, root=self.root, settled=False)
+
+    def record_replacement(self, path: Path, replacement: Any) -> None:
+        if self.root is None or self.generation is None or self.originals[path] is None or path in self.created:
+            return
+        before, record = _load_journal(path, self.publication)
+        if before is None:
+            raise ValueError(f"Manager frontdoor rollback record disappeared: {path}")
+        selectors = {name: self.publication.state_path(self.root / name) for name in _SELECTORS}
+        record.update(
+            root=str(self.root), generation=self.generation, replacement=asdict(replacement),
+            selectors={name: asdict(state) if state is not None else None for name, state in selectors.items()},
+        )
+        _write_journal(path, record, self.publication, before)
 
     def _original(self, path: Path) -> Any:
         if path not in self.admitted:
@@ -131,7 +205,7 @@ class FrontdoorTransaction:
             elif self.publication.state_path(path) is not None:
                 raise ValueError(f"Unexpected Manager frontdoor before publication: {path}")
             return
-        _retire_backup(path, self.publication)
+        _retire_backup(path, self.publication, root=self.root, settled=False)
         original = self._original(path)
         if original is None:
             self.originals[path] = None
@@ -163,7 +237,7 @@ class FrontdoorTransaction:
             if saved is None:
                 continue
             try:
-                _retire_backup(path, self.publication)
+                _retire_backup(path, self.publication, root=self.root, settled=True)
             except (OSError, ValueError) as error:
                 log.warning("Could not release Manager frontdoor rollback file for %s: %s", path, error)
 
@@ -171,6 +245,7 @@ class FrontdoorTransaction:
 def publish_frontdoor(
     path: Path, body: str, publication: ModuleType, replace: Callable[[Path, Path], None],
     published: dict[Path, Any] | None, retain: Callable[[Path], None] | None,
+    record_replacement: Callable[[Path, Any], None] | None = None,
 ) -> None:
     stage = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     try:
@@ -185,6 +260,8 @@ def publish_frontdoor(
             raise RuntimeError(f"Manager command staging disappeared: {path}")
         if retain is not None:
             retain(path)
+        if record_replacement is not None:
+            record_replacement(path, created)
         try:
             replace(stage, path)
         finally:
@@ -217,7 +294,8 @@ def settle_frontdoors(
     finally:
         if not (committed or started()):
             frontdoors.recover()
-        frontdoors.discard()
+        if committed or not started():
+            frontdoors.discard()
 
 
 def reap_stranded_cutover_passive(root: Path, slot: Path, mux_daemon_cutover: ModuleType) -> str | None:

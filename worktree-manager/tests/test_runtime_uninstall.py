@@ -716,6 +716,57 @@ with publication.target_leases(root, [target]):
     assert json.loads(capsys.readouterr().out)["status"] == "removed"
 
 
+@pytest.mark.parametrize("outcome", ["uncommitted", "committed", "ambiguous"])
+def test_retry_settles_interrupted_replacement_even_when_the_retry_fails(
+    tmp_path: Path, outcome: str,
+) -> None:
+    root = tmp_path / "manager"
+    slot = fixture_slot(root)
+    stub = si.local_bin() / si._primary_binstub_name()
+    before = stub.lstat()
+    child = """
+import os, sys
+from pathlib import Path
+sys.path[:0] = sys.argv[1:3]
+from self_install_recovery import FrontdoorTransaction, publish_frontdoor
+import versioned_runtime
+root, target = map(Path, sys.argv[3:5])
+generation = sys.argv[5]
+publication = versioned_runtime._runtime_component("versioned_runtime_publication")
+with versioned_runtime._publication_lease(root), publication.target_leases(root, [target]):
+    frontdoors = FrontdoorTransaction(publication, root, generation)
+    publish_frontdoor(target, "new launcher", publication, publication.replace_selector,
+                      frontdoors.created, frontdoors.retain, frontdoors.record_replacement)
+    if sys.argv[6] == "committed":
+        versioned_runtime._activate(root, generation, link_free=True, ownership_receipt=root / "test-selection.jsonl")
+    elif sys.argv[6] == "ambiguous":
+        (root / "last-known-good").write_text("another-generation\\n", encoding="utf-8")
+    os._exit(17)
+"""
+    abandoned = run_owned([
+        getattr(sys, "_base_executable", sys.executable), "-I", "-S", "-B", "-c", child,
+        str(SOURCE / "scripts"), str(SOURCE / "src" / "worktree_manager"), str(root), str(stub),
+        slot.name, outcome,
+    ], timeout=15)
+    assert abandoned.returncode == 17, abandoned.stdout + abandoned.stderr
+    stranded = stub.lstat()
+    assert stranded.st_ino != before.st_ino
+
+    def failed_retry(_slot: Path) -> None:
+        raise RuntimeError("test retry failed before replacing the launcher")
+
+    error: type[Exception] = ValueError if outcome == "ambiguous" else RuntimeError
+    message = "selector outcome is ambiguous" if outcome == "ambiguous" else "test retry failed"
+    with pytest.raises(error, match=message):
+        si._complete_slot(
+            slot, slot / "payload", slot.name, root, previous=slot.name,
+            was_current=True, reused=True, after_activate=failed_retry, transactional_activation=True,
+        )
+    assert stub.lstat().st_ino == (before if outcome == "uncommitted" else stranded).st_ino
+    assert bool(list(stub.parent.glob(".*.rollback"))) == (outcome == "ambiguous")
+    assert bool(list(stub.parent.glob(".*.manager-rollback.json"))) == (outcome == "ambiguous")
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows legacy launcher ownership transition")
 @pytest.mark.parametrize("matched", [False, True])
 def test_only_verified_legacy_incumbent_can_transfer_to_the_new_launcher_owner(
@@ -829,19 +880,44 @@ def test_proof_write_failure_does_not_report_committed_install_as_failed(
     assert json.loads(capsys.readouterr().out)["status"] == "refused"
 
 
-def test_legacy_inventory_without_shared_frontdoors_preserves_registration(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+@pytest.mark.parametrize("proof_kind", ["missing", "damaged", "wrong-generation"])
+@pytest.mark.parametrize("read_only_card", [False, True])
+def test_removal_without_frontdoors_preserves_invalid_proof_and_treats_the_card_as_advisory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture, proof_kind: str, read_only_card: bool,
 ) -> None:
     root = tmp_path / "manager"
     slot = fixture_slot(root)
-    (root / removal.FRONTDOOR_PROOF).unlink()
+    proof = root / removal.FRONTDOOR_PROOF
+    invalid = None
+    if proof_kind == "missing":
+        proof.unlink()
+    else:
+        document = json.loads(proof.read_bytes())
+        invalid = b"{" if proof_kind == "damaged" else json.dumps({**document, "generation": "other"}).encode()
+        proof.write_bytes(invalid)
     card = si._control_plane_provider_manifest_path(root=root)
     before = card.read_bytes()
     for name in si._expected_binstub_contents():
         (si.local_bin() / name).unlink()
+    if read_only_card:
+        unlink = Path.unlink
+
+        def guarded_unlink(path: Path, missing_ok: bool = False) -> None:
+            if path == card:
+                raise PermissionError("test read-only registry")
+            unlink(path, missing_ok=missing_ok)
+
+        monkeypatch.setattr(Path, "unlink", guarded_unlink)
     assert removal.uninstall(root, apply=True, as_json=True) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "removed"
-    assert not slot.exists() and card.read_bytes() == before
+    assert not slot.exists()
+    if invalid is not None:
+        assert proof.read_bytes() == invalid
+    if read_only_card:
+        assert card.read_bytes() == before and "could not clean up provider registration" in caplog.text
+    else:
+        assert not card.exists()
 
 
 @pytest.mark.parametrize("directory", ["", "~/providers", "~/provider registrations"])

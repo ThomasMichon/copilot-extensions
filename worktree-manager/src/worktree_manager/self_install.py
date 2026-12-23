@@ -617,6 +617,7 @@ def _slot_package_version(slot: Path) -> str | None:
 def _deploy_binstubs(
     *, application_slot: Path | None = None, _published: dict[Path, Any] | None = None,
     _retain: Callable[[Path], None] | None = None,
+    _record_replacement: Callable[[Path, Any], None] | None = None,
 ) -> list[Path]:
     lb = local_bin()
     lb.mkdir(parents=True, exist_ok=True)
@@ -636,7 +637,7 @@ def _deploy_binstubs(
         else:
             publication = _runtime_installer().runtime._runtime_component("versioned_runtime_publication")
             replace = publication.replace_selector if application_slot is None else _replace_with_retry
-            publish_frontdoor(p, body, publication, replace, _published, _retain)
+            publish_frontdoor(p, body, publication, replace, _published, _retain, _record_replacement)
         if p.parent == lb:
             written.append(p)
     return written
@@ -890,7 +891,7 @@ def _complete_slot(
     targets = list(_expected_frontdoor_contents(application_slot))
     installer = _runtime_installer()
     publication = installer.runtime._runtime_component("versioned_runtime_publication")
-    frontdoors = FrontdoorTransaction(publication)
+    frontdoors = FrontdoorTransaction(publication, root, slot.name)
     started = leased = selected = False
     interrupted: BaseException | None = None
 
@@ -898,6 +899,7 @@ def _complete_slot(
         nonlocal started, leased, interrupted
         if not leased:
             publication_custody.enter_context(publication.target_leases(root, targets))
+            frontdoors.reconcile(targets)
             leased = True
         if not started:
             if before_publish is not None:
@@ -910,7 +912,10 @@ def _complete_slot(
                 except installer.ActivationStarted as committed:
                     interrupted = committed.interruption
                 started = True
-        _deploy_binstubs(application_slot=application_slot, _published=frontdoors.created, _retain=frontdoors.retain)
+        _deploy_binstubs(
+            application_slot=application_slot, _published=frontdoors.created,
+            _retain=frontdoors.retain, _record_replacement=frontdoors.record_replacement,
+        )
 
     def mark_selected() -> None:
         nonlocal selected
@@ -924,7 +929,7 @@ def _complete_slot(
             ownership.record_frontdoor_publication(root, slot.name, {p: frontdoors.created[p] for p in stubs})
         _reconcile_control_plane_provider_manifest(payload, root)
 
-    if before_publish is not None:
+    if before_publish is not None and not frontdoors.has_rollback(targets):
         before_publish()
     with ExitStack() as publication_custody:
         settle_frontdoors(

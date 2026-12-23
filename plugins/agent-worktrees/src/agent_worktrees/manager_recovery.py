@@ -150,15 +150,16 @@ def _stage_and_publish_release(
     adoption: Adoption, entry: Path, evidence: Path, python: Path, environment: dict[str, str],
     runtime: ModuleType,
 ) -> None:
-    from agent_procutil.owned_process import run_owned
+    from agent_procutil.owned_process import run_caller_owned
     from .runtime_candidate import _native
 
     root = adoption.root
     cwd = Path(python.anchor) if os.name == "nt" else Path.cwd()
     try:
-        result = run_owned(
+        result = run_caller_owned(
             [str(_native(python)), "-I", "-B", str(_native(entry)), str(root), str(evidence), "--stage-only"],
             cwd=cwd, env=environment, timeout=1800, on_settled=lambda: None,
+            max_stdout_bytes=1 << 20, max_stderr_bytes=1 << 20,
         )
     except OwnedCleanupError as error:
         _settle_failed_staging(error)
@@ -497,6 +498,7 @@ def _registration(
     root = root if root is not None else providers._registered_manager_root()
     card = directory / "worktree-manager.json"
     canonical_uses_published_schema = False
+    unknown_card = False
 
     def layout_manager(path: Path) -> providers._ControlPlaneProviderManifest:
         home = Path(os.environ.get("USERPROFILE") or Path.home())
@@ -528,9 +530,13 @@ def _registration(
         declared = document.get("provider") if isinstance(document, dict) else None
         if not isinstance(declared, str) or not declared.strip():
             declared = None
+        if path == card and declared is None:
+            unknown_card = True
+            advisory.add(card)
+            continue
         layout_bound = (
             path == card and (
-                declared is None or declared == "worktree-manager" and advisory_cards in ("canonical", "application")
+                declared == "worktree-manager" and advisory_cards in ("canonical", "application")
             )
             or app_layout and declared == "worktree-manager"
         )
@@ -566,6 +572,8 @@ def _registration(
                 raise RecoveryRefused("Duplicate control-plane registration: worktree-manager")
             manifests["worktree-manager"] = layout_manager(card)
             advisory.add(path)
+    if unknown_card and "worktree-manager" not in manifests:
+        manifests["worktree-manager"] = layout_manager(card)
     registered_manager = manifests.get("worktree-manager")
     if registered_manager is not None and Path(registered_manager.source_path) == card:
         fallback = layout_manager(card)

@@ -207,7 +207,7 @@ def test_prepare_project_manager_release(
             }), "invalid artifact",
         )
 
-    monkeypatch.setattr(owned_process, "run_owned", stage)
+    monkeypatch.setattr(owned_process, "run_caller_owned", stage)
     monkeypatch.setattr(manager_recovery, "time", SimpleNamespace(monotonic=time.monotonic, sleep=lambda _: None))
     monkeypatch.setattr(
         manager_recovery, "_await_durable_publication",
@@ -291,7 +291,7 @@ def test_staging_is_cancellable_before_the_retained_publication_stage(
         events.append("publish")
         return subprocess.CompletedProcess(argv, 7 if outcome == "unconfirmed" else 0, "", "")
 
-    monkeypatch.setattr(owned_process, "run_owned", stage)
+    monkeypatch.setattr(owned_process, "run_caller_owned", stage)
     monkeypatch.setattr(manager_recovery, "_await_durable_publication", apply)
     if outcome == "prep-timeout":
         with pytest.raises(manager_recovery.RecoveryTimeout, match="before publication"):
@@ -308,6 +308,26 @@ def test_staging_is_cancellable_before_the_retained_publication_stage(
     else:
         manager_recovery._stage_and_publish_release(adoption, entry, evidence, python, {}, runtime)
         assert events == ["stage", "retained", "publish", "released"]
+
+
+def test_staging_launches_through_the_native_settlement_runner(tmp_path: Path) -> None:
+    entry, evidence = tmp_path / "stage.py", tmp_path / "adoption.json"
+    evidence.write_text("available", encoding="utf-8")
+    entry.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "root, evidence, phase = sys.argv[1:]\n"
+        "assert phase == '--stage-only' and Path(evidence).read_text() == 'available'\n"
+        "Path(evidence).with_name('settled').touch()\n"
+        "print(json.dumps(dict(schema='worktree-manager.project-release-stage', "
+        "root=root, slot=None, completion=None, reused=False)))\n",
+        encoding="utf-8",
+    )
+    adoption = manager_recovery.Adoption(tmp_path, (), (), tmp_path / "providers", (), (0, 0, 0, 0))
+    manager_recovery._stage_and_publish_release(
+        adoption, entry, evidence, Path(sys.executable), dict(os.environ), ModuleType("test_retained_runtime"),
+    )
+    assert (tmp_path / "settled").is_file()
 
 
 @pytest.mark.parametrize("outcome", [
