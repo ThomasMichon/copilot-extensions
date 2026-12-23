@@ -396,12 +396,42 @@ def _audit_source(
                 codec = sessions.codec_for_archive(arc_path)
                 digests, wrap_prefix, chain = audit_archive_single_pass(arc_path, arc_sid)
                 if wrap_prefix:
-                    wrapped_paths[arc_path] = wrap_prefix
                     logical = {
                         k[len(wrap_prefix) :]: v
                         for k, v in digests.items()
                         if k.startswith(wrap_prefix)
                     }
+                    if sessions.EVENTS_MEMBER not in logical:
+                        rot_present = sorted(
+                            (
+                                (n, nm)
+                                for nm in logical
+                                if "/" not in nm and (n := segment_number(nm)) is not None
+                            ),
+                            key=lambda pair: pair[0],
+                        )
+                        if rot_present:
+                            read_errors += 1
+                            stats["broken_journal_chains"] += 1
+                            findings.append({
+                                "kind": "broken_journal_chain",
+                                "source_key": source.key,
+                                "session_id": sid,
+                                "path": str(arc_path),
+                                "action": None,
+                                "details": {
+                                    "storage_kind": "archive",
+                                    "wrapped": True,
+                                    "present_segments": [nm for _, nm in rot_present],
+                                    "missing_head": sessions.EVENTS_MEMBER,
+                                    "missing_predecessor": None,
+                                    "invalid_predecessor": None,
+                                    "limit_exceeded": False,
+                                },
+                            })
+                            continue
+                        raise ValueError(f"session archive lacks {sessions.EVENTS_MEMBER}")
+                    wrapped_paths[arc_path] = wrap_prefix
                     logical_digests_map[arc_path] = logical
                     arc_stamp = arc_stamps_map.get(arc_path) or _file_stamp(arc_path)
                     arc_settled = (
@@ -857,7 +887,14 @@ def audit_corpus(
         except (OSError, ValueError) as exc:
             _on_error(source_filter, exc)
     else:
-        selected_sources = list(iter_archive_sources(resolved, on_error=_on_error))
+        if existing_real_directory(resolved) is None:
+            raise SourceLayoutError(f"missing or unsafe archive directory: {resolved}")
+        selected_sources = []
+        try:
+            for src in iter_archive_sources(resolved, on_error=_on_error):
+                selected_sources.append(src)
+        except (OSError, ValueError) as exc:
+            _on_error(resolved.name, exc)
 
     for source in selected_sources:
         try:

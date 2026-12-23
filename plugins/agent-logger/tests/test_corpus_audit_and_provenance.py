@@ -1984,3 +1984,39 @@ def test_round14_missing_head_adjacent_ue_ws_day_bounded_body_warm_policy_and_au
     assert doc_ovf["limits"]["complete"] is False
     assert doc_ovf["turns"]["user_messages"] == 0
     assert doc_ovf["usage"]["totals"]["total_tokens"] == 4500
+
+    # 10. Headless wrapped ZIP & TAR.GZ (events.1.jsonl + usage-evidence.json, no events.jsonl):
+    #     analytics recognizes wrapper and recovers usage evidence (with limits.complete=False),
+    #     while audit still flags broken_journal_chain with missing_head (not repackable)!
+    hw_ue = json.dumps({
+        "records": [{
+            "source": "session-store",
+            "values": {
+                "model": "model-alpha",
+                "input_tokens": 111,
+                "output_tokens": 22,
+                "created_at": "2026-12-15T10:00:05Z",
+            },
+        }]
+    }).encode()
+    hw_files = {
+        "events.1.jsonl": b'{"type":"session.start"}\n',
+        "usage-evidence.json": hw_ue,
+        "workspace.yaml": b"id: sess-hw\nrepository: acme/hw\n",
+    }
+    hw_zip = hl_arc / "sess-hw-z.zip"
+    hw_tar = hl_arc / "sess-hw-t.tar.gz"
+    _make_wrapped_zip(hw_zip, "sess-hw-z", hw_files)
+    _make_wrapped_targz(hw_tar, "sess-hw-t", hw_files)
+    for hw_path in (hw_zip, hw_tar):
+        doc_hw = analyze_session(hw_path)
+        assert doc_hw["accounting_source"] == "usage-evidence"
+        assert doc_hw["usage"]["totals"]["total_tokens"] == 133
+        assert doc_hw["repository"] == "acme/hw"
+        assert doc_hw["limits"]["complete"] is False
+    hw_audit = audit_corpus(hl_corpus, source_filter="host-hl", writers_quiesced=True)
+    by_hw = {(f["kind"], f["session_id"]): f for f in hw_audit["findings"]}
+    assert ("broken_journal_chain", "sess-hw-z") in by_hw
+    assert ("broken_journal_chain", "sess-hw-t") in by_hw
+    assert ("wrapped_archive", "sess-hw-z") not in by_hw
+    assert ("wrapped_archive", "sess-hw-t") not in by_hw

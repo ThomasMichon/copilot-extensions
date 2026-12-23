@@ -46,8 +46,22 @@ META_MEMBER_LIMITS: dict[str, int] = {
 }
 
 
+_WRAPPER_RECOGNIZED_MEMBERS: frozenset[str] = frozenset({
+    sessions.EVENTS_MEMBER,
+    "usage-evidence.json",
+    "workspace.yaml",
+    "origin.json",
+})
+
+
 def detect_archive_wrapper_prefix(member_names: Iterable[str], session_id: str) -> str:
-    """Return ``'<session_id>/'`` for a legacy wrapped archive, else ``''``."""
+    """Return ``'<session_id>/'`` for a legacy wrapped archive, else ``''``.
+
+    Recognizes a consistent ``<session_id>/`` wrapper when every member sits
+    beneath ``<session_id>/``, stripped paths are unique, and at least one
+    top-level session marker (``events.jsonl``, a rotated ``events.<n>.jsonl``,
+    ``usage-evidence.json``, ``workspace.yaml``, or ``origin.json``) is present.
+    """
     names = [m for m in member_names if m]
     if not names or sessions.EVENTS_MEMBER in names:
         return ""
@@ -55,9 +69,13 @@ def detect_archive_wrapper_prefix(member_names: Iterable[str], session_id: str) 
     if not all(name.startswith(prefix) and len(name) > len(prefix) for name in names):
         return ""
     stripped = [name[len(prefix) :] for name in names]
-    if sessions.EVENTS_MEMBER not in stripped or len(set(stripped)) != len(stripped):
+    if len(set(stripped)) != len(stripped):
         return ""
-    return prefix
+    has_marker = any(
+        s in _WRAPPER_RECOGNIZED_MEMBERS or ("/" not in s and segment_number(s) is not None)
+        for s in stripped
+    )
+    return prefix if has_marker else ""
 
 
 def is_journal_segment_name(name: str) -> bool:
