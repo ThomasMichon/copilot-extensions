@@ -531,7 +531,7 @@ def test_stage_free_marketplace_command_uses_path_when_watchdog_tools_are_not_in
     "normal-completion", "join-reporter", "join-lifeline", "join-lifeline-hangup", "timeout", "setup-timeout",
     "prelaunch-timeout", "ignored-usr1-timeout", "ignored-term-timeout",
     "near-deadline-timeout", "late-result-timeout", "forced-timeout",
-    "guardian-startup-timeout", "setup-term-success-timeout", "setup-inherited-term-ignore-timeout",
+    "guardian-startup-timeout", "setup-term-success-timeout", "setup-inherited-term-ignore-timeout", "clock-jump-timeout",
     "descendant-timeout", "inherited-tmout-timeout", "hangup", "hangup-no-timer", "interrupt", "terminate",
     "startup-probe-timeout", "inflight-probe-timeout", "probe-hangup-no-timer",
     "launch-guardian", "launch-timer",
@@ -616,7 +616,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         stub = tools / "ps"
         stub.write_text(
             "#!/bin/sh\n"
-            + (f'if [ ! -f "$HOME/reporter-launch.pid" ]; then exec {shlex.quote(ps)} "$@"; fi\n'
+            + (f'if [ ! -f "$HOME/systemctl.pid" ]; then exec {shlex.quote(ps)} "$@"; fi\n'
                if inflight_probe else "")
             + f"FIXTURE_IGNORE_TERM=1 exec {shlex.quote(sys.executable)} -B -c {shlex.quote(stand_in)} ps 30\n",
             encoding="utf-8",
@@ -627,7 +627,8 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         "HOME": str(stamp_home),
         "XDG_CONFIG_HOME": str(stamp_home / ".config"),
         "AGENT_VAULT_INSTALL_DEADLINE_SEC": (
-            "0" if without_timer else "1" if startup_probe else "2" if timed_out else "30"
+            "0" if without_timer else "1" if startup_probe or scenario == "clock-jump-timeout"
+            else "2" if timed_out else "30"
         ),
     }
     if scenario == "inherited-tmout-timeout":
@@ -650,10 +651,11 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         "        'owner=$!') slot=group-owner; pid=$! ;;\n"
         "        'exec 26< <(_vault_report_stage_free_command \"$@\")') slot=reporter-launch ;;\n"
         "        '_vault_report_stage_free_command \"$@\"') slot=reporter ;;\n"
-        "        'IFS= read -r -t 1 record '*|'IFS= read -r -t 1 outcome '*) slot=timer-start ;;\n"
+        "        'IFS= read -r -t 1 record '*|'_vault_stage_free_read 1 outcome '*) slot=timer-start ;;\n"
         "        '_vault_stage_free_child_alive \"$lifeline_pid\" \"$dispatcher_pid\"'|"
         "'_vault_stage_free_dispatcher_alive') slot=lifeline-probe ;;\n"
-        "        'IFS= TMOUT=0 read -r _')\n"
+        "        'IFS= TMOUT=0 read -r _'|'_vault_stage_free_read \"$deadline\" _')\n"
+        "            if [[ \"$1\" == '_vault_stage_free_read \"$deadline\" _' ]]; then slot=lifeline-timer; fi\n"
         "            if [[ \"$FIXTURE_PAUSE_SLOT\" == lifeline-exit ]]; then trap 'fixture_pause lifeline-exit' EXIT; fi ;;\n"
         "        'printf '\\''command:%s\\n'\\'''*)\n"
         "            slot=command-report\n"
@@ -662,6 +664,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         "    [[ -n \"$slot\" ]] || return 0\n"
         "    [[ -n \"$pid\" ]] || pid=\"$(exec /bin/sh -c 'printf \"%s\" \"$PPID\"')\"\n"
         "    printf '%s\\n' \"$pid\" > \"$HOME/$slot.pid\"\n"
+        "    if [[ \"$slot\" == lifeline-probe && \"$FIXTURE_CLOCK_JUMP\" == yes ]]; then SECONDS=1; fi\n"
         "    if [[ \"$slot\" == \"$FIXTURE_HUP_SLOT\" ]]; then kill -HUP \"$$\"; fi\n"
         "    if [[ \"$slot\" == \"$FIXTURE_PAUSE_SLOT\" ]]; then fixture_pause \"$slot\"; fi\n"
         "}\n"
@@ -669,7 +672,8 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         encoding="utf-8",
     )
     env["BASH_ENV"] = str(debug)
-    env["FIXTURE_HUP_SLOT"] = {"launch-guardian": "guardian", "launch-timer": "timer-start"}.get(scenario, "")
+    env["FIXTURE_CLOCK_JUMP"] = "yes" if scenario == "clock-jump-timeout" else "no"
+    env["FIXTURE_HUP_SLOT"] = {"launch-guardian": "guardian", "launch-timer": "lifeline-timer"}.get(scenario, "")
     pause_slot = {
         "late-result-timeout": "timer-start", "prelaunch-timeout": "lifeline-probe",
         "guardian-startup-timeout": "before-owner",

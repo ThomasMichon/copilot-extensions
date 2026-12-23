@@ -213,6 +213,16 @@ _vault_stage_free_tool() {
     fi
 }
 
+_vault_stage_free_read() {
+    local was_posix=0 status=0
+    [[ ! -o posix ]] || was_posix=1
+    # POSIX mode makes newer Bash use a relative alarm, not a wall-clock deadline.
+    set -o posix
+    IFS= TMOUT=0 read -r -t "$1" "$2" || status=$?
+    [[ "$was_posix" == 1 ]] || set +o posix
+    return "$status"
+}
+
 _vault_read_stage_free_probe() {
     local probe_pid result entry
     probe_pid="$(exec /bin/sh -c 'printf "%s" "$PPID"')" || return 2
@@ -222,7 +232,7 @@ _vault_read_stage_free_probe() {
     exec 27< <(
         entry="$("$watchdog_ps" "$@")" && printf 'ok:%s\n' "$entry" || printf 'absent:\n'
     )
-    if IFS= TMOUT=0 read -r -t 1 result <&27; then
+    if _vault_stage_free_read 1 result <&27; then
         case "$result" in
             ok:*) printf '%s\n' "${result#ok:}"; return ;;
             absent:) return 1 ;;
@@ -280,73 +290,69 @@ _vault_interrupt_stage_free_command() {
     exit "$pending"
 }
 
-_vault_stage_free_expired() {
-    [[ "$timed" == 1 ]] && (( SECONDS >= deadline ))
+_vault_stage_free_lifeline() {
+    if [[ "$timed" == 1 ]]; then
+        _vault_stage_free_read "$deadline" _
+    else
+        IFS= TMOUT=0 read -r _
+    fi
+}
+
+_vault_stage_free_guard_status() {
+    local alive=1
+    if kill -0 "$lifeline_pid" 2>/dev/null; then
+        _vault_stage_free_child_alive "$lifeline_pid" "$dispatcher_pid" && return 0
+        alive=$?
+        if [[ "$alive" == 2 ]] && ! kill -0 "$lifeline_pid" 2>/dev/null; then
+            alive=1
+        fi
+    fi
+    # The dispatcher drains this result on a signal but returns its own signal status.
+    if [[ "$alive" == 1 && "$timed" == 1 ]]; then return 124; fi
+    return "$alive"
 }
 
 _vault_own_stage_free_group() {
-    local owner_pid reporter_pid outcome= tick record alive
+    local owner_pid reporter_pid outcome= alive guard_status=0
     owner_pid="$(exec /bin/sh -c 'printf "%s" "$PPID"')" || return 1
     [[ "$owner_pid" =~ ^[1-9][0-9]*$ && "$owner_pid" != 1 && "$owner_pid" != "$$" ]] || return 1
     kill -0 -- "-$owner_pid" || return 1
     set +m
-    alive=0
-    _vault_stage_free_child_alive "$lifeline_pid" "$dispatcher_pid" || alive=$?
-    if _vault_stage_free_expired; then
+    _vault_stage_free_guard_status || guard_status=$?
+    if [[ "$guard_status" == 124 ]]; then
         printf 'timeout:124\n'
         return
     fi
-    [[ "$alive" == 0 ]] || return 1
+    [[ "$guard_status" == 0 ]] || return 1
     exec 26< <(_vault_report_stage_free_command "$@")
     reporter_pid=$!
     exec 22>&- 23>&-
     exec 2>/dev/null
     trap '' PIPE
     while :; do
-        if _vault_stage_free_expired; then
-            printf 'timeout:124\n' || true
-            break
-        fi
         if [[ -z "$outcome" ]]; then
-            tick="$SECONDS"
-            if IFS= read -r -t 1 record <&26; then
-                outcome="$record"
-            elif (( SECONDS == tick )); then
-                # Bash 3.2 returns 1 for both EOF and a timed-out read.
-                outcome=command:1
-            fi
+            _vault_stage_free_read 1 outcome <&26 || outcome=
         fi
-        if _vault_stage_free_expired; then
-            printf 'timeout:124\n' || true
-            break
-        fi
+        _vault_stage_free_guard_status || { guard_status=$?; break; }
         alive=0
-        _vault_stage_free_child_alive "$lifeline_pid" "$dispatcher_pid" || alive=$?
-        if _vault_stage_free_expired; then
-            printf 'timeout:124\n' || true
+        _vault_stage_free_child_alive "$reporter_pid" "$owner_pid" || alive=$?
+        [[ "$alive" != 2 ]] || { _vault_stage_free_guard_status || guard_status=$?; break; }
+        if [[ "$alive" == 1 ]]; then
+            if [[ -z "$outcome" ]]; then
+                # The reporter may have finished just after a timed read returned.
+                _vault_stage_free_read 1 outcome <&26 || outcome=command:1
+            fi
+            wait "$reporter_pid" 2>/dev/null || true
+            _vault_stage_free_guard_status || { guard_status=$?; break; }
+            printf '%s\n' "$outcome" && return 0
             break
         fi
-        [[ "$alive" == 0 ]] || break
         if [[ -n "$outcome" ]]; then
-            _vault_stage_free_child_alive "$reporter_pid" "$owner_pid" || alive=$?
-            if _vault_stage_free_expired; then
-                printf 'timeout:124\n' || true
-                break
-            fi
-            [[ "$alive" != 2 ]] || break
-            if [[ "$alive" == 1 ]]; then
-                wait "$reporter_pid" 2>/dev/null || true
-                if _vault_stage_free_expired; then
-                    printf 'timeout:124\n' || true
-                else
-                    printf '%s\n' "$outcome" && return 0
-                fi
-                break
-            fi
             "$watchdog_sleep" 0.05
         fi
     done
 
+    if [[ "$guard_status" == 124 ]]; then printf 'timeout:124\n' || true; fi
     exec 26<&-
     trap '' TERM
     kill -TERM -- "-$owner_pid" || true
@@ -379,26 +385,32 @@ _vault_launch_stage_free_guard() {
 }
 
 _vault_marketplace_command() {
-    SECONDS=0
     local deadline="${AGENT_VAULT_INSTALL_DEADLINE_SEC:-${COPILOT_PLUGIN_INSTALL_DEADLINE_SEC:-480}}"
     [[ "$deadline" =~ ^-?[0-9]+$ ]] || deadline=480
     local launching=1 pending=0 timed=0 result extra dispatcher_pid lifeline_pid launcher_pid settled=0
     local watchdog_ps watchdog_sleep
-    watchdog_ps="$(_vault_stage_free_tool /bin/ps)" || return 1
-    watchdog_sleep="$(_vault_stage_free_tool /bin/sleep)" || return 1
-    dispatcher_pid="$(exec /bin/sh -c 'printf "%s" "$PPID"')" || return 1
-    [[ "$dispatcher_pid" =~ ^[1-9][0-9]*$ ]] || return 1
-    trap '_vault_interrupt_stage_free_command 129' HUP
-    trap '_vault_interrupt_stage_free_command 130' INT
-    trap '_vault_interrupt_stage_free_command 143' TERM
     if [[ "$deadline" != -* && ! "$deadline" =~ ^0+$ ]]; then
         timed=1
         deadline="${deadline#"${deadline%%[!0]*}"}"
-        [[ ${#deadline} -le 18 ]] || deadline=480
+        # Bash 3.2 uses a whole-second alarm with a finite integer width.
+        if [[ ${#deadline} -gt 10 ]] || (( deadline > 2147483647 )); then deadline=2147483647; fi
     fi
-    # Closing the cancellation pipe ends the lifeline; the result pipe drains cleanup.
-    exec 25> >(IFS= TMOUT=0 read -r _)
+    trap '_vault_interrupt_stage_free_command 129' HUP
+    trap '_vault_interrupt_stage_free_command 130' INT
+    trap '_vault_interrupt_stage_free_command 143' TERM
+    # A relative pipe read ends on either the deadline or dispatcher cancellation.
+    exec 25> >(_vault_stage_free_lifeline)
     lifeline_pid=$!
+    if ! watchdog_ps="$(_vault_stage_free_tool /bin/ps)" ||
+       ! watchdog_sleep="$(_vault_stage_free_tool /bin/sleep)" ||
+       ! dispatcher_pid="$(exec /bin/sh -c 'printf "%s" "$PPID"')" ||
+       [[ ! "$dispatcher_pid" =~ ^[1-9][0-9]*$ ]]; then
+        exec 25>&-
+        wait "$lifeline_pid" 2>/dev/null || true
+        trap - HUP INT TERM
+        [[ "$pending" == 0 ]] || return "$pending"
+        return 1
+    fi
     exec 22>&1 23>&2
     exec 24< <(
         exec 25>&-
@@ -1798,7 +1810,7 @@ _vault_dispatch() {
 _vault_run_stage_free_action() {
     cd "$HOME" || return 1
     _vault_initialize_paths
-    if _vault_stage_free_expired; then return 124; fi
+    _vault_stage_free_guard_status || return "$?"
     _vault_dispatch
 }
 

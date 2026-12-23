@@ -2772,7 +2772,8 @@ validates the staging ancestry and creates its invocation directory exclusively
 with mode `0700`; an existing invocation path aborts staging without copying
 or changing it. Other Unix installers retain their existing staging setup.
 Vault's pre-stage and stage-free watchdogs use anonymous pipes, with no temp
-directory or FIFO files to create or remove. Closing the dispatcher's lifeline
+directory or FIFO files to create or remove. A relative alarm bounds the
+dispatcher's lifeline without consulting the wall clock. Closing the lifeline
 requests cancellation even when the deadline is disabled. A signaled dispatcher
 waits for group cleanup before returning. The watchdog checks only its known
 child PIDs, bounds each process query independently of the action deadline,
