@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import re
 from typing import Any
 from urllib.parse import quote, urlencode
 
@@ -32,6 +33,8 @@ _API_VERSION = "api-version=7.1"
 DEFAULT_ADO_DIFF_MAX_FILE_BYTES = 262_144
 DEFAULT_ADO_DIFF_MAX_TOTAL_BYTES = 1_048_576
 DEFAULT_ADO_DIFF_MAX_FILES = 50
+DEFAULT_ADO_DIFF_MAX_LINE_WORK = 4_000_000
+_HUNK_HDR_RE = re.compile(r"^@@ -(\d+)(,\d+)? \+(\d+)(,\d+)? @@(.*)$")
 
 
 def ado_repo_api_base(driver: Any, config: ResolvedRepoConfig, repo: str) -> str:
@@ -206,6 +209,65 @@ def _normalize_git_mode(raw: Any) -> str:
     return text if len(text) == 6 and all(ch in "01234567" for ch in text) else ""
 
 
+def _shift_hunk_header(line: str, offset: int) -> str:
+    if offset <= 0 or not line.startswith("@@ "):
+        return line
+    body = line.rstrip("\n")
+    nl = "\n" if line.endswith("\n") else ""
+    m = _HUNK_HDR_RE.match(body)
+    if m is None:
+        return line
+    s1 = int(m.group(1)) + offset
+    c1 = m.group(2) or ""
+    s2 = int(m.group(3)) + offset
+    c2 = m.group(4) or ""
+    tail = m.group(5) or ""
+    return f"@@ -{s1}{c1} +{s2}{c2} @@{tail}{nl}"
+
+
+def _bounded_unified_diff(
+    base_lines: list[str],
+    head_lines: list[str],
+    *,
+    fromfile: str,
+    tofile: str,
+    context: int = 3,
+    max_line_work: int = DEFAULT_ADO_DIFF_MAX_LINE_WORK,
+) -> tuple[list[str] | None, bool]:
+    """Run ``difflib.unified_diff`` on the trimmed changed window with bounded quadratic work."""
+    n_base = len(base_lines)
+    n_head = len(head_lines)
+    lo = 0
+    limit = min(n_base, n_head)
+    while lo < limit and base_lines[lo] == head_lines[lo]:
+        lo += 1
+    suffix = 0
+    rem = limit - lo
+    while suffix < rem and base_lines[n_base - 1 - suffix] == head_lines[n_head - 1 - suffix]:
+        suffix += 1
+    if lo == n_base and lo == n_head:
+        return [], False
+
+    ctx_lo = max(0, lo - context)
+    base_hi = min(n_base, n_base - suffix + context)
+    head_hi = min(n_head, n_head - suffix + context)
+    if (base_hi - ctx_lo) * (head_hi - ctx_lo) > max_line_work:
+        return None, True
+
+    raw = list(
+        difflib.unified_diff(
+            base_lines[ctx_lo:base_hi],
+            head_lines[ctx_lo:head_hi],
+            fromfile=fromfile,
+            tofile=tofile,
+            n=context,
+        )
+    )
+    if ctx_lo > 0:
+        raw = [_shift_hunk_header(line, ctx_lo) for line in raw]
+    return raw, False
+
+
 def _synthesize_unified_diff(
     old_rel: str,
     new_rel: str,
@@ -217,6 +279,7 @@ def _synthesize_unified_diff(
     is_rename: bool,
     base_mode: str = "",
     head_mode: str = "",
+    max_line_work: int = DEFAULT_ADO_DIFF_MAX_LINE_WORK,
 ) -> tuple[str, str | None]:
     """Synthesize one git-formatted unified diff section, detecting binary content."""
     if is_binary_bytes(base_bytes) or is_binary_bytes(head_bytes):
@@ -247,11 +310,12 @@ def _synthesize_unified_diff(
             header_parts.append(f"rename from {old_rel}\n")
             header_parts.append(f"rename to {new_rel}\n")
 
-    raw_diff = list(
-        difflib.unified_diff(
-            base_lines, head_lines, fromfile=fromfile, tofile=tofile, n=3,
-        )
+    raw_diff, too_complex = _bounded_unified_diff(
+        base_lines, head_lines, fromfile=fromfile, tofile=tofile,
+        context=3, max_line_work=max_line_work,
     )
+    if too_complex or raw_diff is None:
+        return "", "diff_complexity_exceeded"
     if not raw_diff:
         if is_add or is_delete:
             header_parts.append(f"--- {fromfile}\n+++ {tofile}\n")

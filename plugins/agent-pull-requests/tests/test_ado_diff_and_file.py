@@ -713,3 +713,45 @@ def test_review_round2_fixes_lf_only_splitting_and_git_modes() -> None:
     assert mode_only_unknown == "" and mode_omit_unknown == "mode_or_metadata_only"
 
 
+def test_review_round3_fixes_bounded_diff_work_and_spaced_mode_only_path() -> None:
+    """Regression coverage for Copilot Round 3 review findings on PR #17134."""
+    import difflib
+
+    from agent_pull_requests.protocol_azure_devops_diff import _synthesize_unified_diff
+
+    # 1. Prefix/suffix trimming preserves exact hunk line numbers on large files with a small middle edit.
+    base_lines = [f"line-{i}\n" for i in range(1, 51)]
+    head_lines = list(base_lines)
+    head_lines[25] = "line-26-edited\n"
+    hunk, omit = _synthesize_unified_diff(
+        "big.txt", "big.txt",
+        "".join(base_lines).encode("utf-8"), "".join(head_lines).encode("utf-8"),
+        is_add=False, is_delete=False, is_rename=False, max_line_work=500,
+    )
+    assert omit is None
+    expected_body = "".join(
+        difflib.unified_diff(base_lines, head_lines, fromfile="a/big.txt", tofile="b/big.txt", n=3)
+    )
+    assert hunk == f"diff --git a/big.txt b/big.txt\n{expected_body}"
+
+    # 2. Pathological swapped unique lines exceeding max_line_work fail fast with diff_complexity_exceeded.
+    swapped_base = [f"u{i}\n" for i in range(40)]
+    swapped_head = [swapped_base[i ^ 1] for i in range(40)]
+    hunk_complex, omit_complex = _synthesize_unified_diff(
+        "swap.txt", "swap.txt",
+        "".join(swapped_base).encode("utf-8"), "".join(swapped_head).encode("utf-8"),
+        is_add=False, is_delete=False, is_rename=False, max_line_work=500,
+    )
+    assert hunk_complex == "" and omit_complex == "diff_complexity_exceeded"
+
+    # 3. Mode-only diff for a spaced path containing ' b/' matches the exact path and not the prefix.
+    spaced_mode_diff = (
+        "diff --git a/docs/a b/c b/docs/a b/c\n"
+        "old mode 100644\n"
+        "new mode 100755\n"
+    )
+    assert filter_unified_diff_by_paths(spaced_mode_diff, ("docs/a b/c",)) == spaced_mode_diff
+    assert filter_unified_diff_by_paths(spaced_mode_diff, ("docs/a",)) == ""
+
+
+

@@ -263,6 +263,12 @@ def _parse_diff_git_header(header: str) -> tuple[str, str] | None:
                 _strip_diff_path_prefix(first, "a/"),
                 _strip_diff_path_prefix('"b/' + tail, "b/"),
             )
+    if rest.startswith("a/") and (len(rest) - 5) >= 2 and (len(rest) - 5) % 2 == 0:
+        half = (len(rest) - 5) // 2
+        cand_a = rest[2 : 2 + half]
+        if rest[2 + half : 5 + half] == " b/" and rest[5 + half :] == cand_a:
+            norm = cand_a.lstrip("/")
+            return norm, norm
     m = _DIFF_GIT_RE.match(header)
     if m is not None:
         return (
