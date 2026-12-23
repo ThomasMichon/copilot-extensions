@@ -615,13 +615,23 @@ class FederationSpokeRuntime:
             return [], "incomplete"
         return rows, "complete"
 
+    async def _observe_worktrees(self) -> tuple[list[dict[str, Any]], CollectionStatus]:
+        try:
+            rows, completeness = await asyncio.wait_for(
+                local_owned_worktrees(self._app), timeout=_LOCAL_SNAPSHOT_TIMEOUT_S,
+            )
+            if len(_index_rows(rows, ("id", "worktree_id"))) != len(rows):
+                raise ValueError("unidentifiable or duplicate snapshot rows")
+        except Exception as exc:
+            log.debug("Federation collection worktrees incomplete (%s)", type(exc).__name__)
+            return [], "incomplete"
+        return rows, completeness
+
     async def collect_snapshot(self) -> SnapshotFrame:
         """Observe each local source independently; failure is not absence."""
         (agents, a), (worktrees, w), (sessions, s), (live_sessions, live) = await asyncio.gather(
             self._observe_collection("agents", lambda: local_agents(self._app), ("name",)),
-            self._observe_collection(
-                "worktrees", lambda: local_owned_worktrees(self._app), ("id", "worktree_id"),
-            ),
+            self._observe_worktrees(),
             self._observe_collection(
                 "sessions", self._managed_session_rows, ("session_id", "id"),
             ),
@@ -713,6 +723,10 @@ class FederationSpokeRuntime:
         self._last_completeness = completeness
         self._last_snapshot_at = time.monotonic()
         self._snapshot_pending = False
+        if completeness is not None and completeness.worktrees == "incomplete" and snap.worktrees:
+            # Existing hubs keep cached rows on incomplete snapshots; send positives as deltas.
+            self._publish_partial_worktrees(snap.worktrees, replay=True)
+            self._advance_legacy_replay()
         self._event_wake.set()
 
     def _advance_legacy_replay(self) -> None:
@@ -758,6 +772,8 @@ class FederationSpokeRuntime:
         )
         for name, kind, prev, keys in collections:
             if states.get(name) == "incomplete":
+                if kind == "worktree" and emit:
+                    self._publish_partial_worktrees(snap.worktrees, replay=replay)
                 continue
             current = _index_rows(getattr(snap, name), keys)
             if kind == "live_session":
@@ -778,6 +794,31 @@ class FederationSpokeRuntime:
                         self.client.enqueue_frame(frame)
             prev.clear()
             prev.update(current)
+
+    def _publish_partial_worktrees(self, rows: list[dict[str, Any]], *, replay: bool) -> None:
+        current = _index_rows(rows, ("id", "worktree_id"))
+        # An unavailable owner cannot disambiguate a known ID that now points elsewhere.
+        current = {
+            key: row for key, row in current.items()
+            if key not in self._prev_worktrees
+            or row.get("path") == self._prev_worktrees[key].get("path")
+        }
+        if not current:
+            return
+        if not self._collection_snapshots:
+            self._legacy_replay.remember("worktree", current, current)
+        previous = {
+            key: self._prev_worktrees[key] for key in current if key in self._prev_worktrees
+        }
+        frames = collection_deltas(
+            self.spoke_id, self.epoch, "worktree", previous, current, replay=replay,
+        )
+        if replay:
+            self._legacy_replay.extend(frames)
+        else:
+            for frame in frames:
+                self.client.enqueue_frame(frame)
+        self._prev_worktrees.update(current)
 
     async def _sync_loop(self) -> None:
         while not self._stop_event.is_set():

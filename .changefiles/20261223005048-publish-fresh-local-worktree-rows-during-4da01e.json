@@ -1,0 +1,9 @@
+{
+  "comment": "Publish fresh local worktree rows during incomplete federation snapshots without withdrawing unobserved worktrees.",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

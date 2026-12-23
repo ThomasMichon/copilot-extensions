@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Any
 
+from .federation_wire import CollectionStatus
+
 if TYPE_CHECKING:
     from fastapi import FastAPI
 
@@ -29,7 +31,7 @@ async def local_agents(app: FastAPI) -> list[dict[str, Any]]:
     return rows
 
 
-async def local_owned_worktrees(app: FastAPI) -> list[dict[str, Any]]:
+async def local_owned_worktrees(app: FastAPI) -> tuple[list[dict[str, Any]], CollectionStatus]:
     from .bridge_observations import local_machine
     from .routes.worktree_refresh import worktree_sources
     from .routes.worktrees import cache_for_app, is_native_local_source
@@ -45,7 +47,7 @@ async def local_owned_worktrees(app: FastAPI) -> list[dict[str, Any]]:
         if cfg.project and cfg.worktree_discovery and is_native_local_source(cfg, resolver)
     }
     if not owners:
-        return []
+        return [], "complete"
 
     cache = cache_for_app(app)
     warm = cache.warm_local_if_stale(owners, transport_free=True)
@@ -56,12 +58,14 @@ async def local_owned_worktrees(app: FastAPI) -> list[dict[str, Any]]:
     groups = cache.get_all()
     observations = cache._refresh.metadata().get("sources", {})
     rows: dict[str, dict[str, Any]] = {}
+    completeness: CollectionStatus = "complete"
     for owner in sorted(
         owners, key=lambda name: (name in inventory_only, bool(configured[name].host), name),
     ):
         state = observations.get(owner, {})
         if state.get("completeness") != "complete" or state.get("freshness") != "fresh":
-            raise RuntimeError("local worktree observation is incomplete or stale")
+            completeness = "incomplete"
+            continue
         for item in groups.get(owner, ()):
             if item.machine != machine:
                 raise RuntimeError("local worktree observation changed execution owner")
@@ -70,4 +74,4 @@ async def local_owned_worktrees(app: FastAPI) -> list[dict[str, Any]]:
             if previous is not None and previous.get("path") != row.get("path"):
                 raise RuntimeError("ambiguous local worktree identity")
             rows.setdefault(item.id, {**row, "agent": owner})
-    return list(rows.values())
+    return list(rows.values()), completeness
