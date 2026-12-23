@@ -1,9 +1,0 @@
-{
-  "comment": "Resolve cross-repository issue attribution from the calling worktree and allow verified public worktree aliases in branch names.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

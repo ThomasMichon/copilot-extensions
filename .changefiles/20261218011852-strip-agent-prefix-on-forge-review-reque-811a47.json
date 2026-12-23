@@ -1,9 +1,0 @@
-{
-  "comment": "Strip agent: prefix on forge review requests, push back when the requested reviewer already reviewed the current head, and allow auto-merge consent without prior review approval.",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

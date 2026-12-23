@@ -1,9 +1,0 @@
-{
-  "comment": "Harden footprint migration activation ordering, keep() qualification, Vault missing-context skip, POSIX bridge classification, and agent-pull-requests catalog entry",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

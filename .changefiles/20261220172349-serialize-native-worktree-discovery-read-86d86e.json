@@ -1,9 +1,0 @@
-{
-  "comment": "Serialize native worktree discovery reads per configured source",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

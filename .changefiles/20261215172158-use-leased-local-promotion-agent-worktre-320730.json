@@ -1,9 +1,0 @@
-{
-  "comment": "Use leased local-promotion agent-worktrees payload during legacy engine repair",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Support all five native Azure DevOps review vote codes in AdoReviewContext and azure_review_transport (#16590)",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

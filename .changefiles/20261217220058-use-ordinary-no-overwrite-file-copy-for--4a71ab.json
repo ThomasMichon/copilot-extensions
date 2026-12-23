@@ -1,9 +1,0 @@
-{
-  "comment": "Use ordinary no-overwrite file copy for staged deliverables to a configured local OneDrive folder.",
-  "changes": [
-    {
-      "plugin": "agent-conduct-guidance",
-      "type": "patch"
-    }
-  ]
-}

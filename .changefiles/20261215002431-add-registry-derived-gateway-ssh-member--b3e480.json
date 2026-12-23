@@ -1,9 +1,0 @@
-{
-  "comment": "Add registry-derived Gateway SSH member profiles, via ProxyJump, honest status, and hibernation-resilient supervisor",
-  "changes": [
-    {
-      "plugin": "fleet-manager",
-      "type": "patch"
-    }
-  ]
-}

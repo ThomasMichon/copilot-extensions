@@ -1,9 +1,0 @@
-{
-  "comment": "Allow explicit --rewrite-pr force-push for verified exclusively owned worktree branches without requiring a remote-head lease",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

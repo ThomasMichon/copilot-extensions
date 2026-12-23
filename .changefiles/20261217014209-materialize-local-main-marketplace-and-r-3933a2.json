@@ -1,9 +1,0 @@
-{
-  "comment": "Materialize local main-marketplace and refresh promoted overlays during fresh onboarding and footprint migrate; migrate runtime-root pointers and all-app legacy resolve-runtime shims reversibly",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "minor"
-    }
-  ]
-}

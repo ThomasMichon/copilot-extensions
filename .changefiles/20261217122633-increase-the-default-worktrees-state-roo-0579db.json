@@ -1,9 +1,0 @@
-{
-  "comment": "Increase Worktrees state-root lookup timeouts to ten seconds and preserve snapshot contributor headroom.",
-  "changes": [
-    {
-      "plugin": "agent-ssh",
-      "type": "patch"
-    }
-  ]
-}

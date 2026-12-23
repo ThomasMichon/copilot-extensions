@@ -1,9 +1,0 @@
-{
-  "comment": "Pick up process-telemetry BufferedSink startup lock-handoff fix and pull_requests.lifecycle.v1 schema registration",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

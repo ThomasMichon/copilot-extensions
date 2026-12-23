@@ -1,9 +1,0 @@
-{
-  "comment": "Fall back to prepared application bundled runtime/ helpers when decoupled application payloads omit scripts/",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

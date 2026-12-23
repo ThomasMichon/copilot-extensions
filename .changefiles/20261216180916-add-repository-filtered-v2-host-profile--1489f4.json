@@ -1,9 +1,0 @@
-{
-  "comment": "Add repository-filtered/v2 host profile and storage-version=4 PopulationClient support",
-  "changes": [
-    {
-      "plugin": "services/pr",
-      "type": "patch"
-    }
-  ]
-}

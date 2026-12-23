@@ -1,9 +1,0 @@
-{
-  "comment": "Prove dehydrated local parent records via catalog placement during owner resolution, report rehydrate guidance for dehydrated paired cleanup members, and pre-filter archived and absent paired tombstones before full YAML parsing during bulk cleanup",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

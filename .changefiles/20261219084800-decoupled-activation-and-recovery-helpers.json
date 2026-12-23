@@ -1,9 +1,0 @@
-{
-  "comment": "Fall back to local marketplace payload for agent-vault and agent-index activation helpers when decoupled prepared-application payloads omit scripts/",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

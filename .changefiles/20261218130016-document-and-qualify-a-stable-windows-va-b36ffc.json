@@ -1,9 +1,0 @@
-{
-  "comment": "Document and qualify a stable Windows Vault control credential launcher.",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

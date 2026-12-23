@@ -1,9 +1,0 @@
-{
-  "comment": "Remove unsupported --no-editable flag from uv pip install in governed OCI Containerfiles and fix services/pr override deduplication and extras.",
-  "changes": [
-    {
-      "plugin": "services/chat",
-      "type": "patch"
-    }
-  ]
-}

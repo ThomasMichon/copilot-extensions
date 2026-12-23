@@ -1,9 +1,0 @@
-{
-  "comment": "Honor install-footprint=new in standalone agent-worktrees GitHub peer slot resolution",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

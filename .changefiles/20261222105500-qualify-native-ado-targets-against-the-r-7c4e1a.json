@@ -1,9 +1,0 @@
-{
-  "comment": "Qualify native ADO targets against the running watch owner (native_target_match/v1, watch qualify-target, watch subscribe --expected-target-id)",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

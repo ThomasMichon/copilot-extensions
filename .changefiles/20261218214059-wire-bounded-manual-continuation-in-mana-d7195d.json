@@ -1,9 +1,0 @@
-{
-  "comment": "Wire bounded manual continuation in Manager self-install and bootstrap update entrypoints",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

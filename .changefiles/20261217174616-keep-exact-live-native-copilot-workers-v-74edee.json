@@ -1,9 +1,0 @@
-{
-  "comment": "Keep exact live native Copilot workers visible through incomplete Bridge inventory and identify unconfirmed mux candidates.",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

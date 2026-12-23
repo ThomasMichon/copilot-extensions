@@ -1,9 +1,0 @@
-{
-  "comment": "Discover registered command-emitter work independently of creation receipt retention.",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

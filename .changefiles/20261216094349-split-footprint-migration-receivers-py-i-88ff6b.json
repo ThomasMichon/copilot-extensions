@@ -1,9 +1,0 @@
-{
-  "comment": "Split footprint_migration_receivers.py into footprint_migration_footprints.py and footprint_migration_receivers.py to satisfy the 1000-line module size cap",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

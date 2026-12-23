@@ -1,9 +1,0 @@
-{
-  "comment": "Keep WezTerm tab opens on an existing mux and release the operation key after a confirmed pre-RPC socket refusal.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "dev"
-    }
-  ]
-}

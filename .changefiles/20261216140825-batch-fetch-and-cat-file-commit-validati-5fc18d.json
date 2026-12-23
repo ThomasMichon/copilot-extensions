@@ -1,9 +1,0 @@
-{
-  "comment": "Batch fetch and cat-file commit validation in GitLeaseStore.list_resources",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Skip undemanded ADO PR label reads and add negotiated v2 Retry-After transport reporting",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

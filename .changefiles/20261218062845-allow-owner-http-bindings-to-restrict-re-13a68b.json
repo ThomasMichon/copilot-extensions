@@ -1,9 +1,0 @@
-{
-  "comment": "Allow owner HTTP bindings to restrict request methods before credential lookup.",
-  "changes": [
-    {
-      "plugin": "agent-vault",
-      "type": "patch"
-    }
-  ]
-}

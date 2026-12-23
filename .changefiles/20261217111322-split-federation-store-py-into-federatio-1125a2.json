@@ -1,9 +1,0 @@
-{
-  "comment": "Split federation_store.py into federation_store_models.py, federation_store_queries.py, and federation_store.py to stay below the 1000-line module size cap.",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

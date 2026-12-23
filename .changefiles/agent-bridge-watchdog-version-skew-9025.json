@@ -1,9 +1,0 @@
-{
-  "comment": "Start watchdog replacements from the selected Bridge runtime, refuse stale startup before session recovery, and report provider refresh version skew with restart guidance.",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

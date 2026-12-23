@@ -1,9 +1,0 @@
-{
-  "comment": "Add native fleet-manager komodo-reconcile, render-reconcile-timer, and vault-token-fetch CLI subcommands for autonomous signed OCI Komodo convergence and machine-key-v1 Vault token acquisition",
-  "changes": [
-    {
-      "plugin": "fleet-manager",
-      "type": "patch"
-    }
-  ]
-}

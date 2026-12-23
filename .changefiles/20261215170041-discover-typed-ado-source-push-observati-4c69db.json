@@ -1,9 +1,0 @@
-{
-  "comment": "Discover typed ADO source-push observation support from the selected Worktrees runtime before dispatch.",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

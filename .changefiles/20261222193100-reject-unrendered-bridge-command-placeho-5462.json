@@ -1,9 +1,0 @@
-{
-  "comment": "Reject unrendered <placeholder> template tokens in server, auth, and url_secret command declarations during bridge validation so missing setup fails at config load instead of opaque auth/handshake errors.",
-  "changes": [
-    {
-      "plugin": "agent-mcp",
-      "type": "patch"
-    }
-  ]
-}

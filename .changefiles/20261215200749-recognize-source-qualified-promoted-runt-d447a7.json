@@ -1,9 +1,0 @@
-{
-  "comment": "Recognize source-qualified promoted runtimes as current and preserve incumbent commandBinding ownership during promoted legacy updates",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

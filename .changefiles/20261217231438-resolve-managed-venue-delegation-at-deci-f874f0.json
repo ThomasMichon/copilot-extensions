@@ -1,9 +1,0 @@
-{
-  "comment": "Resolve managed venue delegation at decision time rather than reading a session snapshot.",
-  "changes": [
-    {
-      "plugin": "agent-codespaces",
-      "type": "patch"
-    }
-  ]
-}

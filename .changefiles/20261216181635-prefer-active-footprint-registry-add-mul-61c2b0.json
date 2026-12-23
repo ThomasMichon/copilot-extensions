@@ -1,9 +1,0 @@
-{
-  "comment": "Prefer active footprint registry, add multi-repo aggregate scoping and per-vault batching, and support repository-independent default-vault resolution",
-  "changes": [
-    {
-      "plugin": "agent-vault",
-      "type": "minor"
-    }
-  ]
-}

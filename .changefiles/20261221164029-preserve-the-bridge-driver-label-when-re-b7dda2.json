@@ -1,9 +1,0 @@
-{
-  "comment": "Preserve the Bridge driver label when restarting and re-embodying a worktree.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

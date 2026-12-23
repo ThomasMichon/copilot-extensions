@@ -1,9 +1,0 @@
-{
-  "comment": "Compose typed ADO observation with fenced native source publication without changing worker policy.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

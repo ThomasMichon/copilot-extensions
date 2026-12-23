@@ -1,9 +1,0 @@
-{
-  "comment": "Retire obsolete installer-owned Linux user service registrations for machine-excluded runtimes without removing runtime state.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

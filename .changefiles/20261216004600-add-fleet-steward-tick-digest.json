@@ -1,9 +1,0 @@
-{
-  "comment": "Add compact byte-bounded tick digest (attention, cross-timezone delta, below-the-fold discovery counts, and --full on-demand audit) to fleet_steward_ledger",
-  "changes": [
-    {
-      "plugin": "agent-roles",
-      "type": "minor"
-    }
-  ]
-}

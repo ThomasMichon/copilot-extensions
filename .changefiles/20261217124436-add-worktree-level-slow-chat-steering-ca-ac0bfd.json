@@ -1,9 +1,0 @@
-{
-  "comment": "Add worktree-level slow-chat steering card badge and Textual modal UX consuming agent-dispatch /worktree-steers",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

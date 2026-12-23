@@ -1,9 +1,0 @@
-{
-  "comment": "Tolerate Windows reader contention in locks.write_lock/read_lock and configuration_resident discovery reads via ReplaceFileW fallback, bounded retry, and FILE_SHARE_DELETE (#17025)",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Add explicit gen-4 filtered storage profile supporting native ADO assigned.groups and 20-page multi-branch scans",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

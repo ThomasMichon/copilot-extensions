@@ -1,9 +1,0 @@
-{
-  "comment": "Distinguish durable private knowledge from session records and finished user output.",
-  "changes": [
-    {
-      "plugin": "harness-knowledge",
-      "type": "patch"
-    }
-  ]
-}

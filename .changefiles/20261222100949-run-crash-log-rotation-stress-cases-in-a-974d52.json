@@ -1,9 +1,0 @@
-{
-  "comment": "Run crash-log rotation stress cases in a child process so Windows can remove the test files after the log closes.",
-  "changes": [
-    {
-      "plugin": "context-handoff",
-      "type": "dev"
-    }
-  ]
-}

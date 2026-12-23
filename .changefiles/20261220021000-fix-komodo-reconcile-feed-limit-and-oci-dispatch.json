@@ -1,9 +1,0 @@
-{
-  "comment": "Bound default komodo-reconcile GitHub releases query to per_page=20 with a 16 MiB cap and dispatch publish-suite-oci.yml automatically after main promotion",
-  "changes": [
-    {
-      "plugin": "fleet-manager",
-      "type": "patch"
-    }
-  ]
-}

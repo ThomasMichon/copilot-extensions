@@ -1,9 +1,0 @@
-{
-  "comment": "Add standardized OCI service contracts, Containerfiles, signed suite-release, and controller reconciler",
-  "changes": [
-    {
-      "plugin": "fleet-manager",
-      "type": "minor"
-    }
-  ]
-}

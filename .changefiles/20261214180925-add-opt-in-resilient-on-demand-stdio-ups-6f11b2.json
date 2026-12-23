@@ -1,9 +1,0 @@
-{
-  "comment": "Add opt-in resilient on-demand stdio upstream reconnect, catalog caching, upstream idle timeout, and idempotency-gated mid-flight retry",
-  "changes": [
-    {
-      "plugin": "agent-mcp",
-      "type": "minor"
-    }
-  ]
-}

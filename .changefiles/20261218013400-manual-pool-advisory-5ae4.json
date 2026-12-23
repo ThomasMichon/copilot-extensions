@@ -1,9 +1,0 @@
-{
-  "comment": "Suggest one compatible configured pool without reading capacity or admitting placement",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

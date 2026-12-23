@@ -1,9 +1,0 @@
-{
-  "comment": "Report classified PR observation failures in JSON and accept complete Gitea responses when curl fails after receipt.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

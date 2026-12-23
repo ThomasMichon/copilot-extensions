@@ -1,9 +1,0 @@
-{
-  "comment": "Allow host plugin staging on trusted driver-exec container venues while keeping restricted containers fail-closed",
-  "changes": [
-    {
-      "plugin": "agent-containers",
-      "type": "patch"
-    }
-  ]
-}

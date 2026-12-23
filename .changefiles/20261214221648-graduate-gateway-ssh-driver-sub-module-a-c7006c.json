@@ -1,9 +1,0 @@
-{
-  "comment": "Graduate Gateway SSH driver sub-module and packaged ssh.driver modules into fleet-manager",
-  "changes": [
-    {
-      "plugin": "fleet-manager",
-      "type": "minor"
-    }
-  ]
-}

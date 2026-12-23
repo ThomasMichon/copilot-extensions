@@ -1,9 +1,0 @@
-{
-  "comment": "Require verified non-forcing update cutover and preserve failure without automatic stop/start fallback.",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

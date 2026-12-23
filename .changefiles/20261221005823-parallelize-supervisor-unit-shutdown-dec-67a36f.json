@@ -1,9 +1,0 @@
-{
-  "comment": "Parallelize supervisor unit shutdown, declare 360s start callback timeout, and widen one-time settle grace to 60s",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Preserve quoted arguments in Windows token commands.",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

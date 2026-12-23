@@ -1,9 +1,0 @@
-{
-  "comment": "Classify stateless agent-mcp bridge/forward stdio MCP servers as hosted sessions during footprint migration (E36)",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

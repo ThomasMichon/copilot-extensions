@@ -1,9 +1,0 @@
-{
-  "comment": "Add result_version=3 native ADO assigned_groups population profile with 20-page budget and retry_after_seconds",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

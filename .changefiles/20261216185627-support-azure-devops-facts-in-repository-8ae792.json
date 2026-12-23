@@ -1,9 +1,0 @@
-{
-  "comment": "Support azure-devops facts in repository_state and withhold premature merge_consent in repository_author",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

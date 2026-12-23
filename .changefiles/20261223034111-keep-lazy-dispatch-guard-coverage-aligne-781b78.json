@@ -1,9 +1,0 @@
-{
-  "comment": "Keep lazy dispatch guard coverage aligned with the real command registrations.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Sync vendored peer_launch.py with scoped agent-pull-requests -> agent-worktrees telemetry handoff forwarding",
-  "changes": [
-    {
-      "plugin": "agent-logger",
-      "type": "patch"
-    }
-  ]
-}

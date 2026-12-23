@@ -1,9 +1,0 @@
-{
-  "comment": "Support all five native Azure DevOps review vote codes across review_intent, review_executor, terminal_recovery, and tracked_publication (#16590)",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

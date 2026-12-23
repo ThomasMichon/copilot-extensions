@@ -1,9 +1,0 @@
-{
-  "comment": "Expose control-only standing next-task evidence with exact revisions and bounded reads",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

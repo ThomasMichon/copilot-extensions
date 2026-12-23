@@ -1,9 +1,0 @@
-{
-  "comment": "Route selected user deliverables through configured storage and verify handover separately from session staging.",
-  "changes": [
-    {
-      "plugin": "agent-conduct-guidance",
-      "type": "patch"
-    }
-  ]
-}

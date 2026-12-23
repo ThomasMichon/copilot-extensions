@@ -1,9 +1,0 @@
-{
-  "comment": "Ground backlog-triager identity and global recipe in live source inspection, simplicity filtering, and fix-ready briefs for downstream fix dispatch",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

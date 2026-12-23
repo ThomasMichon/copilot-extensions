@@ -1,9 +1,0 @@
-{
-  "comment": "Support URL-bound Vault fields in multiple custom authentication headers",
-  "changes": [
-    {
-      "plugin": "agent-vault",
-      "type": "patch"
-    }
-  ]
-}

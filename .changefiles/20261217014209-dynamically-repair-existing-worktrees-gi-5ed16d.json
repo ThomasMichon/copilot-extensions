@@ -1,9 +1,0 @@
-{
-  "comment": "Dynamically repair existing worktrees' .github/copilot/settings.local.json overlays on launch, sync, bind-session, and background SessionStart; include worktree/knowledge-class repos.yaml checkouts and heal main-marketplace and default GitHub entries",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "minor"
-    }
-  ]
-}

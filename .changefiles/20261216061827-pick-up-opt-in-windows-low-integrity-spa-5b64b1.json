@@ -1,9 +1,0 @@
-{
-  "comment": "Pick up opt-in Windows low_integrity spawn in shared agent-procutil and ssh-manager runtime (#16571).",
-  "changes": [
-    {
-      "plugin": "agent-logger",
-      "type": "patch"
-    }
-  ]
-}

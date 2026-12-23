@@ -1,9 +1,0 @@
-{
-  "comment": "Temporarily relax $ErrorActionPreference around native stderr redirections in agent-machines init.ps1 (health gate, non-uv lib install, activate, and version-slot gc) so Windows PowerShell 5.1 does not turn informational stderr lines such as `gc: legacy-bytecode` into a terminating NativeCommandError",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

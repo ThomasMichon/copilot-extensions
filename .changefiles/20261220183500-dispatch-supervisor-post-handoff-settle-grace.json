@@ -1,9 +1,0 @@
-{
-  "comment": "Grant a bounded post-acquisition settle grace in ensure_supervisor() so a slow predecessor handoff does not starve the new supervisor's first-cycle retry window",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Add generic driver-based ssh self-update tier and sweep SSH driver convergence",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

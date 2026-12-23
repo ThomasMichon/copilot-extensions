@@ -1,9 +1,0 @@
-{
-  "comment": "Worktree Manager doctor now discovers a complete selected application slot on a clean new-footprint install that has no footprint-migration receipt, so core.installed is true and the runtime smoke gate agrees with native readiness. A damaged or incomplete slot still fails closed.",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

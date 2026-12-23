@@ -1,9 +1,0 @@
-{
-  "comment": "Load semantic model slots and role overrides strictly from the consumer harness model-slots.toml catalog (default-only built-in fallback).",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

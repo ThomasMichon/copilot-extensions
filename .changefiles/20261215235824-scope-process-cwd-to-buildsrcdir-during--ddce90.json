@@ -1,9 +1,0 @@
-{
-  "comment": "Scope process CWD to BuildSrcDir during agent-dispatch install.ps1 package installs so dependency policy resolves inside the snapshot root",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

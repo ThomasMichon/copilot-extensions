@@ -1,9 +1,0 @@
-{
-  "comment": "Restart an already-running legacy watch daemon onto the newly activated slot during install/update",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

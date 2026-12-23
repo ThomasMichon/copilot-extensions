@@ -1,9 +1,0 @@
-{
-  "changes": [
-    {
-      "type": "patch",
-      "plugin": "agent-dispatch"
-    }
-  ],
-  "comment": "Isolate agent-dispatch supervisor startup from coordinator service.env and load supervisor.env so coordinator-only federation/pool flags never leak into managed lanes or disable core_v2"
-}

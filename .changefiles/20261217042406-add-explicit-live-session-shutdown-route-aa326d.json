@@ -1,9 +1,0 @@
-{
-  "comment": "Add explicit live-session shutdown route emitting terminal session_ended and immediate federation notification",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

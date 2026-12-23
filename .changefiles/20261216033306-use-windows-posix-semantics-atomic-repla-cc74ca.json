@@ -1,9 +1,0 @@
-{
-  "comment": "Use Windows POSIX-semantics atomic replace with bounded retry and FILE_SHARE_DELETE status reads in supervisor_status_io",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

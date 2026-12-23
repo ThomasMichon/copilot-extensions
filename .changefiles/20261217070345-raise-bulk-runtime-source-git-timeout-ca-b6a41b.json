@@ -1,9 +1,0 @@
-{
-  "comment": "Raise bulk runtime-source Git timeout cap to 600s with env override and retryable Windows staging cleanup",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "dev"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Execute all author and reviewer CLI verbs standalone via in-process protocol drivers with automatic dynamic subscription lifecycle tracking and zero agent-worktrees PR fallback.",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "minor"
-    }
-  ]
-}

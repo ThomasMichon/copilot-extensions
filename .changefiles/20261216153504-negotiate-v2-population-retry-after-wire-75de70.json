@@ -1,9 +1,0 @@
-{
-  "comment": "Negotiate v2 population Retry-After wire reporting and enforce endpoint-wide observer cooldown",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

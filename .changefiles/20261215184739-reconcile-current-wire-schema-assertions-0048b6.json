@@ -1,9 +1,0 @@
-{
-  "comment": "Reconcile current wire-schema assertions and restore live-question capture coverage without changing historical fixtures.",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

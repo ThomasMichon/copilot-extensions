@@ -1,9 +1,0 @@
-{
-  "comment": "Ignore stale inherited legacy AGENT_DISPATCH_INSTALL_DIR when running from an apps/agent-dispatch slot under install-footprint=new",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "dev"
-    }
-  ]
-}

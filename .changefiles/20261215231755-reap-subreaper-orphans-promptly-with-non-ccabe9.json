@@ -1,9 +1,0 @@
-{
-  "comment": "Reap subreaper orphans promptly with non-consuming waitid probe and rate-limited fallback",
-  "changes": [
-    {
-      "plugin": "libs/copilot-driver-core",
-      "type": "patch"
-    }
-  ]
-}

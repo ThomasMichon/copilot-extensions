@@ -1,9 +1,0 @@
-{
-  "comment": "Support checkout-free Azure DevOps canonical repo identity, endpoint-scoped credential resolution, and create/merge --dry-run prerequisite parity",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}
