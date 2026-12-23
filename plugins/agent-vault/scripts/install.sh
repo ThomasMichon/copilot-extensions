@@ -200,6 +200,15 @@ _install_self_stage_directory() {
 
 _vault_cleanup_stage_free_command() {
     trap '' HUP INT TERM
+    if [[ -n "$setup_guardian" ]]; then
+        local parent_pid ignored
+        parent_pid="$(ps -o ppid= -p "$setup_guardian")" || parent_pid=""
+        if [[ "$parent_pid" =~ ^[[:blank:]]*${dispatcher_pid}[[:blank:]]*$ ]]; then
+            kill -TERM "$setup_guardian" || true
+            IFS= read -r -t 2 ignored <&27 || true
+        fi
+    fi
+    exec 27<&-
     if [[ -n "$guardian" ]]; then
         trap '' PIPE
         case "${1:-}" in
@@ -259,13 +268,82 @@ _vault_deadline_temp_parent() (
     printf '%s\n' "$parent"
 )
 
-_vault_open_stage_free_channels() {
-    local parent
+_vault_create_stage_free_channels() {
+    local parent directory
+    set +m
     if [[ -z "${TMPDIR:-}" ]] || ! parent="$(_vault_deadline_temp_parent "$TMPDIR")"; then
         parent="$(_vault_deadline_temp_parent /tmp)" || return
     fi
-    channel_dir="$(mktemp -d "$parent/agent-vault-deadline.XXXXXXXX")" || return
-    mkfifo -m 600 "$channel_dir/lifetime" "$channel_dir/result" "$channel_dir/grace" &&
+    directory="$(mktemp -d "$parent/agent-vault-deadline.XXXXXXXX")" || return
+    printf 'directory:%s\n' "$directory" || return
+    mkfifo -m 600 "$directory/lifetime" "$directory/result" "$directory/grace"
+}
+
+_vault_guard_stage_free_setup() {
+    local self worker alarm="" cancelled=0 status=0
+    trap 'cancelled=1' HUP INT TERM
+    self="$(exec /bin/sh -c 'printf "%s" "$PPID"')" || return 1
+    printf 'guardian:%s\n' "$self" || return 1
+    set -m
+    _vault_create_stage_free_channels &
+    worker=$!
+    if [[ "$timed" == 1 ]]; then
+        # Bound startup even if the caller is lost before the lifetime pipe exists.
+        (
+            set +m
+            /bin/sleep "$deadline" || exit 1
+            kill -TERM "$self" || exit 1
+            /bin/sleep 2
+        ) &
+        alarm=$!
+    fi
+    if [[ "$cancelled" == 0 ]]; then
+        wait "$worker" || status=$?
+        (( status > 128 )) || worker=""
+    fi
+    if [[ -n "$alarm" ]]; then
+        kill -KILL -- "-$alarm" || true
+        wait "$alarm" || true
+    fi
+    if [[ "$cancelled" != 0 ]]; then
+        if [[ -n "$worker" ]]; then
+            kill -KILL -- "-$worker" || true
+            wait "$worker" || true
+        fi
+        return 1
+    fi
+    printf 'setup:%s\n' "$status"
+}
+
+_vault_open_stage_free_channels() {
+    local frame remaining
+    # Bootstrap on an anonymous pipe so scratch discovery and creation are already timed.
+    exec 27< <(_vault_guard_stage_free_setup)
+    while :; do
+        if [[ "$timed" == 1 ]]; then
+            remaining=$((deadline - SECONDS))
+            (( remaining > 0 )) || return 124
+            IFS= read -r -t "$remaining" frame <&27 || return 124
+        else
+            IFS= TMOUT=0 read -r frame <&27 || return 1
+        fi
+        case "$frame" in
+            guardian:*)
+                setup_guardian="${frame#guardian:}"
+                [[ "$setup_guardian" =~ ^[1-9][0-9]*$ ]] || return 1
+                ;;
+            directory:*) channel_dir="${frame#directory:}" ;;
+            setup:*)
+                setup_guardian=""
+                [[ "$frame" == setup:0 && -n "$channel_dir" ]] || return 1
+                break
+                ;;
+            *) return 1 ;;
+        esac
+    done
+    exec 27<&-
+    [[ ! -L "$channel_dir" && -p "$channel_dir/lifetime" &&
+       -p "$channel_dir/result" && -p "$channel_dir/grace" ]] &&
         # Temporary read/write opens let us acquire disjoint ends without blocking.
         { exec 22<"$channel_dir/lifetime" 23>"$channel_dir/lifetime" \
                24<"$channel_dir/result" 25>"$channel_dir/result" \
@@ -330,16 +408,29 @@ _vault_guard_stage_free_command() {
 _vault_marketplace_command() {
     local deadline="${AGENT_VAULT_INSTALL_DEADLINE_SEC:-${COPILOT_PLUGIN_INSTALL_DEADLINE_SEC:-480}}"
     [[ "$deadline" =~ ^-?[0-9]+$ ]] || deadline=480
-    local guardian="" launching=1 pending=0 timed=0 channel_dir="" result
+    local guardian="" launching=1 pending=0 timed=0 channel_dir="" result setup_result=0
+    local setup_guardian="" dispatcher_pid SECONDS=0
+    dispatcher_pid="$(exec /bin/sh -c 'printf "%s" "$PPID"')" || return 1
+    [[ "$dispatcher_pid" =~ ^[1-9][0-9]*$ ]] || return 1
     trap '_vault_interrupt_stage_free_command 129' HUP
     trap '_vault_interrupt_stage_free_command 130' INT
     trap '_vault_interrupt_stage_free_command 143' TERM
     if [[ "$deadline" != -* && ! "$deadline" =~ ^0+$ ]]; then
         timed=1
+        deadline="${deadline#"${deadline%%[!0]*}"}"
+        [[ ${#deadline} -le 18 ]] || deadline=480
     fi
-    if ! _vault_open_stage_free_channels 2>/dev/null; then
+    _vault_open_stage_free_channels 2>/dev/null || setup_result=$?
+    if [[ "$setup_result" != 0 ]]; then
         launching=0
-        _vault_interrupt_stage_free_command 1
+        _vault_interrupt_stage_free_command "$setup_result"
+    fi
+    if [[ "$timed" == 1 ]]; then
+        deadline=$((deadline - SECONDS))
+        if (( deadline <= 0 )); then
+            launching=0
+            _vault_interrupt_stage_free_command 124
+        fi
     fi
     # The guardian is outside both the dispatcher and command groups.
     set -m

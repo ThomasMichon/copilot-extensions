@@ -408,6 +408,71 @@ def test_stage_free_marketplace_command_uses_trusted_temp_parent(
     assert not (stamp_home / ".agent-vault").exists()
 
 
+@pytest.mark.parametrize("slow_tool", ["stat", "mkfifo"])
+def test_stage_free_marketplace_command_bounds_channel_setup(
+    stamp_home: Path, packaged_installer: Path, slow_tool: str,
+) -> None:
+    scratch = stamp_home / "scratch"
+    scratch.mkdir(mode=0o700)
+    tools = stamp_home / "test-bin"
+    tools.mkdir(mode=0o700)
+    tool = tools / slow_tool
+    real_tool = shutil.which(slow_tool)
+    assert real_tool is not None
+    tool.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$$" > "$HOME/channel-setup"\nsleep 3\n'
+        f'exec {shlex.quote(real_tool)} "$@"\n',
+        encoding="utf-8",
+    )
+    tool.chmod(0o700)
+
+    result = _invoke(
+        stamp_home, packaged=packaged_installer, action="status",
+        deadline_variable="AGENT_VAULT_INSTALL_DEADLINE_SEC", tmpdir=scratch,
+    )
+    assert result.returncode == 124, result.stdout + result.stderr
+    _assert_exited(int((stamp_home / "channel-setup").read_text(encoding="utf-8")))
+    assert "No deploy manifest" not in result.stdout
+    assert not list(scratch.iterdir())
+    assert not (stamp_home / ".agent-vault").exists()
+
+
+def test_stage_free_marketplace_command_reaps_setup_after_dispatcher_loss(
+    stamp_home: Path, packaged_installer: Path,
+) -> None:
+    tools = stamp_home / "test-bin"
+    tools.mkdir(mode=0o700)
+    stat_tool = tools / "stat"
+    stat_tool.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$$" > "$HOME/channel-setup"\nexec sleep 30\n', encoding="utf-8",
+    )
+    stat_tool.chmod(0o700)
+    env = {
+        "PATH": os.pathsep.join((str(tools), os.environ.get("PATH", os.defpath))),
+        "HOME": str(stamp_home),
+        "XDG_CONFIG_HOME": str(stamp_home / ".config"),
+        "AGENT_VAULT_INSTALL_DEADLINE_SEC": "2",
+    }
+    with subprocess.Popen(
+        ["bash", str(packaged_installer), "status"], cwd=stamp_home.parent,
+        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    ) as dispatcher:
+        try:
+            marker = stamp_home / "channel-setup"
+            until = time.monotonic() + 2
+            while not (marker.is_file() and marker.stat().st_size):
+                assert dispatcher.poll() is None
+                assert time.monotonic() < until, "channel setup did not start"
+                time.sleep(0.01)
+            dispatcher.kill()
+            dispatcher.wait(timeout=2)
+            _assert_exited(int(marker.read_text(encoding="utf-8")))
+        finally:
+            if dispatcher.poll() is None:
+                dispatcher.kill()
+    assert not (stamp_home / ".agent-vault").exists()
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux uses Python for pre-stage ACL admission")
 def test_staged_marketplace_uninstall_bounds_pre_stage_python_probe(
     stamp_home: Path, packaged_installer: Path,

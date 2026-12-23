@@ -18,13 +18,18 @@ ENGINE = INSTALLER.parents[3] / "libs" / "installer-engine" / "installer-engine.
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="native POSIX service contract")
 
 
+@pytest.fixture
+def tmp_path(tmp_path: Path) -> Path:
+    return tmp_path.resolve()
+
+
 def _functions() -> str:
     text = INSTALLER.read_text(encoding="utf-8")
     bodies = []
     for name in (
         "_vault_selected_generation", "_publish_service_assets", "_install_service",
         "_prepare_service_installation", "_write_askpass", "do_install", "do_update",
-        "do_start", "_vault_check_path_root", "_prepare_vault_directory",
+        "do_start", "_vault_check_path_root", "_vault_unix_directory_owner_mode", "_prepare_vault_directory",
     ):
         match = re.search(rf"^{name}\(\) \{{.*?^\}}", text, re.M | re.S)
         assert match, name
