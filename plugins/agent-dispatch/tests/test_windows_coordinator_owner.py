@@ -1,14 +1,20 @@
 from __future__ import annotations
 
+import argparse
 import ctypes
 from ctypes import wintypes
 import os
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
+from zdd import routing
 from zdd.diagnostics import process_start_time
 
-from agent_dispatch import cutover_process, windows_coordinator_owner as owner
+from agent_dispatch import config, cutover_process, procutil, single_instance, source_start
+from agent_dispatch import windows_coordinator_owner as owner
+from agent_dispatch.coordinator_cli import _cmd_cutover
 
 
 @pytest.mark.parametrize(("incumbent", "matches"), [
@@ -102,3 +108,61 @@ def test_windows_owner_requires_live_exact_process_identity() -> None:
     owner.require_same_owner(pid, birth, successor=True)
     with pytest.raises(owner.CoordinatorTokenContextError, match="process identity changed"):
         owner.require_same_owner(pid, str(int(birth) + 1), successor=True)
+
+
+@pytest.mark.parametrize("route_changes", [False, True])
+def test_source_cutover_requires_under_lock_admission_for_the_same_route(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, route_changes: bool,
+) -> None:
+    locked = False
+    reads = 0
+    attempts: list[int] = []
+
+    def acquire() -> bool:
+        nonlocal locked
+        assert not locked
+        locked = True
+        return True
+
+    def release() -> None:
+        nonlocal locked
+        assert locked
+        locked = False
+
+    def read_route(_root: Path, *, strict: bool) -> dict[str, Any]:
+        nonlocal reads
+        assert locked and strict
+        reads += 1
+        pid = 42 if reads == 1 else 43
+        return {"active": routing.Endpoint("127.0.0.1", 9847, pid, process_start_time="100").to_dict()}
+
+    def inspect_token(pid: int, birth: str) -> bool:
+        assert locked and (pid, birth) == (42, "100")
+        attempts.append(pid)
+        if not route_changes:
+            raise PermissionError("fixture denies process control")
+        return True
+
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path))
+    monkeypatch.setenv("AGENT_DISPATCH_ROUTING_DIR", str(tmp_path))
+    monkeypatch.setattr(config, "load_config", config.Config)
+    monkeypatch.setattr(config, "reconcile_route_error", lambda *_a, **_kw: None)
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    monkeypatch.setattr(single_instance, "SingleInstance", lambda _: SimpleNamespace(
+        acquire=acquire, release=release,
+    ))
+    monkeypatch.setattr(owner, "is_windows", lambda: True)
+    monkeypatch.setattr(owner, "_same_process_token", inspect_token)
+    monkeypatch.setattr(routing, "read_table", read_route)
+    monkeypatch.setattr(procutil, "spawn_dispatch_daemon", lambda *_a, **_kw: pytest.fail(
+        "refused cutover must not spawn a candidate",
+    ))
+    args = argparse.Namespace(json=True, force=False, recover=False, health_timeout=1.0, drain_timeout=1.0)
+    if route_changes:
+        with pytest.raises(RuntimeError, match="preflight route changed"):
+            _cmd_cutover(args, source_replacement=True, source_environment=dict(os.environ))
+    else:
+        assert _cmd_cutover(args, source_replacement=True, source_environment=dict(os.environ)) == 3
+    assert attempts == [42]
+    assert reads == (2 if route_changes else 1)
+    assert not locked
