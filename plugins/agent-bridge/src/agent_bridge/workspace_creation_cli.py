@@ -120,7 +120,6 @@ def create(
     from . import __main__ as core
     from .client import BridgeClientError
     from .protocol import (
-        KEYED_WORKSPACE_NO_PAIR_PROTOCOL_VERSION,
         PROVIDER_CREATION_PROTOCOL_VERSION,
         WORKSPACE_CREATION_PROTOCOL_VERSION,
     )
@@ -132,15 +131,14 @@ def create(
 
     provider_instance = getattr(args, "provider_instance", False)
     no_pair = bool(getattr(args, "no_pair", False))
-    required_protocol = (
-        PROVIDER_CREATION_PROTOCOL_VERSION
-        if provider_instance
-        else (
-            KEYED_WORKSPACE_NO_PAIR_PROTOCOL_VERSION
-            if no_pair
-            else WORKSPACE_CREATION_PROTOCOL_VERSION
-        )
-    )
+    if provider_instance:
+        required_protocol = PROVIDER_CREATION_PROTOCOL_VERSION
+    elif no_pair:
+        from .protocol import KEYED_WORKSPACE_NO_PAIR_PROTOCOL_VERSION
+
+        required_protocol = KEYED_WORKSPACE_NO_PAIR_PROTOCOL_VERSION
+    else:
+        required_protocol = WORKSPACE_CREATION_PROTOCOL_VERSION
     _hold_protocol_floor(client, required_protocol)
     if getattr(args, "min_daemon_protocol", None):
         _hold_protocol_floor(client, args.min_daemon_protocol)
@@ -158,9 +156,9 @@ def create(
         charter=getattr(args, "charter", None), model=getattr(args, "model", None),
         effort=getattr(args, "effort", None), force_new=True,
         creation_key=args.creation_key, creation_prompt=prompt,
-        no_pair=no_pair,
         provider_instance=provider_instance,
         request_timeout=core._startup_request_timeout(),
+        **({"no_pair": True} if no_pair else {}),
         **({"worktree_writer": worktree_writer} if worktree_writer is not None else {}),
         **({"dispatch_origin": dispatch_origin} if dispatch_origin is not None else {}),
     )
