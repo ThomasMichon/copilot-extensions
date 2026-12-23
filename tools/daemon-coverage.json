@@ -587,6 +587,7 @@
       "r:plugins/agent-ssh/scripts/installer_driver.py::execute::Popen": 1,
       "r:plugins/agent-vault/scripts/installer_driver.py::execute::Popen": 1,
       "r:plugins/agent-worktrees/scripts/installer_driver.py::execute::Popen": 1,
+      "r:plugins/agent-worktrees/scripts/project_manager_update.py::install::Popen": 1,
       "r:plugins/agent-worktrees/scripts/runtime_install_driver.py::_execute::Popen": 1,
       "r:plugins/agent-worktrees/scripts/runtime_install_driver.py::adopt_broker::Popen": 1,
       "r:worktree-manager/scripts/installer_driver.py::execute::Popen": 1,
