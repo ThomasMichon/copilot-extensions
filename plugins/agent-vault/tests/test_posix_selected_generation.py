@@ -417,6 +417,7 @@ def test_posix_generation_probe_uses_the_selected_isolated_runtime(
         scripts = payload / "scripts"
         scripts.mkdir(parents=True)
         (payload / "plugin.json").write_text('{"name":"agent-vault"}', encoding="utf-8")
+        shutil.copyfile(PLUGIN / "pyproject.toml", payload / "pyproject.toml")
         shutil.copyfile(PLUGIN / "scripts/vault_linux_install_path.py", scripts / "vault_linux_install_path.py")
         (project / "native.json").write_text('{"enabled":true}', encoding="utf-8")
         (scripts / "runtime-activation.sh").write_text(
@@ -432,6 +433,7 @@ def test_posix_generation_probe_uses_the_selected_isolated_runtime(
         script = scripts / "install.sh"
         script.write_text(
             prefix + '[[ "$(umask)" =~ ^0*2$ ]] || exit 91\n'
+            + _function("_vault_initialize_paths") + "\n_vault_initialize_paths\n"
             + f'[[ "$INSTALL_DIR" == {shlex.quote(str(home / "relative-vault"))} ]] || exit 92\n'
             + suffix, encoding="utf-8",
         )
@@ -447,7 +449,7 @@ def test_posix_generation_probe_uses_the_selected_isolated_runtime(
     environment["AGENT_RT_ROOT"] = str(project)
     if staged:
         environment.update({
-            "HOME": f"{home}/", "AGENT_VAULT_CONFIG": "native.json", "FIXTURE_PYTHON": str(python),
+            "HOME": f"{home.parent}//{home.name}/", "AGENT_VAULT_CONFIG": "native.json", "FIXTURE_PYTHON": str(python),
         })
     command = [bash, str(script), "start"]
     if staged:
