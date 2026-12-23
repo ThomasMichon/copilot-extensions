@@ -32,7 +32,7 @@ class RemoteSessionBusy(RuntimeError):
 
 def has_local_launch_options(request: StartSessionRequest) -> bool:
     return any((
-        request.worktree_id, request.creation_key, request.provider_instance,
+        request.worktree_id, request.creation_key, request.no_pair, request.provider_instance,
         request.copilot_args, request.env, request.mcp_servers,
         request.model, request.effort, request.parity_fault,
         request.anchor_direct, request.anchor_break_glass,
