@@ -31,6 +31,7 @@ from agent_logger.sync.usage_evidence_protection import (
     RedactedEvidenceFile,
     is_v2_usage_evidence_manifest,
     redact_sharded_evidence_bundle,
+    try_publish_unredacted_v2_member,
 )
 from agent_logger.sync.worktree_state_preservation import refuse_collection_destination
 from agent_logger.usage_ledger import (
@@ -645,6 +646,16 @@ def _publish_protected(
             except OSError as exc:
                 return PushResult(ok=False, detail=f"unsafe destination: {exc}")
             if not redacting:
+                handled, b_copied, b_bytes, b_total, b_err = try_publish_unredacted_v2_member(
+                    source, dest, rel, v2_evidence_sessions, locked_paths,
+                )
+                if b_err is not None:
+                    return PushResult(ok=False, detail=b_err)
+                if handled:
+                    copied += b_copied
+                    nbytes += b_bytes
+                    current += b_total
+                    continue
                 if _fs._needs_copy(src_file, dst_file):
                     try:
                         _fs._copy_replace(src_file, dst_file)

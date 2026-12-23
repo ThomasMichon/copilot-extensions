@@ -31,6 +31,7 @@ from agent_logger.usage_ledger import (
     _encode_bounded_json,
     load_sharded_evidence_manifest,
     usage_evidence_shard_name,
+    usage_evidence_shard_number,
 )
 
 SourceRevision = tuple[int, int, int, int, int]
@@ -269,3 +270,137 @@ def redact_sharded_evidence_bundle(
         manifest=manifest_file,
         source_shard_names=frozenset(ordered_shard_names),
     )
+
+
+def publish_unredacted_v2_evidence_bundle(
+    src_session: Path,
+    dst_session: Path,
+) -> tuple[bool, int, int, int]:
+    """Publish a v2 sharded evidence bundle shards-first with atomic manifest replace.
+
+    Returns ``(handled, copied_files, copied_bytes, total_members)``. Returns
+    ``(False, 0, 0, 0)`` when ``usage-evidence.json`` is absent or not a v2
+    manifest so callers fall through to ordinary per-file copy.
+    """
+    from agent_logger.sync.protected_archive_receipts import _atomic_replace_regular
+    from agent_logger.sync.targets import filesystem as _fs
+
+    src_manifest = src_session / ARTIFACT
+    if not is_v2_usage_evidence_manifest(src_manifest):
+        return False, 0, 0, 0
+    manifest_raw, manifest_stat = _read_verified_file(
+        src_manifest, ARTIFACT, max_bytes=MAX_BYTES,
+    )
+    manifest_doc = json.loads(manifest_raw)
+    source_shards: dict[str, tuple[bytes, os.stat_result]] = {}
+
+    def _read_shard(name: str, limit: int) -> bytes | None:
+        try:
+            data, info = _read_verified_file(src_session / name, name, max_bytes=limit)
+        except FileNotFoundError:
+            return None
+        source_shards[name] = (data, info)
+        return data
+
+    _, _, ordered_shards = load_sharded_evidence_manifest(
+        manifest_doc, _read_shard, expected_session_id=src_session.name,
+    )
+
+    def _file_tuple(path: Path) -> tuple[int, int] | None:
+        try:
+            info = _fs._lstat(path)
+        except OSError:
+            return None
+        if _fs.is_link_or_reparse(path, info.st_mode) or not stat.S_ISREG(info.st_mode):
+            return None
+        return info.st_size, info.st_mtime_ns
+
+    dst_manifest = dst_session / ARTIFACT
+    prior_dst_manifest = _file_tuple(dst_manifest)
+    copied = 0
+    nbytes = 0
+    newly_copied: list[Path] = []
+    try:
+        for shard_name in ordered_shards:
+            src_shard = src_session / shard_name
+            dst_shard = dst_session / shard_name
+            if _fs._needs_copy(src_shard, dst_shard):
+                _fs._copy_replace(src_shard, dst_shard)
+                newly_copied.append(dst_shard)
+                copied += 1
+                nbytes += source_shards[shard_name][1].st_size
+        if _fs._needs_copy(src_manifest, dst_manifest):
+            temp = dst_manifest.with_name(f".{ARTIFACT}.{_fs.short_unique_id()}.tmp")
+            temp_io = _fs._windows_extended_path(temp)
+            try:
+                with open(temp_io, "xb") as out:
+                    out.write(manifest_raw)
+                    out.flush()
+                    os.fsync(out.fileno())
+                try:
+                    os.utime(temp_io, ns=(manifest_stat.st_atime_ns, manifest_stat.st_mtime_ns))
+                    os.chmod(temp_io, stat.S_IMODE(manifest_stat.st_mode))
+                except OSError:
+                    pass
+                _atomic_replace_regular(temp, dst_manifest)
+            finally:
+                _fs._unlink_replace_target(temp)
+            copied += 1
+            nbytes += manifest_stat.st_size
+    except Exception:
+        if _file_tuple(dst_manifest) == prior_dst_manifest:
+            for path in newly_copied:
+                _fs._unlink_replace_target(path)
+        raise
+
+    keep = set(ordered_shards)
+    try:
+        with os.scandir(_fs._windows_extended_path(dst_session)) as listing:
+            stale = [
+                entry.name
+                for entry in listing
+                if usage_evidence_shard_number(entry.name) is not None
+                and entry.name not in keep
+            ]
+    except OSError:
+        stale = []
+    for stale_name in stale:
+        _fs._unlink_replace_target(dst_session / stale_name)
+    return True, copied, nbytes, len(ordered_shards) + 1
+
+
+def try_publish_unredacted_v2_member(
+    source: Path,
+    dest: Path,
+    rel: Path,
+    seen_sessions: set[str],
+    locked_paths: list[Path],
+) -> tuple[bool, int, int, int, str | None]:
+    """Handle one session member if it belongs to an unredacted v2 evidence bundle.
+
+    Returns ``(handled, copied, nbytes, total_members, error_detail)``.
+    """
+    from agent_logger.sync.protected_archive_receipts import ProtectedArchiveError
+    from agent_logger.sync.targets import filesystem as _fs
+    from agent_logger.usage_ledger import is_usage_evidence_member
+
+    parts = rel.parts
+    if len(parts) != 3 or parts[0] != "session-state" or not is_usage_evidence_member(parts[2]):
+        return False, 0, 0, 0, None
+    sid = parts[1]
+    if sid in seen_sessions:
+        return True, 0, 0, 0, None
+    try:
+        handled, b_copied, b_bytes, b_total = publish_unredacted_v2_evidence_bundle(
+            source / "session-state" / sid, dest / "session-state" / sid,
+        )
+    except (_fs._LockedSourceFile, _fs._SourceChangedDuringCopy, _protection.SourceChangedError):
+        seen_sessions.add(sid)
+        locked_paths.append(Path("session-state") / sid / ARTIFACT)
+        return True, 0, 0, 0, None
+    except (OSError, ProtectedArchiveError, UsageEvidenceError) as exc:
+        return True, 0, 0, 0, f"copy failed for {rel}: {exc}"
+    if handled:
+        seen_sessions.add(sid)
+        return True, b_copied, b_bytes, b_total, None
+    return False, 0, 0, 0, None

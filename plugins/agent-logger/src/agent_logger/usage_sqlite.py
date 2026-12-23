@@ -368,7 +368,10 @@ def iter_sqlite_session_usage_pages(
                 }
                 if not set(_REQUIRED).issubset(schema):
                     raise UsageReadError("accounting store required columns are missing")
-                declared_lower = {column.lower() for column in schema}
+                declared_lower = {
+                    row[1].lower()
+                    for row in connection.execute("PRAGMA table_xinfo(assistant_usage_events)")
+                }
                 rowid_column = next(
                     (alias for alias in ("_rowid_", "rowid", "oid") if alias not in declared_lower),
                     None,

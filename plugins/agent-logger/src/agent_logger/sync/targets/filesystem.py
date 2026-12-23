@@ -1767,13 +1767,9 @@ class FilesystemTarget(Target):
                 source_files = _iter_publication_source_files(
                     source, detritus.roots, include_sessions, batch_mode=batch_mode,
                 )
+                v2_evidence_sessions: set[str] = set()
                 for src_file in source_files:
                     rel = src_file.relative_to(source)
-                    # Marker reserved only for identified publications (see
-                    # publication_admission.check_publication_identity).
-                    # Case-insensitive: a case-insensitive destination
-                    # filesystem resolves any differently-cased spelling to
-                    # the same real marker path.
                     is_root_marker = (
                         rel.parent == Path(".")
                         and src_file.name.casefold() == marker_name_casefold
@@ -1789,17 +1785,19 @@ class FilesystemTarget(Target):
                         _ensure_relative_directory(dest, rel.parent)
                     except OSError as exc:
                         return PushResult(ok=False, detail=f"unsafe destination: {exc}")
+                    if len(rel.parts) == 3 and rel.parts[0] == "session-state" and rel.parts[2].startswith("usage-evidence."):
+                        from agent_logger.sync.usage_evidence_protection import try_publish_unredacted_v2_member
+                        handled, b_copied, b_bytes, _, b_err = try_publish_unredacted_v2_member(
+                            source, dest, rel, v2_evidence_sessions, locked_paths,
+                        )
+                        if b_err is not None:
+                            return PushResult(ok=False, detail=b_err)
+                        if handled:
+                            copied += b_copied; nbytes += b_bytes
+                            continue
                     if _needs_copy(src_file, dst_file):
                         try:
-                            # Replace by unlink-then-copy, never truncate-in-place. A
-                            # destination written read-only by another syncer (e.g. the
-                            # legacy session-sync's ``.session-origin.json`` provenance
-                            # markers, chmod'd 0444 and surfaced as the DOS read-only
-                            # attribute over CIFS) cannot be truncate-opened, so a plain
-                            # ``copy2`` would raise EPERM and abort the entire push --
-                            # and with it the post-push notify. Unlinking needs only
-                            # write permission on the parent directory, which we have,
-                            # so it succeeds regardless of the file's own mode.
+                            # Unlink-then-copy handles read-only destination files (e.g. CIFS 0444).
                             _copy_replace(src_file, dst_file)
                         except OSError as exc:
                             if isinstance(exc, (_LockedSourceFile, _SourceChangedDuringCopy)):

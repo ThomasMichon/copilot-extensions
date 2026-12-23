@@ -32,6 +32,7 @@ from agent_logger.analytics_pricing import (
     resolve_timezone,
 )
 from agent_logger.journal_chain import segment_number
+from agent_logger.usage_ledger import usage_evidence_shard_number
 from agent_logger.source_roots import (
     ArchiveSource,
     _optional_directory,
@@ -132,6 +133,20 @@ def _session_fingerprint(
         if ref.store is not None:
             for sidecar in _CONSUMED_ARCHIVE_SIDECARS:
                 parts.append(f"{sidecar}={_stat_token(ref.store / f'{ref.id}.{sidecar}')}")
+            shard_prefix = f"{ref.id}."
+            arc_shards: list[tuple[int, str, str]] = []
+            try:
+                for child in ref.store.iterdir():
+                    if not child.name.startswith(shard_prefix):
+                        continue
+                    logical = child.name[len(shard_prefix) :]
+                    snum = usage_evidence_shard_number(logical)
+                    if snum is not None:
+                        arc_shards.append((snum, logical, _stat_token(child)))
+            except OSError:
+                pass
+            for _, sname, stok in sorted(arc_shards):
+                parts.append(f"{sname}={stok}")
     else:
         ev_tok = _stat_token(ref.path / sessions.EVENTS_MEMBER)
         if ev_tok == "absent":
@@ -139,15 +154,22 @@ def _session_fingerprint(
         for member in _CONSUMED_LIVE_MEMBERS:
             parts.append(f"{member}={_stat_token(ref.path / member)}")
         rotated: list[tuple[int, str, str]] = []
+        ev_shards: list[tuple[int, str, str]] = []
         try:
             for child in ref.path.iterdir():
                 num = segment_number(child.name)
                 if num is not None:
                     rotated.append((num, child.name, _stat_token(child)))
+                    continue
+                snum = usage_evidence_shard_number(child.name)
+                if snum is not None:
+                    ev_shards.append((snum, child.name, _stat_token(child)))
         except OSError:
             pass
         for _, name, tok in sorted(rotated):
             parts.append(f"{name}={tok}")
+        for _, sname, stok in sorted(ev_shards):
+            parts.append(f"{sname}={stok}")
     return "|".join(parts)
 
 

@@ -858,3 +858,209 @@ def test_redacted_push_preserves_prior_manifest_on_pre_rename_failure_and_reuses
     assert pub_stats["usage"]["by_model"]["model-a"]["calls"] == 4
 
 
+def test_paged_sqlite_reader_skips_generated_rowid_alias_with_duplicates(tmp_path: Path) -> None:
+    """Finding 5028199836: PRAGMA table_xinfo detects generated _rowid_ columns."""
+    db_path = tmp_path / "generated-rowid.db"
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE assistant_usage_events ("
+            "session_id TEXT, created_at TEXT, model TEXT, api_call_id TEXT, "
+            "turn_index INTEGER, "
+            "_rowid_ INTEGER GENERATED ALWAYS AS (min(turn_index, 2)) VIRTUAL)"
+        )
+        conn.executemany(
+            "INSERT INTO assistant_usage_events "
+            "(session_id, created_at, model, api_call_id, turn_index) VALUES (?,?,?,?,?)",
+            [("s1", "2026-01-01T00:00:00Z", "m", f"gen-{i}", i) for i in range(1, 5)],
+        )
+    pages = list(iter_sqlite_session_usage_pages(db_path, "s1", max_rows=2, max_pages=10))
+    assert [len(p) for p in pages] == [2, 2]
+    assert [r["values"]["api_call_id"] for p in pages for r in p] == [f"gen-{i}" for i in range(1, 5)]
+
+
+def test_rotated_head_first_targz_with_workspace_sidecar_reads_sharded_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 5028199860: rotated head-first TAR staging forwards v2 shards before cleanup."""
+    monkeypatch.setattr(usage_ledger, "MAX_RECORDS", 2)
+    monkeypatch.setattr(usage_ledger, "MAX_SESSION_RECORDS", 2 * usage_ledger.MAX_SHARDS)
+    sid = "rot-head-first"
+    src_dir = tmp_path / "src" / sid
+    src_dir.mkdir(parents=True)
+    # Rotated journal: head links to events.1.jsonl, neither carries transcript usage.
+    (src_dir / "events.1.jsonl").write_text(
+        json.dumps({"id": "e0", "type": "session.start", "timestamp": "2026-01-01T00:00:00Z", "data": {"sessionId": sid}}) + "\n",
+        encoding="utf-8",
+    )
+    (src_dir / "events.jsonl").write_text(
+        json.dumps({"type": "journal.link", "previous": "events.1.jsonl"}) + "\n"
+        + json.dumps({"id": "e1", "type": "assistant.message", "timestamp": "2026-01-01T00:00:05Z"}) + "\n",
+        encoding="utf-8",
+    )
+    coverage = {"session-store": "captured", "transcript": "captured"}
+    records = [
+        {
+            "source": "session-store",
+            "session_id": sid,
+            "values": {
+                "created_at": f"2026-01-01T00:00:{i:02d}Z",
+                "model": "model-a",
+                "api_call_id": f"rot-{i}",
+                "input_tokens": 10,
+                "output_tokens": 3,
+            },
+        }
+        for i in range(5)
+    ]
+    assert merge_session_evidence_pages(src_dir, sid, [records], coverage=coverage)
+    manifest = json.loads((src_dir / ARTIFACT).read_text(encoding="utf-8"))
+    assert len(manifest["shards"]) == 3
+
+    arc_dir = tmp_path / "arc"
+    arc_dir.mkdir()
+    (arc_dir / f"{sid}.workspace.yaml").write_text(f"id: {sid}\n", encoding="utf-8")
+    tar_path = arc_dir / f"{sid}.tar.gz"
+    # Head-first TAR so _tar_needs_staging_fast returns False and iter_events_lines falls back on rotation.
+    with tarfile.open(tar_path, "w:gz") as tf:
+        for name in ("events.jsonl", "events.1.jsonl", ARTIFACT, *[e["name"] for e in manifest["shards"]]):
+            tf.add(src_dir / name, arcname=name)
+
+    ref = SessionRef(id=sid, kind="archive", path=tar_path, store=arc_dir)
+    stats = analytics.analyze_session(ref, machine="synthetic")
+    assert stats is not None
+    assert stats["accounting_source"] == "usage-evidence"
+    assert stats["usage"]["by_model"]["model-a"]["calls"] == 5
+    assert stats["usage"]["by_model"]["model-a"]["input_tokens_total"] == 50
+
+
+def test_analytics_daily_fingerprint_invalidates_on_live_and_sidecar_shard_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 5028199708: live and adjacent archive shard tampering/deletion invalidates cache."""
+    from agent_logger import analytics_daily
+
+    monkeypatch.setattr(usage_ledger, "MAX_RECORDS", 2)
+    monkeypatch.setattr(usage_ledger, "MAX_SESSION_RECORDS", 2 * usage_ledger.MAX_SHARDS)
+    sid = "fp-shard"
+    session = _create_session(tmp_path / "live", sid, include_transcript_usage=False)
+    coverage = {"session-store": "captured", "transcript": "captured"}
+    records = [
+        {
+            "source": "session-store",
+            "session_id": sid,
+            "values": {
+                "created_at": f"2026-01-01T00:00:{i:02d}Z",
+                "model": "model-a",
+                "api_call_id": f"fp-{i}",
+                "input_tokens": 10,
+                "output_tokens": 2,
+            },
+        }
+        for i in range(4)
+    ]
+    assert merge_session_evidence_pages(session, sid, [records], coverage=coverage)
+    manifest = json.loads((session / ARTIFACT).read_text(encoding="utf-8"))
+    shard2_name = manifest["shards"][1]["name"]
+    shard2_path = session / shard2_name
+    shard2_orig = shard2_path.read_bytes()
+
+    live_ref = SessionRef(id=sid, kind="live", path=session, store=session.parent)
+    fp_initial = analytics_daily._session_fingerprint(live_ref)
+    assert fp_initial is not None and shard2_name in fp_initial
+
+    # Tampering with shard2 changes fingerprint (cache miss -> integrity check fires).
+    shard2_path.write_bytes(shard2_orig.replace(b'"input_tokens": 10', b'"input_tokens": 99', 1))
+    fp_tampered = analytics_daily._session_fingerprint(live_ref)
+    assert fp_tampered != fp_initial
+
+    # Deleting shard2 changes fingerprint too.
+    shard2_path.unlink()
+    fp_deleted = analytics_daily._session_fingerprint(live_ref)
+    assert fp_deleted != fp_initial and fp_deleted != fp_tampered
+
+    # Adjacent archive sidecar shards also participate in archive fingerprint.
+    arc_dir = tmp_path / "arc"
+    arc_dir.mkdir()
+    zip_path = arc_dir / f"{sid}.zip"
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.write(session / "events.jsonl", arcname="events.jsonl")
+    (arc_dir / f"{sid}.{ARTIFACT}").write_bytes((session / ARTIFACT).read_bytes())
+    (arc_dir / f"{sid}.{manifest['shards'][0]['name']}").write_bytes(
+        (session / manifest["shards"][0]["name"]).read_bytes()
+    )
+    adj_shard2 = arc_dir / f"{sid}.{shard2_name}"
+    adj_shard2.write_bytes(shard2_orig)
+
+    arc_ref = SessionRef(id=sid, kind="archive", path=zip_path, store=arc_dir)
+    arc_fp_initial = analytics_daily._session_fingerprint(arc_ref)
+    assert arc_fp_initial is not None and shard2_name in arc_fp_initial
+    adj_shard2.unlink()
+    assert analytics_daily._session_fingerprint(arc_ref) != arc_fp_initial
+
+
+@pytest.mark.parametrize("essential", [False, True])
+def test_unredacted_sync_publishes_shards_first_and_preserves_prior_on_interruption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, essential: bool,
+) -> None:
+    """Finding 5028199776: non-redacting sync publishes shards first and keeps prior on error."""
+    from agent_logger.sync.targets import filesystem as fs_mod
+
+    monkeypatch.setattr(usage_ledger, "MAX_RECORDS", 2)
+    monkeypatch.setattr(usage_ledger, "MAX_SESSION_RECORDS", 2 * usage_ledger.MAX_SHARDS)
+    cfg = _cfg(tmp_path, essential=essential)
+    cfg._data["sync"]["usage_capture"] = False
+    sid = f"unredacted-{'ess' if essential else 'all'}"
+    session = _create_session(cfg.sync_source, sid, include_transcript_usage=False)
+    coverage = {"session-store": "captured", "transcript": "captured"}
+
+    def _recs(n: int) -> list[dict[str, Any]]:
+        return [
+            {
+                "source": "session-store",
+                "session_id": sid,
+                "values": {
+                    "created_at": f"2026-01-01T00:00:{i:02d}Z",
+                    "model": "model-a",
+                    "api_call_id": f"u-{i}",
+                    "input_tokens": 10,
+                    "output_tokens": 2,
+                },
+            }
+            for i in range(n)
+        ]
+
+    assert merge_session_evidence_pages(session, sid, [_recs(4)], coverage=coverage)
+    assert engine.run_sync(cfg) == 0
+
+    published = tmp_path / "dest" / "synthetic" / "session-state" / sid
+    prior_manifest_bytes = (published / ARTIFACT).read_bytes()
+    prior_manifest = json.loads(prior_manifest_bytes)
+    prior_shards = {
+        e["name"]: (published / e["name"]).read_bytes() for e in prior_manifest["shards"]
+    }
+
+    # Update to 6 records (3 shards) and fail when copying the 3rd shard.
+    assert merge_session_evidence_pages(session, sid, [_recs(6)], coverage=coverage)
+    new_manifest = json.loads((session / ARTIFACT).read_text(encoding="utf-8"))
+    failing_shard = new_manifest["shards"][-1]["name"]
+    real_copy = fs_mod._copy_replace
+
+    def fail_on_last_shard(src: Path, dst: Path) -> None:
+        if dst.name == failing_shard:
+            raise OSError("simulated mid-bundle shard copy failure")
+        real_copy(src, dst)
+
+    monkeypatch.setattr(fs_mod, "_copy_replace", fail_on_last_shard)
+    assert engine.run_sync(cfg) != 0
+
+    # Prior manifest and its shards remain completely intact and readable.
+    assert (published / ARTIFACT).read_bytes() == prior_manifest_bytes
+    for name, raw in prior_shards.items():
+        assert (published / name).read_bytes() == raw
+    pub_ref = SessionRef(id=sid, kind="live", path=published, store=published.parent)
+    stats = analytics.analyze_session(pub_ref, machine="synthetic")
+    assert stats is not None
+    assert stats["usage"]["by_model"]["model-a"]["calls"] == 4
+
+
+

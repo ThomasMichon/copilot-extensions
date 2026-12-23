@@ -885,10 +885,10 @@ def iter_events_lines(
         for req_name in ("workspace.yaml", "origin.json"):
             if req_name in wanted_meta and req_name in oversized_meta:
                 raise ValueError(oversized_meta[req_name])
-        if usage_evidence_error_sink is not None and "usage-evidence.json" in oversized_meta:
-            usage_evidence_error_sink["usage-evidence.json"] = oversized_meta[
-                "usage-evidence.json"
-            ]
+        if usage_evidence_error_sink is not None:
+            for err_name, err_msg in oversized_meta.items():
+                if is_usage_evidence_member(err_name):
+                    usage_evidence_error_sink[err_name] = err_msg
         if meta_sink is not None:
             for mname in wanted_meta:
                 if mname == "usage-evidence.json" and mname in oversized_meta:
@@ -900,6 +900,15 @@ def iter_events_lines(
                     if mpath is not None and mpath.is_file()
                     else None
                 )
+            if "usage-evidence.json" in wanted_meta:
+                for mname, mpath in staged.items():
+                    if mname == "usage-evidence.json" or not is_usage_evidence_member(mname):
+                        continue
+                    if mname in oversized_meta or not mpath.is_file():
+                        continue
+                    meta_sink[mname] = _read_file_bounded(
+                        mpath, _MAX_USAGE_EVIDENCE_BYTES, mname
+                    )
             if meta_done_sink is not None:
                 meta_done_sink.append(True)
         if wrapper_prefix_sink is not None and not found_canonical:
