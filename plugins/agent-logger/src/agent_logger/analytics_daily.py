@@ -107,21 +107,19 @@ def _stat_token(path: Path) -> str:
 def _index_archive_store_shards(store: Path) -> dict[str, list[tuple[int, str, str]]]:
     """Scan *store* once and map ``session_id -> [(shard_num, logical_name, stat_token)]``."""
     index: dict[str, list[tuple[int, str, str]]] = {}
-    marker = ".usage-evidence."
+    ci = store_is_case_insensitive(store)
     try:
         with os.scandir(store) as entries:
             for entry in entries:
-                pos = entry.name.find(marker)
+                folded = entry.name.casefold() if ci else entry.name
+                pos = folded.rfind(".usage-evidence.")
                 if pos <= 0:
                     continue
-                sid = entry.name[:pos]
-                logical = entry.name[pos + 1 :]
+                logical = folded[pos + 1 :]
                 snum = usage_evidence_shard_number(logical)
-                if snum is None:
-                    continue
-                index.setdefault(sid, []).append(
-                    (snum, logical, _stat_token(Path(entry.path)))
-                )
+                if snum is not None:
+                    key = folded[:pos] if ci else entry.name[:pos]
+                    index.setdefault(key, []).append((snum, logical, _stat_token(Path(entry.path))))
     except OSError:
         return {}
     return index
@@ -134,6 +132,7 @@ def _session_fingerprint(
     venue_kind: str | None = None,
     source_marker_token: str | None = None,
     archive_shard_index: dict[str, list[tuple[int, str, str]]] | None = None,
+    archive_store_case_insensitive: bool | None = None,
 ) -> str | None:
     """Fingerprint every file and provenance input consumed by ``analyze_session``."""
     parts = [
@@ -157,13 +156,10 @@ def _session_fingerprint(
         if ref.store is not None:
             for sidecar in _CONSUMED_ARCHIVE_SIDECARS:
                 parts.append(f"{sidecar}={_stat_token(ref.store / f'{ref.id}.{sidecar}')}")
-            if archive_shard_index is not None:
-                arc_shards = archive_shard_index.get(ref.id, [])
-            elif (ref.store / f"{ref.id}.usage-evidence.json").is_file():
-                arc_shards = _index_archive_store_shards(ref.store).get(ref.id, [])
-            else:
-                arc_shards = []
-            for _, sname, stok in sorted(arc_shards):
+            ci = store_is_case_insensitive(ref.store) if archive_store_case_insensitive is None else archive_store_case_insensitive
+            sid_key = ref.id.casefold() if ci else ref.id
+            shards_map = archive_shard_index if archive_shard_index is not None else _index_archive_store_shards(ref.store)
+            for _, sname, stok in sorted(shards_map.get(sid_key, [])):
                 parts.append(f"{sname}={stok}")
     else:
         ev_tok = _stat_token(ref.path / sessions.EVENTS_MEMBER)
@@ -532,21 +528,19 @@ def compile_daily_analytics(
         if sdt is not None:
             since_cutoff_epoch = (sdt - timedelta(days=2)).timestamp()
 
-    store_shard_indexes: dict[Path, dict[str, list[tuple[int, str, str]]]] = {}
+    store_shard_indexes: dict[Path, tuple[bool, dict[str, list[tuple[int, str, str]]]]] = {}
     for source_key, source_layout, venue_kind, refs in sources:
         for ref in refs:
             cache_key = f"{source_key}::{ref.id}::{since or 'all'}"
+            store_ci: bool | None = None
             shard_index: dict[str, list[tuple[int, str, str]]] | None = None
             if ref.is_archive and ref.store is not None:
-                shard_index = store_shard_indexes.get(ref.store)
-                if shard_index is None:
-                    shard_index = _index_archive_store_shards(ref.store)
-                    store_shard_indexes[ref.store] = shard_index
+                if ref.store not in store_shard_indexes:
+                    store_shard_indexes[ref.store] = (store_is_case_insensitive(ref.store), _index_archive_store_shards(ref.store))
+                store_ci, shard_index = store_shard_indexes[ref.store]
             fp = _session_fingerprint(
-                ref,
-                source_layout=source_layout,
-                venue_kind=venue_kind,
-                archive_shard_index=shard_index,
+                ref, source_layout=source_layout, venue_kind=venue_kind,
+                archive_shard_index=shard_index, archive_store_case_insensitive=store_ci,
             )
             cached = cache_entries.get(cache_key) if fp and use_cache else None
             if (

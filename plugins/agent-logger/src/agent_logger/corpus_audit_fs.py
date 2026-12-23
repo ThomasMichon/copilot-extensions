@@ -9,7 +9,7 @@ import tarfile
 import tempfile
 import zipfile
 import zlib
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -19,6 +19,7 @@ from agent_logger.analytics_io import detect_archive_wrapper_prefix
 from agent_logger.session_codecs import ArchiveMemberDigest, Codec
 from agent_logger.source_roots import SourceLayoutError
 from agent_logger.sync.provenance import existing_real_directory, is_link_or_reparse
+from agent_logger.usage_ledger import usage_evidence_shard_number
 
 _MAX_TREE_FILES = 20_000
 _MAX_ABANDONED_CHILDREN = 20
@@ -51,6 +52,11 @@ def parse_sidecar_filename(
         target = suffix.casefold() if case_insensitive else suffix
         if folded.endswith(target) and len(name) > len(suffix):
             return name[: -len(suffix)], member
+    pos = folded.rfind(".usage-evidence.")
+    if pos > 0:
+        logical = folded[pos + 1 :]
+        if usage_evidence_shard_number(logical) is not None:
+            return name[:pos], logical
     return None
 
 
@@ -253,10 +259,25 @@ def sidecars_agree_with_archive_hashed(
     mismatches: list[str] = []
     sidecar_stamps: dict[Path, FileStamp] = {}
     sidecar_hashes: dict[str, str] = {}
-    for member in READER_PREFERRED_SIDECARS:
+    resolved_paths = (
+        sidecar_paths
+        if sidecar_paths is not None
+        else sidecar_paths_for_id(archived_root, session_id)
+    )
+    extra_members = sorted(
+        {
+            *(m for m in resolved_paths if m not in READER_PREFERRED_SIDECARS),
+            *(
+                m
+                for m in archive_digests
+                if usage_evidence_shard_number(m) is not None
+            ),
+        }
+    )
+    for member in (*READER_PREFERRED_SIDECARS, *extra_members):
         sc_path = (
-            sidecar_paths[member]
-            if sidecar_paths is not None and member in sidecar_paths
+            resolved_paths[member]
+            if member in resolved_paths
             else archived_root / f"{session_id}.{member}"
         )
         try:
@@ -399,7 +420,9 @@ class ArchivedStoreIndex:
         found.sort(key=lambda p: p.name)
         return found
 
-    def sidecars_for(self, session_id: str) -> dict[str, Path]:
+    def sidecars_for(
+        self, session_id: str, *, extra_members: Iterable[str] = ()
+    ) -> dict[str, Path]:
         self._ensure_fresh()
         key = self._key(session_id)
         found: dict[str, Path] = {}
@@ -411,9 +434,10 @@ class ArchivedStoreIndex:
             if is_link_or_reparse(existing, info.st_mode) or not stat.S_ISREG(info.st_mode):
                 raise SourceLayoutError(f"session sidecar is not regular: {existing}")
             found[member] = existing
-        # O(1) direct probe for unindexed reader-preferred sidecars catches
-        # same-tick concurrent creations even when directory mtime is unchanged.
-        for member in READER_PREFERRED_SIDECARS:
+        # O(1) direct probe for unindexed reader-preferred sidecars and known
+        # archive evidence shards catches same-tick concurrent creations even
+        # when directory mtime is unchanged, without extra directory scans.
+        for member in (*READER_PREFERRED_SIDECARS, *extra_members):
             if member in found:
                 continue
             cand = self.root / f"{session_id}.{member}"
@@ -472,11 +496,14 @@ def sidecar_paths_for_id(
     session_id: str,
     *,
     store_index: ArchivedStoreIndex | None = None,
+    extra_members: Iterable[str] = (),
 ) -> dict[str, Path]:
     """Return ``{member_name: path}`` for all recognized sidecars of *session_id*."""
     if store_index is not None and store_index.root == archived_root:
-        return store_index.sidecars_for(session_id)
-    return ArchivedStoreIndex(archived_root).sidecars_for(session_id)
+        return store_index.sidecars_for(session_id, extra_members=extra_members)
+    return ArchivedStoreIndex(archived_root).sidecars_for(
+        session_id, extra_members=extra_members
+    )
 
 
 def read_present_sidecars_bounded(

@@ -9,8 +9,11 @@ archive codecs. Explicit `push` and rescue publication do not modify their
 inputs to create accounting. Dry runs create no accounting files.
 
 Machine-local configuration `sync.usage_capture` is a boolean, default `true`.
-Set it to `false` to retain the previous raw-only behavior. Repository config
-does not gain authority to change this setting or select an accounting store.
+Set it to `false` to retain the previous raw-only behavior. Machine-local
+`sync.usage_capture_sharded` is a boolean, default `false`, gating producer
+emission of version `2` sharded manifests for single oversized sessions.
+Repository config does not gain authority to change either setting or select
+an accounting store.
 The producer reads the sibling `session-store.db` in a read-only SQLite
 transaction, including committed WAL records, and modern transcript
 `session.usage_record` events. It neither copies DB/WAL independently nor uses
@@ -20,7 +23,8 @@ SQLite immutable mode. Repo admission applies before selecting store rows.
 
 The JSON schema is `agent-logger.usage-evidence`, version `1` for sessions that
 fit within one bounded artifact (`<= 20,000` records and `<= 16 MiB`), or
-version `2` for oversized sessions that span bounded shards. Each version `1`
+version `2` for oversized sessions that span bounded shards when
+`sync.usage_capture_sharded` is enabled. Each version `1`
 artifact contains its session identity, current source coverage and normalized
 records with a source-qualified key, scalar values and observed multiplicity.
 A version `2` `usage-evidence.json` is a bounded manifest listing immutable
@@ -30,6 +34,27 @@ content-addressed sibling shards (`usage-evidence.<n>.<sha256-16>.json`, schema
 SHA-256 digest verification. Store rows and transcript observations remain
 separate: consumers must not sum competing sources or interpret an observation
 key as a cross-source billable call identity.
+
+### Phased rollout and compatibility
+
+Because older analytics readers ignore manifests without a top-level `records`
+list and older `session_files: essential` transfer peers omit shard files,
+version `2` follows an expand-then-enable sequence:
+
+1. **Receiver expansion (default in this release):** Analytics readers,
+   daily compilers, feature enrichment, `essential`-only sync filters,
+   redaction and corpus audit/normalization accept both version `1` and
+   version `2` artifacts while producers keep emitting version `1` only unless
+   `sync.usage_capture_sharded: true` is configured.
+2. **Producer opt-in:** Enable `sync.usage_capture_sharded: true` on machines
+   only after every analytics hub and `essential`-only sync peer consuming that
+   corpus supports version `2`. A future release may flip the default only
+   after the supported reader-upgrade and rollback window closes.
+3. **Rollback and version `1` retention:** Version `1` remains the canonical
+   format for all sessions within 20,000 records and 16 MiB and is not retired.
+   Setting `sync.usage_capture_sharded: false` stops new version `2` emission
+   fail-closed while leaving any previously captured version `1` or version `2`
+   manifest and shards intact.
 
 Values allow only model, original timestamp, call/session/agent lineage,
 integer token buckets, duration, request multiplier and provider nano-AIU

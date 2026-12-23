@@ -113,17 +113,12 @@ def test_usage_capture_splits_large_corpus_without_raising_reader_budget(tmp_pat
         assert published.read_bytes() == (session / ARTIFACT).read_bytes()
 
 
-def test_usage_capture_retains_oversized_session_failure_and_captures_siblings(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from agent_logger import usage_sqlite
-
-    monkeypatch.setattr(usage_sqlite, "MAX_SESSION_PAGES", 1)
+def test_usage_capture_retains_oversized_session_failure_and_captures_siblings(tmp_path: Path) -> None:
     sessions = _large_store(tmp_path, {"healthy": 2, "oversized": 20001})
     result = capture_usage(tmp_path, None)
     assert result.updated == 1
     assert result.failures == (
-        "oversized: session-store capture: accounting store read exceeded paged session row budget",
+        "oversized: session-store capture: accounting store read exceeded row budget",
     )
     assert not (sessions["oversized"] / ARTIFACT).exists()
     assert (sessions["healthy"] / ARTIFACT).is_file()

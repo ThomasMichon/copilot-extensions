@@ -87,6 +87,10 @@ DEFAULTS: dict[str, Any] = {
         # source sets its own name to run in parallel.
         "lock_name": "session-sync.lock",
         "usage_capture": True,
+        # Opt-in rollout gate for sharded v2 usage-evidence on single oversized
+        # sessions (>20,000 rows or >16 MiB); enable after readers/transfers
+        # support v2 manifests and canonical shards.
+        "usage_capture_sharded": False,
         # Target-independent post-push notify. After any successful push the
         # engine fires a best-effort HTTP POST to `url` (JSON body
         # {"machine": <machine>}; `{machine}` in the url is also substituted),

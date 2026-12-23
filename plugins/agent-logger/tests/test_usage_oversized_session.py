@@ -105,12 +105,15 @@ def _create_distinct_store(source: Path, sid: str, row_count: int, *, start_idx:
     return db_path
 
 
-def _cfg(tmp_path: Path, *, essential: bool = False) -> Config:
+def _cfg(
+    tmp_path: Path, *, essential: bool = False, usage_capture_sharded: bool = True,
+) -> Config:
     data = load_config(home=tmp_path / "home", include_repo=False).as_dict()
     data["sync"]["source"] = str(tmp_path / "source")
     data["sync"]["targets"]["local"]["path"] = str(tmp_path / "dest")
     data["sync"]["compact"] = {"enabled": False}
     data["sync"]["process_logs"] = {"enabled": False}
+    data["sync"]["usage_capture_sharded"] = usage_capture_sharded
     if essential:
         data["sync"]["session_files"] = "essential"
     data["machine"] = {"name": "synthetic"}
@@ -134,7 +137,7 @@ def test_single_oversized_session_above_per_read_and_artifact_caps_end_to_end(
         read_sqlite_usage(db_path, {sid})
 
     # Scheduled capture makes bounded progress and produces a sharded v2 manifest.
-    result = capture_usage(cfg.sync_source, None)
+    result = capture_usage(cfg.sync_source, None, allow_sharded=True)
     assert result.complete
     assert result.updated == 1
     assert result.failures == ()
@@ -165,7 +168,7 @@ def test_single_oversized_session_above_per_read_and_artifact_caps_end_to_end(
 
     # Re-running capture is a no-op (no double-counting, mtime preserved).
     mtime_before = manifest_path.stat().st_mtime_ns
-    rerun = capture_usage(cfg.sync_source, None)
+    rerun = capture_usage(cfg.sync_source, None, allow_sharded=True)
     assert rerun.complete
     assert rerun.updated == 0
     assert manifest_path.stat().st_mtime_ns == mtime_before
@@ -239,7 +242,7 @@ def test_oversized_session_incremental_update_retires_stale_shards(tmp_path: Pat
     session = _create_session(tmp_path, sid, include_transcript_usage=False)
     _create_distinct_store(tmp_path, sid, initial_rows)
 
-    first = capture_usage(tmp_path, None)
+    first = capture_usage(tmp_path, None, allow_sharded=True)
     assert first.complete
     assert first.updated == 1
     manifest_path = session / ARTIFACT
@@ -249,7 +252,7 @@ def test_oversized_session_incremental_update_retires_stale_shards(tmp_path: Pat
     old_shard_names = {entry["name"] for entry in old_manifest["shards"]}
 
     _create_distinct_store(tmp_path, sid, 250, start_idx=initial_rows)
-    updated = capture_usage(tmp_path, None)
+    updated = capture_usage(tmp_path, None, allow_sharded=True)
     assert updated.complete
     assert updated.updated == 1
     new_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -353,7 +356,9 @@ def test_interrupted_sharded_write_preserves_last_good_manifest_and_shards(
         }
 
     coverage = {"session-store": "captured", "transcript": "captured"}
-    assert merge_session_evidence_pages(session, "s1", [[_rec(i) for i in range(6)]], coverage=coverage)
+    assert merge_session_evidence_pages(
+        session, "s1", [[_rec(i) for i in range(6)]], coverage=coverage, allow_sharded=True,
+    )
     good_manifest_bytes = (session / ARTIFACT).read_bytes()
     good_manifest = json.loads(good_manifest_bytes)
     assert good_manifest["version"] == 2
@@ -368,7 +373,9 @@ def test_interrupted_sharded_write_preserves_last_good_manifest_and_shards(
         raise UsageReadError("simulated mid-snapshot failure")
 
     with pytest.raises(UsageReadError, match="simulated"):
-        merge_session_evidence_pages(session, "s1", failing_pages(), coverage=coverage)
+        merge_session_evidence_pages(
+            session, "s1", failing_pages(), coverage=coverage, allow_sharded=True,
+        )
     assert (session / ARTIFACT).read_bytes() == good_manifest_bytes
     for name, raw in good_shards.items():
         assert (session / name).read_bytes() == raw
@@ -384,7 +391,7 @@ def test_interrupted_sharded_write_preserves_last_good_manifest_and_shards(
     monkeypatch.setattr(PublicationDirectory, "replace", fail_manifest_replace)
     with pytest.raises(OSError, match="simulated interruption"):
         merge_session_evidence_pages(
-            session, "s1", [[_rec(i) for i in range(10)]], coverage=coverage
+            session, "s1", [[_rec(i) for i in range(10)]], coverage=coverage, allow_sharded=True,
         )
     assert (session / ARTIFACT).read_bytes() == good_manifest_bytes
     on_disk = {p.name: p.read_bytes() for p in session.iterdir() if is_usage_evidence_member(p.name)}
@@ -411,7 +418,9 @@ def test_sharded_reader_rejects_missing_tampered_and_duplicate_shards(
         }
         for i in range(6)
     ]
-    assert merge_session_evidence_pages(session, "s1", [records], coverage=coverage)
+    assert merge_session_evidence_pages(
+        session, "s1", [records], coverage=coverage, allow_sharded=True,
+    )
     manifest = json.loads((session / ARTIFACT).read_text(encoding="utf-8"))
     shard2_name = manifest["shards"][1]["name"]
     shard2_path = session / shard2_name
@@ -469,7 +478,9 @@ def test_sharding_splits_by_byte_budget_even_below_record_cap(
         }
         for i in range(15)
     ]
-    assert merge_session_evidence_pages(session, "s1", [records], coverage=coverage)
+    assert merge_session_evidence_pages(
+        session, "s1", [records], coverage=coverage, allow_sharded=True,
+    )
     manifest = json.loads((session / ARTIFACT).read_text(encoding="utf-8"))
     assert manifest["version"] == 2
     assert len(manifest["shards"]) >= 2
@@ -501,7 +512,7 @@ def test_post_rename_manifest_fsync_failure_retains_installed_shards(
         }
 
     assert merge_session_evidence_pages(
-        session, "s1", [[_rec(i) for i in range(6)]], coverage=coverage
+        session, "s1", [[_rec(i) for i in range(6)]], coverage=coverage, allow_sharded=True,
     )
     real_replace = PublicationDirectory.replace
 
@@ -513,7 +524,7 @@ def test_post_rename_manifest_fsync_failure_retains_installed_shards(
     monkeypatch.setattr(PublicationDirectory, "replace", replace_then_fail)
     with pytest.raises(OSError, match="post-rename"):
         merge_session_evidence_pages(
-            session, "s1", [[_rec(i) for i in range(10)]], coverage=coverage
+            session, "s1", [[_rec(i) for i in range(10)]], coverage=coverage, allow_sharded=True,
         )
 
     # Installed new manifest and EVERY shard it references remain intact and readable.
@@ -581,7 +592,9 @@ def test_targz_sharded_evidence_reads_do_not_re_decompress_per_shard(
         }
         for i in range(12)
     ]
-    assert merge_session_evidence_pages(session, sid, [records], coverage=coverage)
+    assert merge_session_evidence_pages(
+        session, sid, [records], coverage=coverage, allow_sharded=True,
+    )
     manifest = json.loads((session / ARTIFACT).read_text(encoding="utf-8"))
     assert len(manifest["shards"]) == 4
 
@@ -666,7 +679,9 @@ def test_redacted_sharded_evidence_stays_readable_across_sync_and_compaction(
         }
         for i in range(4)
     ]
-    assert merge_session_evidence_pages(session, sid, [records], coverage=coverage)
+    assert merge_session_evidence_pages(
+        session, sid, [records], coverage=coverage, allow_sharded=True,
+    )
     src_manifest = json.loads((session / ARTIFACT).read_text(encoding="utf-8"))
     assert src_manifest["version"] == 2
     assert len(src_manifest["shards"]) == 2
@@ -789,7 +804,9 @@ def test_redacted_push_preserves_prior_manifest_on_pre_rename_failure_and_reuses
             for i in range(n)
         ]
 
-    assert merge_session_evidence_pages(session, sid, [_make_records(4)], coverage=coverage)
+    assert merge_session_evidence_pages(
+        session, sid, [_make_records(4)], coverage=coverage, allow_sharded=True,
+    )
     assert engine.run_sync(cfg) == 0
 
     published = tmp_path / "dest" / "synthetic" / "session-state" / sid
@@ -836,7 +853,9 @@ def test_redacted_push_preserves_prior_manifest_on_pre_rename_failure_and_reuses
     monkeypatch.undo()
     monkeypatch.setattr(usage_ledger, "MAX_RECORDS", 2)
     monkeypatch.setattr(usage_ledger, "MAX_SESSION_RECORDS", 2 * usage_ledger.MAX_SHARDS)
-    assert merge_session_evidence_pages(session, sid, [_make_records(6)], coverage=coverage)
+    assert merge_session_evidence_pages(
+        session, sid, [_make_records(6)], coverage=coverage, allow_sharded=True,
+    )
 
     real_durable_replace = fs_mod._durable_replace
 
@@ -912,7 +931,9 @@ def test_rotated_head_first_targz_with_workspace_sidecar_reads_sharded_evidence(
         }
         for i in range(5)
     ]
-    assert merge_session_evidence_pages(src_dir, sid, [records], coverage=coverage)
+    assert merge_session_evidence_pages(
+        src_dir, sid, [records], coverage=coverage, allow_sharded=True,
+    )
     manifest = json.loads((src_dir / ARTIFACT).read_text(encoding="utf-8"))
     assert len(manifest["shards"]) == 3
 
@@ -958,7 +979,9 @@ def test_analytics_daily_fingerprint_invalidates_on_live_and_sidecar_shard_chang
         }
         for i in range(4)
     ]
-    assert merge_session_evidence_pages(session, sid, [records], coverage=coverage)
+    assert merge_session_evidence_pages(
+        session, sid, [records], coverage=coverage, allow_sharded=True,
+    )
     manifest = json.loads((session / ARTIFACT).read_text(encoding="utf-8"))
     shard2_name = manifest["shards"][1]["name"]
     shard2_path = session / shard2_name
@@ -1029,7 +1052,9 @@ def test_unredacted_sync_publishes_shards_first_and_preserves_prior_on_interrupt
             for i in range(n)
         ]
 
-    assert merge_session_evidence_pages(session, sid, [_recs(4)], coverage=coverage)
+    assert merge_session_evidence_pages(
+        session, sid, [_recs(4)], coverage=coverage, allow_sharded=True,
+    )
     assert engine.run_sync(cfg) == 0
 
     published = tmp_path / "dest" / "synthetic" / "session-state" / sid
@@ -1040,7 +1065,9 @@ def test_unredacted_sync_publishes_shards_first_and_preserves_prior_on_interrupt
     }
 
     # Update to 6 records (3 shards) and fail when replacing the 3rd shard (also bump mtime on a shared shard).
-    assert merge_session_evidence_pages(session, sid, [_recs(6)], coverage=coverage)
+    assert merge_session_evidence_pages(
+        session, sid, [_recs(6)], coverage=coverage, allow_sharded=True,
+    )
     new_manifest = json.loads((session / ARTIFACT).read_text(encoding="utf-8"))
     failing_shard = new_manifest["shards"][-1]["name"]
     shared_shards = set(prior_shards) & {e["name"] for e in new_manifest["shards"]}
@@ -1101,7 +1128,9 @@ def test_unredacted_sync_replaces_newer_same_size_different_manifest_before_prun
 
     # Seed destination with bundle A, then make destination manifest NEWER than source bundle B
     # while keeping the exact same byte length.
-    assert merge_session_evidence_pages(session, sid, [_make("aaa")], coverage=coverage)
+    assert merge_session_evidence_pages(
+        session, sid, [_make("aaa")], coverage=coverage, allow_sharded=True,
+    )
     assert engine.run_sync(cfg) == 0
     published = tmp_path / "dest" / "synthetic" / "session-state" / sid
     dst_manifest = published / ARTIFACT
@@ -1111,7 +1140,9 @@ def test_unredacted_sync_replaces_newer_same_size_different_manifest_before_prun
     for child in list(session.iterdir()):
         if is_usage_evidence_member(child.name):
             child.unlink()
-    assert merge_session_evidence_pages(session, sid, [_make("bbb")], coverage=coverage)
+    assert merge_session_evidence_pages(
+        session, sid, [_make("bbb")], coverage=coverage, allow_sharded=True,
+    )
     src_manifest = session / ARTIFACT
     assert src_manifest.stat().st_size == st_a.st_size
     _os.utime(dst_manifest, ns=(st_a.st_atime_ns, src_manifest.stat().st_mtime_ns + 10_000_000_000))
@@ -1205,7 +1236,9 @@ def test_transcript_only_push_skips_unchanged_v1_and_v2_evidence_decoding(
         }
         for i in range(4)
     ]
-    assert merge_session_evidence_pages(session, sid, [records], coverage=coverage)
+    assert merge_session_evidence_pages(
+        session, sid, [records], coverage=coverage, allow_sharded=True,
+    )
     assert engine.run_sync(cfg) == 0
 
     # Append transcript-only event; unchanged evidence shards must not be decoded.
@@ -1257,7 +1290,9 @@ def test_unredacted_sync_repairs_same_size_newer_tampered_dest_shard(
         }
         for i in range(4)
     ]
-    assert merge_session_evidence_pages(session, sid, [records], coverage=coverage)
+    assert merge_session_evidence_pages(
+        session, sid, [records], coverage=coverage, allow_sharded=True,
+    )
     assert engine.run_sync(cfg) == 0
 
     published = tmp_path / "dest" / "synthetic" / "session-state" / sid
@@ -1323,7 +1358,9 @@ def test_redacted_same_size_same_mtime_post_rename_failure_retains_new_shards(
             for i in range(4)
         ]
 
-    assert merge_session_evidence_pages(session, sid, [_make("aaa")], coverage=coverage)
+    assert merge_session_evidence_pages(
+        session, sid, [_make("aaa")], coverage=coverage, allow_sharded=True,
+    )
     assert engine.run_sync(cfg) == 0
     published = tmp_path / "dest" / "synthetic" / "session-state" / sid
     st_prior_src = (session / ARTIFACT).stat()
@@ -1332,7 +1369,9 @@ def test_redacted_same_size_same_mtime_post_rename_failure_retains_new_shards(
     for child in list(session.iterdir()):
         if is_usage_evidence_member(child.name):
             child.unlink()
-    assert merge_session_evidence_pages(session, sid, [_make("bbb")], coverage=coverage)
+    assert merge_session_evidence_pages(
+        session, sid, [_make("bbb")], coverage=coverage, allow_sharded=True,
+    )
     assert (session / ARTIFACT).stat().st_size == st_prior_src.st_size
     _os.utime(session / ARTIFACT, ns=(st_prior_src.st_atime_ns, st_prior_src.st_mtime_ns))
 
@@ -1351,6 +1390,276 @@ def test_redacted_same_size_same_mtime_post_rename_failure_retains_new_shards(
     stats = analytics.analyze_session(pub_ref, machine="synthetic")
     assert stats is not None
     assert stats["usage"]["by_model"]["model-a"]["calls"] == 4
+
+
+def test_analytics_daily_shard_fingerprint_handles_session_id_with_usage_evidence_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Session IDs containing '.usage-evidence.' still index and invalidate adjacent shards."""
+    from agent_logger import analytics_daily
+
+    monkeypatch.setattr(usage_ledger, "MAX_RECORDS", 2)
+    monkeypatch.setattr(usage_ledger, "MAX_SESSION_RECORDS", 2 * usage_ledger.MAX_SHARDS)
+    sid = "s.usage-evidence.branch"
+    corpus = tmp_path / "corpus"
+    arc_dir = corpus / "mach1" / "archived"
+    arc_dir.mkdir(parents=True)
+    src_session = _create_session(tmp_path / "src", sid, include_transcript_usage=False)
+    (src_session / "workspace.yaml").write_text(f"id: {sid}\n", encoding="utf-8")
+    coverage = {"session-store": "captured", "transcript": "captured"}
+    records = [
+        {
+            "source": "session-store",
+            "session_id": sid,
+            "values": {
+                "created_at": f"2026-01-01T00:00:{i:02d}Z",
+                "model": "model-a",
+                "api_call_id": f"call-{i:02d}",
+                "input_tokens": 25,
+                "output_tokens": 5,
+            },
+        }
+        for i in range(4)
+    ]
+    assert merge_session_evidence_pages(
+        src_session, sid, [records], coverage=coverage, allow_sharded=True,
+    )
+    manifest = json.loads((src_session / ARTIFACT).read_text(encoding="utf-8"))
+    shard2_name = manifest["shards"][1]["name"]
+
+    tar_path = arc_dir / f"{sid}.tar.gz"
+    with tarfile.open(tar_path, "w:gz") as tf:
+        for child in sorted(src_session.iterdir(), key=lambda p: p.name):
+            if child.is_file():
+                tf.add(child, arcname=child.name)
+    for member in ("workspace.yaml", ARTIFACT, *(e["name"] for e in manifest["shards"])):
+        (arc_dir / f"{sid}.{member}").write_bytes((src_session / member).read_bytes())
+
+    out_dir = tmp_path / "out"
+    fleet_day = out_dir / "daily" / "2026-01-01" / "fleet.json"
+    first = analytics_daily.compile_daily_analytics(
+        corpus_root=corpus, out_dir=out_dir, use_cache=True,
+    )
+    assert first["errors"] == []
+    assert first["cache_misses"] == 1
+    assert json.loads(fleet_day.read_text(encoding="utf-8"))["by_model"]["model-a"]["calls"] == 4
+
+    # Second run is a clean cache hit.
+    second = analytics_daily.compile_daily_analytics(
+        corpus_root=corpus, out_dir=out_dir, use_cache=True,
+    )
+    assert second["cache_hits"] == 1
+    assert second["cache_misses"] == 0
+
+    # Tampering with an adjacent shard must invalidate the cached fingerprint (not serve stale totals).
+    adj_shard2 = arc_dir / f"{sid}.{shard2_name}"
+    orig_shard2 = adj_shard2.read_bytes()
+    adj_shard2.write_bytes(b'{"tampered": true}\n')
+    third = analytics_daily.compile_daily_analytics(
+        corpus_root=corpus, out_dir=out_dir, use_cache=True,
+    )
+    assert third["cache_hits"] == 0
+    assert third["errors"]
+
+    # Restoring the shard recovers clean totals and re-warms the cache.
+    adj_shard2.write_bytes(orig_shard2)
+    restored = analytics_daily.compile_daily_analytics(
+        corpus_root=corpus, out_dir=out_dir, use_cache=True,
+    )
+    assert restored["errors"] == []
+    assert json.loads(fleet_day.read_text(encoding="utf-8"))["by_model"]["model-a"]["calls"] == 4
+
+    # Deleting the referenced adjacent shard also invalidates the cache (fail-closed, not stale).
+    adj_shard2.unlink()
+    fourth = analytics_daily.compile_daily_analytics(
+        corpus_root=corpus, out_dir=out_dir, use_cache=True,
+    )
+    assert fourth["cache_hits"] == 0
+    assert any(shard2_name in err for err in fourth["errors"])
+
+
+def test_corpus_audit_and_normalize_check_adjacent_evidence_shards_before_retirement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Corpus audit/normalize verify canonical adjacent shards and catch pre-retirement changes."""
+    import os as _os
+    import time as _time
+    from agent_logger.corpus_audit import audit_corpus
+    from agent_logger.corpus_normalize import normalize_corpus
+
+    monkeypatch.setattr(usage_ledger, "MAX_RECORDS", 2)
+    monkeypatch.setattr(usage_ledger, "MAX_SESSION_RECORDS", 2 * usage_ledger.MAX_SHARDS)
+    sid = "s.usage-evidence.retire"
+    corpus = tmp_path / "corpus"
+    machine_root = corpus / "mach1"
+    live_dir = _create_session(machine_root, sid, include_transcript_usage=False)
+    (live_dir / "workspace.yaml").write_text(f"id: {sid}\n", encoding="utf-8")
+    coverage = {"session-store": "captured", "transcript": "captured"}
+    records = [
+        {
+            "source": "session-store",
+            "session_id": sid,
+            "values": {
+                "created_at": f"2026-01-01T00:00:{i:02d}Z",
+                "model": "model-a",
+                "api_call_id": f"call-{i:02d}",
+                "input_tokens": 15,
+                "output_tokens": 5,
+            },
+        }
+        for i in range(4)
+    ]
+    assert merge_session_evidence_pages(
+        live_dir, sid, [records], coverage=coverage, allow_sharded=True,
+    )
+    manifest = json.loads((live_dir / ARTIFACT).read_text(encoding="utf-8"))
+    shard1_name = manifest["shards"][0]["name"]
+    shard2_name = manifest["shards"][1]["name"]
+
+    arc_dir = machine_root / "archived"
+    arc_dir.mkdir(parents=True)
+    tar_path = arc_dir / f"{sid}.tar.gz"
+    with tarfile.open(tar_path, "w:gz") as tf:
+        for child in sorted(live_dir.iterdir(), key=lambda p: p.name):
+            if child.is_file():
+                tf.add(child, arcname=child.name)
+
+    def _age_all() -> None:
+        old = _time.time() - 72 * 3600.0
+        for p in [*live_dir.iterdir(), live_dir, *arc_dir.iterdir(), arc_dir]:
+            _os.utime(p, (old, old))
+
+    # 1. Matching adjacent manifest + DIVERGENT adjacent shard blocks retirement in audit and apply.
+    (arc_dir / f"{sid}.{ARTIFACT}").write_bytes((live_dir / ARTIFACT).read_bytes())
+    (arc_dir / f"{sid}.{shard1_name}").write_bytes((live_dir / shard1_name).read_bytes())
+    (arc_dir / f"{sid}.{shard2_name}").write_bytes(b'{"divergent": true}\n')
+    _age_all()
+
+    report_div = audit_corpus(corpus, min_settle_hours=24.0, writers_quiesced=True)
+    div_findings = [f for f in report_div["findings"] if f["session_id"] == sid]
+    assert any(
+        f["kind"] == "live_archive_overlap_divergent"
+        and f["details"].get("reason") == "archive_sidecar_disagreement"
+        and shard2_name in f["details"].get("mismatched_sidecars", [])
+        for f in div_findings
+    )
+    journal_path = tmp_path / "norm-journal.jsonl"
+    res_div = normalize_corpus(
+        corpus,
+        apply=True,
+        actions=["retire_identical_live_overlap"],
+        min_settle_hours=24.0,
+        writers_quiesced=True,
+        journal_path=journal_path,
+    )
+    assert res_div["outcome_counts"].get("applied", 0) == 0
+    assert live_dir.is_dir()
+
+    # 2. Matching manifest + matching shards + extra unreferenced adjacent shard also blocks retirement.
+    (arc_dir / f"{sid}.{shard2_name}").write_bytes((live_dir / shard2_name).read_bytes())
+    extra_shard = "usage-evidence.3.0123456789abcdef.json"
+    (arc_dir / f"{sid}.{extra_shard}").write_bytes(b'{"extra": true}\n')
+    _age_all()
+    report_extra = audit_corpus(corpus, min_settle_hours=24.0, writers_quiesced=True)
+    assert any(
+        f["kind"] == "live_archive_overlap_divergent"
+        and extra_shard in f["details"].get("mismatched_sidecars", [])
+        for f in report_extra["findings"]
+        if f["session_id"] == sid
+    )
+    (arc_dir / f"{sid}.{extra_shard}").unlink()
+    _age_all()
+
+    # 3. Concurrent adjacent shard creation during on_before_retire aborts retirement.
+    def _inject_concurrent_shard(action: str, _target: Path) -> None:
+        if action == "retire_identical_live_overlap":
+            (arc_dir / f"{sid}.{extra_shard}").write_bytes(b'{"late": true}\n')
+
+    res_race = normalize_corpus(
+        corpus,
+        apply=True,
+        actions=["retire_identical_live_overlap"],
+        min_settle_hours=24.0,
+        writers_quiesced=True,
+        journal_path=journal_path,
+        on_before_retire=_inject_concurrent_shard,
+    )
+    assert res_race["outcome_counts"].get("skipped_source_changed", 0) == 1
+    assert live_dir.is_dir()
+    (arc_dir / f"{sid}.{extra_shard}").unlink()
+    _age_all()
+
+    # 4. With all adjacent shards matching and unchanged, retirement succeeds and records shards.
+    res_ok = normalize_corpus(
+        corpus,
+        apply=True,
+        actions=["retire_identical_live_overlap"],
+        min_settle_hours=24.0,
+        writers_quiesced=True,
+        journal_path=journal_path,
+    )
+    assert res_ok["outcome_counts"].get("applied", 0) == 1
+    assert not live_dir.exists()
+    applied = [op for op in res_ok["operations"] if op["outcome"] == "applied"]
+    assert f"{sid}.{shard1_name}" in applied[0]["details"]["verified_sidecars"]
+    assert f"{sid}.{shard2_name}" in applied[0]["details"]["verified_sidecars"]
+
+
+def test_sharded_v2_rollout_gate_default_off_upgrade_and_rollback(
+    tmp_path: Path,
+) -> None:
+    """v2 emission is gated by sync.usage_capture_sharded (default False) with clean upgrade/rollback."""
+    default_cfg = load_config(home=tmp_path / "default-home", include_repo=False)
+    assert default_cfg.as_dict()["sync"]["usage_capture_sharded"] is False
+
+    # Seed a normal session (10 rows -> v1) with default sync.usage_capture_sharded=False.
+    cfg_off = _cfg(tmp_path, essential=True, usage_capture_sharded=False)
+    sid = "rollout-gated"
+    session = _create_session(cfg_off.sync_source, sid, include_transcript_usage=False)
+    _create_distinct_store(cfg_off.sync_source, sid, 10)
+    assert engine.run_sync(cfg_off) == 0
+    v1_bytes = (session / ARTIFACT).read_bytes()
+    assert json.loads(v1_bytes)["version"] == 1
+
+    # Grow past 20,000 rows while usage_capture_sharded=False: fail closed, preserve v1 intact,
+    # never emit a v2 manifest or shard that older readers/transfers cannot consume.
+    _create_distinct_store(cfg_off.sync_source, sid, 20_050, start_idx=10)
+    assert engine.run_sync(cfg_off) == 1
+    assert (session / ARTIFACT).read_bytes() == v1_bytes
+    assert [p.name for p in session.iterdir() if usage_evidence_shard_number(p.name) is not None] == []
+
+    # Non-boolean sync.usage_capture_sharded is rejected fail-closed.
+    bad_data = cfg_off.as_dict()
+    bad_data["sync"]["usage_capture_sharded"] = "yes"
+    with pytest.raises(ValueError, match="sync.usage_capture_sharded must be a boolean"):
+        engine.run_sync(Config(bad_data, tmp_path / "home"))
+
+    # Upgrade: enabling sync.usage_capture_sharded=True cleanly upgrades v1 -> v2 sharded manifest
+    # preserving all prior v1 + new records and syncing shards under session_files: essential.
+    cfg_on = _cfg(tmp_path, essential=True, usage_capture_sharded=True)
+    assert engine.run_sync(cfg_on) == 0
+    v2_bytes = (session / ARTIFACT).read_bytes()
+    v2_doc = json.loads(v2_bytes)
+    assert v2_doc["version"] == 2
+    assert v2_doc["record_count"] == 20_060
+    v2_shards = {e["name"]: (session / e["name"]).read_bytes() for e in v2_doc["shards"]}
+    published = tmp_path / "dest" / "synthetic" / "session-state" / sid
+    for name, raw in v2_shards.items():
+        assert (published / name).read_bytes() == raw
+
+    # Rollback: disabling sync.usage_capture_sharded=False after v2 exists fails closed on
+    # oversized recapture while leaving the existing v2 manifest and all shards byte-identical.
+    _create_distinct_store(cfg_off.sync_source, sid, 50, start_idx=20_060)
+    assert engine.run_sync(cfg_off) == 1
+    assert (session / ARTIFACT).read_bytes() == v2_bytes
+    for name, raw in v2_shards.items():
+        assert (session / name).read_bytes() == raw
+    # Upgraded readers continue reading the preserved v2 bundle cleanly after rollback.
+    ref = SessionRef(id=sid, kind="live", path=session, store=session.parent)
+    stats = analytics.analyze_session(ref, machine="synthetic")
+    assert stats is not None
+    assert stats["usage"]["by_model"]["model-a"]["calls"] == 20_060
+
 
 
 

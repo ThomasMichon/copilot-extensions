@@ -494,14 +494,19 @@ def merge_session_evidence_pages(
     pages: Iterable[Sequence[object]],
     *,
     coverage: dict[str, str],
+    allow_sharded: bool = False,
 ) -> bool:
     """Atomically merge bounded incoming pages into v1 or sharded v2 evidence.
 
     Normal sessions (``<= MAX_RECORDS`` and ``<= MAX_BYTES``) publish a single
-    version-1 ``usage-evidence.json``. Oversized sessions publish immutable
-    content-addressed shards ``usage-evidence.<n>.<hash16>.json`` first and
-    commit a version-2 ``usage-evidence.json`` manifest in one atomic rename,
-    preserving the last-good artifact and its shards on any failure.
+    version-1 ``usage-evidence.json``. When *allow_sharded* is ``True``,
+    oversized sessions publish immutable content-addressed shards
+    ``usage-evidence.<n>.<hash16>.json`` first and commit a version-2
+    ``usage-evidence.json`` manifest in one atomic rename, preserving the
+    last-good artifact and its shards on any failure. When *allow_sharded* is
+    ``False``, oversized sessions fail closed without mutating existing
+    artifacts so mixed-version readers and essential-only transfers are never
+    exposed to unsupported v2 manifests.
     """
     if session.name != session_id:
         raise UsageEvidenceError("accounting destination identity mismatch")
@@ -560,6 +565,10 @@ def merge_session_evidence_pages(
             if v1_bytes is not None:
                 shards_to_write: list[tuple[str, bytes]] = []
                 manifest_bytes = v1_bytes
+            elif not allow_sharded:
+                if len(combined) > MAX_RECORDS:
+                    raise UsageEvidenceError("accounting record limit exceeded")
+                raise UsageEvidenceError("accounting artifact byte limit exceeded")
             else:
                 shards_to_write, manifest_bytes = _build_sharded_artifacts(
                     session_id, coverage, combined,
@@ -613,7 +622,12 @@ def merge_session_evidence_pages(
 
 
 def merge_session_evidence(
-    session: Path, session_id: str, records: Sequence[object], *, coverage: dict[str, str],
+    session: Path,
+    session_id: str,
+    records: Sequence[object],
+    *,
+    coverage: dict[str, str],
+    allow_sharded: bool = False,
 ) -> bool:
     """Atomically retain prior evidence; identical publication preserves mtime.
 
@@ -621,4 +635,6 @@ def merge_session_evidence(
     conflicts, and identical weak rows retain their observed multiplicity.
     Callers must not sum competing database/transcript observations.
     """
-    return merge_session_evidence_pages(session, session_id, (records,), coverage=coverage)
+    return merge_session_evidence_pages(
+        session, session_id, (records,), coverage=coverage, allow_sharded=allow_sharded,
+    )
