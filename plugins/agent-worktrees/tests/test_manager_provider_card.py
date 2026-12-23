@@ -6,9 +6,11 @@ import json
 import os
 from pathlib import Path
 import runpy
+import subprocess
 from typing import Any
 
 import pytest
+from agent_procutil import no_window_kwargs
 
 from agent_worktrees import control_plane_providers as providers, manager_launch_cli, manager_recovery, update_driver_cli
 from agent_worktrees import manager_launcher_ownership
@@ -63,7 +65,11 @@ def test_stale_generated_legacy_card_uses_the_layout_or_explicit_root(
     monkeypatch.delenv("WORKTREE_MANAGER_ROOT", raising=False)
     monkeypatch.delenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", raising=False)
     card = _card(tmp_path)
-    command = str(providers._application_binstub_path())
+    stub = providers._application_binstub_path()
+    _, body = legacy_stub()
+    stub.parent.mkdir(parents=True)
+    stub.write_bytes(body.encode("utf-8"))
+    command = str(stub)
     card["command"] = [command]
     card["resident_picker"]["command"] = [command, "--resident-picker"]
     (tmp_path / "worktree-manager.json").write_text(json.dumps(card), encoding="utf-8")
@@ -274,6 +280,53 @@ def test_application_card_binding_uses_the_normal_runtime_root(
     write_application_binstub(expected, root, monkeypatch)
     bound = providers._bind_manager_application_card(parsed)
     assert bound.layout_bound and Path(bound.provider_root) == tmp_path / "current-manager"
+
+
+@pytest.mark.parametrize("inside_apps", [True, False])
+def test_application_card_binding_launches_the_selected_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, inside_apps: bool,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    apps = tmp_path / ".copilot-extensions" / "apps"
+    default = apps / "worktree-manager"
+    selected = (apps if inside_apps else tmp_path) / "worktree-manager-canary"
+    monkeypatch.setattr(providers, "_manager_application_root", lambda: default)
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(selected))
+    stub = providers._application_binstub_path()
+    card = _card(tmp_path)
+    card["command"] = [str(stub)]
+    card["resident_picker"]["command"] = [str(stub), "--resident-picker"]
+    parsed = providers._parse_control_plane_provider_manifest(card, source_path=str(tmp_path / "card.json"))
+    extension = ".cmd" if os.name == "nt" else ".sh"
+    command = [os.environ["ComSpec"], "/d", "/c", str(stub)] if os.name == "nt" else ["/bin/sh", str(stub)]
+    for root, version, label in ((default, "1.0.0", "default"), (selected, "2.0.0", "canary")):
+        slot = root / "versions" / version
+        slot.mkdir(parents=True)
+        (root / "current-version").write_text(f"{version}\n", encoding="utf-8")
+        entry = slot / f"worktree-manager{extension}"
+        entry.write_text(f"@echo {label}\n" if os.name == "nt" else f"#!/bin/sh\nprintf '%s\\n' {label}\n",
+                         encoding="utf-8")
+        if os.name != "nt":
+            entry.chmod(0o700)
+
+    def launch() -> str:
+        env = manager_launch_cli._launch_probe_env()
+        manager_launch_cli._bind_application_command_environment([str(stub)], env)
+        child: subprocess.CompletedProcess[str] = subprocess.run(
+            command, env=env, check=True, capture_output=True, text=True, timeout=10, **no_window_kwargs(),
+        )
+        return child.stdout.strip()
+
+    write_application_binstub(stub, default, monkeypatch)
+    if inside_apps:
+        assert launch() == "default"
+        with pytest.raises(ValueError, match="does not match the selected installation"):
+            providers._bind_manager_application_card(parsed)
+        write_application_binstub(stub, selected, monkeypatch)
+    bound = providers._bind_manager_application_card(parsed)
+    assert Path(bound.provider_root) == selected and launch() == "canary"
 
 
 def test_legacy_fixed_launcher_arguments_are_not_allowed_on_the_application_card(

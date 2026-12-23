@@ -22,7 +22,7 @@ from agent_worktrees import config, control_plane_providers, manager_launch_cli,
 from agent_worktrees.runtime_candidate import _native
 
 
-@pytest.mark.parametrize("exit_code", [0, 7])
+@pytest.mark.parametrize("exit_code", [0, 7, 78])
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_durable_release_deadline_waits_for_the_publisher_before_releasing_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exit_code: int, interrupted: bool,
@@ -43,12 +43,15 @@ raise SystemExit(int(sys.argv[5]))
     wrapper = """
 import os, subprocess, sys
 flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-raise SystemExit(subprocess.run([sys.executable, "-I", "-B", "-c", *sys.argv[1:]],
-                                creationflags=flags).returncode)
+code = subprocess.run([sys.executable, "-I", "-B", "-c", *sys.argv[1:]], creationflags=flags).returncode
+if code == 78:
+    print("confirmed-no-effect", flush=True)
+raise SystemExit(code)
 """
     process_wait = subprocess.Popen.wait
     expired: list[int] = []
     interruptions: list[int] = []
+    settled: list[bool] = []
 
     def wait(
         process: subprocess.Popen[str], timeout: float | None = None,
@@ -82,20 +85,41 @@ raise SystemExit(subprocess.run([sys.executable, "-I", "-B", "-c", *sys.argv[1:]
             sys.executable, "-I", "-B", "-c", wrapper, publisher, str(evidence),
             str(entered), str(release), str(completed), str(exit_code),
         ]
-        if exit_code:
+        def await_result() -> subprocess.CompletedProcess[str]:
+            return manager_release_custody.await_durable_publication(
+                command, cwd=tmp_path, env=dict(os.environ), timeout=0.1,
+                on_settled=lambda: settled.append(completed.is_file()),
+                no_effect=lambda result: result.returncode == 78 and result.stdout.strip() == "confirmed-no-effect",
+            )
+
+        if exit_code == 7:
             with pytest.raises(manager_recovery.RecoveryPublicationUnconfirmed, match="unknown.*before retrying"):
-                manager_recovery._await_durable_publication(command, cwd=tmp_path, env=dict(os.environ), timeout=0.1)
+                await_result()
         elif interrupted:
             with pytest.raises(KeyboardInterrupt):
-                manager_recovery._await_durable_publication(command, cwd=tmp_path, env=dict(os.environ), timeout=0.1)
+                await_result()
         else:
-            result = manager_recovery._await_durable_publication(
-                command, cwd=tmp_path, env=dict(os.environ), timeout=0.1,
-            )
-            assert result.returncode == 0
+            assert await_result().returncode == exit_code
         assert len(expired) == 1
+        assert settled == ([] if exit_code == 7 else [True])
         assert completed.read_bytes() == evidence.read_bytes()
     assert not evidence.exists()
+
+
+def test_publisher_that_cannot_launch_releases_the_next_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    publication = _staging_publication()
+    with pytest.raises(FileNotFoundError):
+        with manager_release_custody.release_staging_workspace(tmp_path, nullcontext(), publication) as stage:
+            stage.mark("publishing")
+            monkeypatch.setattr(subprocess, "Popen", Mock(side_effect=FileNotFoundError("publisher missing")))
+            manager_release_custody.await_durable_publication(
+                [str(tmp_path / "missing")], cwd=tmp_path, env=dict(os.environ), timeout=1,
+                on_settled=lambda: stage.mark("settled"),
+            )
+    with manager_release_custody.release_staging_workspace(tmp_path, nullcontext(), publication) as retry:
+        assert retry.phase == "prepared"
 
 
 def test_publisher_exit_does_not_wait_for_an_inherited_output_handle(tmp_path: Path) -> None:
@@ -116,7 +140,7 @@ subprocess.Popen([sys.executable, '-I', '-B', '-c', *sys.argv[1:]], creationflag
 print('published', flush=True)
 """
     try:
-        result = manager_recovery._await_durable_publication(
+        result = manager_release_custody.await_durable_publication(
             [str(_native(Path(sys.executable))), "-I", "-B", "-c", publisher, descendant, str(release), str(finished)],
             cwd=tmp_path, env=dict(os.environ), timeout=1,
         )
@@ -219,7 +243,7 @@ def test_prepare_project_manager_release(
         )
 
     monkeypatch.setattr(owned_process, "run_caller_owned", stage)
-    monkeypatch.setattr(manager_recovery, "time", SimpleNamespace(monotonic=time.monotonic, sleep=lambda _: None))
+    monkeypatch.setattr(manager_release_custody, "time", SimpleNamespace(monotonic=time.monotonic, sleep=lambda _: None))
     monkeypatch.setattr(
         manager_recovery, "_await_durable_publication",
         lambda *_args, **_kwargs: pytest.fail("staging did not admit any publication"),
@@ -304,7 +328,9 @@ def test_restart_only_archives_positive_stage_settlement(tmp_path: Path, phase: 
         assert evidence.is_file()
 
 
-@pytest.mark.parametrize("outcome", ["published", "prep-timeout", "changed", "unconfirmed"])
+@pytest.mark.parametrize("outcome", [
+    "published", "prep-timeout", "changed", "unconfirmed", "refused", "foreign-refusal",
+])
 def test_staging_is_cancellable_before_the_retained_publication_stage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str,
 ) -> None:
@@ -351,6 +377,7 @@ def test_staging_is_cancellable_before_the_retained_publication_stage(
     monkeypatch.setattr(runtime, "retention_lease", lease, raising=False)
     monkeypatch.setattr(runtime, "is_complete", lambda *_: True, raising=False)
     monkeypatch.setattr(runtime, "slot_python", lambda *_: python, raising=False)
+    workspace = manager_release_custody.StageWorkspace(tmp_path, 42, "fixture")
 
     def apply(argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
         assert events == ["stage", "retained"] and evidence.is_file()
@@ -360,24 +387,48 @@ def test_staging_is_cancellable_before_the_retained_publication_stage(
             str(_native(entry)), "--publish", str(root), str(evidence), slot.name, "--reused",
         ]
         events.append("publish")
-        return subprocess.CompletedProcess(argv, 7 if outcome == "unconfirmed" else 0, "", "")
+        status = 7 if outcome == "unconfirmed" else 0
+        stdout = ""
+        if outcome.endswith("refusal") or outcome == "refused":
+            status = 78
+            stdout = json.dumps({
+                "schema": "worktree-manager.project-release-no-effect",
+                "root": str(root if outcome == "refused" else tmp_path / "foreign"),
+                "generation": slot.name,
+            })
+        completed = subprocess.CompletedProcess(argv, status, stdout, "")
+        no_effect, settled = options["no_effect"], options["on_settled"]
+        assert callable(no_effect) and callable(settled)
+        if not status or no_effect(completed):
+            settled()
+        return completed
 
     monkeypatch.setattr(owned_process, "run_caller_owned", stage)
     monkeypatch.setattr(manager_recovery, "_await_durable_publication", apply)
+    def run() -> None:
+        manager_recovery._stage_and_publish_release(adoption, entry, evidence, python, {}, runtime, stage=workspace)
+
     if outcome == "prep-timeout":
         with pytest.raises(manager_recovery.RecoveryTimeout, match="before publication"):
-            manager_recovery._stage_and_publish_release(adoption, entry, evidence, python, {}, runtime)
+            run()
         assert events == ["stage"]
     elif outcome == "changed":
         with pytest.raises(manager_recovery.RecoveryRefused, match="changed before publication"):
-            manager_recovery._stage_and_publish_release(adoption, entry, evidence, python, {}, runtime)
+            run()
         assert events == ["stage", "retained", "released"]
-    elif outcome == "unconfirmed":
+    elif outcome in ("unconfirmed", "foreign-refusal"):
         with pytest.raises(manager_recovery.RecoveryPublicationUnconfirmed):
-            manager_recovery._stage_and_publish_release(adoption, entry, evidence, python, {}, runtime)
+            run()
+        assert workspace.phase == "publishing"
+        assert events == ["stage", "retained", "publish", "released"]
+    elif outcome == "refused":
+        with pytest.raises(manager_recovery.RecoveryRefused, match="refused before activation"):
+            run()
+        assert workspace.phase == "settled"
         assert events == ["stage", "retained", "publish", "released"]
     else:
-        manager_recovery._stage_and_publish_release(adoption, entry, evidence, python, {}, runtime)
+        run()
+        assert workspace.phase == "settled"
         assert events == ["stage", "retained", "publish", "released"]
 
 

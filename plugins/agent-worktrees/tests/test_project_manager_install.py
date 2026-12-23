@@ -170,13 +170,20 @@ def test_incoming_installer_publishes_verified_release_with_an_unreadable_card(
     monkeypatch.setitem(publish.__globals__, "os", SimpleNamespace(name="nt", environ={}))
     if outcome in ("older-publisher", "custody-lost"):
         reason = "lacks the adopted publication contract" if outcome == "older-publisher" else "requires live installation custody"
-        with pytest.raises(RuntimeError, match=reason):
-            publish(root, evidence, incoming.name, reused=True)
+        with pytest.raises(SystemExit) as refused:
+            entry["_publish_command"](root, evidence, incoming.name, reused=True)
+        assert refused.value.code == 78
+        report = capsys.readouterr()
+        assert reason in report.err
+        assert json.loads(report.out) == {
+            "schema": "worktree-manager.project-release-no-effect", "root": str(root), "generation": incoming.name,
+        }
         incoming_owner._complete_candidate.assert_not_called()
         return
     if cutover_failed:
         with pytest.raises(RuntimeError, match="Manager cutover failed"):
-            publish(root, evidence, incoming.name, reused=True)
+            entry["_publish_command"](root, evidence, incoming.name, reused=True)
+        assert "project-release-no-effect" not in capsys.readouterr().out
     else:
         publish(root, evidence, incoming.name, reused=True)
     incoming_installer._activate_after_bootstrap_update.assert_called_once_with(root, incoming, start_if_missing=True)

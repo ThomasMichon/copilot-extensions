@@ -100,13 +100,14 @@ def build(payload: dict[str, Any]) -> dict[str, Any]:
         "bootstrap": bootstrap, "manager_command": list(manifest.resident_picker_command),
         "versionless_manager_binding": True,
     }
+    if getattr(manifest, "layout_bound", False):
+        result["manager_application_root"] = manifest.provider_root
     session_root = getattr(manifest, "resident_picker_session_root", "")
     if session_root:
         if manifest.provider == "worktree-manager":
-            selected_root = providers._registered_manager_root().absolute()
             if manifest.layout_bound:
-                session_root = str(selected_root)
-            elif Path(session_root) != selected_root:
+                session_root = manifest.provider_root
+            elif Path(session_root) != providers._registered_manager_root().absolute():
                 session_root = ""
         if session_root:
             result["manager_session"] = {"version": 1, "root": session_root}

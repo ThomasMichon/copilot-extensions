@@ -100,6 +100,9 @@ under the selected Manager's `versions` directory is refused.
 Application installations also require the standard
 versionless profile binstub; legacy registrations retain custom command
 support and the existing minimum-version health check.
+When the profile binstub ignores an inherited footprint root, including a
+sibling under the profile's `apps` directory, its baked root must match the
+selected Manager installation.
 Application update admission binds to the selected root rather than the
 card, including when discovery is unavailable. Multiple built-in
 advertisements for that application remain advisory; alternate provider
@@ -112,6 +115,11 @@ are not replaced.
 An application Manager is repaired through the Manager application update
 owner with prepared inputs. Worktrees refuses raw-payload recovery for a
 selected application instead of replacing its frontdoor with a legacy one.
+An explicit bootstrap repair with live Update Driver custody can settle an
+unresponsive incoming mux daemon from an interrupted publication. It checks
+the recorded route, slot, launch arguments and native process identity under
+cutover custody, and requires confirmed exit before recovering selectors.
+Unattended updates and ambiguous ownership do not authorize a stop.
 
 **Preparing the Manager footprint.**
 

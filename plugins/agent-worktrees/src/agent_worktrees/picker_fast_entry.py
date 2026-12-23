@@ -88,9 +88,24 @@ def dispatch(argv: list[str]) -> int | None:
         app = current()
         root = app.root if app is not None else registry_paths.registry_root()
         result = _request(root, argv[1])
+        if result is None:
+            return None
+        from . import control_plane_providers as providers
+
+        application_root = result.get("manager_application_root")
+        application_layout = providers._application_layout_selected()
+        selected_root = None
+        if application_root is not None or application_layout:
+            if (
+                not isinstance(application_root, str) or not Path(application_root).is_absolute()
+                or not application_layout
+                or Path(result["manager_command"][0]) != providers._application_binstub_path()
+            ):
+                return None
+            selected_root = providers._registered_manager_root()
+            if Path(application_root) != selected_root:
+                return None
     except (AttributeError, OSError, TypeError, ValueError):
-        return None
-    if result is None:
         return None
     from .cli_relearn import guard_agent_interactive_launch
 
@@ -103,7 +118,8 @@ def dispatch(argv: list[str]) -> int | None:
 
     engine_command = manager_launch_cli._agent_worktrees_launch_command(None)
     environment["WORKTREE_MANAGER_ENGINE_ARGV"] = json.dumps(engine_command)
-    manager_launch_cli._bind_application_command_environment(result["manager_command"], environment)
+    if selected_root is not None:
+        environment["WORKTREE_MANAGER_ROOT"] = str(selected_root)
     environment["PYTHONUTF8"] = "1"
     environment.pop("PYTHONHOME", None)
     environment.pop("UV_INTERNAL__PYTHONHOME", None)

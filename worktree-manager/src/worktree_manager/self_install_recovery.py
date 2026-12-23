@@ -15,8 +15,11 @@ from contextlib import AbstractContextManager
 from dataclasses import asdict
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 import uuid
+
+if TYPE_CHECKING:
+    from zdd.routing import Endpoint
 
 log = logging.getLogger(__name__)
 _ESCROW_SCHEMA = "worktree-manager.frontdoor-rollback-v1"
@@ -336,6 +339,12 @@ def _route_state(root: Path, publication: ModuleType) -> Any:
     return publication.state_path(path)
 
 
+class _UnreadyCutover(ValueError):
+    def __init__(self, endpoint: Endpoint | None, table: dict[str, Any], state: Any) -> None:
+        super().__init__("The incoming Manager route exists but its serving custody is unconfirmed")
+        self.endpoint, self.table, self.state = endpoint, table, state
+
+
 def _resume_cutover(root: Path, generation: str, record: dict[str, Any], publication: ModuleType) -> bool:
     if "cutover_route" not in record:
         return False
@@ -365,10 +374,44 @@ def _resume_cutover(root: Path, generation: str, record: dict[str, Any], publica
             and _route_state(root, publication) == current
         ):
             return False
-        raise ValueError("The incoming Manager route exists but its serving custody is unconfirmed")
+        raise _UnreadyCutover(endpoint if active is not None and current != before else None, table, current)
     if current != before or _route_state(root, publication) != current:
         raise ValueError("Manager cutover routing changed; rollback evidence preserved")
     return False
+
+
+def _settle_unready_cutover(
+    root: Path, refused: _UnreadyCutover, publication: ModuleType, authorize: Callable[[], None],
+) -> bool:
+    from zdd import routing
+    from . import mux_daemon_cutover, mux_footprint_handoff, mux_serving_observation
+
+    endpoint = refused.endpoint
+    if endpoint is None or endpoint.version is None:
+        return False
+    try:
+        lease = mux_daemon_cutover._acquire_cutover_lock(root, timeout_s=1.0)
+    except OSError:
+        return False
+    try:
+        def still_owned() -> bool:
+            return (
+                routing.read_table(mux_daemon_cutover.routing_dir(root), strict=True) == refused.table
+                and _route_state(root, publication) == refused.state
+            )
+
+        if not still_owned():
+            return False
+        try:
+            if mux_serving_observation.observe(root) == {"state": "ready", "generation": endpoint.version}:
+                return still_owned()
+        except mux_serving_observation.ServingObservationError:
+            pass
+        return mux_footprint_handoff.stop_unready_publication_daemon(
+            root, endpoint, still_owned=still_owned, authorize=authorize,
+        )
+    finally:
+        lease.release()
 
 
 _Disposition = Literal["commit", "rollback", "resume"]
@@ -491,9 +534,17 @@ class FrontdoorTransaction:
     def bind_selection(self, context: Path) -> None:
         self.selection_context = context
 
-    def reconcile(self, targets: list[Path]) -> None:
+    def reconcile(
+        self, targets: list[Path], *, cold_takeover: Callable[[_UnreadyCutover], bool] | None = None,
+    ) -> None:
         for path in targets:
-            if path not in self.created:
+            if path in self.created:
+                continue
+            try:
+                _retire_backup(path, self.publication, root=self.root, settled=False, resume=self._resume)
+            except _UnreadyCutover as refused:
+                if cold_takeover is None or not cold_takeover(refused):
+                    raise
                 _retire_backup(path, self.publication, root=self.root, settled=False, resume=self._resume)
 
     def _resume(self, path: Path, record: dict[str, Any], installed: bool) -> None:
@@ -733,7 +784,7 @@ def settle_frontdoors(
 
 
 def settle_pending_manager_publication(
-    root: Path, incoming: str | None = None,
+    root: Path, incoming: str | None = None, *, authorize_cold_takeover: Callable[[], None] | None = None,
 ) -> tuple[str | None, str | None] | None:
     """Settle an attributable older Manager publication before admitting fresh inputs."""
     from . import self_install as owner
@@ -775,7 +826,14 @@ def settle_pending_manager_publication(
                 for record in additional.values():
                     _verified_recovery_slot(runtime, bound_root, record.get("generation"))
             before = runtime.current_version(bound_root, _tolerate_slot_error=True)
-            pending.reconcile([*targets, *sorted(extra)])
+
+            def cold_takeover(refused: _UnreadyCutover) -> bool:
+                if authorize_cold_takeover is None or bound_root != root or refused.endpoint is None:
+                    return False
+                _verified_recovery_slot(runtime, root, refused.endpoint.version)
+                return _settle_unready_cutover(root, refused, publication, authorize_cold_takeover)
+
+            pending.reconcile([*targets, *sorted(extra)], cold_takeover=cold_takeover)
             previous = runtime.current_version(bound_root, _tolerate_slot_error=True)
     if pending.resumed and (bound_root != root or pending.generation != incoming):
         generation = pending.generation

@@ -39,7 +39,7 @@ from runtime_install_environment import (  # noqa: E402
     installation_child_options as _installation_child_options,
     windows_console_stream as _windows_console_stream,
 )
-from runtime_install_inputs import validate_update_request as _validate_update_request  # noqa: E402
+from runtime_install_inputs import settle_repair_publication, validate_update_request as _validate_update_request  # noqa: E402
 from runtime_install_selection import (  # noqa: E402
     _source_profile_reuse,
     admit_repair_engine_source as _admit_repair_engine_source,
@@ -661,9 +661,7 @@ def _install_payload(
             options.update(prepared_options)
         command_options = {"prepared_application": options["application"]} if options["application"] is not None else {}
         if args.repair_update:
-            from worktree_manager.self_install_recovery import settle_pending_manager_publication
-
-            settle_pending_manager_publication(args.root)
+            settle_repair_publication(args)
         prior_commands = (
             validate_manager_ownership(args.root, args.payload, **command_options) if args.repair_update else None
         )

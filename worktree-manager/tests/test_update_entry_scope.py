@@ -4,8 +4,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from argparse import Namespace
+from contextlib import nullcontext
 from pathlib import Path
 import runpy
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -113,9 +116,47 @@ def test_prepared_repair_admits_and_rechecks_its_secondary_launchers(
         validator(root, payload, expected=expected, prepared_application=application)
 
 
-@pytest.mark.parametrize("selection", [None, "invalid../version", "deleted-slot", "broken-interpreter"])
+@pytest.mark.parametrize("case", ["explicit", "auto", "trigger", "unattended", "other-root", "no-custody"])
+def test_cold_takeover_requires_an_explicit_root_bound_update_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    import update_driver
+    from update_driver import core
+    from update_driver.participant import ENVIRONMENT_KEY
+    from worktree_manager import self_install_recovery
+
+    bootstrap = Path(__file__).resolve().parents[1] / "scripts" / "runtime_install_inputs.py"
+    settle = runpy.run_path(str(bootstrap))["settle_repair_publication"]
+    flags = {
+        "auto": ["--auto"], "trigger": ["--automatic-trigger=manager"], "unattended": ["--unattended"],
+    }.get(case, [])
+    root = tmp_path / "manager"
+    spec = core.RequestSpec(
+        "manager", tuple(flags), project=str(tmp_path / "other" if case == "other-root" else root),
+        context=(("WORKTREE_MANAGER_ROOT", str(root)),), repair=True,
+    )
+    custody_checks: list[bool] = []
+    custody = SimpleNamespace(request_id="fixture", root=tmp_path, assert_owned=lambda: custody_checks.append(True))
+    monkeypatch.setattr(update_driver, "participant_environment",
+                        lambda: {} if case == "no-custody" else {ENVIRONMENT_KEY: "fixture"})
+    monkeypatch.setattr(update_driver, "participant", lambda **_: nullcontext(custody))
+    monkeypatch.setattr(core, "status", lambda *_a, **_kw: SimpleNamespace(spec=spec, state="running"))
+    attempts: list[bool] = []
+
+    def recover(selected: Path, *, authorize_cold_takeover: Any = None) -> None:
+        assert selected == root
+        attempts.append(authorize_cold_takeover is not None)
+        if authorize_cold_takeover is not None:
+            authorize_cold_takeover()
+
+    monkeypatch.setattr(self_install_recovery, "settle_pending_manager_publication", recover)
+    settle(Namespace(command=["--", "update", *flags], root=root, update_participant=True))
+    assert attempts == [case == "explicit"] and custody_checks == ([True] if case == "explicit" else [])
+
+
+@pytest.mark.parametrize("selection", [None, b"\xff\n", "invalid../version", "deleted-slot", "broken-interpreter"])
 def test_prepared_repair_accepts_the_fallback_apps_own_historical_renderer(
-    admission: _Admission, monkeypatch: pytest.MonkeyPatch, selection: str | None,
+    admission: _Admission, monkeypatch: pytest.MonkeyPatch, selection: str | bytes | None,
 ) -> None:
     from worktree_manager import self_install
 
@@ -135,8 +176,9 @@ def test_prepared_repair_accepts_the_fallback_apps_own_historical_renderer(
     runtime = self_install._runtime_installer().runtime
     runtime.mark_complete(root, slot.name, payload_hash="a" * 64)
     (root / "last-known-good").write_text(slot.name, encoding="utf-8")
-    if selection is not None:
-        (root / "current-version").write_text(selection, encoding="utf-8")
+    selection_bytes = selection.encode("utf-8") if isinstance(selection, str) else selection
+    if selection_bytes is not None:
+        (root / "current-version").write_bytes(selection_bytes)
     assert runtime.resolve_python(root) == python
     prepared = home / "prepared-app"
     prepared.mkdir()
@@ -149,7 +191,7 @@ def test_prepared_repair_accepts_the_fallback_apps_own_historical_renderer(
     (slot / "runtime_application_binstubs.py").write_bytes(historical)
     expected_body = b"historical manager launcher"
     hashes = {hashlib.sha256(historical).hexdigest()}
-    if selection == "broken-interpreter":
+    if isinstance(selection, str) and selection == "broken-interpreter":
         named = root / "versions" / selection
         named.mkdir()
         for file in ("application.json", "pyproject.toml"):
@@ -171,10 +213,10 @@ def test_prepared_repair_accepts_the_fallback_apps_own_historical_renderer(
     launcher.write_bytes(expected_body)
     bound = validator(root, payload, prepared_application=prepared)
     assert bound[launcher] == launcher.read_bytes()
-    if selection is None:
+    if selection_bytes is None:
         assert not (root / "current-version").exists()
     else:
-        assert (root / "current-version").read_text(encoding="utf-8") == selection
+        assert (root / "current-version").read_bytes() == selection_bytes
 
 
 def test_unregistered_canonical_launcher_is_admitted_without_writes(

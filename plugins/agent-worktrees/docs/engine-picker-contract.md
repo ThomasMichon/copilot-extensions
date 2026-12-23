@@ -47,7 +47,11 @@ exact tracking record; it never reconstructs the roster in a request handler.
 The result carries `ok`, `contract_version`, resident `generation`,
 `runtime_root`, the existing version-1 `bootstrap` payload and
 `manager_command`. Bootstrap includes the optional project configuration
-scalars. A headless result offers no Manager command.
+scalars. For an application-layout Manager, `manager_application_root` is the
+root the monitor verified for that command, and any `manager_session` uses
+that same root. The front door falls back to ordinary discovery if its
+application root differs or an older monitor does not report the binding.
+A headless result offers no Manager command.
 
 A control-plane provider may explicitly advertise
 `resident_picker: {"version": 1, "command": ["<qualified-provider>", "..."]}`.

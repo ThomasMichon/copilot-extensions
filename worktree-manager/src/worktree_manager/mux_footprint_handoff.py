@@ -60,6 +60,7 @@ import sys
 import threading
 import time
 import weakref
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -680,6 +681,41 @@ def _terminate(pid: int, birth: str | None, *, exit_timeout: float) -> dict[str,
     if sys.platform == "darwin":
         return _terminate_darwin(pid, birth, exit_timeout=exit_timeout)
     return terminate_pid_if_identity(pid, birth, exit_timeout=exit_timeout)
+
+
+def stop_unready_publication_daemon(
+    root: Path, endpoint: routing.Endpoint, *, still_owned: Callable[[], bool], authorize: Callable[[], None],
+) -> bool:
+    """Under cutover custody, stop only the installed incoming bootstrap's exact native process."""
+    pid, birth, generation = endpoint.pid, endpoint.process_start_time, endpoint.version
+    if (
+        endpoint.bind != "127.0.0.1" or not 0 < endpoint.port < 65536 or endpoint.generation <= 0
+        or pid is None or pid <= 0 or not birth or not generation
+    ):
+        return False
+    launcher = root / "versions" / generation / ".runtime-bootstrap" / "runtime_launcher.py"
+    try:
+        if process_start_time(pid) != birth:
+            return observe_original_exit(pid, birth)
+        argv = _command_line(pid, timeout=3.0)
+        if not (
+            len(argv) == 14 and argv[1:6] == ["-I", "-S", "-B", "-X", "utf8"]
+            and Path(argv[6]) == launcher and argv[7:] == [
+                "-m", "worktree_manager", "mux-daemon", "run",
+                f"--root={root}", f"--listen-port={endpoint.port}", "--passive",
+            ]
+        ):
+            return observe_original_exit(pid, birth)
+        authorize()
+        if not still_owned() or process_start_time(pid) != birth:
+            return False
+        result = _terminate(pid, birth, exit_timeout=5.0)
+        return (
+            result.get("identity_verified") is True and result.get("exit_confirmed") is True
+            or observe_original_exit(pid, birth)
+        )
+    except (OSError, ValueError, NotImplementedError, subprocess.SubprocessError):
+        return False
 
 
 def _terminate_darwin(pid: int, birth: str | None, *, exit_timeout: float) -> dict[str, Any]:

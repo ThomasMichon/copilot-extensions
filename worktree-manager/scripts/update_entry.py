@@ -526,7 +526,10 @@ def _manager_incumbent_slots(root: Path, marker: Path) -> tuple[Path | None, Pat
     effective = versions / python.relative_to(versions).parts[0] if python is not None else None
     if not marker.exists():
         return effective, None
-    version = marker.read_text(encoding="utf-8").strip()
+    try:
+        version = marker.read_text(encoding="utf-8").strip()
+    except UnicodeDecodeError:
+        version = ""
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", version) or version.endswith("."):
         if effective is None:
             raise RuntimeError("Manager selection is not an ordinary slot name")

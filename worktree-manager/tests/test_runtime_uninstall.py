@@ -1017,6 +1017,79 @@ def test_retry_cold_starts_after_the_exact_persisted_route_owner_exits(
     assert not self_install_recovery._journal(stub).exists()
 
 
+@pytest.mark.parametrize("case", ["owned", "foreign-command", "changed-route"])
+def test_explicit_repair_recovers_only_the_stranded_incoming_native_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    from worktree_manager import (
+        mux_daemon_cutover, mux_footprint_handoff, mux_serving_observation, self_install_recovery,
+    )
+
+    root = tmp_path / "manager"
+    prior = fixture_slot(root)
+    stub = si.local_bin() / si._primary_binstub_name()
+    before = stub.lstat()
+    obsolete_bootstrap = prior / ".runtime-bootstrap" / "runtime_launcher.py"
+    launched = tmp_path / "other.py" if case == "foreign-command" else obsolete_bootstrap
+    launched.parent.mkdir(exist_ok=True)
+    launched.write_text("import sys\nsys.stdin.buffer.read(1)\n", encoding="utf-8")
+    publication = runtime._runtime_component("versioned_runtime_publication")
+    journal = self_install_recovery._journal(stub)
+    reasserted: list[bool] = []
+
+    def unready(_: Path) -> dict[str, Any]:
+        raise mux_serving_observation.ServingObservationError("no response")
+
+    monkeypatch.setattr(mux_serving_observation, "observe", unready)
+    with subprocess.Popen(
+        [getattr(sys, "_base_executable", sys.executable), "-I", "-S", "-B", "-X", "utf8", str(launched),
+         "-m", "worktree_manager", "mux-daemon", "run", f"--root={root}", "--listen-port=46201", "--passive"],
+        stdin=subprocess.PIPE, **no_window_kwargs(),
+    ) as process:
+        try:
+            with runtime._publication_lease(root), publication.target_leases(root, [stub]):
+                transaction = self_install_recovery.FrontdoorTransaction(publication, root, prior.name)
+                transaction.retain(stub)
+                transaction.before_cutover()
+                mux_daemon_cutover.publish_route(46201, root=root, pid=process.pid, version=prior.name)
+                self_install_recovery.publish_frontdoor(
+                    stub, "abandoned incoming launcher", publication, publication.replace_selector, transaction.created,
+                    transaction.retain, transaction.record_replacement,
+                )
+            uncertain = journal.read_bytes()
+            with pytest.raises(ValueError, match="serving custody is unconfirmed"):
+                self_install_recovery.settle_pending_manager_publication(root)
+            assert journal.read_bytes() == uncertain and process.poll() is None
+
+            def authorize() -> None:
+                reasserted.append(True)
+                assert journal.read_bytes() == uncertain
+                assert si.current_version(root) == prior.name
+                if case == "changed-route":
+                    mux_daemon_cutover.publish_route(46202, root=root, pid=process.pid, version=prior.name)
+
+            if case == "owned":
+                assert self_install_recovery.settle_pending_manager_publication(
+                    root, authorize_cold_takeover=authorize,
+                ) == (prior.name, prior.name)
+                process.wait(timeout=5)
+                assert reasserted == [True] and not journal.exists()
+                assert stub.lstat().st_ino == before.st_ino
+            else:
+                monkeypatch.setattr(
+                    mux_footprint_handoff, "_terminate", lambda *_a, **_kw: pytest.fail("unproven process was stopped"),
+                )
+                with pytest.raises(ValueError, match="serving custody is unconfirmed"):
+                    self_install_recovery.settle_pending_manager_publication(root, authorize_cold_takeover=authorize)
+                assert reasserted == ([True] if case == "changed-route" else [])
+                assert process.poll() is None and journal.read_bytes() == uncertain
+        finally:
+            if process.stdin is not None and process.poll() is None:
+                process.stdin.write(b"x")
+                process.stdin.flush()
+                process.wait(timeout=5)
+
+
 @pytest.mark.parametrize("attributable", [True, False])
 def test_application_install_settles_only_an_attributed_prior_root_journal(
     tmp_path: Path, attributable: bool,

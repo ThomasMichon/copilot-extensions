@@ -21,6 +21,37 @@ def validate_update_request(args: argparse.Namespace) -> None:
         _update_context_directory(os.environ)
 
 
+def settle_repair_publication(args: argparse.Namespace) -> None:
+    from update_driver import core, participant, participant_environment
+    from update_driver.participant import ENVIRONMENT_KEY
+    from worktree_manager.self_install_recovery import settle_pending_manager_publication
+
+    witness = participant_environment().get(ENVIRONMENT_KEY) if getattr(args, "update_participant", False) else None
+    if not witness:
+        settle_pending_manager_publication(args.root)
+        return
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    root = args.root.resolve()
+    with participant(root=core.default_root(), witness=witness) as custody:
+        request = core.status(custody.request_id, root=custody.root)
+        spec = request.spec
+        explicit = (
+            command[:1] == ["update"] and request.state == "running" and spec.backend == "manager"
+            and spec.repair and spec.project == str(root)
+            and dict(spec.context).get("WORKTREE_MANAGER_ROOT") == str(root)
+            and spec.argv == tuple(command[1:])
+            and not any(arg.split("=", 1)[0] in {
+                "--auto", "--automatic-trigger", "--unattended",
+            } for arg in spec.argv)
+        )
+
+        def reassert() -> None:
+            custody.assert_owned()
+            validate_update_request(args)
+
+        settle_pending_manager_publication(root, authorize_cold_takeover=reassert if explicit else None)
+
+
 def describe_source_inputs(args: argparse.Namespace, parser: argparse.ArgumentParser) -> bool:
     if not args.describe_source_inputs:
         return False

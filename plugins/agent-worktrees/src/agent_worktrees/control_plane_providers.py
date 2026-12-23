@@ -126,6 +126,18 @@ def _manager_root_override(root: Path | None) -> Path | None:
     return root
 
 
+def _binstub_ignores_application_pin(root: Path) -> bool:
+    from .app_footprint import strip_extended_prefix
+
+    pin = Path(os.path.normpath(strip_extended_prefix(root)))
+    for profile in (os.environ.get("USERPROFILE"), os.environ.get("HOME")):
+        if profile:
+            home = Path(os.path.normpath(strip_extended_prefix(Path(profile))))
+            if pin == home / ".worktree-manager" or pin.is_relative_to(home / ".copilot-extensions" / "apps"):
+                return True
+    return False
+
+
 def _registered_manager_root() -> Path:
     configured = os.environ.get("WORKTREE_MANAGER_ROOT", "").strip()
     override = _manager_root_override(Path(configured).expanduser() if configured else None)
@@ -239,7 +251,9 @@ def _bind_manager_application_card(manifest: _ControlPlaneProviderManifest) -> _
         raise ValueError("Manager application root must be absolute")
     from .manager_launcher_ownership import require_application_binstub
 
-    require_application_binstub(expected, (root, _manager_layout_root()))
+    # The installed launcher ignores inherited footprint pins, including sibling apps.
+    launcher_roots = (root,) if _binstub_ignores_application_pin(root) else (root, _manager_layout_root())
+    require_application_binstub(expected, launcher_roots)
     command = (str(expected),)
     resident = (*command, "--resident-picker") if manifest.resident_picker_command else ()
     return replace(

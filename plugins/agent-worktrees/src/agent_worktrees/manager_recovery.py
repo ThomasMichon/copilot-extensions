@@ -14,7 +14,6 @@ import stat
 import subprocess
 import sys
 import tempfile
-import time
 import zipfile
 from dataclasses import dataclass, replace
 from contextlib import ExitStack
@@ -26,7 +25,11 @@ from agent_procutil import SyncProcessLaunchError, no_window_kwargs
 from agent_procutil.owned_process import OwnedCleanupError
 
 from . import control_plane_providers as providers, manager_launch_cli, output, update_events
-from .manager_release_custody import StageWorkspace, release_staging_workspace, settle_failed_staging
+from .manager_release_custody import (
+    RecoveryPublicationUnconfirmed as RecoveryPublicationUnconfirmed,
+    RecoveryRefused as RecoveryRefused, StageWorkspace,
+    await_durable_publication as _await_durable_publication, release_staging_workspace, settle_failed_staging,
+)
 from .manager_launcher_ownership import _OWNED_STUBS as _OWNED_STUBS
 from .manager_launcher_ownership import (
     owns_current_application_launcher,
@@ -40,16 +43,11 @@ except ModuleNotFoundError:
     tomllib = import_module("tomli")
 
 
-class RecoveryRefused(RuntimeError):
-    pass
-
-
 class RecoveryTimeout(RecoveryRefused):
     """An owned child timed out after verified process-tree cleanup."""
 
 
-class RecoveryPublicationUnconfirmed(RecoveryRefused):
-    """A publisher settled without proving the outcome of its durable effects."""
+_PUBLICATION_REFUSED = 78
 
 
 def _ordinary(path: Path, *, directory: bool = False) -> None:
@@ -197,14 +195,35 @@ def _stage_and_publish_release(
             command.append("--reused")
         if stage is not None:
             stage.mark("publishing")
-        published = _await_durable_publication(command, cwd=cwd, env=environment, timeout=1800)
+        refused = {
+            "schema": "worktree-manager.project-release-no-effect",
+            "root": str(root), "generation": slot.name,
+        }
+
+        def no_effect(result: subprocess.CompletedProcess[str]) -> bool:
+            if result.returncode != _PUBLICATION_REFUSED:
+                return False
+            lines = result.stdout.splitlines()
+            try:
+                return bool(lines) and json.loads(lines[-1]) == refused
+            except (ValueError, RecursionError):
+                return False
+
+        def publish_settled() -> None:
+            if stage is not None:
+                stage.mark("settled")
+
+        published = _await_durable_publication(
+            command, cwd=cwd, env=environment, timeout=1800,
+            on_settled=publish_settled, no_effect=no_effect,
+        )
         if published.returncode:
             detail = update_events.bounded((published.stdout or "") + (published.stderr or ""), 1600, tail=True)
+            if no_effect(published):
+                raise RecoveryRefused(f"Manager release publication refused before activation: {detail}")
             raise RecoveryPublicationUnconfirmed(
                 f"Manager release publication could not be confirmed (exit {published.returncode}): {detail}",
             )
-        if stage is not None:
-            stage.mark("settled")
 
 
 def _prepare_project_adoption_evidence(
@@ -726,51 +745,6 @@ def _source_environment(
                 update_events.auth_used(item.summary())
 
     return (overlay.environment(environment) if overlay is not None else environment), used
-
-
-def _await_durable_publication(
-    arguments: list[str], *, cwd: Path, env: dict[str, str], timeout: float,
-) -> subprocess.CompletedProcess[str]:
-    # A descendant holding an output handle does not own publication. Wait for
-    # the publisher's process handle, not for EOF from its inherited handles.
-    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr, subprocess.Popen(
-        arguments, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, **no_window_kwargs(),
-    ) as process:
-        try:
-            process.wait(timeout=timeout)
-        except (subprocess.TimeoutExpired, OSError, KeyboardInterrupt, SystemExit) as interruption:
-            try:
-                output.warn("Manager publication is still settling; the update worker retains custody")
-            except (OSError, KeyboardInterrupt, SystemExit):
-                pass
-            while True:
-                try:
-                    process.wait()
-                    break
-                except (KeyboardInterrupt, SystemExit):
-                    continue
-                except OSError:
-                    try:
-                        time.sleep(1)
-                    except (KeyboardInterrupt, SystemExit):
-                        pass
-            if process.returncode != 0:
-                raise RecoveryPublicationUnconfirmed(
-                    f"Manager publication outcome is unknown after interrupted wait (exit {process.returncode}); "
-                    "inspect the installed state before retrying",
-                ) from interruption
-            if isinstance(interruption, (KeyboardInterrupt, SystemExit)):
-                raise
-        assert process.returncode is not None
-        output_text = []
-        for stream in (stdout, stderr):
-            try:
-                end = stream.seek(0, os.SEEK_END)
-                stream.seek(max(0, end - 65536))
-                output_text.append(stream.read(65536).decode("utf-8", errors="replace"))
-            except OSError:
-                output_text.append("")
-        return subprocess.CompletedProcess(arguments, process.returncode, *output_text)
 
 
 def _run(
