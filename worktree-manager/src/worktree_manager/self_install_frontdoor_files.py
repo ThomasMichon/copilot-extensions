@@ -18,7 +18,15 @@ def _windows_profile_target(path: Path) -> tuple[Path, int] | None:
     if os.name == "nt":
         target = Path(os.path.abspath(path))
         comparable = strip_extended_prefix(target)
-        home = strip_extended_prefix(Path.home())
+        profile = Path.home()
+        home = strip_extended_prefix(profile)
+        if not comparable.is_relative_to(home):
+            try:
+                # The profile may use an 8.3 spelling while the installed slot
+                # uses its long name. Resolve only the profile, never the output.
+                home = strip_extended_prefix(profile.resolve(strict=True))
+            except OSError:
+                return None
         if comparable.is_relative_to(home):
             return target, len(comparable.relative_to(home).parts)
     return None
@@ -52,6 +60,10 @@ def staged_output(
 ) -> Iterator[Path]:
     temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}{suffix}")
     if is_windows_profile_output(target):
+        value = os.path.abspath(temporary)
+        if not value.startswith("\\\\?\\"):
+            value = "\\\\?\\UNC\\" + value[2:] if value.startswith("\\\\") else "\\\\?\\" + value
+        temporary = Path(value)
         stream = os.fdopen(open_private(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY), "wb")
     else:
         stream = temporary.open("xb")

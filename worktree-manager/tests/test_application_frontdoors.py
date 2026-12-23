@@ -56,9 +56,9 @@ def test_full_publication_covers_all_commands_and_neutral_setup(
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows profile ACLs")
-@pytest.mark.parametrize("extended", ("neither", "destination", "profile"))
+@pytest.mark.parametrize("spelling", ("ordinary", "extended-destination", "extended-profile", "short-profile"))
 def test_windows_profile_frontdoors_do_not_inherit_the_default_descriptor(
-    application: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, extended: str,
+    application: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, spelling: str,
 ) -> None:
     import ctypes as c
     from ctypes import wintypes as w
@@ -68,9 +68,18 @@ def test_windows_profile_frontdoors_do_not_inherit_the_default_descriptor(
     slot, global_bin = application
     profile = global_bin.parent
     prefix = "\\\\?\\"
-    monkeypatch.setenv("USERPROFILE", prefix + str(profile) if extended == "profile" else str(profile))
+    home = Path(prefix + str(profile)) if spelling == "extended-profile" else profile
+    if spelling == "short-profile":
+        home = profile.parent / "PROFIL~1"
+        resolve_path = type(profile).resolve
+
+        def resolve_alias(path: Path, strict: bool = False) -> Path:
+            return profile if path == home else resolve_path(path, strict=strict)
+
+        monkeypatch.setattr(type(profile), "resolve", resolve_alias)
+    monkeypatch.setenv("USERPROFILE", str(home))
     registry = profile / "registry" / "providers"
-    if extended == "destination":
+    if spelling == "extended-destination":
         registry = Path(prefix + str(registry))
     monkeypatch.setenv(install.CONTROL_PLANE_PROVIDERS_DIR_ENV, str(registry))
     monkeypatch.setattr(install, "_expected_control_plane_provider_manifest", lambda *a, **k: {
@@ -118,6 +127,24 @@ def test_windows_profile_frontdoors_do_not_inherit_the_default_descriptor(
             assert control.value & 0x1000, f"{path} inherited its DACL"
         finally:
             kernel.LocalFree(descriptor)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows profile ACLs")
+def test_windows_profile_staging_uses_native_path_through_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager import self_install_frontdoor_files as files
+
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    parent = tmp_path / ("p" * max(1, 237 - len(str(tmp_path))))
+    parent.mkdir()
+    target = parent / "command.cmd"
+    assert len(str(target)) < 260
+    with files.staged_output(target, b"example") as stage:
+        assert str(stage).startswith("\\\\?\\") and len(str(stage)) > 260
+        install._replace_with_retry(stage, target)
+    assert target.read_bytes() == b"example"
+    assert not stage.exists()
 
 
 def test_selected_older_launcher_api_is_a_replacement_gap_not_a_status_error(
