@@ -1,0 +1,9 @@
+{
+  "comment": "Add historical corpus provenance/coverage to analytics, wrapped-archive read parity, and read-only corpus audit CLI (#17008)",
+  "changes": [
+    {
+      "plugin": "agent-logger",
+      "type": "patch"
+    }
+  ]
+}

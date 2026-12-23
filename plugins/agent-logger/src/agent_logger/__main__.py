@@ -44,6 +44,26 @@ def _cmd_corpus_inventory(args: argparse.Namespace) -> int:
     return 0 if result["complete"] else 1
 
 
+def _cmd_corpus_audit(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    from agent_logger.corpus_audit import audit_corpus
+
+    try:
+        result = audit_corpus(
+            Path(args.root),
+            source_filter=args.source,
+            min_settle_hours=args.min_settle_hours,
+            ignore_stale_locks=args.ignore_stale_locks,
+            writers_quiesced=args.writers_quiesced,
+        )
+    except (OSError, ValueError) as exc:
+        print(f"agent-logger corpus audit: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(result, indent=2, sort_keys=True, ensure_ascii=True))
+    return 0 if not result["errors"] else 1
+
+
 def _load_aggregate_plan() -> ResolvedPlan:
     home = home_dir()
     machine = default_machine_identity()
@@ -626,7 +646,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     o_corpus.set_defaults(func=_cmd_origin_backfill_corpus)
 
-    p_corpus = sub.add_parser("corpus", help="explicit read-only synced-corpus inspection")
+    p_corpus = sub.add_parser(
+        "corpus", help="synced-corpus inspection and read-only audit"
+    )
     corpus_sub = p_corpus.add_subparsers(dest="corpus_command", required=True)
     corpus_inventory = corpus_sub.add_parser(
         "inventory", help="count all primary session refs without chronicling filters"
@@ -636,6 +658,31 @@ def build_parser() -> argparse.ArgumentParser:
         "--include-sessions", action="store_true", help="include source-qualified session IDs"
     )
     corpus_inventory.set_defaults(func=_cmd_corpus_inventory)
+
+    corpus_audit = corpus_sub.add_parser(
+        "audit",
+        help="read-only audit of corpus layouts, archives, sidecars, overlaps, and rotated chains",
+    )
+    corpus_audit.add_argument("--root", required=True, help="synced corpus source root")
+    corpus_audit.add_argument("--source", help="filter to a single source key")
+    corpus_audit.add_argument(
+        "--min-settle-hours",
+        type=float,
+        default=24.0,
+        help="minimum age in hours for a live source to be considered settled (default 24)",
+    )
+    corpus_audit.add_argument(
+        "--ignore-stale-locks",
+        action="store_true",
+        help="allow settled synced sessions carrying old inuse.*.lock copies",
+    )
+    corpus_audit.add_argument(
+        "--writers-quiesced",
+        action="store_true",
+        help="attest that remote/local sync writers are quiesced for live-overlap retirement",
+    )
+    corpus_audit.add_argument("--json", action="store_true", help="output JSON (default)")
+    corpus_audit.set_defaults(func=_cmd_corpus_audit)
 
     p_chronicle = sub.add_parser(
         "chronicle", help="background chronicling -- the orchestrator daemon"

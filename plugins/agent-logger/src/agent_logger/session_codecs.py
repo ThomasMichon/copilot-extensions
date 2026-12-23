@@ -97,6 +97,126 @@ class _LimitedTarDecoded:
         return data
 
 
+def _make_bounded_tarinfo() -> type[tarfile.TarInfo]:
+    headers = 0
+    metadata_bytes = 0
+
+    class BoundedTarInfo(tarfile.TarInfo):
+        def _reject_sparse(self, *args: object, **kwargs: object) -> NoReturn:
+            raise ValueError("sparse session tar members are unsupported")
+
+        # Sparse parsers consume extent metadata outside the header budgets.
+        _proc_sparse = _reject_sparse
+        _proc_gnusparse_00 = _reject_sparse
+        _proc_gnusparse_01 = _reject_sparse
+        _proc_gnusparse_10 = _reject_sparse
+
+        @classmethod
+        def frombuf(cls, buf: bytes | bytearray, encoding: str, errors: str) -> Self:
+            return cls._frombuf(buf, encoding, errors)
+
+        @classmethod
+        def _frombuf(
+            cls, buf: bytes | bytearray, encoding: str, errors: str, **kwargs: bool
+        ) -> Self:
+            nonlocal headers, metadata_bytes
+            # Patched Python readers bypass frombuf, including for extended headers.
+            parser = getattr(super(), "_frombuf", None)
+            try:
+                info = (
+                    parser(buf, encoding, errors, **kwargs)
+                    if parser is not None
+                    else super().frombuf(buf, encoding, errors)
+                )
+            except _TAR_HEADER_ERRORS as exc:
+                # TarFile.next otherwise treats a later corrupt header as EOF.
+                raise ValueError("invalid session tar member header") from exc
+            headers += 1
+            if headers > MAX_ARCHIVE_MEMBERS:
+                raise ValueError("session archive exceeds its member budget")
+            if info.type in (
+                tarfile.XHDTYPE,
+                tarfile.XGLTYPE,
+                tarfile.SOLARIS_XHDTYPE,
+                tarfile.GNUTYPE_LONGNAME,
+                tarfile.GNUTYPE_LONGLINK,
+            ):
+                metadata_bytes += info.size
+                if info.size < 0 or metadata_bytes > MAX_TAR_METADATA_BYTES:
+                    raise ValueError("session tar exceeds its metadata byte budget")
+            return info
+
+    return BoundedTarInfo
+
+
+@contextmanager
+def _open_bounded_tar(archive: Path) -> Iterator[tarfile.TarFile]:
+    bounded_tarinfo = _make_bounded_tarinfo()
+    with _open_stable_archive(archive) as raw:
+        if os.fstat(raw.fileno()).st_size > MAX_ARCHIVE_INPUT_BYTES:
+            raise ValueError("session archive exceeds its compressed-input byte budget")
+        with (
+            _LimitedTarInput(raw.fileno()) as limited,
+            gzip.GzipFile(fileobj=limited, mode="rb") as decoded,
+            tarfile.open(
+                fileobj=cast(IO[bytes], _LimitedTarDecoded(decoded)),
+                mode="r|", tarinfo=bounded_tarinfo,
+            ) as tar,
+        ):
+            yield tar
+
+
+def _validate_tar_entry(info: tarfile.TarInfo, names: set[str], total: int) -> str | None:
+    name = _validate_member_name(info.name)
+    key = name.casefold() if _CASE_INSENSITIVE else name
+    if not name or key in names:
+        raise ValueError(f"duplicate or empty session archive member: {info.name!r}")
+    names.add(key)
+    if name != info.name:
+        raise ValueError(f"noncanonical session archive member: {info.name!r}")
+    if info.isdir():
+        if info.size:
+            raise ValueError(f"nonempty session tar directory: {info.name!r}")
+        return None
+    if not info.isfile():
+        raise ValueError(f"non-regular session archive member: {info.name!r}")
+    if info.size < 0 or info.size > MAX_ARCHIVE_MEMBER_BYTES:
+        raise ValueError("session archive member exceeds its byte budget")
+    if info.size > MAX_ARCHIVE_BYTES - total:
+        raise ValueError("session archive exceeds its total byte budget")
+    return name
+
+
+def _check_tar_trailer(tar: tarfile.TarFile) -> None:
+    stream = tar.fileobj
+    if stream is None:
+        raise ValueError("session tar stream closed before its trailer check")
+    container_bytes = stream.tell()
+    if container_bytes > MAX_TAR_CONTAINER_BYTES:
+        raise ValueError("session tar exceeds its decoded-container byte budget")
+    while trailing := stream.read(min(1024 * 1024, MAX_TAR_CONTAINER_BYTES - container_bytes + 1)):
+        container_bytes += len(trailing)
+        if container_bytes > MAX_TAR_CONTAINER_BYTES:
+            raise ValueError("session tar exceeds its decoded-container byte budget")
+        if any(trailing):
+            raise ValueError("nonzero trailing data in session tar")
+
+
+def _check_member_limit(
+    name: str, size: int, member_limits: Callable[[str], int | None] | None,
+    on_oversized: Callable[[str, int, int], None] | None = None,
+) -> bool:
+    mlimit = member_limits(name) if member_limits is not None else None
+    if mlimit is not None and size > mlimit:
+        if on_oversized is not None:
+            on_oversized(name, size, mlimit)
+            return True
+        raise ValueError(
+            f"session archive member {name!r} exceeds byte budget ({size} > {mlimit})"
+        )
+    return False
+
+
 def _validate_read_limit(max_bytes: int) -> None:
     if type(max_bytes) is not int or max_bytes < 0:
         raise ValueError("member byte limit must be a nonnegative integer")
@@ -199,6 +319,14 @@ class Codec(ABC):
         cannot bound their reads explicitly decline support.
         """
         raise ValueError(f"codec {self.name!r} does not support bounded member reads")
+
+    def stage_members_bounded(
+        self, archive: Path, dest_dir: Path, mapper: Callable[[str], str | None],
+        *, max_bytes: int, member_limits: Callable[[str], int | None] | None = None,
+        on_oversized: Callable[[str, int, int], None] | None = None,
+    ) -> tuple[list[str], dict[str, Path]]:
+        """Validate *archive* and stream mapped members to *dest_dir* in one pass."""
+        raise ValueError(f"codec {self.name!r} does not support bounded member staging")
 
     @abstractmethod
     def extract_all(self, archive: Path, dest_dir: Path) -> None:
@@ -406,130 +534,80 @@ class TarGzCodec(Codec):
         _, data = self._scan_members(archive, wanted=wanted, max_bytes=max_bytes)
         return data
 
+    def stage_members_bounded(
+        self, archive: Path, dest_dir: Path, mapper: Callable[[str], str | None],
+        *, max_bytes: int, member_limits: Callable[[str], int | None] | None = None,
+        on_oversized: Callable[[str, int, int], None] | None = None,
+    ) -> tuple[list[str], dict[str, Path]]:
+        """Validate the whole bounded TAR stream once and stream mapped members to disk."""
+        _validate_read_limit(max_bytes)
+        staged: dict[str, Path] = {}
+        digests, _ = self._scan_members(
+            archive, max_bytes=max_bytes, stage_dir=dest_dir, stage_mapper=mapper,
+            staged=staged, member_limits=member_limits, on_oversized=on_oversized,
+        )
+        return list(digests), staged
+
     def _scan_members(
         self, archive: Path, *, wanted: Callable[[str], bool] | None = None,
-        max_bytes: int = 0,
+        max_bytes: int = 0, stage_dir: Path | None = None,
+        stage_mapper: Callable[[str], str | None] | None = None,
+        staged: dict[str, Path] | None = None,
+        member_limits: Callable[[str], int | None] | None = None,
+        on_oversized: Callable[[str, int, int], None] | None = None,
     ) -> tuple[dict[str, ArchiveMemberDigest], dict[str, bytes]]:
         result: dict[str, ArchiveMemberDigest] = {}
         names: set[str] = set()
         selected: dict[str, bytes] = {}
         selected_total = 0
         total = 0
-        headers = 0
-        metadata_bytes = 0
 
-        class BoundedTarInfo(tarfile.TarInfo):
-            def _reject_sparse(self, *args: object, **kwargs: object) -> NoReturn:
-                raise ValueError("sparse session tar members are unsupported")
-
-            # Sparse parsers consume extent metadata outside the header budgets.
-            _proc_sparse = _reject_sparse
-            _proc_gnusparse_00 = _reject_sparse
-            _proc_gnusparse_01 = _reject_sparse
-            _proc_gnusparse_10 = _reject_sparse
-
-            @classmethod
-            def frombuf(cls, buf: bytes | bytearray, encoding: str, errors: str) -> Self:
-                return cls._frombuf(buf, encoding, errors)
-
-            @classmethod
-            def _frombuf(
-                cls, buf: bytes | bytearray, encoding: str, errors: str, **kwargs: bool
-            ) -> Self:
-                nonlocal headers, metadata_bytes
-                # Patched Python readers bypass frombuf, including for extended headers.
-                parser = getattr(super(), "_frombuf", None)
-                try:
-                    info = (
-                        parser(buf, encoding, errors, **kwargs)
-                        if parser is not None
-                        else super().frombuf(buf, encoding, errors)
-                    )
-                except _TAR_HEADER_ERRORS as exc:
-                    # TarFile.next otherwise treats a later corrupt header as EOF.
-                    raise ValueError("invalid session tar member header") from exc
-                headers += 1
-                if headers > MAX_ARCHIVE_MEMBERS:
-                    raise ValueError("session archive exceeds its member budget")
-                if info.type in (
-                    tarfile.XHDTYPE,
-                    tarfile.XGLTYPE,
-                    tarfile.SOLARIS_XHDTYPE,
-                    tarfile.GNUTYPE_LONGNAME,
-                    tarfile.GNUTYPE_LONGLINK,
-                ):
-                    metadata_bytes += info.size
-                    if info.size < 0 or metadata_bytes > MAX_TAR_METADATA_BYTES:
-                        raise ValueError("session tar exceeds its metadata byte budget")
-                return info
-
-        with _open_stable_archive(archive) as raw:
-            if os.fstat(raw.fileno()).st_size > MAX_ARCHIVE_INPUT_BYTES:
-                raise ValueError("session archive exceeds its compressed-input byte budget")
-            with (
-                _LimitedTarInput(raw.fileno()) as limited,
-                gzip.GzipFile(fileobj=limited, mode="rb") as decoded,
-                tarfile.open(
-                    fileobj=cast(IO[bytes], _LimitedTarDecoded(decoded)),
-                    mode="r|",
-                    tarinfo=BoundedTarInfo,
-                ) as tar,
-            ):
-                for info in tar:
-                    name = _validate_member_name(info.name)
-                    key = name.casefold() if _CASE_INSENSITIVE else name
-                    if not name or key in names:
-                        raise ValueError(
-                            f"duplicate or empty session archive member: {info.name!r}"
-                        )
-                    names.add(key)
-                    if name != info.name:
-                        raise ValueError(f"noncanonical session archive member: {info.name!r}")
-                    if info.isdir():
-                        if info.size:
-                            raise ValueError(f"nonempty session tar directory: {info.name!r}")
-                        continue
-                    if not info.isfile():
-                        raise ValueError(f"non-regular session archive member: {info.name!r}")
-                    if info.size < 0 or info.size > MAX_ARCHIVE_MEMBER_BYTES:
-                        raise ValueError("session archive member exceeds its byte budget")
-                    if info.size > MAX_ARCHIVE_BYTES - total:
-                        raise ValueError("session archive exceeds its total byte budget")
-                    keep = wanted is not None and wanted(name)
-                    if keep and info.size > max_bytes - selected_total:
+        with _open_bounded_tar(archive) as tar:
+            for info in tar:
+                name = _validate_tar_entry(info, names, total)
+                if name is None:
+                    continue
+                keep = wanted is not None and wanted(name)
+                mapped_rel = stage_mapper(name) if stage_mapper is not None else None
+                if mapped_rel is not None:
+                    mapped_rel = _validate_member_name(mapped_rel)
+                if keep or mapped_rel is not None:
+                    if _check_member_limit(name, info.size, member_limits, on_oversized):
+                        keep = False
+                        mapped_rel = None
+                    elif info.size > max_bytes - selected_total:
                         raise ValueError("session archive member exceeds its requested byte limit")
-                    source = tar.extractfile(info)
-                    if source is None:
-                        raise ValueError(f"missing session archive member: {info.name!r}")
+                source = tar.extractfile(info)
+                if source is None:
+                    raise ValueError(f"missing session archive member: {info.name!r}")
+                if mapped_rel is not None and stage_dir is not None:
+                    out_path = stage_dir / mapped_rel
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    with source, out_path.open("xb") as out_fh:
+                        result[name] = _copy_and_digest(
+                            source, out_fh, info.size, digest=False,
+                        )
+                    selected_total += result[name].size
+                    if staged is not None:
+                        staged[name] = out_path
+                else:
                     destination = io.BytesIO() if keep else None
                     # Bounded member reads only need the selected members' bytes;
                     # draining the rest without hashing avoids SHA-256 cost
                     # proportional to total archive content.
                     with source:
                         result[name] = _copy_and_digest(
-                            source, destination, info.size, digest=wanted is None or keep,
+                            source, destination, info.size,
+                            digest=(wanted is None and stage_mapper is None) or keep,
                         )
                     if destination is not None:
                         selected[name] = destination.getvalue()
                         selected_total += len(selected[name])
                         destination.close()
-                    if result[name].size != info.size:
-                        raise ValueError(f"truncated session archive member: {info.name!r}")
-                    total += result[name].size
-                stream = tar.fileobj
-                if stream is None:
-                    raise ValueError("session tar stream closed before its trailer check")
-                container_bytes = stream.tell()
-                if container_bytes > MAX_TAR_CONTAINER_BYTES:
-                    raise ValueError("session tar exceeds its decoded-container byte budget")
-                while trailing := stream.read(
-                    min(1024 * 1024, MAX_TAR_CONTAINER_BYTES - container_bytes + 1)
-                ):
-                    container_bytes += len(trailing)
-                    if container_bytes > MAX_TAR_CONTAINER_BYTES:
-                        raise ValueError("session tar exceeds its decoded-container byte budget")
-                    if any(trailing):
-                        raise ValueError("nonzero trailing data in session tar")
+                if result[name].size != info.size:
+                    raise ValueError(f"truncated session archive member: {info.name!r}")
+                total += result[name].size
+            _check_tar_trailer(tar)
         return result, selected
 
 
@@ -834,6 +912,39 @@ class ZipCodec(Codec):
                     raise ValueError(f"truncated session ZIP member: {info.filename!r}")
                 result[name] = data
             return result
+
+    def stage_members_bounded(
+        self, archive: Path, dest_dir: Path, mapper: Callable[[str], str | None],
+        *, max_bytes: int, member_limits: Callable[[str], int | None] | None = None,
+        on_oversized: Callable[[str, int, int], None] | None = None,
+    ) -> tuple[list[str], dict[str, Path]]:
+        """Validate ZIP central directory once and stream mapped members to disk."""
+        _validate_read_limit(max_bytes)
+        with _open_zip(archive) as opened:
+            all_members = _zip_members(opened)
+            planned: list[tuple[str, zipfile.ZipInfo, str]] = []
+            selected_bytes = 0
+            for name, info in all_members.items():
+                mapped = mapper(name)
+                if mapped is None:
+                    continue
+                if _check_member_limit(name, info.file_size, member_limits, on_oversized):
+                    continue
+                rel = _validate_member_name(mapped)
+                selected_bytes += info.file_size
+                if selected_bytes > max_bytes:
+                    raise ValueError("session ZIP members exceed their requested byte limit")
+                planned.append((name, info, rel))
+            staged: dict[str, Path] = {}
+            for name, info, rel in planned:
+                out_path = dest_dir / rel
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                with opened.open(info) as source, out_path.open("xb") as dst:
+                    copied = _copy_and_digest(source, dst, info.file_size, digest=False)
+                if copied.size != info.file_size:
+                    raise ValueError(f"truncated session ZIP member: {info.filename!r}")
+                staged[name] = out_path
+            return list(all_members), staged
 
     def extract_all(self, archive: Path, dest_dir: Path) -> None:
         from agent_logger.sync.provenance import ensure_real_directory

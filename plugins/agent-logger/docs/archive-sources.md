@@ -118,6 +118,22 @@ Removing one archive representation retains the ID's shared selector sidecars
 while any other registered representation remains, even if that sibling is
 unreadable. Removing the last representation also removes its sidecars.
 
+## Corpus audit
+
+`agent-logger corpus audit --root <corpus>` performs a strictly read-only
+inspection across all discovered sources and reports historical corpus
+anomalies: missing or orphan uncompressed selector and evidence sidecars,
+legacy `<id>/`-wrapped `.zip`/`.tar.gz` archives, live-vs-archive overlaps
+(distinguishing byte-identical overlaps from divergent conflicts, including
+reader-preferred sidecar mismatches), same-store format overlaps, broken
+rotated `events.<n>.jsonl` journal chains, evidence-only live directories
+(`usage-evidence.json` without `events.jsonl`), stub/staging remnants,
+housekeeping lock directories inside `session-state/`, leftover
+`.session-sync-replacement` directories, and legacy `.codespaces` namespaces.
+Readiness fields (`settled`, `settle_reason`, `action`) classify whether
+sources meet `--min-settle-hours` (default `24`), lock, and
+`--writers-quiesced` prerequisites without mutating storage.
+
 ZIP descriptor mutation checks include size, mtime, and ctime. POSIX ctime
 detects same-size in-place rewrites even if the writer restores mtime; Windows
 ctime is creation time and does not provide that same guarantee. These checks
