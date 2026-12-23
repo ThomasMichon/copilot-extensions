@@ -11,6 +11,8 @@ import struct
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -469,32 +471,40 @@ def test_packaged_installer_refuses_a_stage_with_unexpected_macos_acl(
     stage = stamp_home / ".agent-vault" / ".install-stage"
     stage.parent.mkdir(mode=0o700)
     stage.mkdir(mode=0o700)
+    with _macos_fixture_acl(stage, "everyone deny writeextattr"):
+        result = _invoke(stamp_home, packaged=packaged_installer)
+        assert result.returncode != 0
+        assert "unverifiable access control entries" in result.stderr
+        assert not list(stage.iterdir())
+
+
+@contextmanager
+def _macos_fixture_acl(path: Path, entry: str) -> Iterator[None]:
     configured = subprocess.run(
-        ["chmod", "+a", "everyone deny writeextattr", str(stage)], capture_output=True, text=True, timeout=10,
+        ["chmod", "+a", entry, str(path)], capture_output=True, text=True, timeout=10,
     )
     assert configured.returncode == 0, configured.stderr
-
-    result = _invoke(stamp_home, packaged=packaged_installer)
-    assert result.returncode != 0
-    assert "unverifiable access control entries" in result.stderr
-    assert not list(stage.iterdir())
+    try:
+        yield
+    finally:
+        restored = subprocess.run(
+            ["chmod", "-a", entry, str(path)], capture_output=True, text=True, timeout=10,
+        )
+        assert restored.returncode == 0, restored.stderr
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="native macOS home directory ACL")
 def test_packaged_installer_accepts_standard_macos_ancestor_acl(
     stamp_home: Path, packaged_installer: Path,
 ) -> None:
-    configured = subprocess.run(
-        ["chmod", "+a", "everyone deny delete", str(stamp_home)], capture_output=True, text=True, timeout=10,
-    )
-    assert configured.returncode == 0, configured.stderr
-    listing = ["/bin/ls", "-lde", str(stamp_home)]
-    acl = subprocess.check_output(listing, text=True, timeout=10).splitlines()[1:]
-    assert len(acl) == 1 and acl[0].endswith("everyone deny delete")
+    with _macos_fixture_acl(stamp_home, "everyone deny delete"):
+        listing = ["/bin/ls", "-lde", str(stamp_home)]
+        acl = subprocess.check_output(listing, text=True, timeout=10).splitlines()[1:]
+        assert len(acl) == 1 and acl[0].endswith("everyone deny delete")
 
-    result = _invoke(stamp_home, packaged=packaged_installer)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert subprocess.check_output(listing, text=True, timeout=10).splitlines()[1:] == acl
+        result = _invoke(stamp_home, packaged=packaged_installer)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert subprocess.check_output(listing, text=True, timeout=10).splitlines()[1:] == acl
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="native macOS directory admission")
