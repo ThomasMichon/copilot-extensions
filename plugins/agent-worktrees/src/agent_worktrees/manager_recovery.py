@@ -294,19 +294,23 @@ def _registration(
             if data is None and path != card:
                 raise RecoveryRefused(f"Manager provider registration disappeared: {path}")
             document = json.loads(data) if data is not None else None
-        except (OSError, ValueError, RecursionError) as error:
+        except (OSError, ValueError, RecursionError, RecoveryRefused) as error:
             if path != card:
                 raise RecoveryRefused(f"Invalid control-plane registration: {path}") from error
             document = None
         declared = document.get("provider") if isinstance(document, dict) else None
         legacy_root = document.get("provider_root") if isinstance(document, dict) else None
         command = document.get("command") if isinstance(document, dict) else None
-        layout_bound = (
-            app_layout or declared is None
-            or isinstance(legacy_root, str) and providers._version_slot_path(legacy_root, root)
-            or isinstance(command, list) and bool(command) and isinstance(command[0], str)
-            and providers._version_slot_path(command[0], root)
-        )
+        layout_bound = app_layout or declared is None
+        if path == card and declared == "worktree-manager" and not layout_bound:
+            try:
+                layout_bound = (
+                    isinstance(legacy_root, str) and providers._version_slot_path(legacy_root, root)
+                    or isinstance(command, list) and bool(command) and isinstance(command[0], str)
+                    and providers._version_slot_path(command[0], root)
+                )
+            except ValueError:
+                layout_bound = True
         if layout_bound and (
             path == card and declared in (None, "worktree-manager")
             or app_layout and declared == "worktree-manager"

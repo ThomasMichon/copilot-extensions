@@ -340,10 +340,10 @@ def validate_manager_ownership(
         raise RuntimeError("Update bootstrap requires an unambiguous Manager provider")
     manager_seen = False
     for path in registrations:
-        _ordinary(path)
         try:
+            _ordinary(path)
             document = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, RecursionError):
+        except (OSError, ValueError, RuntimeError):
             if path.name != "worktree-manager.json":
                 raise
             document = None

@@ -143,6 +143,18 @@ def test_endpoint_from_rendezvous_rejects_missing_or_malformed_fields() -> None:
     )
 
 
+def test_legacy_manager_cannot_start_with_another_installations_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    _selected_provider(monkeypatch, tmp_path)
+    monkeypatch.setattr(control_plane_providers, "_manager_application_root", lambda: None)
+    override = tmp_path / "other-installation"
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(override))
+    assert mux_status_link.push_discovery_via_daemon(_connected_payload(tmp_path)) == {
+        "applied": False, "reason": "selected-manager-root-conflict",
+    }
+
+
 def test_discovery_distinguishes_optional_absence_from_unavailable_manager(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

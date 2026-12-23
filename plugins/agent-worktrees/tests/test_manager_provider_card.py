@@ -44,13 +44,34 @@ def test_manager_card_rejects_version_slot_pins(
         providers._parse_control_plane_provider_manifest(payload, source_path=str(tmp_path / "card.json"))
 
 
-def test_manager_card_does_not_lower_the_version_floor(tmp_path: Path) -> None:
+@pytest.mark.parametrize("launch_validation", [False, True])
+def test_manager_card_does_not_lower_the_version_floor(tmp_path: Path, launch_validation: bool) -> None:
     payload = _card(tmp_path)
     payload["minimum_version"] = "0.0.0"
     manifest = providers._parse_control_plane_provider_manifest(
-        payload, source_path=str(tmp_path / "card.json"),
+        payload, source_path=str(tmp_path / "card.json"), launch_validation=launch_validation,
     )
     assert manifest.minimum_version_text == "0.1.0-dev21"
+
+
+def test_manager_card_rejects_a_link_into_a_version_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "manager"
+    command = root / "versions" / "1.0.0" / "worktree-manager"
+    command.parent.mkdir(parents=True)
+    command.touch()
+    alias = tmp_path / "alias"
+    try:
+        alias.symlink_to(command)
+    except OSError as error:
+        pytest.skip(f"symlink creation unavailable: {error}")
+    monkeypatch.setattr(providers, "_registered_manager_root", lambda: root)
+    card = _card(tmp_path)
+    card["command"] = [str(alias)]
+    card.pop("resident_picker")
+    with pytest.raises(ValueError, match="version slot"):
+        providers._parse_control_plane_provider_manifest(card, source_path=str(tmp_path / "card.json"))
 
 
 def test_manager_card_allows_a_versions_named_ancestor(
@@ -63,6 +84,22 @@ def test_manager_card_allows_a_versions_named_ancestor(
         payload, source_path=str(tmp_path / "card.json"),
     )
     assert manifest.provider_root == payload["provider_root"]
+
+
+def test_application_card_binding_uses_the_normal_runtime_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    expected = tmp_path / ".local" / "bin" / (
+        "worktree-manager.cmd" if os.name == "nt" else "worktree-manager"
+    )
+    card = _card(tmp_path)
+    card["command"] = [str(expected)]
+    card.pop("resident_picker")
+    monkeypatch.setattr(providers, "_registered_manager_root", lambda: tmp_path / "current-manager")
+    parsed = providers._parse_control_plane_provider_manifest(card, source_path=str(tmp_path / "card.json"))
+    bound = providers._bind_manager_application_card(parsed)
+    assert bound.layout_bound and Path(bound.provider_root) == tmp_path / "current-manager"
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native extended Windows spelling")
@@ -84,7 +121,9 @@ def test_manager_card_uses_canonical_frontdoor_for_equivalent_windows_spelling(
     assert bound.resident_picker_command == (str(expected), "--resident-picker")
 
 
-@pytest.mark.parametrize("stale", ("malformed", "older-slot", "missing", "unreadable", "noncanonical"))
+@pytest.mark.parametrize("stale", (
+    "malformed", "nested", "older-slot", "missing", "unreadable", "indirect", "noncanonical",
+))
 def test_update_adoption_uses_owned_manager_inputs_instead_of_stale_card(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale: str,
 ) -> None:
@@ -104,8 +143,9 @@ def test_update_adoption_uses_owned_manager_inputs_instead_of_stale_card(
     primary = local_bin / name
     primary.write_bytes(body.encode("utf-8"))
     card = registry / "worktree-manager.json"
-    if stale == "malformed":
-        card.write_text("{stale card", encoding="utf-8")
+    if stale in ("malformed", "nested"):
+        invalid = "{stale card" if stale == "malformed" else "[" * 5_000 + "0" + "]" * 5_000
+        card.write_text(invalid, encoding="utf-8")
     else:
         monkeypatch.setattr(providers, "_manager_application_root", lambda: root)
         old = _card(home)
@@ -116,26 +156,36 @@ def test_update_adoption_uses_owned_manager_inputs_instead_of_stale_card(
             card = registry / "previous-advertisement.json"
         if stale != "missing":
             card.write_text(json.dumps(old), encoding="utf-8")
-        if stale == "unreadable":
+        if stale in ("unreadable", "indirect"):
             read = Path.read_bytes
+            is_symlink = Path.is_symlink
 
             def read_bytes(path: Path) -> bytes:
                 if path == card:
+                    if stale == "indirect":
+                        pytest.fail("indirect discovery card contents must not be read")
                     raise PermissionError("test discovery card is unreadable")
                 return read(path)
 
             monkeypatch.setattr(Path, "read_bytes", read_bytes)
+            if stale == "indirect":
+                monkeypatch.setattr(Path, "is_symlink", lambda path: path == card or is_symlink(path))
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(root))
     monkeypatch.setenv(providers._CONTROL_PLANE_PROVIDERS_DIR_ENV, str(registry))
     monkeypatch.delenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", raising=False)
+    if stale == "missing":
+        monkeypatch.setenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", "worktree-manager")
+    if stale == "nested":
+        context = dict(update_driver_cli._request_context(controller=True, cwd=home))
+        assert Path(context["WORKTREE_MANAGER_ROOT"]) == root.resolve()
 
     selection = manager_recovery.controller_selection()
     assert selection.adoption is not None
     assert selection.adoption.root == root
     assert selection.adoption.command == (str(primary),)
     assert card not in dict(selection.adoption.evidence)
-    if stale == "malformed":
+    if stale in ("malformed", "nested"):
         card.write_text("{concurrent metadata repair", encoding="utf-8")
     elif stale != "missing":
         replacement = _card(home)

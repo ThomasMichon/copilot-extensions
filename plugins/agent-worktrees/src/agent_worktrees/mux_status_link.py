@@ -60,6 +60,15 @@ def _selected_manager(
         or manifest is not None and not Path(manifest.command[0]).is_absolute()
     ):
         return None, "selected-manager-identity-unavailable"
+    if manifest is not None and not manifest.layout_bound:
+        registered = Path(manifest.provider_root)
+        if not _absolute_install_root(registered):
+            return None, "selected-manager-identity-unavailable"
+        try:
+            if registered.resolve() != root.resolve():
+                return None, "selected-manager-root-conflict"
+        except (OSError, RuntimeError, ValueError):
+            return None, "selected-manager-identity-unavailable"
     return manifest, diagnostic
 
 

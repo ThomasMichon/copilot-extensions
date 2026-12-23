@@ -102,9 +102,13 @@ def _version_slot_path(value: str, selected_root: Path) -> bool:
     path = strip_extended_prefix(Path(value))
     if not path.is_absolute():
         return bool(path.parts and path.parts[0].casefold() == "versions")
-    return Path(os.path.normpath(path)).is_relative_to(
-        Path(os.path.normpath(strip_extended_prefix(selected_root) / "versions")),
-    )
+    versions = strip_extended_prefix(selected_root) / "versions"
+    if Path(os.path.normpath(path)).is_relative_to(Path(os.path.normpath(versions))):
+        return True
+    try:
+        return path.resolve().is_relative_to(versions.resolve())
+    except (OSError, RuntimeError) as error:
+        raise ValueError("Manager registration path cannot be resolved") from error
 
 
 def _bind_manager_application_card(manifest: _ControlPlaneProviderManifest) -> _ControlPlaneProviderManifest:
@@ -128,7 +132,10 @@ def _bind_manager_application_card(manifest: _ControlPlaneProviderManifest) -> _
             raise ValueError("Manager card must name the installed versionless binstub")
     command = (str(expected),)
     resident = (*command, "--resident-picker") if manifest.resident_picker_command else ()
-    return replace(manifest, command=command, resident_picker_command=resident)
+    return replace(
+        manifest, command=command, resident_picker_command=resident,
+        provider_root=str(_registered_manager_root()), layout_bound=True,
+    )
 
 
 class _LeakedTestTmpPathManifestError(ValueError):
@@ -250,14 +257,15 @@ def _parse_control_plane_provider_manifest(
             f"likely overwrote {source_path} instead of using an isolated "
             "sandbox; delete it and re-run the real install/update to repair."
         )
-    if provider == _MANAGER and launch_validation:
-        if len(command) != 1 or (
-            resident_command and resident_command != (*command, "--resident-picker")
-        ):
-            raise ValueError("Manager registration must use a versionless command")
-        selected_root = _registered_manager_root()
-        if any(_version_slot_path(path, selected_root) for path in (command[0], provider_root, session_root)):
-            raise ValueError("Manager registration must not point into a version slot")
+    if provider == _MANAGER:
+        if launch_validation:
+            if len(command) != 1 or (
+                resident_command and resident_command != (*command, "--resident-picker")
+            ):
+                raise ValueError("Manager registration must use a versionless command")
+            selected_root = _registered_manager_root()
+            if any(_version_slot_path(path, selected_root) for path in (command[0], provider_root, session_root)):
+                raise ValueError("Manager registration must not point into a version slot")
         floor = _parse_comparable_version(_MANAGER_VERSION_FLOOR)
         if floor is not None and minimum_version < floor:
             minimum_version = floor
@@ -303,7 +311,7 @@ def _discover_control_plane_provider_manifests(
         except _LeakedTestTmpPathManifestError as exc:
             output.warn(f"Ignoring a corrupt control-plane provider manifest at {path}: {exc}")
             continue
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, RecursionError):
             continue
         manifests.setdefault(manifest.provider, manifest)
     return manifests

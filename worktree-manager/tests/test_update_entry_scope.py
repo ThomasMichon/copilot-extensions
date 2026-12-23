@@ -219,7 +219,7 @@ def test_matching_card_cannot_authorize_replacement_of_unknown_launcher(
     assert path.read_bytes() == original
 
 
-@pytest.mark.parametrize("card_state", ["missing", "stale", "unreadable"])
+@pytest.mark.parametrize("card_state", ["missing", "stale", "unreadable", "indirect"])
 def test_owned_application_launcher_can_be_repaired_without_current_card(
     admission: _Admission, monkeypatch: pytest.MonkeyPatch, card_state: str,
 ) -> None:
@@ -246,15 +246,21 @@ def test_owned_application_launcher_can_be_repaired_without_current_card(
     if card_state != "missing":
         card.parent.mkdir(parents=True)
         card.write_text("{stale or unreadable", encoding="utf-8")
-    if card_state == "unreadable":
+    if card_state in ("unreadable", "indirect"):
         read = Path.read_text
 
         def read_text(path: Path, *args: Any, **kwargs: Any) -> str:
             if path == card:
+                if card_state == "indirect":
+                    pytest.fail("indirect discovery card contents must not be read")
                 raise PermissionError("test discovery card is unreadable")
             return read(path, *args, **kwargs)
 
         monkeypatch.setattr(Path, "read_text", read_text)
+        if card_state == "indirect":
+            scope = api["validate_manager_ownership"].__globals__
+            is_indirect = scope["_is_link_or_reparse_point"]
+            monkeypatch.setitem(scope, "_is_link_or_reparse_point", lambda path: path == card or is_indirect(path))
     assert api["validate_manager_ownership"](root, payload) == {
         commands / name: body.encode("utf-8") for name, body in launchers.items()
     }
