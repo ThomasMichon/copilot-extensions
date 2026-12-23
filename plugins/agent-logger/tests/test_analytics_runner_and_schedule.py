@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -146,6 +149,34 @@ def test_run_configured_analytics_json_only_gates_and_command_trigger(tmp_path: 
     )
     cfg = load_config(home=home, include_repo=False)
 
+    # 0. analytics.enabled=false skips cleanly before lock/compile/trigger
+    disabled_home = tmp_path / "disabled-home"
+    _write_config(
+        disabled_home,
+        {
+            "analytics": {
+                "enabled": False,
+                "corpus_root": str(corpus),
+                "out_dir": str(out_dir),
+                "on_complete": {"mode": "command", "command": ["render-tool"]},
+            }
+        },
+    )
+    disabled_cfg = load_config(home=disabled_home, include_repo=False)
+    dis = run_configured_analytics(disabled_cfg, machine_name="host-writer")
+    assert dis["status"] == "skipped_disabled"
+    assert not (reports_dir / "latest.json").exists()
+
+    # 0b. dry_run plans outputs and expanded trigger argv without writing or invoking
+    dry = run_configured_analytics(cfg, machine_name="host-writer", dry_run=True)
+    assert dry["status"] == "dry_run"
+    assert dry["dry_run"] is True
+    assert dry["trigger_plan"]["status"] == "planned"
+    assert dry["trigger_plan"]["command"][0] == "render-tool"
+    assert dry["trigger_plan"]["command"][2] == str(out_dir.resolve())
+    assert not (reports_dir / "latest.json").exists()
+    assert not (home / "fleet-analytics.lock").exists()
+
     # 1. Wrong host skips cleanly without touching output or trigger
     skipped = run_configured_analytics(cfg, machine_name="host-other")
     assert skipped["schema"] == ANALYTICS_RUN_SCHEMA
@@ -245,8 +276,14 @@ def test_run_configured_analytics_scheduled_task_trigger_and_cli(
     assert res_win["status"] == "ok"
     assert calls == [["schtasks.exe", "/Run", "/TN", r"\Agent Logger Analytics Report"]]
 
-    # CLI `analytics run --skip-trigger` + `analytics schedule` status
+    # CLI `analytics run -n` (dry-run), `analytics run --skip-trigger`, and `analytics schedule`
     monkeypatch.setenv("AGENT_LOGGER_HOME", str(home))
+    rc_dry = cli_main(["analytics", "run", "-n"])
+    assert rc_dry == 0
+    out_dry = json.loads(capsys.readouterr().out)
+    assert out_dry["status"] == "dry_run"
+    assert out_dry["trigger_plan"]["task_name"] == r"\Agent Logger Analytics Report"
+
     rc_run = cli_main(["analytics", "run", "--skip-trigger"])
     assert rc_run == 0
     out_run = json.loads(capsys.readouterr().out)
@@ -258,6 +295,90 @@ def test_run_configured_analytics_scheduled_task_trigger_and_cli(
     assert out_sched["policy"] == "preserve"
     assert out_sched["schedule"]["execution_time_limit_minutes"] == 180
     assert out_sched["outcome"] == "status-only"
+
+    # CLI exits 0 when analytics.enabled is false
+    _write_config(home, {"analytics": {"enabled": False}})
+    assert cli_main(["analytics", "run"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "skipped_disabled"
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.CloseHandle.restype = wintypes.BOOL
+        handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = wintypes.DWORD()
+            if not kernel.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return bool(code.value == 259)  # STILL_ACTIVE
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def test_timed_out_trigger_terminates_wrapper_and_descendant_tree(tmp_path: Path) -> None:
+    """Timeout kills both wrapper and spawned child before returning/releasing lock."""
+    home = tmp_path / "home"
+    corpus = tmp_path / "sessions"
+    out_dir = tmp_path / "analytics"
+    _write_sample_corpus(corpus)
+
+    child_pid_file = tmp_path / "child.pid"
+    wrapper_script = tmp_path / "slow_wrapper.py"
+    wrapper_script.write_text(
+        f"""\
+import pathlib, subprocess, sys, time
+child = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(60)"],
+    stdin=subprocess.DEVNULL,
+)
+pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid), encoding="utf-8")
+child.wait()
+""",
+        encoding="utf-8",
+    )
+    _write_config(
+        home,
+        {
+            "analytics": {
+                "enabled": True,
+                "corpus_root": str(corpus),
+                "out_dir": str(out_dir),
+                "on_complete": {
+                    "mode": "command",
+                    "command": [sys.executable, str(wrapper_script)],
+                    "timeout_seconds": 1,
+                },
+            }
+        },
+    )
+    cfg = load_config(home=home, include_repo=False)
+
+    res = run_configured_analytics(cfg)
+    assert res["status"] == "trigger_failed"
+    assert res["trigger"]["status"] == "error"
+    assert (out_dir / "reports" / "latest.json").is_file()
+    if child_pid_file.is_file():
+        child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+        deadline = time.monotonic() + 2.0
+        while _pid_is_alive(child_pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert not _pid_is_alive(child_pid), f"descendant pid={child_pid} survived timeout"
 
 
 def test_reconcile_analytics_scheduled_task_lifecycle_and_legacy_migration(
@@ -297,6 +418,9 @@ def test_reconcile_analytics_scheduled_task_lifecycle_and_legacy_migration(
             return subprocess.CompletedProcess(argv, 0, stdout=payload, stderr="")
         if "Register-ScheduledTask" in script:
             registered_scripts.append(script)
+            minute_match = (
+                40 if "AddMinutes(40)" in script else 20
+            )
             existing_state["task"] = {
                 "task_name": task_name,
                 "task_path": "\\",
@@ -305,6 +429,7 @@ def test_reconcile_analytics_scheduled_task_lifecycle_and_legacy_migration(
                 "logon_type": "Interactive",
                 "execution_time_limit": "PT3H",
                 "repetition_interval": "PT6H",
+                "start_boundary": f"2026-12-23T00:{minute_match:02d}:00",
                 "actions": [{"execute": desired_exec, "arguments": desired_args}],
             }
             return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
@@ -313,6 +438,15 @@ def test_reconcile_analytics_scheduled_task_lifecycle_and_legacy_migration(
             return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
         return subprocess.CompletedProcess(argv, 1, stdout="", stderr="unexpected")
 
+    # 2a. Dry-run preview before registration writes zero launcher and calls zero Register
+    assert (
+        reconcile_analytics_scheduled_task(home, pythonw=pythonw, dry_run=True, runner=_fake_ps)
+        == "would-register"
+    )
+    assert not (home / "bin" / "fleet-analytics-task.py").exists()
+    assert registered_scripts == []
+
+    # 2b. Actual registration
     assert (
         reconcile_analytics_scheduled_task(home, pythonw=pythonw, runner=_fake_ps) == "registered"
     )
@@ -326,6 +460,30 @@ def test_reconcile_analytics_scheduled_task_lifecycle_and_legacy_migration(
     assert "-MultipleInstances IgnoreNew" in registered_scripts[-1]
 
     # 3. Second call is idempotent -> unchanged
+    assert (
+        reconcile_analytics_scheduled_task(home, pythonw=pythonw, runner=_fake_ps) == "unchanged"
+    )
+
+    # 3b. Changing ONLY start_minute (20 -> 40) detects drift (dry-run & apply)
+    _write_config(
+        home,
+        {
+            "analytics_scheduled_task": "enabled",
+            "analytics": {
+                "schedule": {
+                    "interval_hours": 6,
+                    "execution_time_limit_minutes": 180,
+                    "start_minute": 40,
+                }
+            },
+        },
+    )
+    assert (
+        reconcile_analytics_scheduled_task(home, pythonw=pythonw, dry_run=True, runner=_fake_ps)
+        == "would-update"
+    )
+    assert reconcile_analytics_scheduled_task(home, pythonw=pythonw, runner=_fake_ps) == "updated"
+    assert "AddMinutes(40)" in registered_scripts[-1]
     assert (
         reconcile_analytics_scheduled_task(home, pythonw=pythonw, runner=_fake_ps) == "unchanged"
     )
@@ -378,6 +536,11 @@ def test_reconcile_analytics_scheduled_task_lifecycle_and_legacy_migration(
         "actions": [{"execute": desired_exec, "arguments": desired_args}],
     }
     _write_config(home, {"analytics_scheduled_task": "absent"})
+    assert (
+        reconcile_analytics_scheduled_task(home, pythonw=pythonw, dry_run=True, runner=_fake_ps)
+        == "would-remove"
+    )
+    assert existing_state["task"] is not None
     assert reconcile_analytics_scheduled_task(home, pythonw=pythonw, runner=_fake_ps) == "removed"
     assert (
         reconcile_analytics_scheduled_task(home, pythonw=pythonw, runner=_fake_ps)

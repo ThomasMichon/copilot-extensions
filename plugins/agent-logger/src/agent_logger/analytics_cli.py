@@ -15,6 +15,7 @@ from agent_logger.analytics_report import build_report, render_markdown_report
 from agent_logger.analytics_runner import run_configured_analytics
 from agent_logger.analytics_schedule import (
     analytics_task_name_for_root,
+    desired_analytics_task_action,
     reconcile_analytics_scheduled_task,
 )
 from agent_logger.config import load_config
@@ -121,13 +122,15 @@ def _cmd_analytics_run(args: argparse.Namespace) -> int:
             cfg,
             force_host=bool(args.force_host),
             skip_trigger=bool(args.skip_trigger),
+            dry_run=bool(args.dry_run),
         )
     except (OSError, ValueError) as exc:
         print(f"agent-logger analytics run: {exc}", file=sys.stderr)
         return 2
 
     print(json.dumps(result, indent=2, sort_keys=True, ensure_ascii=True))
-    return 0 if result.get("status") in {"ok", "skipped_wrong_host", "skipped_busy"} else 1
+    ok_statuses = {"ok", "dry_run", "skipped_disabled", "skipped_wrong_host", "skipped_busy"}
+    return 0 if result.get("status") in ok_statuses else 1
 
 
 def _cmd_analytics_schedule(args: argparse.Namespace) -> int:
@@ -136,14 +139,17 @@ def _cmd_analytics_schedule(args: argparse.Namespace) -> int:
         policy = analytics_scheduled_task(cfg.home)
         sched = cfg.analytics_schedule
         task_name = analytics_task_name_for_root(cfg.home)
-        if args.reconcile:
+        execute, arguments = desired_analytics_task_action(cfg.home)
+        if args.reconcile or args.dry_run:
             if sys.platform != "win32":
                 print(
-                    "agent-logger analytics schedule --reconcile is only supported on Windows",
+                    "agent-logger analytics schedule reconciliation is only supported on Windows",
                     file=sys.stderr,
                 )
                 return 2
-            outcome = reconcile_analytics_scheduled_task(cfg.home)
+            outcome = reconcile_analytics_scheduled_task(
+                cfg.home, dry_run=bool(args.dry_run)
+            )
         else:
             outcome = "status-only"
     except (OSError, ValueError, RuntimeError) as exc:
@@ -156,7 +162,9 @@ def _cmd_analytics_schedule(args: argparse.Namespace) -> int:
                 "home": str(cfg.home),
                 "task_name": task_name,
                 "policy": policy,
+                "dry_run": bool(args.dry_run),
                 "schedule": sched,
+                "desired_action": {"execute": execute, "arguments": arguments},
                 "outcome": outcome,
             },
             indent=2,
@@ -270,6 +278,12 @@ def register_analytics(subparsers: argparse._SubParsersAction[Any]) -> None:
         action="store_true",
         help="compile JSON datasets and latest.json without invoking analytics.on_complete",
     )
+    p_run.add_argument(
+        "-n",
+        "--dry-run",
+        action="store_true",
+        help="preview resolved paths and expanded trigger command without writing or executing",
+    )
     p_run.add_argument("--json", action="store_true", help="output JSON summary (default)")
     p_run.set_defaults(func=_cmd_analytics_run)
 
@@ -281,6 +295,12 @@ def register_analytics(subparsers: argparse._SubParsersAction[Any]) -> None:
         "--reconcile",
         action="store_true",
         help="reconcile the Windows Scheduled Task per installation-local config",
+    )
+    p_sched.add_argument(
+        "-n",
+        "--dry-run",
+        action="store_true",
+        help="preview proposed Windows Scheduled Task changes without writing launcher or task",
     )
     p_sched.add_argument("--json", action="store_true", help="output JSON summary (default)")
     p_sched.set_defaults(func=_cmd_analytics_schedule)

@@ -290,8 +290,12 @@ def _query_analytics_task(
         "execute = [string]$_.Execute; arguments = [string]$_.Arguments; "
         "directory = [string]$_.WorkingDirectory } })\n"
         "$interval = ''\n"
-        "if ($t.Triggers.Count -gt 0 -and $t.Triggers[0].Repetition) {\n"
-        "  $interval = [string]$t.Triggers[0].Repetition.Interval\n"
+        "$start_boundary = ''\n"
+        "if ($t.Triggers.Count -gt 0) {\n"
+        "  $start_boundary = [string]$t.Triggers[0].StartBoundary\n"
+        "  if ($t.Triggers[0].Repetition) {\n"
+        "    $interval = [string]$t.Triggers[0].Repetition.Interval\n"
+        "  }\n"
         "}\n"
         "[pscustomobject]@{\n"
         "  task_name = [string]$t.TaskName\n"
@@ -301,6 +305,7 @@ def _query_analytics_task(
         "  logon_type = [string]$t.Principal.LogonType\n"
         "  execution_time_limit = [string]$t.Settings.ExecutionTimeLimit\n"
         "  repetition_interval = $interval\n"
+        "  start_boundary = $start_boundary\n"
         "  actions = $acts\n"
         "} | ConvertTo-Json -Depth 4 -Compress\n"
     )
@@ -374,13 +379,23 @@ def _unregister_analytics_task(
     return _run_ps(script, runner=runner)
 
 
+def _parse_start_minute(start_boundary: str) -> int | None:
+    """Extract the minute (0..59) from a Task Scheduler ISO-8601 StartBoundary."""
+    match = re.search(r"T\d{2}:(\d{2}):", start_boundary)
+    if not match:
+        return None
+    minute = int(match.group(1))
+    return minute if 0 <= minute <= 59 else None
+
+
 def reconcile_analytics_scheduled_task(
     home: Path,
     *,
     pythonw: Path | None = None,
+    dry_run: bool = False,
     runner: _Runner = subprocess.run,
 ) -> str:
-    """Reconcile the analytics Windows Scheduled Task per installation-local ``config.yaml``."""
+    """Reconcile (or dry-run preview) the analytics Windows Scheduled Task."""
     policy = analytics_scheduled_task(home)
     if policy == "preserve":
         return "preserved"
@@ -408,6 +423,8 @@ def reconcile_analytics_scheduled_task(
                 "Analytics scheduled task is disabled; retain its independent hold before "
                 "task-only retirement"
             )
+        if dry_run:
+            return "would-remove"
         res = _unregister_analytics_task(task_name, runner=runner)
         if res.returncode != 0:
             detail = (res.stderr or res.stdout or "").strip()
@@ -436,6 +453,7 @@ def reconcile_analytics_scheduled_task(
     existing_logon = ""
     existing_limit = ""
     existing_interval = ""
+    existing_start_minute: int | None = None
     is_enabled = False
     if existing is not None:
         actions = existing.get("actions") or []
@@ -455,6 +473,7 @@ def reconcile_analytics_scheduled_task(
         existing_logon = str(existing.get("logon_type", ""))
         existing_limit = str(existing.get("execution_time_limit", "")).strip()
         existing_interval = str(existing.get("repetition_interval", "")).strip()
+        existing_start_minute = _parse_start_minute(str(existing.get("start_boundary", "")))
         is_enabled = bool(existing.get("enabled", False)) and existing.get("state") != "Disabled"
         if not is_enabled:
             print(
@@ -464,8 +483,6 @@ def reconcile_analytics_scheduled_task(
             return "disabled-preserved"
 
     logon_type = desired_logon_type()
-    work_timeout = max(60, (limit_minutes - 5) * 60)
-    write_analytics_task_launcher(home, work_timeout_seconds=work_timeout)
     execute, arguments = desired_analytics_task_action(home, pythonw=pythonw)
 
     if (
@@ -476,8 +493,15 @@ def reconcile_analytics_scheduled_task(
         and existing_logon.lower() == logon_type.lower()
         and existing_limit.upper() == desired_limit_iso.upper()
         and existing_interval.upper() == desired_interval_iso.upper()
+        and existing_start_minute == start_minute
     ):
         return "unchanged"
+
+    if dry_run:
+        return "would-update" if existing is not None else "would-register"
+
+    work_timeout = max(60, (limit_minutes - 5) * 60)
+    write_analytics_task_launcher(home, work_timeout_seconds=work_timeout)
 
     res = _register_analytics_task(
         task_name,

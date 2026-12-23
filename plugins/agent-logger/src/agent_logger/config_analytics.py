@@ -216,7 +216,7 @@ class AnalyticsConfig:
         raw = self._analytics_block().get("min_turns", 0)
         if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
             raise ValueError(f"analytics.min_turns must be a non-negative integer: {raw!r}")
-        return raw
+        return int(raw)
 
     @property
     def analytics_timezone(self) -> str:

@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -19,7 +20,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from agent_procutil import no_window_kwargs
+from agent_procutil import JobHandle, no_window_kwargs, spawn_sync_in_kill_on_close_job
 
 from agent_logger.aggregate_machine import default_machine_identity
 from agent_logger.analytics_daily import compile_daily_analytics
@@ -30,6 +31,8 @@ from agent_logger.sync.lock import sync_lock
 
 ANALYTICS_RUN_SCHEMA = "agent-logger.analytics-run"
 ANALYTICS_RUN_VERSION = 1
+_CLEANUP_RESERVE_SECONDS = 10.0
+_MAX_CAPTURE_READ_BYTES = 16 * 1024
 
 _TOKEN_RE = re.compile(r"\{([a-z_]+)\}")
 _ALLOWED_TOKENS = frozenset({
@@ -86,11 +89,153 @@ def _expand_trigger_argv(template_argv: list[str], tokens: dict[str, str | None]
     return expanded
 
 
+def _terminate_tree(proc: subprocess.Popen[bytes], job: JobHandle | None) -> None:
+    """Terminate *proc* and every descendant before returning or releasing locks."""
+    if job is not None:
+        try:
+            job.terminate_and_wait(_CLEANUP_RESERVE_SECONDS)
+        finally:
+            job.close()
+        try:
+            proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            pass
+        return
+
+    deadline = time.monotonic() + _CLEANUP_RESERVE_SECONDS
+    if sys.platform != "win32":
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+    else:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    grace = min(3.0, max(0.1, _CLEANUP_RESERVE_SECONDS / 2.0))
+    try:
+        proc.wait(timeout=grace)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    if proc.poll() is None:
+        if sys.platform != "win32":
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        else:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        remaining = max(0.1, deadline - time.monotonic())
+        try:
+            proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _run_owned_process_tree(
+    argv: list[str], *, timeout: int
+) -> subprocess.CompletedProcess[str]:
+    """Run *argv* headlessly in a kill-on-close job/process group and settle the full tree.
+
+    Redirects stdout/stderr to temporary files rather than pipes so descendants
+    retaining inherited handles cannot stall timeout cleanup on Windows.
+    """
+    with (
+        tempfile.TemporaryFile() as out_fh,
+        tempfile.TemporaryFile() as err_fh,
+    ):
+        extra: dict[str, Any] = {}
+        if os.name != "nt":
+            extra["start_new_session"] = True
+        job: JobHandle | None = None
+        proc, job = spawn_sync_in_kill_on_close_job(
+            argv,
+            require_job=(os.name == "nt"),
+            allow_breakaway=False,
+            stdin=subprocess.DEVNULL,
+            stdout=out_fh,
+            stderr=err_fh,
+            **no_window_kwargs(),
+            **extra,
+        )
+        try:
+            returncode = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _terminate_tree(proc, job)
+            job = None
+            raise
+        finally:
+            if job is not None:
+                job.close()
+        out_fh.seek(0)
+        err_fh.seek(0)
+        stdout = out_fh.read(_MAX_CAPTURE_READ_BYTES).decode("utf-8", errors="replace")
+        stderr = err_fh.read(_MAX_CAPTURE_READ_BYTES).decode("utf-8", errors="replace")
+        return subprocess.CompletedProcess(argv, returncode, stdout=stdout, stderr=stderr)
+
+
+def _plan_post_compile_trigger(
+    on_complete: dict[str, Any],
+    tokens: dict[str, str | None],
+    *,
+    skip_trigger: bool = False,
+    platform_name: str | None = None,
+) -> dict[str, Any]:
+    mode = str(on_complete["mode"])
+    if skip_trigger:
+        return {"mode": mode, "status": "skipped_by_flag"}
+    if mode == "none":
+        return {"mode": "none", "status": "skipped"}
+    if mode == "command":
+        argv = _expand_trigger_argv(list(on_complete["command"]), tokens)
+        return {
+            "mode": "command",
+            "status": "planned",
+            "command": argv,
+            "timeout_seconds": int(on_complete["timeout_seconds"]),
+        }
+    eff_platform = platform_name if platform_name is not None else sys.platform
+    task_name = str(on_complete["task_name"])
+    return {
+        "mode": "scheduled_task",
+        "status": "planned" if eff_platform == "win32" else "unsupported_platform",
+        "task_name": task_name,
+        "command": ["schtasks.exe", "/Run", "/TN", task_name],
+        "timeout_seconds": min(int(on_complete["timeout_seconds"]), 60),
+    }
+
+
+def _invoke_trigger(
+    argv: list[str],
+    *,
+    timeout: int,
+    runner: _SubprocessRunner | None,
+) -> subprocess.CompletedProcess[str]:
+    if runner is not None:
+        return runner(
+            argv,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+            **no_window_kwargs(),
+        )
+    return _run_owned_process_tree(argv, timeout=timeout)
+
+
 def _run_post_compile_trigger(
     on_complete: dict[str, Any],
     tokens: dict[str, str | None],
     *,
-    runner: _SubprocessRunner = subprocess.run,
+    runner: _SubprocessRunner | None = None,
     platform_name: str | None = None,
 ) -> dict[str, Any]:
     mode = str(on_complete["mode"])
@@ -104,17 +249,7 @@ def _run_post_compile_trigger(
     if mode == "command":
         argv = _expand_trigger_argv(list(on_complete["command"]), tokens)
         try:
-            proc = runner(
-                argv,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-                check=False,
-                **no_window_kwargs(),
-            )
+            proc = _invoke_trigger(argv, timeout=timeout, runner=runner)
         except (OSError, subprocess.TimeoutExpired) as exc:
             return {
                 "mode": "command",
@@ -154,17 +289,7 @@ def _run_post_compile_trigger(
         }
     argv = ["schtasks.exe", "/Run", "/TN", task_name]
     try:
-        proc = runner(
-            argv,
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=min(timeout, 60),
-            check=False,
-            **no_window_kwargs(),
-        )
+        proc = _invoke_trigger(argv, timeout=min(timeout, 60), runner=runner)
     except (OSError, subprocess.TimeoutExpired) as exc:
         return {
             "mode": "scheduled_task",
@@ -198,11 +323,20 @@ def run_configured_analytics(
     *,
     force_host: bool = False,
     skip_trigger: bool = False,
+    dry_run: bool = False,
     machine_name: str | None = None,
-    runner: _SubprocessRunner = subprocess.run,
+    runner: _SubprocessRunner | None = None,
     platform_name: str | None = None,
 ) -> dict[str, Any]:
-    """Run single-writer JSON analytics compile + latest.json + optional trigger."""
+    """Run (or dry-run plan) single-writer JSON analytics compile + latest.json + trigger."""
+    if not cfg.analytics_enabled:
+        return {
+            "schema": ANALYTICS_RUN_SCHEMA,
+            "version": ANALYTICS_RUN_VERSION,
+            "status": "skipped_disabled",
+            "dry_run": dry_run,
+        }
+
     current_host = machine_name or cfg.machine_name or default_machine_identity().name
     writer_host = cfg.analytics_writer_host
     if writer_host and not force_host and current_host.casefold() != writer_host.casefold():
@@ -210,11 +344,12 @@ def run_configured_analytics(
             "schema": ANALYTICS_RUN_SCHEMA,
             "version": ANALYTICS_RUN_VERSION,
             "status": "skipped_wrong_host",
+            "dry_run": dry_run,
             "current_host": current_host,
             "writer_host": writer_host,
         }
 
-    # Validate config eagerly before taking the lock.
+    # Validate config eagerly before taking the lock or mutating anything.
     on_complete = cfg.analytics_on_complete
     min_turns = cfg.analytics_min_turns
     tz_name = cfg.analytics_timezone
@@ -223,6 +358,43 @@ def run_configured_analytics(
     reports_dir = cfg.analytics_reports_dir
     rate_card_path = cfg.analytics_rate_card
     compare_cutoff = cfg.analytics_compare_cutoff
+    latest_json_path = reports_dir / "latest.json"
+
+    tokens: dict[str, str | None] = {
+        "corpus_root": str(corpus_root.resolve()),
+        "out_dir": str(out_dir.resolve()),
+        "reports_dir": str(reports_dir.resolve()),
+        "latest_json": str(latest_json_path.resolve()),
+        "rate_card": str(rate_card_path.resolve()) if rate_card_path is not None else None,
+        "compare_cutoff": compare_cutoff,
+        "min_turns": str(min_turns),
+        "timezone": tz_name,
+    }
+
+    if dry_run:
+        trigger_plan = _plan_post_compile_trigger(
+            on_complete,
+            tokens,
+            skip_trigger=skip_trigger,
+            platform_name=platform_name,
+        )
+        return {
+            "schema": ANALYTICS_RUN_SCHEMA,
+            "version": ANALYTICS_RUN_VERSION,
+            "status": "dry_run",
+            "dry_run": True,
+            "current_host": current_host,
+            "writer_host": writer_host,
+            "corpus_root": str(corpus_root),
+            "out_dir": str(out_dir),
+            "reports_dir": str(reports_dir),
+            "latest_json": str(latest_json_path),
+            "rate_card": str(rate_card_path) if rate_card_path is not None else None,
+            "compare_cutoff": compare_cutoff,
+            "min_turns": min_turns,
+            "timezone": tz_name,
+            "trigger_plan": trigger_plan,
+        }
 
     lock_path = cfg.home / cfg.analytics_lock_name
     with sync_lock(lock_path, timeout=0, wait=False) as acquired:
@@ -254,20 +426,9 @@ def run_configured_analytics(
             rate_card=rate_card,
             min_turns=min_turns,
         )
-        latest_json_path = reports_dir / "latest.json"
         _atomic_write_json(latest_json_path, latest_report)
         report_elapsed = round(time.monotonic() - t_report, 2)
 
-        tokens: dict[str, str | None] = {
-            "corpus_root": str(corpus_root.resolve()),
-            "out_dir": str(out_dir.resolve()),
-            "reports_dir": str(reports_dir.resolve()),
-            "latest_json": str(latest_json_path.resolve()),
-            "rate_card": str(rate_card_path.resolve()) if rate_card_path is not None else None,
-            "compare_cutoff": compare_cutoff,
-            "min_turns": str(min_turns),
-            "timezone": tz_name,
-        }
         if skip_trigger:
             trigger_result: dict[str, Any] = {
                 "mode": on_complete["mode"],
