@@ -7,6 +7,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import venv
 from pathlib import Path
 
@@ -164,6 +165,7 @@ export RESTARTED={shlex.quote(str(tmp_path / 'restarted'))}
 active_checks=0
 manager_failed=0
 _active_vault_python() {{ printf '%s\\n' "$LINK_PYTHON"; }}
+_bootstrap_python() {{ printf '%s\\n' {shlex.quote(sys.executable)}; }}
 _ensure_runtime() {{
     if [[ "$SCENARIO" == askpass-* ]]; then _write_askpass || return 1; else printf '%s\\n' 'runtime-ready'; fi
     if [[ "$SCENARIO" == *-rendezvous ]]; then printf '%s\\n' incoming > "$INSTALL_DIR/current-version"; fi

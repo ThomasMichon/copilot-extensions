@@ -76,14 +76,25 @@ esac
 # shellcheck source=/dev/null
 . "$SCRIPT_DIR/../../../libs/installer-engine/installer-engine.sh"
 
+_bootstrap_python() {
+    . "$SCRIPT_DIR/runtime-activation.sh" || return 1
+    vault_bootstrap_python
+}
+
 _prepare_vault_directory() (
     local path="$1" component expected attributes owner mode listing permissions delete_denial=0
     local mac_home_acl='^[[:blank:]]*0:[[:blank:]]+(group:)?everyone[[:blank:]]+deny[[:blank:]]+delete$'
+    local acl_python
     local -a components
     if [[ "$UID" != "$EUID" || "$path" != /* || "$path" == *$'\n'* || "$path/" == */../* ]]; then
         _fail "Vault directory requires the serving user and an unredirected path: $path"
         return 1
     fi
+    case "${OSTYPE:-}" in
+        linux*) acl_python="$(_bootstrap_python)" || return 1 ;;
+        darwin*) ;;
+        *) _fail "Vault directory ACL inspection requires Linux or macOS"; return 1 ;;
+    esac
     cd -P / || return 1
     IFS=/ read -r -a components <<< "$path"
     owner=0 mode=0
@@ -105,26 +116,39 @@ _prepare_vault_directory() (
             _fail "Vault directory path has an untrusted owner or mode: $expected"
             return 1
         fi
-        case "${OSTYPE:-}" in
-            darwin*) listing="$(LC_ALL=C /bin/ls -lde .)" || return 1 ;;
-            *)       listing="$(LC_ALL=C /bin/ls -ld .)" || return 1 ;;
-        esac
-        # Permit only the standard macOS ancestor restriction, never a grant or an inherited ACL.
-        read -r permissions _ <<< "$listing"
-        delete_denial=0
-        if [[ "$listing" == *$'\n'* || "$permissions" == *[+?] ]]; then
-            if [[ "${OSTYPE:-}" == darwin* && "$permissions" == *[+@] && "$listing" == *$'\n'* &&
-                  "${listing#*$'\n'}" =~ $mac_home_acl ]]; then
-                delete_denial=1
-            else
-                _fail "Vault directory path has unverifiable access control entries: $expected"
-                return 1
-            fi
-        fi
         # A trusted sticky ancestor protects its trusted child entries (e.g. /tmp).
         if (( (8#$mode & 8#022) != 0 && (8#$mode & 8#1000) == 0 )); then
             _fail "Vault directory path is group- or world-writable; inspect and recover it explicitly: $expected"
             return 1
+        fi
+        if [[ "$OSTYPE" == linux* ]]; then
+            if ! "$acl_python" -I -S -B -c '
+import errno, os
+for key in ("system.posix_acl_access", "system.posix_acl_default"):
+    try:
+        os.getxattr(".", key, follow_symlinks=False)
+    except OSError as error:
+        if error.errno == errno.ENODATA:
+            continue
+    raise SystemExit(1)
+'; then
+                _fail "Vault directory path has unverifiable access control entries: $expected"
+                return 1
+            fi
+        else
+            listing="$(LC_ALL=C /bin/ls -lde .)" || return 1
+            read -r permissions _ <<< "$listing"
+            delete_denial=0
+            if [[ "$listing" == *$'\n'* || "$permissions" == *[+?] ]]; then
+                # Permit only the standard macOS ancestor restriction, never a grant or an inherited ACL.
+                if [[ "$permissions" == *[+@] && "$listing" == *$'\n'* &&
+                      "${listing#*$'\n'}" =~ $mac_home_acl ]]; then
+                    delete_denial=1
+                else
+                    _fail "Vault directory path has unverifiable access control entries: $expected"
+                    return 1
+                fi
+            fi
         fi
     done
     if (( delete_denial )); then
@@ -146,15 +170,6 @@ if [[ "$PLUGIN_DIR" == */.copilot/installed-plugins/* ]]; then
     if [[ -n "$INSTALL_DIR" && "$INSTALL_DIR" != /* ]]; then
         set -- "$@" --install-dir "$PWD/$INSTALL_DIR"
     fi
-    # Create a private invocation for either a new or a protected legacy stage parent.
-    export _VAULT_SELF_STAGE_UMASK="$(umask)"
-    umask 077
-elif [[ "${COPILOT_PLUGIN_INSTALL_STAGED:-}" == 1 &&
-        "${_VAULT_SELF_STAGE_UMASK:-}" =~ ^[0-7]{3,4}$ ]] &&
-     stage_root="$(cd -P -- "$HOME/.agent-vault/.install-stage" && pwd -P)" &&
-     [[ "$PLUGIN_DIR" == "$stage_root/"* ]]; then
-    umask "$_VAULT_SELF_STAGE_UMASK"
-    unset _VAULT_SELF_STAGE_UMASK
 fi
 
 # === install-contract:v4 self-stage -- keep byte-identical across plugins ===
@@ -199,7 +214,8 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
                 fi
                 __ss_root="$HOME/.$__ss_name/.install-stage"
                 __ss_stage="$__ss_root/$(date -u +%Y%m%dT%H%M%S)-$$"
-                if mkdir -p "$__ss_stage" && cp -a "$__ss_payload" "$__ss_stage/"; then
+                if mkdir -p -- "$__ss_root" && mkdir -m 700 -- "$__ss_stage" &&
+                   cp -a "$__ss_payload" "$__ss_stage/"; then
                     __ss_staged_payload="$__ss_stage/$(basename "$__ss_payload")"
                     __ss_entry="$__ss_staged_payload/scripts/$(basename "${BASH_SOURCE[0]}")"
                     # Reap prior stage dirs; NEVER touch a live one. Remove only a
@@ -449,11 +465,6 @@ _versioned_gc() {
     fi
 }
 # === end install-contract:v3 versioned-venv helpers ===
-
-_bootstrap_python() {
-    . "$SCRIPT_DIR/runtime-activation.sh" || return 1
-    vault_bootstrap_python
-}
 
 _payload_hash() {
     if [[ -n "${RUNTIME_PROFILE:-}" ]]; then

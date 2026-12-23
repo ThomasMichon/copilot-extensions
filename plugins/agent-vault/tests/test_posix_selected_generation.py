@@ -18,6 +18,7 @@ import pytest
 
 PLUGIN = Path(__file__).resolve().parents[1]
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="native POSIX service management")
+BOOTSTRAP = f"_bootstrap_python() {{ printf '%s\\n' {shlex.quote(sys.executable)}; }}\n"
 
 
 def _function(name: str) -> str:
@@ -165,7 +166,7 @@ def test_posix_start_does_not_certify_an_old_active_unit(
         " systemctl --user restart \"$SYSTEMD_UNIT\" || return \"$?\"\n"
         " _vault_selected_generation \"$LINK_PYTHON\" ready\n"
         "}\n_fail() { printf '%s\\n' \"$1\" >&2; }\n_ok() { printf '%s\\n' \"$1\"; }\n"
-        + _function("_prepare_vault_directory") + "\n" + _function("do_start") + "\ndo_start\n",
+        + BOOTSTRAP + _function("_prepare_vault_directory") + "\n" + _function("do_start") + "\ndo_start\n",
         encoding="utf-8",
     )
     result = subprocess.run([bash, str(script)], capture_output=True, text=True, timeout=10)
@@ -233,7 +234,7 @@ def test_posix_replacement_stays_under_the_unit_stop_lifecycle(tmp_path: Path) -
         " _vault_selected_generation \"$LINK_PYTHON\" ready\n"
         "}\n"
         "_fail() { printf '%s\\n' \"$1\" >&2; }\n_ok() { :; }; _skip() { :; }\n"
-        + _function("_prepare_vault_directory") + "\n" + _function("do_start") + "\n" + _function("do_stop")
+        + BOOTSTRAP + _function("_prepare_vault_directory") + "\n" + _function("do_start") + "\n" + _function("do_stop")
         + "\ndo_start\n[[ \"$managed\" == current ]]\ndo_stop\n[[ \"$managed\" == absent ]]\n",
         encoding="utf-8",
     )
@@ -265,7 +266,8 @@ def test_posix_start_resolves_and_publishes_only_after_an_overlapping_update(tmp
         'RUN_DIR="$INSTALL_DIR/run"; NO_SERVICE=0\n'
         f"FIXTURE={shlex.quote(str(tmp_path))}; COPILOT_PLUGIN_INSTALL_LOCK_TIMEOUT_SEC=10\n"
         "_fail() { printf '%s\\n' \"$1\" >&2; }\n_ok() { :; }\nsystemctl() { return 9; }\n"
-        + _function("_prepare_vault_directory") + "\n" + _function("_prepare_service_installation") + "\n" + lock + "\n"
+        + BOOTSTRAP + _function("_prepare_vault_directory") + "\n"
+        + _function("_prepare_service_installation") + "\n" + lock + "\n"
     )
     updater = tmp_path / "update.sh"
     updater.write_text(
@@ -408,6 +410,7 @@ def test_posix_generation_probe_uses_the_selected_isolated_runtime(
         (payload / "plugin.json").write_text('{"name":"agent-vault"}', encoding="utf-8")
         (project / "native.json").write_text('{"enabled":true}', encoding="utf-8")
         (scripts / "runtime-activation.sh").write_text(
+            'vault_bootstrap_python() { printf \'%s\\n\' "$FIXTURE_PYTHON"; }\n'
             "vault_runtime_activation() {\n"
             ' "$FIXTURE_PYTHON" -I -c \'import json,os; '
             'assert json.load(open(os.environ["AGENT_VAULT_CONFIG"]))["enabled"] is True\'\n'

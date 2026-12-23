@@ -31,6 +31,9 @@ def packaged_installer(stamp_home: Path) -> Path:
     scripts.mkdir(parents=True)
     shutil.copyfile(INSTALLER.parent.parent / "plugin.json", payload / "plugin.json")
     shutil.copyfile(ENGINE, scripts / ENGINE.name)
+    shutil.copyfile(INSTALLER.with_name("runtime-activation.sh"), scripts / "runtime-activation.sh")
+    for name in ("bootstrap-uv.sh", "installer-instance-python-version.txt"):
+        shutil.copyfile(ENGINE.with_name(name), scripts / name)
     original = INSTALLER.read_text(encoding="utf-8")
     source = '. "$SCRIPT_DIR/../../../libs/installer-engine/installer-engine.sh"'
     assert source in original
@@ -41,6 +44,7 @@ def packaged_installer(stamp_home: Path) -> Path:
 
 def _invoke(
     home: Path, *args: str, packaged: Path | None = None, action: str = "stamp",
+    colliding_stage: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     bash = shutil.which("bash")
     if bash is None:
@@ -60,8 +64,14 @@ def _invoke(
         env["COPILOT_PLUGIN_INSTALL_SMOKE"] = "1"
         env["COPILOT_PLUGIN_INSTALL_SMOKE_SLEEP"] = "0"
         command = [str(packaged), "status", *args]
+    launch = "umask 002; exec \"$@\""
+    if colliding_stage:
+        launch = (
+            'set -e; umask 002; stage="$HOME/.agent-vault/.install-stage/$(date -u +%Y%m%dT%H%M%S)-$$"; '
+            'mkdir -p -m 755 "$stage"; printf "retained" > "$stage/previous"; exec "$@"'
+        )
     return subprocess.run(
-        [bash, "-c", 'umask 002; exec "$@"', "_", bash, *command],
+        [bash, "-c", launch, "_", bash, *command],
         capture_output=True, text=True, timeout=120, env=env, cwd=home.parent,
     )
 
@@ -180,8 +190,33 @@ def test_packaged_installer_uses_a_private_stage_without_changing_parent(
         assert (stage / "retained").read_text(encoding="utf-8") == "unchanged"
 
 
-def test_packaged_installer_refuses_a_stage_with_extended_access_controls(
+def test_packaged_installer_does_not_reuse_an_existing_invocation(
     stamp_home: Path, packaged_installer: Path,
+) -> None:
+    date = stamp_home / "test-bin/date"
+    date.parent.mkdir()
+    date.write_text("#!/bin/sh\nprintf '%s\\n' 20000101T000000\n", encoding="utf-8")
+    date.chmod(0o700)
+    root = stamp_home / ".agent-vault"
+    root.mkdir(mode=0o700)
+    stage = root / ".install-stage"
+    stage.mkdir(mode=0o700)
+
+    result = _invoke(stamp_home, packaged=packaged_installer, colliding_stage=True)
+    assert result.returncode != 0
+    assert "self-stage failed" in result.stderr
+    (invocation,) = stage.iterdir()
+    assert stat.S_IMODE(invocation.stat().st_mode) == 0o755
+    assert list(invocation.iterdir()) == [invocation / "previous"]
+    assert (invocation / "previous").read_text(encoding="utf-8") == "retained"
+    assert not (root / "smoke.json").exists()
+
+
+@pytest.mark.parametrize("access_acl", [
+    False, pytest.param(True, marks=pytest.mark.skipif(sys.platform != "linux", reason="Linux access ACL")),
+])
+def test_packaged_installer_refuses_a_stage_with_extended_access_controls(
+    stamp_home: Path, packaged_installer: Path, access_acl: bool,
 ) -> None:
     stage = stamp_home / ".agent-vault" / ".install-stage"
     stage.parent.mkdir(mode=0o700)
@@ -192,7 +227,8 @@ def test_packaged_installer_refuses_a_stage_with_extended_access_controls(
         setfacl = shutil.which("setfacl")
         if setfacl is None:
             pytest.skip("setfacl unavailable")
-        args = [setfacl, "-m", "d:u::rwx,d:g::---,d:o::---", str(stage)]
+        acl = "u:65534:r-x" if access_acl else "d:u::rwx,d:g::---,d:o::---"
+        args = [setfacl, "-m", acl, str(stage)]
     configured = subprocess.run(args, capture_output=True, text=True, timeout=10)
     assert configured.returncode == 0, configured.stderr
 

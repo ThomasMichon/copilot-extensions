@@ -313,8 +313,9 @@ service. Client-only (`--no-service`) install, update and provision do not
 require a rendezvous directory.
 
 The installer refuses redirected paths, untrusted ownership, unverifiable
-ACLs, and paths that allow another user to replace components. On macOS, the
-standard non-inheriting `everyone deny delete` ACL is allowed on ancestors.
+ACLs, and paths that allow another user to replace components. Linux uses
+the prepared Python to inspect access and default ACLs directly. On macOS,
+the standard non-inheriting `everyone deny delete` ACL is allowed on ancestors.
 The final Vault home, staging and rendezvous directories must be readable,
 writable and searchable by their owner. The installer leaves existing
 directories unchanged.
