@@ -14,15 +14,15 @@ import hashlib
 import json
 import os
 import shutil
-import stat
 import subprocess
-import sys
-import tempfile
 import time
 from pathlib import Path
 from typing import Any
 
 from agent_procutil import no_window_kwargs
+
+from .watch_private import require_private, write_private
+from .watch_storage import StateCommitUncertain
 
 AAD_CACHE_DISABLE_ENV = "AGENT_PULL_REQUESTS_DISABLE_AAD_CACHE"
 AAD_CACHE_DIR_ENV = "AGENT_PULL_REQUESTS_AAD_CACHE_DIR"
@@ -73,9 +73,11 @@ def resolve_aad_cache_dir() -> Path:
     return home / ".agent-pull-requests" / "cache"
 
 
-def _cache_file_path(resource: str, *, cache_dir: Path | None = None) -> Path:
+def _cache_file_path(
+    resource: str, *, cache_dir: Path | None = None, profile_fp: str | None = None,
+) -> Path:
     base = cache_dir if cache_dir is not None else resolve_aad_cache_dir()
-    fp = _azure_profile_fingerprint(_azure_config_dir())
+    fp = profile_fp if profile_fp is not None else _azure_profile_fingerprint(_azure_config_dir())
     digest = hashlib.sha256(f"{resource}|{fp}".encode("utf-8")).hexdigest()[:24]
     return base / f"ado-aad-{digest}.json"
 
@@ -140,22 +142,16 @@ def read_cached_ado_aad_token(
     cache_dir: Path | None = None,
     now: float | None = None,
 ) -> str | None:
-    """Return a still-fresh cached AAD token for ``resource``, or ``None``."""
+    """Return a still-fresh cached AAD token for ``resource`` after verifying owner-private ACLs."""
     if is_aad_cache_disabled():
         return None
     path = _cache_file_path(resource, cache_dir=cache_dir)
     if _is_unsafe_path(path) or not path.is_file():
         return None
-    if os.name != "nt":
-        try:
-            mode = stat.S_IMODE(path.stat().st_mode)
-            if mode & 0o077:
-                return None
-        except OSError:
-            return None
     try:
+        require_private(path)
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
+    except (PermissionError, OSError, UnicodeDecodeError, ValueError):
         return None
     if not isinstance(data, dict) or data.get("resource") != resource:
         return None
@@ -175,44 +171,27 @@ def write_cached_ado_aad_token(
     valid_until: float,
     *,
     cache_dir: Path | None = None,
+    profile_fp: str | None = None,
     now: float | None = None,
 ) -> None:
-    """Atomically persist a short-lived AAD token in a private user cache file."""
+    """Atomically persist a short-lived AAD token with owner-private Windows DACL / POSIX 0600."""
     if is_aad_cache_disabled() or not token.strip():
         return
     cur = time.time() if now is None else now
     if valid_until <= cur:
         return
-    path = _cache_file_path(resource, cache_dir=cache_dir)
+    path = _cache_file_path(resource, cache_dir=cache_dir, profile_fp=profile_fp)
     if _is_unsafe_path(path):
         return
+    payload: dict[str, Any] = {
+        "version": 1,
+        "resource": resource,
+        "access_token": token.strip(),
+        "valid_until": float(valid_until),
+    }
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        if os.name != "nt":
-            try:
-                os.chmod(path.parent, 0o700)
-            except OSError:
-                pass
-        if _is_unsafe_path(path):
-            return
-        payload = json.dumps({
-            "version": 1,
-            "resource": resource,
-            "access_token": token.strip(),
-            "valid_until": float(valid_until),
-        }, separators=(",", ":"))
-        fd, tmp_name = tempfile.mkstemp(prefix=".ado-aad-", suffix=".tmp", dir=str(path.parent))
-        tmp_path = Path(tmp_name)
-        try:
-            if sys.platform != "win32":
-                os.fchmod(fd, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(payload)
-            os.replace(tmp_path, path)
-        except Exception:
-            tmp_path.unlink(missing_ok=True)
-            raise
-    except OSError:
+        write_private(path, payload, replace=True, create_parent=True)
+    except (PermissionError, OSError, StateCommitUncertain):
         return
 
 
@@ -229,6 +208,21 @@ def invalidate_cached_ado_aad_token(
         pass
 
 
+def invalidate_ado_aad_on_auth_rejection(
+    status: int, content_type: str, token: Any,
+) -> bool:
+    """Invalidate cached AAD bearer tokens on HTTP 401 or sign-in HTML (203/text/html).
+
+    Returns True when the response is an ADO sign-in HTML redirect.
+    """
+    is_sign_in_html = status == 203 or (200 <= status < 300 and content_type == "text/html")
+    if (status == 401 or is_sign_in_html) and getattr(token, "auth_kind", "") == "bearer":
+        from .protocol_base import ADO_AAD_RESOURCE
+
+        invalidate_cached_ado_aad_token(ADO_AAD_RESOURCE)
+    return is_sign_in_html
+
+
 def get_or_mint_ado_aad_token(
     resource: str,
     *,
@@ -236,6 +230,8 @@ def get_or_mint_ado_aad_token(
     force_refresh: bool = False,
 ) -> str | None:
     """Return a cached Azure CLI AAD access token or mint a fresh one via ``az``."""
+    az_dir = _azure_config_dir()
+    fp_before = _azure_profile_fingerprint(az_dir)
     if not force_refresh:
         cached = read_cached_ado_aad_token(resource, cache_dir=cache_dir)
         if cached:
@@ -271,7 +267,11 @@ def get_or_mint_ado_aad_token(
     token, valid_until = _parse_az_token_json(proc.stdout, now=now)
     if not token:
         return None
-    write_cached_ado_aad_token(resource, token, valid_until, cache_dir=cache_dir, now=now)
+    # Skip caching if the Azure CLI profile changed while minting to prevent cross-account poisoning.
+    if _azure_profile_fingerprint(az_dir) == fp_before:
+        write_cached_ado_aad_token(
+            resource, token, valid_until, cache_dir=cache_dir, profile_fp=fp_before, now=now,
+        )
     return token
 
 
@@ -281,6 +281,7 @@ __all__ = [
     "DEFAULT_AAD_CACHE_MAX_TTL_S",
     "DEFAULT_AAD_EXPIRY_MARGIN_S",
     "get_or_mint_ado_aad_token",
+    "invalidate_ado_aad_on_auth_rejection",
     "invalidate_cached_ado_aad_token",
     "is_aad_cache_disabled",
     "read_cached_ado_aad_token",

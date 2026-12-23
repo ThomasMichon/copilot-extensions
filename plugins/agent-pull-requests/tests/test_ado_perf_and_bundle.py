@@ -115,6 +115,150 @@ def test_aad_token_cache_hit_invalidation_profile_change_and_disable_env(
     assert t5 is not None and t5 != t4 and mint_count == 4
 
 
+def test_aad_cache_skips_publication_when_profile_changes_during_mint_and_rejects_unprivate_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache_dir = tmp_path / "cache"
+    az_dir = tmp_path / "azure"
+    az_dir.mkdir()
+    profile = az_dir / "azureProfile.json"
+    profile.write_text('{"subscriptions":[{"id":"acct-1"}]}', encoding="utf-8")
+
+    monkeypatch.setenv("AZURE_CONFIG_DIR", str(az_dir))
+    monkeypatch.setenv(AAD_CACHE_DIR_ENV, str(cache_dir))
+    monkeypatch.delenv(AAD_CACHE_DISABLE_ENV, raising=False)
+    monkeypatch.setattr("agent_pull_requests.protocol_ado_auth_cache.shutil.which", lambda _name: "az")
+
+    calls = 0
+    future_exp = int(time.time()) + 3600
+
+    def switching_run(_argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            # Simulate `az account set` mutating the profile while minting acct-1's token.
+            profile.write_text('{"subscriptions":[{"id":"acct-2-longer"}]}', encoding="utf-8")
+            tok = _fake_jwt(future_exp) + "-acct1"
+        else:
+            tok = _fake_jwt(future_exp) + "-acct2"
+        return subprocess.CompletedProcess(
+            ["az"], 0, stdout=json.dumps({"accessToken": tok, "expires_on": future_exp}), stderr="",
+        )
+
+    monkeypatch.setattr("agent_pull_requests.protocol_ado_auth_cache.subprocess.run", switching_run)
+
+    first = get_or_mint_ado_aad_token(ADO_AAD_RESOURCE)
+    assert first is not None and first.endswith("-acct1")
+    # Must NOT have cached acct-1's token under acct-2's profile key!
+    assert read_cached_ado_aad_token(ADO_AAD_RESOURCE) is None
+    second = get_or_mint_ado_aad_token(ADO_AAD_RESOURCE)
+    assert second is not None and second.endswith("-acct2") and calls == 2
+    assert read_cached_ado_aad_token(ADO_AAD_RESOURCE) == second
+
+    # If require_private rejects the cache file (e.g. shared/world-readable storage), read bypasses it.
+    monkeypatch.setattr(
+        protocol_ado_auth_cache,
+        "require_private",
+        lambda _p: (_ for _ in ()).throw(PermissionError("not owner-private")),
+    )
+    assert read_cached_ado_aad_token(ADO_AAD_RESOURCE) is None
+
+
+def test_ado_explicit_sha_file_read_invalidates_cached_bearer_on_401_and_203(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests.protocol_azure_devops_diff import fetch_ado_file
+
+    cache_dir = tmp_path / "cache"
+    monkeypatch.setenv(AAD_CACHE_DIR_ENV, str(cache_dir))
+    monkeypatch.delenv(AAD_CACHE_DISABLE_ENV, raising=False)
+
+    responses: list[tuple[int, Any, str]] = [
+        (401, b"Unauthorized", "text/plain"),
+        (203, b"<html>Sign in</html>", "text/html"),
+    ]
+
+    def handler(_path: str, _headers: dict[str, str]) -> tuple[int, Any, str]:
+        return responses.pop(0)
+
+    srv = _LoopbackServer(handler)
+    try:
+        cfg = ResolvedRepoConfig(
+            repo="Proj/Repo", protocol="azure-devops", perspective="reviewer", api_base=srv.base_url,
+        )
+        tok = ResolvedToken(value="stale-bearer", auth_kind="bearer")
+        drv = AzureDevOpsProtocolDriver()
+        sha = "a" * 40
+
+        protocol_ado_auth_cache.write_cached_ado_aad_token(
+            ADO_AAD_RESOURCE, "stale-bearer", time.time() + 600, cache_dir=cache_dir,
+        )
+        with pytest.raises(ProtocolError, match="HTTP 401"):
+            fetch_ado_file(drv, "Proj/Repo", None, "src/a.py", ref=sha, config=cfg, token=tok)
+        assert read_cached_ado_aad_token(ADO_AAD_RESOURCE, cache_dir=cache_dir) is None
+
+        protocol_ado_auth_cache.write_cached_ado_aad_token(
+            ADO_AAD_RESOURCE, "stale-bearer-2", time.time() + 600, cache_dir=cache_dir,
+        )
+        with pytest.raises(ProtocolError, match="sign-in page"):
+            fetch_ado_file(drv, "Proj/Repo", None, "src/a.py", ref=sha, config=cfg, token=tok)
+        assert read_cached_ado_aad_token(ADO_AAD_RESOURCE, cache_dir=cache_dir) is None
+    finally:
+        srv.close()
+
+
+def test_parallel_ado_diff_stops_scheduling_and_ignores_post_budget_errors() -> None:
+    entries = [{"item": {"path": f"/src/f{i}.py"}, "changeType": "add"} for i in range(6)]
+    requested: list[str] = []
+
+    def handler(path: str, _headers: dict[str, str]) -> tuple[int, Any, str]:
+        if "/pullRequests/15?" in path:
+            return 200, {
+                "pullRequestId": 15, "status": "active",
+                "lastMergeSourceCommit": {"commitId": "b" * 40},
+                "lastMergeTargetCommit": {"commitId": "a" * 40},
+                "repository": {"name": "Repo", "project": {"name": "Proj"}},
+            }, "application/json"
+        if "/iterations?" in path:
+            return 200, {
+                "value": [{
+                    "id": 1,
+                    "sourceRefCommit": {"commitId": "b" * 40},
+                    "targetRefCommit": {"commitId": "a" * 40},
+                    "commonRefCommit": {"commitId": "c" * 40},
+                }],
+            }, "application/json"
+        if "/iterations/1/changes?" in path:
+            return 200, {"changeEntries": entries}, "application/json"
+        if "/items?" in path:
+            requested.append(path)
+            if "f0.py" in path or "f1.py" in path:
+                return 200, ("x" * 180 + "\n").encode("utf-8"), "application/octet-stream"
+            # Later files return HTTP 500 — must NOT abort once f1 exhausts max_total_bytes!
+            return 500, b"boom", "text/plain"
+        return 404, {}, "application/json"
+
+    srv = _LoopbackServer(handler)
+    try:
+        cfg = ResolvedRepoConfig(
+            repo="Proj/Repo", protocol="azure-devops", perspective="reviewer", api_base=srv.base_url,
+        )
+        tok = ResolvedToken(value="pat", auth_kind="basic-pat")
+        drv = AzureDevOpsProtocolDriver()
+        out = fetch_ado_diff(
+            drv, "Proj/Repo", 15, max_total_bytes=350, max_workers=2, config=cfg, token=tok,
+        )
+        assert out["truncated"] is True
+        assert "diff --git a/src/f0.py b/src/f0.py" in out["diff"]
+        assert "diff --git a/src/f1.py b/src/f1.py" not in out["diff"]
+        assert len(out["omitted_files"]) == 5
+        assert all(item["reason"] == "diff_budget_exceeded" for item in out["omitted_files"])
+        # Bounded window (2) must not schedule f3/f4/f5 after f1 exhausts budget.
+        assert not any("f4.py" in p or "f5.py" in p for p in requested)
+    finally:
+        srv.close()
+
+
 def test_ado_driver_invalidates_cached_bearer_token_on_401_and_203(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

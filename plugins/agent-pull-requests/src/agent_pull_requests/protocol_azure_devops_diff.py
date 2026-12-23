@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import difflib
 import json
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 import re
 from typing import Any
 from urllib.parse import quote, urlencode
 
 from .github_contract import parse_repo_slug
+from .protocol_ado_auth_cache import invalidate_ado_aad_on_auth_rejection
 from .protocol_azure_devops_helpers import ado_error_detail as _error_detail
 from .protocol_base import (
     ProtocolError,
@@ -165,7 +167,7 @@ def _fetch_ado_blob(
             return None, "file_too_large"
         raise
     ct = str(resp_headers.get("content-type") or "").split(";", 1)[0].strip().lower()
-    if status == 203 or (200 <= status < 300 and ct == "text/html"):
+    if invalidate_ado_aad_on_auth_rejection(status, ct, token):
         raise ProtocolError(
             f"Azure DevOps returned a sign-in page instead of file content (HTTP {status}); "
             "credentials were not accepted — re-authenticate or refresh token",
@@ -529,35 +531,27 @@ def fetch_ado_diff(
             )
         return b_raw, b_reason, h_raw, h_reason
 
-    worker_count = max(1, min(int(max_workers), len(candidates))) if candidates else 1
-    if worker_count > 1:
-        with ThreadPoolExecutor(max_workers=worker_count) as pool:
-            fetched_pairs = list(pool.map(_fetch_pair, candidates))
-    else:
-        fetched_pairs = [_fetch_pair(c) for c in candidates]
-
-    # Pass 2: synthesize unified diffs in exact deterministic order under the byte budget.
-    for (entry, is_add, is_delete, is_rename, _nb, _nh), (b_raw, b_reason, h_raw, h_reason) in zip(
-        candidates, fetched_pairs, strict=True,
-    ):
+    def _consume_pair(
+        cand: tuple[dict[str, str], bool, bool, bool, bool, bool],
+        fetched: tuple[bytes | None, str, bytes | None, str],
+    ) -> None:
+        nonlocal total_bytes, truncated, budget_exhausted
+        entry, is_add, is_delete, is_rename, _nb, _nh = cand
+        b_raw, b_reason, h_raw, h_reason = fetched
         path = entry["path"]
         orig_path = entry.get("original_path", "")
-        if budget_exhausted:
-            omitted_files.append({"path": path, "reason": "diff_budget_exceeded"})
-            truncated = True
-            continue
         if b_raw is None:
             if b_reason == "is_directory":
-                continue
+                return
             reason = "blob_unavailable" if b_reason == "not_found" else b_reason
             omitted_files.append({"path": path, "reason": reason})
-            continue
+            return
         if h_raw is None:
             if h_reason == "is_directory":
-                continue
+                return
             reason = "blob_unavailable" if h_reason == "not_found" else h_reason
             omitted_files.append({"path": path, "reason": reason})
-            continue
+            return
 
         old_rel = (orig_path or path).lstrip("/")
         new_rel = path.lstrip("/")
@@ -573,11 +567,51 @@ def fetch_ado_diff(
                 omitted_files.append({"path": path, "reason": "diff_budget_exceeded"})
                 truncated = True
                 budget_exhausted = True
-                continue
+                return
             diff_parts.append(hunk)
             total_bytes += hunk_bytes
         if omit_reason:
             omitted_files.append({"path": path, "reason": omit_reason})
+
+    # Pass 2: consume blob GETs in deterministic order via a bounded in-flight window so
+    # exhausting max_total_bytes stops further scheduling and ignores unused post-budget results.
+    worker_count = max(1, min(int(max_workers), len(candidates))) if candidates else 1
+    if worker_count > 1:
+        next_idx = 0
+        in_flight: deque[
+            tuple[
+                tuple[dict[str, str], bool, bool, bool, bool, bool],
+                Future[tuple[bytes | None, str, bytes | None, str]],
+            ]
+        ] = deque()
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            while next_idx < len(candidates) and len(in_flight) < worker_count:
+                cand = candidates[next_idx]
+                in_flight.append((cand, pool.submit(_fetch_pair, cand)))
+                next_idx += 1
+            while in_flight:
+                cand, fut = in_flight.popleft()
+                if budget_exhausted:
+                    fut.cancel()
+                    omitted_files.append({"path": cand[0]["path"], "reason": "diff_budget_exceeded"})
+                    truncated = True
+                    continue
+                _consume_pair(cand, fut.result())
+                if not budget_exhausted and next_idx < len(candidates):
+                    nxt = candidates[next_idx]
+                    in_flight.append((nxt, pool.submit(_fetch_pair, nxt)))
+                    next_idx += 1
+            while next_idx < len(candidates):
+                omitted_files.append({"path": candidates[next_idx][0]["path"], "reason": "diff_budget_exceeded"})
+                truncated = True
+                next_idx += 1
+    else:
+        for cand in candidates:
+            if budget_exhausted:
+                omitted_files.append({"path": cand[0]["path"], "reason": "diff_budget_exceeded"})
+                truncated = True
+                continue
+            _consume_pair(cand, _fetch_pair(cand))
 
     if overflow_omitted:
         if budget_exhausted:
