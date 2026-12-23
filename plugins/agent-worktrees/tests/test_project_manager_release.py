@@ -5,9 +5,12 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -15,6 +18,69 @@ import pytest
 import update_driver
 
 from agent_worktrees import config, control_plane_providers, manager_launch_cli, manager_recovery, update_cli
+
+
+@pytest.mark.parametrize("exit_code", [0, 7])
+def test_durable_release_deadline_waits_for_the_publisher_before_releasing_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exit_code: int,
+) -> None:
+    entered, release, completed = (tmp_path / name for name in ("entered", "release", "completed"))
+    publisher = """
+import sys, time
+from pathlib import Path
+evidence, entered, release, completed = map(Path, sys.argv[1:5])
+entered.touch()
+until = time.monotonic() + 10
+while not release.exists() and time.monotonic() < until:
+    time.sleep(0.01)
+assert release.exists()
+completed.write_bytes(evidence.read_bytes())
+raise SystemExit(int(sys.argv[5]))
+"""
+    wrapper = """
+import os, subprocess, sys
+flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+raise SystemExit(subprocess.run([sys.executable, "-I", "-B", "-c", *sys.argv[1:]],
+                                creationflags=flags).returncode)
+"""
+    communicate = subprocess.Popen.communicate
+    expired: list[int] = []
+
+    def wait(
+        process: subprocess.Popen[str], input: str | None = None, timeout: float | None = None,
+    ) -> tuple[str, str]:
+        if timeout is None:
+            return communicate(process, input)
+        until = time.monotonic() + 10
+        while not entered.exists() and time.monotonic() < until:
+            time.sleep(0.01)
+        assert entered.exists(), "publication did not start"
+        try:
+            return communicate(process, input, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            expired.append(process.pid)
+            assert not completed.exists()
+            release.touch()
+            raise
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", wait)
+    monkeypatch.setattr(manager_recovery, "os", SimpleNamespace(name="posix"))
+    with TemporaryDirectory(dir=tmp_path) as workspace:
+        evidence = Path(workspace) / "adoption.json"
+        evidence.write_bytes(b"fixture publication evidence")
+        command = [
+            sys.executable, "-I", "-B", "-c", wrapper, publisher, str(evidence),
+            str(entered), str(release), str(completed), str(exit_code),
+        ]
+        if exit_code:
+            with pytest.raises(manager_recovery.RecoveryPublicationUnconfirmed, match="unknown.*before retrying"):
+                manager_recovery._run(command, cwd=tmp_path, env=dict(os.environ), timeout=0.1, durable_effects=True)
+        else:
+            result = manager_recovery._run(command, cwd=tmp_path, env=dict(os.environ), timeout=0.1, durable_effects=True)
+            assert result.returncode == 0
+        assert len(expired) == 1
+        assert completed.read_bytes() == evidence.read_bytes()
+    assert not evidence.exists()
 
 
 @pytest.mark.parametrize("outcome", ["prepared", "current-reader", "adoption-changed", "child-refused"])

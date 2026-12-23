@@ -45,6 +45,10 @@ class RecoveryTimeout(RecoveryRefused):
     """An owned child timed out after verified process-tree cleanup."""
 
 
+class RecoveryPublicationUnconfirmed(RecoveryRefused):
+    """A publisher settled without proving the outcome of its durable effects."""
+
+
 def _ordinary(path: Path, *, directory: bool = False) -> None:
     if path.is_symlink() or path.resolve() != path.absolute():
         raise RecoveryRefused(f"Manager ownership path is indirect: {path}")
@@ -633,6 +637,43 @@ def _source_environment(
     return (overlay.environment(environment) if overlay is not None else environment), used
 
 
+def _await_durable_publication(
+    arguments: list[str], *, cwd: Path, env: dict[str, str], timeout: float,
+) -> subprocess.CompletedProcess[str]:
+    with subprocess.Popen(
+        arguments, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+        **no_window_kwargs(),
+    ) as process:
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt, SystemExit) as interruption:
+            # Do not destroy adoption evidence or release custody while the publisher can still write.
+            while True:
+                try:
+                    stdout, stderr = process.communicate()
+                    break
+                except (KeyboardInterrupt, SystemExit):
+                    continue
+                except OSError as error:
+                    raise RecoveryPublicationUnconfirmed(
+                        "Manager publication outcome is unknown after output collection failed; inspect before retrying",
+                    ) from error
+            if process.returncode != 0:
+                raise RecoveryPublicationUnconfirmed(
+                    f"Manager publication outcome is unknown after interrupted wait (exit {process.returncode}); "
+                    "inspect the installed state before retrying",
+                ) from interruption
+            if not isinstance(interruption, subprocess.TimeoutExpired):
+                raise
+        except OSError as error:
+            raise RecoveryPublicationUnconfirmed(
+                "Manager publication outcome is unknown after output collection failed; inspect before retrying",
+            ) from error
+        assert process.returncode is not None
+        return subprocess.CompletedProcess(arguments, process.returncode, stdout, stderr)
+
+
 def _run(
     arguments: list[str], *, cwd: Path, env: dict[str, str], timeout: float = 120,
     durable_effects: bool = False,
@@ -651,6 +692,8 @@ def _run(
                 raise RecoveryTimeout(f"Manager recovery child failed: {result.status}")
             raise RecoveryRefused(f"Manager recovery child failed: {result.status}")
         return subprocess.CompletedProcess(arguments, result.rc, text, "")
+    if durable_effects:
+        return _await_durable_publication(arguments, cwd=cwd, env=env, timeout=timeout)
     return subprocess.run(
         arguments, cwd=cwd, env=env, capture_output=True, text=True,
         timeout=timeout, **no_window_kwargs(),

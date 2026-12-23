@@ -2708,7 +2708,10 @@ existing install/update behavior remains available.
 
 When a project prepares a verified Manager release on behalf of an older
 installation, the prepared candidate publishes its own launchers and selectors
-using the project's adoption verifier. Prepared application repair checks
+using the project's adoption verifier. On POSIX, the caller retains adoption
+evidence and custody after the deadline until publication settles. If the
+settled outcome cannot prove publication, the caller reports it as unknown
+rather than authorizing a retry. Prepared application repair checks
 every shared command it may replace, including secondary launchers.
 
 Construction seals an attributable per-slot inventory before completion.
