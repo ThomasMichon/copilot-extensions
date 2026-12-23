@@ -93,6 +93,7 @@ class PersistentCache:
         self._replacement_state = threading.local()
         self._selection_mutex = threading.RLock()
         self._store_pinned = False
+        self._last_write_report: CacheWriteReport | None = None
         self._replacement_lock_file = base / "credential-replacement.lock"
         self._select_base(base)
         from .cache_recovery import CacheSelectionRequired
@@ -382,9 +383,12 @@ class PersistentCache:
     def _write_store_unlocked(
         self, store: Store, *, report: CacheWriteReport | None = None,
     ) -> bool:
-        from .cache_write import write_unlocked
+        from .cache_write import CacheWriteReport, write_unlocked
 
-        return write_unlocked(self, store, report)
+        active = report if report is not None else CacheWriteReport()
+        ok = write_unlocked(self, store, active)
+        self._last_write_report = None if ok else active
+        return ok
 
     def _write_store(self, store: Store) -> bool:
         try:
@@ -749,6 +753,7 @@ class PersistentCache:
         """
         if not self.enabled:
             return False
+        self._last_write_report = None
         try:
             with self._store_lock():
                 store = self._read_store(readonly=True, strict=True) if strict else self._read_store()
@@ -797,6 +802,7 @@ class PersistentCache:
             or generation is not None and (type(generation) is not int or generation < 0)
         ):
             return False
+        self._last_write_report = None
         from .cache_recovery import require_source
 
         try:

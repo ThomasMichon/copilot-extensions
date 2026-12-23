@@ -8,7 +8,7 @@ import sys
 from typing import Any
 
 from .cache_maintenance import FAILURE_MESSAGES, protection_failure
-from .cache_write import CacheWriteStage
+from .cache_write import WRITE_REASON_MESSAGES, CacheWriteReason, CacheWriteStage
 from .command_transport import CommandRoute
 
 CONTRACT = "agent-vault.cache-maintenance"
@@ -51,6 +51,7 @@ def _write_failure(response: object) -> str | None:
         return None
     code = response.get("code")
     stage = response.get("write_stage")
+    reason = response.get("write_reason")
     if (
         code in ("cache_unavailable", "cache_primary_unreadable", "cache_replica_unavailable")
         and stage == CacheWriteStage.READBACK.value
@@ -61,7 +62,16 @@ def _write_failure(response: object) -> str | None:
     message = "selected service could not verify its protected cache write (cache_write_failed)"
     if isinstance(stage, str):
         try:
-            return f"{message}; write_stage={CacheWriteStage(stage).value}"
+            message = f"{message}; write_stage={CacheWriteStage(stage).value}"
+        except ValueError:
+            pass
+    if isinstance(reason, str):
+        try:
+            resolved_reason = CacheWriteReason(reason)
+            message = (
+                f"{message}; write_reason={resolved_reason.value} "
+                f"({WRITE_REASON_MESSAGES[resolved_reason]})"
+            )
         except ValueError:
             pass
     return message

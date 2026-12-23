@@ -1030,8 +1030,8 @@ def cmd_cache_populate(args: Any) -> int:
 
     verb = "Verifying" if args.verify else "Populating"
     print(f"{verb} cache for {len(pairs)} entr{'y' if len(pairs) == 1 else 'ies'}...")
-
     from .cache import get_cache
+    from .cache_write import format_local_failure
 
     cache = get_cache()
     if not args.verify:
@@ -1088,7 +1088,7 @@ def cmd_cache_populate(args: Any) -> int:
                         generation if cache._recovery or generation is None else int(generation),
                     ):
                         present = False
-                        failure = f"cache update failed: {entry} [{field}]"
+                        failure = format_local_failure(cache, entry, field)
         except (OSError, RuntimeError, ValueError):
             present, failure = False, f"cache update failed: {entry} [{field}]"
         if present:

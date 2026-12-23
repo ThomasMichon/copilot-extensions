@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 from . import config, service_cache
 from .cache import cache_enabled
 from .cache_protection import inspect
-from .cache_write import CacheWriteReport, CacheWriteStage
+from .cache_write import CacheWriteReason, CacheWriteReport, CacheWriteStage
 from .credential_fields import canonical_field
 from .service_cache_store import ServiceCacheStore
 
@@ -40,13 +40,18 @@ def describe() -> dict[str, object]:
     }
 
 
-def _failure(code: str, stage: CacheWriteStage | None = None) -> dict[str, Any]:
+def _failure(
+    code: str,
+    stage: CacheWriteStage | None = None,
+    reason: CacheWriteReason | None = None,
+) -> dict[str, Any]:
     return {
         "ok": False,
         "code": code,
         "error": FAILURE_MESSAGES[code],
         **({"needs_unlock": True} if code == "needs_unlock" else {}),
         **({"write_stage": stage.value} if stage is not None else {}),
+        **({"write_reason": reason.value} if reason is not None else {}),
     }
 
 
@@ -123,7 +128,7 @@ def handle(
             if value is None:
                 return _failure("entry_missing" if vault.cli.has_password(kpdb) else "needs_unlock")
             if report.stage is not None or getattr(context, "cache_warning", None) == service_cache.WRITE_FAILED:
-                return _failure("cache_write_failed", report.stage)
+                return _failure("cache_write_failed", report.stage, report.reason)
         service_cache.require_binding(vault, service_cache.binding_for(
             kpdb, selected.group, config.normalize_entry(entry, selected.group), field,
         ))
