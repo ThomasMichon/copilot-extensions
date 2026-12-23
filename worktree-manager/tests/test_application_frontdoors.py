@@ -64,6 +64,8 @@ def test_windows_profile_frontdoors_do_not_inherit_the_default_descriptor(
     from ctypes import wintypes as w
 
     from agent_procutil import _daemon_instance_owner as owner
+    from worktree_manager import self_install_frontdoor_files as files
+    from worktree_manager._windows_paths import strip_extended_prefix
 
     slot, global_bin = application
     profile = global_bin.parent
@@ -71,12 +73,12 @@ def test_windows_profile_frontdoors_do_not_inherit_the_default_descriptor(
     home = Path(prefix + str(profile)) if spelling == "extended-profile" else profile
     if spelling == "short-profile":
         home = profile.parent / "PROFIL~1"
-        resolve_path = type(profile).resolve
+        expand = files._long_windows_directory
 
-        def resolve_alias(path: Path, strict: bool = False) -> Path:
-            return profile if path == home else resolve_path(path, strict=strict)
+        def expand_alias(path: Path) -> Path | None:
+            return profile if strip_extended_prefix(path) == home else expand(path)
 
-        monkeypatch.setattr(type(profile), "resolve", resolve_alias)
+        monkeypatch.setattr(files, "_long_windows_directory", expand_alias)
     monkeypatch.setenv("USERPROFILE", str(home))
     registry = profile / "registry" / "providers"
     if spelling == "extended-destination":
@@ -127,6 +129,27 @@ def test_windows_profile_frontdoors_do_not_inherit_the_default_descriptor(
             assert control.value & 0x1000, f"{path} inherited its DACL"
         finally:
             kernel.LocalFree(descriptor)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows profile ACLs")
+def test_windows_profile_alias_destination_preserves_output_spelling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager import self_install_frontdoor_files as files
+
+    profile = tmp_path / "long user profile"
+    alias = tmp_path / "LONGUS~1"
+    profile.mkdir()
+    monkeypatch.setenv("USERPROFILE", str(profile))
+    expand = files._long_windows_directory
+
+    def expand_alias(path: Path) -> Path | None:
+        assert path in (profile, alias)
+        return profile if path == alias else expand(path)
+
+    monkeypatch.setattr(files, "_long_windows_directory", expand_alias)
+    destination = alias / "new" / "provider.json"
+    assert files._windows_profile_target(destination) == (destination, 2)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows profile ACLs")
