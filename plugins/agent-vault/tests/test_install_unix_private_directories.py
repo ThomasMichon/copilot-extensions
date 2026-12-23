@@ -500,10 +500,11 @@ def test_stage_free_marketplace_command_uses_path_when_watchdog_tools_are_not_in
 
 
 @pytest.mark.parametrize("scenario", [
-    "normal-completion", "join-reporter", "join-lifeline", "timeout", "setup-timeout",
+    "normal-completion", "join-reporter", "join-lifeline", "join-lifeline-hangup", "timeout", "setup-timeout",
     "prelaunch-timeout", "ignored-usr1-timeout", "ignored-term-timeout",
     "near-deadline-timeout", "late-result-timeout", "forced-timeout",
     "descendant-timeout", "inherited-tmout-timeout", "hangup", "hangup-no-timer", "interrupt", "terminate",
+    "startup-probe-timeout", "inflight-probe-timeout", "probe-hangup-no-timer",
     "launch-guardian", "launch-timer",
     "dispatcher-loss", "dispatcher-loss-no-timer",
 ])
@@ -539,13 +540,16 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     near_deadline = scenario == "near-deadline-timeout"
     late_result = scenario == "late-result-timeout"
     prelaunch_timeout = scenario == "prelaunch-timeout"
-    normal_completion = scenario in ("normal-completion", "join-reporter", "join-lifeline")
+    normal_completion = scenario == "normal-completion" or scenario.startswith("join-")
+    startup_probe = scenario == "startup-probe-timeout"
+    inflight_probe = scenario in ("inflight-probe-timeout", "probe-hangup-no-timer")
+    join_hangup = scenario == "join-lifeline-hangup"
     force_stop = scenario == "forced-timeout"
     stubborn_descendant = scenario == "descendant-timeout"
     dispatcher_loss = scenario.startswith("dispatcher-loss")
     cancellation = {
         "hangup": signal.SIGHUP, "hangup-no-timer": signal.SIGHUP,
-        "interrupt": signal.SIGINT, "terminate": signal.SIGTERM,
+        "interrupt": signal.SIGINT, "terminate": signal.SIGTERM, "probe-hangup-no-timer": signal.SIGHUP,
     }.get(scenario)
     tool_names = ("systemctl", "sleep", "tr") if command == "tr" else ("systemctl", "sleep")
     for name in tool_names:
@@ -556,11 +560,32 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
             encoding="utf-8",
         )
         tool.chmod(0o700)
+    if startup_probe or inflight_probe:
+        ps = shutil.which("ps")
+        assert ps is not None
+        preferred = "_vault_stage_free_tool /bin/ps"
+        source = packaged_installer.read_text(encoding="utf-8")
+        assert preferred in source
+        packaged_installer.write_text(
+            source.replace(preferred, f"_vault_stage_free_tool {shlex.quote(str(stamp_home / 'missing-bin' / 'ps'))}"),
+            encoding="utf-8",
+        )
+        stub = tools / "ps"
+        stub.write_text(
+            "#!/bin/sh\n"
+            + (f'if [ ! -f "$HOME/reporter-launch.pid" ]; then exec {shlex.quote(ps)} "$@"; fi\n'
+               if inflight_probe else "")
+            + f"FIXTURE_IGNORE_TERM=1 exec {shlex.quote(sys.executable)} -B -c {shlex.quote(stand_in)} ps 30\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o700)
     env = {
         "PATH": os.pathsep.join((str(tools), os.environ.get("PATH", os.defpath))),
         "HOME": str(stamp_home),
         "XDG_CONFIG_HOME": str(stamp_home / ".config"),
-        "AGENT_VAULT_INSTALL_DEADLINE_SEC": "0" if without_timer else ("2" if timed_out else "30"),
+        "AGENT_VAULT_INSTALL_DEADLINE_SEC": (
+            "0" if without_timer else "1" if startup_probe else "2" if timed_out else "30"
+        ),
     }
     if scenario == "inherited-tmout-timeout":
         env["TMOUT"] = "1"
@@ -603,7 +628,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     env["FIXTURE_HUP_SLOT"] = {"launch-guardian": "guardian", "launch-timer": "timer-start"}.get(scenario, "")
     pause_slot = {
         "late-result-timeout": "timer-start", "prelaunch-timeout": "lifeline-probe",
-        "join-reporter": "reporter-exit", "join-lifeline": "lifeline-exit",
+        "join-reporter": "reporter-exit", "join-lifeline": "lifeline-exit", "join-lifeline-hangup": "lifeline-exit",
     }.get(scenario, "")
     env["FIXTURE_PAUSE_SLOT"] = pause_slot
     if near_deadline or late_result or normal_completion:
@@ -615,7 +640,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     def fixture_pipe() -> tuple[int, int]:
         reader, writer = os.pipe()
         reserved: list[int] = []
-        while reader in (22, 23, 24, 25, 26):
+        while reader in (22, 23, 24, 25, 26, 27):
             reserved.append(reader)
             reader = os.dup(reader)
         for fd in reserved:
@@ -654,6 +679,8 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                 pids["group-owner"] = observe_pid("group-owner")
                 if during_launch:
                     assert process.wait(timeout=6) == 129
+                elif startup_probe:
+                    pids["ps"] = observe_pid("ps")
                 elif prelaunch_timeout:
                     observe_pid(pause_slot)
                     time.sleep(2.15)
@@ -666,6 +693,8 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                     if stubborn_descendant:
                         pids["descendant"] = observe_pid("descendant")
                         grouped.append("descendant")
+                    if inflight_probe:
+                        pids["ps"] = observe_pid("ps")
                     for name in grouped:
                         assert os.getpgid(pids[name]) == pids["group-owner"]
                     assert os.getpgid(pids["guardian"]) == pids["guardian"]
@@ -676,6 +705,10 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                     pids[pause_slot] = observe_pid(pause_slot)
                     with pytest.raises(subprocess.TimeoutExpired):
                         process.wait(timeout=0.25)
+                    if join_hangup:
+                        process.send_signal(signal.SIGHUP)
+                        with pytest.raises(subprocess.TimeoutExpired):
+                            process.wait(timeout=0.25)
                     os.close(pause_writer)
                     pause_writer = -1
                 if near_deadline:
@@ -713,20 +746,22 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                     expected = -signal.SIGKILL
                 elif cancellation is not None:
                     expected = 128 + cancellation
+                elif join_hangup:
+                    expected = 129
                 else:
                     expected = 124 if timed_out else (0 if normal_completion else 129)
                 assert process.wait(timeout=6) == expected
                 for name, pid in pids.items():
                     reaped = name in ("guardian", "group-owner") or (
-                        not force_stop and command != "tr" and name != "descendant"
+                        not force_stop and command != "tr" and name not in ("descendant", "ps")
                     )
                     if dispatcher_loss and name == "guardian":
                         reaped = False
                     _assert_exited(pid, reaped=reaped)
                 assert not (stamp_home / "sleep.pid").exists()
-                if scenario in ("setup-timeout", "prelaunch-timeout"):
+                if scenario in ("setup-timeout", "prelaunch-timeout", "startup-probe-timeout"):
                     assert not (stamp_home / "systemctl.pid").exists()
-                if prelaunch_timeout:
+                if prelaunch_timeout or startup_probe:
                     assert not (stamp_home / "reporter-launch.pid").exists()
                     assert not (stamp_home / "reporter.pid").exists()
             finally:

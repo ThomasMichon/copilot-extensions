@@ -7,10 +7,6 @@ on:
         description: Run the native macOS Vault staging ACL controls
         type: boolean
         default: false
-      use_macos_intel:
-        description: Use a native Intel macOS runner when Arm64 capacity is unavailable
-        type: boolean
-        default: false
   pull_request:
     branches: [dev]
     paths:
@@ -92,7 +88,7 @@ jobs:
           if-no-files-found: warn
   macos-staging-acl:
     if: github.event_name == 'workflow_dispatch' && inputs.qualify_macos
-    runs-on: ${{ inputs.use_macos_intel && 'macos-15-intel' || 'macos-latest' }}
+    runs-on: macos-15
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -133,8 +129,8 @@ jobs:
           cases=[c for p in Path('qualification-evidence/vault-macos-staging').rglob('*.xml')
           for c in ET.parse(p).iter('testcase')];
           assert sum('macos_' in c.attrib['name'] for c in cases) == 3, 'expected three macOS ACL controls';
-          assert sum('stage_free_marketplace_command' in c.attrib['name'] for c in cases) == 29,
-          'expected twenty-nine marketplace deadline, scratch and cleanup controls';
+          assert sum('stage_free_marketplace_command' in c.attrib['name'] for c in cases) == 33,
+          'expected thirty-three marketplace deadline, scratch and cleanup controls';
           assert sum('marketplace_uninstall_preview' in c.attrib['name'] for c in cases) == 2,
           'expected default and relative-path uninstall preview controls';
           assert sum('double_slash_install_dir' in c.attrib['name'] for c in cases) == 2,

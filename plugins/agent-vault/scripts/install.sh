@@ -213,16 +213,55 @@ _vault_stage_free_tool() {
     fi
 }
 
+_vault_read_stage_free_probe() {
+    local probe_pid result entry
+    probe_pid="$(exec /bin/sh -c 'printf "%s" "$PPID"')" || return 2
+    [[ "$probe_pid" =~ ^[1-9][0-9]*$ && "$probe_pid" != 1 && "$probe_pid" != "$$" ]] || return 2
+    kill -0 -- "-$probe_pid" || return 2
+    set +m
+    exec 27< <(
+        entry="$("$watchdog_ps" "$@")" && printf 'ok:%s\n' "$entry" || printf 'absent:\n'
+    )
+    if IFS= TMOUT=0 read -r -t 1 result <&27; then
+        case "$result" in
+            ok:*) printf '%s\n' "${result#ok:}"; return ;;
+            absent:) return 1 ;;
+        esac
+    fi
+    # A stalled ps (including descendants holding its output) belongs to this live group.
+    kill -KILL -- "-$probe_pid"
+}
+
+_vault_stage_free_probe() (
+    local probe status=0
+    set -m
+    _vault_read_stage_free_probe "$@" &
+    probe=$!
+    set +m
+    wait "$probe" || status=$?
+    case "$status" in
+        0|1) return "$status" ;;
+        *) return 2 ;;
+    esac
+) 2>/dev/null
+
 _vault_stage_free_child_alive() {
     local entry
-    entry="$("$watchdog_ps" -o ppid= -o stat= -p "$1")" || return 1
+    entry="$(_vault_stage_free_probe -o ppid= -o stat= -p "$1")" || return "$?"
     [[ "$entry" =~ ^[[:blank:]]*${2}[[:blank:]]+[^Z[:blank:]] ]]
 }
 
 _vault_settle_stage_free_helper() {
+    local alive
     if ! wait "$1" 2>/dev/null; then
         # Older Bash exposes the substitution PID but cannot wait on it.
-        while _vault_stage_free_child_alive "$1" "$dispatcher_pid"; do
+        while kill -0 "$1" 2>/dev/null; do
+            alive=0
+            _vault_stage_free_child_alive "$1" "$dispatcher_pid" || alive=$?
+            case "$alive" in
+                1) return 0 ;;
+                2) return 1 ;;
+            esac
             "$watchdog_sleep" 0.05
         done
     fi
@@ -236,8 +275,8 @@ _vault_interrupt_stage_free_command() {
     exec 25>&-
     while IFS= TMOUT=0 read -r discarded <&24; do :; done
     exec 24<&-
-    _vault_settle_stage_free_helper "$launcher_pid"
-    _vault_settle_stage_free_helper "$lifeline_pid"
+    _vault_settle_stage_free_helper "$launcher_pid" || true
+    _vault_settle_stage_free_helper "$lifeline_pid" || true
     exit "$pending"
 }
 
@@ -246,18 +285,19 @@ _vault_stage_free_expired() {
 }
 
 _vault_own_stage_free_group() {
-    local owner_pid pgid reporter_pid outcome= tick record
+    local owner_pid reporter_pid outcome= tick record alive
     SECONDS=0
     owner_pid="$(exec /bin/sh -c 'printf "%s" "$PPID"')" || return 1
     [[ "$owner_pid" =~ ^[1-9][0-9]*$ && "$owner_pid" != 1 && "$owner_pid" != "$$" ]] || return 1
-    pgid="$("$watchdog_ps" -o pgid= -p "$owner_pid")" || return 1
-    [[ "$pgid" =~ ^[[:blank:]]*${owner_pid}[[:blank:]]*$ ]] || return 1
-    _vault_stage_free_child_alive "$lifeline_pid" "$dispatcher_pid" || return 1
+    kill -0 -- "-$owner_pid" || return 1
     set +m
+    alive=0
+    _vault_stage_free_child_alive "$lifeline_pid" "$dispatcher_pid" || alive=$?
     if _vault_stage_free_expired; then
         printf 'timeout:124\n'
         return
     fi
+    [[ "$alive" == 0 ]] || return 1
     exec 26< <(_vault_report_stage_free_command "$@")
     reporter_pid=$!
     exec 22>&- 23>&-
@@ -281,9 +321,21 @@ _vault_own_stage_free_group() {
             printf 'timeout:124\n' || true
             break
         fi
-        _vault_stage_free_child_alive "$lifeline_pid" "$dispatcher_pid" || break
+        alive=0
+        _vault_stage_free_child_alive "$lifeline_pid" "$dispatcher_pid" || alive=$?
+        if _vault_stage_free_expired; then
+            printf 'timeout:124\n' || true
+            break
+        fi
+        [[ "$alive" == 0 ]] || break
         if [[ -n "$outcome" ]]; then
-            if ! _vault_stage_free_child_alive "$reporter_pid" "$owner_pid"; then
+            _vault_stage_free_child_alive "$reporter_pid" "$owner_pid" || alive=$?
+            if _vault_stage_free_expired; then
+                printf 'timeout:124\n' || true
+                break
+            fi
+            [[ "$alive" != 2 ]] || break
+            if [[ "$alive" == 1 ]]; then
                 wait "$reporter_pid" 2>/dev/null || true
                 if _vault_stage_free_expired; then
                     printf 'timeout:124\n' || true
@@ -330,7 +382,7 @@ _vault_launch_stage_free_guard() {
 _vault_marketplace_command() {
     local deadline="${AGENT_VAULT_INSTALL_DEADLINE_SEC:-${COPILOT_PLUGIN_INSTALL_DEADLINE_SEC:-480}}"
     [[ "$deadline" =~ ^-?[0-9]+$ ]] || deadline=480
-    local launching=1 pending=0 timed=0 result extra dispatcher_pid lifeline_pid launcher_pid
+    local launching=1 pending=0 timed=0 result extra dispatcher_pid lifeline_pid launcher_pid settled=0
     local watchdog_ps watchdog_sleep
     watchdog_ps="$(_vault_stage_free_tool /bin/ps)" || return 1
     watchdog_sleep="$(_vault_stage_free_tool /bin/sleep)" || return 1
@@ -359,12 +411,17 @@ _vault_marketplace_command() {
     IFS= TMOUT=0 read -r result <&24 || _vault_interrupt_stage_free_command 1
     # The guard drains its owned group before closing the result pipe.
     IFS= TMOUT=0 read -r extra <&24 && result=invalid
-    exec 24<&- 25>&-
-    _vault_settle_stage_free_helper "$launcher_pid"
-    _vault_settle_stage_free_helper "$lifeline_pid"
+    exec 25>&-
+    _vault_settle_stage_free_helper "$launcher_pid" || settled=1
+    _vault_settle_stage_free_helper "$lifeline_pid" || settled=1
     trap - HUP INT TERM
+    exec 24<&-
     case "$result" in
-        command:*|timeout:*) return "${result#*:}" ;;
+        timeout:124) return 124 ;;
+        command:*)
+            [[ "$settled" == 0 ]] || return 1
+            return "${result#*:}"
+            ;;
         *) return 1 ;;
     esac
 }

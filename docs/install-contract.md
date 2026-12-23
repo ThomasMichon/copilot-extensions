@@ -2775,8 +2775,9 @@ Vault's pre-stage and stage-free watchdogs use anonymous pipes, with no temp
 directory or FIFO files to create or remove. Closing the dispatcher's lifeline
 requests cancellation even when the deadline is disabled. A signaled dispatcher
 waits for group cleanup before returning. The watchdog checks only its known
-child PIDs, refuses to launch after expiry, and rejects late results. The
-separate staged-child watchdog keeps its existing deadline.
+child PIDs, bounds each process query independently of the action deadline,
+refuses to launch after expiry, and rejects late results. The separate
+staged-child watchdog keeps its existing deadline.
 PowerShell copies ordinary files
 through the native .NET file API rather than paying provider overhead per file.
 The complete tree is retained, including hidden entries, empty directories and
