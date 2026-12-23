@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hashlib
+from pathlib import Path
+from typing import Any
 
 
 _OWNED_STUBS = {
@@ -34,6 +36,12 @@ _OWNED_STUBS = {
         "da4d602f53b5c55c242e567c037d0a1e47cf8b7cc6bc34483234242008f5657d",
     },
 }
+_OWNED_APPLICATION_RENDERERS = frozenset({
+    "1255fbcf99f35a95313e3508e5c6089ee1ea2da15b02bfe242edd76008894ea4",
+    "11b843f66e768c0676cdef78bcb80ce62450432d9368c3296b9e39b9884d2c16",
+    "0d57acb0d065fe81248ebad08b2a6e1bdd34cf4e7514c72de4143cea6190eaa9",
+    "0e6b5af44b2fde1b3c1528d385430a878a33901abd3297a044863b5e04066079",
+})
 
 
 def owns_launcher(name: str, body: bytes | None) -> bool:
@@ -41,3 +49,15 @@ def owns_launcher(name: str, body: bytes | None) -> bool:
         body is not None
         and hashlib.sha256(body).hexdigest() in _OWNED_STUBS.get(name, ())
     )
+
+
+def owns_application_launcher(name: str, body: bytes, root: Path, renderer: bytes) -> bool:
+    # Match the standalone bootstrap's trusted renderer set without importing a slot.
+    if hashlib.sha256(renderer).hexdigest() not in _OWNED_APPLICATION_RENDERERS:
+        return False
+    code: dict[str, Any] = {"__name__": "_manager_application_launcher_renderer"}
+    exec(compile(renderer, "<verified Manager launcher renderer>", "exec"), code)
+    expected: str | None = code["global_binstubs"](
+        "worktree-manager", "WORKTREE_MANAGER_ROOT", ".worktree-manager", root=root,
+    ).get(name)
+    return expected is not None and body == expected.encode("utf-8")

@@ -158,23 +158,26 @@ def _request_context(
                 provider, _diagnostic = manager_launch_cli._control_plane_provider_selection(directory=registry)
             if provider is None:
                 try:
-                    provider, _entries = manager_recovery._registration(registry)
+                    provider, _entries = manager_recovery._registration(registry, root=root)
                 except manager_recovery.RecoveryRefused as error:
                     raise ValueError(str(error)) from error
             if provider is not None and provider.provider != "worktree-manager":
                 raise ValueError("Project update requires the selected Manager provider")
-            registered = Path(provider.provider_root) if provider and provider.provider_root else None
+            layout_bound = provider is not None and getattr(provider, "layout_bound", False)
+            registered = (
+                Path(provider.provider_root)
+                if provider and provider.provider_root and not layout_bound else None
+            )
             if registered is not None and not registered.is_absolute():
                 raise ValueError("Registered Manager root must be absolute")
-            if (
-                provider is not None and not getattr(provider, "layout_bound", False) and root is not None
-                and registered is not None and root.resolve() != registered.resolve()
-            ):
+            if root is not None and registered is not None and root.resolve() != registered.resolve():
                 raise ValueError("Manager root disagrees with its registration")
             if root is None and registered is None:
                 profile_home = Path.home()
                 if context.get("COPILOT_EXTENSIONS_CONTEXT"):
                     root = profile_home / ".worktree-manager"
+                elif not automatic and provider is not None and layout_bound:
+                    root = Path(provider.provider_root)
                 elif not automatic:
                     from .reconcile_application_footprint import (
                         application_runtime_dir,

@@ -63,6 +63,12 @@ _FALLBACK_OWNED_STUBS: dict[str, frozenset[str]] = {
         "da4d602f53b5c55c242e567c037d0a1e47cf8b7cc6bc34483234242008f5657d",
     }),
 }
+_OWNED_APPLICATION_RENDERERS = frozenset({
+    "1255fbcf99f35a95313e3508e5c6089ee1ea2da15b02bfe242edd76008894ea4",
+    "11b843f66e768c0676cdef78bcb80ce62450432d9368c3296b9e39b9884d2c16",
+    "0d57acb0d065fe81248ebad08b2a6e1bdd34cf4e7514c72de4143cea6190eaa9",
+    "0e6b5af44b2fde1b3c1528d385430a878a33901abd3297a044863b5e04066079",
+})
 
 
 class DualLayoutSource(NamedTuple):
@@ -258,6 +264,36 @@ def _publication_api(engine: Path) -> tuple[dict[str, Any], ModuleType]:
     return api, primitive
 
 
+def _application_launcher_bytes(root: Path, slot: Path) -> dict[str, bytes]:
+    declaration = slot / "application.json"
+    renderer = slot / "runtime_application_binstubs.py"
+    _ordinary_within(declaration, root)
+    _ordinary_within(renderer, root)
+    try:
+        record = json.loads(declaration.read_bytes())
+        with renderer.open("rb") as stream:
+            body = stream.read(128 << 10)
+            if stream.read(1):
+                return {}
+    except (FileNotFoundError, ValueError, RecursionError):
+        return {}
+    if (
+        not isinstance(record, dict) or record.get("name") != "worktree-manager"
+        or record.get("module") != "worktree_manager.__main__:console_entry"
+        or hashlib.sha256(body).hexdigest() not in _OWNED_APPLICATION_RENDERERS
+    ):
+        return {}
+    # Render from the exact digest-covered bytes, never by importing the installed slot.
+    code: dict[str, Any] = {"__name__": "_manager_application_launcher_renderer"}
+    exec(compile(body, str(renderer), "exec"), code)
+    return {
+        name: text.encode("utf-8")
+        for name, text in code["global_binstubs"](
+            "worktree-manager", "WORKTREE_MANAGER_ROOT", ".worktree-manager", root=root,
+        ).items()
+    }
+
+
 def validate_manager_ownership(
     root: Path, payload: Path, *, expected: dict[Path, bytes | None] | None = None,
 ) -> dict[Path, bytes | None]:
@@ -265,6 +301,8 @@ def validate_manager_ownership(
     _ordinary(root)
     marker = root / "current-version"
     _ordinary(marker)
+    application_launchers: dict[str, bytes] = {}
+    package_bound = False
     if marker.exists():
         version = marker.read_text(encoding="utf-8").strip()
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", version) or version.endswith("."):
@@ -277,11 +315,15 @@ def validate_manager_ownership(
             _ordinary(metadata)
             project = tomllib.loads(metadata.read_text(encoding="utf-8")).get("project", {})
             name = project.get("name", "")
+            application = (slot / "application.json").is_file()
             if not isinstance(name, str) or re.sub(r"[-_.]+", "-", name).lower() != (
                 "uv-application-copilot-extensions-worktree-manager"
-                if (slot / "application.json").is_file() else "copilot-extensions-worktree-manager"
+                if application else "copilot-extensions-worktree-manager"
             ):
                 raise RuntimeError("Manager slot belongs to another package")
+            package_bound = True
+            if application:
+                application_launchers = _application_launcher_bytes(root, slot)
     home = Path(os.environ.get("USERPROFILE") or Path.home())
     local_bin = home / ".local" / "bin"
     _ordinary(local_bin)
@@ -291,18 +333,17 @@ def validate_manager_ownership(
     ))
     _ordinary(registry)
     registrations = sorted(registry.glob("*.json"))
-    selected = os.environ.get("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", "")
+    selected = os.environ.get("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", "").strip()
     if selected and selected != "worktree-manager":
         raise RuntimeError("Update bootstrap cannot replace a selected alternate provider")
     if len(registrations) > 1 and not selected:
         raise RuntimeError("Update bootstrap requires an unambiguous Manager provider")
     manager_seen = False
-    manager_bound = False
     for path in registrations:
         _ordinary(path)
         try:
             document = json.loads(path.read_text(encoding="utf-8"))
-        except (ValueError, RecursionError):
+        except (OSError, ValueError, RecursionError):
             if path.name != "worktree-manager.json":
                 raise
             document = None
@@ -331,19 +372,20 @@ def validate_manager_ownership(
         )
         if not manager_bound and path.name != "worktree-manager.json":
             raise RuntimeError("Manager registration does not own the selected installation")
-    if selected and not manager_seen:
-        raise RuntimeError("Selected Manager provider is not registered")
-    owns = owns_launcher if not manager_bound else None
-    commands = {}
+    commands: dict[Path, bytes | None] = {}
     for name in ("worktree-manager", "worktree-manager.cmd", "worktree-manager.ps1", "worktree-manager.sh"):
         path = local_bin / name
         _ordinary(path)
         if path.exists() and not path.is_file():
             raise RuntimeError(f"Foreign Manager command preserved: {path}")
         body = path.read_bytes() if path.is_file() else None
-        if body is not None and owns is not None and not owns(name, body):
+        if body is not None and not owns_launcher(name, body) and application_launchers.get(name) != body:
             raise RuntimeError(f"Foreign Manager command preserved: {path}")
         commands[path] = body
+    if selected and not manager_seen and (
+        registrations or not (package_bound or any(commands.values()))
+    ):
+        raise RuntimeError("Selected Manager provider is not registered")
     if expected is not None and commands != expected:
         raise RuntimeError("Manager commands changed during construction")
     return commands

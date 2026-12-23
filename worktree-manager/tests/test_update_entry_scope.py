@@ -199,7 +199,9 @@ def test_bootstrap_preserves_foreign_manager_package(admission: _Admission) -> N
 @pytest.mark.parametrize("name", [
     "worktree-manager", "worktree-manager.cmd", "worktree-manager.ps1",
 ])
-def test_registered_manager_can_repair_changed_launcher_bytes(admission: _Admission, name: str) -> None:
+def test_matching_card_cannot_authorize_replacement_of_unknown_launcher(
+    admission: _Admission, name: str,
+) -> None:
     api, home, commands, payload = admission
     root = home / ".worktree-manager"
     registry = home / ".agent-worktrees/control-plane-providers.d"
@@ -212,12 +214,62 @@ def test_registered_manager_can_repair_changed_launcher_bytes(admission: _Admiss
     path = commands / name
     original = b"older, newer or damaged registered Manager launcher\n"
     path.write_bytes(original)
-    before = api["validate_manager_ownership"](root, payload)
+    with pytest.raises(RuntimeError, match="Foreign Manager command preserved"):
+        api["validate_manager_ownership"](root, payload)
     assert path.read_bytes() == original
-    path.write_bytes(b"changed concurrently\n")
-    with pytest.raises(RuntimeError, match="changed during construction"):
-        api["validate_manager_ownership"](root, payload, expected=before)
-    assert path.read_bytes() == b"changed concurrently\n"
+
+
+@pytest.mark.parametrize("card_state", ["missing", "stale", "unreadable"])
+def test_owned_application_launcher_can_be_repaired_without_current_card(
+    admission: _Admission, monkeypatch: pytest.MonkeyPatch, card_state: str,
+) -> None:
+    api, home, commands, payload = admission
+    root = home / "application-manager"
+    slot = root / "versions" / "1.0.0"
+    slot.mkdir(parents=True)
+    (root / "current-version").write_text(slot.name, encoding="utf-8")
+    (slot / "pyproject.toml").write_text(
+        '[project]\nname = "uv-application-copilot-extensions-worktree-manager"\n', encoding="utf-8",
+    )
+    (slot / "application.json").write_text(json.dumps({
+        "name": "worktree-manager", "module": "worktree_manager.__main__:console_entry",
+    }), encoding="utf-8")
+    trusted = payload.parent / "libs" / "installer-engine" / "runtime_application_binstubs.py"
+    installed = slot / trusted.name
+    installed.write_bytes(trusted.read_bytes())
+    emit = runpy.run_path(str(trusted))["global_binstubs"]
+    launchers = emit("worktree-manager", "WORKTREE_MANAGER_ROOT", ".worktree-manager", root=root)
+    for name, text in launchers.items():
+        (commands / name).write_bytes(text.encode("utf-8"))
+    monkeypatch.setenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", "worktree-manager")
+    card = home / ".agent-worktrees" / "control-plane-providers.d" / "worktree-manager.json"
+    if card_state != "missing":
+        card.parent.mkdir(parents=True)
+        card.write_text("{stale or unreadable", encoding="utf-8")
+    if card_state == "unreadable":
+        read = Path.read_text
+
+        def read_text(path: Path, *args: Any, **kwargs: Any) -> str:
+            if path == card:
+                raise PermissionError("test discovery card is unreadable")
+            return read(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_text", read_text)
+    assert api["validate_manager_ownership"](root, payload) == {
+        commands / name: body.encode("utf-8") for name, body in launchers.items()
+    }
+
+    if card_state == "missing":
+        card.parent.mkdir(parents=True)
+        other = card.with_name("alternate.json")
+        other.write_text('{"provider":"alternate"}', encoding="utf-8")
+        with pytest.raises(RuntimeError, match="Selected Manager provider is not registered"):
+            api["validate_manager_ownership"](root, payload)
+        other.unlink()
+
+    installed.write_text("raise AssertionError('unverified installed code ran')", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Foreign Manager command preserved"):
+        api["validate_manager_ownership"](root, payload)
 
 
 def test_update_entry_never_executes_untrusted_sibling_ownership_helpers(

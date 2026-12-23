@@ -6,13 +6,14 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import runpy
 from types import SimpleNamespace
 from typing import Any
 import zipfile
 
 import pytest
 
-from agent_worktrees import manager_recovery as recovery
+from agent_worktrees import control_plane_providers, manager_recovery as recovery
 from test_manager_recovery import adopted as adopted
 
 
@@ -114,6 +115,30 @@ def test_normal_controller_reads_application_owned_source_without_executing_it(
     assert (source.repo, source.ref) == (str(application.repo), "application-release")
     assert application.wheel in dict(source.evidence)
     selected.verify()
+
+
+def test_missing_card_still_requires_exact_root_bound_application_launcher(
+    application: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("WORKTREE_MANAGER_ROOT", raising=False)
+    monkeypatch.setattr(control_plane_providers, "_manager_application_root", lambda: application.root)
+    application.manifest.unlink()
+    repo = Path(__file__).resolve().parents[3]
+    canonical = repo / "libs" / "installer-engine" / "runtime_application_binstubs.py"
+    renderer = application.slot / canonical.name
+    renderer.write_bytes(canonical.read_bytes())
+    render = runpy.run_path(str(canonical))["global_binstubs"]
+    stubs = render("worktree-manager", "WORKTREE_MANAGER_ROOT", ".worktree-manager", root=application.root)
+    body = stubs[application.stub.name].encode("utf-8")
+    application.stub.write_bytes(body)
+
+    selected = recovery.controller_selection()
+    assert selected.adoption is not None
+    assert renderer in dict(selected.adoption.evidence)
+    selected.verify()
+    application.stub.write_bytes(body + b"\nforeign command\n")
+    with pytest.raises(recovery.RecoveryRefused, match="does not belong"):
+        recovery.controller_selection()
 
 
 def test_application_preserves_explicit_manager_source_configuration(application: SimpleNamespace) -> None:

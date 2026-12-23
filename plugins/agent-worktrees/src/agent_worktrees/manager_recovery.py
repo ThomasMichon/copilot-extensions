@@ -24,6 +24,7 @@ from agent_procutil import SyncProcessLaunchError, no_window_kwargs
 
 from . import control_plane_providers as providers, manager_launch_cli, output, update_events
 from .manager_launcher_ownership import _OWNED_STUBS as _OWNED_STUBS
+from .manager_launcher_ownership import owns_application_launcher, owns_launcher
 
 try:
     tomllib = import_module("tomllib")
@@ -263,28 +264,38 @@ def _application_layout_selected() -> bool:
 
 
 def _registration(
-    directory: Path,
+    directory: Path, *, root: Path | None = None,
 ) -> tuple[providers._ControlPlaneProviderManifest | None, tuple[Path, ...]]:
     if directory.is_symlink() or directory.resolve() != directory.absolute():
         raise RecoveryRefused("Manager provider registry is indirect")
-    if not directory.exists():
-        selected = os.environ.get(manager_launch_cli._CONTROL_PLANE_PROVIDER_ENV, "").strip()
-        if selected:
-            raise RecoveryRefused("Selected control-plane provider is not registered")
-        return None, ()
-    _ordinary(directory, directory=True)
-    manifests = {}
+    if directory.exists():
+        _ordinary(directory, directory=True)
+    manifests: dict[str, providers._ControlPlaneProviderManifest] = {}
     entries = tuple(sorted(directory.glob("*.json")))
     app_layout = _application_layout_selected()
-    root = providers._registered_manager_root()
+    root = root if root is not None else providers._registered_manager_root()
+    card = directory / "worktree-manager.json"
+
+    def layout_manager(path: Path) -> providers._ControlPlaneProviderManifest:
+        home = Path(os.environ.get("USERPROFILE") or Path.home())
+        primary = "worktree-manager.cmd" if os.name == "nt" else "worktree-manager"
+        floor = providers._MANAGER_VERSION_FLOOR
+        minimum = providers._parse_comparable_version(floor)
+        assert minimum is not None
+        return providers._ControlPlaneProviderManifest(
+            provider="worktree-manager", command=(str(home / ".local" / "bin" / primary),),
+            minimum_version=minimum, minimum_version_text=floor, provider_root=str(root),
+            source_path=str(path), layout_bound=True,
+        )
+
     for path in entries:
-        data = _read(path)
-        if data is None:
-            raise RecoveryRefused(f"Manager provider registration disappeared: {path}")
         try:
-            document = json.loads(data)
-        except (ValueError, RecursionError) as error:
-            if path.name != "worktree-manager.json":
+            data = _read(path)
+            if data is None and path != card:
+                raise RecoveryRefused(f"Manager provider registration disappeared: {path}")
+            document = json.loads(data) if data is not None else None
+        except (OSError, ValueError, RecursionError) as error:
+            if path != card:
                 raise RecoveryRefused(f"Invalid control-plane registration: {path}") from error
             document = None
         declared = document.get("provider") if isinstance(document, dict) else None
@@ -296,23 +307,16 @@ def _registration(
             or isinstance(command, list) and bool(command) and isinstance(command[0], str)
             and providers._version_slot_path(command[0], root)
         )
-        if path.name == "worktree-manager.json" and declared in (None, "worktree-manager") and layout_bound:
+        if layout_bound and (
+            path == card and declared in (None, "worktree-manager")
+            or app_layout and declared == "worktree-manager"
+        ):
             # The built-in card is only an advertisement. Do not execute or
             # derive update authority from its contents; prove the selected
             # installation and stable binstub separately in adopted_manager.
             if "worktree-manager" in manifests:
                 raise RecoveryRefused("Duplicate control-plane registration: worktree-manager")
-            home = Path(os.environ.get("USERPROFILE") or Path.home())
-            primary = "worktree-manager.cmd" if os.name == "nt" else "worktree-manager"
-            manifests["worktree-manager"] = providers._ControlPlaneProviderManifest(
-                provider="worktree-manager",
-                command=(str(home / ".local" / "bin" / primary),),
-                minimum_version=(0, 1, 0, 21),
-                minimum_version_text="0.1.0-dev21",
-                provider_root=str(root),
-                source_path=str(path),
-                layout_bound=True,
-            )
+            manifests["worktree-manager"] = layout_manager(path)
             continue
         try:
             manifest = providers._parse_control_plane_provider_manifest(
@@ -323,6 +327,8 @@ def _registration(
         if manifest.provider in manifests:
             raise RecoveryRefused(f"Duplicate control-plane registration: {manifest.provider}")
         manifests[manifest.provider] = manifest
+    if app_layout and not manifests and _read(root / "current-version"):
+        manifests["worktree-manager"] = layout_manager(card)
     selected = os.environ.get(manager_launch_cli._CONTROL_PLANE_PROVIDER_ENV, "").strip()
     if selected:
         if selected not in manifests:
@@ -354,7 +360,7 @@ def adopted_manager() -> Adoption | None:
         raise RecoveryRefused("Manager command is outside its registered local-bin ownership")
     _ordinary(stub)
     paths = [
-        *(path for path in entries if not selected.layout_bound or path.name != "worktree-manager.json"),
+        *(path for path in entries if not selected.layout_bound or path != Path(selected.source_path)),
         stub, root / "current-version", root / "last-known-good", root / "config.toml",
     ]
     snapshots = {path: _read(path) for path in paths}
@@ -362,12 +368,19 @@ def adopted_manager() -> Adoption | None:
     package_evidence: list[tuple[Path, str | None]] = []
     if slot is not None:
         _source_bytes, package_evidence = _package(slot)
-    elif selected.layout_bound:
-        stub_body = snapshots[stub]
-        if stub_body is not None and hashlib.sha256(stub_body).hexdigest() not in _OWNED_STUBS.get(
-            primary, frozenset(),
+    stub_body = snapshots[stub]
+    if selected.layout_bound and stub_body is not None and not owns_launcher(primary, stub_body):
+        if slot is None or slot / "application.json" not in dict(package_evidence):
+            raise RecoveryRefused("Manager command has no attributable application or known launcher")
+        renderer = slot / "runtime_application_binstubs.py"
+        _ordinary(renderer)
+        with renderer.open("rb") as stream:
+            renderer_bytes = stream.read((128 << 10) + 1)
+        if len(renderer_bytes) > 128 << 10 or not owns_application_launcher(
+            primary, stub_body, root, renderer_bytes,
         ):
-            raise RecoveryRefused("Manager command has no attributable package or known launcher")
+            raise RecoveryRefused("Manager command does not belong to the selected application")
+        package_evidence.append((renderer, hashlib.sha256(renderer_bytes).hexdigest()))
     adoption = Adoption(
         root, command, (*(
             (path, hashlib.sha256(data).hexdigest() if data is not None else None)

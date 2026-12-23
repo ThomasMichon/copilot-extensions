@@ -90,14 +90,16 @@ diagnostic without marking the installed core unavailable.
 Worktrees derives the Manager installation root from its own selected
 layout (or an explicit root override) for slot lookup, resident Picker
 attachment, and mux status and discovery. Registration that pins a slot
-under the selected Manager's `versions`
-directory is refused. Application installations also require the standard
+under the selected Manager's `versions` directory is refused.
+Application installations also require the standard
 versionless profile binstub; legacy registrations retain custom command
 support and the existing minimum-version health check.
 Application update admission binds to the selected root rather than the
-card. Bootstrap still verifies the selected package and independently
-attributable launcher bytes before replacing commands. Explicitly selected
-alternate providers are not replaced.
+card, including when discovery is unavailable. Automatic updates that follow
+the profile leave that root unpinned so the live update policy still applies.
+Bootstrap verifies the selected package and independently attributable bytes
+for every command it may replace. Explicitly selected alternate providers
+are not replaced.
 
 **Preparing the Manager footprint.**
 

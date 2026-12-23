@@ -9,7 +9,8 @@ from typing import Any
 
 import pytest
 
-from agent_worktrees import control_plane_providers as providers, manager_recovery
+from agent_worktrees import control_plane_providers as providers, manager_recovery, update_driver_cli
+from test_manager_recovery import legacy_stub
 
 
 def _card(home: Path) -> dict[str, Any]:
@@ -83,7 +84,7 @@ def test_manager_card_uses_canonical_frontdoor_for_equivalent_windows_spelling(
     assert bound.resident_picker_command == (str(expected), "--resident-picker")
 
 
-@pytest.mark.parametrize("stale", ("malformed", "older-slot"))
+@pytest.mark.parametrize("stale", ("malformed", "older-slot", "missing", "unreadable", "noncanonical"))
 def test_update_adoption_uses_owned_manager_inputs_instead_of_stale_card(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale: str,
 ) -> None:
@@ -99,16 +100,31 @@ def test_update_adoption_uses_owned_manager_inputs_instead_of_stale_card(
     (slot / "pyproject.toml").write_text(
         '[project]\nname = "copilot-extensions-worktree-manager"\n', encoding="utf-8",
     )
-    primary = local_bin / ("worktree-manager.cmd" if os.name == "nt" else "worktree-manager")
-    primary.write_text("fixture qualified by the selected Manager package", encoding="utf-8")
+    name, body = legacy_stub()
+    primary = local_bin / name
+    primary.write_bytes(body.encode("utf-8"))
     card = registry / "worktree-manager.json"
     if stale == "malformed":
         card.write_text("{stale card", encoding="utf-8")
     else:
         monkeypatch.setattr(providers, "_manager_application_root", lambda: root)
         old = _card(home)
-        old["provider_root"] = str(root / "versions" / "1.0.0")
-        card.write_text(json.dumps(old), encoding="utf-8")
+        old["provider_root"] = str(home / "old-manager")
+        if stale == "older-slot":
+            old["provider_root"] = str(root / "versions" / "1.0.0")
+        if stale == "noncanonical":
+            card = registry / "previous-advertisement.json"
+        if stale != "missing":
+            card.write_text(json.dumps(old), encoding="utf-8")
+        if stale == "unreadable":
+            read = Path.read_bytes
+
+            def read_bytes(path: Path) -> bytes:
+                if path == card:
+                    raise PermissionError("test discovery card is unreadable")
+                return read(path)
+
+            monkeypatch.setattr(Path, "read_bytes", read_bytes)
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(root))
     monkeypatch.setenv(providers._CONTROL_PLANE_PROVIDERS_DIR_ENV, str(registry))
@@ -119,8 +135,37 @@ def test_update_adoption_uses_owned_manager_inputs_instead_of_stale_card(
     assert selection.adoption.root == root
     assert selection.adoption.command == (str(primary),)
     assert card not in dict(selection.adoption.evidence)
-    card.write_text("{concurrent metadata repair", encoding="utf-8")
+    if stale == "malformed":
+        card.write_text("{concurrent metadata repair", encoding="utf-8")
+    elif stale != "missing":
+        replacement = _card(home)
+        replacement["provider_root"] = str(root)
+        card.write_text(json.dumps(replacement), encoding="utf-8")
     selection.verify()
     monkeypatch.setenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", "alternate-manager")
     with pytest.raises(manager_recovery.RecoveryRefused, match="Selected control-plane provider"):
         manager_recovery.controller_selection()
+
+
+def test_layout_card_does_not_pin_profile_following_automatic_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    layout = tmp_path / "layout-manager"
+    registry = tmp_path / "providers"
+    registry.mkdir()
+    (registry / "worktree-manager.json").write_text(json.dumps(_card(tmp_path)), encoding="utf-8")
+    monkeypatch.setattr(providers, "_manager_application_root", lambda: layout)
+    monkeypatch.setenv(providers._CONTROL_PLANE_PROVIDERS_DIR_ENV, str(registry))
+    monkeypatch.delenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", raising=False)
+    monkeypatch.delenv("WORKTREE_MANAGER_ROOT", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+
+    def context(*, automatic: bool) -> dict[str, str]:
+        return dict(update_driver_cli._request_context(controller=True, cwd=tmp_path, automatic=automatic))
+
+    assert "WORKTREE_MANAGER_ROOT" not in context(automatic=True)
+    assert context(automatic=False)["WORKTREE_MANAGER_ROOT"] == str(layout.resolve())
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(tmp_path / "cell-receipt.json"))
+    assert context(automatic=True)["WORKTREE_MANAGER_ROOT"] == str((Path.home() / ".worktree-manager").resolve())
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", "explicit-manager")
+    assert context(automatic=True)["WORKTREE_MANAGER_ROOT"] == str((tmp_path / "explicit-manager").resolve())
