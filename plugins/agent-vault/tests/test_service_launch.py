@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 import venv
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -20,6 +20,8 @@ from agent_procutil.daemon_instances import INSTANCE_ENV, REGISTRY_ENV, TEST_CON
 
 from agent_vault import cli, config, configuration, configuration_scope, launch, service
 from agent_vault.cache import CACHE_DIR_ENV
+from agent_vault.read_client import ReadSession
+from agent_vault.rendezvous import Endpoint
 
 
 def _cache_args(argv: Sequence[str], root: Path) -> None:
@@ -27,11 +29,25 @@ def _cache_args(argv: Sequence[str], root: Path) -> None:
     assert not (Path(root) / "cache" / "python").exists()
 
 
+def _startup_response(*, accepting_work: bool = True) -> dict[str, object]:
+    return {
+        "ok": True, "accepting_work": accepting_work,
+        "serving_context": {
+            "state": "verified", "context": "windows-interactive", "primary_at_start": "readable",
+        },
+    }
+
+
+@pytest.fixture(autouse=True)
+def isolate_resident_preflight(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(launch, "request_interactive_owner", lambda: False)
+
+
 @pytest.fixture
 def recorded_spawns(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     calls: list[list[str]] = []
     monkeypatch.setattr(launch, "spawn_service", lambda args: calls.append(list(args)))
-    monkeypatch.setattr(cli, "send_command", lambda *_a, **_k: {"ok": True} if calls else None)
+    monkeypatch.setattr(cli, "send_command", lambda *_a, **_k: _startup_response() if calls else None)
     monkeypatch.setattr(time, "sleep", lambda _s: None)
     monkeypatch.setattr("agent_vault.configuration.runtime_enabled", lambda: True)
     return calls
@@ -49,6 +65,7 @@ def test_withdrawn_activation_refuses_every_runtime_start_path(
 
     monkeypatch.setattr(config, "resolve_context", forbidden)
     monkeypatch.setattr(cli, "_start_service_systemd", forbidden)
+    monkeypatch.setattr(launch, "request_interactive_owner", forbidden)
     monkeypatch.setattr(launch, "spawn_service", forbidden)
     assert cli.start_service() is False
     assert "inactive" in capsys.readouterr().err
@@ -145,12 +162,11 @@ def test_parse_service_arguments_rejects_static_tcp_port(
 def test_start_service_waits_for_credential_work_admission(
     monkeypatch: pytest.MonkeyPatch, recorded_spawns: list[list[str]],
 ) -> None:
-    replies: Iterator[dict[str, bool] | None] = iter(
-        (None, {"ok": True, "accepting_work": False}, {"ok": True, "accepting_work": True}),
-    )
-    seen: list[dict[str, bool] | None] = []
+    monkeypatch.setattr(cli, "IS_WINDOWS", True)
+    replies = iter((None, _startup_response(accepting_work=False), _startup_response()))
+    seen: list[dict[str, object] | None] = []
 
-    def ping(*args: object, **kwargs: object) -> dict[str, bool] | None:
+    def ping(*args: object, **kwargs: object) -> dict[str, object] | None:
         response = next(replies)
         seen.append(response)
         return response
@@ -159,6 +175,113 @@ def test_start_service_waits_for_credential_work_admission(
     assert cli.start_service(0)
     assert len(seen) == 3
     assert recorded_spawns == [["--tcp-port", "0", "--foreground", "--persistent"]]
+
+
+@pytest.mark.parametrize(("host_owned", "attested"), [(True, False), (True, True), (False, False)])
+def test_wsl_startup_and_installer_readiness_follow_selected_endpoint(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    host_owned: bool, attested: bool,
+) -> None:
+    from agent_vault import installer_readiness
+
+    monkeypatch.setattr(cli, "IS_WINDOWS", False)
+    monkeypatch.setattr(cli, "IS_WSL", True)
+    monkeypatch.setattr(installer_readiness, "IS_WINDOWS", False)
+    monkeypatch.setattr(configuration, "runtime_enabled", lambda: True)
+    monkeypatch.setattr(
+        config, "resolve_context",
+        lambda **_kw: config.ResolvedVault(None, "fixture.kdbx", "", 19999, {"port": "default"}),
+    )
+    endpoint = (
+        Endpoint("tcp", "127.0.0.1:10170", source="windows") if host_owned
+        else Endpoint("unix", "/fixture/vault.sock", source="local")
+    )
+    monkeypatch.setattr(cli, "_discover_endpoint", lambda *_a, **_kw: endpoint)
+    response = {**_startup_response(), "pid": 42, "cli": "locked", "_host_owned_selection": False}
+    if not attested:
+        response.pop("serving_context")
+
+    monkeypatch.setattr(cli, "_send_tcp" if host_owned else "_send_socket", lambda *_a, **_kw: dict(response))
+    monkeypatch.setattr(launch, "start_serialized", lambda *_a, **_kw: pytest.fail("spawned a new daemon"))
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    ready = not host_owned or attested
+    assert cli.ensure_service() is ready
+    if host_owned:
+        assert cli.start_service(0) is ready
+    assert cli.cmd_start(None) == (0 if ready else 1)
+    output = capsys.readouterr()
+    if not ready:
+        assert "has not verified its serving context" in output.err
+    assert cli.cmd_installer_readiness(None) == (0 if ready else 1)
+    report = json.loads(capsys.readouterr().out)
+    assert report["state"] == ("ready" if ready else "failed")
+
+
+def test_wsl_read_retains_the_attested_windows_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_vault import extensions
+
+    monkeypatch.setattr(cli, "IS_WINDOWS", False)
+    monkeypatch.setattr(cli, "IS_WSL", True)
+    registry = extensions.ExtensionRegistry()
+    registry._loaded = True
+    monkeypatch.setattr(extensions, "_REGISTRY", registry)
+    endpoints = iter(Endpoint("tcp", f"127.0.0.1:{port}", source="windows") for port in (19071, 19072))
+    monkeypatch.setattr(cli, "_discover_endpoint", lambda *_a, **_kw: next(endpoints))
+    calls: list[tuple[str, int]] = []
+
+    def send(request: dict[str, Any], _host: str, port: int, _timeout: float | None) -> dict[str, Any]:
+        calls.append((request["action"], port))
+        if request["action"] == "ping":
+            return _startup_response() if port == 19071 else {"ok": True}
+        assert port == 19071
+        return {"ok": True, "value": "fixture-value"}
+
+    monkeypatch.setattr(cli, "_send_tcp", send)
+    context = config.ResolvedVault(None, "fixture.kdbx", "", 19999, {"port": "default"})
+    with ReadSession(context=context).activate():
+        assert cli.ensure_service()
+        response = cli.send_command({"action": "get", "entry": "fixture"})
+    assert response is not None and response["value"] == "fixture-value"
+    assert calls == [("ping", 19071), ("get", 19071)]
+
+
+@pytest.mark.parametrize("transport", ["pipe", "tcp"])
+def test_native_windows_read_session_drops_unverified_peer(
+    monkeypatch: pytest.MonkeyPatch, transport: str,
+) -> None:
+    from agent_vault import extensions
+    from agent_vault.command_transport import use_key_sender
+    from agent_vault.identity_key import IdentityKeyError
+    from agent_vault.key_client import KeySession
+
+    monkeypatch.setattr(cli, "IS_WINDOWS", True)
+    monkeypatch.setattr(cli, "IS_WSL", False)
+    registry = extensions.ExtensionRegistry()
+    registry._loaded = True
+    monkeypatch.setattr(extensions, "_REGISTRY", registry)
+    address = r"\\.\pipe\vault-fixture" if transport == "pipe" else "127.0.0.1:19071"
+    monkeypatch.setattr(cli, "_discover_endpoint", lambda *_a, **_kw: Endpoint(transport, address))
+    responses: list[dict[str, Any]] = [_startup_response(), *({"ok": True} for _ in range(3))]
+
+    def send(request: dict[str, Any], *_args: object) -> dict[str, Any]:
+        assert request["action"] == "ping"
+        return responses.pop(0)
+
+    monkeypatch.setattr(cli, "pipe_send", lambda _address, request, timeout: send(request, timeout))
+    monkeypatch.setattr(cli, "_send_tcp", send)
+    context = config.ResolvedVault(None, "fixture.kdbx", "", 19999, {"port": "default"})
+    session = ReadSession(context=context)
+    with session.activate():
+        assert cli._ready_for_work(cli.send_command({"action": "ping"}))
+        assert not cli._ready_for_work(cli.send_command({"action": "ping"}))
+        assert cli.send_command({"action": "get", "entry": "fixture"}) is None
+    key_session = KeySession("identity-key-setup")
+    key_session.context = context
+    with key_session.activate(), use_key_sender(key_session.send), pytest.raises(
+        IdentityKeyError, match="has not verified its serving context",
+    ):
+        cli.send_command({"action": "ping"}, timeout=5.0, strict_endpoint=True)
+    assert not responses
 
 
 def test_delayed_start_service_acquirer_rechecks_readiness_without_spawning(
@@ -171,7 +294,7 @@ def test_delayed_start_service_acquirer_rechecks_readiness_without_spawning(
     monkeypatch.setattr(launch, "spawn_service", lambda args: spawns.append(list(args)))
     # Simulate another starter having completed and released the lock before
     # this delayed start_service() caller acquires it uncontended.
-    monkeypatch.setattr(cli, "_startup_ping", lambda: {"ok": True, "accepting_work": True})
+    monkeypatch.setattr(cli, "_startup_ping", _startup_response)
 
     assert cli.start_service(0) is True
     assert spawns == []
@@ -207,12 +330,10 @@ def test_slow_start_preserves_pending_ownership_across_caller_timeout(
 
     # Second caller arrives before the slow child publishes its endpoint, must not
     # spawn a duplicate, and succeeds once the slow child becomes ready during wait.
-    second_polls: Iterator[dict[str, bool] | None] = iter(
-        (None, None, {"ok": True, "accepting_work": True}),
-    )
+    second_polls = iter((None, None, _startup_response()))
     monkeypatch.setattr(
         cli, "_startup_ping",
-        lambda: next(second_polls, {"ok": True, "accepting_work": True}),
+        lambda: next(second_polls, _startup_response()),
     )
     assert cli.ensure_service(0) is True
     assert len(spawns) == 1
@@ -249,19 +370,17 @@ def test_slow_start_retains_pending_record_when_accepting_work_false_times_out(
 
     # Caller 2 sees ok=True with accepting_work=False until its wait expires;
     # the pending child record must remain intact because readiness failed.
-    monkeypatch.setattr(cli, "_startup_ping", lambda: {"ok": True, "accepting_work": False})
+    monkeypatch.setattr(cli, "_startup_ping", lambda: _startup_response(accepting_work=False))
     assert cli.start_service(0) is False
     assert len(spawns) == 1
     assert (tmp_path / "startup-pending.json").is_file()
 
     # Caller 3 sees a transient ping failure, then readiness; it must reuse the
     # live pending child instead of spawning a duplicate.
-    caller3_polls: Iterator[dict[str, bool] | None] = iter(
-        (None, None, {"ok": True, "accepting_work": True}),
-    )
+    caller3_polls = iter((None, None, _startup_response()))
     monkeypatch.setattr(
         cli, "_startup_ping",
-        lambda: next(caller3_polls, {"ok": True, "accepting_work": True}),
+        lambda: next(caller3_polls, _startup_response()),
     )
     assert cli.start_service(0) is True
     assert len(spawns) == 1
@@ -283,7 +402,7 @@ def test_dead_pending_start_record_is_cleared_so_next_caller_retries(
 
     spawns: list[list[str]] = []
     monkeypatch.setattr(launch, "spawn_service", lambda args: spawns.append(list(args)))
-    monkeypatch.setattr(cli, "_startup_ping", lambda: {"ok": True, "accepting_work": True} if spawns else None)
+    monkeypatch.setattr(cli, "_startup_ping", lambda: _startup_response() if spawns else None)
 
     assert cli.start_service(0) is True
     assert spawns == [["--tcp-port", "0", "--foreground", "--persistent"]]
@@ -327,7 +446,7 @@ def test_pending_start_from_displaced_generation_does_not_suppress_successor(
     monkeypatch.setattr(launch, "_launched_generation", lambda: "2.0.0")
     monkeypatch.setattr(
         cli, "_startup_ping",
-        lambda: {"ok": True, "accepting_work": True} if len(spawns) >= 2 else None,
+        lambda: _startup_response() if len(spawns) >= 2 else None,
     )
     assert cli.ensure_service(0) is True
     assert len(spawns) == 2
@@ -369,7 +488,7 @@ def test_stale_caller_records_launched_generation_not_new_selection(
     monkeypatch.setattr(launch, "_launched_generation", lambda: "2.0.0")
     monkeypatch.setattr(
         cli, "_startup_ping",
-        lambda: {"ok": True, "accepting_work": True} if len(spawns) >= 2 else None,
+        lambda: _startup_response() if len(spawns) >= 2 else None,
     )
     assert cli.ensure_service(0) is True
     assert len(spawns) == 2
@@ -394,12 +513,10 @@ def test_selection_change_while_waiting_on_startup_lock_reads_new_generation(
 
     spawns: list[list[str]] = []
     monkeypatch.setattr(launch, "spawn_service", lambda args: spawns.append(list(args)))
-    polls: Iterator[dict[str, bool] | None] = iter(
-        (None, {"ok": True, "accepting_work": True}),
-    )
+    polls = iter((None, _startup_response()))
     monkeypatch.setattr(
         cli, "_startup_ping",
-        lambda: next(polls, {"ok": True, "accepting_work": True}),
+        lambda: next(polls, _startup_response()),
     )
 
     results: list[bool] = []
@@ -452,8 +569,8 @@ def test_concurrent_ensure_service_serializes_through_startup_lock(
     spawns: list[list[str]] = []
     entered = threading.Barrier(4)
 
-    def fake_ping() -> dict[str, bool] | None:
-        return {"ok": True, "accepting_work": True} if ready.is_set() else None
+    def fake_ping() -> dict[str, object] | None:
+        return _startup_response() if ready.is_set() else None
 
     def fake_spawn(args: Sequence[str]) -> None:
         spawns.append(list(args))
@@ -497,8 +614,8 @@ def test_concurrent_start_service_skips_duplicate_spawn_when_waiter_observes_rea
     spawns: list[list[str]] = []
     entered = threading.Barrier(3)
 
-    def fake_ping() -> dict[str, bool] | None:
-        return {"ok": True, "accepting_work": True} if ready.is_set() else None
+    def fake_ping() -> dict[str, object] | None:
+        return _startup_response() if ready.is_set() else None
 
     def fake_spawn(args: Sequence[str]) -> None:
         spawns.append(list(args))
@@ -535,9 +652,9 @@ def test_ensure_waits_for_transition_without_spawning_a_duplicate(
 ) -> None:
     calls = []
 
-    def ping(*args: object, **kwargs: object) -> dict[str, bool]:
+    def ping(*args: object, **kwargs: object) -> dict[str, object]:
         calls.append(True)
-        return {"ok": True, "accepting_work": eventually_ready and len(calls) >= 3}
+        return _startup_response(accepting_work=eventually_ready and len(calls) >= 3)
 
     monkeypatch.setattr(cli, "send_command", ping)
     assert cli.ensure_service(0) is eventually_ready
@@ -585,7 +702,8 @@ def test_app_footprint_honors_explicit_systemd_unit_and_legacy_keeps_default(
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(cli, "_startup_ping", lambda: {"ok": True, "accepting_work": True})
+    monkeypatch.setattr(cli, "IS_WINDOWS", False)
+    monkeypatch.setattr(cli, "_startup_ping", _startup_response)
 
     # Explicit AGENT_VAULT_SYSTEMD_UNIT still works on the application footprint.
     app_root = tmp_path / ".copilot-extensions" / "apps" / "agent-vault"

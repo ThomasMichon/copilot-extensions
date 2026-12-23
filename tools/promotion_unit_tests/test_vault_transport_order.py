@@ -21,9 +21,11 @@ def boundary(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     selected: list[ast.stmt] = [
         node for node in tree.body
         if isinstance(node, ast.ImportFrom) and node.module == "__future__"
-        or isinstance(node, ast.FunctionDef) and node.name == "send_command"
+        or isinstance(node, ast.FunctionDef) and node.name in {
+            "send_command", "_ready_for_work", "_unverified_windows_owner",
+        }
     ]
-    assert len(selected) == 2
+    assert len(selected) == 4
     calls: list[str] = []
     state = SimpleNamespace(response=None, discovered=True, invalid=False)
 
@@ -278,7 +280,7 @@ def test_restricted_reader_requires_advertisement_on_both_readiness_and_read(
         return {"ok": True, "value": "synthetic-value"}
 
     cli = ModuleType(f"{boundary.package}.cli")
-    cli.__dict__.update(send_command=send)
+    cli.__dict__.update(send_command=send, _ready_for_work=boundary.namespace["_ready_for_work"])
     cache = ModuleType(f"{boundary.package}.cache")
     cache.__dict__.update(get_cache=lambda: SimpleNamespace(enabled=False))
     read_client = ModuleType(f"{boundary.package}.read_client")

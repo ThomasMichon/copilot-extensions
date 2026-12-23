@@ -17,7 +17,8 @@ Schema::
 When absent, the universal default is ``"interactive"`` so zero-elevation
 installations require no administrator privileges. Opting a machine into
 ``"s4u"`` is an explicit per-machine advanced preference converged through the
-``windows-task-policy`` ``agent-machines`` resource.
+``windows-task-policy`` ``agent-machines`` resource. Vault tasks always use a
+limited interactive principal because they own the user's protected cache.
 """
 
 from __future__ import annotations
@@ -55,6 +56,7 @@ SUITE_WINDOWS_TASKS: tuple[str, ...] = (
 
 #: Prefix families covering suffixed installations and named supervisor/health profiles.
 SUITE_WINDOWS_TASK_PREFIXES: tuple[str, ...] = (
+    "AgentVault-",
     "agent-dispatch-",
     "agent-dispatch-supervisor-",
     "agent-machines-health-",
@@ -197,6 +199,11 @@ def expected_principal_logon_type(logon_type: str) -> str:
     return _EXPECTED_PRINCIPAL_LOGON[normalized]
 
 
+def is_vault_task(name: str) -> bool:
+    name = name.casefold()
+    return name == "agentvault" or name.startswith("agentvault-")
+
+
 def is_windows_elevated() -> bool:
     """Return ``True`` when the current Windows process holds an elevated token."""
     if sys.platform != "win32":
@@ -284,6 +291,12 @@ def find_mismatched_tasks(
     observations: Sequence[TaskLogonObservation],
     desired_logon_type: str,
 ) -> list[TaskLogonObservation]:
-    """Return observed tasks whose ``LogonType`` differs from ``desired_logon_type``."""
+    """Return tasks whose principal differs from their applicable policy."""
     expected = expected_principal_logon_type(desired_logon_type)
-    return [obs for obs in observations if obs.logon_type != expected]
+    return [
+        obs for obs in observations
+        if (
+            (obs.logon_type, obs.run_level) != ("Interactive", "Limited")
+            if is_vault_task(obs.name) else obs.logon_type != expected
+        )
+    ]

@@ -19,6 +19,7 @@ from agent_vault.extensions import ExtensionRegistry
 from agent_vault.service_cache_store import COLLECTION, ServiceCacheStore
 
 Cached = tuple[service.VaultService, cache.PersistentCache, str, list[float]]
+VERIFIED_OWNER = {"state": "verified", "context": "windows-interactive", "primary_at_start": "readable"}
 
 
 @pytest.fixture
@@ -62,6 +63,7 @@ def cached_service(
     )
     monkeypatch.setattr(service, "get_cache", lambda: persistent)
     vault = service.VaultService()
+    vault._serving_context = VERIFIED_OWNER.copy()
     vault._default_kpdb = kpdb
     vault.cli._cli_path = "synthetic-keepass"
     vault.cli.set_password(kpdb, "fixture-master")

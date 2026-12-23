@@ -13,6 +13,7 @@ from agent_vault import cli, config, extensions
 from agent_vault.cache_warm_selection import FIELD, RECEIPT_FIELD
 from agent_vault.cache_warm_status import WarmState
 from agent_vault.invocation import configuration_root, uses_native_default
+from agent_vault.rendezvous import Endpoint
 
 
 @dataclass
@@ -28,6 +29,7 @@ class Peer:
     resolutions: int = 0
     provenance: list[bool] = field(default_factory=list)
     accepting_work: bool = True
+    attested: bool = True
     unlock_reply: dict[str, Any] | None = None
 
     def _warming_reply(self, request: dict[str, Any]) -> object:
@@ -52,6 +54,9 @@ class Peer:
                 "pid": 123, "cached": 0, "ttl": 30, "cache_warm": self._warming_reply(request),
                 "unlocked_vaults": [self.context.kpdb] if self.unlocked else [],
                 "cli": "unlocked" if self.unlocked else "locked",
+                **({"serving_context": {
+                    "state": "verified", "context": "windows-interactive", "primary_at_start": "readable",
+                }} if self.attested else {}),
                 **({"cache_warm_selection_versions": self.versions}
                    if self.versions is not None
                    and not (self.mode == "status-rollback" and FIELD in request) else {}),
@@ -127,6 +132,21 @@ def test_already_unlocked_qualified_service_receives_one_scoped_unlock_without_p
     output = capsys.readouterr()
     assert output.out == "Vault available\n" and output.err == ""
     assert Path.cwd() == caller
+
+
+def test_wsl_terminal_unlock_refuses_unattested_windows_endpoint(
+    peer: Peer, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    peer.attested = False
+    peer.unlocked = False
+    monkeypatch.setattr(cli, "IS_WINDOWS", False)
+    monkeypatch.setattr(cli, "IS_WSL", True)
+    monkeypatch.setattr(
+        cli, "_discover_endpoint", lambda *_a, **_kw: Endpoint("tcp", "127.0.0.1:19371", source="windows"),
+    )
+    assert cli.cmd_unlock(SimpleNamespace(terminal=True)) == 1
+    assert [request["action"] for request in peer.requests] == ["ping"]
+    assert not peer.password_reads
 
 
 def test_native_default_provenance_is_used_for_resolution_and_sent_without_demotion(

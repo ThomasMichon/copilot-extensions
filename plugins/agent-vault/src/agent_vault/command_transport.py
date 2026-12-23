@@ -45,6 +45,10 @@ _KEY_SENDER: ContextVar[ReadSender | None] = ContextVar("vault_key_sender", defa
 _SCOPED_READ_ACTIONS = READ_ACTIONS | {"ping"}
 
 
+def has_read_sender() -> bool:
+    return _READ_SENDER.get() is not None
+
+
 @contextmanager
 def use_read_sender(sender: ReadSender) -> Iterator[None]:
     token = _READ_SENDER.set(sender)
@@ -97,6 +101,25 @@ class CommandRoute:
 
     sender: Sender | None = None
     host_owned_selection: bool = False
+    delegated_core: bool = False
+
+    def qualify_health(self, reply: dict[str, Any]) -> dict[str, Any]:
+        # These flags describe the local connector, not properties supplied by the peer.
+        return {
+            **reply,
+            "_host_owned_selection": self.host_owned_selection,
+            "_delegated_core": self.delegated_core,
+        }
+
+
+@dataclass(frozen=True)
+class BoundCoreConnector:
+    send: ClientTransport
+
+    def __call__(
+        self, request: dict[str, Any], timeout: float | None, context: TransportContext,
+    ) -> Reply:
+        return self.send(request, timeout, context)
 
 
 @dataclass(frozen=True)
@@ -212,7 +235,9 @@ def send_command(
             selected.setdefault("vault", context.vault_name)
         return selected
 
-    def remember(sender: Sender, transport: str | None, result: Reply) -> None:
+    def remember(
+        sender: Sender, transport: str | None, result: Reply, *, delegated_core: bool = False,
+    ) -> None:
         if _route is None or result is None:
             return
 
@@ -224,7 +249,10 @@ def send_command(
                 return None
 
         _route.sender = retained
-        _route.host_owned_selection = discovered is not None and discovered.source == "windows"
+        _route.host_owned_selection = bool(
+            not delegated_core and discovered is not None and discovered.source == "windows"
+        )
+        _route.delegated_core = delegated_core
 
     def native(sender: Sender, transport: str) -> Reply:
         result = sender(request, timeout)
@@ -265,6 +293,7 @@ def send_command(
             remember(
                 lambda raw, wait: transport(raw, wait, extension_context),
                 label if isinstance(label, str) else None, result,
+                delegated_core=isinstance(transport, BoundCoreConnector),
             )
         return result
 

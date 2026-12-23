@@ -188,6 +188,7 @@ def test_handler_dry_run_and_apply_with_task_drift_audit(tmp_path: Path) -> None
         [
             {"name": "Agent Bridge", "logon_type": "Interactive", "run_level": "Limited", "state": "Ready"},
             {"name": "agent-dispatch", "logon_type": "S4U", "run_level": "Limited", "state": "Ready"},
+            {"name": "AgentVault", "logon_type": "S4U", "run_level": "Limited", "state": "Ready"},
         ]
     )
     pkg_file = tmp_path / "policy.yaml"
@@ -211,6 +212,7 @@ def test_handler_dry_run_and_apply_with_task_drift_audit(tmp_path: Path) -> None
     assert preview.changed is True
     assert not policy_path.exists()
     assert "Agent Bridge (Interactive -> S4U)" in preview.detail
+    assert "limited interactive principal required): AgentVault" in preview.detail
 
     applied = handler.apply(resolved[0], ctx, dry_run=False)
     assert applied.status == "changed"
@@ -224,22 +226,25 @@ def test_handler_dry_run_and_apply_with_task_drift_audit(tmp_path: Path) -> None
         [
             {"name": "Agent Bridge", "logon_type": "S4U", "run_level": "Limited", "state": "Ready"},
             {"name": "agent-dispatch", "logon_type": "S4U", "run_level": "Limited", "state": "Ready"},
+            {"name": "AgentVault", "logon_type": "Interactive", "run_level": "Limited", "state": "Ready"},
         ]
     )
     second = handler.apply(resolved[0], _ctx(tmp_path, stdout=aligned_json), dry_run=False)
     assert second.status == "ok"
     assert second.changed is False
     assert second.action == "none"
-    assert "all 2 observed suite task(s) match S4U" in second.detail
+    assert "all 3 observed suite task(s) match their applicable principals" in second.detail
 
 
 def test_find_mismatched_tasks() -> None:
     obs = [
         TaskLogonObservation(name="Agent Bridge", logon_type="Interactive"),
         TaskLogonObservation(name="agent-dispatch", logon_type="S4U"),
+        TaskLogonObservation(name="agentvault-slot", logon_type="Interactive", run_level="Highest"),
+        TaskLogonObservation(name="AgentVault", logon_type="Interactive", run_level="Limited"),
     ]
     mismatched = find_mismatched_tasks(obs, "s4u")
-    assert [m.name for m in mismatched] == ["Agent Bridge"]
+    assert [m.name for m in mismatched] == ["Agent Bridge", "agentvault-slot"]
 
 
 def test_default_policy_path_honors_env_override_for_current_home_only(

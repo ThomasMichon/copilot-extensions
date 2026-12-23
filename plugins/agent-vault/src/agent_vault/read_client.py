@@ -103,6 +103,11 @@ class ReadSession:
                 request, timeout, strict_endpoint=strict_endpoint, require_endpoint=require_endpoint,
                 _context=self.context, _route=route,
             )
+            if response is not None:
+                response = route.qualify_health(response)
+            if response is not None and cli._unverified_windows_owner(response):
+                self.health, self.route = None, CommandRoute()
+                return response
             if (
                 isinstance(response, dict) and response.get("ok") is True
                 and response.get("accepting_work", True) is True
@@ -110,14 +115,11 @@ class ReadSession:
                 self.health, self.route = response, route
             return response
         if self.health is None:
-            health = self.send(
+            self.send(
                 {"action": "ping"}, 5.0,
                 strict_endpoint=strict_endpoint, require_endpoint=require_endpoint,
             )
-            if (
-                not isinstance(health, dict) or health.get("ok") is not True
-                or health.get("accepting_work", True) is not True
-            ):
+            if self.health is None:
                 return None
         qualified = self.source_supported(request["action"])
         outgoing = self._source_request(request) if qualified else dict(request)

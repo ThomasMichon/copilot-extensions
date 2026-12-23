@@ -32,7 +32,7 @@ from .config import (
     DEFAULT_TCP_PORT as DEFAULT_TCP_PORT,
     ENDPOINT_ENV,
     IS_WINDOWS as IS_WINDOWS,
-    LOG_FILE,
+    LOG_FILE as LOG_FILE,
     PID_FILE as PID_FILE,
     SOCKET_PATH as SOCKET_PATH,
     _global_config_path,
@@ -64,7 +64,7 @@ from .service_connections import (
     Closable as PipeServer, VaultConnections, close_client, drain_client, settle_owned,
 )
 from .service_diagnostics import ServiceDiagnostics
-from .service_runtime import serve as _serve
+from .service_runtime import prepare_resident as _prepare_service, serve as _serve
 from . import cache_maintenance, service_cache, service_copy
 from .service_generation import PROCESS_GENERATION, PROTOCOL, ServiceGeneration as ServiceGeneration
 from .service_handoff import supported_versions
@@ -107,6 +107,7 @@ class VaultService:
     _generation: ServiceGeneration
     _federated_relay: RelayRuntime | None
     _instance_registry_root: Path
+    _serving_context: dict[str, str]
 
     def __init__(self) -> None:
         backend_factory: Callable[[], KeePassXCBackend] = KeePassXCBackend
@@ -669,11 +670,16 @@ class VaultService:
         self._request_ctx.allow_prompt = bool(request.get("allow_prompt", False))
 
         if action == "ping":
+            from .cache_protection import inspect
             from .password_lifetime import describe_password_lifetime
 
             relay = getattr(self, "_federated_relay", None)
+            protection = {}
+            if request.get("inspect_cache_protection") is True:
+                protection["cache_protection"] = inspect(get_cache(), inspect_replica=True)
             return {
                 **self._generation_health(),
+                **protection,
                 "ttl": self.ttl,
                 "daemon_persistent": self.ttl_override == 0,
                 "password_lifetime": describe_password_lifetime(self, kpdb),
@@ -1074,6 +1080,9 @@ async def handle_client(
 
 async def run_server(service: VaultService, tcp_port: int | None = None) -> None:
     with admit_daemon_instance("agent-vault", source=__file__, purpose="production") as custody:
+        from .serving_context import verify
+
+        service._serving_context = verify()
         service._instance_registry_root = custody.receipt.registry_root
         servers: list[asyncio.Server] = []
         pipe_servers: list[PipeServer] = []
@@ -1256,39 +1265,15 @@ def daemonize_windows(argv: list[str]) -> None:
     spawn_service([*argv[2:], "--foreground"])
 
 
-def _prepare_service(
-    args: Namespace, *, handoff_payload: dict[str, Any] | None = None, handoff_consumed: bool = False,
-    password_ttl: int | None = None,
-) -> VaultService:
-    from .password_lifetime import configured_password_ttl
-    from .service_logging import configure_logging
-
-    if password_ttl is None:
-        password_ttl = configured_password_ttl(PASSWORD_TTL)
-    configure_logging(log, str(LOG_FILE), verbose=args.verbose)
-    service = VaultService()
-    service.password_ttl = password_ttl
-    if args.persistent:
-        service.ttl_override = 0
-        log.info("Persistent mode - inactivity timeout disabled")
-    service.initialize()
-    if args.handoff_stdin:
-        from .cutover import apply_handoff_payload, consume_pending_handoff
-
-        payload = handoff_payload if handoff_consumed else consume_pending_handoff(
-            environ=os.environ, stdin=sys.stdin,
-        )
-        warmed = apply_handoff_payload(service, payload)
-        log.info("Drain-safe cutover: warmed %d vault(s) from predecessor handoff", warmed)
-    return service
-
-
 def _run_resident(
     args: Namespace, *, handoff_payload: dict[str, Any] | None = None, handoff_consumed: bool = False,
     password_ttl: int | None = None,
 ) -> None:
     """Admit the actual resident before initialization and retain it through shutdown."""
     with admit_daemon_instance("agent-vault", source=__file__, purpose="production"):
+        from .serving_context import verify
+
+        verify()
         service = _prepare_service(
             args, handoff_payload=handoff_payload, handoff_consumed=handoff_consumed,
             password_ttl=password_ttl,
@@ -1309,6 +1294,7 @@ def _run_resident(
 
 def main() -> None:
     from .service_arguments import parse_service_arguments
+    from .serving_context import ServingContextError, verify
 
     args = parse_service_arguments()
 
@@ -1368,9 +1354,14 @@ def main() -> None:
     from .password_lifetime import configured_password_ttl
 
     password_ttl = configured_password_ttl(PASSWORD_TTL)
-    if args.foreground:
-        _run_resident(args, password_ttl=password_ttl)
-        return
+    try:
+        if args.foreground:
+            _run_resident(args, password_ttl=password_ttl)
+            return
+        verify()
+    except ServingContextError as error:
+        print(f"Vault launch refused ({error.code}): {error}", file=sys.stderr)
+        sys.exit(1)
 
     handoff_payload = None
     if args.handoff_stdin:

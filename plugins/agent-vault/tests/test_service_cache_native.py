@@ -66,6 +66,9 @@ service.PASSWORD_TTL = 10
 service.resolve_kpdb = lambda **_kw: kpdb
 config.resolve_context = lambda **_kw: SimpleNamespace(group="")
 vault = service.VaultService()
+vault._serving_context = {
+    "state": "verified", "context": "windows-interactive", "primary_at_start": "empty",
+}
 vault.cli.set_password(kpdb, "synthetic-master")
 vault._password_set_at[kpdb] = clock[0]
 vault.cli.get_entry = lambda *_args: "synthetic-native-value"

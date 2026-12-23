@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from .test_vault_mutation_selection import ordinary as ordinary
-from .test_vault_read_selection import PACKAGE, peer as peer, production_functions
+from .test_vault_read_selection import OWNER_CHECK, PACKAGE, peer as peer, production_functions
 
 caller = importlib.import_module(f"{PACKAGE}.password_command")
 transport = importlib.import_module(f"{PACKAGE}.command_transport")
@@ -130,6 +130,7 @@ def password(ordinary: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> Simp
                 state.loaded_group = "Other"
             return {
                 "ok": True, "accepting_work": True,
+                "serving_context": OWNER_CHECK,
                 "cache_warm_selection_versions": state.versions,
                 "cache_warm_read_selection_versions": state.read_versions,
                 "cache_warm_selection_actions": state.mutation_actions,

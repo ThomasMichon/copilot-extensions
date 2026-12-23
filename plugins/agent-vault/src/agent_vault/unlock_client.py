@@ -94,7 +94,7 @@ def command(args: Any) -> int:
             if selected is None:
                 print("Error: selected vault service is unavailable; no unlock attempted", file=sys.stderr)
                 return 1
-            if not cli._ready_for_work(selected.health):
+            if not cli._ready_for_work(selected.route.qualify_health(selected.health)):
                 print("Error: selected service is not accepting unlock work", file=sys.stderr)
                 return 1
             if selected.route.sender is None:

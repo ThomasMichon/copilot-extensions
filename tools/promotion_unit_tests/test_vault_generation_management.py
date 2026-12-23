@@ -32,7 +32,11 @@ def owner(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     package.__path__ = []
     service = ModuleType(f"{PACKAGE}.service")
     service.__dict__["run_dir"] = lambda: "fixture"
+    service.__dict__["IS_WINDOWS"] = False
     launch = ModuleType(f"{PACKAGE}.launch")
+    serving_context = ModuleType(f"{PACKAGE}.serving_context")
+    serving_context.__dict__["ServingContextError"] = RuntimeError
+    serving_context.__dict__["verified_windows_owner"] = lambda _: pytest.fail("unexpected Windows check")
 
     def spawn(arguments: list[str]) -> None:
         state.launches.append(list(arguments))
@@ -45,7 +49,8 @@ def owner(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         return cast(dict[str, Any], state.status)
 
     launch.__dict__["spawn_service"] = spawn
-    for module in (package, service, launch):
+    launch.__dict__["request_interactive_owner"] = lambda: False
+    for module in (package, service, launch, serving_context):
         monkeypatch.setitem(sys.modules, module.__name__, module)
     source = ROOT / "plugins/agent-vault/src/agent_vault/service_generation.py"
     names = {"valid_generation_health", "same_generation", "ensure_selected"}
