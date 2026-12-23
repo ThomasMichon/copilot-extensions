@@ -102,6 +102,7 @@ def dispatch(argv: list[str]) -> int | None:
 
     engine_command = manager_launch_cli._agent_worktrees_launch_command(None)
     environment["WORKTREE_MANAGER_ENGINE_ARGV"] = json.dumps(engine_command)
+    manager_launch_cli._bind_application_command_environment(result["manager_command"], environment)
     environment["PYTHONUTF8"] = "1"
     environment.pop("PYTHONHOME", None)
     environment.pop("UV_INTERNAL__PYTHONHOME", None)

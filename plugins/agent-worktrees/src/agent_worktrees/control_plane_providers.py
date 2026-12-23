@@ -46,6 +46,7 @@ class _ControlPlaneProviderManifest:
     resident_picker_command: tuple[str, ...] = ()
     resident_picker_session_root: str = ""
     layout_bound: bool = False
+    binding_unavailable: bool = False
 
 
 def _parse_comparable_version(text: str) -> tuple[int, int, int, int] | None:
@@ -173,6 +174,11 @@ def _has_manager_slot_ancestor(path: Path) -> bool:
     return False
 
 
+def _application_binstub_path() -> Path:
+    home = Path(os.environ.get("USERPROFILE") or Path.home())
+    return home / ".local" / "bin" / (f"{_MANAGER}.cmd" if os.name == "nt" else _MANAGER)
+
+
 def _bind_manager_application_card(manifest: _ControlPlaneProviderManifest) -> _ControlPlaneProviderManifest:
     from .app_footprint import strip_extended_prefix
 
@@ -181,9 +187,7 @@ def _bind_manager_application_card(manifest: _ControlPlaneProviderManifest) -> _
         and manifest.resident_picker_command != (*manifest.command, "--resident-picker")
     ):
         raise ValueError("Manager application must use a versionless command")
-    home = Path(os.environ.get("USERPROFILE") or Path.home())
-    bin_name = f"{_MANAGER}.cmd" if os.name == "nt" else _MANAGER
-    expected = home / ".local" / "bin" / bin_name
+    expected = _application_binstub_path()
     supplied = strip_extended_prefix(Path(manifest.command[0]))
     plain_expected = strip_extended_prefix(expected)
     if expected.is_symlink():
@@ -385,12 +389,15 @@ def _discover_control_plane_provider_manifests(
                 json.loads(path.read_text(encoding="utf-8")),
                 source_path=str(path),
             )
-            if manager_app and manifest.provider == _MANAGER:
-                manifest = _bind_manager_application_card(manifest)
         except _LeakedTestTmpPathManifestError as exc:
             output.warn(f"Ignoring a corrupt control-plane provider manifest at {path}: {exc}")
             continue
         except (OSError, ValueError, TypeError, RecursionError):
             continue
+        if manager_app and manifest.provider == _MANAGER:
+            try:
+                manifest = _bind_manager_application_card(manifest)
+            except (OSError, ValueError, TypeError, RecursionError):
+                manifest = replace(manifest, binding_unavailable=True, resident_picker_command=())
         manifests.setdefault(manifest.provider, manifest)
     return manifests

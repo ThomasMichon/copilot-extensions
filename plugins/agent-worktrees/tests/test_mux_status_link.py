@@ -166,6 +166,34 @@ def test_legacy_manager_cannot_start_with_another_installations_root(
     }
 
 
+def test_status_and_discovery_share_the_legacy_root_conflict_in_one_scan(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    registered, _ = _selected_provider(monkeypatch, tmp_path)
+    monkeypatch.setattr(control_plane_providers, "_manager_application_root", lambda: None)
+    monkeypatch.delenv("WORKTREE_MANAGER_ROOT")
+    default = tmp_path / "default"
+    monkeypatch.setattr(mux_status_link, "_default_root", lambda: default)
+    calls: list[Path] = []
+    real_selection = mux_status_link._selected_manager
+
+    def select(root: Path) -> tuple[_Manifest | None, str]:
+        calls.append(root)
+        return real_selection(root)
+
+    monkeypatch.setattr(mux_status_link, "_selected_manager", select)
+    monkeypatch.setattr(mux_status_link, "_manager_endpoint", lambda *args: pytest.fail("misrouted"))
+    expected = {"applied": False, "reason": "selected-manager-root-conflict"}
+    with mux_status_link.manager_mux_scan():
+        assert mux_status_link.push_discovery_via_daemon(_connected_payload(tmp_path)) == expected
+        assert mux_status_link.push_status_via_daemon({}) == expected
+    assert calls == [default]
+    monkeypatch.setattr(mux_status_link, "_default_root", lambda: registered)
+    with mux_status_link.manager_mux_scan():
+        assert mux_status_link._mux_selection()[2] == ""
+    assert calls == [default, registered]
+
+
 def test_discovery_distinguishes_optional_absence_from_unavailable_manager(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

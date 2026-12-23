@@ -97,9 +97,14 @@ def _control_plane_provider_selection(
         diagnostic = "" if manifest is not None else (
             f"Selected control-plane provider {bounded(selected, 120)!r} is not registered."
         )
+        if manifest is not None and getattr(manifest, "binding_unavailable", False):
+            return None, "Selected Worktree Manager application binstub is unavailable."
         return manifest, diagnostic
     if len(manifests) == 1:
-        return next(iter(manifests.values())), ""
+        manifest = next(iter(manifests.values()))
+        if getattr(manifest, "binding_unavailable", False):
+            return None, "Selected Worktree Manager application binstub is unavailable."
+        return manifest, ""
     if manifests:
         return None, (
             "Multiple control-plane providers are registered; set "
@@ -138,6 +143,14 @@ def _launch_probe_env() -> dict[str, str]:
     env.pop("PYTHONHOME", None)
     env.pop("UV_INTERNAL__PYTHONHOME", None)
     return env
+
+
+def _bind_application_command_environment(command: list[str], env: dict[str, str]) -> None:
+    if (
+        command and Path(command[0]) == _cpp._application_binstub_path()
+        and _cpp._application_layout_selected()
+    ):
+        env[_WORKTREE_MANAGER_ROOT_ENV] = str(_cpp._registered_manager_root())
 
 
 def _safe_probe_diagnostic(
@@ -204,6 +217,7 @@ def _probe_worktree_manager_version(
         try:
             environment = _launch_probe_env()
             probe_command = list(command)
+            _bind_application_command_environment(probe_command, environment)
             if os.name == "nt" and probe_command[0].lower().endswith((".cmd", ".bat")):
                 probe_command = _terminal_launch._batch_probe_command(probe_command, environment)
             if timeout is None:
@@ -752,6 +766,7 @@ def _exec_worktree_manager(
         **os.environ,
         _WORKTREE_MANAGER_ENGINE_ARGV_ENV: json.dumps(_agent_worktrees_launch_command(None)),
     }
+    _bind_application_command_environment(prefix, env)
     if subcommand and subcommand[0] == "update":
         from update_driver import participant_environment
 

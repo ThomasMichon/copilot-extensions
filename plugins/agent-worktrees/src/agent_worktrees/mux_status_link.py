@@ -14,7 +14,9 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
@@ -35,6 +37,8 @@ _TOKEN_FILENAME = "mux-daemon.token"
 _startup_after: dict[tuple[tuple[str, ...], str], float] = {}
 _startup_lock = threading.Lock()
 _now = time.monotonic
+_ManagerSelection = tuple[Path, control_plane_providers._ControlPlaneProviderManifest | None, str]
+_scan_selection: ContextVar[list[_ManagerSelection] | None] = ContextVar("mux_manager_scan_selection", default=None)
 
 
 class _WorktreeIdResolver(Protocol):
@@ -74,6 +78,27 @@ def _selected_manager(
 
 def _default_root() -> Path:
     return control_plane_providers._registered_manager_root()
+
+
+@contextmanager
+def manager_mux_scan() -> Iterator[None]:
+    token = _scan_selection.set([])
+    try:
+        yield
+    finally:
+        _scan_selection.reset(token)
+
+
+def _mux_selection() -> _ManagerSelection:
+    cached = _scan_selection.get()
+    if cached:
+        return cached[0]
+    root = _default_root()
+    manifest, diagnostic = _selected_manager(root)
+    result = (root, manifest, diagnostic)
+    if cached is not None:
+        cached.append(result)
+    return result
 
 
 def lock_path(root: Path | None = None) -> Path:
@@ -163,16 +188,18 @@ def push_status_via_daemon(
     lock_data: dict[str, Any] | None = None,
     request_deadline_s: float = REQUEST_DEADLINE_S,
 ) -> dict[str, Any]:
+    root, _, diagnostic = _mux_selection()
+    if diagnostic:
+        return {"applied": False, "reason": diagnostic}
     return _push_via_daemon(
         KIND, status_push_key(payload), payload,
-        lock_data=lock_data, request_deadline_s=request_deadline_s,
+        root=root, lock_data=lock_data, request_deadline_s=request_deadline_s,
     )
 
 
 def push_discovery_via_daemon(payload: dict[str, Any]) -> dict[str, Any] | None:
     """Start only an already-selected Manager, on positive attributable demand."""
-    root = _default_root()
-    manifest, diagnostic = _selected_manager(root)
+    root, manifest, diagnostic = _mux_selection()
     if diagnostic:
         return {"applied": False, "reason": diagnostic}
     if (

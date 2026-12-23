@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from agent_worktrees import control_plane_providers as providers, manager_recovery, update_driver_cli
+from agent_worktrees import control_plane_providers as providers, manager_launch_cli, manager_recovery, update_driver_cli
 from agent_worktrees import manager_launcher_ownership
 from test_manager_recovery import legacy_stub
 
@@ -202,7 +202,16 @@ def test_legacy_worktrees_with_app_profile_requires_the_application_binstub(
     selector.write_text("legacy\n", encoding="utf-8")
     assert "worktree-manager" in providers._discover_control_plane_provider_manifests(directory=registry)
     selector.write_text("new\n", encoding="utf-8")
-    assert providers._discover_control_plane_provider_manifests(directory=registry) == {}
+    unavailable = providers._discover_control_plane_provider_manifests(directory=registry)
+    assert unavailable["worktree-manager"].binding_unavailable
+    alternate = {**card, "provider": "alternate", "command": ["exists"]}
+    (registry / "alternate.json").write_text(json.dumps(alternate), encoding="utf-8")
+    monkeypatch.delenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", raising=False)
+    chosen, reason = manager_launch_cli._control_plane_provider_selection(directory=registry)
+    assert chosen is None and "Multiple control-plane providers" in reason
+    monkeypatch.setenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", "worktree-manager")
+    chosen, reason = manager_launch_cli._control_plane_provider_selection(directory=registry)
+    assert chosen is None and "binstub is unavailable" in reason
     name = "worktree-manager.cmd" if os.name == "nt" else "worktree-manager"
     expected = tmp_path / ".local" / "bin" / name
     card["command"] = [str(expected)]
@@ -210,6 +219,20 @@ def test_legacy_worktrees_with_app_profile_requires_the_application_binstub(
     card_path.write_text(json.dumps(card), encoding="utf-8")
     found = providers._discover_control_plane_provider_manifests(directory=registry)["worktree-manager"]
     assert found.layout_bound and Path(found.provider_root) == suite / "apps" / "worktree-manager"
+
+
+def test_application_handoff_normalizes_the_root_passed_to_the_binstub(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(providers, "_manager_application_root", lambda: tmp_path / "selected")
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(tmp_path) + "//.worktree-manager")
+    environment = manager_launch_cli._launch_probe_env()
+    manager_launch_cli._bind_application_command_environment(
+        [str(providers._application_binstub_path())], environment,
+    )
+    assert environment["WORKTREE_MANAGER_ROOT"] == str(tmp_path / "selected")
+    assert os.environ["WORKTREE_MANAGER_ROOT"].endswith("//.worktree-manager")
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native extended Windows spelling")
