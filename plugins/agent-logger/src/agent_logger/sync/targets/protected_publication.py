@@ -688,16 +688,44 @@ def _publish_protected(
                     src_session = source / "session-state" / sid
                     dst_session = dest / "session-state" / sid
                     manifest_rel = Path("session-state") / sid / _USAGE_EVIDENCE_ARTIFACT
-                    if is_v2_usage_evidence_manifest(src_session / _USAGE_EVIDENCE_ARTIFACT):
-                        v2_evidence_sessions.add(sid)
-                        receipt = receipts[sid]
+                    receipt = receipts[sid]
+                    has_receipt_shards = (
+                        receipt is not None
+                        and receipt.settings == fingerprint
+                        and any(
+                            usage_evidence_shard_number(k) is not None
+                            for k in receipt.files
+                        )
+                    )
+                    if has_receipt_shards:
                         reused_bundle = _try_reuse_v2_evidence_bundle(
                             src_session, dst_session, receipt, fingerprint,
                         )
                         if reused_bundle is not None:
+                            v2_evidence_sessions.add(sid)
                             entries[sid].update(reused_bundle)
                             current += len(reused_bundle)
                             continue
+                    elif (
+                        member == _USAGE_EVIDENCE_ARTIFACT
+                        and receipt is not None
+                        and receipt.settings == fingerprint
+                    ):
+                        info = _fs._lstat(src_file)
+                        v1_reuse = _protection.reusable_entry(
+                            receipt, fingerprint, member, info.st_size, info.st_mtime_ns,
+                        )
+                        if (
+                            v1_reuse is not None
+                            and v1_reuse["state"] == _protection.PUBLISHED
+                            and _regular_file_tuple(dst_file)
+                            == (v1_reuse["dest_size"], v1_reuse["dest_mtime_ns"])
+                        ):
+                            entries[sid][member] = v1_reuse
+                            current += 1
+                            continue
+                    if is_v2_usage_evidence_manifest(src_session / _USAGE_EVIDENCE_ARTIFACT):
+                        v2_evidence_sessions.add(sid)
                         try:
                             bundle = redact_sharded_evidence_bundle(src_session, sid)
                         except _protection.SourceChangedError:

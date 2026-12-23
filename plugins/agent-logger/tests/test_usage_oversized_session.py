@@ -1039,21 +1039,27 @@ def test_unredacted_sync_publishes_shards_first_and_preserves_prior_on_interrupt
         e["name"]: (published / e["name"]).read_bytes() for e in prior_manifest["shards"]
     }
 
-    # Update to 6 records (3 shards) and fail when copying the 3rd shard.
+    # Update to 6 records (3 shards) and fail when replacing the 3rd shard (also bump mtime on a shared shard).
     assert merge_session_evidence_pages(session, sid, [_recs(6)], coverage=coverage)
     new_manifest = json.loads((session / ARTIFACT).read_text(encoding="utf-8"))
     failing_shard = new_manifest["shards"][-1]["name"]
-    real_copy = fs_mod._copy_replace
+    shared_shards = set(prior_shards) & {e["name"] for e in new_manifest["shards"]}
+    for shared_name in shared_shards:
+        # Bump source mtime on shared shard to confirm rollback never deletes pre-existing shards.
+        st = (session / shared_name).stat()
+        import os as _os
+        _os.utime(session / shared_name, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+    real_replace = fs_mod._durable_replace
 
     def fail_on_last_shard(src: Path, dst: Path) -> None:
         if dst.name == failing_shard:
-            raise OSError("simulated mid-bundle shard copy failure")
-        real_copy(src, dst)
+            raise OSError("simulated mid-bundle shard replace failure")
+        real_replace(src, dst)
 
-    monkeypatch.setattr(fs_mod, "_copy_replace", fail_on_last_shard)
+    monkeypatch.setattr(fs_mod, "_durable_replace", fail_on_last_shard)
     assert engine.run_sync(cfg) != 0
 
-    # Prior manifest and its shards remain completely intact and readable.
+    # Prior manifest and its shards (including shared shard) remain completely intact and readable.
     assert (published / ARTIFACT).read_bytes() == prior_manifest_bytes
     for name, raw in prior_shards.items():
         assert (published / name).read_bytes() == raw
@@ -1061,6 +1067,168 @@ def test_unredacted_sync_publishes_shards_first_and_preserves_prior_on_interrupt
     stats = analytics.analyze_session(pub_ref, machine="synthetic")
     assert stats is not None
     assert stats["usage"]["by_model"]["model-a"]["calls"] == 4
+
+
+def test_unredacted_sync_replaces_newer_same_size_different_manifest_before_pruning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 5028315441: same-size newer-mtime destination manifest must be replaced before cleanup."""
+    import os as _os
+
+    monkeypatch.setattr(usage_ledger, "MAX_RECORDS", 2)
+    monkeypatch.setattr(usage_ledger, "MAX_SESSION_RECORDS", 2 * usage_ledger.MAX_SHARDS)
+    cfg = _cfg(tmp_path, essential=False)
+    cfg._data["sync"]["usage_capture"] = False
+    sid = "same-size-newer"
+    session = _create_session(cfg.sync_source, sid, include_transcript_usage=False)
+    coverage = {"session-store": "captured", "transcript": "captured"}
+
+    def _make(prefix: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "source": "session-store",
+                "session_id": sid,
+                "values": {
+                    "created_at": f"2026-01-01T00:00:{i:02d}Z",
+                    "model": "model-a",
+                    "api_call_id": f"{prefix}-{i:02d}",
+                    "input_tokens": 10,
+                    "output_tokens": 2,
+                },
+            }
+            for i in range(4)
+        ]
+
+    # Seed destination with bundle A, then make destination manifest NEWER than source bundle B
+    # while keeping the exact same byte length.
+    assert merge_session_evidence_pages(session, sid, [_make("aaa")], coverage=coverage)
+    assert engine.run_sync(cfg) == 0
+    published = tmp_path / "dest" / "synthetic" / "session-state" / sid
+    dst_manifest = published / ARTIFACT
+    st_a = dst_manifest.stat()
+
+    # Replace source with distinct bundle B of identical byte size and older mtime.
+    for child in list(session.iterdir()):
+        if is_usage_evidence_member(child.name):
+            child.unlink()
+    assert merge_session_evidence_pages(session, sid, [_make("bbb")], coverage=coverage)
+    src_manifest = session / ARTIFACT
+    assert src_manifest.stat().st_size == st_a.st_size
+    _os.utime(dst_manifest, ns=(st_a.st_atime_ns, src_manifest.stat().st_mtime_ns + 10_000_000_000))
+
+    assert engine.run_sync(cfg) == 0
+    assert dst_manifest.read_bytes() == src_manifest.read_bytes()
+    pub_ref = SessionRef(id=sid, kind="live", path=published, store=published.parent)
+    stats = analytics.analyze_session(pub_ref, machine="synthetic")
+    assert stats is not None
+    assert stats["usage"]["by_model"]["model-a"]["calls"] == 4
+
+
+def test_compile_daily_analytics_indexes_archive_store_shards_once_per_store(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 5028315495: archive fingerprinting must scan each store once, not O(N^2)."""
+    from agent_logger import analytics_daily
+
+    state_root = tmp_path / "state"
+    (state_root / "session-state").mkdir(parents=True)
+    arc_dir = state_root / "archived"
+    arc_dir.mkdir(parents=True)
+    for idx in range(5):
+        sid = f"arc-{idx}"
+        with zipfile.ZipFile(arc_dir / f"{sid}.zip", "w") as zf:
+            zf.writestr(
+                "events.jsonl",
+                json.dumps(
+                    {
+                        "id": f"s-{idx}",
+                        "type": "session.start",
+                        "timestamp": "2026-01-01T00:00:00Z",
+                        "data": {"sessionId": sid},
+                    }
+                )
+                + "\n",
+            )
+
+    out_dir = tmp_path / "out"
+    # Cold compile warms the cache.
+    analytics_daily.compile_daily_analytics(
+        state_root=state_root, out_dir=out_dir, machine="synthetic",
+    )
+
+    index_calls = 0
+    real_index = analytics_daily._index_archive_store_shards
+
+    def counting_index(store: Path) -> dict[str, list[tuple[int, str, str]]]:
+        nonlocal index_calls
+        index_calls += 1
+        return real_index(store)
+
+    monkeypatch.setattr(analytics_daily, "_index_archive_store_shards", counting_index)
+    res = analytics_daily.compile_daily_analytics(
+        state_root=state_root, out_dir=out_dir, machine="synthetic",
+    )
+    assert res["cache_hits"] == 5
+    assert index_calls == 1
+
+
+@pytest.mark.parametrize("essential", [False, True])
+@pytest.mark.parametrize("sharded", [False, True])
+def test_transcript_only_push_skips_unchanged_v1_and_v2_evidence_decoding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, essential: bool, sharded: bool,
+) -> None:
+    """Finding 5028315532: transcript-only push must not reread/decode unchanged v1 or v2 shards."""
+    from agent_logger.sync import usage_evidence_protection
+
+    monkeypatch.setattr(usage_ledger, "MAX_RECORDS", 2 if sharded else 20)
+    monkeypatch.setattr(
+        usage_ledger,
+        "MAX_SESSION_RECORDS",
+        (2 if sharded else 20) * usage_ledger.MAX_SHARDS,
+    )
+    cfg = _cfg(tmp_path, essential=essential)
+    cfg._data["sync"]["usage_capture"] = False
+    sid = f"skip-{'v2' if sharded else 'v1'}-{'ess' if essential else 'all'}"
+    session = _create_session(cfg.sync_source, sid, include_transcript_usage=False)
+    coverage = {"session-store": "captured", "transcript": "captured"}
+    records = [
+        {
+            "source": "session-store",
+            "session_id": sid,
+            "values": {
+                "created_at": f"2026-01-01T00:00:{i:02d}Z",
+                "model": "model-a",
+                "api_call_id": f"c-{i}",
+                "input_tokens": 10,
+                "output_tokens": 2,
+            },
+        }
+        for i in range(4)
+    ]
+    assert merge_session_evidence_pages(session, sid, [records], coverage=coverage)
+    assert engine.run_sync(cfg) == 0
+
+    # Append transcript-only event; unchanged evidence shards must not be decoded.
+    with (session / "events.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {"id": "ev-2", "type": "assistant.message", "timestamp": "2026-01-01T00:01:00Z"}
+            )
+            + "\n"
+        )
+
+    shard_loads = 0
+    real_load = usage_ledger.load_sharded_evidence_manifest
+
+    def spy_load(*args: Any, **kwargs: Any) -> Any:
+        nonlocal shard_loads
+        shard_loads += 1
+        return real_load(*args, **kwargs)
+
+    monkeypatch.setattr(usage_evidence_protection, "load_sharded_evidence_manifest", spy_load)
+    assert engine.run_sync(cfg) == 0
+    assert shard_loads == 0
+
 
 
 

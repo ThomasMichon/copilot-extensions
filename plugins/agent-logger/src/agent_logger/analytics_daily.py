@@ -104,12 +104,36 @@ def _stat_token(path: Path) -> str:
         return "absent"
 
 
+def _index_archive_store_shards(store: Path) -> dict[str, list[tuple[int, str, str]]]:
+    """Scan *store* once and map ``session_id -> [(shard_num, logical_name, stat_token)]``."""
+    index: dict[str, list[tuple[int, str, str]]] = {}
+    marker = ".usage-evidence."
+    try:
+        with os.scandir(store) as entries:
+            for entry in entries:
+                pos = entry.name.find(marker)
+                if pos <= 0:
+                    continue
+                sid = entry.name[:pos]
+                logical = entry.name[pos + 1 :]
+                snum = usage_evidence_shard_number(logical)
+                if snum is None:
+                    continue
+                index.setdefault(sid, []).append(
+                    (snum, logical, _stat_token(Path(entry.path)))
+                )
+    except OSError:
+        return {}
+    return index
+
+
 def _session_fingerprint(
     ref: sessions.SessionRef,
     *,
     source_layout: str | None = None,
     venue_kind: str | None = None,
     source_marker_token: str | None = None,
+    archive_shard_index: dict[str, list[tuple[int, str, str]]] | None = None,
 ) -> str | None:
     """Fingerprint every file and provenance input consumed by ``analyze_session``."""
     parts = [
@@ -133,18 +157,12 @@ def _session_fingerprint(
         if ref.store is not None:
             for sidecar in _CONSUMED_ARCHIVE_SIDECARS:
                 parts.append(f"{sidecar}={_stat_token(ref.store / f'{ref.id}.{sidecar}')}")
-            shard_prefix = f"{ref.id}."
-            arc_shards: list[tuple[int, str, str]] = []
-            try:
-                for child in ref.store.iterdir():
-                    if not child.name.startswith(shard_prefix):
-                        continue
-                    logical = child.name[len(shard_prefix) :]
-                    snum = usage_evidence_shard_number(logical)
-                    if snum is not None:
-                        arc_shards.append((snum, logical, _stat_token(child)))
-            except OSError:
-                pass
+            if archive_shard_index is not None:
+                arc_shards = archive_shard_index.get(ref.id, [])
+            elif (ref.store / f"{ref.id}.usage-evidence.json").is_file():
+                arc_shards = _index_archive_store_shards(ref.store).get(ref.id, [])
+            else:
+                arc_shards = []
             for _, sname, stok in sorted(arc_shards):
                 parts.append(f"{sname}={stok}")
     else:
@@ -514,11 +532,21 @@ def compile_daily_analytics(
         if sdt is not None:
             since_cutoff_epoch = (sdt - timedelta(days=2)).timestamp()
 
+    store_shard_indexes: dict[Path, dict[str, list[tuple[int, str, str]]]] = {}
     for source_key, source_layout, venue_kind, refs in sources:
         for ref in refs:
             cache_key = f"{source_key}::{ref.id}::{since or 'all'}"
+            shard_index: dict[str, list[tuple[int, str, str]]] | None = None
+            if ref.is_archive and ref.store is not None:
+                shard_index = store_shard_indexes.get(ref.store)
+                if shard_index is None:
+                    shard_index = _index_archive_store_shards(ref.store)
+                    store_shard_indexes[ref.store] = shard_index
             fp = _session_fingerprint(
-                ref, source_layout=source_layout, venue_kind=venue_kind
+                ref,
+                source_layout=source_layout,
+                venue_kind=venue_kind,
+                archive_shard_index=shard_index,
             )
             cached = cache_entries.get(cache_key) if fp and use_cache else None
             if (

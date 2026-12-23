@@ -112,13 +112,21 @@ def _read_verified_file(
 
 
 def is_v2_usage_evidence_manifest(path: Path) -> bool:
-    """Return ``True`` when *path* is an ordinary regular version-2 evidence manifest."""
+    """Return ``True`` when *path* is an ordinary regular version-2 evidence manifest.
+
+    Peeks the leading bytes first so unchanged large version-1 artifacts
+    (carrying ``"records"``) return ``False`` without reading or JSON-decoding
+    the full file.
+    """
     try:
         with open_regular_no_follow(path) as stream:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BYTES:
                 return False
-            raw = stream.read(MAX_BYTES + 1)
+            head = stream.read(512)
+            if b'"records"' in head and b'"shards"' not in head:
+                return False
+            raw = head + stream.read(MAX_BYTES + 1 - len(head))
     except OSError:
         return False
     if len(raw) > MAX_BYTES:
@@ -272,17 +280,68 @@ def redact_sharded_evidence_bundle(
     )
 
 
+def _read_bounded_if_regular(path: Path, max_bytes: int) -> bytes | None:
+    try:
+        with open_regular_no_follow(path) as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
+                return None
+            data = stream.read(max_bytes + 1)
+    except OSError:
+        return None
+    return data if len(data) <= max_bytes else None
+
+
+def _atomic_write_verified_file(
+    dst: Path, data: bytes, *, atime_ns: int, mtime_ns: int, mode: int,
+) -> None:
+    from agent_logger.sync.protected_archive_receipts import _atomic_replace_regular
+    from agent_logger.sync.targets import filesystem as _fs
+
+    temp = dst.with_name(f".{dst.name}.{_fs.short_unique_id()}.tmp")
+    temp_io = _fs._windows_extended_path(temp)
+    try:
+        with open(temp_io, "xb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        try:
+            os.utime(temp_io, ns=(atime_ns, mtime_ns))
+            os.chmod(temp_io, mode)
+        except OSError:
+            pass
+        _atomic_replace_regular(temp, dst)
+    finally:
+        _fs._unlink_replace_target(temp)
+
+
+def _list_dest_shard_names(dst_session: Path) -> set[str]:
+    from agent_logger.sync.targets import filesystem as _fs
+
+    try:
+        with os.scandir(_fs._windows_extended_path(dst_session)) as listing:
+            return {
+                entry.name
+                for entry in listing
+                if usage_evidence_shard_number(entry.name) is not None
+            }
+    except OSError:
+        return set()
+
+
 def publish_unredacted_v2_evidence_bundle(
     src_session: Path,
     dst_session: Path,
 ) -> tuple[bool, int, int, int]:
     """Publish a v2 sharded evidence bundle shards-first with atomic manifest replace.
 
-    Returns ``(handled, copied_files, copied_bytes, total_members)``. Returns
-    ``(False, 0, 0, 0)`` when ``usage-evidence.json`` is absent or not a v2
-    manifest so callers fall through to ordinary per-file copy.
+    Skips reading/hashing/decoding shard payloads when the destination already
+    holds exact manifest bytes, up-to-date shard revisions, and no stale shards.
+    Reuses verified identical existing shards, replaces differing shards
+    atomically without pre-unlinking, rolls back only newly introduced shard
+    names on failure, and always installs the source manifest before pruning
+    stale destination shards.
     """
-    from agent_logger.sync.protected_archive_receipts import _atomic_replace_regular
     from agent_logger.sync.targets import filesystem as _fs
 
     src_manifest = src_session / ARTIFACT
@@ -292,6 +351,32 @@ def publish_unredacted_v2_evidence_bundle(
         src_manifest, ARTIFACT, max_bytes=MAX_BYTES,
     )
     manifest_doc = json.loads(manifest_raw)
+    dst_manifest = dst_session / ARTIFACT
+    prior_dst_manifest_bytes = _read_bounded_if_regular(dst_manifest, MAX_BYTES)
+
+    # Fast path: unchanged manifest bytes + up-to-date shard revisions + no stale shards.
+    raw_entries = manifest_doc.get("shards")
+    if (
+        prior_dst_manifest_bytes == manifest_raw
+        and isinstance(raw_entries, list)
+        and raw_entries
+        and all(
+            isinstance(e, dict)
+            and isinstance(e.get("name"), str)
+            and usage_evidence_shard_number(e["name"]) is not None
+            for e in raw_entries
+        )
+    ):
+        fast_names = [e["name"] for e in raw_entries]
+        if (
+            all(
+                not _fs._needs_copy(src_session / name, dst_session / name)
+                for name in fast_names
+            )
+            and _list_dest_shard_names(dst_session) == set(fast_names)
+        ):
+            return True, 0, 0, len(fast_names) + 1
+
     source_shards: dict[str, tuple[bytes, os.stat_result]] = {}
 
     def _read_shard(name: str, limit: int) -> bytes | None:
@@ -306,65 +391,47 @@ def publish_unredacted_v2_evidence_bundle(
         manifest_doc, _read_shard, expected_session_id=src_session.name,
     )
 
-    def _file_tuple(path: Path) -> tuple[int, int] | None:
-        try:
-            info = _fs._lstat(path)
-        except OSError:
-            return None
-        if _fs.is_link_or_reparse(path, info.st_mode) or not stat.S_ISREG(info.st_mode):
-            return None
-        return info.st_size, info.st_mtime_ns
-
-    dst_manifest = dst_session / ARTIFACT
-    prior_dst_manifest = _file_tuple(dst_manifest)
     copied = 0
     nbytes = 0
-    newly_copied: list[Path] = []
+    newly_created: list[Path] = []
     try:
         for shard_name in ordered_shards:
-            src_shard = src_session / shard_name
+            shard_bytes, shard_stat = source_shards[shard_name]
             dst_shard = dst_session / shard_name
-            if _fs._needs_copy(src_shard, dst_shard):
-                _fs._copy_replace(src_shard, dst_shard)
-                newly_copied.append(dst_shard)
-                copied += 1
-                nbytes += source_shards[shard_name][1].st_size
-        if _fs._needs_copy(src_manifest, dst_manifest):
-            temp = dst_manifest.with_name(f".{ARTIFACT}.{_fs.short_unique_id()}.tmp")
-            temp_io = _fs._windows_extended_path(temp)
-            try:
-                with open(temp_io, "xb") as out:
-                    out.write(manifest_raw)
-                    out.flush()
-                    os.fsync(out.fileno())
-                try:
-                    os.utime(temp_io, ns=(manifest_stat.st_atime_ns, manifest_stat.st_mtime_ns))
-                    os.chmod(temp_io, stat.S_IMODE(manifest_stat.st_mode))
-                except OSError:
-                    pass
-                _atomic_replace_regular(temp, dst_manifest)
-            finally:
-                _fs._unlink_replace_target(temp)
+            existed_before = os.path.lexists(_fs._windows_extended_path(dst_shard))
+            if existed_before:
+                existing_shard_bytes = _read_bounded_if_regular(dst_shard, MAX_BYTES)
+                if existing_shard_bytes == shard_bytes:
+                    continue
+            _atomic_write_verified_file(
+                dst_shard,
+                shard_bytes,
+                atime_ns=shard_stat.st_atime_ns,
+                mtime_ns=shard_stat.st_mtime_ns,
+                mode=stat.S_IMODE(shard_stat.st_mode),
+            )
+            if not existed_before:
+                newly_created.append(dst_shard)
+            copied += 1
+            nbytes += shard_stat.st_size
+        if prior_dst_manifest_bytes != manifest_raw:
+            _atomic_write_verified_file(
+                dst_manifest,
+                manifest_raw,
+                atime_ns=manifest_stat.st_atime_ns,
+                mtime_ns=manifest_stat.st_mtime_ns,
+                mode=stat.S_IMODE(manifest_stat.st_mode),
+            )
             copied += 1
             nbytes += manifest_stat.st_size
     except Exception:
-        if _file_tuple(dst_manifest) == prior_dst_manifest:
-            for path in newly_copied:
+        if _read_bounded_if_regular(dst_manifest, MAX_BYTES) == prior_dst_manifest_bytes:
+            for path in newly_created:
                 _fs._unlink_replace_target(path)
         raise
 
     keep = set(ordered_shards)
-    try:
-        with os.scandir(_fs._windows_extended_path(dst_session)) as listing:
-            stale = [
-                entry.name
-                for entry in listing
-                if usage_evidence_shard_number(entry.name) is not None
-                and entry.name not in keep
-            ]
-    except OSError:
-        stale = []
-    for stale_name in stale:
+    for stale_name in sorted(_list_dest_shard_names(dst_session) - keep):
         _fs._unlink_replace_target(dst_session / stale_name)
     return True, copied, nbytes, len(ordered_shards) + 1
 
