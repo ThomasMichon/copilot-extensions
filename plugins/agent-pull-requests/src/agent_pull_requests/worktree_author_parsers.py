@@ -16,11 +16,25 @@ def reject_peer_binding_overrides(args: argparse.Namespace) -> int | None:
             ("protocol", "--protocol"),
             ("perspective", "--perspective"),
             ("api_base", "--api-base"),
+            ("comments_file", "--comments-file"),
         )
         if getattr(args, attr, None) is not None
     ]
     if getattr(args, "direct", False):
         bad.append("--direct")
+    cmd = getattr(args, "command", None)
+    if cmd == "comment":
+        for attr, flag in (
+            ("path", "--path"),
+            ("line", "--line"),
+            ("end_line", "--end-line"),
+            ("side", "--side"),
+            ("thread", "--thread"),
+        ):
+            if getattr(args, attr, None) is not None:
+                bad.append(flag)
+    if cmd == "resolve-thread" and getattr(args, "status", None) is not None:
+        bad.append("--status")
     if not bad:
         return None
     msg = (

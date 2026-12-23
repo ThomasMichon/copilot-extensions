@@ -1,0 +1,9 @@
+{
+  "comment": "Support inline review comments, thread replies, batch --comments-file, all five native Azure DevOps review votes, ADO thread resolution statuses, and prerequisite-validating --dry-run on reviewer writes.",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}
