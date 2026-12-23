@@ -76,6 +76,8 @@ def test_skill_and_record_are_discoverable_without_a_runtime() -> None:
     "add, move or delete files in its change",
     "default: until task completion",
     "do not stop at only a design doc, plan, or uncommitted prototype",
+    "Regardless of how briefly or thoroughly an implementation or fix request is phrased",
+    "keep review, planning, explanation, and service-only requests within their asked scope",
     "Clear in-control workspace blockers directly",
     "personal data mutation",
     "system/elevation changes",

@@ -1,0 +1,17 @@
+{
+  "comment": "Generalize execution-adapter guidance upstream across agent-conduct-guidance, agent-worktrees, and agent-roles without scoping to one prompting style",
+  "changes": [
+    {
+      "plugin": "agent-conduct-guidance",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-roles",
+      "type": "patch"
+    }
+  ]
+}
