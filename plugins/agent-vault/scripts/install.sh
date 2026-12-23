@@ -243,6 +243,13 @@ _vault_stage_free_tool() {
     fi
 }
 
+_vault_call_stage_free_tool() {
+    local tool
+    tool="$(_vault_stage_free_tool "$1")" || return 1
+    shift
+    "$tool" "$@"
+}
+
 _vault_stage_free_read() {
     local was_posix=0 status=0
     [[ ! -o posix ]] || was_posix=1
@@ -254,21 +261,22 @@ _vault_stage_free_read() {
 }
 
 _vault_read_stage_free_probe() {
-    local probe_pid result entry
+    local limit="$1" probe_pid result entry
+    shift
     probe_pid="$(exec /bin/sh -c 'printf "%s" "$PPID"')" || return 2
     [[ "$probe_pid" =~ ^[1-9][0-9]*$ && "$probe_pid" != 1 && "$probe_pid" != "$$" ]] || return 2
     kill -0 -- "-$probe_pid" || return 2
     set +m
     exec 27< <(
-        entry="$("$watchdog_ps" "$@")" && printf 'ok:%s\n' "$entry" || printf 'absent:\n'
+        entry="$("$@")" && printf 'ok:%s\n' "$entry" || printf 'absent:\n'
     )
-    if _vault_stage_free_read 1 result <&27; then
+    if _vault_stage_free_read "$limit" result <&27; then
         case "$result" in
             ok:*) printf '%s\n' "${result#ok:}"; return ;;
             absent:) return 1 ;;
         esac
     fi
-    # A stalled ps (including descendants holding its output) belongs to this live group.
+    # A stalled lookup or tool (including descendants holding its output) belongs to this group.
     kill -KILL -- "-$probe_pid"
 }
 
@@ -288,13 +296,17 @@ _vault_stage_free_probe() (
 _vault_stage_free_child_alive() {
     local entry status=0
     local child_pattern='^[[:blank:]]*([0-9]+)[[:blank:]]+([^[:blank:]]+)[[:blank:]]*$'
-    entry="$(_vault_stage_free_probe -o ppid= -o stat= -p "$1")" || status=$?
+    entry="$(_vault_stage_free_probe 1 _vault_call_stage_free_tool /bin/ps -o ppid= -o stat= -p "$1")" || status=$?
     if [[ "$status" != 0 ]]; then
         if [[ "$status" == 1 ]] && ! kill -0 "$1" 2>/dev/null; then return 1; fi
         return 2
     fi
     [[ "$entry" =~ $child_pattern ]] || return 2
     [[ "${BASH_REMATCH[1]}" == "$2" && "${BASH_REMATCH[2]}" != Z* ]]
+}
+
+_vault_stage_free_sleep() {
+    _vault_stage_free_probe 2 _vault_call_stage_free_tool /bin/sleep "$1" >/dev/null
 }
 
 _vault_settle_stage_free_helper() {
@@ -308,7 +320,7 @@ _vault_settle_stage_free_helper() {
                 1) return 0 ;;
                 2) return 1 ;;
             esac
-            "$watchdog_sleep" 0.05 || return 1
+            _vault_stage_free_sleep 0.05 || return 1
         done
     fi
 }
@@ -392,7 +404,7 @@ _vault_own_stage_free_group() {
             break
         fi
         if [[ -n "$outcome" ]]; then
-            "$watchdog_sleep" 0.05 || break
+            _vault_stage_free_sleep 0.05 || break
         fi
     done
 
@@ -400,7 +412,7 @@ _vault_own_stage_free_group() {
     exec 26<&-
     trap '' TERM
     kill -TERM -- "-$owner_pid" || true
-    "$watchdog_sleep" 1 || true
+    _vault_stage_free_sleep 1 || true
     kill -KILL -- "-$owner_pid"
 }
 
@@ -432,7 +444,6 @@ _vault_marketplace_command() {
     local deadline="${AGENT_VAULT_INSTALL_DEADLINE_SEC:-${COPILOT_PLUGIN_INSTALL_DEADLINE_SEC:-480}}"
     [[ "$deadline" =~ ^-?[0-9]+$ ]] || deadline=480
     local launching=1 pending=0 timed=0 result extra dispatcher_pid lifeline_pid launcher_pid settled=0
-    local watchdog_ps watchdog_sleep
     if [[ "$deadline" != -* && ! "$deadline" =~ ^0+$ ]]; then
         timed=1
         deadline="${deadline#"${deadline%%[!0]*}"}"
@@ -444,8 +455,6 @@ _vault_marketplace_command() {
     trap '_vault_interrupt_stage_free_command 143' TERM
     # A relative pipe read ends on either the deadline or dispatcher cancellation.
     if ! _vault_open_stage_free_lifeline >(_vault_stage_free_lifeline) ||
-       ! watchdog_ps="$(_vault_stage_free_tool /bin/ps)" ||
-       ! watchdog_sleep="$(_vault_stage_free_tool /bin/sleep)" ||
        ! dispatcher_pid="$(exec /bin/sh -c 'printf "%s" "$PPID"')" ||
        [[ ! "$dispatcher_pid" =~ ^[1-9][0-9]*$ ]]; then
         exec 25>&-

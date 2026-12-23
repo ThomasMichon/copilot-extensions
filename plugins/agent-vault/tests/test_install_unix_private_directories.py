@@ -564,10 +564,10 @@ def test_stage_free_marketplace_command_uses_path_when_watchdog_tools_are_not_in
     for tool in ("ps", "sleep"):
         real = shutil.which(tool)
         assert real is not None
-        preferred = f"_vault_stage_free_tool /bin/{tool}"
+        preferred = f"_vault_call_stage_free_tool /bin/{tool}"
         assert preferred in source
         source = source.replace(
-            preferred, f"_vault_stage_free_tool {shlex.quote(str(stamp_home / 'missing-bin' / tool))}",
+            preferred, f"_vault_call_stage_free_tool {shlex.quote(str(stamp_home / 'missing-bin' / tool))}",
         )
         stub = tools / tool
         stub.write_text(
@@ -596,7 +596,7 @@ def test_stage_free_marketplace_command_uses_path_when_watchdog_tools_are_not_in
     "guardian-startup-timeout", "setup-term-success-timeout", "setup-inherited-term-ignore-timeout", "clock-jump-timeout",
     "descendant-timeout", "grace-sleep-error-timeout", "inherited-tmout-timeout", "hangup", "hangup-no-timer",
     "interrupt", "terminate", "startup-probe-timeout", "startup-probe-error", "reporter-probe-error",
-    "inflight-probe-timeout", "probe-hangup-no-timer",
+    "inflight-probe-timeout", "probe-hangup-no-timer", "startup-tool-timeout", "tool-hangup-no-timer",
     "launch-guardian", "launch-timer",
     "dispatcher-loss", "dispatcher-loss-no-timer",
 ])
@@ -641,6 +641,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     prelaunch_timeout = scenario == "prelaunch-timeout"
     normal_completion = scenario == "normal-completion" or scenario.startswith("join-")
     startup_probe = scenario == "startup-probe-timeout"
+    startup_lookup = scenario in ("startup-tool-timeout", "tool-hangup-no-timer")
     inflight_probe = scenario in ("inflight-probe-timeout", "probe-hangup-no-timer")
     startup_error = scenario == "startup-probe-error"
     reporter_error = scenario == "reporter-probe-error"
@@ -652,6 +653,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     cancellation = {
         "hangup": signal.SIGHUP, "hangup-no-timer": signal.SIGHUP,
         "interrupt": signal.SIGINT, "terminate": signal.SIGTERM, "probe-hangup-no-timer": signal.SIGHUP,
+        "tool-hangup-no-timer": signal.SIGHUP,
     }.get(scenario)
     tool_names = ("systemctl", "sleep") if command == "systemctl" else ("systemctl", "sleep", command)
     for name in tool_names:
@@ -676,14 +678,14 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         packaged_installer.write_text(
             source.replace(report, report + "    fixture_pause reporter-exit\n"), encoding="utf-8",
         )
-    if startup_probe or inflight_probe or startup_error or reporter_error:
+    if startup_probe or startup_lookup or inflight_probe or startup_error or reporter_error:
         ps = shutil.which("ps")
         assert ps is not None
-        preferred = "_vault_stage_free_tool /bin/ps"
+        preferred = "_vault_call_stage_free_tool /bin/ps"
         source = packaged_installer.read_text(encoding="utf-8")
         assert preferred in source
         packaged_installer.write_text(
-            source.replace(preferred, f"_vault_stage_free_tool {shlex.quote(str(stamp_home / 'missing-bin' / 'ps'))}"),
+            source.replace(preferred, f"_vault_call_stage_free_tool {shlex.quote(str(stamp_home / 'missing-bin' / 'ps'))}"),
             encoding="utf-8",
         )
         stub = tools / "ps"
@@ -705,15 +707,15 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                 f"FIXTURE_IGNORE_TERM=1 exec {shlex.quote(sys.executable)} -B -c {shlex.quote(stand_in)} ps 30\n"
             )
         stub.write_text(
-            "#!/bin/sh\n" + probe_behavior, encoding="utf-8",
+            "#!/bin/sh\n" + (invoke_ps + "\n" if startup_lookup else probe_behavior), encoding="utf-8",
         )
         stub.chmod(0o700)
     if grace_sleep_error:
         source = packaged_installer.read_text(encoding="utf-8")
-        preferred = "_vault_stage_free_tool /bin/sleep"
+        preferred = "_vault_call_stage_free_tool /bin/sleep"
         assert preferred in source
         packaged_installer.write_text(
-            source.replace(preferred, f"_vault_stage_free_tool {shlex.quote(str(stamp_home / 'missing-bin' / 'sleep'))}"),
+            source.replace(preferred, f"_vault_call_stage_free_tool {shlex.quote(str(stamp_home / 'missing-bin' / 'sleep'))}"),
             encoding="utf-8",
         )
         (tools / "sleep").write_text(
@@ -725,7 +727,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         "HOME": str(stamp_home),
         "XDG_CONFIG_HOME": str(stamp_home / ".config"),
         "AGENT_VAULT_INSTALL_DEADLINE_SEC": (
-            "0" if without_timer else "1" if startup_probe or scenario == "clock-jump-timeout"
+            "0" if without_timer else "1" if startup_probe or startup_lookup or scenario == "clock-jump-timeout"
             else "2" if timed_out else "30"
         ),
     }
@@ -740,6 +742,10 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         "    pid=\"$(exec /bin/sh -c 'printf \"%s\" \"$PPID\"')\"\n"
         "    printf '%s\\n' \"$pid\" > \"$HOME/$1.pid\"\n"
         "    IFS= TMOUT=0 builtin read -r _ <&\"$FIXTURE_PAUSE_FD\" || true\n"
+        "}\n"
+        "type() {\n"
+        "    if [[ \"${1-}:${2-}:$FIXTURE_SLOW_LOOKUP\" == -P:ps:yes ]]; then fixture_pause tool-lookup; fi\n"
+        "    builtin type \"$@\"\n"
         "}\n"
         "fixture_event() {\n"
         "    local slot= pid=\n"
@@ -768,6 +774,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         encoding="utf-8",
     )
     env["BASH_ENV"] = str(debug)
+    env["FIXTURE_SLOW_LOOKUP"] = "yes" if startup_lookup else "no"
     env["FIXTURE_CLOCK_JUMP"] = "yes" if scenario == "clock-jump-timeout" else "no"
     env["FIXTURE_HUP_SLOT"] = {"launch-guardian": "guardian", "launch-timer": "lifeline-timer"}.get(scenario, "")
     pause_slot = {
@@ -829,9 +836,11 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                 pids["group-owner"] = observe_pid("group-owner")
                 if during_launch:
                     assert process.wait(timeout=6) == 129
-                elif startup_probe or startup_error:
+                elif startup_probe or startup_error or startup_lookup:
                     if startup_probe:
                         pids["ps"] = observe_pid("ps")
+                    if startup_lookup:
+                        pids["tool-lookup"] = observe_pid("tool-lookup")
                 elif prelaunch_timeout:
                     observe_pid(pause_slot)
                     time.sleep(2.15)
@@ -906,7 +915,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                 assert process.wait(timeout=6) == expected
                 for name, pid in pids.items():
                     reaped = name in ("guardian", "group-owner") or (
-                        not force_stop and command != "tr" and name not in ("descendant", "ps")
+                        not force_stop and command != "tr" and name not in ("descendant", "ps", "tool-lookup")
                     )
                     if dispatcher_loss and name == "guardian":
                         reaped = False
@@ -922,7 +931,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                     "setup-timeout", "prelaunch-timeout", "startup-probe-timeout",
                 ):
                     assert not (stamp_home / "systemctl.pid").exists()
-                if prelaunch_timeout or startup_probe or startup_error or guard_startup_timeout:
+                if prelaunch_timeout or startup_probe or startup_lookup or startup_error or guard_startup_timeout:
                     assert not (stamp_home / "reporter-launch.pid").exists()
                     assert not (stamp_home / "reporter.pid").exists()
             finally:
