@@ -741,6 +741,12 @@ def test_reconcile_analytics_scheduled_task_lifecycle_and_legacy_migration(
         f'-ExecutionPolicy Bypass -File "{legacy_ps1}"'
     )
     assert is_owned_analytics_task_action("conhost.exe", legacy_args, home=home) is True
+    # Negative check: foreign wrapper passing our launcher path only as a later argument
+    foreign_wrapper_args = (
+        '--headless "C:\\Program Files\\PowerShell\\7\\pwsh.exe" '
+        f'-File "C:\\other\\wrapper.ps1" -File "{legacy_ps1}"'
+    )
+    assert is_owned_analytics_task_action("conhost.exe", foreign_wrapper_args, home=home) is False
     existing_state["task"] = {
         "task_name": task_name,
         "task_path": "\\",

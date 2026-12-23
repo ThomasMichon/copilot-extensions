@@ -257,7 +257,10 @@ def _matches_analytics_root_action(execute: str, arguments: str, root: Path) -> 
     # so opted-in hosts can migrate cleanly to the pythonw.exe launcher.
     if exe_name == "conhost.exe":
         if re.fullmatch(
-            r'--headless\s+"[^"]+[\\/](?:pwsh|powershell)\.exe".*-File\s+"'
+            r'--headless\s+"[^"]+[\\/](?:pwsh|powershell)\.exe"'
+            r"(?:\s+(?:-NoProfile|-NonInteractive|-WindowStyle\s+Hidden"
+            r"|-ExecutionPolicy\s+Bypass))*"
+            r'\s+-File\s+"'
             + re.escape(str(launcher_ps1))
             + r'"',
             args_norm,

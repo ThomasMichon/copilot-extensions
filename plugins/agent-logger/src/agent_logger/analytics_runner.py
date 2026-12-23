@@ -215,7 +215,6 @@ def _posix_group_is_empty(proc: subprocess.Popen[bytes]) -> bool:
         name = entry.name
         if not name.isdigit():
             continue
-        pid = int(name)
         try:
             stat_text = (entry / "stat").read_text(encoding="ascii", errors="replace")
         except OSError:
@@ -233,7 +232,7 @@ def _posix_group_is_empty(proc: subprocess.Popen[bytes]) -> bool:
             continue
         if pgrp != pgid:
             continue
-        if pid != proc.pid or state not in {"Z", "X", "x"}:
+        if state not in {"Z", "X", "x"}:
             return False
     return True
 
