@@ -398,7 +398,7 @@ def test_early_exiting_wrapper_settles_descendant_before_releasing_lock(tmp_path
     out_dir = tmp_path / "analytics"
     _write_sample_corpus(corpus)
 
-    # (a) Fast child completes work within timeout even after wrapper exits 0 immediately
+    # (a) Fast child with redirected stdout/stderr completes within timeout after wrapper exits 0
     fast_marker = tmp_path / "fast_child.done"
     fast_child = tmp_path / "fast_child.py"
     fast_child.write_text(
@@ -409,7 +409,12 @@ def test_early_exiting_wrapper_settles_descendant_before_releasing_lock(tmp_path
     fast_wrapper = tmp_path / "fast_exit_wrapper.py"
     fast_wrapper.write_text(
         f"import subprocess, sys\n"
-        f"subprocess.Popen([sys.executable, {str(fast_child)!r}], stdin=subprocess.DEVNULL)\n"
+        f"subprocess.Popen(\n"
+        f"    [sys.executable, {str(fast_child)!r}],\n"
+        f"    stdin=subprocess.DEVNULL,\n"
+        f"    stdout=subprocess.DEVNULL,\n"
+        f"    stderr=subprocess.DEVNULL,\n"
+        f")\n"
         f"sys.exit(0)\n",
         encoding="utf-8",
     )
@@ -475,10 +480,12 @@ sys.exit(0)
     assert not _pid_is_alive(child_pid), f"early-exit descendant pid={child_pid} survived"
 
 
-def test_posix_trigger_delegates_to_run_owned_and_refuses_reused_identity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_owned_cleanup_error_retries_settlement_and_reraises_when_unconfirmed(
+    tmp_path: Path,
 ) -> None:
-    """POSIX path uses run_owned() so reused/released child custody fails closed."""
+    """OwnedCleanupError must be settled via retry_cleanup() or re-raised (never swallowed)."""
+    from agent_procutil.owned_process import OwnedCleanupError
+
     home = tmp_path / "home"
     corpus = tmp_path / "sessions"
     out_dir = tmp_path / "analytics"
@@ -496,18 +503,46 @@ def test_posix_trigger_delegates_to_run_owned_and_refuses_reused_identity(
     )
     cfg = load_config(home=home, include_repo=False)
 
-    monkeypatch.setattr("agent_logger.analytics_runner.sys.platform", "linux")
-    seen: list[list[str]] = []
+    # 1. When retry_cleanup succeeds, trigger reports error cleanly after settlement
+    settled_calls = 0
 
-    def _refuse_reused(argv: list[str], **kwargs: Any) -> Any:
-        seen.append(argv)
-        raise subprocess.SubprocessError("native child identity changed")
+    def _succeed_retry(_deadline: float) -> None:
+        nonlocal settled_calls
+        settled_calls += 1
 
-    monkeypatch.setattr("agent_logger.analytics_runner.run_owned", _refuse_reused)
-    res = run_configured_analytics(cfg)
-    assert seen == [["render-tool"]]
+    def _raise_recoverable(argv: list[str], **kwargs: Any) -> Any:
+        raise OwnedCleanupError(None, cleanup_retry=_succeed_retry, phase="job-retire")
+
+    res = run_configured_analytics(cfg, runner=_raise_recoverable)
+    assert settled_calls == 1
     assert res["status"] == "trigger_failed"
-    assert "identity changed" in res["trigger"]["error"]
+    assert "settled on retry" in res["trigger"]["error"]
+
+    # 2. When retry_cleanup fails (or is absent), OwnedCleanupError propagates unswallowed
+    def _raise_unconfirmed(argv: list[str], **kwargs: Any) -> Any:
+        raise OwnedCleanupError(None, phase="job-retire")
+
+    with pytest.raises(OwnedCleanupError):
+        run_configured_analytics(cfg, runner=_raise_unconfirmed)
+
+    # 3. Same guarantee applies to scheduled_task trigger mode
+    _write_config(
+        home,
+        {
+            "analytics": {
+                "enabled": True,
+                "corpus_root": str(corpus),
+                "out_dir": str(out_dir),
+                "on_complete": {
+                    "mode": "scheduled_task",
+                    "task_name": r"\Agent Logger Analytics Report",
+                },
+            }
+        },
+    )
+    cfg_st = load_config(home=home, include_repo=False)
+    with pytest.raises(OwnedCleanupError):
+        run_configured_analytics(cfg_st, runner=_raise_unconfirmed, platform_name="win32")
 
 
 def test_reconcile_analytics_scheduled_task_lifecycle_and_legacy_migration(

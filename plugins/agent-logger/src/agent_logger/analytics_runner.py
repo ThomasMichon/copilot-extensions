@@ -20,7 +20,13 @@ from pathlib import Path
 from typing import Any
 
 from agent_procutil import JobHandle, no_window_kwargs, spawn_sync_in_kill_on_close_job
-from agent_procutil.owned_process import run_owned
+from agent_procutil.owned_process import (
+    OwnedCleanupError,
+    _observe_unreaped,
+    _require_posix_execution_support,
+    _retire_posix_group,
+    _zombie_only_group,
+)
 
 from agent_logger.aggregate_machine import default_machine_identity
 from agent_logger.analytics_daily import compile_daily_analytics
@@ -178,6 +184,69 @@ def _run_windows_job_tree(
         return subprocess.CompletedProcess(argv, returncode, stdout=stdout, stderr=stderr)
 
 
+def _settle_posix_group_unreaped(proc: subprocess.Popen[bytes]) -> None:
+    """Retire *proc*'s dedicated POSIX process group before reaping *proc*."""
+    def _settle_until(deadline: float) -> None:
+        _retire_posix_group(proc)
+        while not _zombie_only_group(proc):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("POSIX process group still has active members")
+            time.sleep(min(0.05, remaining))
+        remaining = max(0.1, deadline - time.monotonic())
+        proc.wait(timeout=remaining)
+
+    try:
+        _settle_until(time.monotonic() + _CLEANUP_RESERVE_SECONDS)
+    except BaseException as exc:
+        raise OwnedCleanupError(
+            proc,
+            cleanup_retry=_settle_until,
+            phase="posix-group-retire",
+            cause=exc,
+            process_settlement="unconfirmed",
+            job_settlement="unconfirmed",
+        ) from exc
+
+
+def _run_posix_owned_tree(
+    argv: list[str], *, timeout: int
+) -> subprocess.CompletedProcess[str]:
+    """Run *argv* in a dedicated POSIX session/group, keeping leader unreaped until empty."""
+    _require_posix_execution_support()
+    with (
+        tempfile.TemporaryFile() as out_fh,
+        tempfile.TemporaryFile() as err_fh,
+    ):
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=out_fh,
+            stderr=err_fh,
+            start_new_session=True,
+        )
+        deadline = time.monotonic() + float(timeout)
+        try:
+            while True:
+                exited = _observe_unreaped(proc) is not None
+                if exited and _zombie_only_group(proc):
+                    returncode = proc.wait(timeout=2.0)
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                time.sleep(min(0.05, remaining))
+        except BaseException:
+            if proc.returncode is None:
+                _settle_posix_group_unreaped(proc)
+            raise
+        out_fh.seek(0)
+        err_fh.seek(0)
+        stdout = out_fh.read(_MAX_CAPTURE_READ_BYTES).decode("utf-8", errors="replace")
+        stderr = err_fh.read(_MAX_CAPTURE_READ_BYTES).decode("utf-8", errors="replace")
+        return subprocess.CompletedProcess(argv, returncode, stdout=stdout, stderr=stderr)
+
+
 def _run_owned_process_tree(
     argv: list[str], *, timeout: int
 ) -> subprocess.CompletedProcess[str]:
@@ -186,26 +255,13 @@ def _run_owned_process_tree(
     - On Windows, waits for all descendants in the owned Job to exit within
       *timeout* (never interrupting working children prematurely) and terminates
       + raises ``TimeoutExpired`` if unfinished work outlives *timeout*.
-    - On POSIX, delegates to ``agent_procutil.owned_process.run_owned()`` so
-      the group leader remains unreaped until process-group retirement completes,
-      preventing PGID-reuse races.
+    - On POSIX, keeps the group leader unreaped (``WNOWAIT``) while waiting for
+      all process-group descendants (including redirected-output children) to
+      finish within *timeout*, retiring the group before reaping on expiry.
     """
     if sys.platform == "win32":
         return _run_windows_job_tree(argv, timeout=timeout)
-    completed = run_owned(
-        argv,
-        timeout=float(timeout),
-        capture=True,
-        errors="replace",
-    )
-    stdout = completed.stdout if isinstance(completed.stdout, str) else ""
-    stderr = completed.stderr if isinstance(completed.stderr, str) else ""
-    return subprocess.CompletedProcess(
-        argv,
-        completed.returncode,
-        stdout=stdout,
-        stderr=stderr,
-    )
+    return _run_posix_owned_tree(argv, timeout=timeout)
 
 
 def _plan_post_compile_trigger(
@@ -260,6 +316,14 @@ def _invoke_trigger(
     return _run_owned_process_tree(argv, timeout=timeout)
 
 
+def _settle_or_reraise_cleanup_error(exc: OwnedCleanupError) -> None:
+    """Attempt bounded cleanup settlement on *exc*; re-raise *exc* if still unconfirmed."""
+    try:
+        exc.retry_cleanup(deadline=time.monotonic() + _CLEANUP_RESERVE_SECONDS)
+    except BaseException:
+        raise exc from None
+
+
 def _run_post_compile_trigger(
     on_complete: dict[str, Any],
     tokens: dict[str, str | None],
@@ -279,6 +343,15 @@ def _run_post_compile_trigger(
         argv = _expand_trigger_argv(list(on_complete["command"]), tokens)
         try:
             proc = _invoke_trigger(argv, timeout=timeout, runner=runner)
+        except OwnedCleanupError as exc:
+            _settle_or_reraise_cleanup_error(exc)
+            return {
+                "mode": "command",
+                "status": "error",
+                "command": argv,
+                "elapsed_seconds": round(time.monotonic() - t0, 2),
+                "error": f"{exc} (settled on retry)",
+            }
         except (OSError, subprocess.SubprocessError) as exc:
             return {
                 "mode": "command",
@@ -319,6 +392,15 @@ def _run_post_compile_trigger(
     argv = ["schtasks.exe", "/Run", "/TN", task_name]
     try:
         proc = _invoke_trigger(argv, timeout=min(timeout, 60), runner=runner)
+    except OwnedCleanupError as exc:
+        _settle_or_reraise_cleanup_error(exc)
+        return {
+            "mode": "scheduled_task",
+            "status": "error",
+            "task_name": task_name,
+            "elapsed_seconds": round(time.monotonic() - t0, 2),
+            "error": f"{exc} (settled on retry)",
+        }
     except (OSError, subprocess.SubprocessError) as exc:
         return {
             "mode": "scheduled_task",
