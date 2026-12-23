@@ -297,9 +297,24 @@ def validate_manager_ownership(
     if len(registrations) > 1 and not selected:
         raise RuntimeError("Update bootstrap requires an unambiguous Manager provider")
     manager_seen = False
+    manager_bound = False
     for path in registrations:
         _ordinary(path)
-        document = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            document = json.loads(path.read_text(encoding="utf-8"))
+        except (ValueError, RecursionError):
+            if path.name != "worktree-manager.json":
+                raise
+            document = None
+        if path.name == "worktree-manager.json" and (
+            not isinstance(document, dict) or document.get("provider") is None
+        ):
+            if manager_seen:
+                raise RuntimeError("Duplicate Manager registration")
+            manager_seen = True
+            continue
+        if not isinstance(document, dict):
+            raise RuntimeError("Control-plane provider registration is not an object")
         if document.get("provider") != "worktree-manager":
             if not selected:
                 raise RuntimeError("Update bootstrap cannot replace another control-plane provider")
@@ -308,16 +323,17 @@ def validate_manager_ownership(
             raise RuntimeError("Duplicate Manager registration")
         manager_seen = True
         primary = "worktree-manager.cmd" if os.name == "nt" else "worktree-manager"
-        if (
-            isinstance(document.get("schema_version"), bool)
-            or document.get("schema_version") != 1
-            or document.get("provider_root") != str(root.absolute())
-            or document.get("command") != [str(local_bin / primary)]
-        ):
+        manager_bound = (
+            type(document.get("schema_version")) is int
+            and document["schema_version"] == 1
+            and document.get("provider_root") == str(root.absolute())
+            and document.get("command") == [str(local_bin / primary)]
+        )
+        if not manager_bound and path.name != "worktree-manager.json":
             raise RuntimeError("Manager registration does not own the selected installation")
     if selected and not manager_seen:
         raise RuntimeError("Selected Manager provider is not registered")
-    owns = owns_launcher if not manager_seen else None
+    owns = owns_launcher if not manager_bound else None
     commands = {}
     for name in ("worktree-manager", "worktree-manager.cmd", "worktree-manager.ps1", "worktree-manager.sh"):
         path = local_bin / name

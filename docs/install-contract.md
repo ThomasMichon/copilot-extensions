@@ -93,6 +93,10 @@ registration that pins a slot under the selected Manager's `versions`
 directory is refused. Application installations also require the standard
 versionless profile binstub; legacy registrations retain custom command
 support and the existing minimum-version health check.
+Application update admission binds to the selected root rather than the
+card. Bootstrap still verifies the selected package and independently
+attributable launcher bytes before replacing commands. Explicitly selected
+alternate providers are not replaced.
 
 **Preparing the Manager footprint.**
 

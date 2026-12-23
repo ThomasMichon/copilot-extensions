@@ -24,6 +24,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -267,6 +268,7 @@ def _control_plane_provider_manifest_is_stale(
 ) -> bool:
     path = _control_plane_provider_manifest_path(payload_dir, root=root)
     try:
+        _check_provider_registry_parents(path)
         if path.is_symlink() or not path.is_file():
             return True
         if sys.platform == "win32":
@@ -275,9 +277,20 @@ def _control_plane_provider_manifest_is_stale(
         elif path.stat().st_uid != os.getuid():
             return True
         current = json.loads(path.read_text(encoding="utf-8"))
-        return bool(current != _expected_control_plane_provider_manifest(payload_dir, root=root))
-    except (OSError, ValueError, KeyError, TypeError):
+        expected = _expected_control_plane_provider_manifest(payload_dir, root=root)
+        return json.dumps(current, sort_keys=True) != json.dumps(expected, sort_keys=True)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return True
+
+
+def _check_provider_registry_parents(path: Path) -> None:
+    for parent in reversed(path.absolute().parents):
+        try:
+            info = parent.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise OSError(f"Manager provider registry parent is indirect or not a directory: {parent}")
 
 
 def _write_control_plane_provider_manifest(
@@ -286,7 +299,9 @@ def _write_control_plane_provider_manifest(
     path = _control_plane_provider_manifest_path(payload_dir, root=root)
     if not _control_plane_provider_manifest_is_stale(payload_dir, root=root):
         return path
+    _check_provider_registry_parents(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    _check_provider_registry_parents(path)
     # A unique per-writer temp name -- a concurrent repair (two
     # worktree-manager instances independently detecting and fixing the
     # same stale manifest) must not race on one shared ``.tmp`` file, where

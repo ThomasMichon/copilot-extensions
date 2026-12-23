@@ -369,7 +369,9 @@ def test_e18_picker_bootstrap_build_discovers_machine_provider_on_app_footprint(
     )
     machine_dir = profile / ".agent-worktrees" / "control-plane-providers.d"
     machine_dir.mkdir(parents=True)
-    manager_cmd = str(profile / ".local" / "bin" / "worktree-manager.cmd")
+    manager_cmd = str(profile / ".local" / "bin" / (
+        "worktree-manager.cmd" if os.name == "nt" else "worktree-manager"
+    ))
     (machine_dir / "worktree-manager.json").write_text(json.dumps({
         "schema_version": 1,
         "provider": "worktree-manager",

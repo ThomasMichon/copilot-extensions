@@ -57,6 +57,27 @@ def test_unregistered_canonical_launcher_is_admitted_without_writes(
     assert sorted(commands.iterdir()) == [path]
 
 
+def test_stale_manager_card_does_not_veto_independently_owned_bootstrap_launcher(
+    admission: _Admission, canonical_launcher: tuple[str, bytes],
+) -> None:
+    api, home, commands, payload = admission
+    name, body = canonical_launcher
+    path = commands / name
+    path.write_bytes(body)
+    root = home / ".worktree-manager"
+    registry = home / ".agent-worktrees/control-plane-providers.d"
+    registry.mkdir(parents=True)
+    card = registry / "worktree-manager.json"
+    card.write_text("{stale", encoding="utf-8")
+    before = api["validate_manager_ownership"](root, payload)
+    assert before[path] == body
+    assert api["validate_manager_ownership"](root, payload, expected=before) == before
+    assert card.read_text(encoding="utf-8") == "{stale"
+    path.write_bytes(b"foreign command")
+    with pytest.raises(RuntimeError, match="Foreign Manager command preserved"):
+        api["validate_manager_ownership"](root, payload)
+
+
 @pytest.mark.parametrize("change", ["append", "prepend", "replace", "truncate"])
 def test_unregistered_edited_canonical_launcher_is_preserved(
     admission: _Admission, canonical_launcher: tuple[str, bytes], change: str,

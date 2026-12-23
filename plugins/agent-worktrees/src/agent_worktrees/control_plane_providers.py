@@ -39,6 +39,7 @@ class _ControlPlaneProviderManifest:
     source_path: str = ""
     resident_picker_command: tuple[str, ...] = ()
     resident_picker_session_root: str = ""
+    layout_bound: bool = False
 
 
 def _parse_comparable_version(text: str) -> tuple[int, int, int, int] | None:
@@ -168,7 +169,7 @@ def _leaked_pytest_tmp_path_segment(source_path: str, *values: str) -> str | Non
 
 
 def _parse_control_plane_provider_manifest(
-    payload: object, *, source_path: str
+    payload: object, *, source_path: str, launch_validation: bool = True,
 ) -> _ControlPlaneProviderManifest:
     if not isinstance(payload, dict):
         raise ValueError("manifest root must be a JSON object")
@@ -225,7 +226,7 @@ def _parse_control_plane_provider_manifest(
             f"likely overwrote {source_path} instead of using an isolated "
             "sandbox; delete it and re-run the real install/update to repair."
         )
-    if provider == _MANAGER:
+    if provider == _MANAGER and launch_validation:
         if len(command) != 1 or (
             resident_command and resident_command != (*command, "--resident-picker")
         ):

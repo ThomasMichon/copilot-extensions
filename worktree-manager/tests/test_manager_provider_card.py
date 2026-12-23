@@ -130,3 +130,39 @@ def test_doctor_warns_about_stale_card_without_changing_core_readiness(
     assert report["core"]["installed"] is True
     assert "registration is stale or unavailable" in report["self"]["provider_registration_warning"]
     assert card.read_text(encoding="utf-8") == "{}"
+
+
+@pytest.mark.parametrize("corruption", ("boolean", "nested"))
+def test_registration_regenerates_malformed_card(
+    application: tuple[Path, Path, Path], corruption: str,
+) -> None:
+    slot, _, card = application
+    root = slot.parent.parent
+    expected = install._expected_control_plane_provider_manifest(slot, root=root)
+    if corruption == "boolean":
+        card.write_text(json.dumps({**expected, "schema_version": True}), encoding="utf-8")
+    else:
+        card.write_text("[" * 1500 + "0" + "]" * 1500, encoding="utf-8")
+    assert install._control_plane_provider_manifest_is_stale(slot, root=root)
+    install._write_control_plane_provider_manifest(slot, root=root)
+    assert json.loads(card.read_text(encoding="utf-8")) == expected
+
+
+def test_registration_does_not_follow_an_indirect_registry(
+    application: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    slot, _, card = application
+    real_lstat = type(card).lstat
+
+    def indirect(path: Path) -> os.stat_result:
+        if path == card.parent:
+            import stat
+
+            return os.stat_result((stat.S_IFLNK, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        return real_lstat(path)
+
+    monkeypatch.setattr(type(card), "lstat", indirect)
+    install._reconcile_control_plane_provider_manifest(slot, slot.parent.parent)
+    assert not card.exists()
+    assert "registry parent is indirect" in caplog.text
