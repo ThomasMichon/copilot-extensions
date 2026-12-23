@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import config as cfg
@@ -105,6 +105,30 @@ def _version_slot_path(value: str, selected_root: Path) -> bool:
     return Path(os.path.normpath(path)).is_relative_to(
         Path(os.path.normpath(strip_extended_prefix(selected_root) / "versions")),
     )
+
+
+def _bind_manager_application_card(manifest: _ControlPlaneProviderManifest) -> _ControlPlaneProviderManifest:
+    from .app_footprint import strip_extended_prefix
+
+    home = Path(os.environ.get("USERPROFILE") or Path.home())
+    bin_name = f"{_MANAGER}.cmd" if os.name == "nt" else _MANAGER
+    expected = home / ".local" / "bin" / bin_name
+    supplied = strip_extended_prefix(Path(manifest.command[0]))
+    plain_expected = strip_extended_prefix(expected)
+    if expected.is_symlink():
+        raise ValueError("Manager versionless binstub is indirect")
+    if supplied.parts != plain_expected.parts:
+        if (
+            os.name != "nt" or not supplied.is_absolute()
+            or supplied.anchor.casefold() != plain_expected.anchor.casefold()
+            or supplied.name.casefold() != plain_expected.name.casefold()
+            or not supplied.parent.samefile(plain_expected.parent)
+            or not supplied.samefile(plain_expected)
+        ):
+            raise ValueError("Manager card must name the installed versionless binstub")
+    command = (str(expected),)
+    resident = (*command, "--resident-picker") if manifest.resident_picker_command else ()
+    return replace(manifest, command=command, resident_picker_command=resident)
 
 
 class _LeakedTestTmpPathManifestError(ValueError):
@@ -275,11 +299,7 @@ def _discover_control_plane_provider_manifests(
                 source_path=str(path),
             )
             if manager_app is not None and manifest.provider == _MANAGER:
-                home = Path(os.environ.get("USERPROFILE") or Path.home())
-                bin_name = f"{_MANAGER}.cmd" if os.name == "nt" else _MANAGER
-                binstub = home / ".local" / "bin" / bin_name
-                if manifest.command != (str(binstub),) or binstub.is_symlink():
-                    raise ValueError("Manager card must name the installed versionless binstub")
+                manifest = _bind_manager_application_card(manifest)
         except _LeakedTestTmpPathManifestError as exc:
             output.warn(f"Ignoring a corrupt control-plane provider manifest at {path}: {exc}")
             continue

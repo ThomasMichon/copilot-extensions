@@ -64,6 +64,25 @@ def test_manager_card_allows_a_versions_named_ancestor(
     assert manifest.provider_root == payload["provider_root"]
 
 
+@pytest.mark.skipif(os.name != "nt", reason="native extended Windows spelling")
+def test_manager_card_uses_canonical_frontdoor_for_equivalent_windows_spelling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("USERPROFILE", str(home))
+    expected = home / ".local" / "bin" / "worktree-manager.cmd"
+    expected.parent.mkdir(parents=True)
+    expected.write_text("versionless fixture", encoding="utf-8")
+    card = _card(home)
+    equivalent = "\\\\?\\" + str(expected)
+    card["command"] = [equivalent]
+    card["resident_picker"]["command"] = [equivalent, "--resident-picker"]
+    parsed = providers._parse_control_plane_provider_manifest(card, source_path=str(tmp_path / "card.json"))
+    bound = providers._bind_manager_application_card(parsed)
+    assert bound.command == (str(expected),)
+    assert bound.resident_picker_command == (str(expected), "--resident-picker")
+
+
 @pytest.mark.parametrize("stale", ("malformed", "older-slot"))
 def test_update_adoption_uses_owned_manager_inputs_instead_of_stale_card(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale: str,
