@@ -720,7 +720,9 @@ def test_republish_continues_past_stale_revision_rejection_and_retries_outages(
         _entry("wt-valid", mux_bin="tmux", session_incarnation="$3:300", mapping_revision=2)
     )["applied"]
 
-    live_map = {"wt-stale-a": "$1:100", "wt-stale-b": "$2:200", "wt-valid": "$3:300"}
+    live_map: dict[str, str | None] = {
+        "wt-stale-a": "$1:100", "wt-stale-b": "$2:200", "wt-valid": "$3:300",
+    }
     republisher = mux_daemon_live.LiveMappingRepublisher()
 
     # Pass 1: stale_revision on earlier rows must not block wt-valid, and pass completes.
