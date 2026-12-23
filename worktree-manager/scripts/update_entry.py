@@ -317,6 +317,40 @@ def _application_launcher_bytes(root: Path, application_slot: Path | None) -> di
     return result
 
 
+def _read_provider_card(path: Path, *, canonical: bool) -> Any:
+    try:
+        _ordinary(path)
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise RuntimeError(f"Control-plane registration is not a regular file: {path}")
+        return json.loads(path.read_bytes())
+    except (OSError, ValueError, RuntimeError):
+        if not canonical:
+            raise
+        return None
+
+
+def _manager_card_binds(document: Any, root: Path, command: list[str]) -> bool:
+    return (
+        isinstance(document, dict) and document.get("provider") == "worktree-manager"
+        and type(document.get("schema_version")) is int and document["schema_version"] == 1
+        and isinstance(document.get("provider_root"), str) and Path(document["provider_root"]) == root
+        and document.get("command") == command
+    )
+
+
+def _generated_manager_card_binds(document: Any, root: Path, command: list[str]) -> bool:
+    if not _manager_card_binds(document, root, command) or document.get("minimum_version") != "0.1.0-dev21":
+        return False
+    resident = document.get("resident_picker")
+    session = resident.get("session") if isinstance(resident, dict) else None
+    return (
+        isinstance(resident, dict) and type(resident.get("version")) is int and resident["version"] == 1
+        and resident.get("command") == [*command, "--resident-picker"]
+        and isinstance(session, dict) and type(session.get("version")) is int and session["version"] == 1
+        and isinstance(session.get("root"), str) and Path(session["root"]) == root
+    )
+
+
 def validate_manager_ownership(
     root: Path, payload: Path, *, expected: dict[Path, bytes | None] | None = None,
 ) -> dict[Path, bytes | None]:
@@ -362,19 +396,24 @@ def validate_manager_ownership(
     selected = os.environ.get("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", "").strip()
     if selected and selected != "worktree-manager":
         raise RuntimeError("Update bootstrap cannot replace a selected alternate provider")
-    if len(registrations) > 1 and not selected and not application:
+    registered_cards = {path: _read_provider_card(path, canonical=path == canonical_manager_card)
+                        for path in registrations}
+    primary = "worktree-manager.cmd" if os.name == "nt" else "worktree-manager"
+    manager_command = [str(local_bin / primary)]
+    absolute_root = root.absolute()
+    if not application and _generated_manager_card_binds(
+        registered_cards.get(canonical_manager_card), absolute_root, manager_command,
+    ):
+        aliases = [
+            path for path, document in registered_cards.items()
+            if path != canonical_manager_card and _manager_card_binds(document, absolute_root, manager_command)
+        ]
+        if len(aliases) == 1:
+            del registered_cards[canonical_manager_card]
+    if len(registered_cards) > 1 and not selected and not application:
         raise RuntimeError("Update bootstrap requires an unambiguous Manager provider")
     manager_seen = False
-    for path in registrations:
-        try:
-            _ordinary(path)
-            if not stat.S_ISREG(path.lstat().st_mode):
-                raise RuntimeError(f"Control-plane registration is not a regular file: {path}")
-            document = json.loads(path.read_bytes())
-        except (OSError, ValueError, RuntimeError):
-            if path != canonical_manager_card:
-                raise
-            document = None
+    for path, document in registered_cards.items():
         provider = document.get("provider") if isinstance(document, dict) else None
         if path == canonical_manager_card and (not isinstance(provider, str) or not provider.strip()):
             if manager_seen and not application:
@@ -392,13 +431,7 @@ def validate_manager_ownership(
         manager_seen = True
         if application:
             continue
-        primary = "worktree-manager.cmd" if os.name == "nt" else "worktree-manager"
-        manager_bound = (
-            type(document.get("schema_version")) is int
-            and document["schema_version"] == 1
-            and document.get("provider_root") == str(root.absolute())
-            and document.get("command") == [str(local_bin / primary)]
-        )
+        manager_bound = _manager_card_binds(document, absolute_root, manager_command)
         if not manager_bound and path != canonical_manager_card:
             raise RuntimeError("Manager registration does not own the selected installation")
     commands: dict[Path, bytes | None] = {}

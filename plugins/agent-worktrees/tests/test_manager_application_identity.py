@@ -317,6 +317,27 @@ def test_regenerated_card_does_not_replace_the_legacy_alias_binding(
         selected.verify()
 
 
+def test_generated_legacy_card_can_disappear_during_adoption(
+    adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(adopted.root))
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(control_plane_providers, "_application_layout_selected", lambda: False)
+    original = _record(adopted.manifest)
+    _write(adopted.manifest, {
+        **original, "resident_picker": {
+            "version": 1, "command": [str(adopted.stub), "--resident-picker"],
+            "session": {"version": 1, "root": str(adopted.root)},
+        },
+    })
+    selected = recovery.controller_selection()
+    assert selected.adoption is not None
+    assert selected.adoption.advisory_cards == "canonical"
+    assert adopted.manifest not in dict(selected.adoption.evidence)
+    adopted.manifest.unlink()
+    selected.verify()
+
+
 def test_unhealthy_application_is_not_repaired_with_a_raw_legacy_payload(
     application: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

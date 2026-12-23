@@ -109,6 +109,34 @@ def test_bootstrap_recognizes_the_canonical_card_using_native_path_identity(admi
             api["validate_manager_ownership"](root, payload)
 
 
+@pytest.mark.parametrize("selected", ["", "worktree-manager"])
+def test_bootstrap_accepts_its_generated_card_alongside_the_matching_alias(
+    admission: _Admission, monkeypatch: pytest.MonkeyPatch, selected: str,
+) -> None:
+    api, home, commands, payload = admission
+    root = home / ".worktree-manager"
+    card = home / ".agent-worktrees/control-plane-providers.d/worktree-manager.json"
+    card.parent.mkdir(parents=True)
+    monkeypatch.setenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", selected)
+    primary = "worktree-manager.cmd" if os.name == "nt" else "worktree-manager"
+    command = [str(commands / primary)]
+    alias = {"provider": "worktree-manager", "schema_version": 1, "provider_root": str(root),
+             "command": command, "minimum_version": "0.1.0-dev21"}
+    card.with_name("registered-manager.json").write_text(json.dumps(alias), encoding="utf-8")
+    generated = {
+        **alias, "resident_picker": {
+            "version": 1, "command": [*command, "--resident-picker"],
+            "session": {"version": 1, "root": str(root)},
+        },
+    }
+    card.write_text(json.dumps(generated), encoding="utf-8")
+    assert api["validate_manager_ownership"](root, payload)[commands / primary] is None
+    generated["provider_root"] = str(home / "other-root")
+    card.write_text(json.dumps(generated), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Duplicate Manager registration|unambiguous Manager provider"):
+        api["validate_manager_ownership"](root, payload)
+
+
 @pytest.mark.parametrize("change", ["append", "prepend", "replace", "truncate"])
 def test_unregistered_edited_canonical_launcher_is_preserved(
     admission: _Admission, canonical_launcher: tuple[str, bytes], change: str,

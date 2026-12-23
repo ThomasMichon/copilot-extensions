@@ -111,19 +111,45 @@ def prepare_project_manager_release(command: tuple[str, ...], project: str) -> N
     with runtime.retention_lease(adoption.root, slot.name), tempfile.TemporaryDirectory(dir=inputs) as held:
         adoption.verify()
         evidence = Path(held) / "adoption.json"
-        _write_adoption_evidence(adoption, evidence, advisory_supported=False)
         python = slot / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         _ordinary(python)
+        environment = {
+            **os.environ, **witness, "WORKTREE_MANAGER_ROOT": str(adoption.root),
+            "WORKTREE_MANAGER_ENGINE_ARGV": json.dumps(manager_launch_cli._agent_worktrees_launch_command(None)),
+        }
+        _prepare_project_adoption_evidence(adoption, evidence, python=python, env=environment)
         result = _run(
             [str(python), "-I", "-B", str(entry), str(adoption.root), str(evidence)],
-            cwd=Path.cwd(), env={
-                **os.environ, **witness, "WORKTREE_MANAGER_ROOT": str(adoption.root),
-                "WORKTREE_MANAGER_ENGINE_ARGV": json.dumps(manager_launch_cli._agent_worktrees_launch_command(None)),
-            }, timeout=1800, durable_effects=True,
+            cwd=Path.cwd(), env=environment, timeout=1800, durable_effects=True,
         )
         if result.returncode:
             detail = update_events.bounded((result.stdout or "") + (result.stderr or ""), 1600, tail=True)
             raise RecoveryRefused(f"Manager release preparation failed (exit {result.returncode}): {detail}")
+
+
+def _prepare_project_adoption_evidence(
+    adoption: Adoption, evidence: Path, *, python: Path, env: dict[str, str],
+) -> None:
+    _write_adoption_evidence(adoption, evidence, advisory_supported=True)
+    if not adoption.advisory_cards:
+        return
+    verify = (
+        "import sys;from pathlib import Path;"
+        "from worktree_manager.runtime_recovery import verify_adoption;"
+        "verify_adoption(Path(sys.argv[1]),Path(sys.argv[2]))"
+    )
+    probe = _run(
+        [str(python), "-I", "-B", "-c", verify, str(evidence), str(adoption.root)],
+        cwd=adoption.root, env=env, timeout=30,
+    )
+    if probe.returncode == 0:
+        return
+    adoption.verify()
+    registrations = tuple(path.name for path in sorted(adoption.registry.glob("*.json")))
+    if adoption.advisory_cards == "legacy-alias" and registrations == adoption.registrations and len(registrations) == 1:
+        _write_adoption_evidence(replace(adoption, advisory_cards=""), evidence, advisory_supported=False)
+        return
+    raise RecoveryRefused("Selected Manager reader cannot verify advisory registration evidence")
 
 
 def _write_adoption_evidence(
@@ -286,16 +312,16 @@ def _source(root: Path, slot: Path | None) -> tuple[str, str, list[tuple[Path, s
     return repo, ref, evidence
 
 
-def _generated_legacy_card_matches(
-    canonical: providers._ControlPlaneProviderManifest, alias: providers._ControlPlaneProviderManifest,
+def _is_generated_legacy_card(
+    manifest: providers._ControlPlaneProviderManifest, root: Path, command: tuple[str, ...],
 ) -> bool:
-    root = Path(alias.provider_root)
     return (
-        not canonical.layout_bound and not alias.layout_bound and root.is_absolute()
-        and len(alias.command) == 1 and canonical.command == alias.command
-        and Path(canonical.provider_root) == root
-        and canonical.resident_picker_command == (*alias.command, "--resident-picker")
-        and Path(canonical.resident_picker_session_root) == root
+        not manifest.layout_bound and root.is_absolute()
+        and len(command) == 1 and manifest.command == command
+        and manifest.minimum_version_text == providers._MANAGER_VERSION_FLOOR
+        and Path(manifest.provider_root) == root
+        and manifest.resident_picker_command == (*command, "--resident-picker")
+        and Path(manifest.resident_picker_session_root) == root
     )
 
 
@@ -313,6 +339,7 @@ def _registration(
     cell_uses_layout = providers._cell_manager_uses_layout()
     root = root if root is not None else providers._registered_manager_root()
     card = directory / "worktree-manager.json"
+    canonical_uses_published_schema = False
 
     def layout_manager(path: Path) -> providers._ControlPlaneProviderManifest:
         home = Path(os.environ.get("USERPROFILE") or Path.home())
@@ -336,6 +363,11 @@ def _registration(
             if path != card:
                 raise RecoveryRefused(f"Invalid control-plane registration: {path}") from error
             document = None
+        if path == card and isinstance(document, dict):
+            canonical_uses_published_schema = (
+                type(document.get("schema_version")) is int
+                and document.get("minimum_version") == providers._MANAGER_VERSION_FLOOR
+            )
         declared = document.get("provider") if isinstance(document, dict) else None
         if not isinstance(declared, str) or not declared.strip():
             declared = None
@@ -361,7 +393,8 @@ def _registration(
                     canonical, alias = (incumbent, manifest) if prior_is_canonical else (manifest, incumbent)
                     if (
                         manifest.provider != "worktree-manager" or prior_is_canonical == (path == card)
-                        or not _generated_legacy_card_matches(canonical, alias)
+                        or alias.layout_bound or not canonical_uses_published_schema
+                        or not _is_generated_legacy_card(canonical, Path(alias.provider_root), alias.command)
                     ):
                         raise RecoveryRefused(f"Duplicate control-plane registration: {manifest.provider}")
                     advisory.add(card)
@@ -376,6 +409,18 @@ def _registration(
                 raise RecoveryRefused("Duplicate control-plane registration: worktree-manager")
             manifests["worktree-manager"] = layout_manager(card)
             advisory.add(path)
+    registered_manager = manifests.get("worktree-manager")
+    if registered_manager is not None and Path(registered_manager.source_path) == card:
+        fallback = layout_manager(card)
+        launcher = Path(fallback.command[0])
+        if (
+            canonical_uses_published_schema
+            and _is_generated_legacy_card(registered_manager, root, fallback.command)
+            and _read(root / "current-version")
+            and owns_launcher(launcher.name, _read(launcher))
+        ):
+            manifests["worktree-manager"] = fallback
+            advisory.add(card)
     if not manifests and _read(root / "current-version"):
         fallback = layout_manager(card)
         launcher = Path(fallback.command[0])

@@ -37,6 +37,7 @@ def _effective_registrations(
                         if (
                             provider == "worktree-manager" and isinstance(document, dict)
                             and type(document.get("schema_version")) is int and document["schema_version"] == 1
+                            and document.get("minimum_version") == "0.1.0-dev21"
                             and isinstance(manager_command, list) and len(manager_command) == 1
                             and document.get("command") == manager_command
                             and isinstance(document.get("provider_root"), str) and Path(document["provider_root"]) == root

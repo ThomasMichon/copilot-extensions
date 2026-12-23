@@ -123,13 +123,18 @@ def test_legacy_alias_publication_ignores_only_its_matching_generated_card(adopt
     canonical = adoption.registry / "worktree-manager.json"
     generated = {
         "provider": "worktree-manager", "schema_version": 1, "provider_root": str(adoption.root),
-        "command": command, "resident_picker": {
+        "command": command, "minimum_version": "0.1.0-dev21", "resident_picker": {
             "version": 1, "command": [*command, "--resident-picker"],
             "session": {"version": 1, "root": str(adoption.root)},
         },
     }
     canonical.write_text(json.dumps(generated), encoding="utf-8")
     recovery.verify_adoption(adoption.path, adoption.root)
+    malformed = dict(generated)
+    del malformed["minimum_version"]
+    canonical.write_text(json.dumps(malformed), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="registrations changed"):
+        recovery.verify_adoption(adoption.path, adoption.root)
     canonical.write_text(json.dumps({**generated, "provider": "alternate"}), encoding="utf-8")
     with pytest.raises(RuntimeError, match="registrations changed"):
         recovery.verify_adoption(adoption.path, adoption.root)

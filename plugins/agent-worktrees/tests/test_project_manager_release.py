@@ -14,7 +14,7 @@ from unittest.mock import Mock
 import pytest
 import update_driver
 
-from agent_worktrees import config, manager_launch_cli, manager_recovery, update_cli
+from agent_worktrees import config, control_plane_providers, manager_launch_cli, manager_recovery, update_cli
 
 
 @pytest.mark.parametrize("outcome", ["prepared", "current-reader", "adoption-changed", "child-refused"])
@@ -94,6 +94,54 @@ def test_prepare_project_manager_release(
         "current-reader": [], "adoption-changed": ["lease", "release"],
         "prepared": ["lease", "launch", "release"], "child-refused": ["lease", "launch", "release"],
     }[outcome]
+
+
+@pytest.mark.parametrize("outcome", ["v2", "stable-v1", "unsafe-v1"])
+def test_retained_reader_advisory_evidence_preserves_the_registry_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
+    root = tmp_path / "manager"
+    registry = tmp_path / "registry"
+    registry.mkdir()
+    command = (str(tmp_path / "manager-command"),)
+    original = {
+        "provider": "worktree-manager", "schema_version": 1,
+        "provider_root": str(root), "command": list(command), "minimum_version": "0.1.0-dev21",
+    }
+    alias = registry / "registered-manager.json"
+    alias.write_text(json.dumps(original), encoding="utf-8")
+    if outcome == "unsafe-v1":
+        canonical = registry / "worktree-manager.json"
+        canonical.write_text(json.dumps({
+            **original, "resident_picker": {
+                "version": 1, "command": [*command, "--resident-picker"],
+                "session": {"version": 1, "root": str(root)},
+            },
+        }), encoding="utf-8")
+    adoption = manager_recovery.Adoption(
+        root, command, ((alias, hashlib.sha256(alias.read_bytes()).hexdigest()),),
+        registry, (alias.name,), (0, 1, 0, 21), advisory_cards="legacy-alias",
+    )
+    monkeypatch.setattr(control_plane_providers, "_application_layout_selected", lambda: False)
+    evidence = tmp_path / "adoption.json"
+    python = tmp_path / "retained" / "python"
+
+    def run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert argv[:4] == [str(python), "-I", "-B", "-c"]
+        assert argv[-2:] == [str(evidence), str(root)]
+        assert json.loads(evidence.read_bytes())["version"] == 2
+        return subprocess.CompletedProcess(argv, 0 if outcome == "v2" else 1, "", "")
+
+    monkeypatch.setattr(manager_recovery, "_run", run)
+    if outcome == "unsafe-v1":
+        with pytest.raises(manager_recovery.RecoveryRefused, match="cannot verify advisory"):
+            manager_recovery._prepare_project_adoption_evidence(adoption, evidence, python=python, env={})
+    else:
+        manager_recovery._prepare_project_adoption_evidence(adoption, evidence, python=python, env={})
+        observed = json.loads(evidence.read_bytes())
+        assert observed["version"] == (2 if outcome == "v2" else 1)
+        assert observed["registrations"] == [alias.name]
+        assert observed["evidence"] == [[str(alias), hashlib.sha256(alias.read_bytes()).hexdigest()]]
 
 
 @pytest.mark.parametrize("valid", [True, False], ids=["published-release", "invalid-release"])
