@@ -231,7 +231,6 @@ def run_coordinator(
     behavior = behavior_identity(cfg) if not start_if_missing else None
     handles: dict[int, Any] = {}
 
-    withdrew_stale = False
     if old is not None and (owner_state := _route_owner_state(old)) in {"dead", "reused"}:
         if not start_if_missing:
             raise RuntimeError("coordinator inactive state is unconfirmed")
@@ -257,7 +256,6 @@ def run_coordinator(
             lock_deadline=time.monotonic() + 5.0,
         )
         old, raw = None, None
-        withdrew_stale = True
 
     if old is None and not start_if_missing:
         if (
@@ -370,11 +368,18 @@ def run_coordinator(
     )
     if breadcrumb.read_breadcrumb(routing_root) is not None:
         raise RuntimeError("previous cutover remains unsettled; owner-led recovery is required")
+    previous_raw = (routing.read_table(routing_root, strict=True) or {}).get("previous") if old is None else None
+    if previous_raw is not None:
+        previous = routing.Endpoint.from_dict(previous_raw) if isinstance(previous_raw, dict) else None
+        if previous is None or _route_owner_state(previous) not in {"dead", "reused"}:
+            raise RuntimeError("retained previous coordinator is not confirmed stale; owner-led recovery is required")
 
     def guard(current: dict[str, Any] | None) -> str | None:
         verify_selected()
         if current != raw:
             return "Source startup predecessor changed"
+        if old is None and (routing.read_table(routing_root, strict=True) or {}).get("previous") != previous_raw:
+            return "Source startup previous generation changed"
         if old is not None and not old_is_live():
             return "Source startup predecessor native ownership is unconfirmed"
         return None
@@ -478,7 +483,7 @@ def run_coordinator(
         version=__version__, spawn_passive=spawn, health_check=probe,
         make_client=make_client,
         pick_free_port=pick_free_port, refuse_old=guard, expected_old=old,
-        preserve_raw_active=withdrew_stale,
+        preserve_raw_active=old is None,
         routing_mod=LeaseCoordinatedRouting(routing, verify_selected),
         self_retirement=True, activate_successor=activate,
         serving_health_check=lambda host, port: probe(host, port, active=True),

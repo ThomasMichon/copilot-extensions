@@ -11,16 +11,18 @@ from agent_dispatch import config as dispatch_config, source_start
 from agent_dispatch.coordinator_cli import _cmd_cutover
 
 
-@pytest.mark.parametrize(("state", "listener", "accepted"), [
-    ("dead", 43, True),
-    ("reused", 42, True),
-    ("unknown", 43, False),
+@pytest.mark.parametrize(("state", "listener", "receipt_at", "accepted"), [
+    ("dead", 43, None, True),
+    ("reused", 42, "2026-01-01T00:00:00+00:00", True),
+    ("reused", 42, "2040-01-01T00:00:00+00:00", False),
+    ("unknown", 43, None, False),
 ])
 def test_source_replacement_only_admits_an_occupied_stale_route(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str, listener: int, accepted: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str, listener: int,
+    receipt_at: str | None, accepted: bool,
 ) -> None:
-    from agent_dispatch import windows_application_endpoint as discovery, windows_coordinator_owner
-    from zdd import routing
+    from agent_dispatch import rendezvous, windows_application_endpoint as discovery, windows_coordinator_owner
+    from zdd import diagnostics, routing
 
     active = routing.Endpoint("127.0.0.1", 9847, 42, "fixture", 7, "100")
     table = {"active": active.to_dict()}
@@ -35,6 +37,15 @@ def test_source_replacement_only_admits_an_occupied_stale_route(
     monkeypatch.setattr(windows_coordinator_owner, "require_same_owner", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
     monkeypatch.setattr(dispatch_config, "run_dir", lambda: tmp_path / "run")
+    if receipt_at is not None:
+        path = rendezvous.endpoint_file(tmp_path / "run")
+        path.parent.mkdir(parents=True)
+        path.write_text("fixture", encoding="utf-8")
+        monkeypatch.setattr(rendezvous, "read_endpoint", lambda _: rendezvous.Endpoint(
+            "tcp", "127.0.0.1:9847", pid=42, started_at=receipt_at,
+        ))
+        monkeypatch.setattr(rendezvous, "pid_alive", lambda _: True)
+        monkeypatch.setattr(diagnostics, "process_start_time", lambda _: "135379296000000000")
     assert "another process or generation" in (dispatch_config.reconcile_route_error(tmp_path) or "")
     entered: list[object] = []
 

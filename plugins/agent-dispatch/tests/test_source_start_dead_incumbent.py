@@ -28,7 +28,7 @@ def test_stale_incumbent_of_another_version_uses_only_guarded_route_recovery(
     )
     if held == "breadcrumb":
         breadcrumb.breadcrumb_path(tmp_path).write_text("unreadable", encoding="utf-8")
-    observations = iter((state, "matching") if held == "changed-identity" else (state, state))
+    observations = iter((state, "matching") if held == "changed-identity" else (state, state, state))
     monkeypatch.setattr(source_start, "_route_owner_state", lambda _: next(observations))
 
     class Client:
@@ -67,8 +67,9 @@ def test_stale_incumbent_of_another_version_uses_only_guarded_route_recovery(
     assert table["previous"] == endpoint.to_dict()
 
 
+@pytest.mark.parametrize("retry", [False, True])
 def test_real_startup_does_not_readopt_a_withdrawn_reused_owner(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retry: bool,
 ) -> None:
     from agent_dispatch import client, source_start
     from agent_dispatch.config import Config
@@ -77,6 +78,13 @@ def test_real_startup_does_not_readopt_a_withdrawn_reused_owner(
     endpoint = routing.publish_active(
         tmp_path, bind="127.0.0.1", port=43121, pid=os.getpid(), version="0.0.2-other",
     )
+    if retry:
+        import time
+
+        routing.withdraw_active_guarded(
+            tmp_path, expected_active=endpoint, refuse_current=lambda _: None,
+            lock_deadline=time.monotonic() + 1.0,
+        )
     monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
     monkeypatch.setattr(source_start, "_route_owner_state", lambda _: "reused")
     monkeypatch.setattr(routing, "_pid_alive", lambda _: True)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+from datetime import datetime, timedelta, timezone
 import ipaddress
 import os
 import socket
@@ -88,7 +89,29 @@ def _unsettled(root: Path, recover_empty: bool = False) -> bool:
     return breadcrumb.is_stale(record) and not (recover_empty and record.get("old") is None)
 
 
-def _possible_incumbent(root: Path, run: Path, table: dict[str, Any] | None, *, recover_empty: bool = False) -> bool:
+def _receipt_predates_reused_pid(receipt: rendezvous.Endpoint, stale: routing.Endpoint) -> bool:
+    from zdd.diagnostics import process_start_time
+
+    if (
+        receipt.transport != "tcp" or receipt.pid != stale.pid or stale.pid is None
+        or receipt.tcp_host_port != (stale.client_host, stale.port) or receipt.started_at is None
+    ):
+        return False
+    try:
+        birth = process_start_time(stale.pid)
+        if birth is None or birth == stale.process_start_time or not birth.isdecimal():
+            return False
+        created = datetime(1601, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=int(birth) // 10)
+        written = datetime.fromisoformat(receipt.started_at)
+        return written.tzinfo is not None and written < created
+    except (OSError, OverflowError, TypeError, ValueError):
+        return False
+
+
+def _possible_incumbent(
+    root: Path, run: Path, table: dict[str, Any] | None, *,
+    recover_empty: bool = False, stale: routing.Endpoint | None = None,
+) -> bool:
     if _unsettled(root, recover_empty):
         return True
     for key in ("active", "previous"):
@@ -99,6 +122,8 @@ def _possible_incumbent(root: Path, run: Path, table: dict[str, Any] | None, *, 
                 return True
     if os.path.lexists(rendezvous.endpoint_file(run)):
         receipt = rendezvous.read_endpoint(run)
+        if receipt is not None and stale is not None and _receipt_predates_reused_pid(receipt, stale):
+            return False
         return not receipt or not receipt.pid or rendezvous.pid_alive(receipt.pid)
     return False
 
@@ -156,6 +181,7 @@ def selected_url(
         ) else None
         table = routing.read_table(root, strict=True)
         raw = (table or {}).get("active")
+        stale = None
         if raw is not None:
             ep = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
             if (not ep or ep.pid is None or ep.pid <= 0 or type(raw.get("pid")) is not int
@@ -181,6 +207,8 @@ def selected_url(
                 and source_recovery_table == table
                 and state in {"dead", "reused"}
             )
+            if stale_source_owner and state == "reused":
+                stale = ep
             if listener is not None and listener != ep.pid and not stale_source_owner:
                 raise OwnerUnresolved("selected listener belongs to another process or generation")
             if listener == ep.pid and not stale_source_owner:
@@ -206,9 +234,14 @@ def selected_url(
                 raise OwnerUnresolved("selected coordinator changed during discovery")
             if state == "matching":
                 raise CoordinatorStarting(f"{route}: selected coordinator has not started listening")
+        elif not client_observation and source_recovery_table is not None and source_recovery_table == table:
+            prior = source_recovery_table.get("previous")
+            previous = routing.Endpoint.from_dict(prior) if isinstance(prior, dict) else None
+            if previous is not None and _route_owner_state(previous) == "reused":
+                stale = previous
         if legacy is not None and _possible_incumbent(legacy, legacy / "run", routing.read_table(legacy, strict=True)):
             raise OwnerUnresolved("legacy coordinator evidence does not own the selected application")
-        if _possible_incumbent(root, run, table, recover_empty=recover_empty and raw is None):
+        if _possible_incumbent(root, run, table, recover_empty=recover_empty and raw is None, stale=stale):
             raise OwnerUnresolved("selected coordinator receipt does not confirm listener ownership")
         return None
     except CoordinatorStarting:
