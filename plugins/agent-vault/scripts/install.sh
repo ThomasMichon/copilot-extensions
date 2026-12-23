@@ -177,19 +177,29 @@ _install_self_stage_directory() {
 _vault_cleanup_stage_free_command() {
     local interrupted="$1"
     trap '' HUP INT TERM USR1
+    # This is the dispatcher's last action. Bash can report a killed job
+    # after wait restores its redirections, so keep stderr drained until exit.
+    exec 2>/dev/null
     if [[ -n "$timer" ]]; then
-        kill -TERM -- "-$timer" 2>/dev/null || true
+        kill -TERM -- "-$timer" || true
     fi
     if [[ "$interrupted" == 1 && -n "$child" ]]; then
-        kill -KILL -- "-$child" 2>/dev/null || true
+        kill -KILL -- "-$child" || true
     fi
     if [[ -n "$timer" ]]; then
-        wait "$timer" 2>/dev/null || true
+        wait "$timer" || true
     fi
     if [[ "$interrupted" == 1 && -n "$child" ]]; then
-        wait "$child" 2>/dev/null || true
+        wait "$child" || true
     fi
     trap - HUP INT TERM USR1
+}
+
+_vault_interrupt_stage_free_command() {
+    [[ "$pending" != 0 ]] || pending="$1"
+    [[ "$launching" == 0 ]] || return 0
+    _vault_cleanup_stage_free_command 1
+    exit "$pending"
 }
 
 _vault_marketplace_command() {
@@ -203,18 +213,20 @@ _vault_marketplace_command() {
         "$@"
         return
     fi
-    local owner=$$ child="" timer="" rc=0
-    trap '_vault_cleanup_stage_free_command 1; exit 129' HUP
-    trap '_vault_cleanup_stage_free_command 1; exit 130' INT
-    trap '_vault_cleanup_stage_free_command 1; exit 143' TERM
-    trap '_vault_cleanup_stage_free_command 1; exit 124' USR1
-    # Keep both the command and its timer in installer-owned process groups, with no stage or marker.
+    local owner=$$ child="" timer="" rc=0 launching=1 pending=0
+    trap '_vault_interrupt_stage_free_command 129' HUP
+    trap '_vault_interrupt_stage_free_command 130' INT
+    trap '_vault_interrupt_stage_free_command 143' TERM
+    trap '_vault_interrupt_stage_free_command 124' USR1
+    # Keep both jobs in installer-owned groups and record both before honoring an interrupt.
     set -m
     "$@" &
     child=$!
     (sleep "$deadline" && kill -USR1 "$owner") &
     timer=$!
     set +m
+    launching=0
+    [[ "$pending" == 0 ]] || _vault_interrupt_stage_free_command "$pending"
     wait "$child" || rc=$?
     _vault_cleanup_stage_free_command 0
     return "$rc"

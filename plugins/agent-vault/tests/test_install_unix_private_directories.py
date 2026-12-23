@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import runpy
+import shlex
 import shutil
 import signal
 import stat
@@ -334,19 +335,26 @@ def _assert_exited(pid: int) -> None:
         time.sleep(0.05)
 
 
-@pytest.mark.parametrize("hangup", [False, True])
+@pytest.mark.parametrize("scenario", ["timeout", "hangup", "launch-child", "launch-timer"])
 def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
-    stamp_home: Path, packaged_installer: Path, hangup: bool,
+    stamp_home: Path, packaged_installer: Path, scenario: str,
 ) -> None:
     if sys.platform == "win32":
         pytest.skip("native POSIX job control")
     tools = stamp_home / "test-bin"
     tools.mkdir(mode=0o700)
+    stand_in = (
+        "import os, pathlib, select, sys\n"
+        "name, duration = sys.argv[1:3]\n"
+        "pathlib.Path(os.environ['HOME'], name + '.pid').write_text(str(os.getpid()))\n"
+        "lifetime = int(os.environ['FIXTURE_LIFETIME_READER'])\n"
+        "raise SystemExit(1 if select.select([lifetime], [], [], float(duration))[0] else 0)\n"
+    )
     for name in ("systemctl", "sleep"):
         tool = tools / name
-        duration = '\"$@\"' if name == "sleep" else "30"
+        duration = '"$@"' if name == "sleep" else "30"
         tool.write_text(
-            f'#!/bin/sh\nprintf "%d\\n" "$$" > "$HOME/{name}.pid"\nexec /bin/sleep {duration}\n',
+            f"#!/bin/sh\nexec {shlex.quote(sys.executable)} -B -c {shlex.quote(stand_in)} {name} {duration}\n",
             encoding="utf-8",
         )
         tool.chmod(0o700)
@@ -354,8 +362,25 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         "PATH": os.pathsep.join((str(tools), os.environ.get("PATH", os.defpath))),
         "HOME": str(stamp_home),
         "XDG_CONFIG_HOME": str(stamp_home / ".config"),
-        "AGENT_VAULT_INSTALL_DEADLINE_SEC": "30" if hangup else "2",
+        "AGENT_VAULT_INSTALL_DEADLINE_SEC": "2" if scenario == "timeout" else "30",
     }
+    during_launch = scenario.startswith("launch-")
+    if during_launch:
+        debug = stamp_home / "installer-debug.sh"
+        debug.write_text(
+            "set -T\n"
+            "trap 'case \"$BASH_COMMAND\" in\n"
+            "    \"child=\\$!\"|\"timer=\\$!\")\n"
+            "        slot=${BASH_COMMAND%%=*}\n"
+            "        printf \"%s\\n\" \"$!\" > \"$HOME/$slot.pid\"\n"
+            "        if [[ \"$slot\" == \"$FIXTURE_HUP_SLOT\" ]]; then kill -HUP \"$$\"; fi ;;\n"
+            "esac' DEBUG\n",
+            encoding="utf-8",
+        )
+        env["BASH_ENV"] = str(debug)
+        env["FIXTURE_HUP_SLOT"] = scenario.removeprefix("launch-")
+    lifetime_reader, lifetime_writer = os.pipe()
+    env["FIXTURE_LIFETIME_READER"] = str(lifetime_reader)
     read_end, write_end = os.pipe()
     pids: list[int] = []
     try:
@@ -366,27 +391,36 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         os.set_blocking(write_end, True)
         with subprocess.Popen(
             ["bash", str(packaged_installer), "stop"], cwd=stamp_home.parent,
-            env=env, stdout=subprocess.DEVNULL, stderr=write_end,
+            env=env, stdout=subprocess.DEVNULL, stderr=write_end, pass_fds=(lifetime_reader,),
         ) as process:
             try:
+                if during_launch:
+                    assert process.wait(timeout=6) == 129
                 until = time.monotonic() + 5
-                for name in ("systemctl", "sleep"):
+                names = ("child", "timer") if during_launch else ("systemctl", "sleep")
+                for name in names:
                     pid_file = stamp_home / f"{name}.pid"
                     while not pid_file.exists() or not (value := pid_file.read_text(encoding="utf-8").strip()):
                         assert time.monotonic() < until, f"fixture did not start {name}"
                         time.sleep(0.05)
                     pids.append(int(value))
-                if hangup:
+                if scenario == "hangup":
                     process.send_signal(signal.SIGHUP)
-                assert process.wait(timeout=6) == (129 if hangup else 124)
+                assert process.wait(timeout=6) == (124 if scenario == "timeout" else 129)
                 for pid in pids:
                     _assert_exited(pid)
             finally:
+                # EOF lets both stand-ins leave even if installer cleanup failed.
+                os.close(lifetime_writer)
+                lifetime_writer = -1
                 if process.poll() is None:
                     process.kill()
                     process.wait(timeout=3)
         assert not (stamp_home / ".agent-vault").exists()
     finally:
+        if lifetime_writer != -1:
+            os.close(lifetime_writer)
+        os.close(lifetime_reader)
         os.close(write_end)
         os.close(read_end)
 
