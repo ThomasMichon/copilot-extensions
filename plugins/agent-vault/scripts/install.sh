@@ -176,12 +176,12 @@ _install_self_stage_directory() {
 
 _vault_cleanup_stage_free_command() {
     local interrupted="$1"
-    trap '' HUP INT TERM USR1
+    trap '' HUP INT TERM
     # This is the dispatcher's last action. Bash can report a killed job
     # after wait restores its redirections, so keep stderr drained until exit.
     exec 2>/dev/null
     if [[ -n "$timer" ]]; then
-        kill -TERM -- "-$timer" || true
+        kill -KILL -- "-$timer" || true
     fi
     if [[ "$interrupted" == 1 && -n "$child" ]]; then
         kill -KILL -- "-$child" || true
@@ -192,7 +192,7 @@ _vault_cleanup_stage_free_command() {
     if [[ "$interrupted" == 1 && -n "$child" ]]; then
         wait "$child" || true
     fi
-    trap - HUP INT TERM USR1
+    trap - HUP INT TERM
 }
 
 _vault_interrupt_stage_free_command() {
@@ -205,7 +205,7 @@ _vault_interrupt_stage_free_command() {
 _vault_marketplace_command() {
     local deadline="${AGENT_VAULT_INSTALL_DEADLINE_SEC:-${COPILOT_PLUGIN_INSTALL_DEADLINE_SEC:-480}}"
     [[ "$deadline" =~ ^-?[0-9]+$ ]] || deadline=480
-    local owner=$$ child="" timer="" rc=0 launching=1 pending=0
+    local child="" timer="" rc=0 launching=1 pending=0 timer_rc
     trap '_vault_interrupt_stage_free_command 129' HUP
     trap '_vault_interrupt_stage_free_command 130' INT
     trap '_vault_interrupt_stage_free_command 143' TERM
@@ -214,13 +214,24 @@ _vault_marketplace_command() {
     "$@" &
     child=$!
     if [[ "$deadline" != -* && ! "$deadline" =~ ^0+$ ]]; then
-        trap '_vault_interrupt_stage_free_command 124' USR1
-        (sleep "$deadline" && kill -USR1 "$owner") &
+        sleep "$deadline" &
         timer=$!
     fi
     set +m
     launching=0
     [[ "$pending" == 0 ]] || _vault_interrupt_stage_free_command "$pending"
+    if [[ -n "$timer" ]]; then
+        # macOS Bash lacks wait -n. Observe both jobs without a signal from the timer.
+        while kill -0 "$child" 2>/dev/null; do
+            if ! kill -0 "$timer" 2>/dev/null; then
+                timer_rc=124
+                wait "$timer" || timer_rc=$?
+                timer=""
+                _vault_interrupt_stage_free_command "$timer_rc"
+            fi
+            /bin/sleep 0.2
+        done
+    fi
     wait "$child" || rc=$?
     _vault_cleanup_stage_free_command 0
     return "$rc"

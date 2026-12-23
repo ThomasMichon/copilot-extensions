@@ -337,7 +337,8 @@ def _assert_exited(pid: int) -> None:
 
 
 @pytest.mark.parametrize("scenario", [
-    "timeout", "setup-timeout", "hangup", "hangup-no-timer", "launch-child", "launch-timer",
+    "timeout", "setup-timeout", "ignored-usr1-timeout",
+    "hangup", "hangup-no-timer", "launch-child", "launch-timer",
 ])
 def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     stamp_home: Path, packaged_installer: Path, scenario: str,
@@ -390,6 +391,9 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     env["FIXTURE_LIFETIME_READER"] = str(lifetime_reader)
     read_end, write_end = os.pipe()
     pids: list[int] = []
+    argv = ["bash", str(packaged_installer), "stop"]
+    if scenario == "ignored-usr1-timeout":
+        argv = ["bash", "-c", 'trap "" USR1; exec "$@"', "bash", *argv]
     try:
         os.set_blocking(write_end, False)
         with pytest.raises(BlockingIOError):
@@ -397,7 +401,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                 os.write(write_end, b"x" * 512)
         os.set_blocking(write_end, True)
         with subprocess.Popen(
-            ["bash", str(packaged_installer), "stop"], cwd=stamp_home.parent,
+            argv, cwd=stamp_home.parent,
             env=env, stdout=subprocess.DEVNULL, stderr=write_end, pass_fds=(lifetime_reader,),
         ) as process:
             try:
