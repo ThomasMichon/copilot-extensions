@@ -152,6 +152,7 @@ class Server:
                  max_lifetime: float = 0.0,
                  on_ready: Any = None,
                  on_closed: Any = None,
+                 context_cwd: str | None = None,
                  control_port: int | None = None,
                  control_token: str | None = None,
                  version: str | None = None) -> None:
@@ -164,6 +165,7 @@ class Server:
         self._max_lifetime = max_lifetime
         self._on_ready = on_ready
         self._on_closed = on_closed
+        self._context_cwd = context_cwd
         self._started_at = time.monotonic()
         self._stop = asyncio.Event()
         self._server: asyncio.AbstractServer | None = None
@@ -330,6 +332,7 @@ class Server:
                 cfg = execution_context.load_config(
                     bridge, req, load_config, repository_root=root,
                     scoped=not self._publish_control,
+                    cwd=self._context_cwd,
                 )
             except Exception as exc:
                 return execution_context.config_failure(exc)

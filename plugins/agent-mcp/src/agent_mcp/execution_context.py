@@ -78,7 +78,12 @@ def semantic_environment(cfg: Any, *, trace_bookkeeping: bool = False) -> dict[s
 
 
 def _identity(
-    cfg: Any, key: str, *, trace_bookkeeping: bool = False, scoped: bool = False,
+    cfg: Any,
+    key: str,
+    *,
+    trace_bookkeeping: bool = False,
+    scoped: bool = False,
+    cwd: str | None = None,
 ) -> str:
     # Global shared serve excludes dynamic-auth, HTTP, resilient-stdio, and
     # routed bridges; private per-scope warm hosts (scoped=True) isolate their
@@ -111,7 +116,7 @@ def _identity(
     data = json.dumps(
         {"config": config_dict, "environment": semantic_environment(
             cfg, trace_bookkeeping=trace_bookkeeping,
-        ), "cwd": os.getcwd()},
+        ), "cwd": cwd if cwd is not None else os.getcwd()},
         sort_keys=True, separators=(",", ":"), default=str,
     ).encode()
     if len(data) > 1024 * 1024:
@@ -161,6 +166,7 @@ def load_config(
     *,
     repository_root: Path | None,
     scoped: bool = False,
+    cwd: str | None = None,
 ) -> Any:
     from . import incoming
 
@@ -173,7 +179,7 @@ def load_config(
     if type(mode) is not int or mode not in (0, 1):
         raise SharingUnavailable("unsupported caller trace-bookkeeping identity mode")
     cfg = loader(bridge, repository_root=repository_root)
-    expected = _identity(cfg, _KEY, trace_bookkeeping=mode == 1, scoped=scoped)
+    expected = _identity(cfg, _KEY, trace_bookkeeping=mode == 1, scoped=scoped, cwd=cwd)
     actual = supplied.get("digest")
     if not isinstance(actual, str) or not hmac.compare_digest(actual, expected):
         raise SharingUnavailable("caller execution context differs; no work accepted")

@@ -284,7 +284,8 @@ def test_warm_reclaims_stale_handle_and_tools_missing_returns_nonzero(
     monkeypatch.setenv("COPILOT_EXTENSIONS_TEST_CONTAINED", "1")
     bridge = _write_bridge(tmp_path)
 
-    sock = warm_cli.warm_socket_path("stale-scope", home)
+    eff_scope, _ = warm_cli._effective_scope("stale-scope", None)
+    sock = warm_cli.warm_socket_path(eff_scope, home)
     sock.parent.mkdir(parents=True, exist_ok=True)
     # Plant a dead loopback endpoint sidecar (Windows) or stale file (POSIX).
     if _HAS_AF_UNIX:
@@ -333,7 +334,8 @@ def test_inconclusive_probe_preserves_endpoint_handle(
     """An inconclusive ping timeout must never unlink an advertised handle."""
     home = tmp_path / "mcp-home"
     home.mkdir()
-    sock = warm_cli.warm_socket_path("busy-scope", home)
+    eff_scope, _ = warm_cli._effective_scope("busy-scope", None)
+    sock = warm_cli.warm_socket_path(eff_scope, home)
     sock.parent.mkdir(parents=True, exist_ok=True)
     handle = sock if _HAS_AF_UNIX else _endpoint_path(sock)
     handle.write_text(json.dumps({"port": 12345, "token": "t"}), encoding="utf-8")
@@ -398,7 +400,7 @@ def test_effective_scope_binds_caller_cwd_for_installed_runtime(
     monkeypatch.setattr(incoming, "launch_generation", lambda: "0.7.0")
     monkeypatch.setattr(incoming, "require_selected", lambda: ("0.7.0", root, root))
     eff, host_cwd = warm_cli._effective_scope("session:1", proj)
-    assert host_cwd == proj.resolve()
+    assert Path(host_cwd).resolve() == proj.resolve()
     assert str(proj.resolve()) in eff
     assert "gen:0.7.0" in eff
     assert str(root.resolve()) in eff
@@ -908,3 +910,145 @@ async def test_server_close_preserves_live_custody_backend_attachment(
         if not task.done():
             server.stop()
             await asyncio.wait_for(task, timeout=2.0)
+
+
+async def test_config_replacement_waits_for_healthy_active_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Config replacement must wait for a healthy active routed lease to drain
+    naturally instead of force-closing it after evict_timeout."""
+    import agent_mcp.warm_pool as wp
+
+    pool = WarmPool(idle_timeout=60.0, evict_timeout=0.08, close_timeout=0.2)
+    cfg1 = parse_config({
+        "routing": {
+            "parameter": "org",
+            "catalog": "a",
+            "targets": {
+                "a": {"server": {"type": "http", "url": "http://127.0.0.1:9"}, "auth": {"kind": "none"}},
+            },
+        },
+    })
+    cfg2 = parse_config({
+        "routing": {
+            "parameter": "org",
+            "catalog": "a",
+            "targets": {
+                "a": {"server": {"type": "http", "url": "http://127.0.0.1:10"}, "auth": {"kind": "none"}},
+            },
+        },
+    })
+
+    in_call = asyncio.Event()
+    release_call = asyncio.Event()
+    closed_while_active = False
+
+    class _RoutedSession:
+        def __init__(self, cfg: Any, injector: Any = None) -> None:
+            self.cfg = cfg
+            self.injector = injector
+            self.active = False
+            self.closed = False
+
+        async def __aenter__(self) -> _RoutedSession:
+            return self
+
+        async def __aexit__(self, *_: Any) -> None:
+            nonlocal closed_while_active
+            if self.active:
+                closed_while_active = True
+            self.closed = True
+
+        async def call_tool(self, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+            if self.cfg == cfg1:
+                self.active = True
+                in_call.set()
+                try:
+                    await release_call.wait()
+                finally:
+                    self.active = False
+            return {"content": [{"type": "text", "text": "ok"}]}
+
+    created: list[_RoutedSession] = []
+
+    def _make_session(cfg: Any, injector: Any = None) -> _RoutedSession:
+        sess = _RoutedSession(cfg, injector)
+        created.append(sess)
+        return sess
+
+    monkeypatch.setattr(wp, "OneShotSession", _make_session)
+    call1 = asyncio.create_task(pool.call("r", cfg1, "t", {"org": "a"}))
+    await asyncio.wait_for(in_call.wait(), timeout=2.0)
+
+    call2 = asyncio.create_task(pool.call("r", cfg2, "t", {"org": "a"}))
+    # Wait past evict_timeout (0.08s); cfg1's active lease must NOT be force-closed.
+    await asyncio.sleep(0.25)
+    assert not created[0].closed
+    assert not call2.done()
+    assert closed_while_active is False
+
+    release_call.set()
+    await asyncio.wait_for(call1, timeout=2.0)
+    await asyncio.wait_for(call2, timeout=2.0)
+    assert closed_while_active is False
+    assert created[0].closed is True
+    assert len(created) == 2
+
+
+def test_standalone_warm_isolates_cwds_and_releases_worktree_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Two standalone directories sharing a scope each get warm reuse, and the
+    detached warm host never locks the caller's directory on Windows."""
+    import shutil
+
+    home = tmp_path / "mcp-home"
+    home.mkdir()
+    dir_a = tmp_path / "worktree-a"
+    dir_b = tmp_path / "worktree-b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    monkeypatch.setenv("AGENT_MCP_HOME", str(home))
+    monkeypatch.setenv("COPILOT_EXTENSIONS_TEST_CONTAINED", "1")
+    monkeypatch.delenv("AGENT_MCP_CALL_WARM", raising=False)
+    bridge = _write_bridge(tmp_path)
+
+    try:
+        monkeypatch.chdir(dir_a)
+        assert cli.main([
+            "call", "--warm", "--warm-scope", "shared", "--warm-ttl", "30",
+            str(bridge), "whoami", '{"tag":"a1"}',
+        ]) == 0
+        out_a1 = json.loads(capsys.readouterr().out)
+        assert cli.main([
+            "call", "--warm", "--warm-scope", "shared", "--warm-ttl", "30",
+            str(bridge), "whoami", '{"tag":"a2"}',
+        ]) == 0
+        out_a2 = json.loads(capsys.readouterr().out)
+        assert out_a1["pid"] == out_a2["pid"]
+
+        # Switch to dir_b with the SAME scope: gets its own warm host and warm reuse.
+        monkeypatch.chdir(dir_b)
+        assert cli.main([
+            "call", "--warm", "--warm-scope", "shared", "--warm-ttl", "30",
+            str(bridge), "whoami", '{"tag":"b1"}',
+        ]) == 0
+        out_b1 = json.loads(capsys.readouterr().out)
+        assert cli.main([
+            "call", "--warm", "--warm-scope", "shared", "--warm-ttl", "30",
+            str(bridge), "whoami", '{"tag":"b2"}',
+        ]) == 0
+        out_b2 = json.loads(capsys.readouterr().out)
+        assert out_b1["pid"] == out_b2["pid"]
+        assert out_b1["pid"] != out_a1["pid"]
+
+        # dir_a's warm host is still alive, yet dir_a can be removed cleanly on Windows
+        # because the detached host keeps its physical CWD in durable MCP home.
+        shutil.rmtree(dir_a)
+        assert not dir_a.exists()
+    finally:
+        monkeypatch.chdir(tmp_path)
+        cli.main(["warm", "stop", "--all", "--json"])
+        capsys.readouterr()

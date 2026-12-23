@@ -220,7 +220,7 @@ def _spawn_warm_host(
     max_lifetime: float,
     owner_pid: int | None,
     home: Path,
-    host_cwd: Path | None = None,
+    host_cwd: str | Path | None = None,
 ) -> None:
     from agent_procutil import spawn_daemon, windowless_python, windowless_python_env
     from agent_procutil.daemon_instances import DaemonInstanceSpec
@@ -240,9 +240,12 @@ def _spawn_warm_host(
         cmd.extend(["--cwd", str(host_cwd)])
     env_overrides = sockio.daemon_env_overrides(home)
     env_overrides.update(windowless_python_env(python))
+    # Keep the detached host's physical process CWD in durable MCP state so
+    # Windows never holds an open directory handle on a caller's worktree;
+    # caller CWD is carried explicitly via --cwd for execution-context checks.
     spawn_daemon(
         cmd,
-        cwd=host_cwd if host_cwd is not None and host_cwd.is_dir() else home,
+        cwd=home,
         log_path=socket_path.parent / "warm.log",
         instance=DaemonInstanceSpec(
             "agent-mcp-warm", socket_path.parent, Path(__file__).resolve(),
@@ -253,21 +256,22 @@ def _spawn_warm_host(
     )
 
 
-def _effective_scope(scope: str, caller_cwd: Path | None) -> tuple[str, Path | None]:
+def _effective_scope(scope: str, caller_cwd: Path | None) -> tuple[str, str]:
     """Bind scoped hosts to caller CWD, plus generation and root when installed.
 
-    Generation-qualified keys let an updated runtime launch its own scoped host
-    independently while any older-generation host finishes in-flight calls and
-    self-evicts naturally.
+    Including CWD in both standalone and installed socket keys ensures callers
+    in different directories sharing a scope each get warm reuse without
+    colliding on execution-context validation.
     """
     from . import incoming
 
-    cwd = (caller_cwd or Path.cwd()).resolve()
+    raw_cwd = str(caller_cwd) if caller_cwd is not None else os.getcwd()
+    resolved_cwd = Path(raw_cwd).resolve()
     if incoming.launch_generation() is None:
-        return scope, cwd
+        return f"{scope}|cwd:{resolved_cwd}", raw_cwd
     layout = incoming.require_selected()
     gen_tag = f"|gen:{layout[0]}|root:{layout[2].resolve()}" if layout is not None else ""
-    return f"{scope}{gen_tag}|cwd:{cwd}", cwd
+    return f"{scope}{gen_tag}|cwd:{resolved_cwd}", raw_cwd
 
 
 def ensure_warm_host(
@@ -389,8 +393,10 @@ def run_warm_host(args: argparse.Namespace) -> int:
     home_dir = sockio.default_home_dir().resolve()
     home_dir.mkdir(parents=True, exist_ok=True)
     os.environ["AGENT_MCP_HOME"] = str(home_dir)
-    target_cwd = Path(args.cwd).resolve() if getattr(args, "cwd", None) else home_dir
-    os.chdir(target_cwd if target_cwd.is_dir() else home_dir)
+    # Keep physical process CWD in durable MCP state so Windows never retains a
+    # directory handle on a caller's worktree; validate caller CWD logically.
+    os.chdir(home_dir)
+    context_cwd = str(args.cwd) if getattr(args, "cwd", None) else None
 
     watch_stop: list[threading.Event] = []
     exit_timers: list[threading.Timer] = []
@@ -439,6 +445,7 @@ def run_warm_host(args: argparse.Namespace) -> int:
         max_lifetime=args.max_lifetime,
         on_ready=_on_ready,
         on_closed=_on_closed,
+        context_cwd=context_cwd,
         version=__version__,
     )
     try:
