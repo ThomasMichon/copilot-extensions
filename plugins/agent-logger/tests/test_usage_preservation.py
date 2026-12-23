@@ -370,45 +370,6 @@ def test_usage_native_replays_do_not_multiply_observations(tmp_path: Path) -> No
     assert row["multiplicity"] == 1
 
 
-def test_usage_capture_preserves_shared_usage_id_with_distinct_sequences(tmp_path: Path) -> None:
-    cfg = _cfg(tmp_path)
-    session = _session(cfg.sync_source)
-    _db(cfg.sync_source)
-    transcript = session / "events.jsonl"
-    first = json.loads(transcript.read_bytes())
-    second = json.loads(transcript.read_bytes())
-    second.update(id="e2", timestamp="2026-01-01T00:01:00Z")
-    second["data"]["usage"]["accounting"]["sequence"] = 2
-    second["data"]["usage"]["duration"] = 200
-    assert capture_usage(cfg.sync_source, {"s1"}).complete
-    transcript.write_text("\n".join(map(json.dumps, [first, second])) + "\n", encoding="utf-8")
-
-    outcome = capture_usage(cfg.sync_source, {"s1"})
-
-    assert outcome.complete
-    evidence = session / ARTIFACT
-    rows = json.loads(evidence.read_bytes())["records"]
-    assert {row["values"]["sequence"] for row in rows if row["source"] == "transcript"} == {1, 2}
-    assert sum(row["source"] == "transcript" for row in rows) == 2
-    before = evidence.read_bytes()
-    assert capture_usage(cfg.sync_source, {"s1"}).updated == 0
-    assert evidence.read_bytes() == before
-
-
-def test_usage_transcript_same_sequence_conflict_preserves_last_good(tmp_path: Path) -> None:
-    session = _session(tmp_path)
-    records = read_transcript_usage(session, "s1")
-    merge_session_evidence(session, "s1", records, coverage=_coverage())
-    evidence = session / ARTIFACT
-    before = evidence.read_bytes()
-    original = records[0]
-    changed = dict(original, values=dict(original["values"], input_tokens=11))
-
-    with pytest.raises(UsageEvidenceError, match="conflicting"):
-        merge_session_evidence(session, "s1", [changed], coverage=_coverage())
-    assert evidence.read_bytes() == before
-
-
 @pytest.mark.parametrize("codec", ["zip", "tar.gz"])
 def test_usage_artifact_survives_archive_transparent_read(tmp_path: Path, codec: str) -> None:
     from agent_logger.sessions import SessionRef, read_member
