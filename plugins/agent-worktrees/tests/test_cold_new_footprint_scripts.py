@@ -1,0 +1,229 @@
+"""Cold new-footprint-only script resolution (no legacy ~/.agent-worktrees or migration record).
+
+Covers hosts bootstrapped directly with ``~/.copilot-extensions/install-footprint``
+set to ``new``, where neither ``~/.agent-worktrees`` nor
+``~/.copilot-extensions/footprint-migration/selected.json`` exists.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+_SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_HOSTS = ["bash", "pwsh"]
+
+
+def _posix(path: Path) -> str:
+    value = path.as_posix()
+    return "/" + value[0].lower() + value[2:] if os.name == "nt" else value
+
+
+def _executable(host: str) -> str:
+    executable = shutil.which(host)
+    if host == "bash" and os.name == "nt":
+        git = shutil.which("git")
+        candidate = Path(git).parent.parent / "bin" / "bash.exe" if git else None
+        executable = str(candidate) if candidate and candidate.is_file() else None
+    if not executable:
+        pytest.skip(f"{host} unavailable")
+    return executable
+
+
+def _path(host: str, text: str) -> Path | None:
+    text = text.strip()
+    if not text:
+        return None
+    if host == "bash" and os.name == "nt" and text.startswith("/"):
+        text = f"{text[1].upper()}:{text[2:]}"
+    return Path(text)
+
+
+def _app(home: Path) -> Path:
+    return home / ".copilot-extensions" / "apps" / "agent-worktrees"
+
+
+def _create_slot(root: Path, version: str) -> Path:
+    slot = root / "versions" / version
+    venv_bin = slot / ".venv" / ("Scripts" if os.name == "nt" else "bin")
+    venv_bin.mkdir(parents=True, exist_ok=True)
+    (slot / ".install-complete.json").write_text(
+        json.dumps({"version": version, "completed_at": "2026-12-22T00:00:00Z", "pid": 1}),
+        encoding="utf-8",
+    )
+    py_name = "python.exe" if os.name == "nt" else "python"
+    python = venv_bin / py_name
+    python.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    python.chmod(0o755)
+    (root / "current-version").write_text(version + "\n", encoding="utf-8")
+    return python
+
+
+def _cold_new_home(tmp_path: Path, *, with_slot: bool = True) -> tuple[Path, Path | None]:
+    home = tmp_path / "cold-new-home"
+    (home / ".copilot-extensions").mkdir(parents=True)
+    (home / ".copilot-extensions" / "install-footprint").write_text("new\n", encoding="ascii")
+    python = _create_slot(_app(home), "2.0.0") if with_slot else None
+    assert not (home / ".agent-worktrees").exists()
+    assert not (home / ".copilot-extensions" / "footprint-migration").exists()
+    return home, python
+
+
+_UNISOLATED = {
+    "AGENT_RT_ROOT", "AGENT_WORKTREES_ROOT", "AGENT_RT_FOLLOW", "AGENT_RT_FENCE_WAIT",
+    "COPILOT_FOOTPRINT_FENCE_OWNER", "COPILOT_EXTENSIONS_BOOT_TRACE",
+    "COPILOT_EXTENSIONS_CONTEXT", "AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT",
+    "AGENT_WORKTREES_NO_SELFPROVISION", "AGENT_WORKTREES_INTERNAL_REQUIRE_RUNTIME",
+    "AGENT_HOME",
+}
+
+
+def _clean_env(home: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k.upper() not in _UNISOLATED}
+    env["USERPROFILE"] = str(home)
+    env["HOME"] = _posix(home)
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _load_script(name: str) -> Any:
+    spec = importlib.util.spec_from_file_location(f"_cold_new_{name}", _SCRIPTS / f"{name}.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize("host", _HOSTS)
+def test_resolve_runtime_selects_app_root_on_cold_new_footprint(
+    host: str, tmp_path: Path,
+) -> None:
+    executable = _executable(host)
+    home, expected = _cold_new_home(tmp_path)
+    assert expected is not None
+
+    def run_resolve(extra: dict[str, str] | None = None) -> Path | None:
+        env = _clean_env(home, extra)
+        if host == "bash":
+            cmd = f"set -eu; . '{_posix(_SCRIPTS / 'resolve-runtime.sh')}'; printf '%s' \"$AW_PY\""
+            argv = [executable, "-c", cmd]
+        else:
+            resolver = str(_SCRIPTS / "resolve-runtime.ps1").replace("'", "''")
+            argv = [
+                executable, "-NoProfile", "-NonInteractive", "-Command",
+                f". '{resolver}'; [Console]::Out.Write($AwPy)",
+            ]
+        res = subprocess.run(
+            argv, capture_output=True, text=True, env=env, timeout=60, creationflags=_NO_WINDOW,
+        )
+        assert res.returncode == 0, res.stderr
+        return _path(host, res.stdout)
+
+    assert run_resolve() == expected
+    assert not (home / ".agent-worktrees").exists()
+    # AGENT_RT_FOLLOW=0 retains opt-out to the default legacy root.
+    assert run_resolve({"AGENT_RT_FOLLOW": "0"}) is None
+    # Malformed selector fails closed (does not resolve the app root).
+    (home / ".copilot-extensions" / "install-footprint").write_text("newer\n", encoding="ascii")
+    assert run_resolve() is None
+
+
+def test_launch_command_sh_honors_cold_new_footprint(tmp_path: Path) -> None:
+    bash = _executable("bash")
+    # Syntax check for both modified POSIX scripts.
+    for script in ("launch-command.sh", "resolve-runtime.sh", "invoke-payload-runtime.sh"):
+        syntax = subprocess.run(
+            [bash, "-n", _posix(_SCRIPTS / script)],
+            capture_output=True, text=True, timeout=30, creationflags=_NO_WINDOW,
+        )
+        assert syntax.returncode == 0, f"{script}: {syntax.stderr}"
+
+    home, _ = _cold_new_home(tmp_path, with_slot=False)
+    app_bin = _app(home) / "bin"
+    app_bin.mkdir(parents=True, exist_ok=True)
+    marker = tmp_path / "called.txt"
+    fake_py = tmp_path / "fake-python.sh"
+    fake_py.write_text(
+        f"#!/usr/bin/env bash\n"
+        f"if [[ \"$*\" == *'get worktree-id'* ]]; then printf 'wt-cold\\n'; exit 0; fi\n"
+        f"if [[ \"$*\" == *'activity-log'* ]]; then printf '%s\\n' \"$*\" >> '{_posix(marker)}'; exit 0; fi\n",
+        encoding="utf-8",
+    )
+    fake_py.chmod(0o755)
+    (app_bin / "resolve-runtime.sh").write_text(
+        f"AW_PY='{_posix(fake_py)}'\n", encoding="utf-8",
+    )
+    res = subprocess.run(
+        [bash, _posix(_SCRIPTS / "launch-command.sh"), "--", "printf", "hello-cold"],
+        capture_output=True, text=True, env=_clean_env(home), timeout=60, creationflags=_NO_WINDOW,
+    )
+    assert res.returncode == 0, res.stderr
+    assert res.stdout == "hello-cold"
+    deadline = time.monotonic() + 5.0
+    while not marker.is_file() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert marker.is_file() and "copilot_invocation_attempted" in marker.read_text(encoding="utf-8")
+    assert not (home / ".agent-worktrees").exists()
+
+
+def test_hook_facts_post_tool_root_honors_cold_new_footprint(tmp_path: Path) -> None:
+    if os.name != "nt":
+        pytest.skip("hook-facts.ps1 native post-tool reader is Windows-only")
+    pwsh = _executable("pwsh")
+    home, _ = _cold_new_home(tmp_path, with_slot=False)
+    facts = str(_SCRIPTS / "hook-facts.ps1").replace("'", "''")
+    res = subprocess.run(
+        [
+            pwsh, "-NoProfile", "-NonInteractive", "-Command",
+            f". '{facts}'; [Console]::Out.Write((Get-PostToolRuntimeRoot))",
+        ],
+        capture_output=True, text=True, env=_clean_env(home), timeout=60, creationflags=_NO_WINDOW,
+    )
+    assert res.returncode == 0, res.stderr
+    assert Path(res.stdout.strip()) == _app(home)
+    assert not (home / ".agent-worktrees").exists()
+
+
+def test_nudge_status_uses_app_and_repos_roots_on_cold_new_footprint(tmp_path: Path) -> None:
+    home, _ = _cold_new_home(tmp_path, with_slot=False)
+    checkout = tmp_path / "src" / "wt-cold-1"
+    checkout.mkdir(parents=True)
+    tracking = home / ".copilot-extensions" / "repos" / "demo" / "worktrees" / "wt-cold-1.yaml"
+    tracking.parent.mkdir(parents=True)
+    tracking.write_text("status: active\nstatus_note_at: '2026-12-22T00:00:00Z'\n", encoding="utf-8")
+
+    nudge = _load_script("nudge_status")
+    assert nudge._find_tracking_yaml(str(checkout), home) == ("wt-cold-1", tracking)
+    nudge.decide({"cwd": str(checkout)}, env={}, home=home)
+    assert (_app(home) / "nudge-state" / "wt-cold-1.json").is_file()
+    assert not (home / ".agent-worktrees").exists()
+
+
+def test_invoke_payload_runtime_refuses_legacy_self_provision_on_cold_new_footprint(
+    tmp_path: Path,
+) -> None:
+    if os.name != "nt":
+        pytest.skip("Windows invoke-payload-runtime.ps1 test")
+    pwsh = _executable("pwsh")
+    home, _ = _cold_new_home(tmp_path, with_slot=False)
+    payload_root = _SCRIPTS.parent
+    env = _clean_env(home, {"AGENT_WORKTREES_PAYLOAD_ROOT": str(payload_root)})
+    res = subprocess.run(
+        [pwsh, "-NoProfile", "-File", str(_SCRIPTS / "invoke-payload-runtime.ps1"), "--version"],
+        capture_output=True, text=True, env=env, timeout=60, creationflags=_NO_WINDOW,
+    )
+    assert res.returncode == 127, (res.stdout, res.stderr)
+    assert "application-footprint runtime is not provisioned" in res.stderr
+    assert not (home / ".agent-worktrees").exists()

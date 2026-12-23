@@ -77,6 +77,7 @@ def _selected_registry_context(home: Path) -> Payload | None:
 
 
 def _selected_runtime_root(home: Path) -> Path | None:
+    # footprint-follow: 1 -- live sessions follow a footprint migration (hook_runtime).
     fn = getattr(_RUNTIME, "selected_runtime_root", None)
     return cast(Path | None, fn(home, load_sibling=_load_sibling)) if callable(fn) else None
 

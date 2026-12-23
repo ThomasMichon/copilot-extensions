@@ -470,6 +470,7 @@ elif [[ -z "${COPILOT_EXTENSIONS_CONTEXT:-}" &&
           fi
       fi
 fi
+_AW_NEW_FOOTPRINT=0
 if [[ ( "$RESOLUTION_STATUS" == ready &&
       "$ACTUAL_MODE" == legacy &&
       "$DESIRED_MODE" == legacy ) ||
@@ -477,6 +478,15 @@ if [[ ( "$RESOLUTION_STATUS" == ready &&
     if [[ -n "${COPILOT_EXTENSIONS_CONTEXT:-}" ]]; then
         printf '[agent-worktrees] requested installation context is not active.\n' >&2
         worktrees_entry_fail 126
+    fi
+    _aw_fp_sel="$HOME/.copilot-extensions/install-footprint"
+    if [[ "${AGENT_RT_FOLLOW:-}" != 0 && -f "$_aw_fp_sel" && ! -L "$_aw_fp_sel" ]]; then
+        if printf 'new' | cmp -s - "$_aw_fp_sel" 2>/dev/null \
+            || printf 'new\n' | cmp -s - "$_aw_fp_sel" 2>/dev/null \
+            || printf 'new\r\n' | cmp -s - "$_aw_fp_sel" 2>/dev/null; then
+            RUNTIME_ROOT="$HOME/.copilot-extensions/apps/agent-worktrees"
+            _AW_NEW_FOOTPRINT=1
+        fi
     fi
 elif [[ ( "$RESOLUTION_STATUS" == ready &&
           "$RESOLUTION_REASON" == namespaced-active ) ||
@@ -585,7 +595,8 @@ assert_plugin_runtime_publication() {
 }
 
 resolve_runtime
-if [[ -z "${AGENT_RT_PY:-}" && -z "${AGENT_WORKTREES_NO_SELFPROVISION:-}" &&
+if [[ -z "${AGENT_RT_PY:-}" && "$_AW_NEW_FOOTPRINT" != 1 &&
+      -z "${AGENT_WORKTREES_NO_SELFPROVISION:-}" &&
       "$_aw_passive_observation" != 1 &&
       "${_aw_update_diagnostic:-0}" != 1 ]]; then
     assert_plugin_runtime_publication
@@ -597,7 +608,8 @@ fi
 # strictly before `provision-start`'s own `mkdir -p`, are captured on a
 # genuine first-ever launch instead of silently dropped (Copilot review
 # follow-up, PR #3310).
-if [[ -z "${AGENT_RT_PY:-}" && -z "${AGENT_WORKTREES_NO_SELFPROVISION:-}" &&
+if [[ -z "${AGENT_RT_PY:-}" && "$_AW_NEW_FOOTPRINT" != 1 &&
+      -z "${AGENT_WORKTREES_NO_SELFPROVISION:-}" &&
       "$_aw_passive_observation" != 1 &&
       "${_aw_update_diagnostic:-0}" != 1 ]]; then
     WILL_PROVISION=1
@@ -628,6 +640,10 @@ fi
 if [[ -n "${AGENT_WORKTREES_NO_SELFPROVISION:-}" ]]; then
     printf '[agent-worktrees] runtime not provisioned (AGENT_WORKTREES_NO_SELFPROVISION set).\n' >&2
     worktrees_entry_fail 1
+fi
+if [[ "$_AW_NEW_FOOTPRINT" == 1 ]]; then
+    printf '%s\n' '[agent-worktrees] application-footprint runtime is not provisioned; run worktree-manager update to install or repair it.' >&2
+    worktrees_entry_fail 127
 fi
 
 printf '[agent-worktrees] runtime not provisioned -- provisioning from the owning payload.\n' >&2

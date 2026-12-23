@@ -96,10 +96,34 @@ def _int_env(env: Mapping[str, str], name: str, default: int) -> int:
         return default
 
 
+def _is_new_footprint(home: Path, env: Mapping[str, str] | None = None) -> bool:
+    """Return True when ``install-footprint`` selects ``new`` (non-reparse, bounded)."""
+    if (env if env is not None else os.environ).get("AGENT_RT_FOLLOW") == "0":
+        return False
+    selector = home / ".copilot-extensions" / "install-footprint"
+    try:
+        info = selector.lstat()
+        reparse_tag: int = int(getattr(info, "st_reparse_tag", 0))
+        file_attrs: int = int(getattr(info, "st_file_attributes", 0))
+        if (
+            not os.path.isfile(selector)
+            or os.path.islink(selector)
+            or reparse_tag
+            or (file_attrs & 0x400)
+            or info.st_size > 64
+        ):
+            return False
+        raw = selector.read_bytes()
+        return raw in (b"new", b"new\n", b"new\r\n")
+    except OSError:
+        return False
+
+
 def _find_tracking_yaml(cwd: str, home: Path) -> tuple[str, Path] | None:
     """Resolve ``(worktree_id, tracking_yaml)`` for the worktree owning *cwd*.
 
-    Tracking records live per-project at ``~/.<project>/worktrees/<id>.yaml``, so
+    Tracking records live per-project at ``~/.copilot-extensions/repos/<project>/worktrees/<id>.yaml``
+    (new application footprint) or ``~/.<project>/worktrees/<id>.yaml`` (legacy), so
     we match an ancestor directory name of *cwd* (the worktree root basename IS
     the id) against such a file across every project root. Returns None when
     *cwd* is not inside a tracked worktree (e.g. an anchor / base-repo checkout)."""
@@ -107,11 +131,21 @@ def _find_tracking_yaml(cwd: str, home: Path) -> tuple[str, Path] | None:
         p = Path(cwd).resolve()
     except Exception:
         return None
+    wt_dirs: list[Path] = []
+    if _is_new_footprint(home):
+        repos_dir = home / ".copilot-extensions" / "repos"
+        if repos_dir.is_dir():
+            wt_dirs.extend(
+                d / "worktrees" for d in repos_dir.iterdir()
+                if d.is_dir() and (d / "worktrees").is_dir()
+            )
     # Only real project roots (a ``~/.<project>/worktrees/`` dir) are candidates
     # -- pre-filter so we never stat-probe unrelated home dotdirs (.cache, .ssh,
     # .config, ...) on every tool call.
-    wt_dirs = [d / "worktrees" for d in home.glob(".*")
-               if (d / "worktrees").is_dir()]
+    wt_dirs.extend(
+        d / "worktrees" for d in home.glob(".*")
+        if (d / "worktrees").is_dir()
+    )
     if not wt_dirs:
         return None
     for cand in (p, *p.parents):
@@ -406,7 +440,12 @@ def decide(
     # AGENT_HOME when set, matching the publisher; session-state stays on home.
     agent_home = str(env.get("AGENT_HOME") or "").strip()
     state_home = Path(agent_home) if agent_home else home
-    followed = _follow(state_home, state_home / ".agent-worktrees")
+    initial_aw = (
+        state_home / ".copilot-extensions" / "apps" / "agent-worktrees"
+        if _is_new_footprint(state_home, env)
+        else state_home / ".agent-worktrees"  # footprint-path: allow legacy-default-root
+    )
+    followed = _follow(state_home, initial_aw)
     if followed is None:
         return None
     aw = followed

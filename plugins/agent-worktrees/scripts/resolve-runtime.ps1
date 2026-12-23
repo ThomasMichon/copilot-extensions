@@ -29,7 +29,8 @@ param([ValidateSet('normal', 'read-only', 'ready')][string]$TraceMode = 'normal'
 $AwPy = $null
 $AwFenced = $null
 $_awDeferredTrace = [System.Collections.Generic.List[string]]::new()
-$_awr = if ($env:AGENT_RT_ROOT) {
+$_awExplicitRoot = [bool]$env:AGENT_RT_ROOT
+$_awr = if ($_awExplicitRoot) {
   $env:AGENT_RT_ROOT
 } else {
   Join-Path $env:USERPROFILE '.agent-worktrees'
@@ -58,7 +59,11 @@ function _Aw-FollowSame([string]$left, [string]$right) {
 
 function _Aw-FollowSelector([string]$path) {
   if (-not [IO.File]::Exists($path)) { return 'legacy' }
-  try { $raw = [IO.File]::ReadAllText($path) } catch { return '' }
+  try {
+    $item = Get-Item -LiteralPath $path -Force -ErrorAction Stop
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 64) { return '' }
+    $raw = [IO.File]::ReadAllText($path)
+  } catch { return '' }
   foreach ($word in @('new', 'legacy')) {
     if ($raw -ceq $word -or $raw -ceq "$word`n" -or $raw -ceq "$word`r`n") { return $word }
   }
@@ -165,6 +170,12 @@ if ($env:AGENT_RT_FOLLOW -ne '0' -and $env:USERPROFILE) {
       } elseif ($_awSelected -ceq 'legacy' -and $_awIsApp) {
         $_awr = $_awLegacyRoot
       }
+    } elseif (-not $_awFollowBlocked -and -not $_awExplicitRoot -and $_awIsLegacy -and $_awSelected -ceq 'new') {
+      $_awr = $_awAppRoot
+    }
+  } elseif (-not $_awExplicitRoot -and $_awIsLegacy) {
+    if ((_Aw-FollowSelector (Join-Path $_awSuite 'install-footprint')) -ceq 'new') {
+      $_awr = $_awAppRoot
     }
   }
 }
