@@ -269,10 +269,9 @@ def push_discovery_via_daemon(payload: dict[str, Any]) -> dict[str, Any] | None:
             and payload["mux_session"] == "wt-" + payload["worktree_id"].replace(".", "_")
         ):
             return {"applied": False, "reason": "no-attributable-connected-demand"}
-        if manifest.layout_bound:
-            live, diagnostic = _selected_manager(root)
-            if diagnostic or live != manifest or _default_root() != root:
-                return {"applied": False, "reason": diagnostic or "selected-manager-binding-changed"}
+        live, diagnostic = _selected_manager(root)
+        if diagnostic or live != manifest or _default_root() != root:
+            return {"applied": False, "reason": diagnostic or "selected-manager-binding-changed"}
         startup = _ensure_selected_manager(manifest, root)
         if not startup["applied"]:
             return startup

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import hashlib
+import json
 import os
 import subprocess
 from collections.abc import Callable
@@ -30,7 +32,7 @@ def _adoption_verifier(tools: Path) -> Callable[[Path, Path], None]:
 
 
 def publish(root: Path, evidence: Path, generation: str, *, reused: bool) -> None:
-    from worktree_manager import self_install
+    from worktree_manager import runtime_recovery, self_install
     from worktree_manager.runtime_identity import running_slot
 
     slot = running_slot()
@@ -38,6 +40,11 @@ def publish(root: Path, evidence: Path, generation: str, *, reused: bool) -> Non
         raise ValueError("Manager publication must run from the verified incoming slot")
     verify_adoption = _adoption_verifier(Path(__file__).resolve().with_name("project-manager-release"))
     verify_adoption(evidence, root)
+    admission = getattr(runtime_recovery, "adoption_publication_verifier", None)
+    before_publish = (
+        admission(evidence, root, slot, verifier=verify_adoption)
+        if admission is not None else lambda: verify_adoption(evidence, root)
+    )
     payload = slot / "payload"
     version = self_install.payload_version(payload)
     if version is None:
@@ -52,14 +59,22 @@ def publish(root: Path, evidence: Path, generation: str, *, reused: bool) -> Non
     result = self_install._complete_candidate(
         SimpleNamespace(slot=slot, reused=reused), payload, root,
         previous=self_install.current_version(root), was_current=not self_install.needs_install(version, root),
-        before_publish=lambda: verify_adoption(evidence, root),
+        before_publish=before_publish,
         after_activate=activate, transactional_activation=True,
     )
     if result.action not in {"installed", "already-current"}:
         raise RuntimeError(result.reason or "Manager did not publish the verified release")
 
 
-def install(root: Path, evidence: Path) -> None:
+def _stage_receipt(root: Path, slot: Path | None, reused: bool = False) -> None:
+    completion = hashlib.sha256((slot / ".install-complete.json").read_bytes()).hexdigest() if slot else None
+    print(json.dumps({
+        "schema": "worktree-manager.project-release-stage", "root": str(root),
+        "slot": str(slot) if slot else None, "completion": completion, "reused": reused,
+    }), flush=True)
+
+
+def install(root: Path, evidence: Path, *, stage_only: bool = False) -> None:
     from worktree_manager import self_install, update_auth
     from worktree_manager.runtime_identity import running_slot
     from worktree_manager.self_install_payload import _copy_payload
@@ -83,6 +98,8 @@ def install(root: Path, evidence: Path) -> None:
         repo, root, environment=environment, _installed_provider=tools / "tools/bootstrap_manager_release.py",
     ) as admitted:
         if admitted is None:
+            if stage_only:
+                _stage_receipt(root, None)
             return
         payload, options = admitted
         verify_adoption(evidence, root)
@@ -99,6 +116,9 @@ def install(root: Path, evidence: Path) -> None:
             if python is None:
                 raise RuntimeError("Verified Manager release has no interpreter")
             verify_adoption(evidence, root)
+            if stage_only:
+                _stage_receipt(root, ready.slot, ready.reused)
+                return
             native = installer.engine._native_retained_path
             command = [
                 native(python), "-I", "-S", "-B", "-X", "utf8",
@@ -136,4 +156,4 @@ if __name__ == "__main__":
     if sys.argv[1:2] == ["--publish"]:
         publish(Path(sys.argv[2]).resolve(strict=True), Path(sys.argv[3]), sys.argv[4], reused=sys.argv[5:] == ["--reused"])
     else:
-        install(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]))
+        install(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]), stage_only=sys.argv[3:] == ["--stage-only"])

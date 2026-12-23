@@ -8,6 +8,7 @@ from pathlib import Path
 import runpy
 import sys
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -123,13 +124,17 @@ def test_legacy_alias_publication_ignores_only_its_matching_generated_card(adopt
                   effective_registrations=[alias.name])
     adoption.path.write_text(json.dumps(record), encoding="utf-8")
     canonical = adoption.registry / "worktree-manager.json"
-    generated = {
+    generated: dict[str, Any] = {
         "provider": "worktree-manager", "schema_version": 1, "provider_root": str(adoption.root),
         "command": command, "minimum_version": "0.1.0-dev21", "resident_picker": {
             "version": 1, "command": [*command, "--resident-picker"],
             "session": {"version": 1, "root": str(adoption.root)},
         },
     }
+    canonical.write_text(json.dumps(generated), encoding="utf-8")
+    recovery.verify_adoption(adoption.path, adoption.root)
+    generated["provider_root"] = str(adoption.root.parent / "stale")
+    generated["resident_picker"]["session"]["root"] = generated["provider_root"]
     canonical.write_text(json.dumps(generated), encoding="utf-8")
     recovery.verify_adoption(adoption.path, adoption.root)
     malformed = dict(generated)

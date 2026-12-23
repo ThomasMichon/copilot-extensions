@@ -41,8 +41,9 @@ def admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Admission:
     return api, home, commands, repo / "worktree-manager"
 
 
+@pytest.mark.parametrize("problem", ["stat-error", "read-error", "indirect"])
 def test_unreadable_historical_declaration_does_not_veto_current_renderer(
-    admission: _Admission, monkeypatch: pytest.MonkeyPatch,
+    admission: _Admission, monkeypatch: pytest.MonkeyPatch, problem: str,
 ) -> None:
     api, home, _, _ = admission
     root = home / "manager"
@@ -51,12 +52,24 @@ def test_unreadable_historical_declaration_does_not_veto_current_renderer(
     declaration = slot / "application.json"
     declaration.write_text("{}", encoding="utf-8")
     read = Path.read_bytes
+    lstat = Path.lstat
+    link = api["_historical_application_renderer"].__globals__["_is_link_or_reparse_point"]
 
     def read_bytes(path: Path) -> bytes:
         if path == declaration:
+            assert problem == "read-error", "unsafe historical declaration must not be read"
             raise PermissionError("test historical declaration denied")
         return read(path)
 
+    def path_stat(path: Path) -> os.stat_result:
+        if path == declaration and problem == "stat-error":
+            raise PermissionError("test historical declaration stat denied")
+        return lstat(path)
+
+    if problem == "indirect":
+        monkeypatch.setitem(api["_historical_application_renderer"].__globals__,
+                            "_is_link_or_reparse_point", lambda path: path == declaration or link(path))
+    monkeypatch.setattr(Path, "lstat", path_stat)
     monkeypatch.setattr(Path, "read_bytes", read_bytes)
     assert api["_application_launcher_bytes"](root, slot) == api["_application_launcher_bytes"](root, None)
 
@@ -332,6 +345,7 @@ def test_matching_card_cannot_authorize_replacement_of_unknown_launcher(
 
 @pytest.mark.parametrize("card_state", [
     "missing", "stale", "unreadable", "indirect", "nonregular", "aliases", "legacy-retry",
+    "missing-declaration", "nonregular-declaration",
 ])
 def test_owned_application_launcher_can_be_repaired_without_current_card(
     admission: _Admission, monkeypatch: pytest.MonkeyPatch, card_state: str,
@@ -344,9 +358,17 @@ def test_owned_application_launcher_can_be_repaired_without_current_card(
     project = "copilot-extensions-worktree-manager"
     if card_state != "legacy-retry":
         project = "uv-application-" + project
-        (slot / "application.json").write_text(json.dumps({
-            "name": "worktree-manager", "module": "worktree_manager.__main__:console_entry",
-        }), encoding="utf-8")
+        if card_state == "missing-declaration":
+            (slot / "uv.lock").touch()
+            (slot / "bin").mkdir()
+            for name in ("setup.sh", "setup.ps1"):
+                (slot / "bin" / name).touch()
+        elif card_state == "nonregular-declaration":
+            (slot / "application.json").mkdir()
+        else:
+            (slot / "application.json").write_text(json.dumps({
+                "name": "worktree-manager", "module": "worktree_manager.__main__:console_entry",
+            }), encoding="utf-8")
     (slot / "pyproject.toml").write_text(f"[project]\nname = {json.dumps(project)}\n", encoding="utf-8")
     trusted = payload.parent / "libs" / "installer-engine" / "runtime_application_binstubs.py"
     installed = slot / trusted.name
@@ -396,8 +418,13 @@ def test_owned_application_launcher_can_be_repaired_without_current_card(
         card.parent.mkdir(parents=True)
         other = card.with_name("alternate.json")
         other.write_text('{"provider":"alternate"}', encoding="utf-8")
-        with pytest.raises(RuntimeError, match="Selected Manager provider is not registered"):
+        assert api["validate_manager_ownership"](root, staged) == {
+            commands / name: body.encode("utf-8") for name, body in launchers.items()
+        }
+        monkeypatch.setenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", "alternate")
+        with pytest.raises(RuntimeError, match="cannot replace a selected alternate"):
             api["validate_manager_ownership"](root, staged)
+        monkeypatch.setenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", "worktree-manager")
         other.unlink()
 
     if card_state == "nonregular":

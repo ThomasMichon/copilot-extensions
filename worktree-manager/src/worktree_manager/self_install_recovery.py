@@ -47,13 +47,13 @@ def _reserve_backup(path: Path, original: Any, publication: ModuleType) -> Path:
     return backup
 
 
-def _check_link(path: Path, original: Any, *, links: int) -> None:
+def _check_link(path: Path, original: Any, *, links: int, exact: bool = True) -> None:
     info = path.lstat()
     # Windows name-based stats synthesize execute bits from extensions.
     if (
         not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
-        or (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink)
-        != (original.device, original.inode, original.size, original.modified, links)
+        or (info.st_dev, info.st_ino, info.st_nlink) != (original.device, original.inode, links)
+        or exact and (info.st_size, info.st_mtime_ns) != (original.size, original.modified)
     ):
         raise ValueError(f"Manager original frontdoor changed before publication: {path}")
 
@@ -84,10 +84,10 @@ def _retire_backup(path: Path, publication: ModuleType) -> None:
     else:
         if info.st_nlink == 2:
             # An interrupted publisher may not yet have replaced the live name.
-            _check_link(path, original, links=2)
-            _check_link(backup, original, links=2)
-        elif publication.state_path(backup, owned=False) != original:
-            raise ValueError(f"Unattributed Manager frontdoor rollback file: {backup}")
+            _check_link(path, original, links=2, exact=False)
+            _check_link(backup, original, links=2, exact=False)
+        else:
+            _check_link(backup, original, links=1, exact=False)
         if publication.state_path(journal, private=True, max_bytes=_ESCROW_LIMIT) != state:
             raise ValueError(f"Manager frontdoor rollback record changed: {journal}")
         backup.unlink()

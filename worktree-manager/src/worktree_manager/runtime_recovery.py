@@ -6,11 +6,12 @@ import argparse
 import hashlib
 import json
 import stat
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 
 def _effective_registrations(
-    registry: Path, advisory: str, *, root: Path, manager_command: object,
+    registry: Path, advisory: str, *, manager_command: object,
 ) -> list[str]:
     result = []
     canonical_manager_card = registry / "worktree-manager.json"
@@ -37,11 +38,12 @@ def _effective_registrations(
                             and document.get("minimum_version") == "0.1.0-dev21"
                             and isinstance(manager_command, list) and len(manager_command) == 1
                             and document.get("command") == manager_command
-                            and isinstance(document.get("provider_root"), str) and Path(document["provider_root"]) == root
+                            and isinstance(document.get("provider_root"), str) and Path(document["provider_root"]).is_absolute()
                             and isinstance(resident, dict) and type(resident.get("version")) is int
                             and resident["version"] == 1 and resident.get("command") == [*manager_command, "--resident-picker"]
                             and isinstance(session, dict) and type(session.get("version")) is int and session["version"] == 1
-                            and isinstance(session.get("root"), str) and Path(session["root"]) == root
+                            and isinstance(session.get("root"), str)
+                            and Path(session["root"]) == Path(document["provider_root"])
                         ):
                             continue
                     elif provider == "worktree-manager" or (
@@ -72,7 +74,7 @@ def verify_adoption(path: Path, root: Path) -> None:
         if advisory not in ("canonical", "application", "legacy-alias"):
             raise RuntimeError("Manager recovery has invalid advisory registration evidence")
         observed_registrations = _effective_registrations(
-            registry, advisory, root=root, manager_command=evidence.get("manager_command"),
+            registry, advisory, manager_command=evidence.get("manager_command"),
         )
         expected_registrations = evidence["effective_registrations"]
     else:
@@ -95,6 +97,27 @@ def verify_adoption(path: Path, root: Path) -> None:
             raise RuntimeError(f"Manager adoption changed before publication: {item}")
 
 
+def adoption_publication_verifier(
+    evidence: Path, root: Path, slot: Path, *, verifier: Callable[[Path, Path], None] = verify_adoption,
+) -> Callable[[], dict[Path, bytes | None]]:
+    from .runtime_identity import is_application_slot
+    from .self_install import _runtime_installer
+
+    _runtime_installer()
+    from update_entry import validate_manager_ownership
+
+    verifier(evidence, root)
+    application = slot if is_application_slot(slot) else None
+    payload = slot / "payload"
+    prior = validate_manager_ownership(root, payload, prepared_application=application)
+
+    def verify() -> dict[Path, bytes | None]:
+        verifier(evidence, root)
+        return validate_manager_ownership(root, payload, expected=prior, prepared_application=application)
+
+    return verify
+
+
 def main(argv: list[str] | None = None) -> int:
     from . import mux_daemon_cutover, self_install
     from .runtime_identity import running_slot
@@ -108,7 +131,7 @@ def main(argv: list[str] | None = None) -> int:
     root = args.root.resolve()
     if slot is None or slot.parent != root / "versions" or not (slot / ".runtime-bootstrap").is_dir():
         raise RuntimeError("Adopted activation must execute from its constructed Manager slot")
-    verify_adoption(args.evidence, root)
+    before_publish = adoption_publication_verifier(args.evidence, root, slot)
 
     def cutover(target: Path) -> None:
         result = mux_daemon_cutover.activate_after_update(root=root, slot=target, version=target.name)
@@ -124,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
     result = self_install._complete_candidate(
         SimpleNamespace(slot=slot, reused=args.reused), payload, root,
         previous=previous, was_current=not self_install.needs_install(version, root),
-        before_publish=lambda: verify_adoption(args.evidence, root),
+        before_publish=before_publish,
         after_activate=cutover, transactional_activation=True,
     )
     print(json.dumps({"status": result.action, "slot": result.slot, "version": result.version}))

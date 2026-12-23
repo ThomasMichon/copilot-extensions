@@ -278,10 +278,10 @@ def _render_application_launchers(root: Path, body: bytes, commands: tuple[str, 
 
 def _historical_application_renderer(root: Path, slot: Path) -> bytes | None:
     declaration = slot / "application.json"
-    _ordinary_within(declaration, root)
     try:
+        _ordinary_within(declaration, root)
         record = json.loads(declaration.read_bytes())
-    except (OSError, ValueError, RecursionError):
+    except (OSError, ValueError, RuntimeError):
         return None
     if (
         not isinstance(record, dict) or record.get("name") != "worktree-manager"
@@ -381,6 +381,8 @@ def validate_manager_ownership(
     application_slot: Path | None = None
     package_bound = False
     application = False
+    from worktree_manager.runtime_identity import is_application_slot
+
     if marker.exists():
         version = marker.read_text(encoding="utf-8").strip()
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", version) or version.endswith("."):
@@ -393,7 +395,7 @@ def validate_manager_ownership(
             _ordinary(metadata)
             project = tomllib.loads(metadata.read_text(encoding="utf-8")).get("project", {})
             name = project.get("name", "")
-            application = (slot / "application.json").is_file()
+            application = is_application_slot(slot) or os.path.lexists(slot / "application.json")
             if not isinstance(name, str) or re.sub(r"[-_.]+", "-", name).lower() != (
                 "uv-application-copilot-extensions-worktree-manager"
                 if application else "copilot-extensions-worktree-manager"
@@ -422,8 +424,11 @@ def validate_manager_ownership(
     primary = "worktree-manager.cmd" if os.name == "nt" else "worktree-manager"
     manager_command = [str(local_bin / primary)]
     absolute_root = root.absolute()
-    if not application and _generated_manager_card_binds(
-        registered_cards.get(canonical_manager_card), absolute_root, manager_command,
+    generated = registered_cards.get(canonical_manager_card)
+    generated_root = generated.get("provider_root") if isinstance(generated, dict) else None
+    if (
+        not application and isinstance(generated_root, str) and Path(generated_root).is_absolute()
+        and _generated_manager_card_binds(generated, Path(generated_root), manager_command)
     ):
         aliases = [
             path for path, document in registered_cards.items()
@@ -465,7 +470,7 @@ def validate_manager_ownership(
         if body is not None and not owns_launcher(name, body) and body not in application_launchers.get(name, ()):
             raise RuntimeError(f"Foreign Manager command preserved: {path}")
         commands[path] = body
-    if selected and not manager_seen and (
+    if selected and not manager_seen and not (application and package_bound and any(commands.values())) and (
         registrations or not (package_bound or any(commands.values()))
     ):
         raise RuntimeError("Selected Manager provider is not registered")

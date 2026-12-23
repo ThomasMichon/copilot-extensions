@@ -52,6 +52,50 @@ def test_regenerated_card_does_not_override_an_earlier_legacy_registration(
     assert chosen.command == tuple(registered["command"]) and chosen.minimum_version_text == "2.0.0"
 
 
+def test_stale_generated_legacy_card_uses_the_layout_or_explicit_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "layout"
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(providers, "_application_layout_selected", lambda: False)
+    monkeypatch.setattr(providers, "_manager_layout_root", lambda: root)
+    monkeypatch.setenv(providers._CONTROL_PLANE_PROVIDERS_DIR_ENV, str(tmp_path))
+    monkeypatch.delenv("WORKTREE_MANAGER_ROOT", raising=False)
+    monkeypatch.delenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", raising=False)
+    card = _card(tmp_path)
+    command = str(providers._application_binstub_path())
+    card["command"] = [command]
+    card["resident_picker"]["command"] = [command, "--resident-picker"]
+    (tmp_path / "worktree-manager.json").write_text(json.dumps(card), encoding="utf-8")
+    for selected in (root, tmp_path / "explicit"):
+        if selected != root:
+            monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(selected))
+        chosen = dict(update_driver_cli._request_context(controller=True, cwd=tmp_path))
+        assert Path(chosen["WORKTREE_MANAGER_ROOT"]) == selected
+        recovery, effective = manager_recovery._registration(tmp_path)
+        assert recovery is not None and Path(recovery.provider_root) == selected and not effective
+
+
+def test_indirect_canonical_card_does_not_advertise_an_alternate_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry = tmp_path / "providers"
+    registry.mkdir()
+    card = registry / "worktree-manager.json"
+    card.write_text(json.dumps({**_card(tmp_path), "provider": "alternate"}), encoding="utf-8")
+    is_symlink = Path.is_symlink
+    read = Path.read_bytes
+    monkeypatch.setattr(Path, "is_symlink", lambda path: path == card or is_symlink(path))
+
+    def unread(path: Path) -> bytes:
+        if path == card:
+            pytest.fail("indirect canonical card must not be read")
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", unread)
+    assert providers._discover_control_plane_provider_manifests(directory=registry) == {}
+
+
 @pytest.mark.parametrize("field", ("root", "command", "resident-root"))
 def test_manager_card_rejects_version_slot_pins(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str,
@@ -331,7 +375,8 @@ def test_manager_card_uses_canonical_frontdoor_for_equivalent_windows_spelling(
 
 
 @pytest.mark.parametrize("stale", (
-    "malformed", "nested", "older-slot", "missing", "unreadable", "indirect", "nonregular", "noncanonical",
+    "malformed", "nested", "older-slot", "missing", "missing-with-alternate",
+    "unreadable", "indirect", "nonregular", "noncanonical",
 ))
 def test_update_adoption_uses_owned_manager_inputs_instead_of_stale_card(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale: str,
@@ -365,7 +410,7 @@ def test_update_adoption_uses_owned_manager_inputs_instead_of_stale_card(
             card = registry / "previous-advertisement.json"
         if stale == "nonregular":
             card.mkdir()
-        elif stale != "missing":
+        elif stale not in ("missing", "missing-with-alternate"):
             card.write_text(json.dumps(old), encoding="utf-8")
         if stale in ("unreadable", "indirect", "nonregular"):
             read = Path.read_bytes
@@ -385,8 +430,12 @@ def test_update_adoption_uses_owned_manager_inputs_instead_of_stale_card(
     monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(root))
     monkeypatch.setenv(providers._CONTROL_PLANE_PROVIDERS_DIR_ENV, str(registry))
     monkeypatch.delenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", raising=False)
-    if stale == "missing":
+    if stale in ("missing", "missing-with-alternate"):
         monkeypatch.setenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", "worktree-manager")
+    if stale == "missing-with-alternate":
+        (registry / "alternate.json").write_text(json.dumps({
+            "schema_version": 1, "provider": "alternate", "command": ["alternate"], "minimum_version": "1.0.0",
+        }), encoding="utf-8")
     if stale == "nested":
         context = dict(update_driver_cli._request_context(controller=True, cwd=home))
         assert Path(context["WORKTREE_MANAGER_ROOT"]) == root.resolve()
@@ -405,11 +454,14 @@ def test_update_adoption_uses_owned_manager_inputs_instead_of_stale_card(
         assert json.loads(evidence.read_bytes())["version"] == 2
     if stale in ("malformed", "nested"):
         card.write_text("{concurrent metadata repair", encoding="utf-8")
-    elif stale not in ("missing", "nonregular"):
+    elif stale not in ("missing", "missing-with-alternate", "nonregular"):
         replacement = _card(home)
         replacement["provider_root"] = str(root)
         card.write_text(json.dumps(replacement), encoding="utf-8")
     selection.verify()
+    if stale == "missing-with-alternate":
+        monkeypatch.setenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", "alternate")
+        assert manager_recovery.adopted_manager() is None
     if stale in ("missing", "noncanonical"):
         canonical = registry / "worktree-manager.json"
         canonical.write_text(json.dumps(_card(home)), encoding="utf-8")

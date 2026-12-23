@@ -201,6 +201,17 @@ def _application_binstub_path() -> Path:
     return home / ".local" / "bin" / (f"{_MANAGER}.cmd" if os.name == "nt" else _MANAGER)
 
 
+def _is_generated_manager_card(manifest: _ControlPlaneProviderManifest) -> bool:
+    root = Path(manifest.provider_root)
+    command = (str(_application_binstub_path()),)
+    return (
+        manifest.provider == _MANAGER and not manifest.layout_bound and root.is_absolute()
+        and manifest.minimum_version_text == _MANAGER_VERSION_FLOOR
+        and manifest.command == command and manifest.resident_picker_command == (*command, "--resident-picker")
+        and Path(manifest.resident_picker_session_root) == root
+    )
+
+
 def _bind_manager_application_card(manifest: _ControlPlaneProviderManifest) -> _ControlPlaneProviderManifest:
     from .app_footprint import strip_extended_prefix
 
@@ -419,11 +430,17 @@ def _discover_control_plane_provider_manifests(
     canonical_manager_card = root / "worktree-manager.json"
     for path in entries:
         try:
+            canonical = path == canonical_manager_card
+            if canonical and (
+                path.is_symlink() or getattr(path.lstat(), "st_file_attributes", 0) & 0x400
+                or path.resolve() != path.absolute()
+            ):
+                continue
             if not path.is_file():
                 continue
+            document = json.loads(path.read_bytes())
             manifest = _parse_control_plane_provider_manifest(
-                json.loads(path.read_bytes()),
-                source_path=str(path),
+                document, source_path=str(path),
             )
         except _LeakedTestTmpPathManifestError as exc:
             output.warn(f"Ignoring a corrupt control-plane provider manifest at {path}: {exc}")
@@ -440,9 +457,18 @@ def _discover_control_plane_provider_manifests(
                 manifest = replace(manifest, binding_unavailable=True, resident_picker_command=())
             if manifest.binding_unavailable:
                 manifest = replace(manifest, layout_bound=True, provider_root=str(_registered_manager_root()))
+        generated = (
+            not manager_app and canonical and isinstance(document, dict)
+            and type(document.get("schema_version")) is int
+            and document.get("minimum_version") == _MANAGER_VERSION_FLOOR
+            and _is_generated_manager_card(manifest)
+        )
+        if generated:
+            manifest = replace(manifest, layout_bound=True, provider_root=str(_registered_manager_root()))
         incumbent = manifests.get(manifest.provider)
         if incumbent is None or manifest.provider == _MANAGER and (
             incumbent.binding_unavailable and not manifest.binding_unavailable
+            or not manager_app and incumbent.layout_bound and not manifest.layout_bound and not manifest.binding_unavailable
             or manager_app and incumbent.binding_unavailable == manifest.binding_unavailable
             and path == canonical_manager_card
         ):

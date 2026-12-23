@@ -11,11 +11,12 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import update_driver
+from agent_procutil import owned_process
 
 from agent_worktrees import config, control_plane_providers, manager_launch_cli, manager_recovery, update_cli
 
@@ -149,6 +150,21 @@ def test_prepare_project_manager_release(
         return subprocess.CompletedProcess(argv, 3 if outcome == "child-refused" else 0, "", "invalid artifact")
 
     monkeypatch.setattr(manager_recovery, "_run", run)
+    if os.name != "nt":
+        def staged(
+            selected: manager_recovery.Adoption, entry: Path, evidence: Path,
+            python: Path, environment: dict[str, str], runtime: object,
+        ) -> None:
+            result = run(
+                [str(python), "-I", "-B", str(entry), str(selected.root), str(evidence)],
+                cwd=Path.cwd(), env=environment, timeout=1800, durable_effects=True,
+            )
+            if result.returncode:
+                raise manager_recovery.RecoveryRefused(
+                    f"Manager release preparation failed (exit {result.returncode}): {result.stderr}",
+                )
+
+        monkeypatch.setattr(manager_recovery, "_stage_and_publish_release", staged)
     if outcome in ("adoption-changed", "child-refused"):
         reason = "adoption/source changed" if outcome == "adoption-changed" else r"exit 3.*invalid artifact"
         with pytest.raises(manager_recovery.RecoveryRefused, match=reason):
@@ -160,6 +176,82 @@ def test_prepare_project_manager_release(
         "current-reader": [], "adoption-changed": ["lease", "release"],
         "prepared": ["lease", "launch", "release"], "child-refused": ["lease", "launch", "release"],
     }[outcome]
+
+
+@pytest.mark.parametrize("outcome", ["published", "prep-timeout", "changed", "unconfirmed"])
+def test_posix_staging_is_cancellable_before_the_retained_publication_stage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str,
+) -> None:
+    root = tmp_path / "manager"
+    slot = root / "versions" / "1.2.3"
+    bootstrap = slot / ".runtime-bootstrap"
+    bootstrap.mkdir(parents=True)
+    launcher = bootstrap / "runtime_launcher.py"
+    launcher.touch()
+    python = slot / "python"
+    python.touch()
+    evidence = tmp_path / "adoption.json"
+    evidence.touch()
+    complete = slot / ".install-complete.json"
+    complete.write_bytes(b"fixture completion")
+    receipt = json.dumps({
+        "schema": "worktree-manager.project-release-stage", "root": str(root), "slot": str(slot),
+        "completion": hashlib.sha256(complete.read_bytes()).hexdigest(), "reused": True,
+    })
+    entry = tmp_path / "project_manager_update.py"
+    adoption = manager_recovery.Adoption(root, (), (), tmp_path / "providers", (), (0, 0, 0, 0))
+    events: list[str] = []
+
+    def stage(argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+        assert argv[-1] == "--stage-only" and "--publish" not in argv
+        assert options["timeout"] == 1800 and callable(options["on_settled"])
+        events.append("stage")
+        if outcome == "prep-timeout":
+            raise subprocess.TimeoutExpired(argv, 1800)
+        if outcome == "changed":
+            complete.write_bytes(b"replaced candidate")
+        return subprocess.CompletedProcess(argv, 0, receipt, "")
+
+    @contextmanager
+    def lease(selected_root: Path, version: str) -> Iterator[None]:
+        assert selected_root == root and version == slot.name
+        events.append("retained")
+        try:
+            yield
+        finally:
+            events.append("released")
+
+    runtime = ModuleType("test_retained_runtime")
+    monkeypatch.setattr(runtime, "retention_lease", lease, raising=False)
+    monkeypatch.setattr(runtime, "is_complete", lambda *_: True, raising=False)
+    monkeypatch.setattr(runtime, "slot_python", lambda *_: python, raising=False)
+
+    def apply(argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+        assert events == ["stage", "retained"] and evidence.is_file() and options["durable_effects"] is True
+        assert argv == [
+            str(python), "-I", "-S", "-B", "-X", "utf8", str(launcher),
+            str(entry), "--publish", str(root), str(evidence), slot.name, "--reused",
+        ]
+        events.append("publish")
+        return subprocess.CompletedProcess(argv, 7 if outcome == "unconfirmed" else 0, "", "")
+
+    monkeypatch.setattr(owned_process, "run_owned", stage)
+    monkeypatch.setattr(manager_recovery, "_run", apply)
+    if outcome == "prep-timeout":
+        with pytest.raises(manager_recovery.RecoveryTimeout, match="before publication"):
+            manager_recovery._stage_and_publish_release(adoption, entry, evidence, python, {}, runtime)
+        assert events == ["stage"]
+    elif outcome == "changed":
+        with pytest.raises(manager_recovery.RecoveryRefused, match="changed before publication"):
+            manager_recovery._stage_and_publish_release(adoption, entry, evidence, python, {}, runtime)
+        assert events == ["stage", "retained", "released"]
+    elif outcome == "unconfirmed":
+        with pytest.raises(manager_recovery.RecoveryPublicationUnconfirmed):
+            manager_recovery._stage_and_publish_release(adoption, entry, evidence, python, {}, runtime)
+        assert events == ["stage", "retained", "publish", "released"]
+    else:
+        manager_recovery._stage_and_publish_release(adoption, entry, evidence, python, {}, runtime)
+        assert events == ["stage", "retained", "publish", "released"]
 
 
 @pytest.mark.parametrize("outcome", [

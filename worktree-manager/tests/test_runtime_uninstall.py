@@ -680,8 +680,9 @@ def test_refused_launcher_retention_precedes_incoming_startup(
     assert capsys.readouterr().out == ""
 
 
+@pytest.mark.parametrize("rewritten", [False, True])
 def test_retry_recovers_a_backup_left_before_replacement(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], rewritten: bool,
 ) -> None:
     root = tmp_path / "manager"
     slot = fixture_slot(root)
@@ -704,6 +705,8 @@ with publication.target_leases(root, [target]):
     ], timeout=15)
     assert abandoned.returncode == 17, abandoned.stdout + abandoned.stderr
     assert stub.lstat().st_nlink == 2
+    if rewritten:
+        stub.write_bytes(b"rewritten incumbent from an older installer")
     result = si._complete_slot(slot, slot / "payload", slot.name, root,
                                previous=slot.name, was_current=True, reused=True)
     assert result.action == "already-current" and stub.lstat().st_nlink == 1
@@ -732,8 +735,15 @@ def test_only_verified_legacy_incumbent_can_transfer_to_the_new_launcher_owner(
     monkeypatch.setattr(publication, "_windows_owned", owner)
     evidence: dict[Path, bytes | None] = {stub: stub.read_bytes() if matched else b"stale verified bytes"}
 
-    def verify() -> dict[Path, bytes | None]:
+    def stale() -> dict[Path, bytes | None]:
         return evidence
+
+    if matched:
+        from worktree_manager.runtime_recovery import adoption_publication_verifier
+
+        verify = adoption_publication_verifier(tmp_path / "evidence.json", root, slot, verifier=lambda *_: None)
+    else:
+        verify = stale
 
     def republish() -> si.SelfInstallResult:
         return si._complete_slot(

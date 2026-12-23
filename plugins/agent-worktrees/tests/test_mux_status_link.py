@@ -205,6 +205,21 @@ def test_status_and_discovery_share_the_legacy_root_conflict_in_one_scan(
     assert calls == [default, registered]
 
 
+def test_cached_legacy_registration_cannot_start_after_it_disappears(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    root, _ = _selected_provider(monkeypatch, tmp_path)
+    monkeypatch.setattr(control_plane_providers, "_application_layout_selected", lambda: False)
+    monkeypatch.setattr(mux_status_link, "_default_root", lambda: root)
+    monkeypatch.setattr(mux_status_link, "_endpoint_available", lambda _root: False)
+    with mux_status_link.manager_mux_scan():
+        assert mux_status_link._mux_selection()[1] is not None
+        (tmp_path / "providers" / "worktree-manager.json").unlink()
+        result = mux_status_link.push_discovery_via_daemon(_connected_payload(tmp_path))
+    assert result is not None and result.get("applied") is False
+    assert "not registered" in result["reason"]
+
+
 @pytest.mark.parametrize("event", ["expiry", "registry-edit", "startup"])
 def test_serving_application_memo_rechecks_changes_and_never_admits_startup(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, event: str,

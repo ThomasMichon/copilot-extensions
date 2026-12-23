@@ -14,10 +14,11 @@ from unittest.mock import Mock, call
 import pytest
 
 
-@pytest.mark.parametrize("outcome", ["published", "cutover-refused", "interrupted"])
+@pytest.mark.parametrize("outcome", ["published", "cutover-refused", "interrupted", "staged"])
 @pytest.mark.parametrize("packaged_verification", [False, True])
 def test_incoming_installer_publishes_verified_release_with_an_unreadable_card(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str, packaged_verification: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    outcome: str, packaged_verification: bool,
 ) -> None:
     cutover_failed = outcome == "cutover-refused"
     scripts = Path(__file__).resolve().parents[1] / "scripts"
@@ -35,6 +36,8 @@ def test_incoming_installer_publishes_verified_release_with_an_unreadable_card(
     root = tmp_path / "manager"
     slot = root / "versions" / "old"
     incoming = root / "versions" / "new"
+    incoming.mkdir(parents=True)
+    (incoming / ".install-complete.json").write_text("fixture completion", encoding="utf-8")
     python = incoming / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     registry = tmp_path / "registry"
     registry.mkdir()
@@ -73,6 +76,20 @@ def test_incoming_installer_publishes_verified_release_with_an_unreadable_card(
     incoming_installer._activate_after_bootstrap_update.return_value = {
         "action": "refused" if cutover_failed else "started",
     }
+    checked_commands = {tmp_path / "verified-manager": b"verified launcher"}
+
+    def admission(path: Path, selected: Path, candidate_slot: Path, **options: object) -> object:
+        assert path == evidence and selected == root and candidate_slot == incoming
+        verifier = options["verifier"]
+        assert callable(verifier)
+
+        def verify() -> dict[Path, bytes]:
+            verifier(path, selected)
+            return checked_commands
+
+        return verify
+
+    incoming_recovery = Mock(adoption_publication_verifier=admission)
     inputs = {"_wheel_inputs": object(), "_local_packages": ("verified",)}
     events: list[str] = []
     waits: list[int] = []
@@ -115,7 +132,7 @@ def test_incoming_installer_publishes_verified_release_with_an_unreadable_card(
         assert payload == incoming / "payload" and selected == root and options["transactional_activation"] is True
         before, activate = options["before_publish"], options["after_activate"]
         assert callable(before) and callable(activate)
-        before()
+        assert before() == checked_commands
         activate(incoming)
         return Mock(action="installed")
 
@@ -133,7 +150,9 @@ def test_incoming_installer_publishes_verified_release_with_an_unreadable_card(
         events.append("incoming-publication")
         error = ""
         with monkeypatch.context() as child:
-            child.setitem(sys.modules, "worktree_manager", Mock(self_install=incoming_owner))
+            child.setitem(sys.modules, "worktree_manager", Mock(
+                self_install=incoming_owner, runtime_recovery=incoming_recovery,
+            ))
             child.setitem(sys.modules, "worktree_manager.runtime_identity", Mock(running_slot=lambda: incoming))
             try:
                 entry["publish"](root, evidence, incoming.name, reused=True)
@@ -160,6 +179,14 @@ def test_incoming_installer_publishes_verified_release_with_an_unreadable_card(
     monkeypatch.setattr(subprocess, "Popen", launch)
     entry = runpy.run_path(str(wrapper))
     install = entry["install"]
+    if outcome == "staged":
+        install(root, evidence, stage_only=True)
+        receipt = json.loads(capsys.readouterr().out)
+        assert receipt["schema"] == "worktree-manager.project-release-stage" and receipt["slot"] == str(incoming)
+        assert receipt["completion"] and receipt["reused"] is True
+        assert events == ["admitted", "candidate-held", "candidate-released", "released"]
+        incoming_installer._activate_after_bootstrap_update.assert_not_called()
+        return
     if cutover_failed:
         with pytest.raises(RuntimeError, match="Incoming Manager did not publish"):
             install(root, evidence)

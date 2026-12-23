@@ -124,6 +124,9 @@ def prepare_project_manager_release(command: tuple[str, ...], project: str) -> N
         _prepare_project_adoption_evidence(
             adoption, evidence, python=python, env=environment, verifier=reader / "runtime_recovery.py",
         )
+        if os.name != "nt":
+            _stage_and_publish_release(adoption, entry, evidence, python, environment, runtime)
+            return
         result = _run(
             [str(python), "-I", "-B", str(entry), str(adoption.root), str(evidence)],
             cwd=Path.cwd(), env=environment, timeout=1800, durable_effects=True,
@@ -131,6 +134,67 @@ def prepare_project_manager_release(command: tuple[str, ...], project: str) -> N
         if result.returncode:
             detail = update_events.bounded((result.stdout or "") + (result.stderr or ""), 1600, tail=True)
             raise RecoveryRefused(f"Manager release preparation failed (exit {result.returncode}): {detail}")
+
+
+def _stage_and_publish_release(
+    adoption: Adoption, entry: Path, evidence: Path, python: Path, environment: dict[str, str],
+    runtime: ModuleType,
+) -> None:
+    from agent_procutil.owned_process import run_owned
+
+    root = adoption.root
+    cwd = Path.cwd()
+    try:
+        result = run_owned(
+            [str(python), "-I", "-B", str(entry), str(root), str(evidence), "--stage-only"],
+            cwd=cwd, env=environment, timeout=1800, on_settled=lambda: None,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise RecoveryTimeout("Manager release preparation timed out before publication") from error
+    if result.returncode:
+        detail = update_events.bounded((result.stdout or "") + (result.stderr or ""), 1600, tail=True)
+        raise RecoveryRefused(f"Manager release preparation failed (exit {result.returncode}): {detail}")
+    try:
+        lines = (result.stdout or "").splitlines()
+        receipt = json.loads(lines[-1]) if lines and len(lines[-1]) <= 65536 else None
+    except ValueError as error:
+        raise RecoveryRefused("Manager release preparation returned invalid evidence") from error
+    if (
+        not isinstance(receipt, dict) or set(receipt) != {"schema", "root", "slot", "completion", "reused"}
+        or receipt["schema"] != "worktree-manager.project-release-stage" or receipt["root"] != str(root)
+        or type(receipt["reused"]) is not bool
+    ):
+        raise RecoveryRefused("Manager release preparation returned invalid evidence")
+    if receipt["slot"] is None and receipt["completion"] is None and not receipt["reused"]:
+        return
+    if not isinstance(receipt["slot"], str) or not isinstance(receipt["completion"], str):
+        raise RecoveryRefused("Manager release preparation returned no attributable slot")
+    slot = Path(receipt["slot"])
+    if slot.parent != root / "versions" or _slot(root, slot.name.encode()) != slot:
+        raise RecoveryRefused("Manager release preparation returned a foreign slot")
+    _ordinary(slot, directory=True)
+    with runtime.retention_lease(root, slot.name):
+        if not runtime.is_complete(root, slot.name) or _digest(slot / ".install-complete.json") != receipt["completion"]:
+            raise RecoveryRefused("Prepared Manager release changed before publication")
+        selected_python = runtime.slot_python(root, slot.name)
+        if selected_python is None:
+            raise RecoveryRefused("Prepared Manager release has no interpreter")
+        _ordinary(selected_python)
+        launcher = slot / ".runtime-bootstrap" / "runtime_launcher.py"
+        _ordinary(launcher)
+        adoption.verify()
+        command = [
+            str(selected_python), "-I", "-S", "-B", "-X", "utf8", str(launcher),
+            str(entry), "--publish", str(root), str(evidence), slot.name,
+        ]
+        if receipt["reused"]:
+            command.append("--reused")
+        published = _run(command, cwd=cwd, env=environment, timeout=1800, durable_effects=True)
+        if published.returncode:
+            detail = update_events.bounded((published.stdout or "") + (published.stderr or ""), 1600, tail=True)
+            raise RecoveryPublicationUnconfirmed(
+                f"Manager release publication could not be confirmed (exit {published.returncode}): {detail}",
+            )
 
 
 def _prepare_project_adoption_evidence(
@@ -470,7 +534,7 @@ def _registration(
                     if (
                         manifest.provider != "worktree-manager" or prior_is_canonical == (path == card)
                         or alias.layout_bound or not canonical_uses_published_schema
-                        or not _is_generated_legacy_card(canonical, Path(alias.provider_root), alias.command)
+                        or not providers._is_generated_manager_card(canonical)
                     ):
                         raise RecoveryRefused(f"Duplicate control-plane registration: {manifest.provider}")
                     advisory.add(card)
@@ -490,11 +554,15 @@ def _registration(
         fallback = layout_manager(card)
         if (
             canonical_uses_published_schema
-            and _is_generated_legacy_card(registered_manager, root, fallback.command)
+            and providers._is_generated_manager_card(registered_manager)
         ):
             manifests["worktree-manager"] = fallback
             advisory.add(card)
-    if not manifests and _read(root / "current-version"):
+    selected = os.environ.get(manager_launch_cli._CONTROL_PLANE_PROVIDER_ENV, "").strip()
+    if (
+        (not manifests or app_layout and selected == "worktree-manager" and selected not in manifests)
+        and _read(root / "current-version")
+    ):
         fallback = layout_manager(card)
         launcher = Path(fallback.command[0])
         if (
@@ -505,7 +573,6 @@ def _registration(
     if cell_uses_layout and (manager := manifests.get("worktree-manager")) is not None:
         manifests["worktree-manager"] = replace(manager, provider_root=str(root))
     effective = tuple(path for path in entries if path not in advisory)
-    selected = os.environ.get(manager_launch_cli._CONTROL_PLANE_PROVIDER_ENV, "").strip()
     if selected:
         if selected not in manifests:
             raise RecoveryRefused("Selected control-plane provider is not registered")
@@ -649,6 +716,11 @@ def _await_durable_publication(
             stdout, stderr = process.communicate(timeout=timeout)
         except (subprocess.TimeoutExpired, KeyboardInterrupt, SystemExit) as interruption:
             # Do not destroy adoption evidence or release custody while the publisher can still write.
+            if isinstance(interruption, subprocess.TimeoutExpired):
+                try:
+                    output.warn("Manager publication deadline passed; the update worker retains custody until settlement")
+                except OSError:
+                    pass
             while True:
                 try:
                     stdout, stderr = process.communicate()
