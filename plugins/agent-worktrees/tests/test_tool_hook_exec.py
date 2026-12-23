@@ -116,6 +116,37 @@ def test_incompatible_interpreter_delegates_before_consuming_stdin(tmp_path: Pat
     assert result.stderr == ""
 
 
+@pytest.mark.parametrize("event", ["preToolUse", "postToolUse"])
+@pytest.mark.parametrize("layout", ["new_venv", "legacy_direct"])
+def test_exec_discovers_installed_worktrees_venv_when_path_has_no_python(
+    tmp_path: Path, event: str, layout: str,
+) -> None:
+    slot = "1.0.0-test"
+    if layout == "new_venv":
+        app_root = tmp_path / ".copilot-extensions" / "apps" / "agent-worktrees"
+        venv_root = app_root / "versions" / slot / ".venv"
+    else:
+        app_root = tmp_path / ".agent-worktrees"
+        venv_root = app_root / "versions" / slot
+    venv_scripts = venv_root / "Scripts"
+    venv_scripts.mkdir(parents=True)
+    (app_root / "current-version").write_text(f"{slot}\n", encoding="utf-8")
+    shutil.copyfile(sys.executable, venv_scripts / "python.exe")
+    exe_dir = Path(sys.executable).parent
+    pyvenv_cfg = exe_dir.parent / "pyvenv.cfg"
+    if pyvenv_cfg.is_file():
+        shutil.copyfile(pyvenv_cfg, venv_root / "pyvenv.cfg")
+    for dll in exe_dir.glob("python*.dll"):
+        shutil.copyfile(dll, venv_scripts / dll.name)
+    marker = f"from-{layout}-fastpath"
+    result, _ = _run(
+        tmp_path, event, python=False,
+        client=f"import sys\nsys.stdout.write({marker!r})\n",
+    )
+    assert result.stdout == marker
+    assert result.stderr == ""
+
+
 def _managed_environment(tmp_path: Path) -> tuple[Path, Path, Path, dict[str, str]]:
     profile, workspace = tmp_path / "profile", tmp_path / "consumer"
     selected = profile / "registry"
