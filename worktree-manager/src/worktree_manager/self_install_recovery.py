@@ -22,6 +22,29 @@ _SELECTORS = ("current-version", "last-known-good")
 _ESCROW_LIMIT = 8192
 
 
+def check_provider_registry_parents(path: Path) -> None:
+    for parent in reversed(path.absolute().parents):
+        try:
+            info = parent.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise OSError(f"Manager provider registry parent is indirect or not a directory: {parent}")
+
+
+def require_manager_card_destination(path: Path) -> None:
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise OSError(f"Manager provider registration is indirect or not a regular file: {path}")
+        document = json.loads(path.read_bytes())
+    except (FileNotFoundError, ValueError, RecursionError):
+        return
+    provider = document.get("provider") if isinstance(document, dict) else None
+    if isinstance(provider, str) and provider.strip() and provider != "worktree-manager":
+        raise ValueError(f"Provider registration belongs to another provider: {path}")
+
+
 def _journal(path: Path) -> Path:
     return path.with_name(f".{path.name}.manager-rollback.json")
 

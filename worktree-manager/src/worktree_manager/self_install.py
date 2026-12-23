@@ -24,7 +24,6 @@ import logging
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import time
@@ -281,29 +280,6 @@ def _control_plane_provider_manifest_is_stale(
         return json.dumps(current, sort_keys=True) != json.dumps(expected, sort_keys=True)
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return True
-
-
-def _check_provider_registry_parents(path: Path) -> None:
-    for parent in reversed(path.absolute().parents):
-        try:
-            info = parent.lstat()
-        except FileNotFoundError:
-            continue
-        if not stat.S_ISDIR(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-            raise OSError(f"Manager provider registry parent is indirect or not a directory: {parent}")
-
-
-def _require_manager_card_destination(path: Path) -> None:
-    try:
-        info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-            raise OSError(f"Manager provider registration is indirect or not a regular file: {path}")
-        document = json.loads(path.read_bytes())
-    except (FileNotFoundError, ValueError, RecursionError):
-        return
-    provider = document.get("provider") if isinstance(document, dict) else None
-    if isinstance(provider, str) and provider.strip() and provider != "worktree-manager":
-        raise ValueError(f"Provider registration belongs to another provider: {path}")
 
 
 def _write_control_plane_provider_manifest(
@@ -710,6 +686,8 @@ def _acquire_install_cutover_lease(root: Path) -> tuple[Any, ModuleType]:
 
 from .self_install_recovery import reap_stranded_cutover_passive as _reap_stranded_cutover_passive  # noqa: F401 -- compatibility test seam
 from .self_install_recovery import FrontdoorTransaction, publish_frontdoor, settle_frontdoors
+from .self_install_recovery import check_provider_registry_parents as _check_provider_registry_parents
+from .self_install_recovery import require_manager_card_destination as _require_manager_card_destination
 
 
 # ── legacy artifact recognition + cleanup ────────────────────────────────
