@@ -21,7 +21,6 @@ MAX_BACKUP_COUNT = 20
 MAX_BYTES_ENV = "COPILOT_EXTENSIONS_DAEMON_LOG_MAX_BYTES"
 BACKUP_COUNT_ENV = "COPILOT_EXTENSIONS_DAEMON_LOG_BACKUPS"
 _LOG_MODE = 0o600
-_LOG_DIR_MODE = 0o700
 _COPY_CHUNK_BYTES = 65536
 _LOCK_RETRY_DEADLINE_S = 2.0
 _PATH_LOCKS_GUARD = threading.Lock()
@@ -366,23 +365,6 @@ def _matching_stream_fds(
     return matched_fds
 
 
-def _open_posix_daemon_log(log_file: str) -> BinaryIO:
-    os.makedirs(os.path.dirname(log_file), mode=_LOG_DIR_MODE, exist_ok=True)
-
-    def opener(path: str, flags: int) -> int:
-        return os.open(path, flags, _LOG_MODE)
-
-    stream = open(log_file, "ab", opener=opener)
-    try:
-        fd = stream.fileno()
-        if os.name == "posix" and os.fstat(fd).st_mode & 0o077:
-            getattr(os, "fchmod")(fd, _LOG_MODE)
-    except BaseException:
-        stream.close()
-        raise
-    return stream
-
-
 def open_append_daemon_log(log_file: str | Path) -> BinaryIO:
     """Open a daemon capture log with OS-level atomic append semantics.
 
@@ -391,12 +373,13 @@ def open_append_daemon_log(log_file: str | Path) -> BinaryIO:
     EOF even across concurrent generations and external in-place truncations,
     avoiding stale-offset NUL padding. New log parents and files grant explicit
     access to TokenUser; existing permissions are not rewritten. On POSIX,
-    a missing parent is created ``0700`` and the log is tightened to ``0600``
-    before the daemon can write to it.
+    delegates to ``agent_procutil._open_daemon_log`` (``O_APPEND`` + ``0600`` tightening).
     """
     path_str = os.fspath(log_file)
     if sys.platform != "win32":
-        return _open_posix_daemon_log(path_str)
+        import agent_procutil as pu
+
+        return pu._open_daemon_log(path_str)
 
     import ctypes
     import msvcrt

@@ -902,10 +902,36 @@ def _breakaway_denied(exc: OSError, kwargs: dict) -> bool:
     )
 
 
-def _open_daemon_log(log_file: str) -> BinaryIO:
-    from .log_rotation import open_append_daemon_log
+_DAEMON_LOG_MODE = 0o600
+_DAEMON_LOG_DIR_MODE = 0o700
 
-    return open_append_daemon_log(log_file)
+
+def _open_daemon_log(log_file: str) -> BinaryIO:
+    """Open the daemon log for binary append, private to its owner on POSIX.
+
+    The log receives the daemon's raw stdout/stderr, which may include
+    credential-bearing errors. On POSIX a new log is created ``0600`` (and a
+    missing parent directory ``0700``); an existing log readable by group or
+    others is tightened to ``0600`` before any child can write to it, failing
+    closed if that is not permitted. Pre-existing parent directories are left
+    alone. Windows has no POSIX modes: the log keeps the ACL it inherits.
+    """
+    os.makedirs(os.path.dirname(log_file), mode=_DAEMON_LOG_DIR_MODE, exist_ok=True)
+
+    def opener(path: str, flags: int) -> int:
+        # O_BINARY keeps the Windows CRT from translating newlines on this fd.
+        return os.open(path, flags | getattr(os, "O_BINARY", 0), _DAEMON_LOG_MODE)
+
+    log_fh = open(log_file, "ab", opener=opener)
+    if os.name == "posix":
+        try:
+            fd = log_fh.fileno()
+            if os.fstat(fd).st_mode & 0o077:
+                os.fchmod(fd, _DAEMON_LOG_MODE)
+        except BaseException:
+            log_fh.close()
+            raise
+    return log_fh
 
 
 def _header_field(value: object) -> str:

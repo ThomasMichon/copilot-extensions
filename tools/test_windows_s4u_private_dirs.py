@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-from typing import Any, BinaryIO, Callable
+from typing import Any
 
 import pytest
 
@@ -29,7 +29,6 @@ for _src in (
 import installer_dependency_config as dep_config
 import versioned_runtime as vrt
 import versioned_runtime_construction as vrt_construction
-import agent_procutil
 from agent_procutil import _daemon_instance_owner as daemon_owner
 from agent_procutil import log_rotation
 from agent_procutil import scratch as procutil_scratch
@@ -243,15 +242,12 @@ def _assert_explicit_token_user_dir(path: Path, user_sid: str) -> None:
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows daemon log ACL readback")
-@pytest.mark.parametrize("open_log", [
-    agent_procutil._open_daemon_log, log_rotation.open_append_daemon_log,
-])
 def test_windows_daemon_log_creation_pins_token_user_and_preserves_existing_acls(
-    tmp_path: Path, open_log: Callable[[str], BinaryIO],
+    tmp_path: Path,
 ) -> None:
     user = daemon_owner._current_sids(os.getpid())[0]
     log = tmp_path / "logs" / "daemon.log"
-    with open_log(str(log)) as stream:
+    with log_rotation.open_append_daemon_log(log) as stream:
         stream.write(b"first\n")
 
     _assert_explicit_token_user_dir(log.parent, user)
@@ -266,7 +262,7 @@ def test_windows_daemon_log_creation_pins_token_user_and_preserves_existing_acls
     existing_log = existing / log.name
     existing_log.write_bytes(b"first\n")
     before = (_read_sddl(existing), _read_sddl(existing_log))
-    with open_log(str(existing_log)) as stream:
+    with log_rotation.open_append_daemon_log(existing_log) as stream:
         stream.write(b"second\n")
     assert (_read_sddl(existing), _read_sddl(existing_log)) == before
     assert existing_log.read_bytes() == b"first\nsecond\n"
