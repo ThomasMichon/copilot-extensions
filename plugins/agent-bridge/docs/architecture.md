@@ -369,12 +369,18 @@ still uses its existing `--fresh` bypass. No new resident refresh API or
 termination authority is introduced.
 
 Multi-source discovery crawls bound in-flight source reads per crawl
-(`MAX_CRAWL_CONCURRENCY = 4`) and apply per-source wall-overrun circuit
-admission (`ReaderAdmission`, separate from the cutover snapshot wire schema).
+(`MAX_CRAWL_CONCURRENCY = 4`). Fleet and local-only crawls share a slot for
+each configured source. The slot spans the source read and its fallbacks,
+not the entire fleet batch, so unrelated slow sources do not delay local
+reads. Queued work holds no fan-out permit while waiting on its source slot
+and rechecks shutdown and publication epoch before starting.
+
+Each source also applies wall-overrun circuit admission (`ReaderAdmission`,
+separate from the cutover snapshot wire schema).
 Only actual native execution timeouts (`worktree_owner_timeout`) count as wall
 overruns; generic errors and cancellation do not. Two consecutive native
 overruns open a 60-second admission cooldown during which the source fails fast
-with `source-circuit-open` before consuming a fan-out slot, preserves its last
+with `source-circuit-open` without launching a native read, preserves its last
 good rows, and does not trigger 10-second `needs_refresh()` retry churn on
 healthy peers. After 60 seconds, one bounded recovery probe is admitted; only a
 non-degraded native read closes the circuit, while a failed or passive-fallback
