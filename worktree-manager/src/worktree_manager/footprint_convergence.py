@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+from itertools import dropwhile
 import json
 import os
 from pathlib import Path
@@ -21,7 +22,7 @@ from plugin_resolve.settings import RepoPluginSettings, local_marketplace_path
 from . import footprint_migration_processes as processes
 from . import main_marketplace
 from . import promoted_footprint as promoted
-from .footprint_migration_state import suite_root
+from .footprint_migration_state import APPLICATIONS, SHARED_ROOTS, suite_root
 from .harness_state import copilot_home
 from .self_install import _runtime_scripts
 
@@ -140,16 +141,23 @@ def _source(root: Path) -> dict[str, Any]:
 
 
 def _registration(
-    files: list[tuple[Path, Path]], market: str | None,
+    files: list[tuple[Path, Path, bool]], market: str | None,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {"state": "not-declared"}
     unknown: list[str] = []
-    for path, base in files:
+    for path, base, user_global in files:
         try:
             data = _read_file(path, promoted.MAX_METADATA_BYTES)
             if data is None:
                 continue
-            document = json.loads(data, object_pairs_hook=promoted._unique_object_pairs)
+            raw: bytes | str = data
+            if user_global:
+                # Copilot allows a leading comment header, not general JSONC.
+                raw = "".join(dropwhile(
+                    lambda line: not line.strip() or line.lstrip().startswith("//"),
+                    data.decode("utf-8-sig").splitlines(keepends=True),
+                ))
+            document = json.loads(raw, object_pairs_hook=promoted._unique_object_pairs)
             if not isinstance(document, dict):
                 raise ValueError("not an object")
             registrations = document.get("extraKnownMarketplaces", {})
@@ -220,34 +228,37 @@ def _launcher_renderer() -> Callable[..., dict[str, str]] | None:
 
 def _expected_frontdoors(
     app: Path, current: dict[str, Any], renderer: Callable[..., dict[str, str]] | None,
-) -> dict[str, bytes]:
-    if renderer is None or current["state"] != "observed":
-        return {}
+) -> tuple[set[str], dict[str, bytes]]:
+    commands: set[str] = {app.name}
+    if current["state"] != "observed":
+        return commands, {}
     declaration = app / "versions" / current["value"] / "application.json"
     try:
         data = _read_file(declaration, promoted.MAX_METADATA_BYTES)
         if data is None:
-            return {}
+            return commands, {}
         record = json.loads(data, object_pairs_hook=promoted._unique_object_pairs)
         if not isinstance(record, dict) or record.get("name") != app.name:
-            return {}
-        commands = record.get("commands")
+            return commands, {}
+        declared = record.get("commands")
         environment = record.get("root_environment")
         default = record.get("default_directory")
         if (
-            not isinstance(commands, list) or not 1 <= len(commands) <= 64
-            or any(not isinstance(cmd, str) or not _APP.fullmatch(cmd) for cmd in commands)
-            or len(set(commands)) != len(commands)
-            or not isinstance(environment, str) or not isinstance(default, str)
+            not isinstance(declared, list) or not 1 <= len(declared) <= 64
+            or any(not isinstance(cmd, str) or not _APP.fullmatch(cmd) for cmd in declared)
+            or len(set(declared)) != len(declared)
         ):
-            return {}
-        return {
+            return commands, {}
+        commands.update(declared)
+        if renderer is None or not isinstance(environment, str) or not isinstance(default, str):
+            return commands, {}
+        return commands, {
             filename: content.encode("utf-8")
-            for command in commands
+            for command in declared
             for filename, content in renderer(command, environment, default, root=app).items()
         }
     except (OSError, ValueError):
-        return {}
+        return commands, {}
 
 
 def _applications(home: Path, root: Path, cache: Path) -> tuple[list[dict[str, Any]], bool]:
@@ -265,17 +276,15 @@ def _applications(home: Path, root: Path, cache: Path) -> tuple[list[dict[str, A
         app = root / "apps" / name
         found, slots_complete = _directories(app / "versions", _SLOT)
         current = _selector(app / "current-version", _SLOT)
-        rendered = _expected_frontdoors(app, current, renderer)
-        aliases = {global_bin / filename for filename in rendered}
-        aliases.update(global_bin / (name + suffix) for suffix in _FRONTDOORS)
-        selected = shutil.which(name)
-        if selected:
-            aliases.add(Path(selected).absolute())
+        commands, rendered = _expected_frontdoors(app, current, renderer)
+        aliases = {global_bin / (command + suffix) for command in commands for suffix in _FRONTDOORS}
+        selected = {command: shutil.which(command) for command in sorted(commands)}
+        aliases.update(Path(path).absolute() for path in selected.values() if path)
         rollback = _selector(app / "last-known-good", _SLOT)
         rows.append({
             "application": name,
             "root": str(app),
-            "path_lookup": selected,
+            "path_lookups": selected,
             "global_frontdoors": [
                 _frontdoor(alias, rendered.get(alias.name), app, cache) for alias in sorted(aliases)
             ],
@@ -301,15 +310,17 @@ def _live_references(
         for root, pattern in patterns
         if processes._under(proc.exe, (pattern,)) or processes._under(proc.cmdline, (pattern,))
     ]
-    slots: dict[str, dict[str, str]] = {
+    slots = {
         row["application"]: {processes._normalize(Path(slot).name): slot for slot in row["slots"]}
         for row in applications
     }
+    discovery_complete = {row["application"]: row["slots_complete"] for row in applications}
+    versions = {row["application"]: Path(row["root"]) / "versions" for row in applications}
     slot_patterns = {
-        row["application"]: re.compile(
-            re.escape(processes._normalize(str(Path(row["root"]) / "versions")))
+        name: re.compile(
+            re.escape(processes._normalize(str(root)))
             + r"/([0-9][A-Za-z0-9._+-]{0,127})(?=$|[/\"'\s;,:=])"
-        ) for row in applications if row["slots"]
+        ) for name, root in versions.items()
     }
     slot_references = []
     for proc in observed:
@@ -319,9 +330,14 @@ def _live_references(
         for name, pattern in slot_patterns.items():
             matches_for_app = set(pattern.findall(image)) | set(pattern.findall(command))
             known = slots[name]
-            for matched in sorted(matches_for_app.intersection(known)):
+            for matched in sorted(matches_for_app):
                 slot_references.append({
-                    "pid": proc.pid, "started": proc.started, "slot": known[matched],
+                    "pid": proc.pid, "started": proc.started,
+                    "slot": known.get(matched, str(versions[name] / matched)),
+                    "directory_state": (
+                        "observed" if matched in known
+                        else "not-observed" if discovery_complete[name] else "unknown"
+                    ),
                 })
     return {
         "state": "observed" if matches or slot_references else "none-observed",
@@ -342,11 +358,12 @@ def plan(
     root = suite_root(home)
     cache = copilot / "installed-plugins" / MARKETPLACE
     source = _source(root)
-    user_files = [(copilot / filename, copilot) for filename in ("settings.json", "settings.local.json")]
-    project_files = [] if checkout is None else [(checkout.joinpath(*rel), checkout) for rel in SETTINGS_RELS]
+    user_files = [(copilot / filename, copilot, True) for filename in ("settings.json", "settings.local.json")]
+    project_files = [] if checkout is None else [(checkout.joinpath(*rel), checkout, False) for rel in SETTINGS_RELS]
     applications, apps_complete = _applications(home, root, cache)
     legacy, legacy_complete = _directories(root, re.compile(r"agent-[a-z0-9][a-z0-9-]{0,55}"))
-    legacy_homes = [home / f".{row['application']}" for row in applications]
+    legacy_names = set(APPLICATIONS).union(row["application"] for row in applications)
+    legacy_homes = sorted({home / ("." + SHARED_ROOTS.get(name, name)) for name in legacy_names})
     try:
         if checkout is not None:
             promoted._ordinary(checkout)

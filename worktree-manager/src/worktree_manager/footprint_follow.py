@@ -660,9 +660,13 @@ def admit_command(args: list[str], prog: str) -> int | None:
 
     Returns ``75`` (after telling the caller why) when still fenced. The
     ``footprint`` verbs (the migration itself and its observers) and
-    version/help never write state, so they are never held.
+    version/help and the explicitly read-only footprint doctor never write
+    state, so they are never held.
     """
     if args and args[0] in ("footprint", "--version", "-V", "--help", "-h"):
+        return None
+    if args[:1] == ["doctor"] and "--footprint-convergence" in args[1:]:
+        # Doctor parses this mode separately and refuses mutation options.
         return None
     try:
         admit(register=True)
