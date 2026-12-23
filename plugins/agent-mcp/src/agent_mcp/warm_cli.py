@@ -218,7 +218,7 @@ def _pid_probe(pid: int) -> tuple[Any, Any]:
     if sys.platform == "win32":  # pragma: no cover - platform-specific
         from .watchdog import _SYNCHRONIZE, _WAIT_TIMEOUT, _kernel32
 
-        k = _kernel32()
+        k: Any = _kernel32()  # type: ignore[no-untyped-call]
         handle = k.OpenProcess(_SYNCHRONIZE, False, pid)
         if not handle:
             return (lambda: False), (lambda: None)

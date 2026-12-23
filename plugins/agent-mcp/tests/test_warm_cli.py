@@ -16,6 +16,7 @@ import pytest
 from agent_mcp import __main__ as cli
 from agent_mcp import warm_cli
 from agent_mcp.config import parse_config
+from agent_mcp.ipc import _HAS_AF_UNIX, _endpoint_path
 from agent_mcp.serve import Server, WarmPool, request_via_socket, serve_socket_if_available
 
 # Minimal stdio MCP server that returns its own PID on `whoami` so tests can
@@ -57,7 +58,7 @@ def _write_bridge(tmp_path: Path, name: str = "pidbridge.yaml") -> Path:
 async def _wait_ready(sock: Path, timeout: float = 3.0) -> None:
     deadline = asyncio.get_event_loop().time() + timeout
     while asyncio.get_event_loop().time() < deadline:
-        if serve_socket_if_available(sock) is not None:
+        if serve_socket_if_available(str(sock)) is not None:
             return
         await asyncio.sleep(0.02)
     raise AssertionError(f"server never bound {sock}")
@@ -66,22 +67,21 @@ async def _wait_ready(sock: Path, timeout: float = 3.0) -> None:
 async def test_ping_does_not_defeat_idle_eviction(tmp_path: Path) -> None:
     """Repeated health pings must not keep an otherwise idle host alive."""
     sock = tmp_path / "serve.sock"
-    server = Server(sock, idle_timeout=0.3, enable_lease=False, publish_control=False)
+    server = Server(sock, idle_timeout=0.6, enable_lease=False, publish_control=False)
     task = asyncio.create_task(server.serve_forever())
     try:
         await _wait_ready(sock)
-        # Send pings partway through the idle window; if ping reset _last_active
-        # each time, the host would stay alive well past 0.45s.
-        for _ in range(2):
-            reply = await request_via_socket(sock, {"op": "ping"}, skip_admission=True)
-            assert reply and reply["ok"] is True
-            await asyncio.sleep(0.08)
-        await asyncio.wait_for(task, timeout=1.5)
+        before = server._last_active
+        await asyncio.sleep(0.05)
+        reply = await request_via_socket(sock, {"op": "ping"}, skip_admission=True)
+        assert reply and reply["ok"] is True
+        assert server._last_active == before
+        await asyncio.wait_for(task, timeout=3.0)
     finally:
         if not task.done():
             server.stop()
             await asyncio.wait_for(task, timeout=2.0)
-    assert serve_socket_if_available(sock) is None
+    assert serve_socket_if_available(str(sock)) is None
 
 
 async def test_max_lifetime_evicts_idle_host(tmp_path: Path) -> None:
@@ -170,7 +170,7 @@ async def test_server_close_bounds_hung_busy_connection(tmp_path: Path) -> None:
     await asyncio.wait_for(task, timeout=2.0)
     with pytest.raises(Exception):
         await asyncio.wait_for(caller, timeout=2.0)
-    assert serve_socket_if_available(sock) is None
+    assert serve_socket_if_available(str(sock)) is None
 
 
 def test_resolve_warm_scope_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -286,10 +286,10 @@ def test_warm_reclaims_stale_handle_and_tools_missing_returns_nonzero(
     sock = warm_cli.warm_socket_path("stale-scope", home)
     sock.parent.mkdir(parents=True, exist_ok=True)
     # Plant a dead loopback endpoint sidecar (Windows) or stale file (POSIX).
-    if warm_cli.ipc._HAS_AF_UNIX:
+    if _HAS_AF_UNIX:
         sock.write_text("stale", encoding="utf-8")
     else:
-        warm_cli.ipc._endpoint_path(sock).write_text(
+        _endpoint_path(sock).write_text(
             json.dumps({"port": 1, "token": "dead"}), encoding="utf-8",
         )
 
