@@ -49,23 +49,37 @@ jobs:
         run: >-
           python tools/run-plugin-tests.py agent-vault
           --test-file tests/test_install_service_failures.py
-          --test-file tests/test_install_transaction_lock.py
           --test-file tests/test_posix_selected_generation.py
-          --test-file tests/test_install_unix_private_directories.py
           --test-file tests/test_selected_service_management.py
           --test-file tests/test_management_cutover_native.py
-          -k 'not macos_ and (not test_install_transaction_lock or not powershell)'
           --allow-explicit-tiers --max-files-per-sub-suite 1
           --timeout 180 --plugin-timeout 240 --test-timeout 30
           --max-memory-mb 1024 --max-processes 64
-          --junit-dir qualification-evidence/vault-generation-management
+          --junit-dir qualification-evidence/vault-generation-management/core
+      - name: Qualify Linux Vault directory privacy and deadlines
+        run: >-
+          python tools/run-plugin-tests.py agent-vault
+          --test-file tests/test_install_unix_private_directories.py -k 'not macos_'
+          --allow-explicit-tiers
+          --timeout 120 --plugin-timeout 180 --test-timeout 30
+          --max-memory-mb 1024 --max-processes 64
+          --junit-dir qualification-evidence/vault-generation-management/privacy
+      - name: Qualify Linux Vault transaction locks
+        run: >-
+          python tools/run-plugin-tests.py agent-vault
+          --test-file tests/test_install_transaction_lock.py -k 'not powershell'
+          --allow-explicit-tiers
+          --timeout 120 --plugin-timeout 180 --test-timeout 30
+          --max-memory-mb 1024 --max-processes 64
+          --junit-dir qualification-evidence/vault-generation-management/transaction-lock
       - name: Require all selected controls without skips
         run: >-
           python -c "from pathlib import Path; import xml.etree.ElementTree as ET;
-          cases=[c for p in Path('qualification-evidence/vault-generation-management').rglob('*.xml')
-          for c in ET.parse(p).iter('testcase')];
-          assert cases, 'no Vault generation-management test cases were discovered';
-          assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'))"
+          root=Path('qualification-evidence/vault-generation-management');
+          cases={suite:[c for p in (root/suite).rglob('*.xml') for c in ET.parse(p).iter('testcase')]
+          for suite in ('core','privacy','transaction-lock')};
+          assert all(cases.values()), 'at least one Vault qualification suite produced no test cases';
+          assert all(c.find(t) is None for group in cases.values() for c in group for t in ('skipped','error','failure'))"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
