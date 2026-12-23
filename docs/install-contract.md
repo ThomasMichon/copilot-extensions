@@ -2771,6 +2771,9 @@ copy, never the whole (possibly-wedged) install. Vault's Unix admission hook
 validates the staging ancestry and creates its invocation directory exclusively
 with mode `0700`; an existing invocation path aborts staging without copying
 or changing it. Other Unix installers retain their existing staging setup.
+Vault's pre-stage and stage-free watchdogs use private channels beneath a
+trusted absolute `TMPDIR`, falling back to the system `/tmp` when the configured
+directory cannot be admitted. This scratch is separate from the Vault state.
 PowerShell copies ordinary files
 through the native .NET file API rather than paying provider overhead per file.
 The complete tree is retained, including hidden entries, empty directories and

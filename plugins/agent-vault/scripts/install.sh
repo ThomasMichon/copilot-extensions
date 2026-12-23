@@ -219,8 +219,47 @@ _vault_interrupt_stage_free_command() {
     exit "$pending"
 }
 
+_vault_deadline_temp_parent() (
+    local path="$1" parent component expected attributes owner mode listing permissions
+    local mac_home_acl='^[[:blank:]]*0:[[:blank:]]+(group:)?everyone[[:blank:]]+deny[[:blank:]]+delete$'
+    local -a components
+    [[ "$path" == /* && "$path" != *$'\n'* ]] || return 1
+    _vault_check_path_root "$path" || return 1
+    cd -P -- "$path" || return 1
+    [[ "$PWD" != / && "$PWD" != *$'\n'* ]] || return 1
+    parent="$PWD"
+    IFS=/ read -r -a components <<< "$parent"
+    cd -P / || return 1
+    # A private channel directory is only safe if its name cannot be replaced.
+    for component in "${components[@]}"; do
+        if [[ -n "$component" ]]; then
+            expected="${PWD%/}/$component"
+            [[ ! -L "./$component" ]] &&
+                cd -P -- "./$component" && [[ "$PWD" == "$expected" ]] || return 1
+        fi
+        attributes="$(stat -c '%u %a' . 2>/dev/null || stat -f '%u %Lp' .)" || return 1
+        read -r owner mode <<< "$attributes"
+        [[ ( "$owner" == "$EUID" || "$owner" == 0 ) && "$mode" =~ ^[0-7]+$ ]] || return 1
+        (( (8#$mode & 8#022) == 0 || (8#$mode & 8#1000) != 0 )) || return 1
+        if [[ "${OSTYPE:-}" == darwin* ]]; then
+            listing="$(LC_ALL=C /bin/ls -lde .)" || return 1
+            read -r permissions _ <<< "$listing"
+            if [[ "$listing" == *$'\n'* || "$permissions" == *[+?] ]]; then
+                [[ "$permissions" == *[+@] && "$listing" == *$'\n'* &&
+                   "${listing#*$'\n'}" =~ $mac_home_acl ]] || return 1
+            fi
+        fi
+    done
+    [[ -w . && -x . ]] || return 1
+    printf '%s\n' "$parent"
+)
+
 _vault_open_stage_free_channels() {
-    channel_dir="$(mktemp -d /tmp/agent-vault-deadline.XXXXXXXX)" || return
+    local parent
+    if [[ -z "${TMPDIR:-}" ]] || ! parent="$(_vault_deadline_temp_parent "$TMPDIR")"; then
+        parent="$(_vault_deadline_temp_parent /tmp)" || return
+    fi
+    channel_dir="$(mktemp -d "$parent/agent-vault-deadline.XXXXXXXX")" || return
     mkfifo -m 600 "$channel_dir/lifetime" "$channel_dir/result" "$channel_dir/grace" &&
         # Temporary read/write opens let us acquire disjoint ends without blocking.
         { exec 22<"$channel_dir/lifetime" 23>"$channel_dir/lifetime" \

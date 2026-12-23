@@ -54,7 +54,7 @@ def packaged_installer(stamp_home: Path) -> Path:
 
 def _invoke(
     home: Path, *args: str, packaged: Path | None = None, action: str | None = None,
-    colliding_stage: bool = False, deadline_variable: str | None = None,
+    colliding_stage: bool = False, deadline_variable: str | None = None, tmpdir: Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     bash = shutil.which("bash")
     if bash is None:
@@ -71,6 +71,8 @@ def _invoke(
         env["UV_PYTHON_INSTALL_DIR"] = os.environ["UV_PYTHON_INSTALL_DIR"]
     if deadline_variable is not None:
         env[deadline_variable] = "1"
+    if tmpdir is not None:
+        env["TMPDIR"] = str(tmpdir)
     if packaged is not None and action is None:
         env["COPILOT_PLUGIN_INSTALL_SMOKE"] = "1"
         env["COPILOT_PLUGIN_INSTALL_SMOKE_SLEEP"] = "0"
@@ -368,6 +370,39 @@ def test_stage_free_marketplace_command_bounds_the_uninstall_python_probe(
     assert result.returncode == 124, result.stdout + result.stderr
     assert (stamp_home / "python-probe").read_text(encoding="utf-8") == "started"
     assert not list(root.iterdir())
+
+
+@pytest.mark.parametrize("trusted", [True, False])
+def test_stage_free_marketplace_command_uses_trusted_temp_parent(
+    stamp_home: Path, packaged_installer: Path, trusted: bool,
+) -> None:
+    parent = stamp_home / "scratch parent"
+    parent.mkdir(mode=0o700)
+    if not trusted:
+        parent.chmod(0o777)
+    tmpdir = parent / "configured temp"
+    tmpdir.mkdir(mode=0o700)
+    expected = tmpdir if trusted else Path("/tmp").resolve()
+    tools = stamp_home / "test-bin"
+    tools.mkdir(mode=0o700)
+    real_mktemp = shutil.which("mktemp")
+    assert real_mktemp is not None
+    mktemp = tools / "mktemp"
+    mktemp.write_text(
+        "#!/bin/sh\n"
+        f'case "$2" in {shlex.quote(str(expected))}/agent-vault-deadline.*) ;; *) exit 92 ;; esac\n'
+        'printf "used\\n" > "$HOME/temp-accepted"\n'
+        f'exec {shlex.quote(real_mktemp)} "$@"\n',
+        encoding="utf-8",
+    )
+    mktemp.chmod(0o700)
+
+    result = _invoke(stamp_home, packaged=packaged_installer, action="status", tmpdir=tmpdir)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "No deploy manifest" in result.stdout
+    assert (stamp_home / "temp-accepted").read_text(encoding="utf-8") == "used\n"
+    assert not list(tmpdir.iterdir())
+    assert not (stamp_home / ".agent-vault").exists()
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux uses Python for pre-stage ACL admission")
