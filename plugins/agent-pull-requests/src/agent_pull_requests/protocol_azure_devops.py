@@ -309,8 +309,9 @@ class AzureDevOpsProtocolDriver:
             lineage = _fetch_ado_pr_lineage(self, repo, number, config=config, token=tok, pr=pr)
             iteration_id = lineage.get("iteration_id")
             merge_base_sha = str(lineage.get("common_commit") or "")
-            if not target_sha:
-                target_sha = str(lineage.get("target_sha") or "")
+            lineage_target = str(lineage.get("target_sha") or "")
+            if lineage_target:
+                target_sha = lineage_target
         except ProtocolError as exc:
             if exc.http_status != 404:
                 raise

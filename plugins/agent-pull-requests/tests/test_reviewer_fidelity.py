@@ -599,3 +599,67 @@ def test_review_round1_fixes_github_reviewer_pagination_team_key_and_truncation_
     assert len(cap.out.strip().splitlines()) == 2
     assert "warning: discussion list" in cap.err
 
+
+def test_review_round2_fixes_ado_lineage_target_precedence_and_gh_missing_cursor_truncation() -> None:
+    """Regression coverage for Copilot Round 2 review findings on PR #17150."""
+    pr_target = "1" * 40
+    iter_target = "2" * 40
+    src_sha = "3" * 40
+    mb_sha = "4" * 40
+
+    def _ado_h(_m: str, path: str, _h: dict[str, str], _raw: bytes) -> tuple[int, dict[str, str], bytes]:
+        if "/iterations?" in path:
+            return _json_resp(200, {"value": [{
+                "id": 5,
+                "sourceRefCommit": {"commitId": src_sha},
+                "targetRefCommit": {"commitId": iter_target},
+                "commonRefCommit": {"commitId": mb_sha},
+            }]})
+        if "/pullRequests/12?" in path:
+            return _json_resp(200, {
+                "pullRequestId": 12, "title": "T", "status": "active",
+                "lastMergeSourceCommit": {"commitId": src_sha},
+                "lastMergeTargetCommit": {"commitId": pr_target},
+                "repository": {"name": "App", "project": {"name": "Proj"}},
+            })
+        return _json_resp(404, {})
+
+    ado_srv = _LoopbackServer(_ado_h)
+    try:
+        cfg = ResolvedRepoConfig(
+            repo="Proj/App", protocol="azure-devops", perspective="reviewer",
+            api_base=ado_srv.base_url, source="master",
+        )
+        st = AzureDevOpsProtocolDriver().get_status(
+            "Proj/App", 12, config=cfg, token=ResolvedToken(value="t", auth_kind="bearer"),
+        )
+        assert st["iteration_id"] == 5
+        assert st["target_sha"] == iter_target
+        assert st["merge_base_sha"] == mb_sha
+    finally:
+        ado_srv.close()
+
+    def _gh_h(_m: str, _p: str, _h: dict[str, str], _raw: bytes) -> tuple[int, dict[str, str], bytes]:
+        return _json_resp(200, {"data": {"repository": {"pullRequest": {
+            "id": "PR_1", "number": 1, "title": "T", "body": "", "url": "https://github.com/o/r/pull/1",
+            "state": "OPEN", "isDraft": False, "isCrossRepository": False, "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN", "reviewDecision": "",
+            "headRefName": "f", "baseRefName": "m", "headRefOid": src_sha, "baseRefOid": iter_target,
+            "updatedAt": "2026-12-22T00:00:00Z", "author": {"login": "dev"}, "labels": {"nodes": []},
+            "reviewRequests": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []},
+            "latestReviews": {"pageInfo": {"hasNextPage": True, "endCursor": None}, "nodes": []},
+        }}}})
+
+    gh_srv = _LoopbackServer(_gh_h)
+    try:
+        gcfg = ResolvedRepoConfig(
+            repo="o/r", protocol="github", perspective="reviewer", api_base=f"{gh_srv.base_url}/api/v3",
+        )
+        gst = GitHubProtocolDriver().get_status(
+            "o/r", 1, config=gcfg, token=ResolvedToken(value="t", auth_kind="bearer"),
+        )
+        assert gst["reviewers_truncated"] is True
+    finally:
+        gh_srv.close()
+
+

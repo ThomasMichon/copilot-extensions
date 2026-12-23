@@ -209,8 +209,10 @@ def _paginate_gh_pr_connection(
         conn = pr.get(field) or {}
         collected.extend(decoder(conn.get("nodes") or []))
         page_info = conn.get("pageInfo") or {}
-        if not page_info.get("hasNextPage") or not page_info.get("endCursor"):
+        if not page_info.get("hasNextPage"):
             return collected, False
+        if not page_info.get("endCursor"):
+            return collected, True
         cursor = str(page_info["endCursor"])
     return collected, True
 
@@ -253,22 +255,28 @@ def fetch_github_threads(
             if isinstance(ic_conn, dict):
                 issue_comments.extend(_decode_gh_issue_comments(ic_conn.get("nodes") or []))
                 ic_pi = ic_conn.get("pageInfo") or {}
-                if ic_pi.get("hasNextPage") and ic_pi.get("endCursor"):
-                    extra_ic, issue_comments_truncated = _paginate_gh_pr_connection(
-                        driver, PR_ISSUE_COMMENTS_QUERY, "comments", _decode_gh_issue_comments,
-                        owner, name, number, str(ic_pi["endCursor"]), config=config, token=tok,
-                    )
-                    issue_comments.extend(extra_ic)
+                if ic_pi.get("hasNextPage"):
+                    if ic_pi.get("endCursor"):
+                        extra_ic, issue_comments_truncated = _paginate_gh_pr_connection(
+                            driver, PR_ISSUE_COMMENTS_QUERY, "comments", _decode_gh_issue_comments,
+                            owner, name, number, str(ic_pi["endCursor"]), config=config, token=tok,
+                        )
+                        issue_comments.extend(extra_ic)
+                    else:
+                        issue_comments_truncated = True
             rv_conn = pr.get("reviews") or {}
             if isinstance(rv_conn, dict):
                 reviews.extend(_decode_gh_reviews(rv_conn.get("nodes") or []))
                 rv_pi = rv_conn.get("pageInfo") or {}
-                if rv_pi.get("hasNextPage") and rv_pi.get("endCursor"):
-                    extra_rv, reviews_truncated = _paginate_gh_pr_connection(
-                        driver, PR_REVIEWS_QUERY, "reviews", _decode_gh_reviews,
-                        owner, name, number, str(rv_pi["endCursor"]), config=config, token=tok,
-                    )
-                    reviews.extend(extra_rv)
+                if rv_pi.get("hasNextPage"):
+                    if rv_pi.get("endCursor"):
+                        extra_rv, reviews_truncated = _paginate_gh_pr_connection(
+                            driver, PR_REVIEWS_QUERY, "reviews", _decode_gh_reviews,
+                            owner, name, number, str(rv_pi["endCursor"]), config=config, token=tok,
+                        )
+                        reviews.extend(extra_rv)
+                    else:
+                        reviews_truncated = True
 
         rt = pr.get("reviewThreads") or {}
         for node in rt.get("nodes") or []:
@@ -303,9 +311,9 @@ def fetch_github_threads(
                 "comments_truncated": comments_truncated,
             })
         page_info = rt.get("pageInfo") or {}
-        if not page_info.get("hasNextPage") or not page_info.get("endCursor"):
+        if not page_info.get("hasNextPage"):
             break
-        if page == 19:
+        if not page_info.get("endCursor") or page == 19:
             threads_truncated = True
             break
         cursor = str(page_info["endCursor"])
@@ -409,25 +417,31 @@ def fetch_github_reviewers(
     rev_nodes: list[Any] = list(rev_conn.get("nodes") or []) if isinstance(rev_conn, dict) else []
     if isinstance(rev_conn, dict):
         rev_pi = rev_conn.get("pageInfo") or {}
-        if rev_pi.get("hasNextPage") and rev_pi.get("endCursor"):
-            extra_revs, rev_trunc = _paginate_gh_pr_connection(
-                driver, PR_LATEST_REVIEWS_QUERY, "latestReviews", lambda ns: list(ns),
-                owner, name, number, str(rev_pi["endCursor"]), config=config, token=token,
-            )
-            rev_nodes.extend(extra_revs)
-            truncated = truncated or rev_trunc
+        if rev_pi.get("hasNextPage"):
+            if rev_pi.get("endCursor"):
+                extra_revs, rev_trunc = _paginate_gh_pr_connection(
+                    driver, PR_LATEST_REVIEWS_QUERY, "latestReviews", lambda ns: list(ns),
+                    owner, name, number, str(rev_pi["endCursor"]), config=config, token=token,
+                )
+                rev_nodes.extend(extra_revs)
+                truncated = truncated or rev_trunc
+            else:
+                truncated = True
 
     req_conn = pr.get("reviewRequests")
     req_nodes: list[Any] = list(req_conn.get("nodes") or []) if isinstance(req_conn, dict) else []
     if isinstance(req_conn, dict):
         req_pi = req_conn.get("pageInfo") or {}
-        if req_pi.get("hasNextPage") and req_pi.get("endCursor"):
-            extra_reqs, req_trunc = _paginate_gh_pr_connection(
-                driver, PR_REVIEW_REQUESTS_QUERY, "reviewRequests", lambda ns: list(ns),
-                owner, name, number, str(req_pi["endCursor"]), config=config, token=token,
-            )
-            req_nodes.extend(extra_reqs)
-            truncated = truncated or req_trunc
+        if req_pi.get("hasNextPage"):
+            if req_pi.get("endCursor"):
+                extra_reqs, req_trunc = _paginate_gh_pr_connection(
+                    driver, PR_REVIEW_REQUESTS_QUERY, "reviewRequests", lambda ns: list(ns),
+                    owner, name, number, str(req_pi["endCursor"]), config=config, token=token,
+                )
+                req_nodes.extend(extra_reqs)
+                truncated = truncated or req_trunc
+            else:
+                truncated = True
 
     merged_pr = {
         "latestReviews": {"nodes": rev_nodes} if isinstance(rev_conn, dict) else pr.get("reviews"),
