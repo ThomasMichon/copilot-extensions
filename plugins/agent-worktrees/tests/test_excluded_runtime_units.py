@@ -37,7 +37,7 @@ class Registration:
         self.properties = {
             "LoadState": "loaded", "ActiveState": "activating", "SubState": "auto-restart",
             "UnitFileState": "enabled", "FragmentPath": self.path.as_posix(), "DropInPaths": "",
-            "MainPID": "0", "Result": "exit-code", "ExecMainStatus": "203",
+            "NeedDaemonReload": "no", "MainPID": "0", "Result": "exit-code", "ExecMainStatus": "203",
         }
         self.after_disable: Callable[[], None] | None = None
         self.disable_rc = 0
@@ -367,6 +367,7 @@ def test_preserve_existing_executables(tmp_path: Path, target: str) -> None:
 
 @pytest.mark.parametrize(("key", "value", "reason"), [
     ("DropInPaths", "/state/custom.conf", "drop-in-overrides-present"),
+    ("NeedDaemonReload", "yes", "pending-daemon-reload"),
     ("FragmentPath", "/other/owner.service", "effective-unit-mismatch"),
     ("WorkingDirectory", "/other/runtime", "effective-unit-mismatch"),
     ("ExecStart", "{ path=/bin/sh ; argv[]=/bin/sh bin/codespaces-owner.sh ; ignore_errors=no ; }",
@@ -377,6 +378,15 @@ def test_refuse_ambiguous_manager_settings(tmp_path: Path, key: str, value: str,
     reg = Registration(tmp_path)
     reg.properties[key] = value
     _assert_preserved(reg, "refused-ambiguous", reason)
+
+
+@pytest.mark.parametrize("dropin_dir", [f"{_UNIT}.d", "service.d"])
+def test_refuse_on_disk_dropin_directory_even_before_reload(tmp_path: Path, dropin_dir: str) -> None:
+    reg = Registration(tmp_path)
+    override = reg.path.parent / dropin_dir / "override.conf"
+    override.parent.mkdir(parents=True)
+    override.write_text("[Service]\nExecStart=\nExecStart=/usr/bin/custom\n", encoding="utf-8")
+    _assert_preserved(reg, "refused-ambiguous", "drop-in-overrides-present")
 
 
 @pytest.mark.parametrize("indirect", ["unit", "unit-directory", "runtime-root"])

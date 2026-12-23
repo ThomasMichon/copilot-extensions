@@ -31,7 +31,8 @@ _UNITS = {
 }
 _PROPERTIES = (
     "LoadState", "ActiveState", "SubState", "UnitFileState", "FragmentPath",
-    "DropInPaths", "ExecStart", "WorkingDirectory", "MainPID", "Result", "ExecMainStatus",
+    "DropInPaths", "NeedDaemonReload", "ExecStart", "WorkingDirectory", "MainPID",
+    "Result", "ExecMainStatus",
 )
 _ENABLED = {"enabled", "enabled-runtime"}
 _PYTHON = {"python", "python3"}
@@ -326,8 +327,12 @@ def _owned_target(plugin: str, unit: str, argv: list[str], root: Path) -> tuple[
 
 
 def _check_manager(values: dict[str, str], path: Path, root: Path, argv: list[str]) -> None:
-    if values["DropInPaths"]:
-        raise _Ambiguous("drop-in-overrides-present", "The user manager reports drop-in overrides.")
+    if values["DropInPaths"] or any(
+        _lstat(path.parent / name) is not None for name in (f"{path.name}.d", "service.d")
+    ):
+        raise _Ambiguous("drop-in-overrides-present", "The user manager or unit directory has drop-in overrides.")
+    if values["NeedDaemonReload"] != "no":
+        raise _Ambiguous("pending-daemon-reload", "The unit has pending on-disk changes awaiting daemon-reload.")
     fields = ("FragmentPath", "ExecStart", "WorkingDirectory")
     if values["LoadState"] == "not-found":
         if values["ActiveState"] == "inactive" and not any(values[key] for key in fields):
