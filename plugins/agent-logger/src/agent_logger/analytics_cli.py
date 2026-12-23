@@ -12,7 +12,13 @@ from agent_logger.analytics import analyze_session
 from agent_logger.analytics_daily import compile_daily_analytics
 from agent_logger.analytics_pricing import RateCard, load_rate_card
 from agent_logger.analytics_report import build_report, render_markdown_report
+from agent_logger.analytics_runner import run_configured_analytics
+from agent_logger.analytics_schedule import (
+    analytics_task_name_for_root,
+    reconcile_analytics_scheduled_task,
+)
 from agent_logger.config import load_config
+from agent_logger.scheduling import analytics_scheduled_task
 from agent_logger.segmenter.collate import resolve_session_dir
 
 
@@ -108,8 +114,61 @@ def _cmd_analytics_report(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_analytics_run(args: argparse.Namespace) -> int:
+    try:
+        cfg = load_config(include_repo=False)
+        result = run_configured_analytics(
+            cfg,
+            force_host=bool(args.force_host),
+            skip_trigger=bool(args.skip_trigger),
+        )
+    except (OSError, ValueError) as exc:
+        print(f"agent-logger analytics run: {exc}", file=sys.stderr)
+        return 2
+
+    print(json.dumps(result, indent=2, sort_keys=True, ensure_ascii=True))
+    return 0 if result.get("status") in {"ok", "skipped_wrong_host", "skipped_busy"} else 1
+
+
+def _cmd_analytics_schedule(args: argparse.Namespace) -> int:
+    try:
+        cfg = load_config(include_repo=False)
+        policy = analytics_scheduled_task(cfg.home)
+        sched = cfg.analytics_schedule
+        task_name = analytics_task_name_for_root(cfg.home)
+        if args.reconcile:
+            if sys.platform != "win32":
+                print(
+                    "agent-logger analytics schedule --reconcile is only supported on Windows",
+                    file=sys.stderr,
+                )
+                return 2
+            outcome = reconcile_analytics_scheduled_task(cfg.home)
+        else:
+            outcome = "status-only"
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(f"agent-logger analytics schedule: {exc}", file=sys.stderr)
+        return 2
+
+    print(
+        json.dumps(
+            {
+                "home": str(cfg.home),
+                "task_name": task_name,
+                "policy": policy,
+                "schedule": sched,
+                "outcome": outcome,
+            },
+            indent=2,
+            sort_keys=True,
+            ensure_ascii=True,
+        )
+    )
+    return 0
+
+
 def register_analytics(subparsers: argparse._SubParsersAction[Any]) -> None:
-    """Register ``agent-logger analytics {session,daily,report}``."""
+    """Register ``agent-logger analytics {session,daily,report,run,schedule}``."""
     p_analytics = subparsers.add_parser(
         "analytics",
         help="programmatic per-session and daily fleet token/cost/guidance analytics",
@@ -196,3 +255,32 @@ def register_analytics(subparsers: argparse._SubParsersAction[Any]) -> None:
         help="exclude sessions with fewer than N assistant turns (default 0)",
     )
     p_rep.set_defaults(func=_cmd_analytics_report)
+
+    p_run = a_sub.add_parser(
+        "run",
+        help="run configured single-writer JSON compile, latest.json, and post-compile trigger",
+    )
+    p_run.add_argument(
+        "--force-host",
+        action="store_true",
+        help="run even when current machine does not match analytics.writer_host",
+    )
+    p_run.add_argument(
+        "--skip-trigger",
+        action="store_true",
+        help="compile JSON datasets and latest.json without invoking analytics.on_complete",
+    )
+    p_run.add_argument("--json", action="store_true", help="output JSON summary (default)")
+    p_run.set_defaults(func=_cmd_analytics_run)
+
+    p_sched = a_sub.add_parser(
+        "schedule",
+        help="inspect or reconcile the headless Windows Scheduled Task for analytics run",
+    )
+    p_sched.add_argument(
+        "--reconcile",
+        action="store_true",
+        help="reconcile the Windows Scheduled Task per installation-local config",
+    )
+    p_sched.add_argument("--json", action="store_true", help="output JSON summary (default)")
+    p_sched.set_defaults(func=_cmd_analytics_schedule)

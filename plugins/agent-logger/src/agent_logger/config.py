@@ -29,6 +29,7 @@ except ImportError:  # pragma: no cover - pyyaml is a hard dependency
     yaml = None  # type: ignore[assignment]
 
 from .repo_trust import has_symlink_ancestor, path_traverses_symlink, repo_config_is_trusted
+from .config_analytics import ANALYTICS_DEFAULTS, AnalyticsConfig
 from .config_process_logs import ProcessLogArchiveConfig
 from .config_sync_protection import SYNC_PROTECTION_DEFAULTS, SyncProtectionConfig
 from .config_sync_policy import SyncPolicyConfig
@@ -185,6 +186,8 @@ DEFAULTS: dict[str, Any] = {
         # Index db path; None -> <home>/review-catalog.db.
         "db_path": None,
     },
+    # Scheduled JSON-only fleet analytics compilation + optional post-compile trigger.
+    "analytics": ANALYTICS_DEFAULTS,
 }
 
 REPO_CONFIG_FILENAMES: tuple[str, ...] = (
@@ -649,7 +652,9 @@ def _load_repo_config(path: Path) -> dict[str, Any]:
     return result
 
 
-class Config(ProcessLogArchiveConfig, SyncProtectionConfig, SyncPolicyConfig):
+class Config(
+    ProcessLogArchiveConfig, SyncProtectionConfig, SyncPolicyConfig, AnalyticsConfig
+):
     """Resolved agent-logger configuration."""
 
     def __init__(
