@@ -1,0 +1,9 @@
+{
+  "comment": "Distinguish explicit operator holds from status/precautions, read requests by working outcome, stop gratuitous peer narrowing, and require ad-hoc rescue stand-down.",
+  "changes": [
+    {
+      "plugin": "agent-conduct-guidance",
+      "type": "patch"
+    }
+  ]
+}

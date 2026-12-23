@@ -54,9 +54,15 @@ def test_skill_and_record_are_discoverable_without_a_runtime() -> None:
 
 @pytest.mark.parametrize("clause", [
     "operator-established charter",
+    "full ordinary arc to the stated working outcome",
+    "naming a starting step or example is an entry point, not a ceiling",
     "Tier 1 hard stops",
     "Tier 2 bookkeeping and proof checks",
     "decouple and take the unblocked path immediately",
+    "Only an explicit operator prohibition or pause is an operator hold",
+    "Keep a one-turn read-only request read-only for that lookup without bleeding it into a broader hold",
+    "Scope any self-imposed precaution strictly to the affected target and failing operation",
+    "clear it yourself once satisfied or superseded",
     '"Pause here" is not an alternative',
     "not automatic tool approval",
     "not narrowest past invocation",
@@ -148,6 +154,22 @@ def test_kernel_preserves_useful_work_and_real_authority_boundaries(clause: str)
         "same-purpose paths found during a rebase",
         "Treat it as an ordinary source edit visible in review, not a destructive deletion; "
         "data outside source control keeps its gates.",
+    ),
+    (
+        "Operator states a status fact, priority cue or starting step",
+        "Treat it as context or entry point, not an operator hold or single-step ceiling; "
+        "pursue the full authorized arc to the working outcome.",
+    ),
+    (
+        "Operator asks for an explicit one-turn read-only lookup",
+        "Keep that lookup strictly read-only, without letting it bleed into a broader hold on "
+        "independent authorized work or later repairs under an applicable grant.",
+    ),
+    (
+        "Agent adopted its own sequencing precaution or pause",
+        "Scope it strictly to the affected target and failing operation (never freeze "
+        "independent healthy hosts or unblockers), and clear it yourself once satisfied or "
+        "superseded instead of asking for an operator waiver.",
     ),
 ])
 def test_record_preserves_explicit_decision_cases(situation: str, required: str) -> None:

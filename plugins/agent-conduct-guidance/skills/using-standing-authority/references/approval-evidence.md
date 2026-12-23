@@ -80,3 +80,6 @@ approval is not content authority.
 | Original approval evidence is missing or unreadable | Name the affected gap, use bounded evidence recovery and continue other authorized work. |
 | A checkpoint/handoff is created after a one-time approval | Carry the canonical reference, applicable limits and current changes, not just "yes." |
 | A routine effort name or issue-dedup choice is unresolved | Use existing intent and judgment unless the choice changes the requested outcome or authority. |
+| Operator states a status fact, priority cue or starting step | Treat it as context or entry point, not an operator hold or single-step ceiling; pursue the full authorized arc to the working outcome. |
+| Operator asks for an explicit one-turn read-only lookup | Keep that lookup strictly read-only, without letting it bleed into a broader hold on independent authorized work or later repairs under an applicable grant. |
+| Agent adopted its own sequencing precaution or pause | Scope it strictly to the affected target and failing operation (never freeze independent healthy hosts or unblockers), and clear it yourself once satisfied or superseded instead of asking for an operator waiver. |
