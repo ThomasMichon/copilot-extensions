@@ -65,8 +65,10 @@ class CoreStatus:
 
 
 def core_status(home: Path | None = None) -> CoreStatus:
+    # A read-only discovery may use the selected shared application: a clean
+    # new-footprint install has no footprint-migration receipt to follow.
     slot = agent_plugin_runtime.resolve_installed_plugin_slot(
-        "agent-worktrees",
+        "agent-worktrees", allow_shared_application=True,
         **({"environment": {**os.environ, "AGENT_HOME": str(home)}} if home is not None else {}),
     )
     rt = slot.parent.parent if slot is not None else runtime_dir(home)
