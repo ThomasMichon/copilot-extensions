@@ -97,6 +97,26 @@ def test_custom_legacy_manager_root_cannot_advertise_a_slot_launcher(
         providers._parse_control_plane_provider_manifest(card, source_path=str(tmp_path / "manager.json"))
 
 
+@pytest.mark.parametrize("layout", ["application", "retained"])
+def test_manager_slot_cannot_disguise_itself_as_another_installation_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str,
+) -> None:
+    monkeypatch.setattr(providers, "_registered_manager_root", lambda: tmp_path / "default-manager")
+    slot = tmp_path / "other-installation" / "versions" / "1.0.0"
+    payload = slot / "payload" if layout == "retained" else slot
+    payload.mkdir(parents=True)
+    name = "copilot-extensions-worktree-manager"
+    if layout == "application":
+        name = f"uv-application-{name}"
+    (payload / "pyproject.toml").write_text(f'[project]\nname = "{name}"\n', encoding="utf-8")
+    card = _card(tmp_path)
+    card["provider_root"] = str(slot)
+    card["command"] = [str(slot / "bin" / "worktree-manager")]
+    card.pop("resident_picker")
+    with pytest.raises(ValueError, match="version slot"):
+        providers._parse_control_plane_provider_manifest(card, source_path=str(tmp_path / "manager.json"))
+
+
 def test_legacy_recovery_refuses_a_slot_pin_under_an_alternate_card_name(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -116,7 +136,9 @@ def test_legacy_recovery_refuses_a_slot_pin_under_an_alternate_card_name(
 def test_manager_card_allows_a_versions_named_ancestor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    home = tmp_path / "versions" / "profile"
+    home = tmp_path / "versions" / "1.0.0"
+    home.mkdir(parents=True)
+    (home / "pyproject.toml").write_text('[project]\nname = "unrelated-profile"\n', encoding="utf-8")
     monkeypatch.setattr(providers, "_registered_manager_root", lambda: home / "manager")
     payload = _card(home)
     manifest = providers._parse_control_plane_provider_manifest(

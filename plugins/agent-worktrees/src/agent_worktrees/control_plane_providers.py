@@ -15,6 +15,7 @@ import json
 import os
 import re
 from dataclasses import dataclass, replace
+from importlib import import_module
 from pathlib import Path
 
 from . import config as cfg
@@ -26,6 +27,11 @@ _CONTROL_PLANE_PROVIDERS_DIR_ENV = "AGENT_WORKTREES_CONTROL_PLANE_PROVIDERS_DIR"
 _CONTROL_PLANE_PROVIDER_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _MANAGER = "worktree-manager"
 _MANAGER_VERSION_FLOOR = "0.1.0-dev21"
+_MANAGER_SLOT_NAME = re.compile(r"[0-9][A-Za-z0-9._+-]*")
+_MANAGER_PACKAGE_NAMES = {
+    "copilot-extensions-worktree-manager",
+    "uv-application-copilot-extensions-worktree-manager",
+}
 
 
 @dataclass(frozen=True)
@@ -125,12 +131,46 @@ def _version_slot_path(value: str, selected_root: Path) -> bool:
     if not path.is_absolute():
         return bool(path.parts and path.parts[0].casefold() == "versions")
     versions = strip_extended_prefix(selected_root) / "versions"
-    if Path(os.path.normpath(path)).is_relative_to(Path(os.path.normpath(versions))):
+    normalized = Path(os.path.normpath(path))
+    if normalized.is_relative_to(Path(os.path.normpath(versions))):
         return True
     try:
-        return path.resolve().is_relative_to(versions.resolve())
+        resolved = path.resolve()
+        return (
+            resolved.is_relative_to(versions.resolve())
+            or _has_manager_slot_ancestor(normalized)
+            or (resolved != normalized and _has_manager_slot_ancestor(resolved))
+        )
     except (OSError, RuntimeError) as error:
         raise ValueError("Manager registration path cannot be resolved") from error
+
+
+def _has_manager_slot_ancestor(path: Path) -> bool:
+    for slot in (path, *path.parents):
+        if (
+            slot.parent.name.casefold() != "versions"
+            or _MANAGER_SLOT_NAME.fullmatch(slot.name) is None or slot.name.endswith(".")
+        ):
+            continue
+        try:
+            toml = import_module("tomllib")
+        except ModuleNotFoundError:
+            toml = import_module("tomli")
+        for metadata in (slot / "pyproject.toml", slot / "payload" / "pyproject.toml"):
+            if not metadata.is_file():
+                continue
+            try:
+                with metadata.open("rb") as stream:
+                    body = stream.read((64 << 10) + 1)
+                if len(body) > 64 << 10:
+                    continue
+                project = toml.loads(body.decode("utf-8")).get("project")
+            except (OSError, ValueError, RecursionError):
+                continue
+            name = project.get("name") if isinstance(project, dict) else None
+            if isinstance(name, str) and re.sub(r"[-_.]+", "-", name).lower() in _MANAGER_PACKAGE_NAMES:
+                return True
+    return False
 
 
 def _bind_manager_application_card(manifest: _ControlPlaneProviderManifest) -> _ControlPlaneProviderManifest:
