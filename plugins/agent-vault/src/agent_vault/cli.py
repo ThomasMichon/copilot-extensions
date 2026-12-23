@@ -316,8 +316,7 @@ def _unverified_windows_owner(
 def _ready_for_work(
     response: dict[str, Any] | None, *, host_owned_selection: bool = False,
 ) -> bool:
-    return bool(
-        isinstance(response, dict) and response.get("ok") is True
+    return (isinstance(response, dict) and response.get("ok") is True
         and response.get("accepting_work", True) is True
         and not _unverified_windows_owner(response, host_owned_selection=host_owned_selection)
     )

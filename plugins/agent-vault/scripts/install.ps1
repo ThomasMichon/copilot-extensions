@@ -1242,6 +1242,20 @@ function Get-SchedulingPolicyTask {
     }
 }
 
+function Assert-VaultTaskPrincipal {
+    param($Task, [string]$OwnerSid)
+    try {
+        $user = [string]$Task.Principal.UserId
+        $sid = if ($user -match '^S-1-') {
+            [Security.Principal.SecurityIdentifier]::new($user)
+        } else {
+            [Security.Principal.NTAccount]::new($user).Translate([Security.Principal.SecurityIdentifier])
+        }
+        if ($sid.Value -ceq $OwnerSid) { return }
+    } catch {}
+    throw 'Refusing Vault scheduled task: its registered user is not the current Vault owner'
+}
+
 function Test-LegacyVaultTask {
     param($Task)
     if (@($Task.Actions).Count -ne 1) { return $false }
@@ -1370,6 +1384,12 @@ function Register-AgentVaultTask {
     $existing = Get-SchedulingPolicyTask -Policy $policy
     $disabled = $existing -and $existing.State -eq 'Disabled'
     $legacy = $existing -and (Test-LegacyVaultTask -Task $existing)
+    if ($policy -eq 'enabled') {
+        $ownerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        if ($existing -and -not $disabled) {
+            Assert-VaultTaskPrincipal -Task $existing -OwnerSid $ownerSid
+        }
+    }
     if ($policy -eq 'absent') {
         if ($existing) {
             if (-not $legacy) { Assert-OwnedVaultTask -Task $existing }
@@ -1581,9 +1601,9 @@ exit `$_exitCode
             -WorkingDirectory $InstallDir
         # Vault is a cache custodian, not a headless client of the machine's S4U policy.
         $vaultLogonType = 'Interactive'
-        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $ownerSid
         $trigger.Delay = 'PT15S'
-        $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+        $principal = New-ScheduledTaskPrincipal -UserId $ownerSid -LogonType Interactive -RunLevel Limited
         $settings = New-ScheduledTaskSettingsSet `
             -AllowStartIfOnBatteries `
             -DontStopIfGoingOnBatteries `
@@ -1599,6 +1619,7 @@ exit `$_exitCode
             if ($disabled) {
                 Write-Ok "Scheduled task is disabled ($TaskName) -- startup hold preserved; skipping mode migration"
             } else {
+                Assert-VaultTaskPrincipal -Task $existing -OwnerSid $ownerSid
                 $existingAction = $existing.Actions | Select-Object -First 1
                 $principalCurrent = $existing.Principal -and
                     "$($existing.Principal.LogonType)" -eq $vaultLogonType -and
@@ -1637,7 +1658,18 @@ exit `$_exitCode
         }
 
         if ($Action -ne 'schedule' -and -not $disabled) {
-            Start-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+            $startTask = Get-SchedulingPolicyTask -Policy $policy
+            if (-not $startTask) { throw 'Vault scheduled task disappeared before activation' }
+            if ($startTask.State -ne 'Disabled') {
+                Assert-VaultTaskPrincipal -Task $startTask -OwnerSid $ownerSid
+                Assert-OwnedVaultTask -Task $startTask
+                if ("$($startTask.Principal.LogonType)" -ne $vaultLogonType -or
+                    "$($startTask.Principal.RunLevel)" -ne 'Limited' -or
+                    "$($startTask.Settings.MultipleInstances)" -ne 'Parallel') {
+                    throw 'Vault scheduled task no longer has the limited interactive launch policy'
+                }
+                Start-ScheduledTask -InputObject $startTask -ErrorAction SilentlyContinue
+            }
         }
     }
     if ($Action -eq 'schedule') { return }
