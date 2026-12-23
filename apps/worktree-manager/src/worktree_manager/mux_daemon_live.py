@@ -272,6 +272,22 @@ def _monitor_unavailable() -> dict[str, Any]:
     return {"applied": False, "reason": "monitor-unavailable"}
 
 
+def is_settled_publish_result(result: Any) -> bool:
+    """Return True when a ``mux-live-v1`` publish needs no immediate retry.
+
+    Applied deliveries and per-entry ``stale_revision`` rejections both come
+    from a reachable monitor whose revision fence has already settled that
+    ``(project, worktree_id, mapping_revision)`` observation. Transport or
+    monitor outages (``monitor-unavailable``, ``closed``) and unclassified
+    non-applied responses return False so the caller retries them.
+    """
+    if not isinstance(result, dict):
+        return False
+    if result.get("applied"):
+        return True
+    return result.get("applied") is False and result.get("reason") == "stale_revision"
+
+
 def publish_live_observation(
     entry: dict[str, Any],
     *,
@@ -433,7 +449,7 @@ class LiveMappingRepublisher:
                 self._pending_tombstones.pop(key, None)
                 continue
             result = publish(current, ensure_monitor=ensure_monitor)
-            if isinstance(result, dict) and result.get("applied"):
+            if is_settled_publish_result(result):
                 self._pending_tombstones.pop(key, None)
             else:
                 all_delivered = False
@@ -519,7 +535,7 @@ class LiveMappingRepublisher:
             still_live = refreshed_live
         for _, entry in still_live:
             result = publish(entry, ensure_monitor=ensure_monitor)
-            if not (isinstance(result, dict) and result.get("applied")):
+            if not is_settled_publish_result(result):
                 return False
         return not tombstone_delivery_failed
 

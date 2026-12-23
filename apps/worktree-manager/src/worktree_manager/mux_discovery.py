@@ -155,7 +155,7 @@ def retire_missing_mapping_with_status(
     ensure_monitor: bool = False,
 ) -> tuple[dict[str, Any] | None, bool]:
     """Retire a confirmed-absent mapping; return ``(tombstone, published)``."""
-    from .mux_daemon_live import publish_live_observation
+    from .mux_daemon_live import is_settled_publish_result, publish_live_observation
 
     publish_fn = publish if publish is not None else publish_live_observation
     result = registry.remove(
@@ -171,7 +171,7 @@ def retire_missing_mapping_with_status(
             for field in ("mapping_revision", "mux_session", "session_incarnation", "mux_bin")
         ):
             pub_result = publish_fn(current, ensure_monitor=ensure_monitor)
-            return current, bool(isinstance(pub_result, dict) and pub_result.get("applied"))
+            return current, is_settled_publish_result(pub_result)
     return None, True
 
 
