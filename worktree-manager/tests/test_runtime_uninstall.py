@@ -1368,6 +1368,20 @@ def test_cross_footprint_recovery_restores_the_prior_apps_root_local_setup(tmp_p
     assert not self_install_recovery._journal(setup).exists()
 
 
+def test_unrelated_root_bin_entries_do_not_gate_manager_installation(tmp_path: Path) -> None:
+    root = tmp_path / "manager"
+    local = root / "bin"
+    local.mkdir(parents=True)
+    for index in range(520):
+        (local / f"unrelated-{index:03d}").touch()
+    unknown = local / ".unrelated.manager-rollback.json"
+    unknown.write_text("not a Manager journal", encoding="utf-8")
+    selected = fixture_slot(root)
+    assert si.current_version(root) == selected.name
+    assert len(list(local.iterdir())) == 521
+    assert unknown.read_text(encoding="utf-8") == "not a Manager journal"
+
+
 @pytest.mark.parametrize("shared_state", ["interrupted", "already-restored", "foreign-transaction"])
 def test_same_root_recovery_restores_root_local_journals_without_a_complete_incoming_slot(
     tmp_path: Path, shared_state: str,

@@ -408,16 +408,11 @@ def selected_manager_provider() -> str:
     return selected
 
 
-def validate_manager_ownership(
-    root: Path, payload: Path, *, expected: dict[Path, bytes | None] | None = None,
-    prepared_application: Path | None = None,
-) -> dict[Path, bytes | None]:
-    """Admit only the Manager files this bootstrap is about to publish."""
+def _manager_installation(root: Path, *, require_package: bool = True) -> tuple[Path | None, Path | None, bool, bool]:
     _ordinary(root)
     marker = root / "current-version"
     _ordinary(marker)
     slot, named_slot = _manager_incumbent_slots(root, marker)
-    application_slot: Path | None = None
     package_bound = False
     application = False
     if slot is not None:
@@ -425,28 +420,17 @@ def validate_manager_ownership(
         if slot.exists():
             package = manager_slot_package(slot)
             application = manager_slot_is_application(slot, package)
-            if package != (
+            if (package or require_package) and package != (
                 "uv-application-copilot-extensions-worktree-manager"
                 if application else "copilot-extensions-worktree-manager"
             ):
                 raise RuntimeError("Manager slot belongs to another package")
-            package_bound = True
-            if application:
-                application_slot = slot
-    prepared_commands = _prepared_commands(prepared_application)
-    application_launchers = _application_launcher_bytes(root, application_slot, prepared_commands)
-    if named_slot is not None and named_slot != slot:
-        try:
-            historical = (
-                _historical_application_renderer(root, named_slot)
-                if manager_slot_package(named_slot) == "uv-application-copilot-extensions-worktree-manager"
-                else None
-            )
-        except (OSError, ValueError, RuntimeError, RecursionError):
-            historical = None
-        if historical is not None:
-            for name, rendered in _render_application_launchers(root, historical, prepared_commands).items():
-                application_launchers.setdefault(name, set()).add(rendered)
+            package_bound = bool(package)
+    return slot, named_slot, application, package_bound
+
+
+def _manager_registration(root: Path, application: bool) -> tuple[Path, str, bool, bool]:
+    selected = selected_manager_provider()
     home = Path(os.environ.get("USERPROFILE") or Path.home())
     local_bin = home / ".local" / "bin"
     _ordinary(local_bin)
@@ -457,7 +441,6 @@ def validate_manager_ownership(
     _ordinary(registry)
     registrations = sorted(registry.glob("*.json"))
     canonical_manager_card = registry / "worktree-manager.json"
-    selected = selected_manager_provider()
     registered_cards = {path: _read_provider_card(path, canonical=path == canonical_manager_card)
                         for path in registrations}
     primary = "worktree-manager.cmd" if os.name == "nt" else "worktree-manager"
@@ -502,6 +485,37 @@ def validate_manager_ownership(
         manager_bound = _manager_card_binds(document, absolute_root, manager_command)
         if not manager_bound and path != canonical_manager_card:
             raise RuntimeError("Manager registration does not own the selected installation")
+    return local_bin, selected, manager_seen, bool(registrations)
+
+
+def validate_manager_provider(root: Path) -> None:
+    """Verify effective provider selection before touching pending publication."""
+    selected_manager_provider()
+    _, _, application, _ = _manager_installation(root, require_package=False)
+    _manager_registration(root, application)
+
+
+def validate_manager_ownership(
+    root: Path, payload: Path, *, expected: dict[Path, bytes | None] | None = None,
+    prepared_application: Path | None = None,
+) -> dict[Path, bytes | None]:
+    """Admit only the Manager files this bootstrap is about to publish."""
+    slot, named_slot, application, package_bound = _manager_installation(root)
+    local_bin, selected, manager_seen, registrations = _manager_registration(root, application)
+    prepared_commands = _prepared_commands(prepared_application)
+    application_launchers = _application_launcher_bytes(root, slot if application else None, prepared_commands)
+    if named_slot is not None and named_slot != slot:
+        try:
+            historical = (
+                _historical_application_renderer(root, named_slot)
+                if manager_slot_package(named_slot) == "uv-application-copilot-extensions-worktree-manager"
+                else None
+            )
+        except (OSError, ValueError, RuntimeError, RecursionError):
+            historical = None
+        if historical is not None:
+            for name, rendered in _render_application_launchers(root, historical, prepared_commands).items():
+                application_launchers.setdefault(name, set()).add(rendered)
     commands: dict[Path, bytes | None] = {}
     for name in (command + suffix for command in prepared_commands for suffix in ("", ".cmd", ".ps1", ".sh")):
         path = local_bin / name

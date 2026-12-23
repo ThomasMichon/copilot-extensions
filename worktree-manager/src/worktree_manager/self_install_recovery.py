@@ -855,14 +855,10 @@ def settle_pending_manager_publication(
 ) -> tuple[str | None, str | None] | None:
     """Settle an attributable older Manager publication before admitting fresh inputs."""
     from . import self_install as owner
-    from .self_install_recovery_targets import check_local_journal_bindings, local_pending_targets
+    from .self_install_recovery_targets import check_local_journal_bindings, launcher_names, local_pending_targets
 
     root = root.resolve()
-    targets = [
-        owner.local_bin() / (name + suffix)
-        for name in ("worktree-manager", "worktree-manager-install")
-        for suffix in ("", ".cmd", ".ps1", ".sh")
-    ]
+    targets = [owner.local_bin() / name for name in launcher_names()]
     seed = targets if any(os.path.lexists(_journal(path)) for path in targets) else local_pending_targets(
         root, check_provider_registry_parents,
     )

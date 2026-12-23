@@ -23,13 +23,13 @@ def validate_update_request(args: argparse.Namespace) -> None:
 
 def settle_repair_publication(args: argparse.Namespace, *, application: Path | None = None) -> None:
     from runtime_install_selection import require_legacy_repair_target
-    from update_entry import selected_manager_provider
+    from update_entry import validate_manager_provider
     from update_driver import core, participant, participant_environment
     from update_driver.participant import ENVIRONMENT_KEY
     from worktree_manager.self_install_recovery import settle_pending_manager_publication
 
     def check_target() -> None:
-        selected_manager_provider()
+        validate_manager_provider(args.root)
         if application is None:
             require_legacy_repair_target(args.root)
 

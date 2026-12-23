@@ -385,6 +385,8 @@ def _expected_binstub_contents(*, application_slot: Path | None = None) -> dict[
     can compare against the same expectation without writing anything.
     """
     if application_slot is not None:
+        from .self_install_recovery_targets import MANAGER_COMMANDS
+
         launchers = _application_launchers(application_slot)
         declaration = application_slot / "application.json"
         record = json.loads(declaration.read_text(encoding="utf-8")) if declaration.exists() else {}
@@ -393,10 +395,10 @@ def _expected_binstub_contents(*, application_slot: Path | None = None) -> dict[
         commands = record.get("commands", ["worktree-manager"])
         if (
             not isinstance(commands, list) or not commands
-            or any(not isinstance(command, str) for command in commands)
+            or any(not isinstance(command, str) or command not in MANAGER_COMMANDS for command in commands)
             or "worktree-manager" not in commands or len(set(commands)) != len(commands)
         ):
-            raise ValueError("Manager application commands must be unique and include Manager")
+            raise ValueError("Manager application must name supported, unique commands and include Manager")
         contents: dict[str, str] = {}
         for command in commands:
             contents.update(launchers.global_binstubs(

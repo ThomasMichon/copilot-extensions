@@ -3,27 +3,24 @@
 from __future__ import annotations
 
 import os
-import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+
+MANAGER_COMMANDS = ("worktree-manager", "worktree-manager-install")
+_LAUNCHER_SUFFIXES = ("", ".cmd", ".ps1", ".sh")
+
+
+def launcher_names(*, root_local: bool = False) -> tuple[str, ...]:
+    commands = (*MANAGER_COMMANDS, "setup") if root_local else MANAGER_COMMANDS
+    return tuple(command + suffix for command in commands for suffix in _LAUNCHER_SUFFIXES)
 
 
 def local_pending_targets(root: Path, check_parents: Callable[[Path], None]) -> list[Path]:
     directory = root / "bin"
     check_parents(directory / "launcher")
-    pending = []
-    try:
-        with os.scandir(directory) as entries:
-            for index, entry in enumerate(entries):
-                if index >= 512:
-                    raise ValueError("Manager root-local launcher inventory exceeded its proof bound")
-                match = re.fullmatch(r"\.([A-Za-z0-9][A-Za-z0-9._-]*)\.manager-rollback\.json", entry.name)
-                if match is not None:
-                    pending.append(directory / match[1])
-    except FileNotFoundError:
-        return []
-    return sorted(pending)
+    return [directory / name for name in launcher_names(root_local=True)
+            if os.path.lexists(directory / f".{name}.manager-rollback.json")]
 
 
 def check_local_journal_bindings(

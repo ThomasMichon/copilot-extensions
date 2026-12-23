@@ -116,7 +116,7 @@ def test_prepared_repair_admits_and_rechecks_its_secondary_launchers(
         validator(root, payload, expected=expected, prepared_application=application)
 
 
-@pytest.mark.parametrize("case", ["explicit", "auto", "trigger", "unattended", "other-root", "no-custody"])
+@pytest.mark.parametrize("case", ["explicit", "auto", "trigger", "unattended", "other-root", "no-custody", "registry-changed"])
 def test_cold_takeover_requires_an_explicit_root_bound_update_request(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
 ) -> None:
@@ -126,7 +126,12 @@ def test_cold_takeover_requires_an_explicit_root_bound_update_request(
     from worktree_manager import self_install_recovery
 
     bootstrap = Path(__file__).resolve().parents[1] / "scripts" / "runtime_install_inputs.py"
+    monkeypatch.syspath_prepend(str(bootstrap.parent))
     settle = runpy.run_path(str(bootstrap))["settle_repair_publication"]
+    registry = tmp_path / "providers"
+    registry.mkdir()
+    monkeypatch.setenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDERS_DIR", str(registry))
+    monkeypatch.delenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", raising=False)
     flags = {
         "auto": ["--auto"], "trigger": ["--automatic-trigger=manager"], "unattended": ["--unattended"],
     }.get(case, [])
@@ -146,25 +151,49 @@ def test_cold_takeover_requires_an_explicit_root_bound_update_request(
     def recover(selected: Path, *, authorize_cold_takeover: Any = None) -> None:
         assert selected == root
         attempts.append(authorize_cold_takeover is not None)
+        if case == "registry-changed":
+            (registry / "alternate.json").write_text(json.dumps({"provider": "another"}), encoding="utf-8")
         if authorize_cold_takeover is not None:
             authorize_cold_takeover()
 
     monkeypatch.setattr(self_install_recovery, "settle_pending_manager_publication", recover)
-    settle(Namespace(command=["--", "update", *flags], root=root, update_participant=True))
-    assert attempts == [case == "explicit"] and custody_checks == ([True] if case == "explicit" else [])
+    args = Namespace(command=["--", "update", *flags], root=root, update_participant=True)
+    if case == "registry-changed":
+        with pytest.raises(RuntimeError, match="cannot replace another control-plane provider"):
+            settle(args)
+    else:
+        settle(args)
+    explicit = case in ("explicit", "registry-changed")
+    assert attempts == [explicit] and custody_checks == ([True] if explicit else [])
 
 
-@pytest.mark.parametrize("case", ["alternate", "raw-app", "prepared-app", "legacy"])
+@pytest.mark.parametrize("case", [
+    "alternate", "implicit-alternate", "explicit-manager-mixed", "raw-app", "prepared-app", "incomplete", "legacy",
+])
 def test_incompatible_repairs_refuse_before_pending_publication_is_touched(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
 ) -> None:
-    import runtime_install_selection
     from worktree_manager import self_install_recovery
 
     bootstrap = Path(__file__).resolve().parents[1] / "scripts" / "runtime_install_inputs.py"
+    monkeypatch.syspath_prepend(str(bootstrap.parent))
+    import runtime_install_selection
+
     settle = runpy.run_path(str(bootstrap))["settle_repair_publication"]
-    monkeypatch.setenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", "other" if case == "alternate" else "worktree-manager")
+    registry = tmp_path / "providers"
+    registry.mkdir()
+    monkeypatch.setenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDERS_DIR", str(registry))
+    monkeypatch.delenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", raising=False)
+    if case in ("alternate", "explicit-manager-mixed"):
+        monkeypatch.setenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", "other" if case == "alternate" else "worktree-manager")
+    if case in ("implicit-alternate", "explicit-manager-mixed"):
+        (registry / "alternate.json").write_text(json.dumps({"provider": "another"}), encoding="utf-8")
+    if case == "explicit-manager-mixed":
+        (registry / "worktree-manager.json").write_text(json.dumps({"provider": "worktree-manager"}), encoding="utf-8")
     root = tmp_path / "manager"
+    if case == "incomplete":
+        (root / "versions" / "1.2.3").mkdir(parents=True)
+        (root / "current-version").write_text("1.2.3\n", encoding="utf-8")
     observed: list[str] = []
 
     def raw_target(selected: Path) -> None:
@@ -184,13 +213,18 @@ def test_incompatible_repairs_refuse_before_pending_publication_is_touched(
         with pytest.raises(RuntimeError, match="selected alternate provider"):
             settle(args, application=tmp_path / "prepared")
         assert observed == []
+    elif case == "implicit-alternate":
+        with pytest.raises(RuntimeError, match="cannot replace another control-plane provider"):
+            settle(args, application=tmp_path / "prepared")
+        assert observed == []
     elif case == "raw-app":
         with pytest.raises(RuntimeError, match="requires prepared application inputs"):
             settle(args)
         assert observed == ["target"]
     else:
-        settle(args, application=tmp_path / "prepared" if case == "prepared-app" else None)
-        assert observed == (["recovery"] if case == "prepared-app" else ["target", "recovery"])
+        prepared = case in ("prepared-app", "incomplete")
+        settle(args, application=tmp_path / "prepared" if prepared else None)
+        assert observed == (["recovery"] if prepared else ["target", "recovery"])
 
 
 @pytest.mark.parametrize("selection", [None, b"\xff\n", "invalid../version", "deleted-slot", "broken-interpreter"])
