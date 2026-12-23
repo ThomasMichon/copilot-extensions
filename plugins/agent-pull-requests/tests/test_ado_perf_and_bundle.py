@@ -176,6 +176,7 @@ def test_ado_explicit_sha_file_read_invalidates_cached_bearer_on_401_and_203(
     responses: list[tuple[int, Any, str]] = [
         (401, b"Unauthorized", "text/plain"),
         (203, b"<html>Sign in</html>", "text/html"),
+        (203, b"<html>" + (b"x" * 256) + b"</html>", "text/html"),
     ]
 
     def handler(_path: str, _headers: dict[str, str]) -> tuple[int, Any, str]:
@@ -202,6 +203,16 @@ def test_ado_explicit_sha_file_read_invalidates_cached_bearer_on_401_and_203(
         )
         with pytest.raises(ProtocolError, match="sign-in page"):
             fetch_ado_file(drv, "Proj/Repo", None, "src/a.py", ref=sha, config=cfg, token=tok)
+        assert read_cached_ado_aad_token(ADO_AAD_RESOURCE, cache_dir=cache_dir) is None
+
+        # Oversized HTTP 203 sign-in page exceeding max_bytes must still invalidate cached bearer.
+        protocol_ado_auth_cache.write_cached_ado_aad_token(
+            ADO_AAD_RESOURCE, "stale-bearer-3", time.time() + 600, cache_dir=cache_dir,
+        )
+        with pytest.raises(ProtocolError):
+            fetch_ado_file(
+                drv, "Proj/Repo", None, "src/a.py", ref=sha, max_bytes=16, config=cfg, token=tok,
+            )
         assert read_cached_ado_aad_token(ADO_AAD_RESOURCE, cache_dir=cache_dir) is None
     finally:
         srv.close()

@@ -163,6 +163,8 @@ def _fetch_ado_blob(
             "GET", url, headers=headers, max_bytes=max_bytes,
         )
     except ProtocolError as exc:
+        if exc.http_status in (203, 401):
+            invalidate_ado_aad_on_auth_rejection(exc.http_status, "", token)
         if f"exceeded {max_bytes}-byte budget" in str(exc) and exc.http_status in (200, 206):
             return None, "file_too_large"
         raise
