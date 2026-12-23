@@ -1,0 +1,334 @@
+"""Read-only evidence for converging an already migrated profile."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import time
+from typing import Any
+
+from plugin_resolve.conventions import LOCAL_MARKETPLACE_SOURCE_KINDS, REMOTE_MARKETPLACE_SOURCE_KINDS, SETTINGS_RELS
+from plugin_resolve.settings import RepoPluginSettings, local_marketplace_path
+
+from . import footprint_migration_processes as processes
+from . import promoted_footprint as promoted
+from .footprint_migration_state import suite_root
+from .harness_state import copilot_home
+
+MARKETPLACE = "copilot-extensions"
+SCHEMA = "copilot-extensions.footprint-convergence"
+_APP = re.compile(r"[a-z0-9][a-z0-9-]{0,62}")
+_SLOT = re.compile(r"[0-9][A-Za-z0-9._+-]{0,127}")
+_FRONTDOORS = ("", ".sh", ".cmd", ".ps1")
+_MAX_ENTRIES = 4096
+_MAX_APPS = 64
+_MAX_FRONTDOOR_BYTES = 65536
+
+
+def _read_file(path: Path, limit: int) -> bytes | None:
+    promoted._ordinary(path)
+    try:
+        before = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(before.st_mode) or before.st_size > limit:
+        raise ValueError("not a bounded ordinary file")
+    # O_NONBLOCK also avoids waiting on a FIFO substituted after the stat.
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    with os.fdopen(os.open(path, flags), "rb") as stream:
+        opened = os.fstat(stream.fileno())
+        if not stat.S_ISREG(opened.st_mode) or not os.path.samestat(before, opened):
+            raise ValueError("file changed while opening")
+        data = stream.read(limit + 1)
+        after = os.fstat(stream.fileno())
+        if (
+            len(data) > limit or after.st_mtime_ns != before.st_mtime_ns
+            or after.st_size != before.st_size or not os.path.samestat(after, path.lstat())
+        ):
+            raise ValueError("file changed while reading")
+    return data
+
+
+def _directories(root: Path, pattern: re.Pattern[str]) -> tuple[list[Path], bool]:
+    found: list[Path] = []
+    complete = True
+    try:
+        promoted._ordinary(root)
+        with os.scandir(root) as entries:
+            for index, entry in enumerate(entries):
+                if index == _MAX_ENTRIES:
+                    return sorted(found), False
+                if pattern.fullmatch(entry.name) and not entry.name.endswith("."):
+                    info = entry.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode) and not getattr(info, "st_file_attributes", 0) & 0x400:
+                        found.append(Path(entry.path))
+                    else:
+                        complete = False
+    except FileNotFoundError:
+        return sorted(found), not found and not os.path.lexists(root)
+    except (OSError, ValueError):
+        return sorted(found), False
+    return sorted(found), complete
+
+
+def _selector(path: Path, pattern: re.Pattern[str]) -> dict[str, Any]:
+    try:
+        data = _read_file(path, 256)
+        if data is None:
+            return {"path": str(path), "state": "absent"}
+        value = data.decode("utf-8-sig").rstrip("\r\n")
+        if pattern.fullmatch(value) and not value.endswith("."):
+            return {"path": str(path), "state": "observed", "value": value}
+    except (OSError, ValueError):
+        pass
+    return {"path": str(path), "state": "unknown"}
+
+
+def _source(root: Path) -> dict[str, Any]:
+    try:
+        selected = promoted.resolve_promoted_footprint_override(
+            root=root, deadline=time.monotonic() + 10,
+        )
+        if selected is None:
+            return {"state": "not-configured"}
+        directory, metadata = selected
+        market = promoted.promoted_marketplace_dir(directory, metadata)
+        manifest = metadata.get("manifest", {})
+        return {
+            "state": "observed" if market is not None else "no-marketplace",
+            "footprint": str(directory),
+            "marketplace": str(market) if market is not None else None,
+            "commit": metadata.get("commit") or manifest.get("source_commit"),
+            "kind": metadata.get("kind"),
+        }
+    except (OSError, ValueError, TimeoutError, subprocess.SubprocessError):
+        return {"state": "unknown", "reason": "promoted-source-unavailable"}
+
+
+def _registration(
+    files: list[tuple[Path, Path]], market: str | None,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {"state": "not-declared"}
+    unknown: list[str] = []
+    for path, base in files:
+        try:
+            data = _read_file(path, promoted.MAX_METADATA_BYTES)
+            if data is None:
+                continue
+            document = json.loads(data, object_pairs_hook=promoted._unique_object_pairs)
+            if not isinstance(document, dict):
+                raise ValueError("not an object")
+            registrations = document.get("extraKnownMarketplaces", {})
+            if not isinstance(registrations, dict):
+                raise ValueError("invalid registrations")
+            if MARKETPLACE not in registrations:
+                continue
+            definition = registrations[MARKETPLACE]
+            source = definition.get("source") if isinstance(definition, dict) else None
+            kind = source.get("source") if isinstance(source, dict) else None
+            if isinstance(kind, str) and kind in LOCAL_MARKETPLACE_SOURCE_KINDS:
+                location = local_marketplace_path(
+                    MARKETPLACE, RepoPluginSettings(marketplaces={MARKETPLACE: definition}),
+                    repo_dir=base,
+                )
+                if location is None:
+                    raise ValueError("invalid local registration")
+                promoted._ordinary(location)
+                state = "matches-promoted" if market and location == Path(market) else "other-local"
+                result = {"state": state, "file": str(path), "target": str(location)}
+            elif isinstance(kind, str) and kind in REMOTE_MARKETPLACE_SOURCE_KINDS:
+                result = {"state": "remote-registration", "file": str(path), "kind": kind}
+            else:
+                raise ValueError("unsupported marketplace source")
+        except (OSError, ValueError):
+            unknown.append(str(path))
+    if unknown:
+        return {"state": "unknown", "unreadable_files": unknown, "observed": result}
+    return result
+
+
+def _frontdoor(path: Path, counterpart: Path, cache: Path) -> dict[str, Any]:
+    result = {"path": str(path)}
+    try:
+        value = _read_file(path, _MAX_FRONTDOOR_BYTES)
+        if value is None:
+            return {**result, "state": "absent"}
+        body = value.decode("utf-8-sig").replace("\\", "/").casefold()
+        if (
+            str(cache).replace("\\", "/").casefold() + "/" in body
+            or "/installed-plugins/" + MARKETPLACE + "/" in body
+        ):
+            return {
+                **result, "state": "legacy-cache-reference", "reference": str(cache),
+                "proposed_frontdoor": str(counterpart), "owner": "application-installer",
+            }
+        if "current-version" in body and value == _read_file(counterpart, _MAX_FRONTDOOR_BYTES):
+            return {**result, "state": "matches-application-frontdoor", "target": str(counterpart)}
+        return {**result, "state": "unknown", "reason": "unattributed-content"}
+    except (OSError, ValueError):
+        return {**result, "state": "unknown", "reason": "frontdoor-unreadable"}
+
+
+def _applications(home: Path, root: Path, cache: Path) -> tuple[list[dict[str, Any]], bool]:
+    installed, complete = _directories(root / "apps", _APP)
+    # Include these frontdoors even when a legacy-only install has no apps entry.
+    expected = {"agent-bridge", "agent-dispatch"}
+    other = sorted(path.name for path in installed if path.name not in expected)
+    if len(other) > _MAX_APPS - len(expected):
+        complete = False
+    names = expected.union(other[:_MAX_APPS - len(expected)])
+    global_bin = home / ".local" / "bin"
+    rows = []
+    for name in sorted(names):
+        app = root / "apps" / name
+        found, slots_complete = _directories(app / "versions", _SLOT)
+        aliases = {
+            global_bin / (name + suffix) for suffix in _FRONTDOORS
+        }
+        selected = shutil.which(name)
+        if selected:
+            aliases.add(Path(selected).absolute())
+        current = _selector(app / "current-version", _SLOT)
+        rollback = _selector(app / "last-known-good", _SLOT)
+        rows.append({
+            "application": name,
+            "root": str(app),
+            "path_lookup": selected,
+            "global_frontdoors": [
+                _frontdoor(alias, app / "bin" / alias.name, cache) for alias in sorted(aliases)
+            ],
+            "current": current,
+            "rollback": rollback,
+            "slots": [str(path) for path in found],
+            "slots_complete": slots_complete,
+        })
+    return rows, complete
+
+
+def _live_references(
+    roots: list[Path], applications: list[dict[str, Any]], enumerate_processes: processes.Enumerator,
+) -> dict[str, Any]:
+    try:
+        observed = enumerate_processes()
+    except (OSError, subprocess.SubprocessError):
+        return {"state": "unknown", "reason": "process-census-unavailable"}
+    patterns = [(str(path), processes._root_pattern(path)) for path in roots]
+    matches = [
+        {"pid": proc.pid, "started": proc.started, "root": root}
+        for proc in observed if proc.pid != os.getpid()
+        for root, pattern in patterns
+        if processes._under(proc.exe, (pattern,)) or processes._under(proc.cmdline, (pattern,))
+    ]
+    slots: dict[str, dict[str, str]] = {
+        row["application"]: {processes._normalize(Path(slot).name): slot for slot in row["slots"]}
+        for row in applications
+    }
+    slot_patterns = {
+        row["application"]: re.compile(
+            re.escape(processes._normalize(str(Path(row["root"]) / "versions")))
+            + r"/([0-9][A-Za-z0-9._+-]{0,127})(?=$|[/\"'\s;,:=])"
+        ) for row in applications if row["slots"]
+    }
+    slot_references = []
+    for proc in observed:
+        if proc.pid == os.getpid():
+            continue
+        image, command = (processes._normalize(value or "") for value in (proc.exe, proc.cmdline))
+        for name, pattern in slot_patterns.items():
+            matches_for_app = set(pattern.findall(image)) | set(pattern.findall(command))
+            known = slots[name]
+            for matched in sorted(matches_for_app.intersection(known)):
+                slot_references.append({
+                    "pid": proc.pid, "started": proc.started, "slot": known[matched],
+                })
+    return {
+        "state": "observed" if matches or slot_references else "none-observed",
+        "scope": "visible-process-images-and-command-lines",
+        "processes_missing_identity": sum(
+            proc.started is None or proc.exe is None or proc.cmdline is None for proc in observed
+        ),
+        "legacy_references": matches,
+        "application_slot_references": slot_references,
+        "proves_unused": False,
+    }
+
+
+def plan(
+    home: Path, copilot: Path, checkout: Path | None, *,
+    enumerate_processes: processes.Enumerator = processes.enumerate_processes,
+) -> dict[str, Any]:
+    root = suite_root(home)
+    cache = copilot / "installed-plugins" / MARKETPLACE
+    source = _source(root)
+    user_files = [(copilot / filename, copilot) for filename in ("settings.json", "settings.local.json")]
+    project_files = [] if checkout is None else [(checkout.joinpath(*rel), checkout) for rel in SETTINGS_RELS]
+    applications, apps_complete = _applications(home, root, cache)
+    legacy, legacy_complete = _directories(root, re.compile(r"agent-[a-z0-9][a-z0-9-]{0,55}"))
+    legacy_homes = [home / f".{row['application']}" for row in applications]
+    try:
+        if checkout is not None:
+            promoted._ordinary(checkout)
+            if not checkout.is_dir():
+                raise ValueError("checkout is unavailable")
+        checkout_marketplace = _registration(user_files + project_files, source.get("marketplace"))
+    except (OSError, ValueError):
+        checkout_marketplace = {"state": "unknown", "reason": "checkout-unavailable"}
+    return {
+        "schema": SCHEMA,
+        "version": 1,
+        "mode": "read-only",
+        "checkout": str(checkout) if checkout is not None else None,
+        "selector": _selector(root / "install-footprint", re.compile(r"new|legacy")),
+        "promoted_source": source,
+        "user_marketplace": _registration(user_files, source.get("marketplace")),
+        "checkout_marketplace": checkout_marketplace,
+        "marketplace_owner": "profile-settings-or-checkout-overlay-owner",
+        "applications": applications,
+        "applications_complete": apps_complete,
+        "legacy_suite_directories": [str(path) for path in legacy],
+        "legacy_directories_complete": legacy_complete,
+        "process_observations": _live_references([cache, *legacy, *legacy_homes], applications, enumerate_processes),
+        "retirement": {"state": "report-only", "owner": "native-installation-and-runtime-gc"},
+    }
+
+
+def add_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--checkout", type=Path, help="include plugin settings from this checkout")
+    parser.add_argument("--json", action="store_true", help="emit the versioned report")
+
+
+def render(args: argparse.Namespace) -> int:
+    checkout = args.checkout
+    if checkout is not None:
+        checkout = checkout.absolute()
+    report = plan(Path.home(), copilot_home(), checkout)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print("Footprint convergence (read-only)")
+        print("  Install selector:", report["selector"].get("value", report["selector"]["state"]))
+        print("  Promoted source:", report["promoted_source"].get("footprint", report["promoted_source"]["state"]))
+        print("  User marketplace:", report["user_marketplace"]["state"])
+        if checkout is not None:
+            print(f"  Effective settings at {checkout}: {report['checkout_marketplace']['state']}")
+        for app in report["applications"]:
+            suffix = "" if app["slots_complete"] else " (incomplete)"
+            print(f"  {app['application']}: {len(app['slots'])} numbered slots{suffix}")
+            for door in app["global_frontdoors"]:
+                if door["state"] != "absent":
+                    print(f"    {door['state']}: {door['path']}")
+        for path in report["legacy_suite_directories"]:
+            print(f"  Legacy directory (report-only): {path}")
+        live = report["process_observations"]
+        print(f"  Process references: {live['state']}; no retirement inferred")
+        for item in live.get("legacy_references", ()):
+            print(f"    PID {item['pid']}: {item['root']}")
+        for item in live.get("application_slot_references", ()):
+            print(f"    PID {item['pid']}: {item['slot']}")
+    return 0

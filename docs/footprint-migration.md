@@ -27,6 +27,32 @@ artifact ownership and repair rules, see
   delete legacy `~/.<app>` trees or the migration journal until the host has
   soaked cleanly.
 
+## Inspect an already migrated profile
+
+Use the post-migration convergence plan to distinguish the selected source from
+what existing frontdoors and user/checkout settings reference:
+
+```shell
+worktree-manager doctor --footprint-convergence --json
+worktree-manager doctor --footprint-convergence --checkout /path/to/checkout --json
+```
+
+Omit `--json` for a summary. Run without `--checkout` for the neutral profile,
+then select an anchor or worktree explicitly to inspect its settings over the
+user registration. This does not execute launchers, fetch a remote marketplace,
+or call the migration, overlay, or cleanup writers. The
+`copilot-extensions.footprint-convergence` v1 report keeps the intended
+promoted source, observed command frontdoors, registration layers, application
+markers, and process references separate; a successful command means the
+report was produced, not that the profile is converged.
+
+The plan reports a legacy reference or a matching application frontdoor, not
+command execution or ownership to overwrite it. Process evidence covers
+visible images and command lines; empty or partial results do **not** make a
+slot or directory disposable. The native installation and GC owners must
+recheck current, rollback, and live references before any retirement. Do not
+rerun `footprint migrate --apply` merely to clear these findings.
+
 ## Step 1 — Update Worktree Manager and legacy applications
 
 Run from a fresh terminal, or clear inherited legacy Manager environment pins

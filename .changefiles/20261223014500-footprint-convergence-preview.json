@@ -1,0 +1,9 @@
+{
+  "comment": "Add a read-only Worktree Manager preview of post-migration launcher, marketplace and runtime footprint evidence.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "dev"
+    }
+  ]
+}
