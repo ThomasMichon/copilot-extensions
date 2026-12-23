@@ -454,9 +454,15 @@ def _integration(root: Path, record: dict[str, Any]) -> tuple[dict[Path, Any], A
     shareable = _shared_frontdoor_names(root / "versions" / record["generation"])
     if set(record["frontdoors"]) - shareable:
         raise ValueError("Inventory names an unknown frontdoor")
+    try:
+        directory = local_bin.lstat()
+    except FileNotFoundError:
+        directory = None
+    if directory is not None and not stat.S_ISDIR(directory.st_mode):
+        raise ValueError(f"Manager shared bin path is not a directory: {local_bin}")
     owned = {
         path: state for name in sorted(shareable | set(LEGACY_FRONTDOORS))
-        if (state := publication.state_path(path := local_bin / name)) is not None
+        if directory is not None and (state := publication.state_path(path := local_bin / name)) is not None
     }
     try:
         proof, states = _frontdoor_proof(root, record, publication)

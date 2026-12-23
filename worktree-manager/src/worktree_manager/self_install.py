@@ -929,6 +929,11 @@ def _complete_slot(
             ownership.record_frontdoor_publication(root, slot.name, {p: frontdoors.created[p] for p in stubs})
         _reconcile_control_plane_provider_manifest(payload, root)
 
+    def reconcile_selection() -> None:
+        if frontdoors.has_rollback(targets):
+            with publication.target_leases(root, targets):
+                frontdoors.reconcile(targets)
+
     if before_publish is not None and not frontdoors.has_rollback(targets):
         before_publish()
     with ExitStack() as publication_custody:
@@ -936,6 +941,7 @@ def _complete_slot(
             frontdoors, lambda: installer.activate(
                 root, slot.name, expected=previous, before_publish=publish_frontdoors,
                 after_publish=mark_selected, forward_only=lambda: started,
+                reconcile_selection=reconcile_selection, bind_selection=frontdoors.bind_selection,
             ),
             finish_publication, selected=lambda: selected, started=lambda: started,
             after_activation=after_activate if not transactional_activation else None, slot=slot,

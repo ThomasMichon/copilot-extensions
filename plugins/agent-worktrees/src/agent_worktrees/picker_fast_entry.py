@@ -57,6 +57,7 @@ def _request(root: Path, project: str) -> dict[str, Any] | None:
     if (
         not isinstance(result, dict) or result.get("ok") is not True
         or type(result.get("contract_version")) is not int or result["contract_version"] != 1
+        or result.get("versionless_manager_binding") is not True
         or not isinstance(result.get("runtime_root"), str)
         or not Path(result["runtime_root"]).is_absolute()
         or Path(result["runtime_root"]).resolve() != root.resolve()

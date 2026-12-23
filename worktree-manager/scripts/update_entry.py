@@ -372,6 +372,35 @@ def _prepared_commands(application: Path | None) -> tuple[str, ...]:
     return tuple(names)
 
 
+def manager_slot_package(slot: Path) -> str:
+    _ordinary(slot)
+    payload = slot / "payload" if (slot / "payload").is_dir() else slot
+    metadata = payload / "pyproject.toml"
+    _ordinary(metadata)
+    try:
+        if not stat.S_ISREG(metadata.lstat().st_mode):
+            raise RuntimeError(f"Manager package declaration is not a regular file: {metadata}")
+        project = tomllib.loads(metadata.read_text(encoding="utf-8")).get("project", {})
+    except FileNotFoundError:
+        return ""
+    name = project.get("name", "")
+    return re.sub(r"[-_.]+", "-", name).lower() if isinstance(name, str) else ""
+
+
+def manager_slot_is_application(slot: Path, package: str) -> bool:
+    from worktree_manager.runtime_identity import is_application_slot
+
+    return (
+        is_application_slot(slot) or os.path.lexists(slot / "application.json")
+        or package == "uv-application-copilot-extensions-worktree-manager"
+    )
+
+
+def _named_provider(document: Any) -> str | None:
+    provider = document.get("provider") if isinstance(document, dict) else None
+    return provider if isinstance(provider, str) and provider.strip() else None
+
+
 def validate_manager_ownership(
     root: Path, payload: Path, *, expected: dict[Path, bytes | None] | None = None,
     prepared_application: Path | None = None,
@@ -383,8 +412,6 @@ def validate_manager_ownership(
     application_slot: Path | None = None
     package_bound = False
     application = False
-    from worktree_manager.runtime_identity import is_application_slot
-
     if marker.exists():
         version = marker.read_text(encoding="utf-8").strip()
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", version) or version.endswith("."):
@@ -392,13 +419,8 @@ def validate_manager_ownership(
         slot = root / "versions" / version
         _ordinary(slot)
         if slot.exists():
-            payload_dir = slot / "payload" if (slot / "payload").is_dir() else slot
-            metadata = payload_dir / "pyproject.toml"
-            _ordinary(metadata)
-            project = tomllib.loads(metadata.read_text(encoding="utf-8")).get("project", {})
-            name = project.get("name", "")
-            package = re.sub(r"[-_.]+", "-", name).lower() if isinstance(name, str) else ""
-            application = is_application_slot(slot) or package == "uv-application-copilot-extensions-worktree-manager"
+            package = manager_slot_package(slot)
+            application = manager_slot_is_application(slot, package)
             if package != (
                 "uv-application-copilot-extensions-worktree-manager"
                 if application else "copilot-extensions-worktree-manager"
@@ -431,7 +453,7 @@ def validate_manager_ownership(
     generated_root = generated.get("provider_root") if isinstance(generated, dict) else None
     if (
         not application and canonical_manager_card in registered_cards
-        and (generated is None or (
+        and (_named_provider(generated) is None or (
             isinstance(generated_root, str) and Path(generated_root).is_absolute()
             and _generated_manager_card_binds(generated, Path(generated_root), manager_command)
         ))
@@ -446,8 +468,8 @@ def validate_manager_ownership(
         raise RuntimeError("Update bootstrap requires an unambiguous Manager provider")
     manager_seen = False
     for path, document in registered_cards.items():
-        provider = document.get("provider") if isinstance(document, dict) else None
-        if path == canonical_manager_card and (not isinstance(provider, str) or not provider.strip()):
+        provider = _named_provider(document)
+        if path == canonical_manager_card and provider is None:
             if manager_seen and not application:
                 raise RuntimeError("Duplicate Manager registration")
             manager_seen = True

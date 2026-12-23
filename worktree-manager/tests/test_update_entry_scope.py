@@ -202,8 +202,9 @@ def test_bootstrap_accepts_its_generated_card_alongside_the_matching_alias(
     }
     card.write_text(json.dumps(generated), encoding="utf-8")
     assert api["validate_manager_ownership"](root, payload)[commands / primary] is None
-    card.write_text("{", encoding="utf-8")
-    assert api["validate_manager_ownership"](root, payload)[commands / primary] is None
+    for unnamed in ("{", '{"provider":"  "}', '{"provider":64}'):
+        card.write_text(unnamed, encoding="utf-8")
+        assert api["validate_manager_ownership"](root, payload)[commands / primary] is None
     card.write_text(json.dumps({**generated, "provider": "alternate"}), encoding="utf-8")
     with pytest.raises(RuntimeError, match="another control-plane provider|unambiguous Manager provider"):
         api["validate_manager_ownership"](root, payload)

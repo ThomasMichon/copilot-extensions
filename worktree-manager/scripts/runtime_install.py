@@ -186,20 +186,27 @@ def candidate(
 
 
 def activate(root: Path, version: str, *, expected: str | None, after_publish: Callable[[], None] | None = None,
-             before_publish: Callable[[], None] | None = None, forward_only: Callable[[], bool] | None = None) -> None:
+             before_publish: Callable[[], None] | None = None, forward_only: Callable[[], bool] | None = None,
+             reconcile_selection: Callable[[], None] | None = None,
+             bind_selection: Callable[[Path], None] | None = None) -> None:
     """Publish under custody; acknowledged incoming startup is forward-only."""
     runtime._validate_dev_previous_version(version)
     root = root.resolve()
     publication = runtime._runtime_component("versioned_runtime_publication")
     targets = [root / "current-version", root / "last-known-good"]
     with runtime._publication_lease(root):
+        pre_recovery = publication.state_path(targets[0])
+        initial = _selector_text(publication.CopyPublication._bytes(targets[0], pre_recovery)) if pre_recovery else None
+        if reconcile_selection is not None:
+            reconcile_selection()
         baseline = {path: publication.state_path(path) for path in targets}
         contents = {
             path: publication.CopyPublication._bytes(path, before)
             for path, before in baseline.items() if before is not None
         }
         selected = _selector_text(contents.get(targets[0], b""))
-        if selected not in (expected, version):
+        reconciled = reconcile_selection is not None and baseline[targets[0]] != pre_recovery and initial == expected
+        if selected not in (expected, version) and not reconciled:
             raise RuntimeError("Manager selection changed during construction")
     # Cleanup takes retention before publication. Acquire in that same order,
     # then compare both snapshots under publication to close the unlocked gap.
@@ -235,6 +242,8 @@ def activate(root: Path, version: str, *, expected: str | None, after_publish: C
                                      before.digest if before else ""])
                 context = workspace / "context.json"
                 publication.create_context(context, root, bindings)
+                if bind_selection is not None:
+                    bind_selection(context)
                 receipts: list[Path] = []
                 digest = hashlib.sha256((version + "\n").encode()).hexdigest()
                 declared = [[str(path), digest] for path in targets]
@@ -656,12 +665,16 @@ def _install_payload(
 
 
 def _require_legacy_repair_target(root: Path) -> None:
-    from worktree_manager.runtime_identity import is_application_slot
+    from update_entry import manager_slot_is_application, manager_slot_package
 
-    previous = _selected_version(root)
-    if previous is not None:
-        previous_slot = runtime.version_dir(root, previous)
-        if is_application_slot(previous_slot) or (previous_slot / "application.json").exists():
+    versions = {_selected_version(root)}
+    if python := runtime.resolve_python(root):
+        versions.add(python.relative_to(root / "versions").parts[0])
+    for version in versions - {None}:
+        if version is not None:
+            slot = runtime.version_dir(root, version)
+            if not manager_slot_is_application(slot, manager_slot_package(slot)):
+                continue
             raise RuntimeError("Manager application recovery requires prepared application inputs")
 
 

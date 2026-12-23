@@ -96,7 +96,10 @@ def build(payload: dict[str, Any]) -> dict[str, Any]:
     )
     if manifest is None or not manifest.resident_picker_command:
         raise ValueError("selected provider does not advertise resident Picker bootstrap")
-    result = {"bootstrap": bootstrap, "manager_command": list(manifest.resident_picker_command)}
+    result = {
+        "bootstrap": bootstrap, "manager_command": list(manifest.resident_picker_command),
+        "versionless_manager_binding": True,
+    }
     session_root = getattr(manifest, "resident_picker_session_root", "")
     if session_root:
         if manifest.provider == "worktree-manager":

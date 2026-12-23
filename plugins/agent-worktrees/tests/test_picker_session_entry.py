@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 import os
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TypedDict
@@ -200,6 +201,27 @@ def test_fast_entry_launches_selected_manager_without_acquiring_a_provider_sessi
     assert closed == [True]
     assert not requests and not commands and not released
     assert not (directory / "attached").exists()
+
+
+@pytest.mark.parametrize("qualified", [False, True])
+def test_fast_entry_requires_the_monitor_to_verify_versionless_manager_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qualified: bool,
+) -> None:
+    (tmp_path / "status-monitor-control.token").write_text("fixture", encoding="utf-8")
+    monkeypatch.setattr(routing, "read_active_endpoint",
+                        lambda *_args, **_kwargs: SimpleNamespace(client_host="127.0.0.1", port=1))
+    command = tmp_path / "worktree-manager" if qualified else tmp_path / "versions" / "old" / "worktree-manager"
+    result: dict[str, object] = {
+        "ok": True, "contract_version": 1, "runtime_root": str(tmp_path),
+        "bootstrap": {"version": 1, "project": "sample", "headless": False},
+        "manager_command": [str(command), "--resident-picker"],
+    }
+    if qualified:
+        result["versionless_manager_binding"] = True
+    response = (json.dumps({"version": 1, "result": result}) + "\n").encode()
+    wire = SimpleNamespace(sendall=lambda _: None, settimeout=lambda _: None, recv=lambda _: response)
+    monkeypatch.setattr("socket.create_connection", lambda *_args, **_kwargs: nullcontext(wire))
+    assert picker_fast_entry._request(tmp_path, "sample") == (result if qualified else None)
 
 
 @pytest.mark.parametrize("key", [

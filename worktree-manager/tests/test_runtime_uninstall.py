@@ -716,7 +716,7 @@ with publication.target_leases(root, [target]):
     assert json.loads(capsys.readouterr().out)["status"] == "removed"
 
 
-@pytest.mark.parametrize("outcome", ["uncommitted", "committed", "ambiguous"])
+@pytest.mark.parametrize("outcome", ["uncommitted", "committed", "ambiguous", "partial"])
 def test_retry_settles_interrupted_replacement_even_when_the_retry_fails(
     tmp_path: Path, outcome: str,
 ) -> None:
@@ -725,7 +725,7 @@ def test_retry_settles_interrupted_replacement_even_when_the_retry_fails(
     stub = si.local_bin() / si._primary_binstub_name()
     before = stub.lstat()
     child = """
-import os, sys
+import hashlib, os, sys
 from pathlib import Path
 sys.path[:0] = sys.argv[1:3]
 from self_install_recovery import FrontdoorTransaction, publish_frontdoor
@@ -735,18 +735,42 @@ generation = sys.argv[5]
 publication = versioned_runtime._runtime_component("versioned_runtime_publication")
 with versioned_runtime._publication_lease(root), publication.target_leases(root, [target]):
     frontdoors = FrontdoorTransaction(publication, root, generation)
+    if sys.argv[6] == "partial":
+        workspace = root / ".installer-inputs" / "manager-selection-fixture"
+        workspace.mkdir(parents=True)
+        selectors = [root / "current-version", root / "last-known-good"]
+        rows = []
+        for index, path in enumerate(selectors):
+            body = path.read_bytes()
+            backup = workspace / f"before.{index}"
+            with os.fdopen(publication._created_file(backup), "wb") as stream:
+                stream.write(body)
+            rows.append([str(path), str(backup), hashlib.sha256(body).hexdigest()])
+        context = workspace / "context.json"
+        publication.create_context(context, root, rows)
+        frontdoors.bind_selection(context)
     publish_frontdoor(target, "new launcher", publication, publication.replace_selector,
                       frontdoors.created, frontdoors.retain, frontdoors.record_replacement)
     if sys.argv[6] == "committed":
         versioned_runtime._activate(root, generation, link_free=True, ownership_receipt=root / "test-selection.jsonl")
     elif sys.argv[6] == "ambiguous":
         (root / "last-known-good").write_text("another-generation\\n", encoding="utf-8")
+    elif sys.argv[6] == "partial":
+        receipt = publication.Receipt(workspace / "forward.0.jsonl", root, selectors, "activate")
+        staged = workspace / "new-selector"
+        body = (generation + "\\n").encode()
+        with os.fdopen(publication._created_file(staged), "wb") as stream:
+            stream.write(body)
+            stream.flush()
+            os.fsync(stream.fileno())
+            receipt.created(selectors[0], stream.fileno(), content=body)
+        publication.replace_selector(staged, selectors[0])
     os._exit(17)
 """
     abandoned = run_owned([
         getattr(sys, "_base_executable", sys.executable), "-I", "-S", "-B", "-c", child,
         str(SOURCE / "scripts"), str(SOURCE / "src" / "worktree_manager"), str(root), str(stub),
-        slot.name, outcome,
+        "2.0.0" if outcome == "partial" else slot.name, outcome,
     ], timeout=15)
     assert abandoned.returncode == 17, abandoned.stdout + abandoned.stderr
     stranded = stub.lstat()
@@ -762,7 +786,10 @@ with versioned_runtime._publication_lease(root), publication.target_leases(root,
             slot, slot / "payload", slot.name, root, previous=slot.name,
             was_current=True, reused=True, after_activate=failed_retry, transactional_activation=True,
         )
-    assert stub.lstat().st_ino == (before if outcome == "uncommitted" else stranded).st_ino
+    assert stub.lstat().st_ino == (before if outcome in ("partial", "uncommitted") else stranded).st_ino
+    if outcome == "partial":
+        assert (root / "current-version").read_text(encoding="utf-8").strip() == slot.name
+        assert (root / "last-known-good").read_text(encoding="utf-8").strip() == slot.name
     assert bool(list(stub.parent.glob(".*.rollback"))) == (outcome == "ambiguous")
     assert bool(list(stub.parent.glob(".*.manager-rollback.json"))) == (outcome == "ambiguous")
 
@@ -939,6 +966,32 @@ def test_home_relative_provider_override_matches_installer(
     assert removal.uninstall(root, apply=True, as_json=True) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "removed"
     assert not slot.exists() and not provider.exists()
+
+
+@pytest.mark.parametrize("replacement", ["absent", "file", "inaccessible"])
+def test_uninstall_accepts_an_absent_bin_directory_not_an_unverifiable_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], replacement: str,
+) -> None:
+    root = tmp_path / "manager"
+    slot = fixture_slot(root)
+    local_bin = si.local_bin()
+    original = local_bin.with_name("previous-bin")
+    local_bin.rename(original)
+    if replacement == "file":
+        local_bin.write_text("foreign", encoding="utf-8")
+    elif replacement == "inaccessible":
+        lstat = Path.lstat
+
+        def guarded_lstat(path: Path) -> os.stat_result:
+            if path == local_bin:
+                raise PermissionError("test bin directory unavailable")
+            return lstat(path)
+
+        monkeypatch.setattr(Path, "lstat", guarded_lstat)
+    rc = removal.uninstall(root, apply=True, as_json=True)
+    assert rc == (0 if replacement == "absent" else 1)
+    assert json.loads(capsys.readouterr().out)["status"] == ("removed" if rc == 0 else "refused")
+    assert original.is_dir() and slot.exists() == (rc != 0)
 
 
 @pytest.mark.parametrize("selected", [

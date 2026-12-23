@@ -45,7 +45,7 @@ def test_adoption_snapshot_detects_registry_change(adoption: SimpleNamespace) ->
         recovery.verify_adoption(adoption.path, adoption.root)
 
 
-@pytest.mark.parametrize("declaration", ["present", "missing", "nonregular"])
+@pytest.mark.parametrize("declaration", ["present", "missing", "nonregular", "metadata", "fallback"])
 @pytest.mark.parametrize("repair_update", [False, True])
 def test_raw_recovery_entry_refuses_a_selected_application_before_construction(
     adoption: SimpleNamespace, declaration: str, repair_update: bool,
@@ -54,8 +54,20 @@ def test_raw_recovery_entry_refuses_a_selected_application_before_construction(
     entry = runpy.run_path(str(scripts / "runtime_install.py"))
     slot = adoption.root / "versions" / "0.6.35-dev1"
     slot.mkdir(parents=True)
-    if declaration == "present":
+    if declaration in ("present", "fallback"):
         (slot / "application.json").write_text("{}", encoding="utf-8")
+        if declaration == "fallback":
+            adoption.marker.unlink()
+            (adoption.root / "last-known-good").write_text(slot.name, encoding="utf-8")
+            python = slot / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+            python.parent.mkdir()
+            python.touch()
+            entry["runtime"].mark_complete(adoption.root, slot.name, payload_hash="a" * 64)
+            assert entry["runtime"].resolve_python(adoption.root) == python
+    elif declaration == "metadata":
+        (slot / "pyproject.toml").write_text(
+            '[project]\nname="uv-application-copilot-extensions-worktree-manager"\n', encoding="utf-8",
+        )
     elif declaration == "nonregular":
         (slot / "application.json").mkdir()
     else:
@@ -71,7 +83,11 @@ def test_raw_recovery_entry_refuses_a_selected_application_before_construction(
             reconcile=True, wheel_inputs=None, local_packages=None, application=None,
             native_wheel_inputs=None,
         )
-    assert adoption.marker.read_bytes() == b"0.6.35-dev1\r\n"
+    if declaration == "fallback":
+        assert not adoption.marker.exists()
+        assert (adoption.root / "last-known-good").read_text(encoding="utf-8") == slot.name
+    else:
+        assert adoption.marker.read_bytes() == b"0.6.35-dev1\r\n"
 
 
 @pytest.mark.parametrize("filename", ["worktree-manager.json", pytest.param(

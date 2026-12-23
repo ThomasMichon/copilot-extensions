@@ -81,7 +81,8 @@ def _load_journal(path: Path, publication: ModuleType) -> tuple[Any, dict[str, A
         raise ValueError(f"Invalid Manager frontdoor rollback record: {journal}") from error
     if (
         not isinstance(record, dict)
-        or set(record) - {"selectors", "generation", "root", "replacement"} != {"schema", "target", "backup", "original"}
+        or set(record) - {"selectors", "generation", "root", "replacement", "context"}
+        != {"schema", "target", "backup", "original"}
         or record["schema"] != _ESCROW_SCHEMA
         or not isinstance(record["target"], str) or Path(record["target"]) != path
         or not isinstance(record["backup"], str)
@@ -144,9 +145,73 @@ def _selector_commit(path: Path, root: Path | None, record: dict[str, Any], publ
     if current == before:
         return False
     digest = hashlib.sha256((generation + "\n").encode()).hexdigest()
-    if all(state is not None and state != before[name] and state.digest == digest for name, state in current.items()):
+    committed = all(state is not None and state != before[name] and state.digest == digest
+                    for name, state in current.items())
+    context = record.get("context")
+    if isinstance(context, str) and re.fullmatch(r"manager-selection-[a-zA-Z0-9_-]+", context):
+        workspace = root / ".installer-inputs" / context
+        try:
+            workspace.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            return _recover_selector_receipts(root, workspace, before, current, digest, publication)
+    if "context" not in record and committed:
         return True
     raise ValueError(f"Manager selector outcome is ambiguous; frontdoor rollback preserved: {path}")
+
+
+def _recover_selector_receipts(
+    root: Path, workspace: Path, before: dict[str, Any], current: dict[str, Any], digest: str,
+    publication: ModuleType,
+) -> bool:
+    bound, entries = publication.read_context(workspace / "context.json")
+    paths = {name: root / name for name in _SELECTORS}
+    if bound != root or set(entries) != set(paths.values()):
+        raise ValueError("Manager selector recovery context changed")
+    for name, target in paths.items():
+        backup, state = entries[target]
+        original = before[name]
+        if (state is None) != (original is None) or (
+            original is not None and (backup != workspace / f"before.{_SELECTORS.index(name)}"
+                                      or state.digest != original.digest or state.size != original.size)
+        ):
+            raise ValueError("Manager selector preimage differs from its rollback context")
+    receipts = sorted(path for path in workspace.glob("*.jsonl") if re.fullmatch(
+        r"(?:forward\.\d+|recovery\.\d+|frontdoor-recovery\.[0-9a-f]{32})\.jsonl", path.name,
+    ))
+    if not receipts or len(receipts) > 64:
+        raise ValueError("Manager selector outcome is ambiguous; retained receipt scope is unavailable")
+    forward: dict[Path, list[Any]] = {}
+    proofs = publication._proofs(
+        receipts, root, entries, [[str(path), digest] for path in paths.values()],
+        recovery_only=True, selector_proofs=forward,
+    )
+    for path in receipts:
+        if not path.name.startswith("forward."):
+            continue
+        records = publication._read_json(path, lines=True, recovery_only=True)
+        if records[-1].get("kind") == "finish" and records[-1].get("outcome") == "success":
+            written = publication.read_receipt(path, root, set(entries))
+            if all(current[name] is not None and current[name].digest == digest
+                   and current[name] in written.get(target, ()) for name, target in paths.items()):
+                return True
+    baseline = {}
+    for name, target in paths.items():
+        old, live = before[name], current[name]
+        if live == old or (
+            live is not None and old is not None and live.digest == old.digest
+            and live in proofs.get(target, ()) and live not in forward.get(target, ())
+        ):
+            baseline[target] = live
+        elif live in forward.get(target, ()):
+            baseline[target] = old
+        else:
+            raise ValueError(f"Manager selector outcome is ambiguous; unattributed selector preserved: {target}")
+    output = workspace / f"frontdoor-recovery.{uuid.uuid4().hex}.jsonl"
+    if publication._recover_uncontested_locked(root, entries, proofs, output, baseline, selector_proofs=forward):
+        raise ValueError("Manager selector outcome changed during recovery")
+    return False
 
 
 class FrontdoorTransaction:
@@ -155,6 +220,7 @@ class FrontdoorTransaction:
     def __init__(self, publication: ModuleType, root: Path | None = None, generation: str | None = None) -> None:
         self.publication = publication
         self.root, self.generation = root, generation
+        self.selection_context: Path | None = None
         self.created: dict[Path, Any] = {}
         self.originals: dict[Path, tuple[Path, Any] | None] = {}
         self.admitted: dict[Path, bytes | None] = {}
@@ -164,6 +230,9 @@ class FrontdoorTransaction:
 
     def has_rollback(self, targets: list[Path]) -> bool:
         return any(os.path.lexists(_journal(path)) for path in targets)
+
+    def bind_selection(self, context: Path) -> None:
+        self.selection_context = context
 
     def reconcile(self, targets: list[Path]) -> None:
         for path in targets:
@@ -180,6 +249,8 @@ class FrontdoorTransaction:
             root=str(self.root), generation=self.generation, replacement=asdict(replacement),
             selectors={name: asdict(state) if state is not None else None for name, state in selectors.items()},
         )
+        if self.selection_context is not None:
+            record["context"] = self.selection_context.parent.name
         _write_journal(path, record, self.publication, before)
 
     def _original(self, path: Path) -> Any:
