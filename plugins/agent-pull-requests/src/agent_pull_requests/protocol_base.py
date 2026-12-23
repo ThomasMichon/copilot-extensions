@@ -813,7 +813,15 @@ class PRProtocolDriver(TypingProtocol):
         repo: str,
         number: int,
         *,
+        paths: tuple[str, ...] = (),
         config: ResolvedRepoConfig,
+        token: ResolvedToken | None = None,
+    ) -> dict[str, Any]: ...
+
+    def get_file(
+        self, repo: str, number: int | None, path: str, *, ref: str = "head",
+        start_line: int | None = None, end_line: int | None = None,
+        max_bytes: int = 262_144, config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]: ...
 
