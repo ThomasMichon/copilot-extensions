@@ -31,6 +31,13 @@ fleet-wide JSON datasets.
 - **Incremental & multi-machine safe:** Unchanged cache-hit compilations write
   zero files; single-machine updates merge into shared `sessions-index.json`
   and `fleet.json` without erasing other machines.
+- **Historical provenance & corpus coverage:** Every session analytics document
+  records `provenance` (`storage_kind`, `archive_codec`, `source_layout`,
+  `venue_kind`, `journal_segments`, `missing_journal_predecessor`,
+  `journal_chain_complete`, `schema_era`), rolled up into `coverage` in
+  `agent-logger analytics report` so longitudinal views distinguish live vs.
+  archived (`.tar.gz`/`.zip`), CodeSpaces/containers, rotated/broken journal
+  chains, and historical accounting eras.
 
 ## CLI commands
 

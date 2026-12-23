@@ -32,6 +32,7 @@ from agent_logger.analytics_pricing import (
 from agent_logger.analytics_pricing import (
     UsageBucket,
     args_fingerprint,
+    build_session_provenance,
     day_for_dt,
     error_signature,
     extract_nano_aiu,
@@ -40,11 +41,10 @@ from agent_logger.analytics_pricing import (
     extract_worktree_id,
     finalize_guidance_lists,
     finalize_model_map,
-    iter_events_lines,
+    open_analytics_session,
     parse_iso_timestamp,
     path_to_ref,
     percentile,
-    read_usage_evidence_fallback,
     resolve_timezone,
     safe_float,
     safe_int,
@@ -110,6 +110,8 @@ def analyze_session(
     tz_name: str | None = None,
     since_cutoff_epoch: float | None = None,
     include_summaries: bool = False,
+    source_layout: str | None = None,
+    venue_kind: str | None = None,
 ) -> dict[str, Any]:
     """Stream one session and return its structured analytics document.
 
@@ -119,21 +121,25 @@ def analyze_session(
     """
     ref = session if isinstance(session, sessions.SessionRef) else path_to_ref(session)
     tz = resolve_timezone(tz_name)
-    workspace = sessions.read_workspace(ref)
-    origin = sessions.read_origin(ref)
+    with open_analytics_session(ref, since_cutoff_epoch=since_cutoff_epoch) as prepared:
+        return _analyze_prepared_session(
+            ref, prepared, tz, tz_name, machine, rate_card, include_summaries,
+            source_layout, venue_kind,
+        )
 
-    session_id = ref.id
-    effective_machine = machine or origin.get("machine") or origin.get("host") or "unknown"
+
+def _analyze_prepared_session(
+    ref: sessions.SessionRef, prepared: Any, tz: Any, tz_name: str | None,
+    machine: str | None, rate_card: RateCard | None, include_summaries: bool,
+    source_layout: str | None, venue_kind: str | None,
+) -> dict[str, Any]:
+    workspace, origin, session_id = prepared.workspace, prepared.origin, ref.id
     cwd = workspace.get("cwd") or ""
     git_root = workspace.get("git_root") or ""
     branch = workspace.get("branch") or ""
     repository = workspace.get("repository") or ""
     raw_summary = workspace.get("summary") or ""
-    copilot_version = ""
-    selected_model = ""
-    reasoning_effort = ""
-    context_tier = ""
-
+    copilot_version = selected_model = reasoning_effort = context_tier = ""
     first_ts: datetime | None = parse_iso_timestamp(workspace.get("created_at"))
     last_ts: datetime | None = parse_iso_timestamp(workspace.get("updated_at"))
 
@@ -262,7 +268,7 @@ def analyze_session(
             tool_stats[name] = entry
         return entry
 
-    for raw_line in iter_events_lines(ref, since_cutoff_epoch=since_cutoff_epoch):
+    for raw_line in prepared.iter_lines():
         line = raw_line.strip()
         if not line:
             continue
@@ -667,7 +673,7 @@ def analyze_session(
         accounting_source = "none"
         model_buckets = defaultdict(UsageBucket)
         day_model_buckets = defaultdict(lambda: defaultdict(UsageBucket))
-        ev_records = read_usage_evidence_fallback(ref)
+        ev_records = prepared.read_usage_evidence()
         if ev_records:
             accounting_source = "usage-evidence"
             for rec in ev_records:
@@ -868,6 +874,10 @@ def analyze_session(
         "total_guidance_ingested_tokens_est": total_guidance_est,
     }
 
+    # Reconcile origin.json captured during single-pass canonical TAR streaming.
+    origin = prepared.origin
+    effective_machine = machine or origin.get("machine") or origin.get("host") or "unknown"
+
     uncompleted_subagents = max(0, subagents_started - subagents_completed)
     unclosed_turns = max(0, turn_start_count - turn_end_count)
     ended_mid_turn = last_event_type in (
@@ -877,6 +887,27 @@ def analyze_session(
     )
     unfinished_autopilot = entered_autopilot and task_complete_count == 0
     exported_summary = redact(raw_summary) if (include_summaries and raw_summary) else None
+    chain_status = prepared.chain_status_sink[-1] if prepared.chain_status_sink else None
+    provenance = build_session_provenance(
+        ref, accounting_source=accounting_source, source_layout=source_layout,
+        venue_kind=venue_kind, chain_status=chain_status, wrapper_prefix=prepared.wrapper_prefix,
+    )
+    journal_capped = bool(
+        chain_status
+        and (
+            chain_status.limit_exceeded
+            or chain_status.prefix_unclassified
+            or chain_status.body_oversized
+        )
+    )
+    journal_broken = bool(
+        chain_status
+        and (
+            chain_status.segment_count == 0
+            or chain_status.missing_predecessor
+            or chain_status.invalid_predecessor
+        )
+    )
 
     return {
         "schema": SESSION_ANALYTICS_SCHEMA,
@@ -897,18 +928,18 @@ def analyze_session(
         "start_day": day_for_dt(first_ts, tz),
         "timezone": tz_name or "UTC",
         "accounting_source": accounting_source,
+        "provenance": provenance,
         "event_count": event_count,
         "limits": {
             "complete": not (
-                dedup_capped
-                or duration_samples_capped
-                or footprint_samples_capped
-                or parse_errors > 0
+                dedup_capped or duration_samples_capped or footprint_samples_capped
+                or journal_capped or journal_broken or parse_errors > 0
             ),
             "parse_errors": parse_errors,
             "dedup_capped": dedup_capped,
             "duration_samples_capped": duration_samples_capped,
             "footprint_samples_capped": footprint_samples_capped,
+            "journal_capped": journal_capped,
         },
         "turns": {
             "user_messages": user_message_count,

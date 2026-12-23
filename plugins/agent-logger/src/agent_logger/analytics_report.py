@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -191,6 +191,43 @@ def build_report(
     tools = aggregate_tools(filtered)
     charters = aggregate_charters(filtered, rate_card=rate_card)
 
+    storage_counts: Counter[str] = Counter()
+    codec_counts: Counter[str] = Counter()
+    layout_counts: Counter[str] = Counter()
+    venue_counts: Counter[str] = Counter()
+    accounting_counts: Counter[str] = Counter()
+    broken_journal_chains = 0
+    rotated_sessions = 0
+    unknown_journal_status = 0
+    for d in filtered:
+        raw_prov = d.get("provenance")
+        prov: dict[str, Any] = raw_prov if isinstance(raw_prov, dict) else {}
+        storage_counts[str(prov.get("storage_kind") or d.get("source_kind") or "unknown")] += 1
+        codec_val = prov.get("archive_codec")
+        if codec_val:
+            codec_counts[str(codec_val)] += 1
+        layout_counts[str(prov.get("source_layout") or "unknown")] += 1
+        venue_counts[str(prov.get("venue_kind") or "unknown")] += 1
+        accounting_counts[str(d.get("accounting_source") or "unknown")] += 1
+        chain_complete = prov.get("journal_chain_complete")
+        if chain_complete is None:
+            unknown_journal_status += 1
+        elif chain_complete is False:
+            broken_journal_chains += 1
+        if prov.get("journal_rotated") is True or int(prov.get("journal_segments") or 0) > 1:
+            rotated_sessions += 1
+
+    coverage = {
+        "by_storage_kind": dict(sorted(storage_counts.items())),
+        "by_archive_codec": dict(sorted(codec_counts.items())),
+        "by_source_layout": dict(sorted(layout_counts.items())),
+        "by_venue_kind": dict(sorted(venue_counts.items())),
+        "by_accounting_source": dict(sorted(accounting_counts.items())),
+        "rotated_sessions": rotated_sessions,
+        "broken_journal_chains": broken_journal_chains,
+        "unknown_journal_status": unknown_journal_status,
+    }
+
     comparison: dict[str, Any] | None = None
     if compare_cutoff:
         cutoff_dt = parse_iso_timestamp(compare_cutoff)
@@ -295,6 +332,7 @@ def build_report(
             "tools": tools["tools"][:top],
         },
         "top_charters": charters[:top],
+        "coverage": coverage,
         "comparison": comparison,
     }
 
@@ -494,6 +532,41 @@ def render_markdown_report(report: dict[str, Any]) -> str:
             f"| $/API-min | {_fmt_usd(b['totals']['usd_per_api_minute'])} "
             f"| {_fmt_usd(a['totals']['usd_per_api_minute'])} "
             f"| {_fmt_delta(d['usd_per_api_minute'])} |"
+        )
+        lines.append("")
+
+    cov = report.get("coverage")
+    if isinstance(cov, dict) and report["session_count"] > 0:
+        storage_bits = ", ".join(
+            f"{k}={v:,}" for k, v in (cov.get("by_storage_kind") or {}).items()
+        )
+        codec_bits = ", ".join(
+            f"{k}={v:,}" for k, v in (cov.get("by_archive_codec") or {}).items()
+        )
+        layout_bits = ", ".join(
+            f"{k}={v:,}" for k, v in (cov.get("by_source_layout") or {}).items()
+        )
+        venue_bits = ", ".join(
+            f"{k}={v:,}" for k, v in (cov.get("by_venue_kind") or {}).items()
+        )
+        acct_bits = ", ".join(
+            f"{k}={v:,}" for k, v in (cov.get("by_accounting_source") or {}).items()
+        )
+        lines.append("## Corpus Coverage & Provenance\n")
+        if storage_bits:
+            lines.append(f"- **Storage:** {storage_bits}")
+        if codec_bits:
+            lines.append(f"- **Archive codecs:** {codec_bits}")
+        if layout_bits:
+            lines.append(f"- **Source layouts:** {layout_bits}")
+        if venue_bits:
+            lines.append(f"- **Venues:** {venue_bits}")
+        if acct_bits:
+            lines.append(f"- **Accounting sources:** {acct_bits}")
+        lines.append(
+            f"- **Rotated journals:** {int(cov.get('rotated_sessions') or 0):,} "
+            f"| **Broken journal chains:** {int(cov.get('broken_journal_chains') or 0):,} "
+            f"| **Unknown journal status:** {int(cov.get('unknown_journal_status') or 0):,}"
         )
         lines.append("")
 
