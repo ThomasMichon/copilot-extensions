@@ -196,10 +196,14 @@ def _query_repos_worktree_index(
                 for name, mtime in conn.execute("SELECT name, wt_mtime_ns FROM projects").fetchall()
             }
             projects = sorted(wt_mtimes)
+            removed: set[str] = set()
             roster_changed = False
         else:
             roster_changed = True
-            wt_mtimes = {}
+            existing = {
+                str(name): int(mtime)
+                for name, mtime in conn.execute("SELECT name, wt_mtime_ns FROM projects").fetchall()
+            }
             projects = []
             try:
                 for entry in repos_dir.iterdir():
@@ -208,37 +212,35 @@ def _query_repos_worktree_index(
             except OSError:
                 return {}
             projects.sort()
-            existing = {
-                str(name): int(mtime)
-                for name, mtime in conn.execute("SELECT name, wt_mtime_ns FROM projects").fetchall()
-            }
             removed = set(existing) - set(projects)
-            with conn:
-                for proj in removed:
-                    conn.execute("DELETE FROM worktrees WHERE project = ?", (proj,))
-                    conn.execute("DELETE FROM projects WHERE name = ?", (proj,))
-                for proj in projects:
-                    wt_mtimes[proj] = existing.get(proj, -1)
-                    conn.execute(
-                        "INSERT OR IGNORE INTO projects (name, wt_mtime_ns) VALUES (?, ?)",
-                        (proj, wt_mtimes[proj]),
-                    )
-                conn.execute(
-                    "INSERT OR REPLACE INTO meta (k, v) VALUES ('schema_version', ?)",
-                    (_INDEX_SCHEMA_VERSION,),
-                )
-                conn.execute(
-                    "INSERT OR REPLACE INTO meta (k, v) VALUES ('repos_mtime_ns', ?)",
-                    (str(repos_mtime_ns),),
-                )
-        changed: list[tuple[str, int]] = []
+            wt_mtimes = {proj: existing.get(proj, -1) for proj in projects}
+        # Scan all changed worktrees/ directories lock-free BEFORE acquiring SQLite's write lock.
+        scanned: list[tuple[str, int, list[str] | None]] = []
         for proj in projects:
             cur_mtime = _dir_mtime_ns(repos_dir / proj / "worktrees")
             if wt_mtimes.get(proj, -1) != cur_mtime:
-                changed.append((proj, cur_mtime))
-        if changed or roster_changed:
+                stems = [] if cur_mtime == 0 else _scan_project_worktrees(repos_dir / proj / "worktrees")
+                scanned.append((proj, cur_mtime, stems))
+        if scanned or roster_changed:
             with conn:
-                for proj, cur_mtime in changed:
+                if roster_changed:
+                    for proj in removed:
+                        conn.execute("DELETE FROM worktrees WHERE project = ?", (proj,))
+                        conn.execute("DELETE FROM projects WHERE name = ?", (proj,))
+                    for proj in projects:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO projects (name, wt_mtime_ns) VALUES (?, ?)",
+                            (proj, wt_mtimes[proj]),
+                        )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta (k, v) VALUES ('schema_version', ?)",
+                        (_INDEX_SCHEMA_VERSION,),
+                    )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO meta (k, v) VALUES ('repos_mtime_ns', ?)",
+                        (str(repos_mtime_ns),),
+                    )
+                for proj, cur_mtime, stems in scanned:
                     if cur_mtime == 0:
                         conn.execute("DELETE FROM worktrees WHERE project = ?", (proj,))
                         conn.execute(
@@ -246,7 +248,6 @@ def _query_repos_worktree_index(
                             (proj,),
                         )
                         continue
-                    stems = _scan_project_worktrees(repos_dir / proj / "worktrees")
                     if stems is None:
                         # Transient scan failure: keep project dirty (-1) so the next call retries.
                         conn.execute(

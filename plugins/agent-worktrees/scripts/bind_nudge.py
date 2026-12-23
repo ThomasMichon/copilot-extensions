@@ -8,7 +8,10 @@ import json
 import re
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
+from types import ModuleType
+from typing import Any
 
 _COOLDOWN_S = 90
 _HEAD_RE = re.compile(
@@ -24,7 +27,7 @@ _CONCLUDED = frozenset({
 })
 
 
-def _load_nudge_module():
+def _load_nudge_module() -> ModuleType | None:
     path = Path(__file__).resolve().with_name("nudge_status.py")
     spec = importlib.util.spec_from_file_location("_aw_nudge_lookup", path)
     if spec is None or spec.loader is None:
@@ -51,16 +54,23 @@ def _active_head(text: str) -> bool:
 
 
 def decide(
-    payload: dict, *, home: Path | None = None, tracking_lookup=None,
+    payload: dict[str, Any],
+    *,
+    home: Path | None = None,
+    tracking_lookup: Callable[[str, Path], tuple[str, Path] | None] | None = None,
 ) -> str | None:
     home = Path(home) if home is not None else Path.home()
+    cwd = str(payload.get("workingDirectory") or payload.get("cwd") or "")
     if tracking_lookup is None:
         lookup = _load_nudge_module()
         if lookup is None:
             return None
-        tracking_lookup = lookup._find_tracking_yaml
-    cwd = str(payload.get("workingDirectory") or payload.get("cwd") or "")
-    found = tracking_lookup(cwd, home)
+        session_bound = getattr(lookup, "_session_bound_tracking_yaml", None)
+        found = session_bound(payload, cwd, home) if callable(session_bound) else None
+        if found is None:
+            found = lookup._find_tracking_yaml(cwd, home)
+    else:
+        found = tracking_lookup(cwd, home)
     if not found:
         return None
     worktree_id, yaml_path = found
