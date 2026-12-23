@@ -254,13 +254,20 @@ def _spawn_warm_host(
 
 
 def _effective_scope(scope: str, caller_cwd: Path | None) -> tuple[str, Path | None]:
-    """Bind installed-runtime scoped hosts to caller CWD for context equivalence."""
+    """Bind installed-runtime scoped hosts to generation, root, and caller CWD.
+
+    Generation-qualified keys let an updated runtime launch its own scoped host
+    independently while any older-generation host finishes in-flight calls and
+    self-evicts naturally.
+    """
     from . import incoming
 
     if incoming.launch_generation() is None:
         return scope, None
+    layout = incoming.require_selected()
     cwd = (caller_cwd or Path.cwd()).resolve()
-    return f"{scope}|cwd:{cwd}", cwd
+    gen_tag = f"|gen:{layout[0]}|root:{layout[2].resolve()}" if layout is not None else ""
+    return f"{scope}{gen_tag}|cwd:{cwd}", cwd
 
 
 def ensure_warm_host(
@@ -288,15 +295,9 @@ def ensure_warm_host(
         if state == "alive" and reply is not None:
             if _host_matches_generation(reply):
                 return sock
-            # Superseded installed runtime: retire the old scoped host before replacing.
-            _shutdown_warm(sock)
-            deadline_retire = time.monotonic() + 2.0
-            while time.monotonic() < deadline_retire:
-                if sockio.serve_socket_if_available(str(sock)) is None:
-                    break
-                time.sleep(0.05)
-            if sockio.serve_socket_if_available(str(sock)) is not None:
-                return None
+            # Never force-shutdown a live host from another generation that may
+            # still be finishing an accepted call; fall back cold instead.
+            return None
         elif state == "dead":
             # Leave socket/sidecar replacement to the spawned lease winner so
             # two racing callers can never unlink a freshly bound replacement.

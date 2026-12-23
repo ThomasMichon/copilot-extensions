@@ -56,6 +56,7 @@ class WarmPool:
         self._close_timeout = close_timeout
         self._guard = asyncio.Lock()  # guards the open/evict of the entry map
         self._opening = 0
+        self._opening_sessions: dict[str, OneShotSession] = {}
         self._closing = False
         # Injector of the last failed open per key, so an immediate retry for
         # the same config reuses its credential-failure cooldown instead of
@@ -78,19 +79,34 @@ class WarmPool:
             entry = None
         if entry is None:
             session = OneShotSession(cfg, injector=self._retry_injector(key, cfg))
-            self._opening += 1
+            async with self._guard:
+                if self._closing:
+                    raise UpstreamError("warm pool is closing; no new work admitted")
+                self._opening += 1
+                self._opening_sessions[key] = session
             try:
                 await session.__aenter__()
                 entry = _WarmEntry(session)
                 async with self._guard:
-                    self._entries[key] = entry
+                    self._opening_sessions.pop(key, None)
+                    if self._closing:
+                        late_close = True
+                    else:
+                        self._entries[key] = entry
+                        late_close = False
+                if late_close:
+                    await session.force_close_transport()
+                    raise UpstreamError("warm pool is closing; no new work admitted")
             except BaseException:
+                async with self._guard:
+                    self._opening_sessions.pop(key, None)
                 injector = session.injector
                 if injector is not None and cfg.routing is None:
                     self._failed_opens[key] = (cfg, injector, time.monotonic())
                 raise
             finally:
-                self._opening -= 1
+                async with self._guard:
+                    self._opening -= 1
             log.info("warm session opened: %s", key)
         return entry
 
@@ -248,8 +264,13 @@ class WarmPool:
                     key, self._evict_timeout)
         async with self._guard:
             entry = self._entries.pop(key, None)
-        if entry is not None:
-            force_fn = getattr(entry.session, "force_close_transport", None)
+            opening_sess = self._opening_sessions.pop(key, None)
+        targets = [
+            s for s in (entry.session if entry is not None else None, opening_sess)
+            if s is not None
+        ]
+        for sess in targets:
+            force_fn = getattr(sess, "force_close_transport", None)
             if callable(force_fn):
                 ft = asyncio.create_task(force_fn())
                 await asyncio.wait({ft}, timeout=1.0)

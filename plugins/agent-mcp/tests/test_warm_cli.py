@@ -392,10 +392,15 @@ def test_effective_scope_binds_caller_cwd_for_installed_runtime(
 
     proj = tmp_path / "project-a"
     proj.mkdir()
+    root = tmp_path / "slot-root"
+    root.mkdir()
     monkeypatch.setattr(incoming, "launch_generation", lambda: "0.7.0")
+    monkeypatch.setattr(incoming, "require_selected", lambda: ("0.7.0", root, root))
     eff, host_cwd = warm_cli._effective_scope("session:1", proj)
     assert host_cwd == proj.resolve()
     assert str(proj.resolve()) in eff
+    assert "gen:0.7.0" in eff
+    assert str(root.resolve()) in eff
 
 
 async def test_server_close_completes_pool_transport_escalation(tmp_path: Path) -> None:
@@ -661,7 +666,60 @@ async def test_control_drain_counts_in_flight_call_request(tmp_path: Path) -> No
         assert call_resp and call_resp["ok"] is True
         idle_reply = server._control_dispatch({"op": "drain", "token": "tok"})
         assert idle_reply["busy_sessions"] == 0
+        # New calls arriving after drain begins are refused pre-effect by real _dispatch.
+        server._dispatch = orig_dispatch  # type: ignore[method-assign]
+        after_drain = await request_via_socket(
+            sock, {"op": "call", "bridge": "x", "tool": "t"}, skip_admission=True,
+        )
+        assert after_drain and after_drain["ok"] is False
+        assert after_drain.get("shared_execution") is False
     finally:
         release.set()
         server.stop()
         await asyncio.wait_for(task, timeout=2.0)
+
+
+async def test_warmpool_close_all_force_closes_opening_session_and_blocks_publication(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """close_all() escalates an in-flight __aenter__() and prevents late publication."""
+    pool = WarmPool(idle_timeout=60.0, evict_timeout=0.08, close_timeout=0.08)
+    opening = asyncio.Event()
+    finish_open = asyncio.Event()
+
+    class _SlowOpeningSession:
+        def __init__(self, cfg: Any, injector: Any = None) -> None:
+            self.cfg = cfg
+            self.injector = injector
+            self.forced = False
+
+        async def __aenter__(self) -> _SlowOpeningSession:
+            opening.set()
+            await finish_open.wait()
+            return self
+
+        async def __aexit__(self, *_: Any) -> None:
+            pass
+
+        async def force_close_transport(self) -> None:
+            self.forced = True
+
+    import agent_mcp.warm_pool as wp
+
+    created: list[_SlowOpeningSession] = []
+
+    def _make_session(cfg: Any, injector: Any = None) -> _SlowOpeningSession:
+        sess = _SlowOpeningSession(cfg, injector)
+        created.append(sess)
+        return sess
+
+    monkeypatch.setattr(wp, "OneShotSession", _make_session)
+    cfg = parse_config({"server": {"type": "http", "url": "http://127.0.0.1:9"}, "auth": {"kind": "none"}})
+    call_task = asyncio.create_task(pool.call("slow", cfg, "t", {}))
+    await asyncio.wait_for(opening.wait(), timeout=2.0)
+    await asyncio.wait_for(pool.close_all(), timeout=1.5)
+    assert len(created) == 1 and created[0].forced is True
+    finish_open.set()
+    with pytest.raises(Exception):
+        await asyncio.wait_for(call_task, timeout=2.0)
+    assert "slow" not in pool._entries

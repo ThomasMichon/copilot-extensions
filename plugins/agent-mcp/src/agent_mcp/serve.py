@@ -318,6 +318,8 @@ class Server:
             return {"ok": True}
         if not incoming.accepts(self, req):
             return {"ok": False, "error": "serving generation changed; request not accepted"}
+        if self._draining and op in ("call", "list"):
+            return {"ok": False, "shared_execution": False, "error": "serve: draining for cutover; request not accepted"}
         self._touch()  # real work resets the idle self-evict clock
         if op in ("call", "list"):
             bridge = req.get("bridge")
@@ -826,11 +828,9 @@ class Server:
             return control_ping_reply(self)
         if op == "drain":
             self._draining = True
-            # Include both attached sessions and accepted in-flight data calls so
-            # compatible cutover drains healthy requests before bounded shutdown.
-            busy_data = len(self._busy_connections - self._control_connections)
-            return {"ok": True, "busy_sessions": self._attached + busy_data,
-                    "sessions": self.pool.size}
+            # Include attached sessions and active data calls in the drain count.
+            busy_data = len(self._busy_connections - self._control_connections - self._attached_connections)
+            return {"ok": True, "busy_sessions": self._attached + busy_data, "sessions": self.pool.size}
         if op == "undrain":
             self._draining = False
             return {"ok": True}
