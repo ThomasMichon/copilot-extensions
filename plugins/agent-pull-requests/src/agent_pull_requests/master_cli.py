@@ -201,7 +201,8 @@ def wrap_daemon_bound_fetch(
 
     Routing precedence:
     1. Configured federated master when its binding matches ``(repo, protocol, api_base)``
-       (fail-closed on master outage for covered bindings).
+       (falls back to direct forge polling with bounded outage backoff on availability/503
+       errors; security and integrity errors remain fail-closed).
     2. Optional ``fallback_github_fetch`` for public github.com (``api_base == ""``).
     3. Standalone in-process protocol drivers (GitHub/GHE, Gitea, Azure DevOps) —
        never falling back to ``agent-worktrees`` PR commands.
@@ -209,6 +210,12 @@ def wrap_daemon_bound_fetch(
     from .dynamic_subscriptions import _normalize_api_base
     from .protocol_drivers import standalone_bound_fetch, standalone_supports_binding
     from .repo_config import normalize_protocol
+    from .standalone_subscriptions import (
+        _MASTER_OUTAGE_BACKOFF_CODES,
+        _active_master_outage,
+        _record_master_outage,
+        master_fallback_code,
+    )
 
     client = resolve_client(explicit=explicit, state_root=state_root)
 
@@ -220,7 +227,7 @@ def wrap_daemon_bound_fetch(
             norm_api = _normalize_api_base(api_base)
         except ValueError:
             return False
-        if client is not None:
+        if client is not None and _active_master_outage(client) is None:
             try:
                 if _master_binding_matches(client, repo, expected_proto, norm_api):
                     return True
@@ -233,13 +240,26 @@ def wrap_daemon_bound_fetch(
         if expected_proto is None:
             raise ValueError(f"unsupported protocol: {protocol!r}")
         norm_api = _normalize_api_base(api_base)
-        if client is not None and _master_binding_matches(client, repo, expected_proto, norm_api):
-            snap, _status = client.fetch_pr(repo, number, expected_provider=expected_proto)
-            if snap.provider and normalize_protocol(snap.provider) != expected_proto:
-                raise ValueError(
-                    f"master snapshot provider mismatch: expected {expected_proto!r}, got {snap.provider!r}"
-                )
-            return snap
+        if client is not None and _active_master_outage(client) is None:
+            scoped: MasterClient = client
+            try:
+                if hasattr(client, "for_repo"):
+                    scoped = client.for_repo(repo)
+                if _active_master_outage(scoped) is None and _master_binding_matches(
+                    scoped, repo, expected_proto, norm_api,
+                ):
+                    snap, _status = scoped.fetch_pr(repo, number, expected_provider=expected_proto)
+                    if snap.provider and normalize_protocol(snap.provider) != expected_proto:
+                        raise ValueError(
+                            f"master snapshot provider mismatch: expected {expected_proto!r}, got {snap.provider!r}"
+                        )
+                    return snap
+            except MasterUnavailableError as exc:
+                if master_fallback_code(exc) is None:
+                    raise
+                if exc.code in _MASTER_OUTAGE_BACKOFF_CODES:
+                    _record_master_outage(client, exc)
+                    _record_master_outage(scoped, exc)
         if expected_proto == "github" and not norm_api and fallback_github_fetch is not None:
             snap = fallback_github_fetch(repo, number)
             if snap.provider and normalize_protocol(snap.provider) != "github":

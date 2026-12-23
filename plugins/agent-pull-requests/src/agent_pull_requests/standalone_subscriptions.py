@@ -97,6 +97,7 @@ def _try_master_subscription(
     outage = _active_master_outage(client)
     if outage is not None:
         return False, None, str(outage)
+    parent_client = client
     try:
         repo_val = payload.get("repo")
         if isinstance(repo_val, str) and repo_val.strip() and hasattr(client, "for_repo"):
@@ -114,6 +115,7 @@ def _try_master_subscription(
             return True, client.observe_subscription(payload), ""
     except MasterUnavailableError as exc:
         if exc.code in _MASTER_OUTAGE_BACKOFF_CODES:
+            _record_master_outage(parent_client, exc)
             _record_master_outage(client, exc)
         return False, None, str(exc)
     except (ValueError, OSError) as exc:
@@ -244,11 +246,16 @@ def notify_master_refresh_hint(
             return False
     if client is None:
         return False
+    if _active_master_outage(client) is not None:
+        return False
+    scoped = client
     try:
         norm_api = _normalize_api_base(config.api_base)
         scoped = client.for_repo(repo) if hasattr(client, "for_repo") else client
+        if _active_master_outage(scoped) is not None:
+            return False
         mono = getattr(scoped, "_monotonic", None)
-        now_mono = float(mono()) if callable(mono) else __import__("time").monotonic()
+        now_mono = float(mono()) if callable(mono) else time.monotonic()
         deadline = now_mono + max(0.5, float(timeout_seconds))
         if not _master_binding_matches(
             scoped, repo, config.protocol, norm_api, deadline_override=deadline,
@@ -262,7 +269,12 @@ def notify_master_refresh_hint(
             return False
         scoped.refresh_hint(target, number, deadline_override=deadline)
         return True
-    except (MasterUnavailableError, ValueError, OSError):
+    except MasterUnavailableError as exc:
+        if exc.code in _MASTER_OUTAGE_BACKOFF_CODES:
+            _record_master_outage(client, exc)
+            _record_master_outage(scoped, exc)
+        return False
+    except (ValueError, OSError):
         return False
 
 

@@ -159,6 +159,11 @@ def register_core_parsers(
     wait.add_argument("--since", default=None, help="baseline watch cursor (worktree pr-watch mode)")
     wait.add_argument("--interval", type=float, default=15.0, help="poll interval in seconds")
     wait.add_argument("--timeout", type=float, default=600.0, help="give up after this many seconds")
+    wait.add_argument(
+        "--direct",
+        action="store_true",
+        help="poll the forge directly (bypass federated master cache)",
+    )
     wait.add_argument("--claimant-dir", default=None, help="absolute path to tracked claimant worktree")
     wait.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     wait.set_defaults(handler=wait_handler)
