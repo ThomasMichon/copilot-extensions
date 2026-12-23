@@ -37,7 +37,7 @@ _PID_CHILD = (
     "'inputSchema':{'type':'object','properties':{'tag':{'type':'string'}}}}]}\n"
     "    elif method=='tools/call':\n"
     "        a=m.get('params',{}).get('arguments',{})\n"
-    "        r={'content':[{'type':'text','text':json.dumps({'pid':os.getpid(),'args':a})}]}\n"
+    "        r={'content':[{'type':'text','text':json.dumps({'pid':os.getpid(),'args':a,'cred':os.environ.get('AGENT_MCP_TEST_CRED')})}]}\n"
     "    else:\n"
     "        r={}\n"
     "    sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':r})+'\\n')\n"
@@ -162,8 +162,9 @@ async def test_server_close_bounds_hung_busy_connection(tmp_path: Path) -> None:
     task = asyncio.create_task(server.serve_forever())
     await _wait_ready(sock)
 
+    bridge = _write_bridge(tmp_path)
     caller = asyncio.create_task(
-        request_via_socket(sock, {"op": "call", "bridge": "x", "tool": "t"}, skip_admission=True)
+        request_via_socket(sock, {"op": "call", "bridge": str(bridge), "tool": "t"}, skip_admission=True)
     )
     await asyncio.wait_for(entered.wait(), timeout=2.0)
     server.stop()
@@ -508,6 +509,7 @@ async def test_superseded_host_still_answers_ping_and_shutdown_but_refuses_call(
 
     sock = tmp_path / "serve.sock"
     server = Server(sock, idle_timeout=60.0, enable_lease=False, publish_control=False)
+    bridge = _write_bridge(tmp_path)
     task = asyncio.create_task(server.serve_forever())
     await _wait_ready(sock)
     try:
@@ -515,7 +517,7 @@ async def test_superseded_host_still_answers_ping_and_shutdown_but_refuses_call(
         pong = await request_via_socket(sock, {"op": "ping"}, skip_admission=True)
         assert pong and pong["ok"] is True
         refused = await request_via_socket(
-            sock, {"op": "call", "bridge": "x", "tool": "t"}, skip_admission=True,
+            sock, {"op": "call", "bridge": str(bridge), "tool": "t"}, skip_admission=True,
         )
         assert refused and refused["ok"] is False
         assert "generation changed" in refused["error"]
@@ -650,12 +652,13 @@ async def test_control_drain_counts_in_flight_call_request(tmp_path: Path) -> No
             return {"ok": True, "content": "done", "structured": None, "isError": False}
         return await orig_dispatch(req)
 
+    bridge = _write_bridge(tmp_path)
     server._dispatch = _gated_dispatch  # type: ignore[method-assign]
     task = asyncio.create_task(server.serve_forever())
     await _wait_ready(sock)
     try:
         caller = asyncio.create_task(
-            request_via_socket(sock, {"op": "call", "bridge": "x", "tool": "t"}, skip_admission=True)
+            request_via_socket(sock, {"op": "call", "bridge": str(bridge), "tool": "t"}, skip_admission=True)
         )
         await asyncio.wait_for(entered.wait(), timeout=2.0)
         busy_reply = server._control_dispatch({"op": "drain", "token": "tok"})
@@ -669,7 +672,7 @@ async def test_control_drain_counts_in_flight_call_request(tmp_path: Path) -> No
         # New calls arriving after drain begins are refused pre-effect by real _dispatch.
         server._dispatch = orig_dispatch  # type: ignore[method-assign]
         after_drain = await request_via_socket(
-            sock, {"op": "call", "bridge": "x", "tool": "t"}, skip_admission=True,
+            sock, {"op": "call", "bridge": str(bridge), "tool": "t"}, skip_admission=True,
         )
         assert after_drain and after_drain["ok"] is False
         assert after_drain.get("shared_execution") is False
@@ -777,3 +780,131 @@ async def test_routed_core_closes_opening_target_and_blocks_late_publication(
     with pytest.raises(Exception):
         await asyncio.wait_for(open_task, timeout=2.0)
     assert not core._sessions and not core._opening_sessions
+
+
+def test_standalone_scoped_warm_refuses_sharing_on_credential_env_change(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Standalone/source scoped warm hosts must qualify execution context and
+    refuse sharing when a caller's credential environment changes."""
+    home = tmp_path / "mcp-home"
+    home.mkdir()
+    monkeypatch.setenv("AGENT_MCP_HOME", str(home))
+    monkeypatch.setenv("COPILOT_EXTENSIONS_TEST_CONTAINED", "1")
+    monkeypatch.delenv("AGENT_MCP_CALL_WARM", raising=False)
+    bridge = _write_bridge(tmp_path)
+
+    try:
+        monkeypatch.setenv("AGENT_MCP_TEST_CRED", "alpha")
+        assert cli.main([
+            "call", "--warm", "--warm-scope", "cred-scope", "--warm-ttl", "30",
+            str(bridge), "whoami", '{"tag":"a1"}',
+        ]) == 0
+        out_a1 = json.loads(capsys.readouterr().out)
+        assert out_a1["cred"] == "alpha"
+
+        assert cli.main([
+            "call", "--warm", "--warm-scope", "cred-scope", "--warm-ttl", "30",
+            str(bridge), "whoami", '{"tag":"a2"}',
+        ]) == 0
+        out_a2 = json.loads(capsys.readouterr().out)
+        assert out_a2["pid"] == out_a1["pid"]
+        assert out_a2["cred"] == "alpha"
+
+        # Same scope + bridge with a different credential env must NOT reuse
+        # the warm host's upstream identity.
+        monkeypatch.setenv("AGENT_MCP_TEST_CRED", "beta")
+        assert cli.main([
+            "call", "--warm", "--warm-scope", "cred-scope", "--warm-ttl", "30",
+            str(bridge), "whoami", '{"tag":"b1"}',
+        ]) == 0
+        out_b1 = json.loads(capsys.readouterr().out)
+        assert out_b1["cred"] == "beta"
+        assert out_b1["pid"] != out_a1["pid"]
+    finally:
+        cli.main(["warm", "stop", "--all", "--json"])
+        capsys.readouterr()
+
+
+async def test_server_close_preserves_live_custody_backend_attachment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ordinary shutdown must treat admitted custody backend handlers as
+    attached sessions rather than cancelling them after close_grace."""
+    from agent_mcp import backend, custody_contract, execution_context, incoming, ipc
+    from agent_mcp.request_context import capture_context
+
+    sock = tmp_path / "serve.sock"
+    bridge = _write_bridge(tmp_path)
+    server = Server(
+        sock, idle_timeout=60.0, close_grace=0.15,
+        enable_lease=False, publish_control=False, version="1.0.0",
+    )
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    cancelled = False
+
+    class _HoldingBackend:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        async def run(self) -> None:
+            nonlocal cancelled
+            entered.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelled = True
+                raise
+
+    monkeypatch.setattr(backend, "BackendSession", _HoldingBackend)
+    monkeypatch.setattr(incoming, "launch_generation", lambda: "1.0.0")
+    monkeypatch.setattr(incoming, "accepts", lambda _s, _r: True)
+    monkeypatch.setattr(
+        execution_context, "load_config",
+        lambda b, _req, loader, *, repository_root, **_kw: loader(b, repository_root=repository_root),
+    )
+
+    task = asyncio.create_task(server.serve_forever())
+    await _wait_ready(sock)
+    reader, writer, token = await ipc._connect(sock)
+    try:
+        req: dict[str, Any] = {
+            "op": "backend",
+            "contract": custody_contract.backend_descriptor(),
+            "bridge": str(bridge),
+            "configuration_context": capture_context(str(bridge)),
+            "generation": "1.0.0",
+            "runtime_root": str(tmp_path),
+            "epoch": 1,
+        }
+        if token is not None:
+            req["token"] = token
+        writer.write((json.dumps(req) + "\n").encode("utf-8"))
+        await writer.drain()
+        ack = json.loads(await asyncio.wait_for(reader.readline(), timeout=2.0))
+        assert ack["ok"] is True
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        assert server.attached == 1
+        assert len(server._attached_connections) == 1
+
+        server.stop()
+        # Wait past close_grace (0.15s); the custody backend must still be live.
+        await asyncio.sleep(0.35)
+        assert not task.done()
+        assert cancelled is False
+        assert server.attached == 1
+
+        release.set()
+        await asyncio.wait_for(task, timeout=2.0)
+        assert cancelled is False
+        assert server.attached == 0
+        assert not server._attached_connections
+    finally:
+        release.set()
+        await ipc.aclose_writer(writer)
+        if not task.done():
+            server.stop()
+            await asyncio.wait_for(task, timeout=2.0)

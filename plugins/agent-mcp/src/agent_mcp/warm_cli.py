@@ -254,7 +254,7 @@ def _spawn_warm_host(
 
 
 def _effective_scope(scope: str, caller_cwd: Path | None) -> tuple[str, Path | None]:
-    """Bind installed-runtime scoped hosts to generation, root, and caller CWD.
+    """Bind scoped hosts to caller CWD, plus generation and root when installed.
 
     Generation-qualified keys let an updated runtime launch its own scoped host
     independently while any older-generation host finishes in-flight calls and
@@ -262,10 +262,10 @@ def _effective_scope(scope: str, caller_cwd: Path | None) -> tuple[str, Path | N
     """
     from . import incoming
 
-    if incoming.launch_generation() is None:
-        return scope, None
-    layout = incoming.require_selected()
     cwd = (caller_cwd or Path.cwd()).resolve()
+    if incoming.launch_generation() is None:
+        return scope, cwd
+    layout = incoming.require_selected()
     gen_tag = f"|gen:{layout[0]}|root:{layout[2].resolve()}" if layout is not None else ""
     return f"{scope}{gen_tag}|cwd:{cwd}", cwd
 
@@ -502,6 +502,7 @@ def try_serve_call(
 ) -> int | None:
     """Invoke ``tool`` via a scoped warm host or running ``serve`` daemon."""
     from . import incoming
+    from .config import ConfigError
 
     try:
         sock, skip_admission = resolve_socket_for_cli(args)
@@ -521,7 +522,7 @@ def try_serve_call(
     except (incoming.AdmissionRefused, incoming.OutcomeUnknown) as exc:
         print(f"agent-mcp call: {exc}", file=sys.stderr)
         return 1
-    except OSError:
+    except (OSError, ConfigError):
         return None
     if not resp.get("ok"):
         print(f"agent-mcp call: {resp.get('error', 'serve error')}", file=sys.stderr)
@@ -557,7 +558,7 @@ def cmd_tools(args: argparse.Namespace) -> int:
         except incoming.AdmissionRefused as exc:
             print(f"agent-mcp tools: {exc}", file=sys.stderr)
             return 1
-        except OSError:
+        except (OSError, ConfigError):
             tools = None
     if tools is None:
         try:

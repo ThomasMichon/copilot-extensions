@@ -123,7 +123,7 @@ def request_fields(handle: Any, bridge: str, *, scoped: bool = False) -> dict[st
     from . import incoming
     from .config import load_config
 
-    if incoming.launch_generation() is None:
+    if not scoped and incoming.launch_generation() is None:
         return {}  # unmanaged development retains its existing peer contract
     return fields_for_peer(
         load_config(bridge, repository_root=Path.cwd()),
@@ -165,7 +165,7 @@ def load_config(
     from . import incoming
 
     supplied = request.get("execution_context")
-    if supplied is None and incoming.launch_generation() is None:
+    if not scoped and supplied is None and incoming.launch_generation() is None:
         return loader(bridge, repository_root=repository_root)
     if not isinstance(supplied, dict) or supplied.get("contract") != _CONTRACT:
         raise SharingUnavailable("caller execution context is required")
