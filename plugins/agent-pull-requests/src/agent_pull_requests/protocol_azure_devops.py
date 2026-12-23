@@ -39,7 +39,6 @@ from .protocol_azure_devops_helpers import (
     votes_observation as _votes_observation,
 )
 from .protocol_base import (
-    ADO_VERDICT_VOTE_CODES,
     ProtocolError,
     ResolvedToken,
     basic_pat_auth_header,
@@ -47,9 +46,17 @@ from .protocol_base import (
     enforce_ado_mutation_allowed,
     http_json_request,
     is_transient_status,
-    normalize_review_event,
     reject_disallowed_mention,
     resolve_driver_token,
+)
+from .protocol_review_writes import (
+    build_ado_thread_context,
+    lookup_ado_vote_code,
+    normalize_ado_review_comments,
+    normalize_ado_review_event,
+    normalize_ado_thread_status,
+    validate_comment_target,
+    validate_provider_thread_id,
 )
 from .repo_config import Protocol, ResolvedRepoConfig, _validate_api_base
 from .watch_contract import PRSnapshot
@@ -59,11 +66,6 @@ _MERGE_STRATEGIES = {
     "squash": "squash",
     "merge": "noFastForward",
     "rebase": "rebase",
-}
-_ADO_VOTE_MAP = {
-    "APPROVED": 10,
-    "CHANGES_REQUESTED": -5,
-    "COMMENTED": 0,
 }
 
 
@@ -753,76 +755,100 @@ class AzureDevOpsProtocolDriver:
             )
         return {"repo": repo, "number": number, "isDraft": False, "provider": "azure-devops"}
 
-    def post_comment(
-        self,
-        repo: str,
-        number: int,
-        body: str,
-        *,
-        config: ResolvedRepoConfig,
-        token: ResolvedToken | None = None,
-        shadow_only: bool = False,
+    def get_thread(
+        self, repo: str, number: int, thread_id: str, *,
+        config: ResolvedRepoConfig, token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        try:
+            tid = validate_provider_thread_id(thread_id, protocol="azure-devops")
+        except ValueError as exc:
+            raise ProtocolError(str(exc)) from None
+        tok = self._token(config, token)
+        url = f"{self._pr_base(config, repo)}/{number}/threads/{tid}?{_API_VERSION}"
+        status, data = self._request("GET", url, token=tok)
+        if status != 200 or not isinstance(data, dict):
+            raise ProtocolError(
+                f"Azure DevOps thread #{tid} read failed (HTTP {status}): {_error_detail(data)}",
+                transient=is_transient_status(status), http_status=status,
+            )
+        return data
+
+    def post_comment(
+        self, repo: str, number: int, body: str, *,
+        path: str | None = None, line: int | None = None, end_line: int | None = None,
+        side: str | None = None, thread_id: str | None = None, commit_sha: str = "",
+        config: ResolvedRepoConfig, token: ResolvedToken | None = None, shadow_only: bool = False,
+    ) -> dict[str, Any]:
+        _ = commit_sha
         enforce_ado_mutation_allowed("post_comment", shadow_only=self.shadow_only or shadow_only)
         reject_disallowed_mention(body, what="comment")
+        try:
+            mode, anchor, raw_tid = validate_comment_target(
+                path=path, line=line, end_line=end_line, side=side, thread_id=thread_id,
+            )
+        except ValueError as exc:
+            raise ProtocolError(str(exc)) from None
+        if mode == "reply":
+            assert raw_tid is not None
+            try:
+                tid = validate_provider_thread_id(raw_tid, protocol="azure-devops")
+            except ValueError as exc:
+                raise ProtocolError(str(exc)) from None
+            tok = self._token(config, token)
+            url = f"{self._pr_base(config, repo)}/{number}/threads/{tid}/comments?{_API_VERSION}"
+            status, data = self._request(
+                "POST", url, token=tok,
+                json_body={"content": body, "parentCommentId": 1, "commentType": 1},
+            )
+            if status not in (200, 201) or not isinstance(data, dict):
+                raise ProtocolError(
+                    f"Azure DevOps thread reply failed (HTTP {status}): {_error_detail(data)}",
+                    transient=is_transient_status(status), http_status=status,
+                )
+            return {
+                "repo": repo, "number": number, "thread_id": tid,
+                "comment_id": str(data.get("id") or ""), "mode": "reply", "provider": "azure-devops",
+            }
         tok = self._token(config, token)
+        payload: dict[str, Any] = {
+            "comments": [{"parentCommentId": 0, "content": body, "commentType": 1}],
+            "status": "active",
+        }
+        ctx: dict[str, Any] | None = None
+        if mode == "inline":
+            assert anchor is not None
+            ctx = build_ado_thread_context(anchor)
+            payload["threadContext"] = ctx
         url = f"{self._pr_base(config, repo)}/{number}/threads?{_API_VERSION}"
-        status, data = self._request(
-            "POST",
-            url,
-            token=tok,
-            json_body={
-                "comments": [{"parentCommentId": 0, "content": body, "commentType": 1}],
-                "status": "active",
-            },
-        )
+        status, data = self._request("POST", url, token=tok, json_body=payload)
         if status not in (200, 201) or not isinstance(data, dict):
             raise ProtocolError(
                 f"Azure DevOps comment failed (HTTP {status}): {_error_detail(data)}",
-                transient=is_transient_status(status),
-                http_status=status,
+                transient=is_transient_status(status), http_status=status,
             )
-        return {
-            "repo": repo,
-            "number": number,
-            "thread_id": str(data.get("id") or ""),
-            "provider": "azure-devops",
+        out: dict[str, Any] = {
+            "repo": repo, "number": number, "thread_id": str(data.get("id") or ""), "provider": "azure-devops",
         }
+        if mode == "inline" and anchor is not None and ctx is not None:
+            out.update({
+                "path": ctx["filePath"], "line": anchor["line"],
+                "end_line": anchor["end_line"], "side": anchor["side"], "mode": "inline",
+            })
+        return out
 
     def submit_review(
-        self,
-        repo: str,
-        number: int,
-        *,
-        event: str,
-        body: str = "",
-        commit_sha: str = "",
-        comments: tuple[dict[str, Any], ...] = (),
-        config: ResolvedRepoConfig,
-        token: ResolvedToken | None = None,
-        shadow_only: bool = False,
+        self, repo: str, number: int, *, event: str, body: str = "", commit_sha: str = "",
+        comments: tuple[dict[str, Any], ...] = (), config: ResolvedRepoConfig,
+        token: ResolvedToken | None = None, shadow_only: bool = False,
     ) -> dict[str, Any]:
-        raw_vote = ADO_VERDICT_VOTE_CODES.get(event.strip().upper()) if isinstance(event, str) else None
+        raw_vote = lookup_ado_vote_code(event)
         enforce_ado_mutation_allowed(
             "submit_review", shadow_only=self.shadow_only or shadow_only, vote=raw_vote,
         )
-        canonical = normalize_review_event(event)
+        canonical, vote = normalize_ado_review_event(event)
         if body:
             reject_disallowed_mention(body, what="review")
-        validated_inline: list[tuple[str, int, str]] = []
-        for item in comments:
-            text = str(item.get("body") or "").strip()
-            path = str(item.get("path") or "").strip()
-            raw_line = item.get("line")
-            if not text:
-                raise ProtocolError("Azure DevOps inline review comment requires non-empty body")
-            reject_disallowed_mention(text, what="review comment")
-            if not path or type(raw_line) is not int or raw_line < 1:
-                raise ProtocolError(
-                    "Azure DevOps inline review comment requires non-empty path and positive integer line"
-                )
-            norm_path = path if path.startswith("/") else f"/{path}"
-            validated_inline.append((norm_path, raw_line, text))
+        validated_inline = normalize_ado_review_comments(comments)
         if canonical == "COMMENTED" and not body.strip() and not validated_inline:
             raise ProtocolError("COMMENTED review requires a non-empty body or inline comments")
 
@@ -839,27 +865,20 @@ class AzureDevOpsProtocolDriver:
 
         # Publish inline review threads before/with the verdict so feedback is never silently dropped.
         inline_thread_ids: list[str] = []
-        for norm_path, line_num, text in validated_inline:
+        for anchor, text in validated_inline:
             t_url = f"{self._pr_base(config, repo)}/{number}/threads?{_API_VERSION}"
             t_status, t_data = self._request(
-                "POST",
-                t_url,
-                token=tok,
+                "POST", t_url, token=tok,
                 json_body={
                     "comments": [{"parentCommentId": 0, "content": text, "commentType": 1}],
                     "status": "active",
-                    "threadContext": {
-                        "filePath": norm_path,
-                        "rightFileStart": {"line": line_num, "offset": 1},
-                        "rightFileEnd": {"line": line_num, "offset": 1},
-                    },
+                    "threadContext": build_ado_thread_context(anchor),
                 },
             )
             if t_status not in (200, 201) or not isinstance(t_data, dict):
                 raise ProtocolError(
                     f"Azure DevOps inline review thread failed (HTTP {t_status}): {_error_detail(t_data)}",
-                    transient=is_transient_status(t_status),
-                    http_status=t_status,
+                    transient=is_transient_status(t_status), http_status=t_status,
                 )
             inline_thread_ids.append(str(t_data.get("id") or ""))
 
@@ -867,68 +886,48 @@ class AzureDevOpsProtocolDriver:
             self.post_comment(repo, number, body, config=config, token=tok)
 
         # COMMENTED must never PUT vote=0, which would erase an existing approval/rejection vote.
-        if canonical == "COMMENTED":
+        # NO_VOTE explicitly sets vote=0 to clear an existing vote.
+        if vote is None:
             return {
-                "repo": repo,
-                "number": number,
-                "reviewer_id": "",
-                "vote": None,
-                "state": canonical,
-                "inline_thread_ids": inline_thread_ids,
-                "provider": "azure-devops",
+                "repo": repo, "number": number, "reviewer_id": "", "vote": None,
+                "state": canonical, "inline_thread_ids": inline_thread_ids, "provider": "azure-devops",
             }
 
         uid = self._authenticated_user_id(config, tok)
-        vote = _ADO_VOTE_MAP[canonical]
         url = f"{self._pr_base(config, repo)}/{number}/reviewers/{quote(uid, safe='')}?{_API_VERSION}"
         status, data = self._request("PUT", url, token=tok, json_body={"vote": vote})
         if status not in (200, 201):
             raise ProtocolError(
                 f"Azure DevOps vote submission failed (HTTP {status}): {_error_detail(data)}",
-                transient=is_transient_status(status),
-                http_status=status,
+                transient=is_transient_status(status), http_status=status,
             )
         return {
-            "repo": repo,
-            "number": number,
-            "reviewer_id": uid,
-            "vote": vote,
-            "state": canonical,
-            "inline_thread_ids": inline_thread_ids,
-            "provider": "azure-devops",
+            "repo": repo, "number": number, "reviewer_id": uid, "vote": vote,
+            "state": canonical, "inline_thread_ids": inline_thread_ids, "provider": "azure-devops",
         }
 
     def set_thread_resolved(
-        self,
-        repo: str,
-        number: int,
-        thread_id: str,
-        *,
-        resolved: bool,
-        config: ResolvedRepoConfig,
+        self, repo: str, number: int, thread_id: str, *, resolved: bool,
+        resolution_status: str | None = None, config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
         enforce_ado_mutation_allowed("set_thread_resolved", shadow_only=self.shadow_only)
-        tid = thread_id.strip()
-        if not tid or not tid.isdigit():
-            raise ProtocolError(f"Azure DevOps thread_id must be a numeric id, got {thread_id!r}")
+        try:
+            tid = validate_provider_thread_id(thread_id, protocol="azure-devops")
+        except ValueError as exc:
+            raise ProtocolError(str(exc)) from None
+        target_status = normalize_ado_thread_status(resolution_status, resolved=resolved)
         tok = self._token(config, token)
-        target_status = "fixed" if resolved else "active"
         url = f"{self._pr_base(config, repo)}/{number}/threads/{tid}?{_API_VERSION}"
         status, data = self._request("PATCH", url, token=tok, json_body={"status": target_status})
         if status != 200:
             raise ProtocolError(
                 f"Azure DevOps thread #{tid} update failed (HTTP {status}): {_error_detail(data)}",
-                transient=is_transient_status(status),
-                http_status=status,
+                transient=is_transient_status(status), http_status=status,
             )
         return {
-            "repo": repo,
-            "number": number,
-            "thread_id": tid,
-            "status": target_status,
-            "is_resolved": resolved,
-            "provider": "azure-devops",
+            "repo": repo, "number": number, "thread_id": tid,
+            "status": target_status, "is_resolved": resolved, "provider": "azure-devops",
         }
 
     def request_review(

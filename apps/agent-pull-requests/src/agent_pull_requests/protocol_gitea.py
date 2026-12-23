@@ -867,97 +867,80 @@ class GiteaProtocolDriver:
         }
 
     def post_comment(
-        self,
-        repo: str,
-        number: int,
-        body: str,
-        *,
-        config: ResolvedRepoConfig,
-        token: ResolvedToken | None = None,
+        self, repo: str, number: int, body: str, *,
+        path: str | None = None, line: int | None = None, end_line: int | None = None,
+        side: str | None = None, thread_id: str | None = None, commit_sha: str = "",
+        config: ResolvedRepoConfig, token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        from .protocol_review_writes import build_gitea_review_comment, validate_comment_target
         reject_disallowed_mention(body, what="comment")
+        try:
+            mode, anchor, _ = validate_comment_target(
+                path=path, line=line, end_line=end_line, side=side, thread_id=thread_id,
+            )
+        except ValueError as exc:
+            raise ProtocolError(str(exc)) from None
+        if mode == "reply":
+            raise ProtocolError("Gitea REST v1 does not support per-thread replies via API")
+        if mode == "inline":
+            assert anchor is not None
+            gitea_comment = build_gitea_review_comment(anchor, body)
+            res = self.submit_review(
+                repo, number, event="COMMENTED", body="", commit_sha=commit_sha,
+                comments=(gitea_comment,), config=config, token=token,
+            )
+            return {
+                "repo": repo, "number": number, "review_id": res["review_id"],
+                "path": anchor["path"], "line": anchor["line"], "side": anchor["side"],
+                "mode": "inline", "provider": "gitea",
+            }
         tok = self._token(config, token)
         status, data = self._request(
-            "POST",
-            f"{self._repo_path(repo)}/issues/{number}/comments",
-            config=config,
-            token=tok,
-            json_body={"body": body},
+            "POST", f"{self._repo_path(repo)}/issues/{number}/comments",
+            config=config, token=tok, json_body={"body": body},
         )
         if status not in (200, 201) or not isinstance(data, dict):
             raise ProtocolError(
                 f"Gitea comment failed (HTTP {status}): {_error_detail(data)}",
-                transient=is_transient_status(status),
-                http_status=status,
+                transient=is_transient_status(status), http_status=status,
             )
         return {
-            "repo": repo,
-            "number": number,
-            "comment_id": str(data.get("id") or ""),
-            "url": str(data.get("html_url") or ""),
-            "provider": "gitea",
+            "repo": repo, "number": number, "comment_id": str(data.get("id") or ""),
+            "url": str(data.get("html_url") or ""), "provider": "gitea",
         }
 
     def submit_review(
-        self,
-        repo: str,
-        number: int,
-        *,
-        event: str,
-        body: str = "",
-        commit_sha: str = "",
-        comments: tuple[dict[str, Any], ...] = (),
-        config: ResolvedRepoConfig,
-        token: ResolvedToken | None = None,
+        self, repo: str, number: int, *, event: str, body: str = "", commit_sha: str = "",
+        comments: tuple[dict[str, Any], ...] = (), config: ResolvedRepoConfig, token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        from .protocol_review_writes import normalize_gitea_review_comments
         canonical = normalize_review_event(event)
         if body:
             reject_disallowed_mention(body, what="review")
-        for item in comments:
-            text = str(item.get("body") or "")
-            if text:
-                reject_disallowed_mention(text, what="review comment")
+        normalized_comments = normalize_gitea_review_comments(comments) if comments else []
         tok = self._token(config, token)
         payload: dict[str, Any] = {"event": _GITEA_REVIEW_EVENT[canonical], "body": body}
         if commit_sha:
             payload["commit_id"] = commit_sha
-        if comments:
-            payload["comments"] = list(comments)
+        if normalized_comments:
+            payload["comments"] = normalized_comments
         status, data = self._request(
-            "POST",
-            f"{self._repo_path(repo)}/pulls/{number}/reviews",
-            config=config,
-            token=tok,
-            json_body=payload,
+            "POST", f"{self._repo_path(repo)}/pulls/{number}/reviews",
+            config=config, token=tok, json_body=payload,
         )
         if status not in (200, 201) or not isinstance(data, dict):
             raise ProtocolError(
                 f"Gitea review submission failed (HTTP {status}): {_error_detail(data)}",
-                transient=is_transient_status(status),
-                http_status=status,
+                transient=is_transient_status(status), http_status=status,
             )
-        return {
-            "repo": repo,
-            "number": number,
-            "review_id": str(data.get("id") or ""),
-            "state": canonical,
-            "provider": "gitea",
-        }
+        return {"repo": repo, "number": number, "review_id": str(data.get("id") or ""), "state": canonical, "provider": "gitea"}
 
     def set_thread_resolved(
-        self,
-        repo: str,
-        number: int,
-        thread_id: str,
-        *,
-        resolved: bool,
-        config: ResolvedRepoConfig,
-        token: ResolvedToken | None = None,
+        self, repo: str, number: int, thread_id: str, *, resolved: bool,
+        resolution_status: str | None = None, config: ResolvedRepoConfig, token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
-        _ = (repo, number, thread_id, resolved, config, token)
-        raise ProtocolError(
-            "Gitea REST v1 does not support per-thread resolution via API"
-        )
+        _ = (repo, number, thread_id, resolved, resolution_status, config, token)
+        raise ProtocolError("Gitea REST v1 does not support per-thread resolution via API")
 
     def request_review(
         self, repo: str, number: int, *, reviewer: str = "",

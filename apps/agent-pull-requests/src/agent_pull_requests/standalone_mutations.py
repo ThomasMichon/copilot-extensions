@@ -19,8 +19,15 @@ from .cli_convergence import (
     sanitize_outbound_mentions,
 )
 from .create_attribution import append_source_comment, source_comments
-from .protocol_base import ProtocolError, normalize_review_event
+from .protocol_base import ProtocolError
 from .protocol_drivers import get_protocol_driver
+from .protocol_review_writes import (
+    load_review_comments_file,
+    normalize_ado_thread_status,
+    normalize_provider_review_event,
+    validate_comment_target,
+    validate_provider_thread_id,
+)
 from .repo_config import ResolvedRepoConfig
 from .standalone_cli import (
     emit_error,
@@ -36,6 +43,12 @@ from .standalone_cli import (
     run_research,
     run_rounds,
     run_threads,
+)
+from .standalone_dry_run import emit_create_or_merge_error
+from .standalone_review_dry_run import (
+    execute_comment_dry_run,
+    execute_review_dry_run,
+    execute_thread_resolution_dry_run,
 )
 from .standalone_create_merge import (
     create_via_driver as create_via_driver,
@@ -515,31 +528,73 @@ def run_comment(
     state_root: Path | None = None,
 ) -> int:
     json_mode = bool(getattr(args, "json", False))
+    is_dry = bool(getattr(args, "dry_run", False))
     root = resolve_state_root(explicit=state_root)
     try:
-        if getattr(args, "dry_run", False):
-            if not convergence_enabled():
-                raise ValueError("--dry-run is disabled for comment")
-            print(json.dumps(build_mutation_dry_run(args).to_dict(), indent=2, sort_keys=True))
-            return 0
+        if is_dry and not convergence_enabled():
+            raise ValueError("--dry-run is disabled for comment")
         if getattr(args, "operation_id", None) is not None:
             raise ValueError(
                 "--operation-id receipt reconciliation requires an explicit --worktrees-command; "
                 "refusing to discard retry identity on standalone comment"
             )
         body = _read_text_input(args, text_attr="body", file_attr="body_file", required=True)
+        mode, anchor, raw_tid = validate_comment_target(
+            path=getattr(args, "path", None),
+            line=getattr(args, "line", None),
+            end_line=getattr(args, "end_line", None),
+            side=getattr(args, "side", None),
+            thread_id=getattr(args, "thread", None),
+        )
         repo, number, config = resolve_pr_target(args, verb="comment", state_root=root)
         driver = get_protocol_driver(config.protocol)
-        _verify_expected_head(driver, repo, number, getattr(args, "expected_head", None), config=config)
-        result = driver.post_comment(repo, number, body, config=config)
+        if is_dry:
+            return execute_comment_dry_run(
+                args,
+                driver=driver,
+                repo=repo,
+                number=number,
+                body=body,
+                mode=mode,
+                anchor=anchor,
+                thread_id=raw_tid,
+                config=config,
+            )
+        validated_tid: str | None = None
+        if mode == "reply":
+            assert raw_tid is not None
+            validated_tid = validate_provider_thread_id(raw_tid, protocol=config.protocol)
+        observed_head = _verify_expected_head(
+            driver, repo, number, getattr(args, "expected_head", None), config=config,
+        )
+        post_kwargs: dict[str, Any] = {}
+        if mode == "reply" and validated_tid is not None:
+            post_kwargs["thread_id"] = validated_tid
+        elif mode == "inline" and anchor is not None:
+            post_kwargs["path"] = anchor["path"]
+            post_kwargs["line"] = anchor["line"]
+            if anchor["end_line"] != anchor["line"]:
+                post_kwargs["end_line"] = anchor["end_line"]
+            if anchor["side"] != "RIGHT":
+                post_kwargs["side"] = anchor["side"]
+            if observed_head:
+                post_kwargs["commit_sha"] = observed_head
+        result = driver.post_comment(repo, number, body, config=config, **post_kwargs)
         result.setdefault("ok", True)
         enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root)
         notify_master_refresh_hint(repo, number, config=config, state_root=root)
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
-        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
+        emit_create_or_merge_error(
+            str(exc), json_mode=json_mode, is_dry=is_dry,
+            repo=getattr(args, "repo", None), number=getattr(args, "number", None), exc=exc,
+        )
         return 2 if isinstance(exc, ValueError) else 1
     if json_mode:
         print(json.dumps(result, indent=2, sort_keys=True))
+    elif mode == "reply":
+        print(f"replied to thread {validated_tid} on {repo}#{number}")
+    elif mode == "inline" and anchor is not None:
+        print(f"commented on {repo}#{number} at {anchor['path']}:{anchor['line']}")
     else:
         print(f"commented on {repo}#{number}")
     return 0
@@ -552,13 +607,11 @@ def run_review(
     state_root: Path | None = None,
 ) -> int:
     json_mode = bool(getattr(args, "json", False))
+    is_dry = bool(getattr(args, "dry_run", False))
     root = resolve_state_root(explicit=state_root)
     try:
-        if getattr(args, "dry_run", False):
-            if not convergence_enabled():
-                raise ValueError("--dry-run is disabled for review")
-            print(json.dumps(build_mutation_dry_run(args).to_dict(), indent=2, sort_keys=True))
-            return 0
+        if is_dry and not convergence_enabled():
+            raise ValueError("--dry-run is disabled for review")
         if getattr(args, "operation_id", None) is not None:
             raise ValueError(
                 "--operation-id receipt reconciliation requires an explicit --worktrees-command; "
@@ -567,18 +620,43 @@ def run_review(
         raw_event = getattr(args, "event", None)
         if not raw_event:
             raise ValueError(
-                "review requires --approve, --request-changes, --comment, or "
-                "--event APPROVED|CHANGES_REQUESTED|COMMENTED"
+                "review requires --approve, --request-changes, --comment, "
+                "--approve-with-suggestions, --wait-for-author, --reject, --reset-vote, "
+                "or --event <VERDICT>"
             )
-        event = normalize_review_event(str(raw_event))
         body = _read_text_input(args, text_attr="body", file_attr="body_file", required=False)
+        comments_file = getattr(args, "comments_file", None)
+        comments: tuple[dict[str, Any], ...] = (
+            load_review_comments_file(
+                str(comments_file),
+                allow_mentions=bool(getattr(args, "allow_mentions", False)),
+            )
+            if comments_file is not None
+            else ()
+        )
         repo, number, config = resolve_pr_target(args, verb="review", state_root=root)
         driver = get_protocol_driver(config.protocol)
+        if is_dry:
+            return execute_review_dry_run(
+                args,
+                driver=driver,
+                repo=repo,
+                number=number,
+                raw_event=str(raw_event),
+                body=body,
+                comments=comments,
+                config=config,
+            )
+        event, _ado_vote = normalize_provider_review_event(str(raw_event), protocol=config.protocol)
         observed_head = _verify_expected_head(
             driver, repo, number, getattr(args, "expected_head", None), config=config,
         )
+        review_kwargs: dict[str, Any] = {}
+        if comments:
+            review_kwargs["comments"] = comments
         result = driver.submit_review(
             repo, number, event=event, body=body, commit_sha=observed_head, config=config,
+            **review_kwargs,
         )
         result.setdefault("ok", True)
         # Automatically enroll single-PR reviewer lifetime subscription until merge/close/abandon.
@@ -592,7 +670,10 @@ def run_review(
             result["subscription_scope"] = sub_obj.get("scope")
             result["subscription_perspective"] = sub_obj.get("perspective")
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
-        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
+        emit_create_or_merge_error(
+            str(exc), json_mode=json_mode, is_dry=is_dry,
+            repo=getattr(args, "repo", None), number=getattr(args, "number", None), exc=exc,
+        )
         return 2 if isinstance(exc, ValueError) else 1
     if json_mode:
         print(json.dumps(result, indent=2, sort_keys=True))
@@ -609,13 +690,11 @@ def run_thread_resolution(
     state_root: Path | None = None,
 ) -> int:
     json_mode = bool(getattr(args, "json", False))
+    is_dry = bool(getattr(args, "dry_run", False))
     root = resolve_state_root(explicit=state_root)
     try:
-        if getattr(args, "dry_run", False):
-            if not convergence_enabled():
-                raise ValueError(f"--dry-run is disabled for {args.command}")
-            print(json.dumps(build_mutation_dry_run(args).to_dict(), indent=2, sort_keys=True))
-            return 0
+        if is_dry and not convergence_enabled():
+            raise ValueError(f"--dry-run is disabled for {args.command}")
         if (
             getattr(args, "expected_candidate", None) is not None
             or getattr(args, "expected_thread", None) is not None
@@ -625,10 +704,37 @@ def run_thread_resolution(
                 f"guarded {args.command} (--expected-candidate/--expected-thread/--operation-id) "
                 "requires an explicit --worktrees-command"
             )
+        raw_status = getattr(args, "status", None)
         repo, number, config = resolve_pr_target(args, verb=str(args.command), state_root=root)
         driver = get_protocol_driver(config.protocol)
+        if is_dry:
+            return execute_thread_resolution_dry_run(
+                args,
+                driver=driver,
+                repo=repo,
+                number=number,
+                thread_id=str(args.thread),
+                resolved=resolved,
+                resolution_status=raw_status,
+                config=config,
+            )
+        validated_tid = validate_provider_thread_id(str(args.thread), protocol=config.protocol)
+        if raw_status is not None:
+            if config.protocol == "azure-devops":
+                try:
+                    normalize_ado_thread_status(raw_status, resolved=resolved)
+                except ProtocolError as exc:
+                    raise ValueError(str(exc)) from None
+            elif raw_status.strip().lower() not in {"", "fixed"}:
+                raise ValueError(
+                    f"--status {raw_status!r} is only supported on Azure DevOps repositories; "
+                    "GitHub thread resolution only supports resolved/unresolved"
+                )
+        res_kwargs: dict[str, Any] = {}
+        if raw_status is not None:
+            res_kwargs["resolution_status"] = raw_status
         result = driver.set_thread_resolved(
-            repo, number, str(args.thread), resolved=resolved, config=config,
+            repo, number, validated_tid, resolved=resolved, config=config, **res_kwargs,
         )
         result.setdefault("ok", True)
         sub_res = enroll_for_review_lifecycle(
@@ -639,7 +745,10 @@ def run_thread_resolution(
         if isinstance(sub_obj, dict):
             result["subscription_id"] = sub_obj.get("subscription_id")
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
-        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
+        emit_create_or_merge_error(
+            str(exc), json_mode=json_mode, is_dry=is_dry,
+            repo=getattr(args, "repo", None), number=getattr(args, "number", None), exc=exc,
+        )
         return 2 if isinstance(exc, ValueError) else 1
     if json_mode:
         print(json.dumps(result, indent=2, sort_keys=True))

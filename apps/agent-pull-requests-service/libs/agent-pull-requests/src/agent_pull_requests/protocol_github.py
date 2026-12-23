@@ -14,6 +14,9 @@ from urllib.parse import quote, urlsplit
 
 from .cli_convergence import CHECKS_QUERY, LIST_QUERY
 from .github_contract import (
+    ADD_THREAD_REPLY_MUTATION as _ADD_THREAD_REPLY_MUTATION,
+)
+from .github_contract import (
     ENABLE_AUTO_MERGE_MUTATION as _ENABLE_AUTO_MERGE_MUTATION,
 )
 from .github_contract import (
@@ -787,104 +790,16 @@ class GitHubProtocolDriver:
         self._graphql(_MARK_READY_MUTATION, {"prId": pr_id}, config=config, token=tok)
         return {"repo": repo, "number": number, "isDraft": False, "provider": "github"}
 
-    def post_comment(
-        self,
-        repo: str,
-        number: int,
-        body: str,
-        *,
-        config: ResolvedRepoConfig,
-        token: ResolvedToken | None = None,
-    ) -> dict[str, Any]:
-        reject_disallowed_mention(body, what="comment")
-        owner, name = parse_repo_slug(repo)
+    def verify_thread_owner(
+        self, repo: str, number: int, thread_id: str, *,
+        config: ResolvedRepoConfig, token: ResolvedToken | None = None,
+    ) -> str:
+        from .protocol_review_writes import validate_provider_thread_id
+        try:
+            tid = validate_provider_thread_id(thread_id, protocol="github")
+        except ValueError as exc:
+            raise ProtocolError(str(exc)) from None
         tok = self._token(config, token)
-        status, data = self._rest(
-            "POST",
-            f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/issues/{number}/comments",
-            config=config,
-            token=tok,
-            json_body={"body": body},
-        )
-        if status not in (200, 201) or not isinstance(data, dict):
-            raise ProtocolError(
-                f"GitHub comment failed (HTTP {status}): {_error_detail(data)}",
-                transient=is_transient_status(status),
-                http_status=status,
-            )
-        return {
-            "repo": repo,
-            "number": number,
-            "comment_id": str(data.get("id") or ""),
-            "url": str(data.get("html_url") or ""),
-            "provider": "github",
-        }
-
-    def submit_review(
-        self,
-        repo: str,
-        number: int,
-        *,
-        event: str,
-        body: str = "",
-        commit_sha: str = "",
-        comments: tuple[dict[str, Any], ...] = (),
-        config: ResolvedRepoConfig,
-        token: ResolvedToken | None = None,
-    ) -> dict[str, Any]:
-        canonical = normalize_review_event(event)
-        if body:
-            reject_disallowed_mention(body, what="review")
-        for item in comments:
-            text = str(item.get("body") or "")
-            if text:
-                reject_disallowed_mention(text, what="review comment")
-        owner, name = parse_repo_slug(repo)
-        tok = self._token(config, token)
-        payload: dict[str, Any] = {"event": _GITHUB_REVIEW_EVENT[canonical]}
-        if body:
-            payload["body"] = body
-        if commit_sha:
-            payload["commit_id"] = commit_sha
-        if comments:
-            payload["comments"] = list(comments)
-        status, data = self._rest(
-            "POST",
-            f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/pulls/{number}/reviews",
-            config=config,
-            token=tok,
-            json_body=payload,
-        )
-        if status not in (200, 201) or not isinstance(data, dict):
-            raise ProtocolError(
-                f"GitHub review submission failed (HTTP {status}): {_error_detail(data)}",
-                transient=is_transient_status(status),
-                http_status=status,
-            )
-        return {
-            "repo": repo,
-            "number": number,
-            "review_id": str(data.get("id") or ""),
-            "state": canonical,
-            "url": str(data.get("html_url") or ""),
-            "provider": "github",
-        }
-
-    def set_thread_resolved(
-        self,
-        repo: str,
-        number: int,
-        thread_id: str,
-        *,
-        resolved: bool,
-        config: ResolvedRepoConfig,
-        token: ResolvedToken | None = None,
-    ) -> dict[str, Any]:
-        tid = thread_id.strip()
-        if not tid:
-            raise ProtocolError("thread_id is required")
-        tok = self._token(config, token)
-        # Verify the globally unique GraphQL node belongs to (repo, number) before mutating.
         owner_payload = self._graphql(
             _THREAD_OWNER_QUERY, {"threadId": tid}, config=config, token=tok,
         )
@@ -903,14 +818,113 @@ class GitHubProtocolDriver:
                 f"GitHub review thread {tid!r} does not belong to {repo}#{number} "
                 f"(belongs to {actual_repo or 'unknown'}#{actual_number}); refusing mutation"
             )
+        return tid
+
+    def post_comment(
+        self, repo: str, number: int, body: str, *,
+        path: str | None = None, line: int | None = None, end_line: int | None = None,
+        side: str | None = None, thread_id: str | None = None, commit_sha: str = "",
+        config: ResolvedRepoConfig, token: ResolvedToken | None = None,
+    ) -> dict[str, Any]:
+        from .protocol_review_writes import build_github_review_comment, validate_comment_target
+        reject_disallowed_mention(body, what="comment")
+        try:
+            mode, anchor, raw_tid = validate_comment_target(
+                path=path, line=line, end_line=end_line, side=side, thread_id=thread_id,
+            )
+        except ValueError as exc:
+            raise ProtocolError(str(exc)) from None
+        if mode == "reply":
+            assert raw_tid is not None
+            tok = self._token(config, token)
+            tid = self.verify_thread_owner(repo, number, raw_tid, config=config, token=tok)
+            resp = self._graphql(
+                _ADD_THREAD_REPLY_MUTATION, {"threadId": tid, "body": body}, config=config, token=tok,
+            )
+            reply = ((resp.get("data") or {}).get("addPullRequestReviewThreadReply") or {}).get("comment") or {}
+            return {
+                "repo": repo, "number": number, "thread_id": tid,
+                "comment_id": str(reply.get("id") or ""), "url": str(reply.get("url") or ""),
+                "mode": "reply", "provider": "github",
+            }
+        if mode == "inline":
+            assert anchor is not None
+            gh_comment = build_github_review_comment(anchor, body)
+            res = self.submit_review(
+                repo, number, event="COMMENTED", body="", commit_sha=commit_sha,
+                comments=(gh_comment,), config=config, token=token,
+            )
+            return {
+                "repo": repo, "number": number, "review_id": res["review_id"], "url": res.get("url", ""),
+                "path": anchor["path"], "line": anchor["line"], "end_line": anchor["end_line"],
+                "side": anchor["side"], "mode": "inline", "provider": "github",
+            }
+        owner, name = parse_repo_slug(repo)
+        tok = self._token(config, token)
+        status, data = self._rest(
+            "POST",
+            f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/issues/{number}/comments",
+            config=config, token=tok, json_body={"body": body},
+        )
+        if status not in (200, 201) or not isinstance(data, dict):
+            raise ProtocolError(
+                f"GitHub comment failed (HTTP {status}): {_error_detail(data)}",
+                transient=is_transient_status(status), http_status=status,
+            )
+        return {
+            "repo": repo, "number": number, "comment_id": str(data.get("id") or ""),
+            "url": str(data.get("html_url") or ""), "provider": "github",
+        }
+
+    def submit_review(
+        self, repo: str, number: int, *, event: str, body: str = "", commit_sha: str = "",
+        comments: tuple[dict[str, Any], ...] = (), config: ResolvedRepoConfig, token: ResolvedToken | None = None,
+    ) -> dict[str, Any]:
+        from .protocol_review_writes import normalize_github_review_comments
+        canonical = normalize_review_event(event)
+        if body:
+            reject_disallowed_mention(body, what="review")
+        normalized_comments = normalize_github_review_comments(comments) if comments else []
+        owner, name = parse_repo_slug(repo)
+        tok = self._token(config, token)
+        payload: dict[str, Any] = {"event": _GITHUB_REVIEW_EVENT[canonical]}
+        if body:
+            payload["body"] = body
+        if commit_sha:
+            payload["commit_id"] = commit_sha
+        if normalized_comments:
+            payload["comments"] = normalized_comments
+        status, data = self._rest(
+            "POST",
+            f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/pulls/{number}/reviews",
+            config=config, token=tok, json_body=payload,
+        )
+        if status not in (200, 201) or not isinstance(data, dict):
+            raise ProtocolError(
+                f"GitHub review submission failed (HTTP {status}): {_error_detail(data)}",
+                transient=is_transient_status(status), http_status=status,
+            )
+        return {
+            "repo": repo, "number": number, "review_id": str(data.get("id") or ""),
+            "state": canonical, "url": str(data.get("html_url") or ""), "provider": "github",
+        }
+
+    def set_thread_resolved(
+        self, repo: str, number: int, thread_id: str, *, resolved: bool,
+        resolution_status: str | None = None, config: ResolvedRepoConfig, token: ResolvedToken | None = None,
+    ) -> dict[str, Any]:
+        if resolution_status is not None and resolution_status.strip().lower() not in {"", "fixed"}:
+            raise ProtocolError(
+                f"GitHub thread resolution does not support --status {resolution_status!r}; "
+                "omit --status or use 'fixed'"
+            )
+        tok = self._token(config, token)
+        tid = self.verify_thread_owner(repo, number, thread_id, config=config, token=tok)
         mutation = _RESOLVE_THREAD_MUTATION if resolved else _UNRESOLVE_THREAD_MUTATION
         self._graphql(mutation, {"threadId": tid}, config=config, token=tok)
         return {
-            "repo": repo,
-            "number": number,
-            "thread_id": tid,
-            "is_resolved": resolved,
-            "provider": "github",
+            "repo": repo, "number": number, "thread_id": tid,
+            "is_resolved": resolved, "provider": "github",
         }
 
     def request_review(

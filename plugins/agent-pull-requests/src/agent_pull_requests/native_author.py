@@ -104,12 +104,77 @@ def add_parsers(subparsers: Any, *, repo_type: Any, handler: Any) -> None:
             author.add_argument("--number", default=None, type=int)
             author.add_argument("--expected-head", default=None)
             author.add_argument("--operation-id", default=None)
+            if name == "comment":
+                author.add_argument(
+                    "--path",
+                    default=None,
+                    help="repository-relative file path for an inline review comment (standalone)",
+                )
+                author.add_argument(
+                    "--line",
+                    default=None,
+                    type=int,
+                    help="1-based start line number for an inline review comment (standalone)",
+                )
+                author.add_argument(
+                    "--end-line",
+                    default=None,
+                    type=int,
+                    dest="end_line",
+                    help="1-based inclusive end line for a multi-line inline comment (standalone)",
+                )
+                author.add_argument(
+                    "--side",
+                    default=None,
+                    choices=("RIGHT", "LEFT", "right", "left"),
+                    help="diff side for an inline comment: RIGHT (default) or LEFT (standalone)",
+                )
+                author.add_argument(
+                    "--thread",
+                    default=None,
+                    type=parse_thread_id,
+                    help="existing review thread ID to reply to (standalone)",
+                )
             if name == "review":
                 verdict = author.add_mutually_exclusive_group()
                 verdict.add_argument("--event", default=None)
                 verdict.add_argument("--approve", dest="event", action="store_const", const="APPROVED")
+                verdict.add_argument(
+                    "--approve-with-suggestions",
+                    dest="event",
+                    action="store_const",
+                    const="APPROVED_WITH_SUGGESTIONS",
+                    help="submit Azure DevOps +5 Approved with suggestions verdict (standalone ADO)",
+                )
                 verdict.add_argument("--request-changes", dest="event", action="store_const", const="CHANGES_REQUESTED")
+                verdict.add_argument(
+                    "--wait-for-author",
+                    dest="event",
+                    action="store_const",
+                    const="WAITING_FOR_AUTHOR",
+                    help="submit Azure DevOps -5 Waiting for author verdict (standalone ADO)",
+                )
+                verdict.add_argument(
+                    "--reject",
+                    dest="event",
+                    action="store_const",
+                    const="REJECTED",
+                    help="submit Azure DevOps -10 Rejected verdict (standalone ADO)",
+                )
+                verdict.add_argument(
+                    "--reset-vote",
+                    dest="event",
+                    action="store_const",
+                    const="NO_VOTE",
+                    help="submit Azure DevOps 0 No vote verdict to clear an existing vote (standalone ADO)",
+                )
                 verdict.add_argument("--comment", dest="event", action="store_const", const="COMMENTED")
+                author.add_argument(
+                    "--comments-file",
+                    default=None,
+                    dest="comments_file",
+                    help="UTF-8 JSON file of inline review comments [{path, line, [end_line], [side], body}] (standalone)",
+                )
             feedback_body = author.add_mutually_exclusive_group(required=(name == "comment"))
             feedback_body.add_argument("--body")
             feedback_body.add_argument("--body-file")
@@ -117,6 +182,13 @@ def add_parsers(subparsers: Any, *, repo_type: Any, handler: Any) -> None:
         if name in ("resolve-thread", "reopen-thread"):
             author.add_argument("--number", default=None, type=int)
             author.add_argument("--thread", required=True, type=parse_thread_id)
+            if name == "resolve-thread":
+                author.add_argument(
+                    "--status",
+                    default=None,
+                    choices=("fixed", "closed", "wontfix", "bydesign"),
+                    help="Azure DevOps thread resolution status (default: fixed; standalone ADO only)",
+                )
             author.add_argument("--expected-candidate", default=None)
             author.add_argument("--expected-thread", default=None)
             author.add_argument("--operation-id", default=None)
