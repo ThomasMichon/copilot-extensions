@@ -284,6 +284,12 @@ def test_owned_application_launcher_can_be_repaired_without_current_card(
         other.unlink()
 
     installed.write_text("raise AssertionError('unverified installed code ran')", encoding="utf-8")
+    if card_state == "indirect":
+        prior_link_check = owner["_is_link_or_reparse_point"]
+        monkeypatch.setitem(
+            owner, "_is_link_or_reparse_point", lambda path: path == installed or prior_link_check(path),
+        )
+        api["validate_manager_ownership"](root, staged)
     primary = commands / ("worktree-manager.cmd" if os.name == "nt" else "worktree-manager")
     primary.write_bytes(primary.read_bytes() + b"\nforeign command\n")
     with pytest.raises(RuntimeError, match="Foreign Manager command preserved"):

@@ -557,6 +557,20 @@ def _healthy(adoption: Adoption, env: dict[str, str]) -> bool:
     return registered is not None and registered.returncode == 0 and providers._parse_comparable_version(registered.stdout) == version
 
 
+def _repaired_manager_is_healthy(adoption: Adoption, env: dict[str, str]) -> bool:
+    if not adoption.advisory_cards:
+        return _healthy(adoption, env)
+    repaired = adopted_manager()
+    if (
+        repaired is None or repaired.root != adoption.root or repaired.command != adoption.command
+        or repaired.minimum_version < adoption.minimum_version
+    ):
+        return False
+    healthy = _healthy(repaired, env)
+    repaired.verify()
+    return healthy
+
+
 def recover() -> dict[str, str]:
     adoption = adopted_manager()
     if adoption is None:
@@ -666,7 +680,7 @@ def _repair(adoption: Adoption, env: dict[str, str]) -> dict[str, str]:
         if result.returncode:
             detail = update_events.bounded((result.stdout or "") + (result.stderr or ""), 1600, tail=True)
             raise RecoveryRefused(f"Canonical Manager recovery failed (exit {result.returncode}): {detail}")
-        if not _healthy(adoption, env):
+        if not _repaired_manager_is_healthy(adoption, env):
             raise RecoveryRefused("Recovered Manager failed installed-runtime verification")
         output.ok("Adopted Worktree Manager recovered through its selected canonical source")
         return {"status": "recovered", "source_commit": commit.stdout.strip()}

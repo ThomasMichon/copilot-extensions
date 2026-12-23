@@ -294,10 +294,13 @@ def _application_launcher_bytes(root: Path, slot: Path) -> dict[str, set[bytes]]
     if trusted.is_file():
         candidates.append(trusted.read_bytes())
     historical = slot / "runtime_application_binstubs.py"
-    _ordinary_within(historical, root)
-    if historical.is_file():
+    try:
+        _ordinary_within(historical, root)
         with historical.open("rb") as stream:
             body = stream.read((128 << 10) + 1)
+    except (OSError, RuntimeError):
+        pass
+    else:
         if len(body) <= 128 << 10 and hashlib.sha256(body).hexdigest() in _OWNED_APPLICATION_RENDERERS:
             candidates.append(body)
     result: dict[str, set[bytes]] = {}

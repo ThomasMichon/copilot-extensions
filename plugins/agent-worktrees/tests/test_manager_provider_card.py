@@ -102,6 +102,19 @@ def test_application_card_binding_uses_the_normal_runtime_root(
     assert bound.layout_bound and Path(bound.provider_root) == tmp_path / "current-manager"
 
 
+def test_legacy_fixed_launcher_arguments_are_not_allowed_on_the_application_card(
+    tmp_path: Path,
+) -> None:
+    card = _card(tmp_path)
+    card["command"].append("--legacy-config")
+    card["resident_picker"]["command"] = [*card["command"], "--resident-picker"]
+    parsed = providers._parse_control_plane_provider_manifest(card, source_path=str(tmp_path / "card.json"))
+    assert parsed.command == tuple(card["command"])
+    assert parsed.resident_picker_command == tuple(card["resident_picker"]["command"])
+    with pytest.raises(ValueError, match="application must use a versionless command"):
+        providers._bind_manager_application_card(parsed)
+
+
 @pytest.mark.skipif(os.name != "nt", reason="native extended Windows spelling")
 def test_manager_card_uses_canonical_frontdoor_for_equivalent_windows_spelling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

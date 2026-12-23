@@ -114,6 +114,11 @@ def _version_slot_path(value: str, selected_root: Path) -> bool:
 def _bind_manager_application_card(manifest: _ControlPlaneProviderManifest) -> _ControlPlaneProviderManifest:
     from .app_footprint import strip_extended_prefix
 
+    if len(manifest.command) != 1 or (
+        manifest.resident_picker_command
+        and manifest.resident_picker_command != (*manifest.command, "--resident-picker")
+    ):
+        raise ValueError("Manager application must use a versionless command")
     home = Path(os.environ.get("USERPROFILE") or Path.home())
     bin_name = f"{_MANAGER}.cmd" if os.name == "nt" else _MANAGER
     expected = home / ".local" / "bin" / bin_name
@@ -259,12 +264,11 @@ def _parse_control_plane_provider_manifest(
         )
     if provider == _MANAGER:
         if launch_validation:
-            if len(command) != 1 or (
-                resident_command and resident_command != (*command, "--resident-picker")
-            ):
-                raise ValueError("Manager registration must use a versionless command")
             selected_root = _registered_manager_root()
-            if any(_version_slot_path(path, selected_root) for path in (command[0], provider_root, session_root)):
+            if any(
+                _version_slot_path(path, selected_root)
+                for path in (command[0], *resident_command[:1], provider_root, session_root)
+            ):
                 raise ValueError("Manager registration must not point into a version slot")
         floor = _parse_comparable_version(_MANAGER_VERSION_FLOOR)
         if floor is not None and minimum_version < floor:

@@ -142,6 +142,14 @@ def test_missing_card_still_requires_exact_root_bound_application_launcher(
     missing = recovery.controller_selection()
     assert missing.adoption is not None
     assert dict(missing.adoption.evidence)[application.stub] is None
+    application.stub.write_bytes(body)
+
+    def probe(fresh: recovery.Adoption, env: dict[str, str]) -> bool:
+        return dict(fresh.evidence)[application.stub] == hashlib.sha256(body).hexdigest()
+
+    monkeypatch.setattr(recovery, "_healthy", probe)
+    assert recovery._repaired_manager_is_healthy(missing.adoption, {})
+    assert dict(missing.adoption.evidence)[application.stub] is None
     application.stub.write_bytes(body + b"\nforeign command\n")
     with pytest.raises(recovery.RecoveryRefused, match="does not belong|path is missing"):
         recovery.controller_selection()
