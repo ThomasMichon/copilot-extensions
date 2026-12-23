@@ -177,14 +177,27 @@ def read_update_ownership(home: Path | None = None) -> UpdateOwnership:
     suite = legacy.path.parent.parent / ".copilot-extensions"
     selector = suite / "install-footprint"
     try:
-        with selector.open("rb") as stream:
-            selected = stream.read(9)
+        info = selector.lstat()
     except FileNotFoundError:
         return legacy
     except OSError as exc:
         return UpdateOwnership("refused", selector, f"cannot read installation footprint: {exc}")
-    if selected in (b"new", b"new\n", b"new\r\n"):
-        policy = _read_ownership_file(suite / "apps" / "worktree-manager" / legacy.path.name)
-        if policy.state != "standalone":
-            return policy
-    return legacy
+    try:
+        if not stat.S_ISREG(info.st_mode) or (
+            getattr(info, "st_file_attributes", 0) & _FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise ValueError("the selector must be an ordinary file")
+        with selector.open("rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("the selector must be an ordinary file")
+            selected = stream.read(9)
+        if selected in (b"legacy", b"legacy\n", b"legacy\r\n"):
+            return legacy
+        if selected not in (b"new", b"new\n", b"new\r\n"):
+            raise ValueError("expected 'new' or 'legacy'")
+    except (OSError, ValueError) as exc:
+        return UpdateOwnership("refused", selector, f"invalid installation footprint: {exc}")
+    policy = _read_ownership_file(suite / "apps" / "worktree-manager" / legacy.path.name)
+    if policy.state == "standalone":
+        return legacy
+    return policy

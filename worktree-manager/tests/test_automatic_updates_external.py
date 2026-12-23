@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -64,22 +65,38 @@ def test_preview_is_read_only_and_names_the_declared_controller(
     assert not list(account.iterdir())
 
 
-@pytest.mark.parametrize("case", ["legacy", "application", "fleet", "downlevel", "hold", "legacy-hold"])
+@pytest.mark.parametrize(
+    "case", ["legacy", "application", "incomplete-app", "fleet", "downlevel", "hold", "legacy-hold"],
+)
 def test_apply_preserves_admission_and_observes_committed_policy(
     account: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, case: str,
 ) -> None:
     legacy = account / ".worktree-manager"
     root = legacy
-    if case in {"application", "legacy-hold"}:
+    if case in {"application", "incomplete-app", "legacy-hold"}:
         suite = account / ".copilot-extensions"
         suite.mkdir()
         (suite / "install-footprint").write_text("new\n", encoding="utf-8")
         root = suite / "apps" / "worktree-manager"
     argv = arguments(root) + ["--apply"]
     monkeypatch.setattr(worker, "worker_status", lambda root: {"running": False})
-    monkeypatch.setattr(
-        agent_plugin_runtime, "resolve_installed_plugin_command", lambda name: ["fixture-machines"],
-    )
+    expected_python = "fixture-machines"
+    if case in {"application", "incomplete-app"}:
+        app = root.with_name("agent-machines")
+        slot = app / "versions" / "1.2.3"
+        python = slot / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        python.parent.mkdir(parents=True)
+        python.touch()
+        (app / "current-version").write_text(slot.name, encoding="utf-8")
+        (slot / "application.json").write_text('{"name":"agent-machines"}', encoding="utf-8")
+        if case == "application":
+            (slot / ".install-complete.json").write_text("{}", encoding="utf-8")
+        expected_python = str(python)
+    else:
+        monkeypatch.setattr(
+            agent_plugin_runtime, "resolve_installed_plugin_command",
+            lambda name, **kwargs: ["fixture-machines"],
+        )
     if case in {"hold", "legacy-hold"}:
         policy.configure(legacy, owner="disabled", provenance="user")
     reply = _inventory()
@@ -92,8 +109,9 @@ def test_apply_preserves_admission_and_observes_committed_policy(
         reply["legacy_artifacts"][1].update(present=True)
 
     def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        assert case not in {"hold", "legacy-hold"}
-        assert command == ["fixture-machines", "fleet-update", "inventory", "--json", "--external-handoff"]
+        assert case not in {"hold", "legacy-hold", "incomplete-app"}
+        assert command[0] == expected_python
+        assert command[-4:] == ["fleet-update", "inventory", "--json", "--external-handoff"]
         assert not (root / policy.POLICY_NAME).exists()
         for locked in {legacy, root}:
             with pytest.raises(CutoverLockedError):
@@ -106,6 +124,7 @@ def test_apply_preserves_admission_and_observes_committed_policy(
         assert manager.main(argv) == 1
         reason = json.loads(capsys.readouterr().out)["reason"]
         assert {"fleet": "competing fleet trigger", "downlevel": "did not verify",
+                "incomplete-app": "inventory runtime is unavailable",
                 "hold": "explicit local disable", "legacy-hold": "legacy Manager root"}[case] in reason
         assert policy.load_policy(root).owner == "disabled"
         return

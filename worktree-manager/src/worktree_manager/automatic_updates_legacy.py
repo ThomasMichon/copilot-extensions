@@ -85,17 +85,28 @@ def installed_inventory(*, external_root: Path | None = None) -> dict[str, Any] 
     from .automatic_updates_process import update_environment
     from .self_install import default_root
 
-    base = agent_plugin_runtime.resolve_installed_plugin_command("agent-machines")
+    environment = update_environment(external_root or default_root())
+    base = (
+        agent_plugin_runtime.resolve_installed_plugin_command(
+            "agent-machines", environment=environment, allow_shared_application=True,
+        ) if external_root is not None else
+        agent_plugin_runtime.resolve_installed_plugin_command("agent-machines")
+    )
     if base is None:
-        root = agent_plugin_runtime.legacy_plugin_root("agent-machines")
-        if any(path_present(root / name) for name in ("current-version", "deploy-manifest.json")):
+        roots = [agent_plugin_runtime.legacy_plugin_root("agent-machines")]
+        if external_root is not None and external_root.name == "worktree-manager":
+            roots.append(external_root.with_name("agent-machines"))
+        if any(
+            path_present(root / name)
+            for root in roots for name in ("current-version", "deploy-manifest.json")
+        ):
             raise PolicyError("Agent Machines installation exists but its inventory runtime is unavailable")
         return None
     flags = ["--external-handoff"] if external_root is not None else []
     completed = subprocess.run(
         [*base, "fleet-update", "inventory", "--json", *flags],
         capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=90, check=False,
-        env=update_environment(external_root or default_root()), **no_window_kwargs(),
+        env=environment, **no_window_kwargs(),
     )
     if completed.returncode != 0 and not (
         external_root is not None and completed.stdout.strip()

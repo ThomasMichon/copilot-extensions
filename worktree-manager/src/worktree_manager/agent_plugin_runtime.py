@@ -663,10 +663,13 @@ def _slot_command(slot: Path, module: str) -> list[str] | None:
 
 
 def resolve_installed_plugin_invocation(
-    plugin_id: str, module: str | None = None, *, environment: dict[str, str] | None = None,
+    plugin_id: str, module: str | None = None, *,
+    environment: dict[str, str] | None = None, allow_shared_application: bool = False,
 ) -> tuple[list[str], Path] | None:
     """Resolve a complete runtime command and its state root in one selection."""
-    slot = resolve_installed_plugin_slot(plugin_id, environment=environment)
+    slot = resolve_installed_plugin_slot(
+        plugin_id, environment=environment, allow_shared_application=allow_shared_application,
+    )
     if slot is None:
         return None
     command = _slot_command(slot, module or plugin_id.replace("-", "_"))
@@ -680,8 +683,11 @@ def resolve_root_command(root: Path, module: str) -> list[str] | None:
 
 
 def resolve_installed_plugin_command(
-    plugin_id: str, module: str | None = None, *, environment: dict[str, str] | None = None,
+    plugin_id: str, module: str | None = None, *,
+    environment: dict[str, str] | None = None, allow_shared_application: bool = False,
 ) -> list[str] | None:
     """The installed Python command with owner-scoped cache, without provisioning."""
-    invocation = resolve_installed_plugin_invocation(plugin_id, module, environment=environment)
+    invocation = resolve_installed_plugin_invocation(
+        plugin_id, module, environment=environment, allow_shared_application=allow_shared_application,
+    )
     return invocation[0] if invocation is not None else None

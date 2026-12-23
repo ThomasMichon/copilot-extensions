@@ -72,16 +72,17 @@ def test_sweep_keeps_sync_and_restore_independent(
         assert result.success_at is None
 
 
-@pytest.mark.parametrize("declared", [False, True])
+@pytest.mark.parametrize("case", ["undeclared", "external", "malformed-selector"])
 def test_daily_sweep_cli_preserves_maintenance_with_application_owner(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], declared: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str,
 ) -> None:
     suite = tmp_path / ".copilot-extensions"
     root = suite / "apps" / "worktree-manager"
     root.mkdir(parents=True)
-    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+    selector = suite / "install-footprint"
+    selector.write_text("unknown\n" if case == "malformed-selector" else "new\n", encoding="utf-8")
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
-    if declared:
+    if case != "undeclared":
         monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(root))
         _write_policy(tmp_path, "external")
     monkeypatch.delenv("WORKTREE_MANAGER_ROOT", raising=False)
@@ -110,15 +111,19 @@ def test_daily_sweep_cli_preserves_maintenance_with_application_owner(
     monkeypatch.setattr(self_update_state, "tier_enabled", lambda resource: True)
     monkeypatch.setattr(self_update, "sweep_repo_paths", real_sweep_repo_paths)
     monkeypatch.setattr(self_update, "run_tier", run)
-    assert machines_cli._cmd_self_update_run(argparse.Namespace(tier="sweep", json=True)) == 0
+    code = machines_cli._cmd_self_update_run(argparse.Namespace(tier="sweep", json=True))
+    assert code == (2 if case == "malformed-selector" else 0)
     result = json.loads(capsys.readouterr().out)
     assert (result["steps"][0]["name"], result["steps"][0]["status"]) == ("git-pull", "changed")
     assert calls[5] == ["git", "pull", "--ff-only", "--no-rebase", "--quiet"]
     calls = calls[6:]
-    if declared:
+    if case != "undeclared":
         step = result["steps"][1]
-        assert (step["name"], step["status"]) == ("suite-update-ownership", "skipped")
-        assert step["path"] == str(root / "automatic-updates.json")
+        refused = case == "malformed-selector"
+        assert (step["name"], step["status"]) == (
+            "suite-update-ownership", "error" if refused else "skipped",
+        )
+        assert step["path"] == str(selector if refused else root / "automatic-updates.json")
     else:
         assert calls.pop(0) == [
             "agent-worktrees", "-p", "example", "update", "--auto", "--no-manager",
