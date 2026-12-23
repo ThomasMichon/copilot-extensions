@@ -181,7 +181,11 @@ def cmd_install(args: argparse.Namespace) -> int:
 def cmd_inventory(args: argparse.Namespace) -> int:
     """Inspect legacy update paths independently of requirement-package readiness."""
     ownership = read_update_ownership()
-    artifacts = inventory_legacy_updates()
+    external_handoff = args.external_handoff
+    artifacts = (
+        inventory_legacy_updates(external_handoff=True) if external_handoff
+        else inventory_legacy_updates()
+    )
     ok = ownership.state != "refused" and all(
         item.inspection_complete and item.present is not None and item.in_flight is not None
         for item in artifacts
@@ -201,6 +205,8 @@ def cmd_inventory(args: argparse.Namespace) -> int:
         "legacy_artifacts": [item.to_dict() for item in artifacts],
         "adoption_ready": ok and not any(item.blocks_adoption for item in artifacts),
     }
+    if external_handoff:
+        payload["purpose"] = "external-handoff"
     if args.json:
         print(json.dumps(payload, indent=2))
     else:
@@ -299,6 +305,8 @@ def register_parser(sub: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         help="Observe legacy update triggers and in-flight evidence without package validation.",
     )
     inventory.add_argument("--json", action="store_true", help="emit JSON")
+    inventory.add_argument("--external-handoff", action="store_true",
+                           help="verify an idle guarded self-sweep for external ownership")
     inventory.set_defaults(func=cmd_inventory)
     for subcommand, func, help_text in (
         ("install", cmd_install, "Register opted-in fleet-update Scheduled Tasks."),

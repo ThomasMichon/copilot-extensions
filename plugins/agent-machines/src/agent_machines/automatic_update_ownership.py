@@ -169,4 +169,22 @@ def _read_ownership_file(path: Path) -> UpdateOwnership:
 
 def read_update_ownership(home: Path | None = None) -> UpdateOwnership:
     """Absent means standalone; unreadable or invalid never means absent."""
-    return _read_ownership_file(ownership_policy_path(home))
+    legacy = _read_ownership_file(ownership_policy_path(home))
+    if legacy.state != "standalone" or any(
+        os.environ.get(name) for name in ("WORKTREE_MANAGER_ROOT", "COPILOT_EXTENSIONS_CONTEXT")
+    ):
+        return legacy
+    suite = legacy.path.parent.parent / ".copilot-extensions"
+    selector = suite / "install-footprint"
+    try:
+        with selector.open("rb") as stream:
+            selected = stream.read(9)
+    except FileNotFoundError:
+        return legacy
+    except OSError as exc:
+        return UpdateOwnership("refused", selector, f"cannot read installation footprint: {exc}")
+    if selected in (b"new", b"new\n", b"new\r\n"):
+        policy = _read_ownership_file(suite / "apps" / "worktree-manager" / legacy.path.name)
+        if policy.state != "standalone":
+            return policy
+    return legacy
