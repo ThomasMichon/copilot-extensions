@@ -22,7 +22,8 @@ pytestmark = pytest.mark.skipif(os.name == "nt", reason="native POSIX service ma
 
 def _function(name: str) -> str:
     source = (PLUGIN / "scripts/install.sh").read_text(encoding="utf-8")
-    opening, closing = (r"\(", r"\)") if name == "_active_vault_python" else (r"\{", r"\}")
+    subshell = name in ("_active_vault_python", "_prepare_vault_directory")
+    opening, closing = (r"\(", r"\)") if subshell else (r"\{", r"\}")
     match = re.search(rf"^{name}\(\) {opening}.*?^{closing}", source, re.M | re.S)
     assert match is not None, name
     return match.group()
@@ -149,6 +150,7 @@ def test_posix_start_does_not_certify_an_old_active_unit(
     script.write_text(
         "set -euo pipefail\n"
         f"UNIT_DIR={shlex.quote(str(units))}; SYSTEMD_UNIT=fixture.service\n"
+        f"RUN_DIR={shlex.quote(str(tmp_path.resolve() / 'run'))}\n"
         f"CALLS={shlex.quote(str(calls))}; checks=0\n"
         "_active_vault_python() { printf '%s\\n' selected-python; }\n"
         f"systemctl() {{ printf '%s\\n' \"$*\" >> \"$CALLS\"; return {manager}; }}\n"
@@ -163,7 +165,7 @@ def test_posix_start_does_not_certify_an_old_active_unit(
         " systemctl --user restart \"$SYSTEMD_UNIT\" || return \"$?\"\n"
         " _vault_selected_generation \"$LINK_PYTHON\" ready\n"
         "}\n_fail() { printf '%s\\n' \"$1\" >&2; }\n_ok() { printf '%s\\n' \"$1\"; }\n"
-        + _function("do_start") + "\ndo_start\n",
+        + _function("_prepare_vault_directory") + "\n" + _function("do_start") + "\ndo_start\n",
         encoding="utf-8",
     )
     result = subprocess.run([bash, str(script)], capture_output=True, text=True, timeout=10)
@@ -213,6 +215,7 @@ def test_posix_replacement_stays_under_the_unit_stop_lifecycle(tmp_path: Path) -
     script.write_text(
         "set -euo pipefail\n"
         f"UNIT_DIR={shlex.quote(str(units))}; SYSTEMD_UNIT=fixture.service\n"
+        f"RUN_DIR={shlex.quote(str(tmp_path.resolve() / 'run'))}\n"
         f"CALLS={shlex.quote(str(calls))}; managed=older\n"
         "_active_vault_python() { printf '%s\\n' selected-python; }\n"
         "systemctl() {\n"
@@ -230,7 +233,7 @@ def test_posix_replacement_stays_under_the_unit_stop_lifecycle(tmp_path: Path) -
         " _vault_selected_generation \"$LINK_PYTHON\" ready\n"
         "}\n"
         "_fail() { printf '%s\\n' \"$1\" >&2; }\n_ok() { :; }; _skip() { :; }\n"
-        + _function("do_start") + "\n" + _function("do_stop")
+        + _function("_prepare_vault_directory") + "\n" + _function("do_start") + "\n" + _function("do_stop")
         + "\ndo_start\n[[ \"$managed\" == current ]]\ndo_stop\n[[ \"$managed\" == absent ]]\n",
         encoding="utf-8",
     )
@@ -250,8 +253,8 @@ def test_posix_start_resolves_and_publishes_only_after_an_overlapping_update(tmp
     lock = source[lock_start:lock_end]
     admission_start = source.index('case "$ACTION:${DRY_RUN:-0}" in')
     admission = source[admission_start:source.index('\ncase "$ACTION" in', admission_start)]
-    root = tmp_path / "runtime"
-    root.mkdir()
+    root = tmp_path.resolve() / "runtime"
+    root.mkdir(mode=0o700)
     marker = root / "current-version"
     marker.write_text("older", encoding="utf-8")
     unit = root / "fixture.service"
@@ -259,8 +262,10 @@ def test_posix_start_resolves_and_publishes_only_after_an_overlapping_update(tmp
     common = (
         "set -euo pipefail\n"
         f"INSTALL_DIR={shlex.quote(str(root))}; UNIT_DIR=\"$INSTALL_DIR\"; SYSTEMD_UNIT=fixture.service\n"
+        'RUN_DIR="$INSTALL_DIR/run"; NO_SERVICE=0\n'
         f"FIXTURE={shlex.quote(str(tmp_path))}; COPILOT_PLUGIN_INSTALL_LOCK_TIMEOUT_SEC=10\n"
-        "_fail() { printf '%s\\n' \"$1\" >&2; }\n_ok() { :; }\nsystemctl() { return 9; }\n" + lock + "\n"
+        "_fail() { printf '%s\\n' \"$1\" >&2; }\n_ok() { :; }\nsystemctl() { return 9; }\n"
+        + _function("_prepare_vault_directory") + "\n" + _function("_prepare_service_installation") + "\n" + lock + "\n"
     )
     updater = tmp_path / "update.sh"
     updater.write_text(
