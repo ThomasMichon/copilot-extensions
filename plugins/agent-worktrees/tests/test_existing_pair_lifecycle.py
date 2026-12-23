@@ -639,10 +639,13 @@ def test_finalized_live_harness_vetoes_joint_removal(
         expected_reason = "active execution observed"
     assert expected_reason in report["reason"], json.dumps(report)
     if signal == "unknown":
+        assert report.get("bucket") == "liveness-unknown", json.dumps(report)
         assert "became active" not in report["reason"], json.dumps(report)
         assert f"list --worktree-id {parent.worktree_id} --refresh --json" in report["reason"]
         assert f"worktree-status-bundle --worktree {parent.worktree_id} --force-refresh --json" in report["reason"]
         assert f"cleanup --worktree-id {parent.worktree_id} --paired" in report["reason"]
+    elif signal in {"mux", "lock"}:
+        assert report.get("bucket") == "active", json.dumps(report)
     assert Path(parent.worktree_path).exists() and Path(child.worktree_path).exists()
     assert cache.read_bytes() == before
     assert not paired_cleanup.journal_path(parent).exists()

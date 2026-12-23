@@ -447,9 +447,10 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
         git_ops.fetch(repo.remote, cwd=repo.anchor)
     upstream = f"{repo.remote}/{repo.default_branch}"
 
-    # Scan for live Copilot sessions and mux sessions
+    # Scan for live Copilot sessions and mux sessions (reuse one snapshot across batch).
+    from . import cleanup_liveness
     session_ctx = sessions.scan_sessions_fast(records)
-    active_paths = _build_active_paths(records, session_ctx, copilot_only=False)
+    active_paths, batch_liveness = cleanup_liveness.capture_batch_active_paths(records, session_ctx, _build_active_paths)
 
     # Optional: heal stale tracked PR state from the provider (network) so a
     # PR merged externally (local record still "open") is recognized as landed.
@@ -535,8 +536,7 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
             cleanable = disp.cleanable
             skip_reason = _cleanup_per_item_skip_reason(disp)
             if disp.bucket == "active" and norm in session_ctx.unavailable_paths:
-                from . import cleanup_liveness
-                if unknown_reason := cleanup_liveness.unconfirmed_liveness_reason(rec, session_ctx, sessions._list_mux_sessions()):
+                if unknown_reason := batch_liveness.unconfirmed_reason(rec, session_ctx):
                     skip_reason = unknown_reason
             if skip_reason:
                 # worktree-finality-and-obligations Phase 4: enrich with any

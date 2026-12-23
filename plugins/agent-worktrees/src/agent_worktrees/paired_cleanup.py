@@ -279,7 +279,7 @@ def _prepare_members(
                     live = sessions.verify_worktree_active(member, strict=True)
                     if live.active or not live.probes_ok or not live.mux_probe_ok:
                         from . import cleanup_liveness
-                        raise ValueError(cleanup_liveness.format_verdict_refusal(member, live))
+                        raise cleanup_liveness.verdict_refusal_error(member, live)
                     if Path(member.worktree_path).exists():
                         if reason := procs.checkout_retirement_blocker(member.worktree_path):
                             raise ValueError(f"{member.worktree_id}: {reason}")
@@ -357,7 +357,7 @@ def _inactive(record: tracking.WorktreeRecord) -> None:
     live = sessions.verify_worktree_active(record, strict=True)
     if live.active or not live.probes_ok or not live.mux_probe_ok:
         from . import cleanup_liveness
-        raise ValueError(cleanup_liveness.format_verdict_refusal(record, live))
+        raise cleanup_liveness.verdict_refusal_error(record, live)
     if Path(record.worktree_path).exists():
         if reason := procs.checkout_retirement_blocker(record.worktree_path):
             raise ValueError(f"{record.worktree_id}: {reason}")
@@ -581,4 +581,7 @@ def reap_pair(
                     result["bucket"] = primary_result.bucket
     except _REPAIR_ERRORS as exc:
         result["reason"] = str(exc)
+        bucket = getattr(exc, "bucket", None)
+        if isinstance(bucket, str) and bucket:
+            result["bucket"] = bucket
     return result
