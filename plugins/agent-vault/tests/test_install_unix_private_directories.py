@@ -516,15 +516,15 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                     os.close(lifetime_writer)
                     lifetime_writer = -1
                 if near_deadline:
-                    # Hold the dispatcher across both events: timer first, completed action second.
+                    # The group must settle after expiry even with the dispatcher stopped.
                     process.send_signal(signal.SIGSTOP)
                     try:
                         _assert_exited(pids["timer"], reaped=True)
-                        os.close(lifetime_writer)
-                        lifetime_writer = -1
                         _assert_exited(observe_pid("command-report"), reaped=True)
-                        assert (stamp_home / "command-finished").exists()
-                        assert psutil.Process(pids["group-owner"]).status() != psutil.STATUS_ZOMBIE
+                        for name in (command, "group-owner"):
+                            _assert_exited(pids[name], reaped=True)
+                        _assert_exited(pids["guardian"])
+                        assert not (stamp_home / "command-finished").exists()
                     finally:
                         process.send_signal(signal.SIGCONT)
                 if scenario.startswith("hangup"):

@@ -178,9 +178,13 @@ _vault_cleanup_stage_free_command() {
     trap '' HUP INT TERM
     # Bash can report a killed job after wait restores its redirections.
     exec 2>/dev/null
-    if [[ "${1:-}" == command ]]; then
+    if [[ -n "$guardian" ]]; then
         trap '' PIPE
-        printf 'complete\n' >&23 || true
+        case "${1:-}" in
+            command) printf 'complete\n' >&23 || true ;;
+            timeout) : ;;
+            *) printf 'cancel\n' >&23 || true ;;
+        esac
     fi
     exec 23>&-
     [[ -z "$guardian" ]] || wait "$guardian" || true
@@ -224,27 +228,29 @@ _vault_report_stage_free_timeout() {
     # The owner holds the write end, so a failed read is expiry, not cancellation EOF.
     if ! IFS= read -r -t "$deadline" cancelled <&26; then
         printf 'timeout:124\n' >&25
+        printf 'expired\n' >&23
     fi
 }
 
 _vault_own_stage_free_group() {
-    local owner_pid="${BASHPID:-}" reporter timer="" outcome="" result
+    local owner_pid="${BASHPID:-}" reporter timer="" outcome="" ignored
     # Bash 3.2 lacks BASHPID; the exec'd shell observes this live owner as its parent.
     [[ -n "$owner_pid" ]] || owner_pid="$(exec /bin/sh -c 'printf "%s" "$PPID"')"
     [[ "$owner_pid" =~ ^[1-9][0-9]*$ && "$owner_pid" != 1 && "$owner_pid" != "$$" ]] || return 1
     set +m
-    _vault_report_stage_free_command "$@" 22<&- 24<&- 26<&- 27>&- &
+    _vault_report_stage_free_command "$@" 22<&- 23>&- 24<&- 26<&- 27>&- &
     reporter=$!
     if [[ "$timed" == 1 ]]; then
         _vault_report_stage_free_timeout 22<&- 24<&- 27>&- &
         timer=$!
     fi
-    exec 2>/dev/null
+    exec 2>/dev/null 23>&-
     IFS= read -r outcome <&22 || true
     if [[ -n "$timer" ]]; then
-        printf 'cancel\n' >&27
+        [[ "$outcome" == expired ]] || printf 'cancel\n' >&27
         wait "$timer" || true
     fi
+    exec 24<&- 25>&-
     if [[ "$outcome" == complete ]]; then
         wait "$reporter" || true
         return 0
@@ -253,12 +259,8 @@ _vault_own_stage_free_group() {
     # Keep the owner and reporter alive to reap on TERM; escalate only after grace.
     trap '' TERM
     kill -TERM -- "-$owner_pid" || true
-    # Keep the result writer open: Bash versions disagree on the status for read timeout.
-    while IFS= read -r -t 1 result <&24; do
-        if [[ "$result" == command:* ]]; then
-            wait "$reporter" || true
-        fi
-    done
+    # Reuse the now-idle timer channel, without consuming the dispatcher's results.
+    while IFS= read -r -t 1 ignored <&26; do :; done
     # A reaped reporter does not rule out descendants that ignored TERM.
     kill -KILL -- "-$owner_pid"
 }
@@ -270,7 +272,7 @@ _vault_guard_stage_free_command() {
     owner=$!
     exec 2>/dev/null
     set +m
-    exec 22<&- 24<&- 25>&- 26<&- 27>&-
+    exec 22<&- 23>&- 24<&- 25>&- 26<&- 27>&-
     wait "$owner" || true
 }
 
@@ -290,7 +292,7 @@ _vault_marketplace_command() {
     fi
     # The guardian is outside both the dispatcher and command groups.
     set -m
-    _vault_guard_stage_free_command "$@" 23>&- &
+    _vault_guard_stage_free_command "$@" &
     guardian=$!
     set +m
     exec 22<&- 25>&- 26<&- 27>&-

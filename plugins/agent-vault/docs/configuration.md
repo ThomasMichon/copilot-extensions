@@ -325,10 +325,12 @@ these marketplace commands run setup and execution under the same installer
 deadline and return exit code `124` on timeout without waiting to write a
 diagnostic. These commands use private system-temporary completion and
 cancellation pipes unlinked before the action starts. The timer uses a timed
-shell read instead of spawning `sleep`; the group leader cancels and reaps it
-before signaling in-flight work. Normal completion reaps workers without
-signaling them; cancellation gives them time to exit and reap before the
-live group leader kills any remaining members. A separate guardian stays
+shell read instead of spawning `sleep`; on expiry it notifies the group
+leader directly, so cleanup does not depend on the dispatcher running.
+The leader reaps the timer before signaling in-flight work. Normal
+completion reaps workers without signaling them; cancellation gives them
+time to exit and reap before the live group leader kills any remaining
+members. A separate guardian stays
 outside both process groups and reaps the leader even on escalation.
 A non-positive deadline disables the timer, not cancellation. On macOS,
 the standard non-inheriting `everyone deny delete` ACL is allowed on ancestors.
