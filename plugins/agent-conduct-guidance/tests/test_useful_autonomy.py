@@ -60,6 +60,7 @@ def test_skill_and_record_are_discoverable_without_a_runtime() -> None:
     "Tier 2 bookkeeping and proof checks",
     "decouple and take the unblocked path immediately",
     "Only an explicit operator prohibition or pause is an operator hold",
+    "Keep a one-turn read-only request read-only for that lookup without bleeding it into a broader hold",
     "Scope any self-imposed precaution strictly to the affected target and failing operation",
     "clear it yourself once satisfied or superseded",
     '"Pause here" is not an alternative',
@@ -155,9 +156,14 @@ def test_kernel_preserves_useful_work_and_real_authority_boundaries(clause: str)
         "data outside source control keeps its gates.",
     ),
     (
-        "Operator states a status fact, priority cue, one-turn read-only lookup or starting step",
+        "Operator states a status fact, priority cue or starting step",
         "Treat it as context or entry point, not an operator hold or single-step ceiling; "
         "pursue the full authorized arc to the working outcome.",
+    ),
+    (
+        "Operator asks for an explicit one-turn read-only lookup",
+        "Keep that lookup strictly read-only, without letting it bleed into a broader hold on "
+        "independent authorized work or later repairs under an applicable grant.",
     ),
     (
         "Agent adopted its own sequencing precaution or pause",

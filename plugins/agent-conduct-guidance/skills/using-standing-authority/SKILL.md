@@ -124,9 +124,11 @@ non-holds and agent precautions:
 
 - An operator hold exists only when the operator explicitly forbids or pauses
   a named action class (for example, "do not touch X" or "hold Y until Z").
-  Descriptive status facts ("X is off"), priority cues ("focus on A first"),
-  one-turn read-only probes ("check X read-only") and an agent's own
-  sequencing precautions are not operator holds.
+  Descriptive status facts ("X is off"), priority cues ("focus on A first")
+  and an agent's own sequencing precautions are not operator holds.
+- Honor an explicit one-turn read-only request ("check X read-only") strictly
+  for that lookup, without letting it bleed into a broader hold on independent
+  authorized work or later repairs under an applicable grant.
 - Keep any self-imposed precaution scoped to the smallest affected target and
   failing operation -- never freeze independent healthy hosts or workers
   needed to unblock the failure -- and clear it yourself once satisfied or
