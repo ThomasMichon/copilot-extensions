@@ -38,6 +38,7 @@ MAX_JSON_BYTES = 2_097_152
 MAX_DIFF_BYTES = 8_388_608
 DEFAULT_HTTP_TIMEOUT_S = 30.0
 TOKEN_COMMAND_TIMEOUT_S = 30.0
+MAX_TOKEN_COMMAND_STDOUT_BYTES = 16_384
 ADO_AAD_RESOURCE = "499b84ac-1321-427f-aa17-267ca6975798"
 
 _TRANSIENT_HTTP_STATUSES = frozenset({0, 408, 429, 500, 502, 503, 504})
@@ -328,26 +329,27 @@ def _run_token_command(command: str) -> str | None:
     stripped = command.strip()
     if not stripped:
         return None
+    shell_command: str | list[str]
     if os.name == "nt":
-        shell_argv = [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", stripped]
+        prefix = subprocess.list2cmdline([os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c"])
+        # CMD strips the outer pair with /s; its program is not a Windows argv item.
+        shell_command = f'{prefix} "{stripped}"'
     else:
-        shell_argv = ["/bin/sh", "-c", stripped]
+        shell_command = ["/bin/sh", "-c", stripped]
     try:
         proc = subprocess.run(  # noqa: S603 - explicit user-configured token_command
-            shell_argv,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+            shell_command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             check=False,
             timeout=TOKEN_COMMAND_TIMEOUT_S,
             **no_window_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    if proc.returncode != 0:
+    if proc.returncode != 0 or len(proc.stdout) > MAX_TOKEN_COMMAND_STDOUT_BYTES:
         return None
-    token = proc.stdout.strip()
+    token = proc.stdout.decode("utf-8", errors="replace").strip()
     return token or None
 
 

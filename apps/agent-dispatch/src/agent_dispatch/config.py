@@ -508,7 +508,7 @@ def reconcile_route_error(root: Path, *, recover_empty: bool = False) -> str | N
     return None
 
 
-def has_live_local_coordinator(*, token: str | None = None) -> bool:
+def has_live_local_coordinator(*, token: str | None = None, client_observation: bool = True) -> bool:
     """True if a local coordinator is discoverable **and** answering its probe.
 
     Consults the zdd routing table first (authoritative on the host; it self-heals
@@ -544,7 +544,7 @@ def has_live_local_coordinator(*, token: str | None = None) -> bool:
     if _windows_application_discovery():
         from .windows_application_endpoint import selected_url
 
-        url = selected_url(routing_dir(), run_dir())
+        url = selected_url(routing_dir(), run_dir(), client_observation=client_observation, token=token or client_token())
         if url is None:
             return False
         if not _health_responsive(url, token=token):
@@ -559,7 +559,7 @@ def has_live_local_coordinator(*, token: str | None = None) -> bool:
     )
 
 
-def client_url(*, local: bool = False) -> str:
+def client_url(*, local: bool = False, token: str | None = None) -> str:
     """The base URL the CLI should talk to.
 
     Resolution order:
@@ -581,7 +581,7 @@ def client_url(*, local: bool = False) -> str:
     if _windows_application_discovery():
         from .windows_application_endpoint import OwnerUnresolved, selected_url
 
-        url = selected_url(routing_dir(), run_dir())
+        url = selected_url(routing_dir(), run_dir(), client_observation=True, token=token or client_token())
         if url is None:
             raise OwnerUnresolved(
                 "selected application active.json has no live coordinator; verify the Windows startup registration"

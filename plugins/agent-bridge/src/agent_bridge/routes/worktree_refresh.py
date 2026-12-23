@@ -7,7 +7,8 @@ import json
 import logging
 import math
 import time
-from collections.abc import Callable, Collection, Coroutine
+from collections.abc import Callable, Collection, Coroutine, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, TypeVar, cast
@@ -235,6 +236,7 @@ class WorktreeRefreshOwner:
         self.token: tuple[Any, ...] | None = None
         self.sources: dict[str, SourceEvidence] = {}
         self._admissions: dict[str, ReaderAdmission] = {}
+        self._source_holders: dict[str, asyncio.Future[None]] = {}
         self._source_read_order: dict[str, int] = {}
         self._read_sequence = 0
         self._task_had_error: dict[asyncio.Task[Any], bool] = {}
@@ -319,6 +321,21 @@ class WorktreeRefreshOwner:
             admission = ReaderAdmission()
             self._admissions[name] = admission
         return admission
+
+    def source_holder(self, name: str) -> asyncio.Future[None] | None:
+        return self._source_holders.get(name)
+
+    @contextmanager
+    def hold_source(self, name: str) -> Iterator[None]:
+        if name in self._source_holders:
+            raise RuntimeError("Worktree discovery source already held")
+        # Source rebinds fence publication, not the live holder.
+        done = self._source_holders[name] = asyncio.get_running_loop().create_future()
+        try:
+            yield
+        finally:
+            del self._source_holders[name]
+            done.set_result(None)
 
     def admit_source(self, name: str, *, epoch: int) -> bool:
         if not self.current(epoch):

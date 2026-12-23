@@ -54,12 +54,15 @@ signal and is not proof that cached membership is current.
 Peers negotiate `collection_snapshots: 1` in the federation hello. A
 negotiated snapshot identifies each collection as `complete` or `incomplete`.
 The hub replaces only complete collections; an incomplete one preserves its
-last same-epoch data and reports incomplete in the spoke summary. A newly
-connected scope starts incomplete until it supplies its first observation.
+last same-epoch data and reports incomplete in the spoke summary. When some
+local worktree sources are incomplete, the spoke sends fresh rows from the
+other local sources as upsert deltas. It does not remove a row or change an
+existing worktree ID's path until a complete observation. A newly connected
+scope starts incomplete until it supplies its first observation.
 An authenticated epoch change still withdraws the previous epoch's ownership.
 An older hub gets the legacy complete snapshot or existing state deltas for
-healthy collections; it never receives a partial replacement frame and
-cannot expose the new completeness indicators. During partial legacy
+healthy collections and confirmed worktree rows; it never receives a partial
+replacement frame and cannot expose the new completeness indicators. During partial legacy
 publication, a bounded same-epoch set of observed removals is replayed on
 reconnect or queue overflow. The spoke resumes replay in batches as queue
 space becomes available rather than restarting it. A complete legacy snapshot reconciles any

@@ -106,9 +106,9 @@ def consume(
     if row is None:
         return True
     target = conn.execute("SELECT acp_session_id FROM sessions WHERE id=?", (session_id,)).fetchone()
-    mismatch = row["native_session_id"] is not None and (
-        row["native_session_id"] != native_session_id
-        or target is None or row["native_session_id"] != target["acp_session_id"]
+    mismatch = (
+        not native_session_id or target is None or native_session_id != target["acp_session_id"]
+        or (row["native_session_id"] is not None and row["native_session_id"] != native_session_id)
     )
     conn.execute(
         "UPDATE managed_message_receipts SET state=?,turn_index=? WHERE queue_id=?",
