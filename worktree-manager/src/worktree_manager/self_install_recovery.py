@@ -407,13 +407,23 @@ def _settle_unready_cutover(
             return False
         health = mux_serving_observation.probe_publication_health(root, refused.table)
         if health == "ready":
-            if os.path.lexists(pending):
+            if os.path.lexists(pending) and not mux_footprint_handoff.archive_ready_publication(
+                root, endpoint, refused.table, publication, still_owned=still_owned, authorize=authorize,
+            ):
                 raise ValueError("Manager is serving; retained cutover custody requires reconciliation")
             return still_owned()
         if health != "unresponsive" or os.path.lexists(pending):
             return False
+
+        def can_stop() -> bool:
+            return (
+                not os.path.lexists(pending) and still_owned()
+                and mux_serving_observation.probe_publication_health(root, refused.table) == "unresponsive"
+                and not os.path.lexists(pending) and still_owned()
+            )
+
         return mux_footprint_handoff.stop_unready_publication_daemon(
-            root, endpoint, still_owned=lambda: not os.path.lexists(pending) and still_owned(), authorize=authorize,
+            root, endpoint, can_stop=can_stop, authorize=authorize,
         )
     finally:
         lease.release()
@@ -822,15 +832,16 @@ def settle_pending_manager_publication(
         for name in ("worktree-manager", "worktree-manager-install")
         for suffix in ("", ".cmd", ".ps1", ".sh")
     ]
-    if not any(os.path.lexists(_journal(path)) for path in targets):
+    seed = targets if any(os.path.lexists(_journal(path)) for path in targets) else _local_pending_targets(root)
+    if not seed:
         return None
     installer = owner._runtime_installer()
     runtime = installer.runtime
     publication = runtime._runtime_component("versioned_runtime_publication")
     home = Path(os.environ.get("USERPROFILE") or Path.home()).absolute()
     supported = {root, home / ".worktree-manager", home / ".copilot-extensions" / "apps" / "worktree-manager"}
-    with publication.target_leases(root, targets):
-        bound_root, records = _pending_installation(root, targets, supported, publication)
+    with publication.target_leases(root, seed):
+        bound_root, records = _pending_installation(root, seed, supported, publication)
     if not records:
         return None
     if recover_generation is not None and (
@@ -839,23 +850,16 @@ def settle_pending_manager_publication(
         raise ValueError("Manager recovery journals do not belong to the attempted generation")
     pending = FrontdoorTransaction(publication, bound_root)
     with runtime._publication_lease(bound_root):
-        extra: set[Path] = set()
-        with publication.target_leases(bound_root, targets):
-            if _pending_installation(root, targets, supported, publication) != (bound_root, records):
+        extra = _local_pending_targets(bound_root)
+        with publication.target_leases(bound_root, [*targets, *extra]):
+            actual_root, all_records = _pending_installation(root, [*targets, *extra], supported, publication)
+            if (
+                actual_root != bound_root or _local_pending_targets(bound_root) != extra
+                or {path: record for path, record in all_records.items() if path in seed} != records
+                or seed != targets and any(path in targets for path in all_records)
+            ):
                 raise ValueError("Manager launcher journals changed before recovery custody")
-            if bound_root != root:
-                for record in records.values():
-                    slot = _verified_recovery_slot(runtime, bound_root, record.get("generation"))
-                    if (slot / "application.json").is_file():
-                        extra.update(path for path in owner._expected_frontdoor_contents(slot)
-                                     if path.parent == bound_root / "bin" and os.path.lexists(_journal(path)))
-        with publication.target_leases(bound_root, [*targets, *sorted(extra)]):
-            if _pending_installation(root, targets, supported, publication) != (bound_root, records):
-                raise ValueError("Manager launcher journals changed before recovery custody")
-            if extra:
-                _, additional = _pending_installation(bound_root, sorted(extra), {bound_root}, publication)
-                for record in additional.values():
-                    _verified_recovery_slot(runtime, bound_root, record.get("generation"))
+            _check_local_journal_bindings(bound_root, records, all_records, extra)
             before = runtime.current_version(bound_root, _tolerate_slot_error=True)
 
             def cold_takeover(refused: _UnreadyCutover) -> bool:
@@ -864,7 +868,7 @@ def settle_pending_manager_publication(
                 _verified_recovery_slot(runtime, root, refused.endpoint.version)
                 return _settle_unready_cutover(root, refused, publication, authorize_cold_takeover)
 
-            pending.reconcile([*targets, *sorted(extra)], cold_takeover=cold_takeover)
+            pending.reconcile([*targets, *extra], cold_takeover=cold_takeover)
             previous = runtime.current_version(bound_root, _tolerate_slot_error=True)
     if pending.resumed and (bound_root != root or pending.generation != incoming):
         generation = pending.generation
@@ -877,9 +881,49 @@ def settle_pending_manager_publication(
                 reused=True, _resume_required=True,
             )
         previous = generation
-    if recover_generation is not None and pending.has_rollback([*targets, *sorted(extra)]):
+    if recover_generation is not None and pending.has_rollback([*targets, *extra]):
         raise ValueError("Manager recovery left frontdoor custody unsettled")
     return (before, previous) if bound_root == root else None
+
+
+def _local_pending_targets(root: Path) -> list[Path]:
+    directory = root / "bin"
+    check_provider_registry_parents(directory / "launcher")
+    pending = []
+    try:
+        with os.scandir(directory) as entries:
+            for index, entry in enumerate(entries):
+                if index >= 512:
+                    raise ValueError("Manager root-local launcher inventory exceeded its proof bound")
+                match = re.fullmatch(r"\.([A-Za-z0-9][A-Za-z0-9._-]*)\.manager-rollback\.json", entry.name)
+                if match is not None:
+                    pending.append(directory / match[1])
+    except FileNotFoundError:
+        return []
+    return sorted(pending)
+
+
+def _check_local_journal_bindings(
+    root: Path, seed: dict[Path, dict[str, Any]], all_records: dict[Path, dict[str, Any]], local: list[Path],
+) -> None:
+    if local and len({record.get("generation") for record in all_records.values()
+                      if isinstance(record.get("generation"), str)}) != 1:
+        raise ValueError("Manager root-local and shared journals name different transactions")
+    for path in local:
+        record = all_records.get(path)
+        if record is None or record.get("root") != str(root) or not isinstance(record.get("generation"), str):
+            raise ValueError(f"Manager root-local journal has no attributable owner: {path}")
+        peers = [other for other in seed.values() if other.get("root") == str(root)
+                 and other.get("generation") == record["generation"]]
+        if not peers or "selectors" in record and any(
+            "selectors" in other and (
+                other["selectors"] != record["selectors"] or other.get("context") != record.get("context")
+                or "cutover_route" in other and "cutover_route" in record
+                and other["cutover_route"] != record["cutover_route"]
+            )
+            for other in peers
+        ):
+            raise ValueError(f"Manager root-local journal belongs to another transaction: {path}")
 
 
 def _pending_installation(

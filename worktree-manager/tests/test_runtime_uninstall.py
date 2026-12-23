@@ -1023,7 +1023,10 @@ def test_retry_cold_starts_after_the_exact_persisted_route_owner_exits(
     assert not self_install_recovery._journal(stub).exists()
 
 
-@pytest.mark.parametrize("case", ["owned", "cold", "healthy-retained", "foreign-command", "changed-route", "rejected"])
+@pytest.mark.parametrize("case", [
+    "owned", "cold", "healthy-retained", "healthy-orphaned", "healthy-writer", "becomes-ready",
+    "foreign-command", "changed-route", "rejected",
+])
 def test_explicit_repair_recovers_only_the_stranded_incoming_native_daemon(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
 ) -> None:
@@ -1045,6 +1048,10 @@ def test_explicit_repair_recovers_only_the_stranded_incoming_native_daemon(
 
     mux_daemon_cutover.control_token_path(root).write_text("fixture-control", encoding="utf-8")
     health_reads: list[bool] = []
+    with_breadcrumb = case in ("healthy-retained", "healthy-orphaned", "healthy-writer")
+    breadcrumb_path = breadcrumb.breadcrumb_path(mux_daemon_cutover.routing_dir(root))
+    if case in ("healthy-orphaned", "healthy-writer"):
+        monkeypatch.setattr(breadcrumb, "owner_exited", lambda _record: True)
 
     class Client:
         def __init__(self, _address: str, **_options: object) -> None:
@@ -1052,7 +1059,7 @@ def test_explicit_repair_recovers_only_the_stranded_incoming_native_daemon(
 
         def health(self) -> dict[str, object]:
             health_reads.append(True)
-            if case == "healthy-retained":
+            if with_breadcrumb or case == "becomes-ready" and reasserted:
                 return {"status": "ready", "active": True, "runtime_generation": prior.name,
                         "pid": endpoint.pid, "process_start_time": endpoint.process_start_time}
             if case == "rejected":
@@ -1072,15 +1079,19 @@ def test_explicit_repair_recovers_only_the_stranded_incoming_native_daemon(
                 transaction.retain(stub)
                 transaction.before_cutover()
                 endpoint = mux_daemon_cutover.publish_route(46201, root=root, pid=process.pid, version=prior.name)
+                contents = si._expected_binstub_contents()[stub.name] if with_breadcrumb else "abandoned incoming launcher"
                 self_install_recovery.publish_frontdoor(
-                    stub, "abandoned incoming launcher", publication, publication.replace_selector, transaction.created,
+                    stub, contents, publication, publication.replace_selector, transaction.created,
                     transaction.retain, transaction.record_replacement,
                 )
-            if case == "healthy-retained":
+            crumb = b""
+            if with_breadcrumb:
                 breadcrumb.write_breadcrumb(
                     mux_daemon_cutover.routing_dir(root), state="committed", new_port=endpoint.port,
                     new_pid=endpoint.pid, new_process_start_time=endpoint.process_start_time,
+                    requires_writer_reconciliation=case == "healthy-writer",
                 )
+                crumb = breadcrumb_path.read_bytes()
             uncertain = journal.read_bytes()
             with pytest.raises(ValueError, match="serving custody is unconfirmed"):
                 self_install_recovery.settle_pending_manager_publication(root)
@@ -1100,17 +1111,28 @@ def test_explicit_repair_recovers_only_the_stranded_incoming_native_daemon(
                 process.wait(timeout=5)
                 assert reasserted == [True] and not journal.exists()
                 assert stub.lstat().st_ino == before.st_ino
+            elif case == "healthy-orphaned":
+                monkeypatch.setattr(
+                    mux_footprint_handoff, "_terminate", lambda *_a, **_kw: pytest.fail("unproven process was stopped"),
+                )
+                assert self_install_recovery.settle_pending_manager_publication(
+                    root, authorize_cold_takeover=authorize,
+                ) == (prior.name, prior.name)
+                archive = list(breadcrumb_path.parent.glob("cutover.manager-settled-*.json"))
+                assert len(archive) == 1 and archive[0].read_bytes() == crumb
+                assert not breadcrumb_path.exists() and not journal.exists()
+                assert process.poll() is None and reasserted == [True]
             else:
                 monkeypatch.setattr(
                     mux_footprint_handoff, "_terminate", lambda *_a, **_kw: pytest.fail("unproven process was stopped"),
                 )
-                message = "Manager is serving" if case == "healthy-retained" else "serving custody is unconfirmed"
+                message = "Manager is serving" if with_breadcrumb else "serving custody is unconfirmed"
                 with pytest.raises(ValueError, match=message):
                     self_install_recovery.settle_pending_manager_publication(root, authorize_cold_takeover=authorize)
-                assert reasserted == ([True] if case == "changed-route" else [])
+                assert reasserted == ([True] if case in ("changed-route", "becomes-ready") else [])
                 assert process.poll() is None and journal.read_bytes() == uncertain
-                if case == "healthy-retained":
-                    assert health_reads and breadcrumb.breadcrumb_path(mux_daemon_cutover.routing_dir(root)).is_file()
+                if with_breadcrumb:
+                    assert health_reads and breadcrumb_path.read_bytes() == crumb
         finally:
             if process.stdin is not None and process.poll() is None:
                 process.stdin.write(b"x")
@@ -1265,6 +1287,46 @@ def test_cross_footprint_recovery_restores_the_prior_apps_root_local_setup(tmp_p
     assert result.action == "already-current"
     assert setup.lstat().st_ino == before.st_ino and setup.read_text() == "original setup"
     assert not self_install_recovery._journal(setup).exists()
+
+
+@pytest.mark.parametrize("shared_state", ["interrupted", "already-restored", "foreign-transaction"])
+def test_same_root_recovery_restores_root_local_journals_without_a_complete_incoming_slot(
+    tmp_path: Path, shared_state: str,
+) -> None:
+    from worktree_manager import self_install_recovery
+
+    root = tmp_path / "application"
+    prior = fixture_slot(root)
+    incoming = root / "versions" / "2.0.0"
+    incoming.mkdir()
+    setup = root / "bin" / "setup.cmd"
+    setup.parent.mkdir()
+    setup.write_text("original setup", encoding="utf-8")
+    backups = [setup, si.local_bin() / si._primary_binstub_name()]
+    publication = runtime._runtime_component("versioned_runtime_publication")
+    before = {path: path.read_bytes() for path in backups}
+    journals = [self_install_recovery._journal(path) for path in backups]
+    with runtime._publication_lease(root), publication.target_leases(root, backups):
+        tx = self_install_recovery.FrontdoorTransaction(publication, root, incoming.name)
+        for path in reversed(backups):
+            if path == setup and shared_state == "foreign-transaction":
+                tx = self_install_recovery.FrontdoorTransaction(publication, root, "3.0.0")
+            self_install_recovery.publish_frontdoor(
+                path, "interrupted launcher", publication, publication.replace_selector, tx.created,
+                tx.retain, tx.record_replacement,
+            )
+        if shared_state == "already-restored":
+            self_install_recovery._retire_backup(backups[1], publication, root=root, settled=False)
+    assert not runtime.is_complete(root, incoming.name)
+    if shared_state == "foreign-transaction":
+        with pytest.raises(ValueError, match="different transactions"):
+            self_install_recovery.settle_pending_manager_publication(root)
+        assert all(path.read_bytes() == b"interrupted launcher" for path in backups)
+        assert all(journal.exists() for journal in journals)
+    else:
+        assert self_install_recovery.settle_pending_manager_publication(root) == (prior.name, prior.name)
+        assert all(path.read_bytes() == before[path] for path in backups)
+        assert not any(journal.exists() for journal in journals)
 
 
 def test_unsettled_selector_rollback_keeps_the_launcher_and_receipts(

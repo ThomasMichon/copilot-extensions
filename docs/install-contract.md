@@ -118,9 +118,13 @@ selected application instead of replacing its frontdoor with a legacy one.
 An explicit bootstrap repair with live Update Driver custody can settle an
 unresponsive incoming mux daemon from an interrupted publication. It checks
 the recorded route, slot, launch arguments and native process identity under
-cutover custody, and requires confirmed exit before recovering selectors.
-A healthy owner with a retained cutover record is preserved. Unattended
-updates and ambiguous ownership or health do not authorize a stop.
+cutover custody, rechecks health immediately before termination, and requires
+confirmed exit before recovering selectors. For a healthy incoming daemon,
+the owner can archive an exact exited cutover's record and finish publication
+without restarting it. Stateful or unproven cutover records remain fenced.
+Unattended updates and ambiguous ownership or health do not authorize a stop.
+Rollback restores owned shared and root-local launchers from transaction
+journals without relying on the interrupted slot still being complete.
 Project release staging can be retried after the publisher proves clean
 rollback. If the publisher exited without proving the outcome, an explicit
 update may ask the installer to reconcile the attempted generation's
