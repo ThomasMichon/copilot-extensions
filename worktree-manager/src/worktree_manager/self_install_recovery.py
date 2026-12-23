@@ -13,7 +13,7 @@ from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, Literal
 import uuid
 
 log = logging.getLogger(__name__)
@@ -51,10 +51,11 @@ def _write_journal(path: Path, record: dict[str, Any], publication: ModuleType, 
         stage.unlink(missing_ok=True)
 
 
-def _reserve_backup(path: Path, original: Any, publication: ModuleType) -> Path:
-    backup = path.with_name(f".{path.name}.{uuid.uuid4().hex}.rollback")
+def _reserve_backup(path: Path, original: Any, publication: ModuleType) -> Path | None:
+    backup = path.with_name(f".{path.name}.{uuid.uuid4().hex}.rollback") if original is not None else None
     _write_journal(path, {
-        "schema": _ESCROW_SCHEMA, "target": str(path), "backup": backup.name, "original": asdict(original),
+        "schema": _ESCROW_SCHEMA, "target": str(path), "backup": backup.name if backup is not None else None,
+        "original": asdict(original) if original is not None else None,
     }, publication)
     return backup
 
@@ -81,21 +82,43 @@ def _load_journal(path: Path, publication: ModuleType) -> tuple[Any, dict[str, A
         raise ValueError(f"Invalid Manager frontdoor rollback record: {journal}") from error
     if (
         not isinstance(record, dict)
-        or set(record) - {"selectors", "generation", "root", "replacement", "context"}
+        or set(record) - {"selectors", "generation", "root", "replacement", "context", "cutover_route"}
         != {"schema", "target", "backup", "original"}
         or record["schema"] != _ESCROW_SCHEMA
         or not isinstance(record["target"], str) or Path(record["target"]) != path
-        or not isinstance(record["backup"], str)
-        or re.fullmatch(re.escape(f".{path.name}.") + r"[0-9a-f]{32}\.rollback", record["backup"]) is None
+        or (record["backup"] is None) != (record["original"] is None)
+        or record["backup"] is not None and (
+            not isinstance(record["backup"], str)
+            or re.fullmatch(re.escape(f".{path.name}.") + r"[0-9a-f]{32}\.rollback", record["backup"]) is None
+        )
     ):
         raise ValueError(f"Invalid Manager frontdoor rollback record: {journal}")
     return state, record
 
 
-def _retire_backup(path: Path, publication: ModuleType, *, root: Path | None, settled: bool) -> None:
+def _retire_backup(
+    path: Path, publication: ModuleType, *, root: Path | None, settled: bool,
+    resume: Callable[[Path, dict[str, Any]], None] | None = None,
+) -> None:
     journal = _journal(path)
     state, record = _load_journal(path, publication)
     if state is None:
+        return
+    if record["backup"] is None:
+        if not settled and publication.state_path(path) is not None:
+            disposition = _selector_disposition(path, root, record, publication)
+            if disposition == "resume":
+                if resume is None:
+                    raise ValueError("An active Manager cutover requires its publication owner")
+                resume(path, record)
+                return
+            if disposition == "rollback":
+                if publication.state_path(journal, private=True, max_bytes=_ESCROW_LIMIT) != state:
+                    raise ValueError(f"Manager frontdoor rollback record changed: {journal}")
+                path.unlink()
+        if publication.state_path(journal, private=True, max_bytes=_ESCROW_LIMIT) != state:
+            raise ValueError(f"Manager frontdoor rollback record changed: {journal}")
+        journal.unlink()
         return
     backup = path.with_name(record["backup"])
     original = publication.PhysicalState.parse(record["original"])
@@ -114,7 +137,13 @@ def _retire_backup(path: Path, publication: ModuleType, *, root: Path | None, se
             if not settled:
                 if publication.state_path(backup, owned=False) != original:
                     raise ValueError(f"Manager frontdoor rollback preimage changed: {backup}")
-                restore = not _selector_commit(path, root, record, publication)
+                disposition = _selector_disposition(path, root, record, publication)
+                if disposition == "resume":
+                    if resume is None:
+                        raise ValueError("An active Manager cutover requires its publication owner")
+                    resume(path, record)
+                    return
+                restore = disposition == "rollback"
         if publication.state_path(journal, private=True, max_bytes=_ESCROW_LIMIT) != state:
             raise ValueError(f"Manager frontdoor rollback record changed: {journal}")
         if restore:
@@ -128,7 +157,47 @@ def _retire_backup(path: Path, publication: ModuleType, *, root: Path | None, se
     journal.unlink()
 
 
-def _selector_commit(path: Path, root: Path | None, record: dict[str, Any], publication: ModuleType) -> bool:
+def _route_state(root: Path, publication: ModuleType) -> Any:
+    from zdd import routing
+    from .mux_daemon_cutover import routing_dir
+
+    path = routing.routing_table_path(routing_dir(root))
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    return publication.state_path(path)
+
+
+def _resume_cutover(root: Path, generation: str, record: dict[str, Any], publication: ModuleType) -> bool:
+    if "cutover_route" not in record:
+        return False
+    from zdd import routing
+    from . import mux_serving_observation
+    from .mux_daemon_cutover import routing_dir
+
+    before = record["cutover_route"]
+    before = publication.PhysicalState.parse(before) if before is not None else None
+    current = _route_state(root, publication)
+    table = routing.read_table(routing_dir(root), strict=True) or {}
+    active = table.get("active")
+    if isinstance(active, dict) and active.get("version") == generation:
+        if mux_serving_observation.observe(root) == {"state": "ready", "generation": generation} and (
+            _route_state(root, publication) == current
+        ):
+            return True
+        raise ValueError("The incoming Manager route exists but its serving custody is unconfirmed")
+    if current != before or _route_state(root, publication) != current:
+        raise ValueError("Manager cutover routing changed; rollback evidence preserved")
+    return False
+
+
+_Disposition = Literal["commit", "rollback", "resume"]
+
+
+def _selector_disposition(
+    path: Path, root: Path | None, record: dict[str, Any], publication: ModuleType,
+) -> _Disposition:
     selectors, generation = record.get("selectors"), record.get("generation")
     if (
         root is None or record.get("root") != str(root) or not isinstance(generation, str)
@@ -143,7 +212,7 @@ def _selector_commit(path: Path, root: Path | None, record: dict[str, Any], publ
               for name, value in selectors.items()}
     current = {name: publication.state_path(root / name) for name in _SELECTORS}
     if current == before:
-        return False
+        return "resume" if _resume_cutover(root, generation, record, publication) else "rollback"
     digest = hashlib.sha256((generation + "\n").encode()).hexdigest()
     committed = all(state is not None and state != before[name] and state.digest == digest
                     for name, state in current.items())
@@ -155,16 +224,19 @@ def _selector_commit(path: Path, root: Path | None, record: dict[str, Any], publ
         except FileNotFoundError:
             pass
         else:
-            return _recover_selector_receipts(root, workspace, before, current, digest, publication)
+            return _recover_selector_receipts(
+                root, workspace, before, current, digest, publication,
+                lambda: _resume_cutover(root, generation, record, publication),
+            )
     if "context" not in record and committed:
-        return True
+        return "commit"
     raise ValueError(f"Manager selector outcome is ambiguous; frontdoor rollback preserved: {path}")
 
 
 def _recover_selector_receipts(
     root: Path, workspace: Path, before: dict[str, Any], current: dict[str, Any], digest: str,
-    publication: ModuleType,
-) -> bool:
+    publication: ModuleType, resume_cutover: Callable[[], bool],
+) -> _Disposition:
     bound, entries = publication.read_context(workspace / "context.json")
     paths = {name: root / name for name in _SELECTORS}
     if bound != root or set(entries) != set(paths.values()):
@@ -195,7 +267,7 @@ def _recover_selector_receipts(
             written = publication.read_receipt(path, root, set(entries))
             if all(current[name] is not None and current[name].digest == digest
                    and current[name] in written.get(target, ()) for name, target in paths.items()):
-                return True
+                return "commit"
     baseline = {}
     for name, target in paths.items():
         old, live = before[name], current[name]
@@ -208,10 +280,12 @@ def _recover_selector_receipts(
             baseline[target] = old
         else:
             raise ValueError(f"Manager selector outcome is ambiguous; unattributed selector preserved: {target}")
+    if resume_cutover():
+        return "resume"
     output = workspace / f"frontdoor-recovery.{uuid.uuid4().hex}.jsonl"
     if publication._recover_uncontested_locked(root, entries, proofs, output, baseline, selector_proofs=forward):
         raise ValueError("Manager selector outcome changed during recovery")
-    return False
+    return "rollback"
 
 
 class FrontdoorTransaction:
@@ -224,6 +298,8 @@ class FrontdoorTransaction:
         self.created: dict[Path, Any] = {}
         self.originals: dict[Path, tuple[Path, Any] | None] = {}
         self.admitted: dict[Path, bytes | None] = {}
+        self.resumed = False
+        self.cutover_route: dict[str, Any] = {}
 
     def admit_incumbents(self, evidence: dict[Path, bytes | None] | None) -> None:
         self.admitted = dict(evidence or {})
@@ -236,18 +312,47 @@ class FrontdoorTransaction:
 
     def reconcile(self, targets: list[Path]) -> None:
         for path in targets:
-            _retire_backup(path, self.publication, root=self.root, settled=False)
+            if path not in self.created:
+                _retire_backup(path, self.publication, root=self.root, settled=False, resume=self._resume)
+
+    def _resume(self, path: Path, record: dict[str, Any]) -> None:
+        if self.generation != record["generation"]:
+            raise ValueError("Settle the still-serving Manager generation before replacing it")
+        self.created[path] = self.publication.PhysicalState.parse(record["replacement"])
+        self.originals[path] = (
+            (path.with_name(record["backup"]), self.publication.PhysicalState.parse(record["original"]))
+            if record["backup"] is not None else None
+        )
+        self.cutover_route = {"cutover_route": record["cutover_route"]}
+        self.resumed = True
+
+    def before_cutover(self) -> None:
+        if self.root is not None and not self.resumed:
+            state = _route_state(self.root, self.publication)
+            self.cutover_route = {"cutover_route": asdict(state) if state is not None else None}
+
+    def verify_resume(self) -> None:
+        if self.resumed and (
+            self.root is None or self.generation is None
+            or not _resume_cutover(self.root, self.generation, self.cutover_route, self.publication)
+        ):
+            raise ValueError("The resumed Manager publication no longer has its incoming route")
 
     def record_replacement(self, path: Path, replacement: Any) -> None:
-        if self.root is None or self.generation is None or self.originals[path] is None or path in self.created:
+        if self.root is None or self.generation is None:
             return
         before, record = _load_journal(path, self.publication)
         if before is None:
             raise ValueError(f"Manager frontdoor rollback record disappeared: {path}")
+        if path in self.created and record.get("context") == (
+            self.selection_context.parent.name if self.selection_context is not None else None
+        ):
+            return
         selectors = {name: self.publication.state_path(self.root / name) for name in _SELECTORS}
         record.update(
             root=str(self.root), generation=self.generation, replacement=asdict(replacement),
             selectors={name: asdict(state) if state is not None else None for name, state in selectors.items()},
+            **self.cutover_route,
         )
         if self.selection_context is not None:
             record["context"] = self.selection_context.parent.name
@@ -278,10 +383,10 @@ class FrontdoorTransaction:
             return
         _retire_backup(path, self.publication, root=self.root, settled=False)
         original = self._original(path)
-        if original is None:
+        backup = _reserve_backup(path, original, self.publication)
+        if backup is None:
             self.originals[path] = None
             return
-        backup = _reserve_backup(path, original, self.publication)
         self.originals[path] = (backup, original)
         os.link(path, backup, follow_symlinks=False)
         _check_link(path, original, links=2)
@@ -304,9 +409,7 @@ class FrontdoorTransaction:
                     raise RuntimeError(f"Manager restored frontdoor changed: {path}")
 
     def discard(self) -> None:
-        for path, saved in self.originals.items():
-            if saved is None:
-                continue
+        for path in self.originals:
             try:
                 _retire_backup(path, self.publication, root=self.root, settled=True)
             except (OSError, ValueError) as error:
@@ -318,6 +421,14 @@ def publish_frontdoor(
     published: dict[Path, Any] | None, retain: Callable[[Path], None] | None,
     record_replacement: Callable[[Path, Any], None] | None = None,
 ) -> None:
+    if published is not None and path in published:
+        existing = published[path]
+        if (publication.state_path(path) != existing
+                or existing.digest != hashlib.sha256(body.encode("utf-8")).hexdigest()):
+            raise RuntimeError(f"Manager frontdoor changed before publication retry: {path}")
+        if record_replacement is not None:
+            record_replacement(path, existing)
+        return
     stage = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     try:
         with os.fdopen(publication._created_file(stage), "wb") as stream:

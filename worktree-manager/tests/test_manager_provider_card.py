@@ -72,7 +72,10 @@ def test_registration_is_reconciled_only_after_marker_publication(
                 finally:
                     frontdoors_held = False
 
-        assert card not in targets
+        if card in targets:
+            assert targets == [card]
+            assert frontdoors_held and install.current_version(root) == slot.name
+            return target_leases(base, targets)
         return held()
 
     def activate(base: Path, version: str, **options: Any) -> None:

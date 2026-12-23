@@ -2734,7 +2734,8 @@ present shared frontdoors without a valid matching proof; a legacy sealed
 installation must republish its own frontdoors with an updated installer
 before retrying removal. When no shared launcher remains, damaged or stale
 proof is preserved without blocking removal of verified slots. An owned
-discovery card is cleaned up separately after required removal; a changed or
+discovery card is cleaned up separately under the writer's target lease after
+required removal; a changed or
 read-only registration cannot make removal incomplete. An older installer or
 uninstaller does not enforce the new proof contract. Before starting an incoming Manager, the installer
 retains incumbent launchers under publication custody. Private rollback
@@ -2744,6 +2745,9 @@ it after confirmed selection. The next installer uses the same selector
 receipts under the selector lease to reverse a provably partial write before
 reconciling launchers. The publisher keeps those receipts until the dependent
 launcher journals are gone. Ambiguous changes preserve the rollback evidence.
+A verified incoming daemon route makes recovery forward-only for its exact
+generation. The publisher keeps already-matching launcher objects on a retry
+and records absent preimages so it can also undo a launcher it created.
 A committed installation with unavailable proof storage
 warns without undoing selection; republishing repairs the proof before removal.
 The daemon's existing spawn lease prevents ordinary

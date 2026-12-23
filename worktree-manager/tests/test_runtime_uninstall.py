@@ -10,8 +10,9 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable
+from contextlib import contextmanager
 from types import SimpleNamespace
-from typing import Any, TypeVar
+from typing import Any, Iterator, TypeVar
 
 import pytest
 from agent_procutil import no_window_kwargs
@@ -716,7 +717,9 @@ with publication.target_leases(root, [target]):
     assert json.loads(capsys.readouterr().out)["status"] == "removed"
 
 
-@pytest.mark.parametrize("outcome", ["uncommitted", "committed", "ambiguous", "partial"])
+@pytest.mark.parametrize("outcome", [
+    "uncommitted", "committed", "ambiguous", "partial", "partial-absent", "retry-absent",
+])
 def test_retry_settles_interrupted_replacement_even_when_the_retry_fails(
     tmp_path: Path, outcome: str,
 ) -> None:
@@ -724,6 +727,9 @@ def test_retry_settles_interrupted_replacement_even_when_the_retry_fails(
     slot = fixture_slot(root)
     stub = si.local_bin() / si._primary_binstub_name()
     before = stub.lstat()
+    absent = outcome.endswith("-absent")
+    if absent:
+        stub.unlink()
     child = """
 import hashlib, os, sys
 from pathlib import Path
@@ -735,7 +741,7 @@ generation = sys.argv[5]
 publication = versioned_runtime._runtime_component("versioned_runtime_publication")
 with versioned_runtime._publication_lease(root), publication.target_leases(root, [target]):
     frontdoors = FrontdoorTransaction(publication, root, generation)
-    if sys.argv[6] == "partial":
+    if sys.argv[6].startswith("partial"):
         workspace = root / ".installer-inputs" / "manager-selection-fixture"
         workspace.mkdir(parents=True)
         selectors = [root / "current-version", root / "last-known-good"]
@@ -751,11 +757,16 @@ with versioned_runtime._publication_lease(root), publication.target_leases(root,
         frontdoors.bind_selection(context)
     publish_frontdoor(target, "new launcher", publication, publication.replace_selector,
                       frontdoors.created, frontdoors.retain, frontdoors.record_replacement)
+    if sys.argv[6] == "retry-absent":
+        replacement = target.lstat()
+        publish_frontdoor(target, "new launcher", publication, publication.replace_selector,
+                          frontdoors.created, frontdoors.retain, frontdoors.record_replacement)
+        assert target.lstat().st_ino == replacement.st_ino
     if sys.argv[6] == "committed":
         versioned_runtime._activate(root, generation, link_free=True, ownership_receipt=root / "test-selection.jsonl")
     elif sys.argv[6] == "ambiguous":
         (root / "last-known-good").write_text("another-generation\\n", encoding="utf-8")
-    elif sys.argv[6] == "partial":
+    elif sys.argv[6].startswith("partial"):
         receipt = publication.Receipt(workspace / "forward.0.jsonl", root, selectors, "activate")
         staged = workspace / "new-selector"
         body = (generation + "\\n").encode()
@@ -770,11 +781,11 @@ with versioned_runtime._publication_lease(root), publication.target_leases(root,
     abandoned = run_owned([
         getattr(sys, "_base_executable", sys.executable), "-I", "-S", "-B", "-c", child,
         str(SOURCE / "scripts"), str(SOURCE / "src" / "worktree_manager"), str(root), str(stub),
-        "2.0.0" if outcome == "partial" else slot.name, outcome,
+        "2.0.0" if outcome.startswith("partial") else slot.name, outcome,
     ], timeout=15)
     assert abandoned.returncode == 17, abandoned.stdout + abandoned.stderr
     stranded = stub.lstat()
-    assert stranded.st_ino != before.st_ino
+    assert absent or stranded.st_ino != before.st_ino
 
     def failed_retry(_slot: Path) -> None:
         raise RuntimeError("test retry failed before replacing the launcher")
@@ -786,8 +797,11 @@ with versioned_runtime._publication_lease(root), publication.target_leases(root,
             slot, slot / "payload", slot.name, root, previous=slot.name,
             was_current=True, reused=True, after_activate=failed_retry, transactional_activation=True,
         )
-    assert stub.lstat().st_ino == (before if outcome in ("partial", "uncommitted") else stranded).st_ino
-    if outcome == "partial":
+    if absent:
+        assert not stub.exists()
+    else:
+        assert stub.lstat().st_ino == (before if outcome in ("partial", "uncommitted") else stranded).st_ino
+    if outcome.startswith("partial"):
         assert (root / "current-version").read_text(encoding="utf-8").strip() == slot.name
         assert (root / "last-known-good").read_text(encoding="utf-8").strip() == slot.name
     assert bool(list(stub.parent.glob(".*.rollback"))) == (outcome == "ambiguous")
@@ -808,10 +822,10 @@ def test_selector_receipts_outlive_dependent_launcher_journals(
     retire = self_install_recovery._retire_backup
     inputs = root / ".installer-inputs"
 
-    def deny_cleanup(path: Path, publication: Any, *, root: Path | None, settled: bool) -> None:
+    def deny_cleanup(path: Path, publication: Any, *, root: Path | None, settled: bool, **options: Any) -> None:
         if path == stub and settled:
             raise PermissionError("test rollback journal cleanup denied")
-        retire(path, publication, root=root, settled=settled)
+        retire(path, publication, root=root, settled=settled, **options)
 
     with monkeypatch.context() as blocked:
         if cleanup_denied:
@@ -841,6 +855,47 @@ def test_selector_receipts_outlive_dependent_launcher_journals(
         )
     assert stub.lstat().st_ino == committed.st_ino
     assert not journal.exists()
+
+
+@pytest.mark.parametrize("ready", [True, False])
+def test_retry_resumes_an_acknowledged_incoming_manager_without_undoing_its_launcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ready: bool,
+) -> None:
+    from worktree_manager import mux_daemon_cutover, mux_serving_observation, self_install_recovery
+
+    root = tmp_path / "manager"
+    slot = fixture_slot(root)
+    stub = si.local_bin() / si._primary_binstub_name()
+    publication = runtime._runtime_component("versioned_runtime_publication")
+    replace = publication.replace_selector
+    with runtime._publication_lease(root), publication.target_leases(root, [stub]):
+        transaction = self_install_recovery.FrontdoorTransaction(publication, root, slot.name)
+        transaction.retain(stub)
+        transaction.before_cutover()
+        mux_daemon_cutover.publish_route(46201, root=root, pid=os.getpid(), version=slot.name)
+        self_install_recovery.publish_frontdoor(
+            stub, si._expected_binstub_contents()[stub.name], publication, replace, transaction.created,
+            transaction.retain, transaction.record_replacement,
+        )
+    replacement = stub.lstat()
+    monkeypatch.setattr(mux_serving_observation, "observe", lambda _: {
+        "state": "ready" if ready else "unknown", "generation": slot.name,
+    })
+
+    def resume() -> si.SelfInstallResult:
+        return si._complete_slot(
+            slot, slot / "payload", slot.name, root, previous=slot.name, was_current=True, reused=True,
+            after_activate=lambda _: pytest.fail("already-acknowledged Manager startup was replayed"),
+            transactional_activation=True,
+        )
+
+    if ready:
+        assert resume().action == "already-current"
+    else:
+        with pytest.raises(ValueError, match="serving custody is unconfirmed"):
+            resume()
+    assert stub.lstat().st_ino == replacement.st_ino
+    assert self_install_recovery._journal(stub).exists() != ready
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows legacy launcher ownership transition")
@@ -1041,6 +1096,55 @@ def test_uninstall_accepts_an_absent_bin_directory_not_an_unverifiable_one(
     assert rc == (0 if replacement == "absent" else 1)
     assert json.loads(capsys.readouterr().out)["status"] == ("removed" if rc == 0 else "refused")
     assert original.is_dir() and slot.exists() == (rc != 0)
+
+
+def test_advisory_card_writer_and_removal_hold_the_same_target_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = tmp_path / "manager"
+    slot = fixture_slot(root)
+    card = si._control_plane_provider_manifest_path(root=root)
+    card.write_text("{", encoding="utf-8")
+    publication = runtime._runtime_component("versioned_runtime_publication")
+    leases = publication.target_leases
+    replace, unlink = si._replace_with_retry, Path.unlink
+    events: list[str] = []
+    locked = False
+
+    @contextmanager
+    def observe_lease(owner: Path, paths: list[Path], **options: Any) -> Iterator[None]:
+        nonlocal locked
+        if card not in paths:
+            with leases(owner, paths, **options):
+                yield
+            return
+        assert paths == [card]
+        with leases(owner, paths, **options):
+            locked = True
+            try:
+                yield
+            finally:
+                locked = False
+
+    def observe_replace(source: Path, destination: Path) -> None:
+        if destination == card:
+            assert locked
+            events.append("publish")
+        replace(source, destination)
+
+    def observe_unlink(path: Path, missing_ok: bool = False) -> None:
+        if path == card:
+            assert locked and not slot.exists()
+            events.append("remove")
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(publication, "target_leases", observe_lease)
+    monkeypatch.setattr(si, "_replace_with_retry", observe_replace)
+    monkeypatch.setattr(Path, "unlink", observe_unlink)
+    si._write_control_plane_provider_manifest(root=root)
+    assert removal.uninstall(root, apply=True, as_json=True) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "removed"
+    assert events == ["publish", "remove"]
 
 
 @pytest.mark.parametrize("selected", [

@@ -315,6 +315,15 @@ def _write_control_plane_provider_manifest(
     _check_provider_registry_parents(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     _check_provider_registry_parents(path)
+    owner_root = root or default_root()
+    publication = _runtime_installer().runtime._runtime_component("versioned_runtime_publication")
+    with publication.target_leases(owner_root, [path]):
+        if _control_plane_provider_manifest_is_stale(payload_dir, root=root):
+            _publish_provider_card(path, payload_dir, root)
+    return path
+
+
+def _publish_provider_card(path: Path, payload_dir: Path | None, root: Path | None) -> None:
     _require_manager_card_destination(path)
     # A unique per-writer temp name -- a concurrent repair (two
     # worktree-manager instances independently detecting and fixing the
@@ -337,13 +346,12 @@ def _write_control_plane_provider_manifest(
         _replace_with_retry(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
-    return path
 
 
 def _reconcile_control_plane_provider_manifest(payload: Path, root: Path) -> None:
     try:
         _write_control_plane_provider_manifest(payload, root=root)
-    except (OSError, ValueError, KeyError, TypeError) as error:
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
         _LOG.warning("Manager activated; could not refresh the provider registration: %s", error)
 
 
@@ -907,15 +915,18 @@ def _complete_slot(
             if transactional_activation and after_activate is not None:
                 for path in targets:
                     frontdoors.retain(path)
-                try:
-                    after_activate(slot)
-                except installer.ActivationStarted as committed:
-                    interrupted = committed.interruption
+                if not frontdoors.resumed:
+                    frontdoors.before_cutover()
+                    try:
+                        after_activate(slot)
+                    except installer.ActivationStarted as committed:
+                        interrupted = committed.interruption
                 started = True
         _deploy_binstubs(
             application_slot=application_slot, _published=frontdoors.created,
             _retain=frontdoors.retain, _record_replacement=frontdoors.record_replacement,
         )
+        frontdoors.verify_resume()
 
     def mark_selected() -> None:
         nonlocal selected
@@ -940,11 +951,11 @@ def _complete_slot(
         settle_frontdoors(
             frontdoors, lambda: installer.activate(
                 root, slot.name, expected=previous, before_publish=publish_frontdoors,
-                after_publish=mark_selected, forward_only=lambda: started,
+                after_publish=mark_selected, forward_only=lambda: started or frontdoors.resumed,
                 reconcile_selection=reconcile_selection, bind_selection=frontdoors.bind_selection,
                 selection_owner=publication_custody, release_selection=lambda: not frontdoors.has_rollback(targets),
             ),
-            finish_publication, selected=lambda: selected, started=lambda: started,
+            finish_publication, selected=lambda: selected, started=lambda: started or frontdoors.resumed,
             after_activation=after_activate if not transactional_activation else None, slot=slot,
         )
     if interrupted is not None:

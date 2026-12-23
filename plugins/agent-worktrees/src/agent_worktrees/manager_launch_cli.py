@@ -94,7 +94,7 @@ def _control_plane_provider_selection(
 
     def unavailable(manifest: _ControlPlaneProviderManifest) -> bool:
         return bool(getattr(manifest, "binding_unavailable", False)) and not (
-            allow_unavailable_application and manifest.layout_bound
+            allow_unavailable_application and manifest.layout_bound and _cpp._application_layout_selected()
         )
 
     selected = os.environ.get(_CONTROL_PLANE_PROVIDER_ENV, "").strip()

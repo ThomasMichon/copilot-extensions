@@ -427,6 +427,7 @@ def _discover_control_plane_provider_manifests(
     except OSError:
         return manifests
     manager_app = _application_layout_selected()
+    cell_legacy = _cell_manager_uses_layout()
     canonical_manager_card = root / "worktree-manager.json"
     for path in entries:
         try:
@@ -465,6 +466,21 @@ def _discover_control_plane_provider_manifests(
         )
         if generated:
             manifest = replace(manifest, layout_bound=True, provider_root=str(_registered_manager_root()))
+        if cell_legacy and manifest.provider == _MANAGER and Path(manifest.command[0]) == _application_binstub_path():
+            from .manager_launcher_ownership import owns_launcher
+
+            launcher = _application_binstub_path()
+            try:
+                body = None
+                if launcher.is_file() and not launcher.is_symlink() and not (
+                    getattr(launcher.lstat(), "st_file_attributes", 0) & 0x400
+                ):
+                    with launcher.open("rb") as stream:
+                        body = stream.read(65537)
+            except OSError:
+                body = None
+            if not owns_launcher(launcher.name, body):
+                manifest = replace(manifest, binding_unavailable=True, resident_picker_command=())
         incumbent = manifests.get(manifest.provider)
         if incumbent is None or manifest.provider == _MANAGER and (
             incumbent.binding_unavailable and not manifest.binding_unavailable

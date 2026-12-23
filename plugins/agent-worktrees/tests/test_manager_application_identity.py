@@ -249,12 +249,17 @@ def test_cell_submission_and_recovery_share_the_legacy_root_on_an_application_pr
     assert selected.adoption.root == Path(request["WORKTREE_MANAGER_ROOT"]) == adopted.root
     assert selected.adoption.command == (str(adopted.stub),)
     selected.verify()
+    discovered = control_plane_providers._discover_control_plane_provider_manifests(directory=adopted.providers)
+    assert not discovered["worktree-manager"].binding_unavailable
 
     original_stub = adopted.stub.read_bytes()
     renderer = Path(__file__).resolve().parents[3] / "libs/installer-engine/runtime_application_binstubs.py"
     render = runpy.run_path(str(renderer))["global_binstubs"]
     app_stub = render("worktree-manager", "WORKTREE_MANAGER_ROOT", ".worktree-manager", root=profile_root)
     adopted.stub.write_bytes(app_stub[adopted.stub.name].encode("utf-8"))
+    discovered = control_plane_providers._discover_control_plane_provider_manifests(directory=adopted.providers)
+    assert discovered["worktree-manager"].binding_unavailable
+    assert not discovered["worktree-manager"].resident_picker_command
     with pytest.raises(recovery.RecoveryRefused, match="known launcher for the cell"):
         recovery.controller_selection()
     adopted.stub.write_bytes(original_stub)
