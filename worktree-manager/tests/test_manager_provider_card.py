@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from worktree_manager import self_install as install
+from worktree_manager import daemon_health, doctor_cli, source_config
+from worktree_manager.model import Coverage
 
 
 @pytest.fixture
@@ -82,6 +86,10 @@ def test_registration_is_reconciled_only_after_marker_publication(
         return
 
     expected_bin = str(bin_dir / install._primary_binstub_name())
+    if os.name == "nt":
+        from agent_procutil import _daemon_instance_owner as owner
+
+        assert owner._path_owner_sid(card) == owner._current_sids(os.getpid())[0]
     assert json.loads(card.read_text(encoding="utf-8")) == {
         "schema_version": 1,
         "provider": "worktree-manager",
@@ -97,3 +105,28 @@ def test_registration_is_reconciled_only_after_marker_publication(
     initial_id = card.stat().st_ino
     install._write_control_plane_provider_manifest(slot, root=root)
     assert card.stat().st_ino == initial_id
+
+
+def test_doctor_warns_about_stale_card_without_changing_core_readiness(
+    application: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    slot, _, card = application
+    root = slot.parent.parent
+    card.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(doctor_cli, "detect_baseline", lambda: [])
+    monkeypatch.setattr(doctor_cli, "mis_registered_repos", lambda: [])
+    monkeypatch.setattr(doctor_cli, "coverage", lambda: Coverage("local"))
+    monkeypatch.setattr(daemon_health, "doctor_report", lambda **_: {})
+    monkeypatch.setattr(doctor_cli, "core_status", lambda: SimpleNamespace(
+        state="installed", runtime_dir="", runtime_present=True, venv_present=True,
+        binstub=None, installed=True,
+    ))
+    monkeypatch.setattr(doctor_cli, "self_status", lambda: install.SelfInstallStatus(slot.name, None, str(root)))
+    monkeypatch.setattr(source_config, "resolved_repo", lambda: "example")
+    monkeypatch.setattr(source_config, "resolved_ref", lambda: "dev")
+    assert doctor_cli.cmd_doctor(["--json"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["core"]["installed"] is True
+    assert "registration is stale or unavailable" in report["self"]["provider_registration_warning"]
+    assert card.read_text(encoding="utf-8") == "{}"

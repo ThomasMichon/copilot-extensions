@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from . import __version__, daemon_health
 from .core_install import core_status
 from .harness_state import mis_registered_repos
-from .model import coverage
-from .prereqs import current_os, detect_baseline, missing
+from .model import Coverage, coverage
+from .prereqs import PrereqStatus, current_os, detect_baseline, missing
+from .self_install import _control_plane_provider_manifest_is_stale
 from .self_install import status as self_status
 
 _BANNER = "copilot-extensions Worktree Manager"
@@ -21,7 +23,7 @@ def _cutover_blocked(report: dict[str, object]) -> bool:
     return isinstance(nested, dict) and bool(nested.get("cutover_in_progress"))
 
 
-def _prereq_line(s) -> str:
+def _prereq_line(s: PrereqStatus) -> str:
     if not s.present:
         state = "optional, absent" if s.optional else "MISSING"
         mark = "○" if s.optional else "✗"
@@ -35,7 +37,7 @@ def _prereq_line(s) -> str:
     return f"    {mark} {s.name.ljust(9)} {state}"
 
 
-def _alignment_blocking(cov) -> bool:
+def _alignment_blocking(cov: Coverage) -> bool:
     """Whether the plugin-alignment report should fail the doctor exit status.
 
     A ``source_kind`` of ``"none"`` means no marketplace was reachable at all
@@ -62,7 +64,7 @@ def _print_repo_registration(findings: list[tuple[str, str, str]]) -> None:
     print()
 
 
-def _print_alignment(cov) -> None:
+def _print_alignment(cov: Coverage) -> None:
     print("  plugin alignment:")
     if cov.source_kind == "none":
         print("    ○ no marketplace reachable — cannot confirm catalog coverage.")
@@ -102,9 +104,14 @@ def cmd_doctor(rest: list[str]) -> int:
     cov = coverage()
     repo_findings = mis_registered_repos()
     repo_blocking = [f for f in repo_findings if f[1] != "unknown"]
+    selfst = self_status()
+    registration_warning = (
+        "Manager provider registration is stale or unavailable; rerun Manager setup to refresh it."
+        if selfst.installed_version and _control_plane_provider_manifest_is_stale(root=Path(selfst.root))
+        else None
+    )
 
     if json_mode:
-        selfst = self_status()
         from . import source_config as _sc
 
         print(
@@ -136,6 +143,7 @@ def cmd_doctor(rest: list[str]) -> int:
                         "running_version": __version__,
                         "binstub": selfst.binstub,
                         "root": str(selfst.root),
+                        "provider_registration_warning": registration_warning,
                     },
                     "daemon_health": daemon_report,
                     "plugin_alignment": {
@@ -184,12 +192,13 @@ def cmd_doctor(rest: list[str]) -> int:
     )
     print(f"    binstub: {core.binstub or 'not found in ~/.local/bin'}")
     print()
-    selfst = self_status()
     print("  worktree-manager (self):")
     print(f"    installed version: {selfst.installed_version or '(not versioned-installed)'}")
     print(f"    running version:   {__version__}")
     print(f"    binstub: {selfst.binstub or 'not found in ~/.local/bin'}")
     print(f"    root: {selfst.root}")
+    if registration_warning:
+        print(f"    ! {registration_warning}")
     from . import source_config as _sc
 
     cfg_repo, cfg_ref = _sc.configured_source()
@@ -202,12 +211,10 @@ def cmd_doctor(rest: list[str]) -> int:
     if findings:
         label = "fix" if apply_daemon_health else "report-only"
         print(f"  mux-daemon health ({label}):")
-        detail_source = (
-            daemon_report.get("before")
-            if apply_daemon_health and isinstance(daemon_report.get("before"), dict)
-            else daemon_report
-        )
-        for finding in detail_source.get("findings", []):
+        before = daemon_report.get("before")
+        detail_source = before if apply_daemon_health and isinstance(before, dict) else daemon_report
+        details = detail_source.get("findings")
+        for finding in details if isinstance(details, list) else []:
             summary = finding.get("summary") or finding.get("kind", "unknown")
             targets = finding.get("targets") or []
             target_bits = ", ".join(
@@ -217,7 +224,8 @@ def cmd_doctor(rest: list[str]) -> int:
             )
             suffix = f" -> {target_bits}" if target_bits else ""
             print(f"    ! {summary}{suffix}")
-        for action in daemon_report.get("actions", []):
+        actions = daemon_report.get("actions")
+        for action in actions if isinstance(actions, list) else []:
             if action.get("blocked"):
                 print(f"      - {action.get('kind')}: blocked ({action.get('reason')})")
                 continue

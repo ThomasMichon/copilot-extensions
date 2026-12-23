@@ -85,9 +85,14 @@ discovery card. It names the stable binstub and a constant compatibility
 floor, not a selected slot or a content proof. The installer reconciles
 the card after activation and warns if it cannot refresh it. The card
 is not leased, proved, or restored with the frontdoor transaction.
+Doctor reports a missing, stale, or foreign-owned card as a separate
+diagnostic without marking the installed core unavailable.
 Worktrees derives the Manager installation root from its own selected
 layout (or an explicit root override) and reads the current slot marker;
-registration with an explicit version-slot path is refused.
+registration that pins a slot under the selected Manager's `versions`
+directory is refused. Application installations also require the standard
+versionless profile binstub; legacy registrations retain custom command
+support and the existing minimum-version health check.
 
 **Preparing the Manager footprint.**
 

@@ -95,16 +95,15 @@ def _registered_manager_root() -> Path:
     return _manager_application_root() or peer_root(_MANAGER, respect_env=False)
 
 
-def _version_slot_path(value: str) -> bool:
-    if "versions" in value.replace("\\", "/").casefold().split("/"):
-        return True
-    path = Path(value)
-    if not path.is_absolute() or path.drive.startswith("\\\\"):
-        return False
-    try:
-        return "versions" in (part.casefold() for part in path.resolve().parts)
-    except (OSError, RuntimeError):
-        return True
+def _version_slot_path(value: str, selected_root: Path) -> bool:
+    from .app_footprint import strip_extended_prefix
+
+    path = strip_extended_prefix(Path(value))
+    if not path.is_absolute():
+        return bool(path.parts and path.parts[0].casefold() == "versions")
+    return Path(os.path.normpath(path)).is_relative_to(
+        Path(os.path.normpath(strip_extended_prefix(selected_root) / "versions")),
+    )
 
 
 class _LeakedTestTmpPathManifestError(ValueError):
@@ -231,7 +230,8 @@ def _parse_control_plane_provider_manifest(
             resident_command and resident_command != (*command, "--resident-picker")
         ):
             raise ValueError("Manager registration must use a versionless command")
-        if any(_version_slot_path(path) for path in (command[0], provider_root, session_root)):
+        selected_root = _registered_manager_root()
+        if any(_version_slot_path(path, selected_root) for path in (command[0], provider_root, session_root)):
             raise ValueError("Manager registration must not point into a version slot")
         floor = _parse_comparable_version(_MANAGER_VERSION_FLOOR)
         if floor is not None and minimum_version < floor:
@@ -276,7 +276,8 @@ def _discover_control_plane_provider_manifests(
             if manager_app is not None and manifest.provider == _MANAGER:
                 home = Path(os.environ.get("USERPROFILE") or Path.home())
                 bin_name = f"{_MANAGER}.cmd" if os.name == "nt" else _MANAGER
-                if manifest.command != (str(home / ".local" / "bin" / bin_name),):
+                binstub = home / ".local" / "bin" / bin_name
+                if manifest.command != (str(binstub),) or binstub.is_symlink():
                     raise ValueError("Manager card must name the installed versionless binstub")
         except _LeakedTestTmpPathManifestError as exc:
             output.warn(f"Ignoring a corrupt control-plane provider manifest at {path}: {exc}")
