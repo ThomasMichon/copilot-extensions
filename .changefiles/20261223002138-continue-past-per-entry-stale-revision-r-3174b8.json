@@ -1,0 +1,9 @@
+{
+  "comment": "Continue past per-entry stale_revision rejections in LiveMappingRepublisher so later valid mappings publish while keeping revision fencing intact and retrying genuine monitor outages",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
