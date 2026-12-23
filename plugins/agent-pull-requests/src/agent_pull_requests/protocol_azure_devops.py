@@ -133,7 +133,13 @@ class AzureDevOpsProtocolDriver:
             method, url, headers=self._headers(token), json_body=json_body,
         )
         content_type = str(resp_headers.get("content-type") or "").split(";", 1)[0].strip().lower()
-        if status == 203 or (200 <= status < 300 and content_type == "text/html"):
+        is_sign_in_html = status == 203 or (200 <= status < 300 and content_type == "text/html")
+        if (status == 401 or is_sign_in_html) and token.auth_kind == "bearer":
+            from .protocol_ado_auth_cache import invalidate_cached_ado_aad_token
+            from .protocol_base import ADO_AAD_RESOURCE
+
+            invalidate_cached_ado_aad_token(ADO_AAD_RESOURCE)
+        if is_sign_in_html:
             raise ProtocolError(
                 f"Azure DevOps returned a sign-in page instead of JSON (HTTP {status}); "
                 "credentials were not accepted — re-authenticate or refresh token",

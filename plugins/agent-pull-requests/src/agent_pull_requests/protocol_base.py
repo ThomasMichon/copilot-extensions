@@ -632,37 +632,9 @@ def _gh_auth_token(hostname: str, *, user: str | None = None) -> str | None:
 
 
 def _az_aad_access_token() -> str | None:
-    az_bin = shutil.which("az")
-    if not az_bin:
-        return None
-    argv = [
-        az_bin,
-        "account",
-        "get-access-token",
-        "--resource",
-        ADO_AAD_RESOURCE,
-        "--query",
-        "accessToken",
-        "--output",
-        "tsv",
-    ]
-    try:
-        proc = subprocess.run(  # noqa: S603 - fixed az account get-access-token invocation
-            argv,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            check=False,
-            timeout=30.0,
-            **no_window_kwargs(),
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
-        return None
-    token = proc.stdout.strip()
-    return token or None
+    from .protocol_ado_auth_cache import get_or_mint_ado_aad_token
+
+    return get_or_mint_ado_aad_token(ADO_AAD_RESOURCE)
 
 
 def resolve_driver_token(
