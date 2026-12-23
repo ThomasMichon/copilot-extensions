@@ -42,12 +42,20 @@ _UNSUPPORTED_COMPACT = (
 
 
 def apply_protection(cfg: Any, target: Any) -> str | None:
-    """Hand ``sync.redact_secrets`` / ``sync.session_files`` to *target*.
+    """Hand ``sync.redact_secrets`` / ``sync.session_files`` to *target* and gate sharded v2.
 
-    Returns a refusal message when either is enabled for a target that does
-    not implement them: publishing unprotected copies would silently ignore
-    the operator's setting.
+    Returns a refusal message when protection or ``sync.usage_capture_sharded``
+    is enabled for a target that does not implement bundle-aware publication.
     """
+    sharded = cfg.as_dict().get("sync", {}).get("usage_capture_sharded", False)
+    if type(sharded) is not bool:
+        raise ValueError("sync.usage_capture_sharded must be a boolean")
+    if sharded and target.name not in PROTECTED_TARGETS:
+        supported = " and ".join(sorted(PROTECTED_TARGETS))
+        return (
+            "sync.usage_capture_sharded is supported only by the "
+            f"{supported} targets (configured: {target.name})"
+        )
     protection = cfg.sync_protection
     if not protection.enabled:
         return None

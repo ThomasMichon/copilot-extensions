@@ -39,6 +39,7 @@ from datetime import datetime, timezone
 from typing import Any, cast
 
 from agent_logger.journal_chain import segment_number
+from agent_logger.usage_ledger import usage_evidence_shard_number
 from agent_logger.secret_patterns import (
     ASSIGNMENT_KEY_END_RE,
     PATTERN_SET_VERSION,
@@ -74,7 +75,11 @@ ESSENTIAL_SESSION_FILES = (
 
 def is_essential_member(member: str) -> bool:
     """Whether *member* (a session-relative POSIX path) is in the essential set."""
-    return member in ESSENTIAL_SESSION_FILES or segment_number(member) is not None
+    return (
+        member in ESSENTIAL_SESSION_FILES
+        or segment_number(member) is not None
+        or usage_evidence_shard_number(member) is not None
+    )
 
 #: Destination directory (under the machine root) for per-session receipts.
 RECEIPT_DIR = ".session-sync-projection"

@@ -10,12 +10,19 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from itertools import chain
+
+from agent_logger.sync.protection import PROTECTED_TARGETS
 from agent_logger.sync.publication_directory import publication_directory
-from agent_logger.usage_ledger import UsageEvidenceError, merge_session_evidence
+from agent_logger.usage_ledger import (
+    UsageEvidenceError,
+    merge_session_evidence,
+    merge_session_evidence_pages,
+)
 from agent_logger.usage_progress import TranscriptBudget, capture_order, read_transcript_progress
 from agent_logger.usage_sqlite import (
     UsageReadError, UsageRowLimitError, UsageStoreMissingError, UsageTimeLimitError,
-    read_sqlite_usage,
+    iter_sqlite_session_usage_pages, read_sqlite_usage,
 )
 from agent_logger.usage_transcript import read_transcript_usage
 
@@ -151,12 +158,27 @@ def capture_for_sync_outcome(
     cfg: Config, include: set[str] | None, *, verbose: bool = False,
 ) -> SyncAccountingOutcome:
     """Run usage-accounting capture and return its structured pass outcome."""
-    enabled = cfg.as_dict().get("sync", {}).get("usage_capture", True)
+    sync_cfg = cfg.as_dict().get("sync", {})
+    enabled = sync_cfg.get("usage_capture", True)
     if type(enabled) is not bool:
         raise ValueError("sync.usage_capture must be a boolean")
+    sharded = sync_cfg.get("usage_capture_sharded", False)
+    if type(sharded) is not bool:
+        raise ValueError("sync.usage_capture_sharded must be a boolean")
+    if sharded and cfg.sync_target not in PROTECTED_TARGETS:
+        supported = " and ".join(sorted(PROTECTED_TARGETS))
+        raise ValueError(
+            "sync.usage_capture_sharded is supported only by the "
+            f"{supported} targets (configured: {cfg.sync_target})"
+        )
     if not enabled:
         return SyncAccountingOutcome(enabled=False, result=CaptureResult())
-    accounting = capture_usage(cfg.sync_source, include, cache_root=cfg.home / "transcript-progress")
+    accounting = capture_usage(
+        cfg.sync_source,
+        include,
+        cache_root=cfg.home / "transcript-progress",
+        allow_sharded=sharded,
+    )
     if accounting.updated or verbose:
         print(f"session-sync: preserved usage evidence for {accounting.updated} session(s)")
     for diagnostic in (*accounting.gaps, *accounting.failures):
@@ -182,7 +204,11 @@ def capture_for_sync(
 
 
 def capture_usage(
-    source: Path, include: set[str] | None, *, cache_root: Path | None = None,
+    source: Path,
+    include: set[str] | None,
+    *,
+    cache_root: Path | None = None,
+    allow_sharded: bool = False,
 ) -> CaptureResult:
     """Capture only already-admitted live sessions; never mutate rescue inputs."""
     sessions: list[str] = []
@@ -217,7 +243,13 @@ def capture_usage(
     try:
         with capture_order(cache_root, source, admitted, budget) as (ordered, rebuilt):
             result = _combine_results([
-                _capture_batch(source, ordered[offset : offset + CAPTURE_BATCH_SIZE], cache_root, budget)
+                _capture_batch(
+                    source,
+                    ordered[offset : offset + CAPTURE_BATCH_SIZE],
+                    cache_root,
+                    budget,
+                    allow_sharded=allow_sharded,
+                )
                 for offset in range(0, len(ordered), CAPTURE_BATCH_SIZE)
             ])
             if rebuilt:
@@ -242,8 +274,112 @@ def _combine_results(results: list[CaptureResult]) -> CaptureResult:
     )
 
 
+def _capture_single_oversized_session(
+    source: Path,
+    session_id: str,
+    cache_root: Path | None,
+    budget: TranscriptBudget,
+    *,
+    allow_sharded: bool = True,
+) -> CaptureResult:
+    """Capture one session exceeding the single-query row budget via bounded pages."""
+    session = source / "session-state" / session_id
+    gaps: list[str] = []
+    deferred: list[str] = []
+    rebuilt: list[str] = []
+    missing_transcript_count = 0
+    try:
+        try:
+            if cache_root is None:
+                transcript = read_transcript_usage(session, session_id)
+            else:
+                progress = read_transcript_progress(
+                    session, session_id, cache_root, total_budget=budget,
+                )
+                if progress.rebuilt:
+                    rebuilt.append(session_id)
+                if not progress.complete:
+                    deferred.append(
+                        f"{session_id}: transcript {progress.reason} "
+                        f"({progress.offset}/{progress.size} bytes)"
+                    )
+                    return CaptureResult(
+                        deferred=tuple(deferred),
+                        rebuilt=tuple(rebuilt),
+                    )
+                transcript = progress.records
+            transcript_coverage = "captured"
+        except FileNotFoundError:
+            transcript = []
+            transcript_coverage = "missing"
+            missing_transcript_count = 1
+            gaps.append(f"{session_id}: transcript accounting source is missing")
+        pages = chain(
+            iter_sqlite_session_usage_pages(source / "session-store.db", session_id),
+            (transcript,) if transcript else (),
+        )
+        updated = int(
+            merge_session_evidence_pages(
+                session,
+                session_id,
+                pages,
+                coverage={"session-store": "captured", "transcript": transcript_coverage},
+                allow_sharded=allow_sharded,
+            )
+        )
+        return CaptureResult(
+            updated=updated,
+            gaps=tuple(gaps),
+            rebuilt=tuple(rebuilt),
+            missing_transcript_count=missing_transcript_count,
+        )
+    except UsageRowLimitError as exc:
+        return CaptureResult(
+            failures=(f"{session_id}: session-store capture: {exc}",),
+            gaps=tuple(gaps),
+            rebuilt=tuple(rebuilt),
+            missing_transcript_count=missing_transcript_count,
+            row_budget_exceeded_count=1,
+        )
+    except UsageTimeLimitError as exc:
+        return CaptureResult(
+            failures=(f"{session_id}: session-store capture: {exc}",),
+            gaps=tuple(gaps),
+            rebuilt=tuple(rebuilt),
+            missing_transcript_count=missing_transcript_count,
+            time_budget_exceeded_count=1,
+        )
+    except UsageStoreMissingError:
+        gaps.append("session-store accounting source is missing")
+        return CaptureResult(
+            gaps=tuple(gaps),
+            rebuilt=tuple(rebuilt),
+            missing_transcript_count=missing_transcript_count,
+            missing_store=True,
+        )
+    except UsageReadError as exc:
+        return CaptureResult(
+            failures=(f"{session_id}: session-store capture: {exc}",),
+            gaps=tuple(gaps),
+            rebuilt=tuple(rebuilt),
+            missing_transcript_count=missing_transcript_count,
+        )
+    except (OSError, ValueError) as exc:
+        return CaptureResult(
+            failures=(f"{session_id}: accounting capture failed: {exc}",),
+            gaps=tuple(gaps),
+            rebuilt=tuple(rebuilt),
+            missing_transcript_count=missing_transcript_count,
+        )
+
+
 def _capture_batch(
-    source: Path, sessions: list[str], cache_root: Path | None, budget: TranscriptBudget,
+    source: Path,
+    sessions: list[str],
+    cache_root: Path | None,
+    budget: TranscriptBudget,
+    *,
+    allow_sharded: bool = False,
 ) -> CaptureResult:
     gaps: list[str] = []
     missing_store = False
@@ -253,6 +389,10 @@ def _capture_batch(
         store_coverage = "captured"
     except UsageRowLimitError as exc:
         if len(sessions) == 1:
+            if allow_sharded:
+                return _capture_single_oversized_session(
+                    source, sessions[0], cache_root, budget, allow_sharded=True
+                )
             return CaptureResult(
                 failures=(f"{sessions[0]}: session-store capture: {exc}",),
                 row_budget_exceeded_count=1,
@@ -275,8 +415,12 @@ def _capture_batch(
     if split:
         middle = len(sessions) // 2
         return _combine_results([
-            _capture_batch(source, sessions[:middle], cache_root, budget),
-            _capture_batch(source, sessions[middle:], cache_root, budget),
+            _capture_batch(
+                source, sessions[:middle], cache_root, budget, allow_sharded=allow_sharded
+            ),
+            _capture_batch(
+                source, sessions[middle:], cache_root, budget, allow_sharded=allow_sharded
+            ),
         ])
     failures: list[str] = []
     deferred: list[str] = []
@@ -312,6 +456,7 @@ def _capture_batch(
             updated += merge_session_evidence(
                 session, session_id, records,
                 coverage={"session-store": store_coverage, "transcript": transcript_coverage},
+                allow_sharded=allow_sharded,
             )
         except (OSError, ValueError) as exc:
             failures.append(f"{session_id}: accounting capture failed: {exc}")
