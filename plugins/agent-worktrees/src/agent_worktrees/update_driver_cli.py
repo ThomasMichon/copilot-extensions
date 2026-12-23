@@ -152,7 +152,7 @@ def _request_context(
             if not registry.is_absolute():
                 registry = directory / registry
             provider = None
-            if not manager_recovery._application_layout_selected():
+            if not control_plane_providers._application_layout_selected():
                 # Preserve valid legacy registration; stale built-in cards
                 # use the recovery owner instead of the launch parser.
                 provider, _diagnostic = manager_launch_cli._control_plane_provider_selection(directory=registry)

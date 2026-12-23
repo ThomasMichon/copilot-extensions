@@ -115,6 +115,35 @@ def test_legacy_fixed_launcher_arguments_are_not_allowed_on_the_application_card
         providers._bind_manager_application_card(parsed)
 
 
+def test_legacy_worktrees_with_app_profile_requires_the_application_binstub(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.delenv("WORKTREE_MANAGER_ROOT", raising=False)
+    monkeypatch.setattr(providers, "_manager_application_root", lambda: None)
+    suite = tmp_path / ".copilot-extensions"
+    suite.mkdir()
+    selector = suite / "install-footprint"
+    registry = tmp_path / "providers"
+    registry.mkdir()
+    card_path = registry / "worktree-manager.json"
+    card = _card(tmp_path)
+    card["command"] = [str(tmp_path / "legacy-wrapper"), "--legacy-config"]
+    card.pop("resident_picker")
+    card_path.write_text(json.dumps(card), encoding="utf-8")
+    selector.write_text("legacy\n", encoding="utf-8")
+    assert "worktree-manager" in providers._discover_control_plane_provider_manifests(directory=registry)
+    selector.write_text("new\n", encoding="utf-8")
+    assert providers._discover_control_plane_provider_manifests(directory=registry) == {}
+    name = "worktree-manager.cmd" if os.name == "nt" else "worktree-manager"
+    card["command"] = [str(tmp_path / ".local" / "bin" / name)]
+    card_path.write_text(json.dumps(card), encoding="utf-8")
+    found = providers._discover_control_plane_provider_manifests(directory=registry)["worktree-manager"]
+    assert found.layout_bound and Path(found.provider_root) == suite / "apps" / "worktree-manager"
+
+
 @pytest.mark.skipif(os.name != "nt", reason="native extended Windows spelling")
 def test_manager_card_uses_canonical_frontdoor_for_equivalent_windows_spelling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

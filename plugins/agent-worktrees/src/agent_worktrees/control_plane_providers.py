@@ -86,6 +86,12 @@ def _manager_application_root() -> Path | None:
     return app.suite / "apps" / _MANAGER if app is not None else None
 
 
+def _application_layout_selected() -> bool:
+    from agent_procutil.footprint import install_footprint
+
+    return _manager_application_root() is not None or install_footprint() == "new"
+
+
 def _registered_manager_root() -> Path:
     """Resolve the installation independently of the discovery card."""
     from agent_procutil.footprint import peer_root
@@ -303,14 +309,14 @@ def _discover_control_plane_provider_manifests(
         entries = sorted(root.glob("*.json"))
     except OSError:
         return manifests
-    manager_app = _manager_application_root()
+    manager_app = _application_layout_selected()
     for path in entries:
         try:
             manifest = _parse_control_plane_provider_manifest(
                 json.loads(path.read_text(encoding="utf-8")),
                 source_path=str(path),
             )
-            if manager_app is not None and manifest.provider == _MANAGER:
+            if manager_app and manifest.provider == _MANAGER:
                 manifest = _bind_manager_application_card(manifest)
         except _LeakedTestTmpPathManifestError as exc:
             output.warn(f"Ignoring a corrupt control-plane provider manifest at {path}: {exc}")

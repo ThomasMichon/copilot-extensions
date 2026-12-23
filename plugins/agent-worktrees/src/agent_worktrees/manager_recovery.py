@@ -276,12 +276,6 @@ def _source(root: Path, slot: Path | None) -> tuple[str, str, list[tuple[Path, s
     return repo, ref, evidence
 
 
-def _application_layout_selected() -> bool:
-    from agent_procutil.footprint import install_footprint
-
-    return providers._manager_application_root() is not None or install_footprint() == "new"
-
-
 def _registration(
     directory: Path, *, root: Path | None = None,
 ) -> tuple[providers._ControlPlaneProviderManifest | None, tuple[Path, ...]]:
@@ -292,7 +286,7 @@ def _registration(
     manifests: dict[str, providers._ControlPlaneProviderManifest] = {}
     entries = tuple(sorted(directory.glob("*.json")))
     advisory: set[Path] = set()
-    app_layout = _application_layout_selected()
+    app_layout = providers._application_layout_selected()
     root = root if root is not None else providers._registered_manager_root()
     card = directory / "worktree-manager.json"
 
@@ -414,7 +408,7 @@ def adopted_manager() -> Adoption | None:
             for path, data in snapshots.items()
         ), *package_evidence), directory,
         tuple(path.name for path in entries), selected.minimum_version,
-        advisory_cards=("application" if _application_layout_selected() else "canonical")
+        advisory_cards=("application" if providers._application_layout_selected() else "canonical")
         if selected.layout_bound else "",
         legacy_registrations=tuple(sorted(path.name for path in directory.glob("*.json"))),
     )
