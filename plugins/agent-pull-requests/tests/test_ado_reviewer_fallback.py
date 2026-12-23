@@ -670,3 +670,224 @@ def test_run_wait_bypasses_stale_daemon_cache_during_master_fallback(
     assert payload["transport"] == "direct-azure-devops"
     assert payload["master_fallback_reason"] == "master_timeout"
     assert payload["transitions"] == ["merged"]
+
+
+def test_concrete_public_github_checkout_is_not_redirected_to_ghe_master(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ghe_master = _FakeMasterClient(
+        provider="github",
+        endpoint="https://ghe.example.test/api/v3",
+        repo="org/shared-slug",
+    )
+    monkeypatch.setattr(
+        "agent_pull_requests.master_cli.resolve_client_for_args",
+        lambda *_a, **_k: ghe_master,
+    )
+    # Checkout-derived public github.com has binding_concrete=True, api_base="", source="inferred":
+    public_checkout = ResolvedRepoConfig(
+        repo="org/shared-slug",
+        protocol="github",
+        perspective="author",
+        api_base="",
+        source="inferred",
+        binding_concrete=True,
+    )
+    kept, _ = refine_config_from_master(
+        SimpleNamespace(protocol=None, api_base=None, master_config=None),
+        "org/shared-slug",
+        public_checkout,
+        state_root=tmp_path,
+    )
+    assert kept.protocol == "github"
+    assert kept.api_base == ""
+    assert kept.source == "inferred"
+
+    # Explicit provider-only selector (--protocol github without --api-base) may still discover GHE endpoint:
+    discovered, _ = refine_config_from_master(
+        SimpleNamespace(protocol="github", api_base=None, master_config=None),
+        "org/shared-slug",
+        public_checkout,
+        state_root=tmp_path,
+    )
+    assert discovered.protocol == "github"
+    assert discovered.api_base == "https://ghe.example.test/api/v3"
+    assert discovered.source == "master"
+
+
+def test_for_repo_credential_error_falls_back_cleanly_in_status(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    class _CredFailMaster:
+        def __init__(self) -> None:
+            self.for_repo_calls = 0
+
+        def for_repo(self, _repo: str) -> Any:
+            self.for_repo_calls += 1
+            raise MasterUnavailableError(
+                "master_credential_unavailable", "no credential_command configured",
+            )
+
+    cred_master = _CredFailMaster()
+    monkeypatch.setattr(
+        "agent_pull_requests.master_cli.resolve_client_for_args",
+        lambda *_a, **_k: cred_master,
+    )
+    monkeypatch.setattr(
+        standalone_cli,
+        "resolve_pr_target",
+        lambda *_a, **_k: (
+            "owner/sample",
+            9,
+            ResolvedRepoConfig(
+                repo="owner/sample",
+                protocol="github",
+                perspective="reviewer",
+                source="repos.yaml",
+                binding_concrete=True,
+            ),
+        ),
+    )
+
+    class _FakeDriver:
+        def get_status(self, repo: str, number: int, *, config: ResolvedRepoConfig) -> dict[str, Any]:
+            _ = config
+            return {
+                "repo": repo,
+                "number": number,
+                "state": "OPEN",
+                "headRefOid": "d" * 40,
+                "provider": "github",
+                "transport": "direct-github",
+            }
+
+    monkeypatch.setattr(standalone_cli, "get_protocol_driver", lambda _p: _FakeDriver())
+    args = argparse.Namespace(
+        repo="owner/sample",
+        number=9,
+        all=False,
+        no_live=False,
+        threads=False,
+        resolve_threads=False,
+        json=True,
+        out_format=None,
+        protocol=None,
+        perspective="reviewer",
+        api_base=None,
+        master_config=None,
+        claimant_dir=None,
+        project=None,
+    )
+    rc = standalone_cli.run_status(args, state_root=tmp_path)
+    assert rc == 0
+    assert cred_master.for_repo_calls == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["transport"] == "direct-github"
+    assert payload["master_fallback_reason"] == "master_credential_unavailable"
+
+
+def test_discovery_timeout_backoff_bounds_master_attempts_across_status_and_wait(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    clock = [100.0]
+
+    class _CountingTimeoutMaster:
+        def __init__(self) -> None:
+            self.attempts = 0
+
+        def _monotonic(self) -> float:
+            return clock[0]
+
+        def for_repo(self, _repo: str) -> _CountingTimeoutMaster:
+            return self
+
+        def resolve_target(self, _repo: str, **_kw: Any) -> str | None:
+            self.attempts += 1
+            raise MasterUnavailableError("master_timeout", "discovery timed out", retryable=True)
+
+        def supports_dynamic_subscriptions(self) -> bool:
+            self.attempts += 1
+            raise MasterUnavailableError("master_timeout", "discovery timed out", retryable=True)
+
+        def covers(self, _repo: str) -> bool:
+            self.attempts += 1
+            raise MasterUnavailableError("master_timeout", "discovery timed out", retryable=True)
+
+    master = _CountingTimeoutMaster()
+    monkeypatch.setattr(
+        "agent_pull_requests.master_cli.resolve_client_for_args",
+        lambda *_a, **_k: master,
+    )
+    monkeypatch.setattr(
+        standalone_cli,
+        "resolve_pr_target",
+        lambda *_a, **_k: (
+            "owner/sample",
+            15,
+            ResolvedRepoConfig(
+                repo="owner/sample",
+                protocol="github",
+                perspective="reviewer",
+                source="inferred",
+                binding_concrete=False,
+            ),
+        ),
+    )
+
+    snapshots = [
+        PRSnapshot(
+            pr_state="open",
+            merged=False,
+            head_sha="e" * 40,
+            mergeable="MERGEABLE",
+            review_decision="",
+            checks_state="pending",
+            updated_at="2026-12-22T00:00:00Z",
+            provider="github",
+        ),
+        PRSnapshot(
+            pr_state="closed",
+            merged=True,
+            head_sha="e" * 40,
+            mergeable="MERGEABLE",
+            review_decision="APPROVED",
+            checks_state="success",
+            updated_at="2026-12-22T00:01:00Z",
+            provider="github",
+        ),
+    ]
+
+    class _TwoPollDriver:
+        def get_snapshot(self, _repo: str, _number: int, *, config: ResolvedRepoConfig) -> PRSnapshot:
+            _ = config
+            return snapshots.pop(0) if len(snapshots) > 1 else snapshots[0]
+
+    monkeypatch.setattr(standalone_cli, "get_protocol_driver", lambda _p: _TwoPollDriver())
+    args = argparse.Namespace(
+        repo="owner/sample",
+        number=15,
+        interval=0.0,
+        timeout=5.0,
+        until="merged",
+        since=None,
+        json=True,
+        protocol=None,
+        perspective="reviewer",
+        api_base=None,
+        master_config=None,
+        claimant_dir=None,
+        project=None,
+    )
+    rc = standalone_cli.run_wait(
+        args, state_root=tmp_path, sleep_fn=lambda _s: clock.__setitem__(0, clock[0] + 1.0),
+    )
+    assert rc == 0
+    # Exactly ONE master attempt across refine + enroll + 2 poll fetches + 2 observations!
+    assert master.attempts == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["master_fallback_reason"] == "master_timeout"
+    assert payload["transitions"] == ["merged"]
