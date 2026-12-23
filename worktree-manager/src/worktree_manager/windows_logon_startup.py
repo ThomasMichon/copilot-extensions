@@ -138,27 +138,63 @@ def has_complete_slot(app_root: Path) -> bool:
     return False
 
 
-def _dispatch_startup_opted_out(app_root: Path) -> bool:
-    """Honor explicit ``installation.json`` opt-out when both coordinator and supervisor are disabled."""
+def _dispatch_scheduling_policy(app_root: Path) -> tuple[str, bool]:
+    """Return ``(windows_scheduled_task, any_start_enabled)`` from ``installation.json``.
+
+    Defaults match ``plugins/agent-dispatch/docs/windows-scheduling.md``:
+    ``("preserve", True)`` when ``installation.json`` is absent.
+    """
     policy_path = app_root / "installation.json"
     if not policy_path.is_file() or _is_reparse_or_link(policy_path):
-        return False
+        return "preserve", True
     try:
         info = policy_path.stat()
         if info.st_size > 65536:
-            return False
+            return "preserve", True
         doc = json.loads(policy_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError):
-        return False
+        return "preserve", True
     if not isinstance(doc, dict) or doc.get("version") != 1:
-        return False
+        return "preserve", True
     installation = doc.get("installation")
     if not isinstance(installation, dict):
-        return False
+        return "preserve", True
     local = installation.get("local")
     if not isinstance(local, dict):
+        return "preserve", True
+    mode = local.get("windows_scheduled_task", "preserve")
+    if mode not in ("preserve", "enabled", "absent"):
+        mode = "preserve"
+    start_coord = local.get("start_coordinator", True) is not False
+    start_sup = local.get("start_supervisor", True) is not False
+    return mode, (start_coord or start_sup)
+
+
+def _has_prior_dispatch_autostart(
+    home: Path,
+    backend: backends.WindowsBackend,
+    held_ledger: dict[str, dict[str, Any]],
+) -> bool:
+    """True when an existing or held legacy Windows autostart registration exists for Dispatch."""
+    for entry in held_ledger.values():
+        if isinstance(entry, dict):
+            apps = entry.get("apps")
+            if isinstance(apps, list) and "agent-dispatch" in apps:
+                return True
+    matcher = registrations_mod.Matcher(home, windows=True)
+    for reg in backend._run_values():
+        match = matcher.match(reg.command)
+        if match is not None and match.side == registrations_mod.LEGACY and "agent-dispatch" in match.apps:
+            return True
+    try:
+        tasks = backend._tasks()
+    except (OSError, backends.RegistrationError):
         return False
-    return local.get("start_coordinator") is False and local.get("start_supervisor") is False
+    for reg in tasks:
+        match = matcher.match(reg.command)
+        if match is not None and match.side == registrations_mod.LEGACY and "agent-dispatch" in match.apps:
+            return True
+    return False
 
 
 def _has_reparse_component(path: Path) -> bool:
@@ -560,9 +596,21 @@ def reconcile(
         if not has_complete_slot(app_root):
             skipped.append({"app": spec.app, "reason": "no-complete-slot"})
             continue
-        if spec.app == "agent-dispatch" and _dispatch_startup_opted_out(app_root):
-            skipped.append({"app": spec.app, "reason": "opted-out-by-installation-policy"})
-            continue
+        matched_entry = existing_by_fold.get(spec.run_name.casefold())
+        existing_name = matched_entry[0] if matched_entry is not None else spec.run_name
+        current_val = matched_entry[1] if matched_entry is not None else None
+        if spec.app == "agent-dispatch":
+            sched_mode, start_enabled = _dispatch_scheduling_policy(app_root)
+            if not start_enabled or sched_mode == "absent":
+                skipped.append({"app": spec.app, "reason": "opted-out-by-installation-policy"})
+                continue
+            if (
+                sched_mode == "preserve"
+                and current_val is None
+                and not _has_prior_dispatch_autostart(home, backend, initial_ledger)
+            ):
+                skipped.append({"app": spec.app, "reason": "no-prior-autostart-consent"})
+                continue
         script_path = app_root / LOGON_SCRIPT_NAME
         try:
             if enforce_length_limit:
@@ -576,9 +624,6 @@ def reconcile(
             errors.append(f"{spec.app}: {error}")
             continue
 
-        matched_entry = existing_by_fold.get(spec.run_name.casefold())
-        existing_name = matched_entry[0] if matched_entry is not None else spec.run_name
-        current_val = matched_entry[1] if matched_entry is not None else None
         if current_val is not None and not _is_owned_script_command(current_val, expected_cmd):
             skipped.append({"app": spec.app, "reason": "foreign-run-value"})
             continue

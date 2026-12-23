@@ -455,6 +455,76 @@ def test_reconcile_persists_unavailable_vault_root_and_carries_unledgered_legacy
     assert regs.read_ledger(home) == {}
 
 
+def test_dispatch_preserve_policy_requires_prior_autostart_consent_or_explicit_enabled(
+    tmp_path: Path,
+) -> None:
+    """Under default windows_scheduled_task='preserve' with no prior Dispatch autostart,
+    reconcile must NOT install an HKCU Run substitute; explicit 'enabled' or a prior
+    legacy Dispatch Scheduled Task/Run registration consents to replacement."""
+    home = tmp_path / "h"
+    _write_selector(home, "new")
+    dispatch_root = _make_app_slot(home, "agent-dispatch")
+    fake_reg = FakeWinreg()
+    backend = backends.WindowsBackend(powershell=FakeTasks(), registry=fake_reg)
+
+    # 1. Default preserve + no prior legacy autostart -> skipped with no-prior-autostart-consent.
+    r1 = logon.reconcile(home, backend=backend, enforce_length_limit=False)
+    assert r1["status"] == "ok"
+    assert r1["registered"] == []
+    assert {"app": "agent-dispatch", "reason": "no-prior-autostart-consent"} in r1["skipped"]
+    assert "copilot-extensions-agent-dispatch" not in _run_map(fake_reg)
+
+    # 2. Explicit windows_scheduled_task='absent' -> opted out even if legacy task exists.
+    (dispatch_root / "installation.json").write_text(
+        json.dumps({
+            "version": 1,
+            "installation": {
+                "root": str(dispatch_root),
+                "local": {"windows_scheduled_task": "absent", "start_coordinator": True},
+            },
+        }),
+        encoding="utf-8",
+    )
+    tasks_with_legacy = FakeTasks([
+        {
+            "path": "\\",
+            "name": "agent-dispatch",
+            "state": "Disabled",
+            "enabled": False,
+            "modifiable": True,
+            "unmodifiableReason": None,
+            "actions": [{"execute": "conhost.exe", "arguments": f'-File "{home}\\.agent-dispatch\\serve-service.ps1"', "directory": ""}],
+        }
+    ])
+    backend_with_task = backends.WindowsBackend(powershell=tasks_with_legacy, registry=fake_reg)
+    r2 = logon.reconcile(home, backend=backend_with_task, enforce_length_limit=False)
+    assert {"app": "agent-dispatch", "reason": "opted-out-by-installation-policy"} in r2["skipped"]
+    assert "copilot-extensions-agent-dispatch" not in _run_map(fake_reg)
+
+    # 3. Default preserve + prior legacy Scheduled Task -> consents and registers replacement.
+    (dispatch_root / "installation.json").unlink()
+    r3 = logon.reconcile(home, backend=backend_with_task, enforce_length_limit=False)
+    assert r3["registered"] == ["agent-dispatch"]
+    assert _is_run_enabled(fake_reg, "copilot-extensions-agent-dispatch")
+
+    # 4. Explicit windows_scheduled_task='enabled' with no prior legacy autostart -> consents.
+    fake_reg2 = FakeWinreg()
+    backend_no_legacy = backends.WindowsBackend(powershell=FakeTasks(), registry=fake_reg2)
+    (dispatch_root / "installation.json").write_text(
+        json.dumps({
+            "version": 1,
+            "installation": {
+                "root": str(dispatch_root),
+                "local": {"windows_scheduled_task": "enabled", "start_coordinator": True},
+            },
+        }),
+        encoding="utf-8",
+    )
+    r4 = logon.reconcile(home, backend=backend_no_legacy, enforce_length_limit=False)
+    assert r4["registered"] == ["agent-dispatch"]
+    assert _is_run_enabled(fake_reg2, "copilot-extensions-agent-dispatch")
+
+
 def test_reconcile_preserves_manual_operator_disable_and_enforces_260_unit_limit(
     tmp_path: Path,
 ) -> None:
@@ -505,6 +575,12 @@ def test_generated_logon_ps1_launches_all_three_services_and_fails_closed_on_hol
         )
 
     fake_reg = FakeWinreg()
+    fake_reg.keys[backends.RUN_KEY] = {
+        "agent-dispatch": (
+            f'conhost.exe --headless powershell.exe -File "{home}\\.agent-dispatch\\serve-service.ps1"',
+            FakeWinreg.REG_SZ,
+        ),
+    }
     backend = backends.WindowsBackend(powershell=FakeTasks(), registry=fake_reg)
     report = logon.reconcile(
         home,
