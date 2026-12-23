@@ -396,6 +396,7 @@ def _alternatives(
         item.diagnostics = update_auth_diagnostics.build_fill_diagnostics(
             src, env, runner, item.helper_chain, stderr=fill.stderr, timed_out=fill.timed_out,
             has_credentials=native or bool(filled_secret), provider_status=check["status"],
+            expected_account=expected,
         )
         reason = str(item.diagnostics["reason"])
         if reason == "helper_timeout":

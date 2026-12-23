@@ -8,6 +8,7 @@ import re
 import sys
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Literal
+from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     from .update_auth import Runner, Source
@@ -38,6 +39,8 @@ _PROVIDER_REASONS = {
     "timeout": "provider_timeout", "mismatch": "account_mismatch",
     "unavailable": "provider_unavailable", "denied": "provider_denied",
 }
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+_HELPER_CONFIG_REGEXP = r"^credential\.(.+\.)?helper$"
 
 
 def _windows_interactive() -> bool:
@@ -115,20 +118,121 @@ def classify_helper(raw: str) -> str:
     return "custom"
 
 
+def _split_hostport(hostport: str) -> tuple[str, int | None] | None:
+    if not hostport:
+        return "", None
+    if hostport.startswith("["):
+        end = hostport.find("]")
+        if end < 0:
+            return None
+        host = hostport[1:end].casefold()
+        rest = hostport[end + 1:]
+        if not rest:
+            return host, None
+        if not rest.startswith(":") or not rest[1:].isdigit():
+            return None
+        return host, int(rest[1:])
+    if ":" in hostport:
+        host, port = hostport.rsplit(":", 1)
+        if not port.isdigit():
+            return None
+        return host.casefold(), int(port)
+    return hostport.casefold(), None
+
+
+def _matches_credential_pattern(
+    pattern: str, url: str, expected_account: str | None,
+) -> bool:
+    if not pattern:
+        return False
+    target = urlsplit(url)
+    target_scheme = target.scheme.casefold()
+    target_netloc = target.netloc.rsplit("@", 1)[-1].casefold()
+    if "://" not in pattern:
+        return pattern.casefold() == target_netloc
+    scheme, rest = pattern.split("://", 1)
+    if scheme.casefold() != target_scheme:
+        return False
+    if not rest:
+        return True
+    authority, _, raw_path = rest.partition("/")
+    target_user = target.username or expected_account
+    if "@" in authority:
+        pat_user, hostport = authority.rsplit("@", 1)
+        pat_user = pat_user.partition(":")[0]
+        if not target_user or pat_user != target_user:
+            return False
+    else:
+        hostport = authority
+    parsed_host = _split_hostport(hostport)
+    if parsed_host is None:
+        return False
+    pat_host, pat_port = parsed_host
+    if pat_host:
+        target_host = (target.hostname or "").casefold()
+        pat_labels = pat_host.split(".")
+        target_labels = target_host.split(".")
+        if len(pat_labels) != len(target_labels) or not all(
+            part == "*" or part == actual for part, actual in zip(pat_labels, target_labels)
+        ):
+            return False
+        default_port = _DEFAULT_PORTS.get(target_scheme)
+        target_port = default_port if target.port is None else target.port
+        effective_port = default_port if pat_port is None else pat_port
+        if effective_port != target_port:
+            return False
+    elif pat_port is not None:
+        return False
+    pat_path = raw_path.strip("/")
+    if pat_path:
+        target_path = target.path.strip("/")
+        if target_path != pat_path and not target_path.startswith(pat_path + "/"):
+            return False
+    return True
+
+
+def _parse_credential_entries(stdout: str) -> list[tuple[str, str]] | None:
+    if not stdout:
+        return []
+    entries: list[tuple[str, str]] = []
+    for record in stdout.removesuffix("\0").split("\0"):
+        key, sep, value = record.partition("\n")
+        lower = key.casefold()
+        if not (
+            lower == "credential.helper"
+            or (lower.startswith("credential.") and lower.endswith(".helper"))
+        ):
+            return None
+        if sep:
+            entries.append((key, value))
+    return entries
+
+
 def effective_helpers(
     src: Source, env: Mapping[str, str], runner: Runner, fallback_chain: Sequence[str],
+    *, expected_account: str | None = None,
 ) -> tuple[str, ...]:
-    values = fallback_chain
+    values: Sequence[str] = fallback_chain
     try:
         query = runner(
-            ["git", "config", "--null", "--get-urlmatch", "credential.helper", src.url],
+            ["git", "config", "--null", "--get-regexp", _HELPER_CONFIG_REGEXP],
             cwd=src.cwd, env=env,
         )
     except (AssertionError, NotImplementedError):
         pass
     else:
         if query.status == 0 and not query.timed_out and not query.truncated:
-            values = query.stdout.removesuffix("\0").split("\0")
+            entries = _parse_credential_entries(query.stdout)
+            if entries is not None:
+                matched: list[str] = []
+                for key, value in entries:
+                    if key.casefold() == "credential.helper":
+                        matched.append(value)
+                    else:
+                        pattern = key[len("credential."):-len(".helper")]
+                        if _matches_credential_pattern(pattern, src.url, expected_account):
+                            matched.append(value)
+                values = matched
     helpers: list[str] = []
     for value in values:
         if value == "":
@@ -136,6 +240,21 @@ def effective_helpers(
         else:
             helpers.append(classify_helper(value))
     return tuple(dict.fromkeys(helpers))
+
+
+def _selected_helper(
+    helpers: Sequence[str], *, vault: Mapping[str, str] | None,
+    has_credentials: bool, timed_out: bool, route_timed_out: bool,
+) -> str:
+    if not helpers:
+        return "none"
+    if len(helpers) == 1:
+        return helpers[0]
+    if has_credentials or vault is None:
+        return "unknown"
+    if timed_out or route_timed_out:
+        return "agent-vault" if vault["reason"] == "helper_timeout" else "unknown"
+    return "agent-vault" if vault["reason"] != "helper_empty" else "unknown"
 
 
 def _validated_marker(line: str, prefix: str, fields: Mapping[str, frozenset[str]]) -> dict[str, str] | None:
@@ -178,16 +297,19 @@ def parse_stderr_diagnostics(stderr: str) -> tuple[dict[str, str] | None, dict[s
 def build_fill_diagnostics(
     src: Source, env: Mapping[str, str], runner: Runner, fallback_chain: Sequence[str], *,
     stderr: str, timed_out: bool, has_credentials: bool, provider_status: str,
+    expected_account: str | None = None,
 ) -> dict[str, object]:
-    helpers = effective_helpers(src, env, runner, fallback_chain)
+    helpers = effective_helpers(
+        src, env, runner, fallback_chain, expected_account=expected_account,
+    )
     vault, route = parse_stderr_diagnostics(stderr)
     owner = cache = "unknown" if "agent-vault" in helpers else "not_applicable"
     if vault is not None:
         owner, cache = vault["owner_reachability"], vault["protected_cache"]
-    if timed_out or route is not None or (vault is not None and vault["reason"] == "helper_timeout"):
-        reason = "helper_timeout"
-    elif has_credentials:
+    if has_credentials:
         reason = _PROVIDER_REASONS.get(provider_status, "provider_unavailable")
+    elif timed_out or route is not None or (vault is not None and vault["reason"] == "helper_timeout"):
+        reason = "helper_timeout"
     elif vault is not None:
         reason = vault["reason"]
     else:
@@ -195,7 +317,10 @@ def build_fill_diagnostics(
     return {
         "caller_context": caller_context(),
         "helpers": list(helpers),
-        "helper_selected": helpers[-1] if helpers else "none",
+        "helper_selected": _selected_helper(
+            helpers, vault=vault, has_credentials=has_credentials,
+            timed_out=timed_out, route_timed_out=route is not None,
+        ),
         "owner_reachability": owner,
         "protected_cache": cache,
         "reason": reason,

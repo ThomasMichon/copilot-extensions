@@ -22,19 +22,29 @@ def _vault(reason: str, owner: str = "reachable", cache: str = "readable") -> st
     }) + "\n"
 
 
+def _regexp(entries: list[tuple[str, str]]) -> str:
+    return "".join(f"{key}\n{value}\0" for key, value in entries)
+
+
 def _report(
-    *, chain: str = "", urlmatch: str | None = None, fill: process.Result | None = None,
-    provider: process.Result | None = None, expected: str | None = None,
+    *, chain: str = "", config_entries: list[tuple[str, str]] | None = None,
+    fill: process.Result | None = None, provider: process.Result | None = None,
+    expected: str | None = None,
 ) -> auth.AuthReport:
     source = auth.source("anchor", "https://example.test/team/project.git", purpose="anchor")
     assert source is not None
 
     def run(argv: list[str], **kwargs: dict[str, str]) -> process.Result:
         if argv[:2] == ["git", "config"]:
-            if "--get-urlmatch" in argv:
-                assert argv[-1] == source.url
+            if "--get-regexp" in argv:
                 assert "CE_UPDATE_AUTH_DIAGNOSTICS" not in kwargs["env"]
-                return process.Result(0, urlmatch) if urlmatch is not None else process.Result(1)
+                return (
+                    process.Result(0, _regexp(config_entries))
+                    if config_entries is not None
+                    else process.Result(1)
+                )
+            if "--get-urlmatch" in argv:
+                return process.Result(1)
             return process.Result(0, chain)
         if argv[:2] == ["git", "ls-remote"]:
             return process.Result(1)
@@ -61,7 +71,11 @@ def test_report_distinguishes_interactive_and_scheduled_callers(
     monkeypatch.setattr(diag, "_windows_interactive", lambda: interactive)
     report = _report(
         chain="manager\0",
-        urlmatch=f"store\0\0!\"C:/Synthetic Path/agent-vault.cmd\" git-credential {CANARY}\0",
+        config_entries=[
+            ("credential.helper", "store"),
+            ("credential.https://example.test.helper", ""),
+            ("credential.https://example.test.helper", f'!"C:/Synthetic Path/agent-vault.cmd" git-credential {CANARY}'),
+        ],
         fill=process.Result(1, stderr=_vault("owner_unreachable", "access_denied", "unknown")),
     )
     assert report.results[0].diagnostics == {
@@ -71,8 +85,9 @@ def test_report_distinguishes_interactive_and_scheduled_callers(
     }
 
 
-@pytest.mark.parametrize("chain,urlmatch,stderr,outer_timeout,reason,status,selected,owner,cache", [
-    ("store\0", "\0", "", False, "no_helper_selected", "denied", "none", "not_applicable", "not_applicable"),
+@pytest.mark.parametrize("chain,config_entries,stderr,outer_timeout,reason,status,selected,owner,cache", [
+    ("store\0", [("credential.helper", "store"), ("credential.https://example.test.helper", "")],
+     "", False, "no_helper_selected", "denied", "none", "not_applicable", "not_applicable"),
     ("!agent-vault git-credential\0", None, _vault("protected_cache_unavailable", cache="unreadable"),
      False, "protected_cache_unavailable", "denied", "agent-vault", "reachable", "unreadable"),
     ("manager\0", None, "", True, "helper_timeout", "timeout", "gcm", "not_applicable", "not_applicable"),
@@ -83,10 +98,13 @@ def test_report_distinguishes_interactive_and_scheduled_callers(
      False, "host_not_allowed", "denied", "agent-vault", "reachable", "readable"),
 ])
 def test_fill_failure_diagnostics(
-    chain: str, urlmatch: str | None, stderr: str, outer_timeout: bool,
+    chain: str, config_entries: list[tuple[str, str]] | None, stderr: str, outer_timeout: bool,
     reason: str, status: str, selected: str, owner: str, cache: str,
 ) -> None:
-    report = _report(chain=chain, urlmatch=urlmatch, fill=process.Result(1, stderr=stderr, timed_out=outer_timeout))
+    report = _report(
+        chain=chain, config_entries=config_entries,
+        fill=process.Result(1, stderr=stderr, timed_out=outer_timeout),
+    )
     item = report.results[0]
     assert item.status == "auth_required"
     assert item.alternative == {"method": "fill", "status": status, "reason": reason}
@@ -186,7 +204,143 @@ def test_denial_stays_fail_closed_and_rendering_never_exposes_helper_config(
     context.describe(report)
     detail = next(line for line in messages if "reason=" in line)
     assert all(term in detail for term in (
-        "reason=helper_empty", "caller_context=", "helper_selected=gcm",
+        "reason=helper_empty", "caller_context=", "helper_selected=unknown",
         "owner_reachability=not_applicable", "protected_cache=not_applicable",
     ))
     assert CANARY not in "\n".join(messages)
+
+
+def _git_config_env(tmp_path: Path, entries: list[tuple[str, str]]) -> dict[str, str]:
+    env = {
+        key: os.environ[key] for key in ("PATH", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP")
+        if key in os.environ
+    }
+    env.update({
+        "HOME": str(tmp_path), "USERPROFILE": str(tmp_path), "XDG_CONFIG_HOME": str(tmp_path),
+        "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_COUNT": str(len(entries)),
+    })
+    for idx, (key, value) in enumerate(entries):
+        env[f"GIT_CONFIG_KEY_{idx}"] = key
+        env[f"GIT_CONFIG_VALUE_{idx}"] = value
+    return env
+
+
+@pytest.mark.parametrize("url,expected_account,entries,expected_helpers", [
+    (
+        "https://example.test/team/project.git",
+        None,
+        [
+            ("credential.helper", "store"),
+            ("credential.https://other.test.helper", ""),
+            ("credential.https://other.test.helper", "cache"),
+            ("credential.https://example.test.helper", "!agent-vault git-credential"),
+        ],
+        ("store", "agent-vault"),
+    ),
+    (
+        "https://example.test/team/project.git",
+        None,
+        [
+            ("credential.helper", "store"),
+            ("credential.https://example.test.helper", ""),
+            ("credential.https://example.test.helper", "!agent-vault git-credential"),
+        ],
+        ("agent-vault",),
+    ),
+    (
+        "https://example.test/team/project.git",
+        None,
+        [
+            ("credential.https://example.test.helper", "!agent-vault git-credential"),
+            ("credential.helper", ""),
+            ("credential.helper", "store"),
+        ],
+        ("store",),
+    ),
+    (
+        "https://sub.example.test/team/project.git",
+        "mapped-account",
+        [
+            ("credential.https://*.example.test.helper", "store"),
+            ("credential.https://*.test.helper", "cache"),
+            ("credential.https://sub.example.test/team2.helper", "wincred"),
+            ("credential.https://sub.example.test/team.helper", "manager-core"),
+            ("credential.https://mapped-account@sub.example.test.helper", "!agent-vault git-credential"),
+            ("credential.https://other-account@sub.example.test.helper", "gh"),
+        ],
+        ("store", "gcm", "agent-vault"),
+    ),
+])
+def test_effective_helpers_follows_git_matching_and_reset_semantics(
+    tmp_path: Path, url: str, expected_account: str | None,
+    entries: list[tuple[str, str]], expected_helpers: tuple[str, ...],
+) -> None:
+    source = auth.source("anchor", url, cwd=tmp_path, purpose="anchor")
+    assert source is not None
+    env = _git_config_env(tmp_path, entries)
+    actual = diag.effective_helpers(
+        source, env, process.run, (), expected_account=expected_account,
+    )
+    assert actual == expected_helpers
+
+
+@pytest.mark.parametrize("provider,expected,status,item_status,reason", [
+    (process.Result(0, "another-account"), "mapped-account", "mismatch", "mismatch", "account_mismatch"),
+    (process.Result(1, stderr=CANARY), None, "denied", "auth_required", "provider_denied"),
+])
+def test_provider_validation_takes_precedence_over_earlier_helper_timeout(
+    provider: process.Result, expected: str | None, status: str, item_status: str, reason: str,
+) -> None:
+    report = _report(
+        config_entries=[
+            ("credential.https://example.test.helper", "!agent-vault git-credential"),
+            ("credential.helper", "store"),
+        ],
+        expected=expected,
+        provider=provider,
+        fill=process.Result(
+            0,
+            f"username=user\n{router.SECRET_KEY}={CANARY}\n",
+            stderr=_vault("helper_timeout", "timeout", "unknown"),
+        ),
+    )
+    item = report.results[0]
+    assert item.status == item_status
+    assert item.alternative is not None and item.diagnostics is not None
+    assert item.alternative["status"] == status
+    assert item.alternative["reason"] == reason
+    assert item.diagnostics["reason"] == reason
+    assert item.diagnostics["helpers"] == ["agent-vault", "store"]
+    assert item.diagnostics["helper_selected"] == "unknown"
+    assert item.diagnostics["owner_reachability"] == "timeout"
+    assert item.diagnostics["protected_cache"] == "unknown"
+    assert CANARY not in json.dumps(report.summary())
+
+
+def test_multi_helper_chain_does_not_attribute_credentials_without_evidence() -> None:
+    entries = [
+        ("credential.helper", "store"),
+        ("credential.https://example.test.helper", "!agent-vault git-credential"),
+    ]
+    rejected = _report(
+        config_entries=entries,
+        provider=process.Result(1),
+        fill=process.Result(0, f"username=user\n{router.SECRET_KEY}={CANARY}\n"),
+    ).results[0]
+    assert rejected.diagnostics is not None
+    assert rejected.diagnostics["helpers"] == ["store", "agent-vault"]
+    assert rejected.diagnostics["helper_selected"] == "unknown"
+    assert rejected.diagnostics["owner_reachability"] == "unknown"
+    assert rejected.diagnostics["protected_cache"] == "unknown"
+    assert rejected.diagnostics["reason"] == "provider_denied"
+
+    vault_failed = _report(
+        config_entries=entries,
+        fill=process.Result(1, stderr=_vault("owner_unreachable", "access_denied", "unknown")),
+    ).results[0]
+    assert vault_failed.diagnostics is not None
+    assert vault_failed.diagnostics["helpers"] == ["store", "agent-vault"]
+    assert vault_failed.diagnostics["helper_selected"] == "agent-vault"
+    assert vault_failed.diagnostics["owner_reachability"] == "access_denied"
+    assert vault_failed.diagnostics["reason"] == "owner_unreachable"
