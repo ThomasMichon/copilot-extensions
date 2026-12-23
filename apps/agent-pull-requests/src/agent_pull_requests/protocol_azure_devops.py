@@ -10,6 +10,10 @@ from typing import Any
 from urllib.parse import quote
 
 from .github_contract import parse_repo_slug
+from .protocol_azure_devops_diff import (
+    fetch_ado_diff as _fetch_ado_diff,
+    fetch_ado_file as _fetch_ado_file,
+)
 from .protocol_azure_devops_helpers import (
     ado_error_detail as _error_detail,
 )
@@ -427,77 +431,31 @@ class AzureDevOpsProtocolDriver:
         repo: str,
         number: int,
         *,
+        paths: tuple[str, ...] = (),
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
-        tok = self._token(config, token)
-        iters_url = f"{self._pr_base(config, repo)}/{number}/iterations?{_API_VERSION}"
-        status, iters_data = self._request("GET", iters_url, token=tok)
-        if status != 200 or not isinstance(iters_data, dict):
-            raise ProtocolError(
-                f"Azure DevOps PR #{number} iterations failed (HTTP {status}): {_error_detail(iters_data)}",
-                transient=is_transient_status(status),
-                http_status=status,
-            )
-        iterations = iters_data.get("value") or []
-        if not iterations:
-            return {
-                "repo": repo,
-                "number": number,
-                "provider": "azure-devops",
-                "supported": True,
-                "diff": "",
-                "changed_files": [],
-            }
-        latest_id = int(iterations[-1].get("id") or 1)
-        changed_files: list[dict[str, str]] = []
-        skip = 0
-        top = 100
-        truncated = False
-        max_pages = 20
-        for page in range(max_pages):
-            changes_url = (
-                f"{self._pr_base(config, repo)}/{number}/iterations/{latest_id}/changes"
-                f"?{_API_VERSION}&$top={top}&$skip={skip}"
-            )
-            c_status, c_data = self._request("GET", changes_url, token=tok)
-            if c_status != 200 or not isinstance(c_data, dict):
-                raise ProtocolError(
-                    f"Azure DevOps PR #{number} changes failed (HTTP {c_status}): {_error_detail(c_data)}",
-                    transient=is_transient_status(c_status),
-                    http_status=c_status,
-                )
-            for entry in c_data.get("changeEntries") or []:
-                if not isinstance(entry, dict):
-                    continue
-                item = entry.get("item") or {}
-                path = str(item.get("path") or "") if isinstance(item, dict) else ""
-                if path:
-                    changed_files.append({
-                        "path": path,
-                        "change_type": str(entry.get("changeType") or ""),
-                    })
-            raw_next_skip = c_data.get("nextSkip")
-            raw_next_top = c_data.get("nextTop")
-            if isinstance(raw_next_skip, int) and raw_next_skip > skip:
-                if page + 1 >= max_pages:
-                    truncated = True
-                    break
-                skip = raw_next_skip
-                if isinstance(raw_next_top, int) and raw_next_top > 0:
-                    top = raw_next_top
-                continue
-            break
-        return {
-            "repo": repo,
-            "number": number,
-            "provider": "azure-devops",
-            "supported": False,
-            "error": "Azure DevOps REST API exposes changed file entries rather than raw unified diff",
-            "diff": "",
-            "changed_files": changed_files,
-            "truncated": truncated,
-        }
+        return _fetch_ado_diff(
+            self, repo, number, paths=paths, config=config, token=token,
+        )
+
+    def get_file(
+        self,
+        repo: str,
+        number: int | None,
+        path: str,
+        *,
+        ref: str = "head",
+        start_line: int | None = None,
+        end_line: int | None = None,
+        max_bytes: int = 262_144,
+        config: ResolvedRepoConfig,
+        token: ResolvedToken | None = None,
+    ) -> dict[str, Any]:
+        return _fetch_ado_file(
+            self, repo, number, path, ref=ref, start_line=start_line,
+            end_line=end_line, max_bytes=max_bytes, config=config, token=token,
+        )
 
     def get_threads(
         self,
