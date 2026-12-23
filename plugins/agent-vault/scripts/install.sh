@@ -66,19 +66,31 @@ if [[ -n "${AGENT_VAULT_CONFIG:-}" && "$AGENT_VAULT_CONFIG" != /* ]]; then
     export AGENT_VAULT_CONFIG="$PWD/$AGENT_VAULT_CONFIG"
 fi
 
+_vault_check_activation() {
+    local activation status=0
+    . "$SCRIPT_DIR/runtime-activation.sh" || return 3
+    activation="$(vault_runtime_activation "$1")" || status=$?
+    case "$status" in
+        0) return 0 ;;
+        2) printf '[SKIP] %s\n' "$activation"; return 2 ;;
+        *) printf '[agent-vault] activation configuration could not be resolved.\n' >&2; return 3 ;;
+    esac
+}
+
+vault_activation_origin=""
 case "$ACTION" in
     install|update|stamp|provision|start)
-        . "$SCRIPT_DIR/runtime-activation.sh"
-        activation_code=0
         activation_project="${COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT:-$PWD}"
-        activation="$(vault_runtime_activation "$activation_project")" || activation_code=$?
-        if [[ "$activation_code" == 2 ]]; then
-            printf '[SKIP] %s\n' "$activation"
-            exit 0
-        fi
-        if [[ "$activation_code" != 0 ]]; then
-            printf '[agent-vault] activation configuration could not be resolved.\n' >&2
-            exit 3
+        if [[ "${OSTYPE:-}:$PLUGIN_DIR" == linux*:*/.copilot/installed-plugins/* ]]; then
+            vault_activation_origin="$PWD"
+        else
+            activation_code=0
+            _vault_check_activation "$activation_project" || activation_code=$?
+            case "$activation_code" in
+                0) ;;
+                2) exit 0 ;;
+                *) exit "$activation_code" ;;
+            esac
         fi
         export COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT="$activation_project"
         ;;
@@ -191,11 +203,21 @@ _vault_create_self_stage_directory() {
     mkdir -m 700 -- "$stage"
 }
 
+_vault_prepare_linux_stage() {
+    if [[ -n "$vault_activation_origin" ]]; then
+        (cd "$vault_activation_origin" && _vault_check_activation "$activation_project") || return "$?"
+    fi
+    _vault_create_self_stage_directory "$1" || return 1
+}
+
 _install_self_stage_directory() {
     if [[ "${OSTYPE:-}" == linux* ]]; then
         local status=0
-        _vault_marketplace_command _vault_create_self_stage_directory "$1" || status=$?
-        [[ "$status" != 124 ]] || exit 124
+        _vault_marketplace_command _vault_prepare_linux_stage "$1" || status=$?
+        case "$status" in
+            2) exit 0 ;;
+            3|124) exit "$status" ;;
+        esac
         return "$status"
     fi
     _vault_create_self_stage_directory "$1"
@@ -259,9 +281,15 @@ _vault_stage_free_probe() (
 ) 2>/dev/null
 
 _vault_stage_free_child_alive() {
-    local entry
-    entry="$(_vault_stage_free_probe -o ppid= -o stat= -p "$1")" || return "$?"
-    [[ "$entry" =~ ^[[:blank:]]*${2}[[:blank:]]+[^Z[:blank:]] ]]
+    local entry status=0
+    local child_pattern='^[[:blank:]]*([0-9]+)[[:blank:]]+([^[:blank:]]+)[[:blank:]]*$'
+    entry="$(_vault_stage_free_probe -o ppid= -o stat= -p "$1")" || status=$?
+    if [[ "$status" != 0 ]]; then
+        if [[ "$status" == 1 ]] && ! kill -0 "$1" 2>/dev/null; then return 1; fi
+        return 2
+    fi
+    [[ "$entry" =~ $child_pattern ]] || return 2
+    [[ "${BASH_REMATCH[1]}" == "$2" && "${BASH_REMATCH[2]}" != Z* ]]
 }
 
 _vault_settle_stage_free_helper() {
@@ -275,7 +303,7 @@ _vault_settle_stage_free_helper() {
                 1) return 0 ;;
                 2) return 1 ;;
             esac
-            "$watchdog_sleep" 0.05
+            "$watchdog_sleep" 0.05 || return 1
         done
     fi
 }
@@ -359,7 +387,7 @@ _vault_own_stage_free_group() {
             break
         fi
         if [[ -n "$outcome" ]]; then
-            "$watchdog_sleep" 0.05
+            "$watchdog_sleep" 0.05 || break
         fi
     done
 
@@ -367,7 +395,7 @@ _vault_own_stage_free_group() {
     exec 26<&-
     trap '' TERM
     kill -TERM -- "-$owner_pid" || true
-    "$watchdog_sleep" 1
+    "$watchdog_sleep" 1 || true
     kill -KILL -- "-$owner_pid"
 }
 

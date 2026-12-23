@@ -476,6 +476,35 @@ def test_staged_marketplace_uninstall_bounds_pre_stage_python_probe(
     assert state.read_text(encoding="utf-8") == "keep"
 
 
+@pytest.mark.parametrize(("probe", "expected"), [("exit 2", 0), ("exit 3", 3), ("sleep 4; exit 3", 124)])
+def test_linux_marketplace_activation_is_bounded_before_staging(
+    stamp_home: Path, packaged_installer: Path, probe: str, expected: int,
+) -> None:
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Linux pre-stage admission")
+    python = stamp_home / "activation-python"
+    python.write_text(
+        '#!/bin/sh\n[ "$4" != "-c" ] || exit 0\n'
+        'printf "%s\\n" "$PWD" "$7" > "$HOME/activation-probe"\n'
+        f"printf 'activation result\\n'\n{probe}\n", encoding="utf-8",
+    )
+    python.chmod(0o700)
+    packaged_installer.with_name("bootstrap-uv.sh").write_text(
+        f"resolve_uv_bootstrap_python() {{ printf '%s\\n' {shlex.quote(str(python))}; }}\n",
+        encoding="utf-8",
+    )
+
+    result = _invoke(
+        stamp_home, packaged=packaged_installer, action="stamp",
+        deadline_variable="AGENT_VAULT_INSTALL_DEADLINE_SEC",
+    )
+    assert result.returncode == expected, result.stdout + result.stderr
+    assert (stamp_home / "activation-probe").read_text(encoding="utf-8").splitlines() == [str(stamp_home.parent)] * 2
+    assert not (stamp_home / ".agent-vault").exists()
+    if expected == 0:
+        assert "[SKIP] activation result" in result.stdout
+
+
 def _assert_exited(pid: int, *, reaped: bool = False) -> None:
     deadline = time.monotonic() + 3
     while True:
@@ -563,8 +592,9 @@ def test_stage_free_marketplace_command_uses_path_when_watchdog_tools_are_not_in
     "prelaunch-timeout", "ignored-usr1-timeout", "ignored-term-timeout",
     "near-deadline-timeout", "late-result-timeout", "forced-timeout",
     "guardian-startup-timeout", "setup-term-success-timeout", "setup-inherited-term-ignore-timeout", "clock-jump-timeout",
-    "descendant-timeout", "inherited-tmout-timeout", "hangup", "hangup-no-timer", "interrupt", "terminate",
-    "startup-probe-timeout", "inflight-probe-timeout", "probe-hangup-no-timer",
+    "descendant-timeout", "grace-sleep-error-timeout", "inherited-tmout-timeout", "hangup", "hangup-no-timer",
+    "interrupt", "terminate", "startup-probe-timeout", "startup-probe-error", "reporter-probe-error",
+    "inflight-probe-timeout", "probe-hangup-no-timer",
     "launch-guardian", "launch-timer",
     "dispatcher-loss", "dispatcher-loss-no-timer",
 ])
@@ -610,9 +640,12 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     normal_completion = scenario == "normal-completion" or scenario.startswith("join-")
     startup_probe = scenario == "startup-probe-timeout"
     inflight_probe = scenario in ("inflight-probe-timeout", "probe-hangup-no-timer")
+    startup_error = scenario == "startup-probe-error"
+    reporter_error = scenario == "reporter-probe-error"
     join_hangup = scenario == "join-lifeline-hangup"
     force_stop = scenario == "forced-timeout"
-    stubborn_descendant = scenario == "descendant-timeout"
+    grace_sleep_error = scenario == "grace-sleep-error-timeout"
+    stubborn_descendant = scenario == "descendant-timeout" or grace_sleep_error
     dispatcher_loss = scenario.startswith("dispatcher-loss")
     cancellation = {
         "hangup": signal.SIGHUP, "hangup-no-timer": signal.SIGHUP,
@@ -641,7 +674,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         packaged_installer.write_text(
             source.replace(report, report + "    fixture_pause reporter-exit\n"), encoding="utf-8",
         )
-    if startup_probe or inflight_probe:
+    if startup_probe or inflight_probe or startup_error or reporter_error:
         ps = shutil.which("ps")
         assert ps is not None
         preferred = "_vault_stage_free_tool /bin/ps"
@@ -652,14 +685,39 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
             encoding="utf-8",
         )
         stub = tools / "ps"
+        invoke_ps = f"exec {shlex.quote(ps)} \"$@\""
+        if reporter_error:
+            probe_behavior = (
+                'for pid do :; done\n'
+                'if [ ! -f "$HOME/systemctl.pid" ] || [ "$pid" != "$(cat "$HOME/reporter.pid")" ]; then '
+                f'{invoke_ps}; fi\n'
+            )
+        elif inflight_probe:
+            probe_behavior = f'if [ ! -f "$HOME/systemctl.pid" ]; then {invoke_ps}; fi\n'
+        else:
+            probe_behavior = ""
+        if startup_error or reporter_error:
+            probe_behavior += 'printf failed > "$HOME/ps-error"\nexit 2\n'
+        else:
+            probe_behavior += (
+                f"FIXTURE_IGNORE_TERM=1 exec {shlex.quote(sys.executable)} -B -c {shlex.quote(stand_in)} ps 30\n"
+            )
         stub.write_text(
-            "#!/bin/sh\n"
-            + (f'if [ ! -f "$HOME/systemctl.pid" ]; then exec {shlex.quote(ps)} "$@"; fi\n'
-               if inflight_probe else "")
-            + f"FIXTURE_IGNORE_TERM=1 exec {shlex.quote(sys.executable)} -B -c {shlex.quote(stand_in)} ps 30\n",
-            encoding="utf-8",
+            "#!/bin/sh\n" + probe_behavior, encoding="utf-8",
         )
         stub.chmod(0o700)
+    if grace_sleep_error:
+        source = packaged_installer.read_text(encoding="utf-8")
+        preferred = "_vault_stage_free_tool /bin/sleep"
+        assert preferred in source
+        packaged_installer.write_text(
+            source.replace(preferred, f"_vault_stage_free_tool {shlex.quote(str(stamp_home / 'missing-bin' / 'sleep'))}"),
+            encoding="utf-8",
+        )
+        (tools / "sleep").write_text(
+            '#!/bin/sh\nif [ "$1" = 1 ]; then printf failed > "$HOME/sleep-error"; exit 1; fi\n'
+            'exec /bin/sleep "$@"\n', encoding="utf-8",
+        )
     env = {
         "PATH": os.pathsep.join((str(tools), os.environ.get("PATH", os.defpath))),
         "HOME": str(stamp_home),
@@ -769,8 +827,9 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                 pids["group-owner"] = observe_pid("group-owner")
                 if during_launch:
                     assert process.wait(timeout=6) == 129
-                elif startup_probe:
-                    pids["ps"] = observe_pid("ps")
+                elif startup_probe or startup_error:
+                    if startup_probe:
+                        pids["ps"] = observe_pid("ps")
                 elif prelaunch_timeout:
                     observe_pid(pause_slot)
                     time.sleep(2.15)
@@ -838,6 +897,8 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                     expected = 128 + cancellation
                 elif join_hangup:
                     expected = 129
+                elif startup_error or reporter_error:
+                    expected = 1
                 else:
                     expected = 124 if timed_out else (0 if normal_completion else 129)
                 assert process.wait(timeout=6) == expected
@@ -851,11 +912,15 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                 assert not (stamp_home / "sleep.pid").exists()
                 if term_during_setup:
                     assert (stamp_home / "setup-term-success").exists()
+                if startup_error or reporter_error:
+                    assert (stamp_home / "ps-error").exists()
+                if grace_sleep_error:
+                    assert (stamp_home / "sleep-error").exists()
                 if term_during_setup or guard_startup_timeout or scenario in (
                     "setup-timeout", "prelaunch-timeout", "startup-probe-timeout",
                 ):
                     assert not (stamp_home / "systemctl.pid").exists()
-                if prelaunch_timeout or startup_probe or guard_startup_timeout:
+                if prelaunch_timeout or startup_probe or startup_error or guard_startup_timeout:
                     assert not (stamp_home / "reporter-launch.pid").exists()
                     assert not (stamp_home / "reporter.pid").exists()
             finally:
