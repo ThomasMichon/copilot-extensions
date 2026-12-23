@@ -227,10 +227,17 @@ def test_population_reports_writer_stage_and_retains_the_primary(
 
 
 @pytest.mark.parametrize(
-    ("unreadable", "code"), [(False, "cache_write_failed"), (True, "cache_unavailable")],
+    ("unreadable", "replica", "code"),
+    [
+        (False, None, "cache_write_failed"),
+        (True, None, "cache_unavailable"),
+        (True, "available", "cache_primary_unreadable"),
+        (True, "unavailable", "cache_replica_unavailable"),
+    ],
 )
 def test_successful_write_still_requires_exact_protected_readback(
-    cached_service: ServiceFixture, monkeypatch: pytest.MonkeyPatch, unreadable: bool, code: str,
+    cached_service: ServiceFixture, monkeypatch: pytest.MonkeyPatch,
+    unreadable: bool, replica: str | None, code: str,
 ) -> None:
     vault, persistent, kpdb, _clock = cached_service
     record = ServiceCacheStore.record
@@ -250,6 +257,10 @@ def test_successful_write_still_requires_exact_protected_readback(
 
     with monkeypatch.context() as patch:
         patch.setattr(ServiceCacheStore, "record", wrong_generation)
+        if replica is not None:
+            patch.setattr(cache_maintenance, "inspect", lambda *_a, **_kw: {
+                "primary": "unreadable", "replica": replica,
+            })
         result = maintain(vault, operation="populate")
         assert not result["ok"] and result["code"] == code and result["write_stage"] == "readback"
         assert "fixture-private-" not in json.dumps(result)
@@ -279,12 +290,13 @@ def test_population_reports_a_refused_write_over_a_readable_stale_record(
     assert maintain(vault, operation="populate")["ok"]
     before = persistent._cache_file.read_bytes()
     monkeypatch.setattr(vault.cli, "get_entry", lambda *_a: "fixture-new-value")
-    monkeypatch.setattr(persistent, "_write_store_unlocked", lambda _store: False)
+    monkeypatch.setattr(persistent, "_write_store_unlocked", lambda _store, **_kw: False)
 
     failed = maintain(vault, operation="populate")
     assert failed == {
         "ok": False, "code": "cache_write_failed",
         "error": "selected service could not verify its protected cache write",
+        "write_stage": "preparation",
     }
     assert maintain(vault)["code"] == "cache_unavailable"
     assert persistent._cache_file.read_bytes() == before

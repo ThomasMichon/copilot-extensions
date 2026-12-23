@@ -207,6 +207,8 @@ def test_qualified_extension_failure_never_replays_on_another_route(
         ("cache_write_failed", "primary-replace", "primary-replace"),
         ("cache_write_failed", "fixture-private-stage", None),
         ("cache_unavailable", "readback", "readback"),
+        ("cache_primary_unreadable", "readback", "readback"),
+        ("cache_replica_unavailable", "readback", "readback"),
     ],
 )
 def test_population_cli_keeps_only_allowlisted_writer_diagnostics(
