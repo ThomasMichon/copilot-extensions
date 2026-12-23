@@ -528,17 +528,14 @@ def _registration(
                 and document.get("minimum_version") == providers._MANAGER_VERSION_FLOOR
             )
         declared = document.get("provider") if isinstance(document, dict) else None
-        if not isinstance(declared, str) or not declared.strip():
+        if not isinstance(declared, str) or not providers._CONTROL_PLANE_PROVIDER_TOKEN_RE.fullmatch(declared):
             declared = None
         if path == card and declared is None:
             unknown_card = True
             advisory.add(card)
             continue
-        layout_bound = (
-            path == card and (
-                declared == "worktree-manager" and advisory_cards in ("canonical", "application")
-            )
-            or app_layout and declared == "worktree-manager"
+        layout_bound = declared == "worktree-manager" and (
+            app_layout or path == card and advisory_cards in ("canonical", "application")
         )
         if not layout_bound:
             try:
@@ -597,6 +594,11 @@ def _registration(
             manifests["worktree-manager"] = fallback
     if cell_uses_layout and (manager := manifests.get("worktree-manager")) is not None:
         manifests["worktree-manager"] = replace(manager, provider_root=str(root))
+    if not selected and (manager := manifests.get("worktree-manager")) is not None and manager.layout_bound:
+        bound_root = Path(manager.provider_root)
+        paths = (Path(manager.command[0]), bound_root / "current-version", bound_root / "last-known-good")
+        if all(_read(path) is None for path in paths):
+            del manifests["worktree-manager"]
     effective = tuple(path for path in entries if path not in advisory)
     if selected:
         if selected not in manifests:

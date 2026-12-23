@@ -293,7 +293,7 @@ def _write_control_plane_provider_manifest(
     _check_provider_registry_parents(path)
     owner_root = root or default_root()
     publication = _runtime_installer().runtime._runtime_component("versioned_runtime_publication")
-    with publication.target_leases(owner_root, [path]):
+    with advisory_card_lease(path, owner_root, publication):
         if _control_plane_provider_manifest_is_stale(payload_dir, root=root):
             _publish_provider_card(path, payload_dir, root)
     return path
@@ -327,7 +327,7 @@ def _publish_provider_card(path: Path, payload_dir: Path | None, root: Path | No
 def _reconcile_control_plane_provider_manifest(payload: Path, root: Path) -> None:
     try:
         _write_control_plane_provider_manifest(payload, root=root)
-    except (OSError, RuntimeError, ValueError, KeyError, TypeError) as error:
+    except (OSError, ValueError, KeyError, TypeError) as error:
         _LOG.warning("Manager activated; could not refresh the provider registration: %s", error)
 
 
@@ -685,7 +685,9 @@ def _acquire_install_cutover_lease(root: Path) -> tuple[Any, ModuleType]:
 
 
 from .self_install_recovery import reap_stranded_cutover_passive as _reap_stranded_cutover_passive  # noqa: F401 -- compatibility test seam
-from .self_install_recovery import FrontdoorTransaction, publish_frontdoor, settle_frontdoors
+from .self_install_recovery import (
+    FrontdoorTransaction, advisory_card_lease, publish_frontdoor, settle_frontdoors, settle_pending_manager_publication,
+)
 from .self_install_recovery import check_provider_registry_parents as _check_provider_registry_parents
 from .self_install_recovery import require_manager_card_destination as _require_manager_card_destination
 
@@ -870,7 +872,11 @@ def _complete_slot(
     previous: str | None, was_current: bool, reused: bool,
     before_publish: Callable[[], dict[Path, bytes | None] | None] | None = None,
     after_activate: Callable[[Path], object] | None = None, transactional_activation: bool = False,
+    _resume_required: bool = False,
 ) -> SelfInstallResult:
+    if not _resume_required and (settled := settle_pending_manager_publication(root, slot.name)) is not None:
+        if settled[0] == previous:
+            previous = settled[1]
     application_slot = slot if (slot / "application.json").is_file() else None
     local = local_bin()
     stubs = [local / name for name in _expected_binstub_contents(application_slot=application_slot)]
@@ -887,6 +893,8 @@ def _complete_slot(
             publication_custody.enter_context(publication.target_leases(root, targets))
             frontdoors.reconcile(targets)
             leased = True
+        if _resume_required and not frontdoors.resumed:
+            raise ValueError("Manager resume lost its durable serving evidence")
         if not started:
             if before_publish is not None:
                 frontdoors.admit_incumbents(before_publish())
@@ -932,6 +940,7 @@ def _complete_slot(
                 after_publish=mark_selected, forward_only=lambda: started or frontdoors.resumed,
                 reconcile_selection=reconcile_selection, bind_selection=frontdoors.bind_selection,
                 selection_owner=publication_custody, release_selection=lambda: not frontdoors.has_rollback(targets),
+                on_unsettled=frontdoors.mark_selector_unsettled,
             ),
             finish_publication, selected=lambda: selected, started=lambda: started or frontdoors.resumed,
             after_activation=after_activate if not transactional_activation else None, slot=slot,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import stat
 from collections.abc import Callable
 from pathlib import Path
@@ -29,7 +30,7 @@ def _effective_registrations(
                 else:
                     document = json.loads(path.read_bytes())
                     provider = document.get("provider") if isinstance(document, dict) else None
-                    if canonical and (not isinstance(provider, str) or not provider.strip()):
+                    if canonical and (not isinstance(provider, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", provider)):
                         continue
                     if advisory == "legacy-alias":
                         resident = document.get("resident_picker") if isinstance(document, dict) else None

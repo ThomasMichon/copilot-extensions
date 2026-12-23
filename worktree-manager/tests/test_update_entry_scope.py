@@ -1,6 +1,7 @@
 """Manager bootstrap must not admit or publish the Worktrees installation."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -112,6 +113,53 @@ def test_prepared_repair_admits_and_rechecks_its_secondary_launchers(
         validator(root, payload, expected=expected, prepared_application=application)
 
 
+def test_prepared_repair_accepts_the_fallback_apps_own_historical_renderer(
+    admission: _Admission, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager import self_install
+
+    api, home, commands, payload = admission
+    root = home / "application-manager"
+    slot = root / "versions" / "1.0.0"
+    slot.mkdir(parents=True)
+    (slot / "application.json").write_text(json.dumps({
+        "name": "worktree-manager", "module": "worktree_manager.__main__:console_entry",
+    }), encoding="utf-8")
+    (slot / "pyproject.toml").write_text(
+        '[project]\nname="uv-application-copilot-extensions-worktree-manager"\n', encoding="utf-8",
+    )
+    python = slot / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    python.parent.mkdir()
+    python.touch()
+    runtime = self_install._runtime_installer().runtime
+    runtime.mark_complete(root, slot.name, payload_hash="a" * 64)
+    (root / "last-known-good").write_text(slot.name, encoding="utf-8")
+    assert runtime.resolve_python(root) == python
+    prepared = home / "prepared-app"
+    prepared.mkdir()
+    (prepared / "application.json").write_text(json.dumps({
+        "name": "worktree-manager", "commands": ["worktree-manager"],
+    }), encoding="utf-8")
+    name = "worktree-manager.cmd" if os.name == "nt" else "worktree-manager"
+    historical = f"def global_binstubs(*args, **kwargs): return {{{name!r}: 'historical manager launcher'}}\n".encode()
+    current = historical.replace(b"historical manager launcher", b"incoming manager launcher")
+    (slot / "runtime_application_binstubs.py").write_bytes(historical)
+    scripts = home / "bootstrap" / "scripts"
+    renderer = scripts / "runtime-input-provider/libs/installer-engine/runtime_application_binstubs.py"
+    renderer.parent.mkdir(parents=True)
+    renderer.write_bytes(current)
+    validator = api["validate_manager_ownership"]
+    monkeypatch.setitem(validator.__globals__, "__file__", str(scripts / "update_entry.py"))
+    monkeypatch.setitem(
+        validator.__globals__, "_OWNED_APPLICATION_RENDERERS", {hashlib.sha256(historical).hexdigest()},
+    )
+    launcher = commands / name
+    launcher.write_bytes(b"historical manager launcher")
+    bound = validator(root, payload, prepared_application=prepared)
+    assert bound[launcher] == launcher.read_bytes()
+    assert not (root / "current-version").exists()
+
+
 def test_unregistered_canonical_launcher_is_admitted_without_writes(
     admission: _Admission, canonical_launcher: tuple[str, bytes],
 ) -> None:
@@ -202,7 +250,7 @@ def test_bootstrap_accepts_its_generated_card_alongside_the_matching_alias(
     }
     card.write_text(json.dumps(generated), encoding="utf-8")
     assert api["validate_manager_ownership"](root, payload)[commands / primary] is None
-    for unnamed in ("{", '{"provider":"  "}', '{"provider":64}'):
+    for unnamed in ("{", '{"provider":"  "}', '{"provider":64}', '{"provider":"worktree-manager "}'):
         card.write_text(unnamed, encoding="utf-8")
         assert api["validate_manager_ownership"](root, payload)[commands / primary] is None
     card.write_text(json.dumps({**generated, "provider": "alternate"}), encoding="utf-8")

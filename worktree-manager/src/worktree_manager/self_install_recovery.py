@@ -10,6 +10,7 @@ import re
 import stat
 import sys
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import asdict
 from pathlib import Path
 from types import ModuleType
@@ -41,8 +42,16 @@ def require_manager_card_destination(path: Path) -> None:
     except (FileNotFoundError, ValueError, RecursionError):
         return
     provider = document.get("provider") if isinstance(document, dict) else None
-    if isinstance(provider, str) and provider.strip() and provider != "worktree-manager":
+    if isinstance(provider, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", provider) and provider != "worktree-manager":
         raise ValueError(f"Provider registration belongs to another provider: {path}")
+
+
+def advisory_card_lease(path: Path, root: Path, publication: ModuleType) -> AbstractContextManager[int]:
+    path = publication.absolute(path)
+    lease: AbstractContextManager[int] = publication.lease_component()._kernel_lease(
+        path.parent, publication.group(root, path), kind="publication", shared=False, timeout=0.1,
+    )
+    return lease
 
 
 def _journal(path: Path) -> Path:
@@ -121,19 +130,22 @@ def _load_journal(path: Path, publication: ModuleType) -> tuple[Any, dict[str, A
 
 def _retire_backup(
     path: Path, publication: ModuleType, *, root: Path | None, settled: bool,
-    resume: Callable[[Path, dict[str, Any]], None] | None = None,
+    resume: Callable[[Path, dict[str, Any], bool], None] | None = None,
 ) -> None:
     journal = _journal(path)
     state, record = _load_journal(path, publication)
     if state is None:
         return
     if record["backup"] is None:
-        if not settled and publication.state_path(path) is not None:
+        live = publication.state_path(path)
+        if not settled and live is None and _resume_unreplaced(path, root, record, publication, resume):
+            return
+        if not settled and live is not None:
             disposition = _selector_disposition(path, root, record, publication)
             if disposition == "resume":
                 if resume is None:
                     raise ValueError("An active Manager cutover requires its publication owner")
-                resume(path, record)
+                resume(path, record, True)
                 return
             if disposition == "rollback":
                 if publication.state_path(journal, private=True, max_bytes=_ESCROW_LIMIT) != state:
@@ -148,13 +160,21 @@ def _retire_backup(
     try:
         info = backup.lstat()
     except FileNotFoundError:
-        pass
+        if publication.state_path(path, owned=False) != original:
+            disposition = _selector_disposition(path, root, record, publication)
+            if disposition == "resume" and resume is not None:
+                resume(path, record, True)
+                return
+            if disposition != "commit":
+                raise ValueError(f"Manager launcher backup is missing; rollback evidence preserved: {path}")
     else:
         restore = False
         if info.st_nlink == 2:
             # An interrupted publisher may not yet have replaced the live name.
             _check_link(path, original, links=2, exact=False)
             _check_link(backup, original, links=2, exact=False)
+            if not settled and _resume_unreplaced(path, root, record, publication, resume):
+                return
         else:
             _check_link(backup, original, links=1, exact=not settled)
             if not settled:
@@ -164,7 +184,7 @@ def _retire_backup(
                 if disposition == "resume":
                     if resume is None:
                         raise ValueError("An active Manager cutover requires its publication owner")
-                    resume(path, record)
+                    resume(path, record, True)
                     return
                 restore = disposition == "rollback"
         if publication.state_path(journal, private=True, max_bytes=_ESCROW_LIMIT) != state:
@@ -178,6 +198,23 @@ def _retire_backup(
     if publication.state_path(journal, private=True, max_bytes=_ESCROW_LIMIT) != state:
         raise ValueError(f"Manager frontdoor rollback record changed: {journal}")
     journal.unlink()
+
+
+def _resume_unreplaced(
+    path: Path, root: Path | None, record: dict[str, Any], publication: ModuleType,
+    resume: Callable[[Path, dict[str, Any], bool], None] | None,
+) -> bool:
+    if "cutover_route" not in record:
+        return False
+    generation = record.get("generation")
+    if root is None or record.get("root") != str(root) or not isinstance(generation, str):
+        raise ValueError("Manager cutover intention is not bound to this installation")
+    if not _resume_cutover(root, generation, record, publication):
+        return False
+    if resume is None:
+        raise ValueError("An active Manager cutover requires its publication owner")
+    resume(path, record, False)
+    return True
 
 
 def _route_state(root: Path, publication: ModuleType) -> Any:
@@ -323,6 +360,7 @@ class FrontdoorTransaction:
         self.admitted: dict[Path, bytes | None] = {}
         self.resumed = False
         self.cutover_route: dict[str, Any] = {}
+        self.selector_unsettled = False
 
     def admit_incumbents(self, evidence: dict[Path, bytes | None] | None) -> None:
         self.admitted = dict(evidence or {})
@@ -338,10 +376,13 @@ class FrontdoorTransaction:
             if path not in self.created:
                 _retire_backup(path, self.publication, root=self.root, settled=False, resume=self._resume)
 
-    def _resume(self, path: Path, record: dict[str, Any]) -> None:
+    def _resume(self, path: Path, record: dict[str, Any], installed: bool) -> None:
+        if self.generation is None:
+            self.generation = record["generation"]
         if self.generation != record["generation"]:
             raise ValueError("Settle the still-serving Manager generation before replacing it")
-        self.created[path] = self.publication.PhysicalState.parse(record["replacement"])
+        if installed:
+            self.created[path] = self.publication.PhysicalState.parse(record["replacement"])
         self.originals[path] = (
             (path.with_name(record["backup"]), self.publication.PhysicalState.parse(record["original"]))
             if record["backup"] is not None else None
@@ -353,6 +394,11 @@ class FrontdoorTransaction:
         if self.root is not None and not self.resumed:
             state = _route_state(self.root, self.publication)
             self.cutover_route = {"cutover_route": asdict(state) if state is not None else None}
+            for path in self.originals:
+                self._bind_replacement(path, None)
+
+    def mark_selector_unsettled(self) -> None:
+        self.selector_unsettled = True
 
     def verify_resume(self) -> None:
         if self.resumed and (
@@ -362,6 +408,9 @@ class FrontdoorTransaction:
             raise ValueError("The resumed Manager publication no longer has its incoming route")
 
     def record_replacement(self, path: Path, replacement: Any) -> None:
+        self._bind_replacement(path, replacement)
+
+    def _bind_replacement(self, path: Path, replacement: Any) -> None:
         if self.root is None or self.generation is None:
             return
         before, record = _load_journal(path, self.publication)
@@ -373,10 +422,12 @@ class FrontdoorTransaction:
             return
         selectors = {name: self.publication.state_path(self.root / name) for name in _SELECTORS}
         record.update(
-            root=str(self.root), generation=self.generation, replacement=asdict(replacement),
+            root=str(self.root), generation=self.generation,
             selectors={name: asdict(state) if state is not None else None for name, state in selectors.items()},
             **self.cutover_route,
         )
+        if replacement is not None:
+            record["replacement"] = asdict(replacement)
         if self.selection_context is not None:
             record["context"] = self.selection_context.parent.name
         _write_journal(path, record, self.publication, before)
@@ -497,10 +548,49 @@ def settle_frontdoors(
         committed = True
         finish()
     finally:
-        if not (committed or started()):
+        if not (committed or started() or frontdoors.selector_unsettled):
             frontdoors.recover()
-        if committed or not started():
+        if committed or not (started() or frontdoors.selector_unsettled):
             frontdoors.discard()
+
+
+def settle_pending_manager_publication(
+    root: Path, incoming: str | None = None,
+) -> tuple[str | None, str | None] | None:
+    """Settle an attributable older Manager publication before admitting fresh inputs."""
+    from . import self_install as owner
+
+    root = root.resolve()
+    targets = [
+        owner.local_bin() / (name + suffix)
+        for name in ("worktree-manager", "worktree-manager-install")
+        for suffix in ("", ".cmd", ".ps1", ".sh")
+    ]
+    if not any(os.path.lexists(_journal(path)) for path in targets):
+        return None
+    installer = owner._runtime_installer()
+    runtime = installer.runtime
+    publication = runtime._runtime_component("versioned_runtime_publication")
+    pending = FrontdoorTransaction(publication, root)
+    with runtime._publication_lease(root), publication.target_leases(root, targets):
+        before = runtime.current_version(root, _tolerate_slot_error=True)
+        pending.reconcile(targets)
+        previous = runtime.current_version(root, _tolerate_slot_error=True)
+    if pending.resumed and pending.generation != incoming:
+        generation = pending.generation
+        assert generation is not None
+        runtime._validate_dev_previous_version(generation)
+        slot = runtime.version_dir(root, generation)
+        with runtime.retention_lease(root, generation):
+            if not runtime.is_complete(root, generation):
+                raise ValueError("The still-serving Manager generation is not a verified complete slot")
+            payload = slot / "payload" if (slot / "payload").is_dir() else slot
+            owner._complete_slot(
+                slot, payload, generation, root, previous=previous, was_current=previous == generation,
+                reused=True, _resume_required=True,
+            )
+        previous = generation
+    return before, previous
 
 
 def reap_stranded_cutover_passive(root: Path, slot: Path, mux_daemon_cutover: ModuleType) -> str | None:

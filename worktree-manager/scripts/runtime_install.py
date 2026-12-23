@@ -45,6 +45,7 @@ from runtime_install_selection import (  # noqa: E402
     admit_repair_engine_source as _admit_repair_engine_source,
     base_python as base_python,
     prepared_manager_inputs as prepared_manager_inputs,
+    require_legacy_repair_target as _require_legacy_repair_target,
     selection_workspace as _selection_workspace,
     selector_text as _selector_text,
     source_digest,
@@ -189,7 +190,8 @@ def activate(root: Path, version: str, *, expected: str | None, after_publish: C
              before_publish: Callable[[], None] | None = None, forward_only: Callable[[], bool] | None = None,
              reconcile_selection: Callable[[], None] | None = None,
              bind_selection: Callable[[Path], None] | None = None, selection_owner: ExitStack | None = None,
-             release_selection: Callable[[], bool] | None = None) -> None:
+             release_selection: Callable[[], bool] | None = None,
+             on_unsettled: Callable[[], None] | None = None) -> None:
     """Publish under custody; acknowledged incoming startup is forward-only."""
     runtime._validate_dev_previous_version(version)
     root = root.resolve()
@@ -289,7 +291,15 @@ def activate(root: Path, version: str, *, expected: str | None, after_publish: C
                             cancelled = cancelled or error
                             continue
                         if not committed:
-                            _settle(recover)
+                            try:
+                                if on_unsettled is None:
+                                    _settle(recover)
+                                else:
+                                    recover()
+                            except BaseException:
+                                if on_unsettled is not None:
+                                    on_unsettled()
+                                raise
                         raise
                 if selection_owner is not None:
                     selection_owner.push(selection.pop_all().__exit__)
@@ -650,6 +660,10 @@ def _install_payload(
                 return 1
             options.update(prepared_options)
         command_options = {"prepared_application": options["application"]} if options["application"] is not None else {}
+        if args.repair_update:
+            from worktree_manager.self_install_recovery import settle_pending_manager_publication
+
+            settle_pending_manager_publication(args.root)
         prior_commands = (
             validate_manager_ownership(args.root, args.payload, **command_options) if args.repair_update else None
         )
@@ -666,20 +680,6 @@ def _install_payload(
         return _install_selected_payload(
             args, install_payload, before_publish=before_publish, reconcile=reconcile, **options,
         )
-
-
-def _require_legacy_repair_target(root: Path) -> None:
-    from update_entry import manager_slot_is_application, manager_slot_package
-
-    versions = {_selected_version(root)}
-    if python := runtime.resolve_python(root):
-        versions.add(python.relative_to(root / "versions").parts[0])
-    for version in versions - {None}:
-        if version is not None:
-            slot = runtime.version_dir(root, version)
-            if not manager_slot_is_application(slot, manager_slot_package(slot)):
-                continue
-            raise RuntimeError("Manager application recovery requires prepared application inputs")
 
 
 def _install_selected_payload(

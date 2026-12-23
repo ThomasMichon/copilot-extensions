@@ -41,14 +41,15 @@ def application(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, 
     return slot, bin_dir, registry / "worktree-manager.json"
 
 
-@pytest.mark.parametrize("fail_write", (False, True))
+@pytest.mark.parametrize("failure", (None, "permission", "foreign", "busy"))
 def test_registration_is_reconciled_only_after_marker_publication(
     application: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture, fail_write: bool,
+    caplog: pytest.LogCaptureFixture, failure: str | None,
 ) -> None:
     slot, bin_dir, card = application
     root = slot.parent.parent
-    old_card = b'{"obsolete":"unverified discovery metadata"}'
+    old_card = (b'{"provider":"another-provider"}' if failure == "foreign"
+                else b'{"obsolete":"unverified discovery metadata"}')
     card.write_bytes(old_card)
     installer = install._runtime_installer()
     publication = installer.runtime._runtime_component("versioned_runtime_publication")
@@ -87,7 +88,7 @@ def test_registration_is_reconciled_only_after_marker_publication(
         if target == card:
             assert install.current_version(root) == slot.name
             assert frontdoors_held and (root / ".manager-frontdoors.json").is_file()
-            if fail_write:
+            if failure == "permission":
                 raise PermissionError("fixture cannot update provider registration")
         replace(source, target)
 
@@ -95,9 +96,15 @@ def test_registration_is_reconciled_only_after_marker_publication(
     monkeypatch.setattr(publication, "target_leases", lease_frontdoors)
     monkeypatch.setattr(installer, "activate", activate)
     monkeypatch.setattr(install, "_replace_with_retry", publish)
+    if failure == "busy":
+        def busy_card(target: Path, _root: Path, _publication: Any) -> None:
+            assert target == card and install.current_version(root) == slot.name
+            raise TimeoutError("fixture advisory lease is busy")
+
+        monkeypatch.setattr(install, "advisory_card_lease", busy_card)
     result = install._complete_slot(slot, slot, "2.0.0", root, previous=None, was_current=False, reused=False)
     assert result.action == "installed"
-    if fail_write:
+    if failure:
         assert "could not refresh the provider registration" in caplog.text
         assert card.read_bytes() == old_card
         return

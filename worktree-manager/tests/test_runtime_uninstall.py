@@ -857,13 +857,14 @@ def test_selector_receipts_outlive_dependent_launcher_journals(
     assert not journal.exists()
 
 
-@pytest.mark.parametrize("ready", [True, False])
+@pytest.mark.parametrize("case", ["ready", "unready", "before-first", "different-generation"])
 def test_retry_resumes_an_acknowledged_incoming_manager_without_undoing_its_launcher(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, ready: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
 ) -> None:
     from worktree_manager import mux_daemon_cutover, mux_serving_observation, self_install_recovery
 
     root = tmp_path / "manager"
+    newer = fixture_slot(root, "2.0.0") if case == "different-generation" else None
     slot = fixture_slot(root)
     stub = si.local_bin() / si._primary_binstub_name()
     publication = runtime._runtime_component("versioned_runtime_publication")
@@ -873,13 +874,14 @@ def test_retry_resumes_an_acknowledged_incoming_manager_without_undoing_its_laun
         transaction.retain(stub)
         transaction.before_cutover()
         mux_daemon_cutover.publish_route(46201, root=root, pid=os.getpid(), version=slot.name)
-        self_install_recovery.publish_frontdoor(
-            stub, si._expected_binstub_contents()[stub.name], publication, replace, transaction.created,
-            transaction.retain, transaction.record_replacement,
-        )
+        if case != "before-first":
+            self_install_recovery.publish_frontdoor(
+                stub, si._expected_binstub_contents()[stub.name], publication, replace, transaction.created,
+                transaction.retain, transaction.record_replacement,
+            )
     replacement = stub.lstat()
     monkeypatch.setattr(mux_serving_observation, "observe", lambda _: {
-        "state": "ready" if ready else "unknown", "generation": slot.name,
+        "state": "unknown" if case == "unready" else "ready", "generation": slot.name,
     })
 
     def resume() -> si.SelfInstallResult:
@@ -889,13 +891,88 @@ def test_retry_resumes_an_acknowledged_incoming_manager_without_undoing_its_laun
             transactional_activation=True,
         )
 
-    if ready:
+    if newer is not None:
+        def activate_new(selected: Path) -> None:
+            assert selected == newer
+            assert si.current_version(root) == slot.name
+            assert stub.lstat().st_ino == replacement.st_ino
+
+        outcome = si._complete_slot(
+            newer, newer / "payload", newer.name, root, previous=slot.name,
+            was_current=False, reused=True, after_activate=activate_new, transactional_activation=True,
+        )
+        assert outcome.action == "installed" and si.current_version(root) == newer.name
+    elif case != "unready":
         assert resume().action == "already-current"
     else:
         with pytest.raises(ValueError, match="serving custody is unconfirmed"):
             resume()
-    assert stub.lstat().st_ino == replacement.st_ino
-    assert self_install_recovery._journal(stub).exists() != ready
+    if case in ("ready", "unready"):
+        assert stub.lstat().st_ino == replacement.st_ino
+    assert self_install_recovery._journal(stub).exists() == (case == "unready")
+
+
+def test_missing_incumbent_backup_preserves_an_uncommitted_launcher_journal(tmp_path: Path) -> None:
+    from worktree_manager import self_install_recovery
+
+    root = tmp_path / "manager"
+    slot = fixture_slot(root)
+    stub = si.local_bin() / si._primary_binstub_name()
+    publication = runtime._runtime_component("versioned_runtime_publication")
+    transaction = self_install_recovery.FrontdoorTransaction(publication, root, slot.name)
+    with runtime._publication_lease(root), publication.target_leases(root, [stub]):
+        self_install_recovery.publish_frontdoor(
+            stub, "uncommitted", publication, publication.replace_selector, transaction.created,
+            transaction.retain, transaction.record_replacement,
+        )
+        original = transaction.originals[stub]
+        assert original is not None
+        original[0].unlink()
+    journal = self_install_recovery._journal(stub)
+    before = journal.read_bytes()
+    with pytest.raises(ValueError, match="backup is missing"):
+        si._complete_slot(slot, slot / "payload", slot.name, root, previous=slot.name,
+                          was_current=True, reused=True)
+    assert journal.read_bytes() == before and stub.read_bytes() == b"uncommitted"
+
+
+def test_unsettled_selector_rollback_keeps_the_launcher_and_receipts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager import self_install_recovery
+
+    root = tmp_path / "manager"
+    slot = fixture_slot(root)
+    stub = si.local_bin() / si._primary_binstub_name()
+    before = stub.lstat()
+    publication = runtime._runtime_component("versioned_runtime_publication")
+
+    def partial(selected_root: Path, version: str, *, ownership_receipt: Path, **_options: object) -> None:
+        current = selected_root / "current-version"
+        receipt = publication.Receipt(
+            ownership_receipt, selected_root, [current, selected_root / "last-known-good"], "activate",
+        )
+        staged = ownership_receipt.with_name("partial-selector")
+        contents = (version + "\n").encode()
+        with os.fdopen(publication._created_file(staged), "wb") as stream:
+            stream.write(contents)
+            stream.flush()
+            receipt.created(current, stream.fileno(), content=contents)
+        publication.replace_selector(staged, current)
+        receipt.finish("error")
+        raise OSError("fixture stopped after the first selector")
+
+    def rollback_failed(*_args: object, **_options: object) -> None:
+        raise OSError("fixture selector rollback failed")
+
+    monkeypatch.setattr(runtime, "_activate", partial)
+    monkeypatch.setattr(publication, "_recover_uncontested_locked", rollback_failed)
+    with pytest.raises(OSError, match="selector rollback failed"):
+        si._complete_slot(slot, slot / "payload", slot.name, root, previous=slot.name,
+                          was_current=True, reused=True)
+    journal = json.loads(self_install_recovery._journal(stub).read_bytes())
+    assert stub.lstat().st_ino != before.st_ino
+    assert (root / ".installer-inputs" / journal["context"] / "forward.0.jsonl").is_file()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows legacy launcher ownership transition")
@@ -1106,23 +1183,26 @@ def test_advisory_card_writer_and_removal_hold_the_same_target_lease(
     card = si._control_plane_provider_manifest_path(root=root)
     card.write_text("{", encoding="utf-8")
     publication = runtime._runtime_component("versioned_runtime_publication")
-    leases = publication.target_leases
+    component = publication.lease_component()
+    lease = component._kernel_lease
+    card_group = publication.group(root, publication.absolute(card))
     replace, unlink = si._replace_with_retry, Path.unlink
     events: list[str] = []
     locked = False
 
     @contextmanager
-    def observe_lease(owner: Path, paths: list[Path], **options: Any) -> Iterator[None]:
+    def observe_lease(directory: Path, group: str, **options: Any) -> Iterator[int]:
         nonlocal locked
-        if card not in paths:
-            with leases(owner, paths, **options):
-                yield
+        if group != card_group:
+            with lease(directory, group, **options) as key:
+                yield key
             return
-        assert paths == [card]
-        with leases(owner, paths, **options):
+        assert directory == card.parent
+        assert options.get("timeout") == 0.1 if slot.exists() else "timeout" not in options
+        with lease(directory, group, **options) as key:
             locked = True
             try:
-                yield
+                yield key
             finally:
                 locked = False
 
@@ -1138,7 +1218,7 @@ def test_advisory_card_writer_and_removal_hold_the_same_target_lease(
             events.append("remove")
         unlink(path, missing_ok=missing_ok)
 
-    monkeypatch.setattr(publication, "target_leases", observe_lease)
+    monkeypatch.setattr(component, "_kernel_lease", observe_lease)
     monkeypatch.setattr(si, "_replace_with_retry", observe_replace)
     monkeypatch.setattr(Path, "unlink", observe_unlink)
     si._write_control_plane_provider_manifest(root=root)

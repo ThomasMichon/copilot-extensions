@@ -398,7 +398,7 @@ def manager_slot_is_application(slot: Path, package: str) -> bool:
 
 def _named_provider(document: Any) -> str | None:
     provider = document.get("provider") if isinstance(document, dict) else None
-    return provider if isinstance(provider, str) and provider.strip() else None
+    return provider if isinstance(provider, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", provider) else None
 
 
 def validate_manager_ownership(
@@ -409,6 +409,7 @@ def validate_manager_ownership(
     _ordinary(root)
     marker = root / "current-version"
     _ordinary(marker)
+    slot: Path | None
     application_slot: Path | None = None
     package_bound = False
     application = False
@@ -417,6 +418,14 @@ def validate_manager_ownership(
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", version) or version.endswith("."):
             raise RuntimeError("Manager selection is not an ordinary slot name")
         slot = root / "versions" / version
+    elif root.is_dir():
+        from versioned_runtime import resolve_python
+
+        python = resolve_python(root)
+        slot = root / "versions" / python.relative_to(root / "versions").parts[0] if python is not None else None
+    else:
+        slot = None
+    if slot is not None:
         _ordinary(slot)
         if slot.exists():
             package = manager_slot_package(slot)

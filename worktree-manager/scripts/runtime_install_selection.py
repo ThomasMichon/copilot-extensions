@@ -77,6 +77,18 @@ def selected_version(root: Path) -> str | None:
     return selected if not runtime._is_link(slot) and slot.is_dir() else None
 
 
+def require_legacy_repair_target(root: Path) -> None:
+    from update_entry import manager_slot_is_application, manager_slot_package
+
+    versions = {selected_version(root)}
+    if python := runtime.resolve_python(root):
+        versions.add(python.relative_to(root / "versions").parts[0])
+    for version in filter(None, versions):
+        slot = runtime.version_dir(root, version)
+        if manager_slot_is_application(slot, manager_slot_package(slot)):
+            raise RuntimeError("Manager application recovery requires prepared application inputs")
+
+
 def source_install_selection(
     payload: Path, version: str, selected: Path | None,
     *, wheel_inputs: Any = None, local_packages: tuple[str, ...] | None = None,

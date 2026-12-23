@@ -2746,6 +2746,7 @@ receipts under the selector lease to reverse a provably partial write before
 reconciling launchers. The publisher keeps those receipts until the dependent
 launcher journals are gone. Ambiguous changes preserve the rollback evidence.
 A verified incoming daemon route makes recovery forward-only for its exact
+generation. The next update finishes that publication before admitting a newer
 generation. The publisher keeps already-matching launcher objects on a retry
 and records absent preimages so it can also undo a launcher it created.
 A committed installation with unavailable proof storage
