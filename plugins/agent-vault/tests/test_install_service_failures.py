@@ -5,6 +5,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import venv
 from pathlib import Path
@@ -20,7 +21,7 @@ def _functions() -> str:
     text = INSTALLER.read_text(encoding="utf-8")
     bodies = []
     for name in (
-        "_vault_selected_generation", "_publish_service_assets", "_install_service",
+        "_vault_selected_generation", "_publish_service_assets", "_prepare_vault_directory", "_install_service",
         "_write_askpass", "do_install", "do_update",
         "do_start",
     ):
@@ -128,6 +129,7 @@ systemctl() {
 """ if scenario != "missing-systemd" else ""
     script = f"""
 set -euo pipefail
+umask 002
 . {shlex.quote(str(ENGINE))}
 INSTALL_DIR={shlex.quote(str(root))}
 SCRIPT_DIR={shlex.quote(str(INSTALLER.parent))}
@@ -247,6 +249,7 @@ def test_conditional_service_publication_reports_actual_generation_readiness(
             assert "systemd is unavailable" in result.stderr
         assert target.read_bytes() == b"previous healthy unit"
     else:
+        assert stat.S_IMODE((tmp_path / "runtime/run").stat().st_mode) == 0o700
         assert "--user daemon-reload" in commands
         assert ("--user enable agent-vault-fixture.service" in commands) is (scenario == "fresh")
         assert ("--user restart agent-vault-fixture.service" in commands) is (scenario != "unsupported-manager")

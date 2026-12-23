@@ -630,8 +630,8 @@ _ensure_uv_index() {
 do_stamp() {
     _assert_source_runtime || return 1
     _step 'agent-vault stamp; runtime deferred to first use'
-    mkdir -p "$INSTALL_DIR" "$LOCAL_BIN" || {
-        _fail "Stamp directories cannot be prepared: $INSTALL_DIR"; return 1;
+    mkdir -p "$LOCAL_BIN" || {
+        _fail "Stamp bin directory cannot be prepared: $LOCAL_BIN"; return 1;
     }
     _deploy_binstub || return 1
     if [[ -n "${SOURCE_RUNTIME_IDENTITY:-}" ]]; then
@@ -702,8 +702,8 @@ _ensure_runtime() {
     have_uv=1
     if [[ -n "${RUNTIME_PROFILE:-}" ]]; then export AGENT_VAULT_INSTALL_UV="$uv_cmd"; fi
 
-    mkdir -p "$INSTALL_DIR" "$LOCAL_BIN" || {
-        _fail "Vault runtime directories cannot be prepared: $INSTALL_DIR"; return 1;
+    mkdir -p "$LOCAL_BIN" || {
+        _fail "Vault bin directory cannot be prepared: $LOCAL_BIN"; return 1;
     }
     _ok "Directories: $INSTALL_DIR"
 
@@ -937,11 +937,9 @@ _install_service() {
         _fail "systemd is unavailable; service-enabled setup requires its native manager (--no-service remains client only)"
         return 1
     fi
-    # $RUN_DIR/logs must exist before the daemon's first bind (the unix socket
-    # bind fails outright with a bare FileNotFoundError if $RUN_DIR is
-    # missing, and the log file open warns-and-continues without $INSTALL_DIR/
-    # logs) -- neither was created here before.
-    mkdir -p "$UNIT_DIR" "$RUN_DIR" "$INSTALL_DIR/logs" "$INSTALL_DIR/bin" || {
+    # The rendezvous directory is also subject to the Unix serving-owner check.
+    _prepare_vault_directory "$RUN_DIR" || return 1
+    mkdir -p "$UNIT_DIR" "$INSTALL_DIR/logs" "$INSTALL_DIR/bin" || {
         _fail "Vault service directories cannot be prepared: $UNIT_DIR"; return 1;
     }
     _publish_service_assets || {
@@ -1247,6 +1245,54 @@ _remove_vault_helper_files() {
 __install_lock_link=""
 __install_lock_fd=""
 
+_prepare_vault_directory() {
+    (
+        local path="$1" ancestor mode foreign
+        if [[ "$UID" != "$EUID" || "$path/" == */../* ]]; then
+            _fail "Vault directory requires the serving user and an unredirected path: $path"
+            return 1
+        fi
+
+        ancestor="$path"
+        while [[ ! -e "$ancestor" && ! -L "$ancestor" ]]; do
+            ancestor="$(dirname -- "$ancestor")" || return 1
+        done
+        if ! (cd -L -- "$ancestor" && [[ "$(pwd -L)" == "$(pwd -P)" ]]); then
+            _fail "Vault directory requires an unredirected path: $path"
+            return 1
+        fi
+        if ! mkdir -p -m 700 -- "$path" ||
+           ! cd -L -- "$path" ||
+           [[ ! -O . || "$(pwd -L)" != "$(pwd -P)" || "$(pwd -P)" == / ]]; then
+            _fail "Vault directory must be unredirected and owned by the serving user: $path"
+            return 1
+        fi
+        mode="$(stat -c '%a' . 2>/dev/null || stat -f '%Lp' .)" || {
+            _fail "Cannot verify Vault directory permissions: $path"; return 1;
+        }
+        case "$mode" in
+            ''|*[!0-7]*) _fail "Cannot verify Vault directory permissions: $path"; return 1 ;;
+        esac
+        (( (8#$mode & 8#022) == 0 )) && return 0
+
+        # Inspect without following links and chmod the directory pinned as cwd.
+        if ! foreign="$(find -P . ! -uid "$EUID" -prune -print)" || [[ -n "$foreign" ]]; then
+            _fail "Will not restrict Vault directory with foreign or unverified contents: $path"
+            return 1
+        fi
+        if [[ ! "$path" -ef . || -L "$path" ]] || ! chmod go-rwx .; then
+            _fail "Could not safely restrict Vault directory: $path"
+            return 1
+        fi
+        _warn "Restricted Vault directory access to its owner: $path"
+        if [[ ! "$path" -ef . || -L "$path" ]] ||
+           ! foreign="$(find -P . ! -uid "$EUID" -prune -print)" || [[ -n "$foreign" ]]; then
+            _fail "Vault directory changed during permission repair; refusing to continue: $path"
+            return 1
+        fi
+    )
+}
+
 _install_lock_timeout() {
     local __t="${COPILOT_PLUGIN_INSTALL_LOCK_TIMEOUT_SEC:-}"
     case "$__t" in
@@ -1344,9 +1390,14 @@ _exit_install_lock() {
 
 _enter_install_lock() {
     local __timeout="${1:-$(_install_lock_timeout)}"
-    mkdir -p "$INSTALL_DIR" 2>/dev/null || return 1
+    _prepare_vault_directory "$INSTALL_DIR" || return 1
     if command -v flock >/dev/null 2>&1 && [[ "${COPILOT_EXT_NO_FLOCK:-}" != "1" ]]; then
-        { exec 8>"$INSTALL_DIR/.install.lock"; } 2>/dev/null || return 1
+        local __lock="$INSTALL_DIR/.install.lock"
+        if [[ -L "$__lock" || ( -e "$__lock" && ! -f "$__lock" ) ]]; then
+            _fail "Vault install lock must be a regular file, not a link: $__lock"
+            return 1
+        fi
+        { exec 8>>"$__lock"; } 2>/dev/null || return 1
         if ! flock -w "$__timeout" 8; then
             exec 8>&-
             return 1
@@ -1416,7 +1467,7 @@ case "$ACTION:${DRY_RUN:-0}" in
     uninstall:1) ;;
     install:*|update:*|stamp:*|provision:*|start:*|uninstall:*)
         if ! _enter_install_lock; then
-            _fail "Could not acquire the install transaction lock ($INSTALL_DIR/.install.lock) within $(_install_lock_timeout)s -- another install is still running; refusing to proceed unlocked"
+            _fail "Could not acquire the install transaction lock ($INSTALL_DIR/.install.lock) within $(_install_lock_timeout)s; refusing to proceed unlocked"
             exit 1
         fi
         trap '_exit_install_lock' EXIT

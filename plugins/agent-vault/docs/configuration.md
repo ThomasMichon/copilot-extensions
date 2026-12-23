@@ -302,6 +302,14 @@ package. The executing runtime advertises `native-unlock-broker-v1` in
 
 ## Runtime activation
 
+On Unix, the installer creates a missing Vault home (including a custom
+`--install-dir`) with mode `0700` before opening the transaction lock. It also
+creates the service rendezvous directory with mode `0700`. If either directory
+is already group- or world-writable, the installer reports and restricts access
+to the owner only after verifying that the serving user owns it and its
+contents. It refuses redirected paths or unverified ownership, and does not
+change the permissions of child entries or an already-safe directory.
+
 `enabled` is an optional strict boolean, default **false**. Plugin enablement
 loads the capability; only effective `enabled: true` opts this repository into
 runtime bootstrap, installation/update participation and ordinary command

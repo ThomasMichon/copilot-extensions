@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -317,6 +318,84 @@ def _flock_holder(bash: str, lock: Path) -> subprocess.Popen[str]:
     assert holder.stdout is not None
     assert holder.stdout.readline().strip() == "held"
     return holder
+
+
+def _stamp_with_group_umask(tmp_path: Path, home: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    bash = _posix_bash()
+    if bash is None:
+        pytest.skip("POSIX bash not available")
+    return subprocess.run(
+        [bash, "-c", 'umask 002; exec "$@"', "_", bash, str(SH_SCRIPT), "stamp", *args],
+        capture_output=True, text=True, timeout=120, env=_isolated_env(home), cwd=tmp_path,
+    )
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_posix_stamp_creates_private_root_under_group_umask(tmp_path: Path, custom: bool) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    root = tmp_path / "nested" / "vault" if custom else home / ".agent-vault"
+    args = ("--install-dir", "nested/vault") if custom else ()
+    result = _stamp_with_group_umask(tmp_path, home, *args)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert stat.S_IMODE(root.stat().st_mode) == 0o700
+    assert (root / "payload-dir").is_file()
+    assert stat.S_IMODE((home / ".local" / "bin").stat().st_mode) == 0o775
+
+
+@pytest.mark.parametrize("existing_mode", [0o755, 0o775])
+def test_posix_stamp_preserves_owned_state(tmp_path: Path, existing_mode: int) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    root = home / ".agent-vault"
+    root.mkdir()
+    root.chmod(existing_mode)
+    state = root / "state"
+    state.write_text("keep", encoding="utf-8")
+    mode = stat.S_IMODE(state.stat().st_mode)
+
+    result = _stamp_with_group_umask(tmp_path, home)
+    assert result.returncode == 0, result.stdout + result.stderr
+    must_restrict = existing_mode == 0o775
+    assert ("Restricted Vault directory" in result.stdout + result.stderr) is must_restrict
+    assert stat.S_IMODE(root.stat().st_mode) == (0o700 if must_restrict else existing_mode)
+    assert stat.S_IMODE(state.stat().st_mode) == mode
+    assert state.read_text(encoding="utf-8") == "keep"
+
+
+def test_posix_stamp_refuses_redirected_root_before_opening_lock(tmp_path: Path) -> None:
+    if _posix_bash() is None:
+        pytest.skip("POSIX bash not available")
+    home = tmp_path / "home"
+    home.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    outside.chmod(0o775)
+    (home / ".agent-vault").symlink_to(outside, target_is_directory=True)
+
+    result = _stamp_with_group_umask(tmp_path, home)
+    assert result.returncode != 0
+    assert "unredirected" in result.stdout + result.stderr
+    assert stat.S_IMODE(outside.stat().st_mode) == 0o775
+    assert not list(outside.iterdir())
+    assert not (home / ".local").exists()
+
+
+def test_posix_install_lock_refuses_foreign_contents_without_changing_permissions(tmp_path: Path) -> None:
+    bash = _posix_bash()
+    if bash is None:
+        pytest.skip("POSIX bash not available")
+    root = tmp_path / "rt"
+    root.mkdir()
+    root.chmod(0o775)
+    # Simulate the ownership scan finding a foreign entry without requiring chown.
+    result = _run_sh_block(
+        bash, root, 'find() { printf "./foreign\\n"; }; _enter_install_lock 1',
+    )
+    assert result.returncode != 0
+    assert "foreign or unverified contents" in result.stdout + result.stderr
+    assert stat.S_IMODE(root.stat().st_mode) == 0o775
+    assert not list(root.iterdir())
 
 
 def test_posix_flock_acquires_releases_and_reacquires(tmp_path: Path) -> None:
