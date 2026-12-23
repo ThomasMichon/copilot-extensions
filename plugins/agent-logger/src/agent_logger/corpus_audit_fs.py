@@ -6,6 +6,7 @@ import hashlib
 import os
 import stat
 import tarfile
+import tempfile
 import zipfile
 import zlib
 from pathlib import Path
@@ -13,7 +14,7 @@ from pathlib import Path
 from agent_logger import sessions
 from agent_logger.analytics_archive_io import store_is_case_insensitive
 from agent_logger.analytics_io import detect_archive_wrapper_prefix
-from agent_logger.session_codecs import ArchiveMemberDigest
+from agent_logger.session_codecs import ArchiveMemberDigest, Codec
 from agent_logger.source_roots import SourceLayoutError
 from agent_logger.sync.provenance import existing_real_directory, is_link_or_reparse
 
@@ -306,47 +307,193 @@ def raw_file_hashes(paths: list[Path]) -> dict[str, str]:
     return out
 
 
-def archive_set_for_id(archived_root: Path, session_id: str) -> list[Path]:
+class ArchivedStoreIndex:
+    """Per-store index of archive and sidecar paths with directory-change invalidation.
+
+    Avoids O(N^2) full-directory scans across N actionable sessions under a
+    source lock while preserving exact per-target ``lstat`` / hash verification
+    and direct O(1) candidate probing against same-tick external creations.
+    """
+
+    def __init__(self, archived_root: Path) -> None:
+        self.root = archived_root
+        self._case_insensitive = store_is_case_insensitive(archived_root)
+        self._dir_stamp: FileStamp | None = None
+        self._archives: dict[str, list[Path]] = {}
+        self._sidecars: dict[str, dict[str, Path]] = {}
+
+    def _current_dir_stamp(self) -> FileStamp:
+        info = self.root.lstat()
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    def _key(self, session_id: str) -> str:
+        return session_id.casefold() if self._case_insensitive else session_id
+
+    def _ensure_fresh(self) -> None:
+        stamp = self._current_dir_stamp()
+        if self._dir_stamp == stamp:
+            return
+        archives: dict[str, list[Path]] = {}
+        sidecars: dict[str, dict[str, Path]] = {}
+        entries: list[tuple[str, Path, os.stat_result]] = []
+        with os.scandir(self.root) as it:
+            for dirent in it:
+                child = self.root / dirent.name
+                info = dirent.stat(follow_symlinks=False)
+                entries.append((dirent.name, child, info))
+        entries.sort(key=lambda item: item[0])
+        for name, entry, info in entries:
+            if is_link_or_reparse(entry, info.st_mode):
+                raise SourceLayoutError(f"linked entry in archived store: {entry}")
+            stem = sessions.archive_stem(entry)
+            if stem is not None:
+                if not stat.S_ISREG(info.st_mode):
+                    raise SourceLayoutError(f"session observation is not regular: {entry}")
+                archives.setdefault(self._key(stem), []).append(entry)
+                continue
+            parsed = parse_sidecar_filename(name, case_insensitive=self._case_insensitive)
+            if parsed is not None:
+                if not stat.S_ISREG(info.st_mode):
+                    raise SourceLayoutError(f"session sidecar is not regular: {entry}")
+                sid, member = parsed
+                sidecars.setdefault(self._key(sid), {})[member] = entry
+        self._archives = archives
+        self._sidecars = sidecars
+        self._dir_stamp = stamp
+
+    def archives_for(self, session_id: str) -> list[Path]:
+        self._ensure_fresh()
+        key = self._key(session_id)
+        found: list[Path] = []
+        known_names: set[str] = set()
+        for existing in self._archives.get(key, ()):
+            try:
+                info = existing.lstat()
+            except FileNotFoundError:
+                continue
+            if is_link_or_reparse(existing, info.st_mode) or not stat.S_ISREG(info.st_mode):
+                raise SourceLayoutError(f"session observation is not regular: {existing}")
+            found.append(existing)
+            known_names.add(
+                existing.name.casefold() if self._case_insensitive else existing.name
+            )
+        # O(1) direct probe for registered codec suffixes catches same-tick
+        # creations even on coarse directory-mtime filesystems.
+        for codec in sessions.CODECS.values():
+            if not codec.suffix:
+                continue
+            cand = self.root / f"{session_id}{codec.suffix}"
+            cname = cand.name.casefold() if self._case_insensitive else cand.name
+            if cname in known_names:
+                continue
+            try:
+                info = cand.lstat()
+            except FileNotFoundError:
+                continue
+            if is_link_or_reparse(cand, info.st_mode) or not stat.S_ISREG(info.st_mode):
+                raise SourceLayoutError(f"session observation is not regular: {cand}")
+            found.append(cand)
+            known_names.add(cname)
+        found.sort(key=lambda p: p.name)
+        return found
+
+    def sidecars_for(self, session_id: str) -> dict[str, Path]:
+        self._ensure_fresh()
+        key = self._key(session_id)
+        found: dict[str, Path] = {}
+        for member, existing in self._sidecars.get(key, {}).items():
+            try:
+                info = existing.lstat()
+            except FileNotFoundError:
+                continue
+            if is_link_or_reparse(existing, info.st_mode) or not stat.S_ISREG(info.st_mode):
+                raise SourceLayoutError(f"session sidecar is not regular: {existing}")
+            found[member] = existing
+        # O(1) direct probe for unindexed reader-preferred sidecars catches
+        # same-tick concurrent creations even when directory mtime is unchanged.
+        for member in READER_PREFERRED_SIDECARS:
+            if member in found:
+                continue
+            cand = self.root / f"{session_id}.{member}"
+            try:
+                info = cand.lstat()
+            except FileNotFoundError:
+                continue
+            if is_link_or_reparse(cand, info.st_mode) or not stat.S_ISREG(info.st_mode):
+                raise SourceLayoutError(f"session sidecar is not regular: {cand}")
+            found[member] = cand
+        return found
+
+    def record_published_sidecar(self, session_id: str, member: str, path: Path) -> None:
+        """Record a sidecar published by this run and refresh the directory stamp."""
+        self._sidecars.setdefault(self._key(session_id), {})[member] = path
+        self._dir_stamp = self._current_dir_stamp()
+
+    def record_replaced_archive(self, session_id: str, path: Path) -> None:
+        """Refresh index state after this run atomically replaces an archive in place."""
+        bucket = self._archives.setdefault(self._key(session_id), [])
+        if path not in bucket:
+            bucket.append(path)
+            bucket.sort(key=lambda p: p.name)
+        self._dir_stamp = self._current_dir_stamp()
+
+
+def archive_set_for_id(
+    archived_root: Path,
+    session_id: str,
+    *,
+    store_index: ArchivedStoreIndex | None = None,
+) -> list[Path]:
     """Return sorted archive paths belonging to *session_id* in *archived_root*."""
-    ci = store_is_case_insensitive(archived_root)
-    target_key = session_id.casefold() if ci else session_id
-    matches: list[Path] = []
-    for entry in sorted(archived_root.iterdir(), key=lambda p: p.name):
-        info = entry.lstat()
-        if is_link_or_reparse(entry, info.st_mode):
-            raise SourceLayoutError(f"linked entry in archived store: {entry}")
-        stem = sessions.archive_stem(entry)
-        if stem is None:
-            continue
-        if (stem.casefold() if ci else stem) != target_key:
-            continue
-        if not stat.S_ISREG(info.st_mode):
-            raise SourceLayoutError(f"session observation is not regular: {entry}")
-        matches.append(entry)
-    return matches
+    if store_index is not None and store_index.root == archived_root:
+        return store_index.archives_for(session_id)
+    return ArchivedStoreIndex(archived_root).archives_for(session_id)
 
 
-def sidecar_paths_for_id(archived_root: Path, session_id: str) -> dict[str, Path]:
+def sidecar_paths_for_id(
+    archived_root: Path,
+    session_id: str,
+    *,
+    store_index: ArchivedStoreIndex | None = None,
+) -> dict[str, Path]:
     """Return ``{member_name: path}`` for all recognized sidecars of *session_id*."""
-    ci = store_is_case_insensitive(archived_root)
-    target_key = session_id.casefold() if ci else session_id
-    matches: dict[str, Path] = {}
-    for entry in sorted(archived_root.iterdir(), key=lambda p: p.name):
-        info = entry.lstat()
-        if is_link_or_reparse(entry, info.st_mode):
-            raise SourceLayoutError(f"linked entry in archived store: {entry}")
-        if sessions.archive_stem(entry) is not None:
-            continue
-        parsed = parse_sidecar_filename(entry.name, case_insensitive=ci)
-        if parsed is None:
-            continue
-        sid, member = parsed
-        if (sid.casefold() if ci else sid) != target_key:
-            continue
-        if not stat.S_ISREG(info.st_mode):
-            raise SourceLayoutError(f"session sidecar is not regular: {entry}")
-        matches[member] = entry
-    return matches
+    if store_index is not None and store_index.root == archived_root:
+        return store_index.sidecars_for(session_id)
+    return ArchivedStoreIndex(archived_root).sidecars_for(session_id)
+
+
+def read_present_sidecars_bounded(
+    codec: Codec,
+    archive_path: Path,
+    wanted: set[str],
+    per_member_limits: dict[str, int],
+) -> dict[str, bytes]:
+    """Read *wanted* archive sidecars in one bounded scan when supported by *codec*."""
+    staged: dict[str, bytes] = {}
+    if not wanted:
+        return staged
+    if type(codec).stage_members_bounded is not Codec.stage_members_bounded:
+        with tempfile.TemporaryDirectory(prefix=".agent-logger-sc-") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            _, staged_paths = codec.stage_members_bounded(
+                archive_path,
+                tmp_root,
+                lambda name: name if name in wanted else None,
+                max_bytes=sum(per_member_limits.values()),
+                member_limits=per_member_limits.get,
+            )
+            for member in sorted(wanted):
+                staged_path = staged_paths.get(member)
+                if staged_path is not None:
+                    staged[member] = staged_path.read_bytes()
+        return staged
+    for member in sorted(wanted):
+        data = codec.read_member_bounded(
+            archive_path, member, max_bytes=per_member_limits[member]
+        )
+        if data is not None:
+            staged[member] = data
+    return staged
 
 
 def snapshot_and_verify_archives(
@@ -355,6 +502,7 @@ def snapshot_and_verify_archives(
     *,
     allow_wrapped: bool = False,
     capture_raw_hashes: bool = False,
+    store_index: ArchivedStoreIndex | None = None,
 ) -> tuple[
     bool,
     list[Path],
@@ -370,7 +518,7 @@ def snapshot_and_verify_archives(
     same-size, restored-mtime rewrite between verification and hash capture
     cannot slip past the caller.
     """
-    arc_paths = archive_set_for_id(archived_root, session_id)
+    arc_paths = archive_set_for_id(archived_root, session_id, store_index=store_index)
     if not arc_paths:
         return False, [], {}, {}, {}
 
@@ -428,7 +576,7 @@ def snapshot_and_verify_archives(
         return False, arc_paths, before_stamps, {}, before_raw_hashes
 
     if (
-        archive_set_for_id(archived_root, session_id) != arc_paths
+        archive_set_for_id(archived_root, session_id, store_index=store_index) != arc_paths
         or any(file_stamp(p) != st for p, st in before_stamps.items())
     ):
         return False, arc_paths, before_stamps, {}, before_raw_hashes

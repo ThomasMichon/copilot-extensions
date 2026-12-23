@@ -71,6 +71,9 @@ from agent_logger.corpus_audit import (
     audit_corpus as audit_corpus,
 )
 from agent_logger.corpus_audit_fs import (
+    ArchivedStoreIndex,
+)
+from agent_logger.corpus_audit_fs import (
     archive_set_for_id as _archive_set_for_id,
 )
 from agent_logger.corpus_audit_fs import (
@@ -84,6 +87,9 @@ from agent_logger.corpus_audit_fs import (
 )
 from agent_logger.corpus_audit_fs import (
     raw_file_hashes as _raw_file_hashes,
+)
+from agent_logger.corpus_audit_fs import (
+    read_present_sidecars_bounded as _read_present_sidecars_bounded,
 )
 from agent_logger.corpus_audit_fs import (
     serialize_stamps as _serialize_stamps,
@@ -111,6 +117,8 @@ from agent_logger.corpus_platform import (
     platform_supports_acl_preservation as platform_supports_acl_preservation,
 )
 from agent_logger.corpus_platform import preserve_posix_access as _preserve_posix_access
+from agent_logger.corpus_platform import publish_bytes_exclusive as _publish_bytes_exclusive
+from agent_logger.corpus_platform import remove_retired_tree as _remove_retired_tree
 from agent_logger.corpus_platform import sync_directory_durable as _sync_directory_durable
 from agent_logger.sync.lock import sync_lock
 from agent_logger.sync.provenance import (
@@ -277,48 +285,6 @@ class _DurableJournal:
         self._stack.close()
 
 
-def _publish_bytes_exclusive(
-    store: Path,
-    filename: str,
-    data: bytes,
-    *,
-    access_source: Path | None = None,
-) -> tuple[str, bool]:
-    """Atomically publish *filename* inside *store* privately (preserving *access_source* ACL).
-
-    Returns ``("created", True)``, ``("exists", False)``, or
-    ``("permissions_not_preservable", False)``.
-    """
-    tmp_name = f".{filename}.{secrets.token_hex(6)}.tmp"
-    tmp_path = store / tmp_name
-    with publication_directory(store, create=False) as pub:
-        created = False
-        try:
-            with pub.create(tmp_name, mode=0o600) as fh:
-                created = True
-                fh.write(data)
-                fh.flush()
-                os.fsync(fh.fileno())
-            if access_source is not None:
-                ok = (
-                    _copy_windows_dacl(access_source, tmp_path)
-                    if sys.platform == "win32"
-                    else _preserve_posix_access(access_source, tmp_path)
-                )
-                if not ok:
-                    return "permissions_not_preservable", False
-                _flush_regular_file(tmp_path)
-            try:
-                os.link(tmp_path, store / filename)
-            except FileExistsError:
-                return "exists", False
-            pub.sync()
-            return "created", True
-        finally:
-            if created:
-                pub.unlink(tmp_name)
-
-
 def _source_root_for_target(corpus_root: Path, source_key: str) -> Path:
     parts = source_key.split("/")
     candidate = corpus_root.joinpath(*parts)
@@ -337,6 +303,7 @@ def _extract_missing_sidecars_apply(
     min_settle_ns: int,
     writers_quiesced: bool,
     audit_stamps: dict[str, Any] | None = None,
+    store_index: ArchivedStoreIndex | None = None,
 ) -> tuple[str, dict[str, Any]]:
     if not platform_supports_acl_preservation():
         return "skipped_permissions_not_preservable", {
@@ -357,9 +324,12 @@ def _extract_missing_sidecars_apply(
             }
 
         capture_raw = sys.platform == "win32"
-        agree, arc_paths, before_stamps, _, arc_before_hashes = (
+        agree, arc_paths, before_stamps, verified_digests, arc_before_hashes = (
             _snapshot_and_verify_archives(
-                admitted, session_id, capture_raw_hashes=capture_raw
+                admitted,
+                session_id,
+                capture_raw_hashes=capture_raw,
+                store_index=store_index,
             )
         )
         if not agree or archive_path not in arc_paths:
@@ -374,20 +344,33 @@ def _extract_missing_sidecars_apply(
             return "skipped_source_changed", {"reason": "changed_since_audit"}
 
         codec = sessions.codec_for_archive(archive_path)
-        existing_sc = _sidecar_paths_for_id(admitted, session_id)
-        wanted = {m for m in EXTRACTABLE_SIDECARS if m not in existing_sc}
+        existing_sc = _sidecar_paths_for_id(
+            admitted, session_id, store_index=store_index
+        )
+        wanted = {
+            m
+            for m in EXTRACTABLE_SIDECARS
+            if m not in existing_sc and m in verified_digests
+        }
         if not wanted:
             return "noop", {"written_sidecars": []}
 
-        staged: dict[str, bytes] = {}
-        for member in sorted(wanted):
-            limit = META_MEMBER_LIMITS.get(member, MAX_USAGE_EVIDENCE_BYTES)
-            data = codec.read_member_bounded(archive_path, member, max_bytes=limit)
-            if data is not None:
-                staged[member] = data
+        per_member_limits = {
+            m: META_MEMBER_LIMITS.get(m, MAX_USAGE_EVIDENCE_BYTES) for m in wanted
+        }
+        for member, limit in per_member_limits.items():
+            if verified_digests[member].size > limit:
+                raise ValueError(
+                    f"{member} exceeds byte budget "
+                    f"({verified_digests[member].size} > {limit}): {archive_path}"
+                )
+
+        staged = _read_present_sidecars_bounded(
+            codec, archive_path, wanted, per_member_limits
+        )
 
         if (
-            _archive_set_for_id(admitted, session_id) != arc_paths
+            _archive_set_for_id(admitted, session_id, store_index=store_index) != arc_paths
             or any(_file_stamp(p) != st for p, st in before_stamps.items())
             or (capture_raw and _raw_file_hashes(arc_paths) != arc_before_hashes)
         ):
@@ -396,8 +379,9 @@ def _extract_missing_sidecars_apply(
         written: list[str] = []
         skipped_existing: list[str] = []
         for member, data in staged.items():
+            sc_name = f"{session_id}.{member}"
             pub_state, did_create = _publish_bytes_exclusive(
-                admitted, f"{session_id}.{member}", data, access_source=archive_path
+                admitted, sc_name, data, access_source=archive_path
             )
             if pub_state == "permissions_not_preservable":
                 return "skipped_permissions_not_preservable", {
@@ -406,6 +390,10 @@ def _extract_missing_sidecars_apply(
                 }
             if did_create:
                 written.append(member)
+                if store_index is not None and store_index.root == admitted:
+                    store_index.record_published_sidecar(
+                        session_id, member, admitted / sc_name
+                    )
             else:
                 skipped_existing.append(member)
 
@@ -426,6 +414,7 @@ def _repack_wrapped_archive_apply(
     min_settle_ns: int,
     writers_quiesced: bool,
     audit_stamps: dict[str, Any] | None = None,
+    store_index: ArchivedStoreIndex | None = None,
     on_before_retire: BeforeRetireHook | None = None,
 ) -> tuple[str, dict[str, Any]]:
     if not platform_supports_acl_preservation():
@@ -455,6 +444,7 @@ def _repack_wrapped_archive_apply(
                 session_id,
                 allow_wrapped=True,
                 capture_raw_hashes=capture_raw,
+                store_index=store_index,
             )
         )
         if not agree or archive_path not in arc_paths:
@@ -484,6 +474,7 @@ def _repack_wrapped_archive_apply(
         publish_tmp = admitted / publish_name
         created_stage = False
         created_tmp = False
+        replaced = False
         with publication_directory(admitted, create=False) as pub:
             pub.mkdir(stage_name, private=True)
             created_stage = True
@@ -524,7 +515,7 @@ def _repack_wrapped_archive_apply(
             if on_before_retire is not None:
                 on_before_retire("repack_wrapped_archive", archive_path)
             if (
-                _archive_set_for_id(admitted, session_id) != arc_paths
+                _archive_set_for_id(admitted, session_id, store_index=store_index) != arc_paths
                 or any(_file_stamp(p) != st for p, st in before_stamps.items())
                 or (capture_raw and _raw_file_hashes(arc_paths) != arc_before_hashes)
             ):
@@ -533,6 +524,7 @@ def _repack_wrapped_archive_apply(
             with publication_directory(admitted, create=False) as pub:
                 pub.replace(publish_name, archive_path.name)
                 created_tmp = False
+                replaced = True
             return "applied", {
                 "members": len(verified_digests),
                 "events_sha256": verified_digests[sessions.EVENTS_MEMBER].sha256,
@@ -543,20 +535,8 @@ def _repack_wrapped_archive_apply(
                     publish_tmp.unlink()
             if created_stage:
                 shutil.rmtree(stage_parent, ignore_errors=True)
-
-
-def _remove_retired_tree(tree: Path) -> None:
-    """Remove an already-renamed retirement tree, clearing read-only bits if needed."""
-
-    def _handle_readonly(func: Any, path_str: str, _exc: Any) -> None:
-        with suppress(OSError):
-            os.chmod(path_str, stat.S_IREAD | stat.S_IWRITE | stat.S_IEXEC)
-        func(path_str)
-
-    if sys.version_info >= (3, 12):
-        shutil.rmtree(tree, onexc=_handle_readonly)
-    else:
-        shutil.rmtree(tree, onerror=_handle_readonly)
+            if replaced and store_index is not None and store_index.root == admitted:
+                store_index.record_replaced_archive(session_id, archive_path)
 
 
 def _retire_identical_live_overlap_apply(
@@ -571,6 +551,7 @@ def _retire_identical_live_overlap_apply(
     writers_quiesced: bool,
     audit_stamps: dict[str, Any] | None = None,
     retire_name: str | None = None,
+    store_index: ArchivedStoreIndex | None = None,
     on_before_retire: BeforeRetireHook | None = None,
 ) -> tuple[str, dict[str, Any]]:
     if not writers_quiesced:
@@ -603,7 +584,10 @@ def _retire_identical_live_overlap_apply(
     capture_raw = sys.platform == "win32"
     agree, arc_paths, arc_before_stamps, arc_digests, arc_before_hashes = (
         _snapshot_and_verify_archives(
-            real_archived, session_id, capture_raw_hashes=capture_raw
+            real_archived,
+            session_id,
+            capture_raw_hashes=capture_raw,
+            store_index=store_index,
         )
     )
     if not agree or not arc_paths:
@@ -611,7 +595,7 @@ def _retire_identical_live_overlap_apply(
 
     # Verify every reader-preferred sidecar (including usage-evidence.json)
     # matches the verified archive, keeping the exact SHA-256 from that read.
-    sc_paths = _sidecar_paths_for_id(real_archived, session_id)
+    sc_paths = _sidecar_paths_for_id(real_archived, session_id, store_index=store_index)
     sidecars_ok, sc_mismatches, sc_before_stamps, sc_before_hashes = (
         _sidecars_agree_with_archive(
             real_archived, session_id, arc_digests, sidecar_paths=sc_paths
@@ -677,8 +661,12 @@ def _retire_identical_live_overlap_apply(
         on_before_retire("retire_identical_live_overlap", live_dir)
 
     after_stamps, after_unsafe, _ = _snapshot_tree(live_dir)
-    current_arcs = _archive_set_for_id(real_archived, session_id)
-    current_sc_paths = _sidecar_paths_for_id(real_archived, session_id)
+    current_arcs = _archive_set_for_id(
+        real_archived, session_id, store_index=store_index
+    )
+    current_sc_paths = _sidecar_paths_for_id(
+        real_archived, session_id, store_index=store_index
+    )
     arcs_unchanged = current_arcs == arc_paths and all(
         _file_stamp(p) == st for p, st in arc_before_stamps.items()
     )
@@ -797,6 +785,17 @@ def normalize_corpus(
         # source never pollute another source carrying the same session ID.
         self_archive_stamps: dict[str, list[int]] = {}
         self_sidecar_stamps: dict[tuple[str, str], dict[str, list[int]]] = {}
+        store_indexes: dict[Path, ArchivedStoreIndex] = {}
+
+        def _index_for(archived_dir: Path) -> ArchivedStoreIndex | None:
+            real_dir = existing_real_directory(archived_dir)
+            if real_dir is None:
+                return None
+            idx = store_indexes.get(real_dir)
+            if idx is None:
+                idx = ArchivedStoreIndex(real_dir)
+                store_indexes[real_dir] = idx
+            return idx
 
         for finding in audit["findings"]:
             action = finding.get("action")
@@ -886,6 +885,7 @@ def normalize_corpus(
                             min_settle_ns=min_settle_ns,
                             writers_quiesced=writers_quiesced,
                             audit_stamps=audit_stamps,
+                            store_index=_index_for(target.parent),
                         )
                         if outcome == "applied":
                             bucket = self_sidecar_stamps.setdefault(
@@ -905,6 +905,7 @@ def normalize_corpus(
                             min_settle_ns=min_settle_ns,
                             writers_quiesced=writers_quiesced,
                             audit_stamps=audit_stamps,
+                            store_index=_index_for(target.parent),
                             on_before_retire=on_before_retire,
                         )
                         if outcome == "applied":
@@ -912,9 +913,10 @@ def normalize_corpus(
                             if new_st is not None:
                                 self_archive_stamps[str(target)] = list(new_st)
                     elif action == "retire_identical_live_overlap":
+                        archived_dir = source_root / "archived"
                         outcome, details = _retire_identical_live_overlap_apply(
                             target,
-                            source_root / "archived",
+                            archived_dir,
                             source_root,
                             str(session_id),
                             now_ns=now_ns,
@@ -923,6 +925,7 @@ def normalize_corpus(
                             writers_quiesced=writers_quiesced,
                             audit_stamps=audit_stamps,
                             retire_name=retire_name,
+                            store_index=_index_for(archived_dir),
                             on_before_retire=on_before_retire,
                         )
                     else:

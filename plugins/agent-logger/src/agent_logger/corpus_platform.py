@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import ctypes
 import os
+import secrets
+import shutil
 import stat
 import sys
+from contextlib import suppress
 from pathlib import Path
+from typing import Any
 
-from agent_logger.sync.provenance import windows_extended_path
+from agent_logger.sync.provenance import is_link_or_reparse, windows_extended_path
 from agent_logger.sync.publication_directory import publication_directory
 
 
@@ -171,3 +175,100 @@ def preserve_posix_access(source: Path, dest: Path) -> bool:
             return False
     os.chmod(dest, stat.S_IMODE(orig_stat.st_mode) & 0o777)
     return True
+
+
+def _make_tree_removable(tree: Path) -> None:
+    """Grant owner rwx on every real directory in *tree* before unlinking children.
+
+    On POSIX, a read-only (``0555``) session directory can be renamed into a
+    retirement directory, yet unlinking its children fails with ``EACCES``
+    unless the parent directory itself is writable. Walking top-down without
+    following links prepares every real directory in *tree* before removal.
+    """
+    pending: list[Path] = [tree]
+    while pending:
+        cur = pending.pop()
+        try:
+            info = cur.lstat()
+        except OSError:
+            continue
+        if is_link_or_reparse(cur, info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            continue
+        with suppress(OSError):
+            os.chmod(cur, stat.S_IMODE(info.st_mode) | stat.S_IRWXU)
+        try:
+            with os.scandir(cur) as it:
+                for dirent in it:
+                    child = cur / dirent.name
+                    try:
+                        cinfo = dirent.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if not is_link_or_reparse(child, cinfo.st_mode) and stat.S_ISDIR(
+                        cinfo.st_mode
+                    ):
+                        pending.append(child)
+        except OSError:
+            continue
+
+
+def remove_retired_tree(tree: Path) -> None:
+    """Remove an already-renamed retirement tree, clearing read-only dirs and files."""
+    _make_tree_removable(tree)
+
+    def _handle_readonly(func: Any, path_str: str, _exc: Any) -> None:
+        target = Path(path_str)
+        parent = target.parent
+        if parent == tree or tree in parent.parents:
+            with suppress(OSError):
+                os.chmod(parent, stat.S_IRWXU)
+        with suppress(OSError):
+            os.chmod(path_str, stat.S_IREAD | stat.S_IWRITE | stat.S_IEXEC)
+        func(path_str)
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(tree, onexc=_handle_readonly)
+    else:
+        shutil.rmtree(tree, onerror=_handle_readonly)
+
+
+def publish_bytes_exclusive(
+    store: Path,
+    filename: str,
+    data: bytes,
+    *,
+    access_source: Path | None = None,
+) -> tuple[str, bool]:
+    """Atomically publish *filename* inside *store* privately (preserving *access_source* ACL).
+
+    Returns ``("created", True)``, ``("exists", False)``, or
+    ``("permissions_not_preservable", False)``.
+    """
+    tmp_name = f".{filename}.{secrets.token_hex(6)}.tmp"
+    tmp_path = store / tmp_name
+    with publication_directory(store, create=False) as pub:
+        created = False
+        try:
+            with pub.create(tmp_name, mode=0o600) as fh:
+                created = True
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if access_source is not None:
+                ok = (
+                    copy_windows_owner_and_dacl(access_source, tmp_path)
+                    if sys.platform == "win32"
+                    else preserve_posix_access(access_source, tmp_path)
+                )
+                if not ok:
+                    return "permissions_not_preservable", False
+                flush_regular_file(tmp_path)
+            try:
+                os.link(tmp_path, store / filename)
+            except FileExistsError:
+                return "exists", False
+            pub.sync()
+            return "created", True
+        finally:
+            if created:
+                pub.unlink(tmp_name)

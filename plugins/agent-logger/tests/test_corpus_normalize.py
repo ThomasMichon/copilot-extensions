@@ -28,7 +28,10 @@ from agent_logger.corpus_normalize import (
     audit_corpus,
     normalize_corpus,
 )
-from agent_logger.corpus_platform import platform_supports_acl_preservation
+from agent_logger.corpus_platform import (
+    flush_regular_file,
+    platform_supports_acl_preservation,
+)
 from agent_logger.sync.lock import sync_lock
 from agent_logger.sync.worktree_state_namespace import _MARKER as WORKTREE_STATE_MARKER
 
@@ -809,16 +812,15 @@ def test_round8_mutator_hardening_settle_flush_retire_journal_and_cross_source_s
 
     flushed_before_retire: list[Path] = []
     flushed_all: list[Path] = []
-    orig_flush = corpus_normalize._flush_regular_file
 
     def _recording_flush(path: Path) -> None:
         flushed_all.append(path)
-        orig_flush(path)
+        flush_regular_file(path)
 
     def _capture_flushed(_action: str, _target: Path) -> None:
         flushed_before_retire.extend(flushed_all)
 
-    monkeypatch.setattr(corpus_normalize, "_flush_regular_file", _recording_flush)
+    monkeypatch.setattr("agent_logger.corpus_normalize._flush_regular_file", _recording_flush)
     j8 = tmp_path / "journal-8.jsonl"
     res8 = normalize_corpus(
         corpus,
@@ -873,7 +875,9 @@ def test_round8_mutator_hardening_settle_flush_retire_journal_and_cross_source_s
     _set_tree_age(s_b, age_hours=72)
     _set_tree_age(arc_b, age_hours=72)
 
-    monkeypatch.setattr(corpus_normalize, "_flush_regular_file", orig_flush)
+    monkeypatch.setattr(
+        "agent_logger.corpus_normalize._flush_regular_file", flush_regular_file
+    )
     res10 = normalize_corpus(corpus10, apply=True, writers_quiesced=True)
     ops10 = {(op["source_key"], op["action"]): op["outcome"] for op in res10["operations"]}
     assert ops10[("host-b", "retire_identical_live_overlap")] == "applied"
