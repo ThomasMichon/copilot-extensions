@@ -446,7 +446,8 @@ def _cmd_cutover(
     from zdd.cutover import CutoverOrchestrator
     from .action_controls import action_decision
     from .install_paths import INSTALL_DIR_ENV, install_dir
-    from .windows_coordinator_owner import CoordinatorTokenContextError, require_routed_owner
+    from .source_coordinator_options import admit_cutover_route
+    from .windows_coordinator_owner import CoordinatorTokenContextError
     if source_replacement and reconcile_existing:
         raise ValueError("coordinator replacement modes cannot be combined")
     if source_replacement:
@@ -701,18 +702,13 @@ def _cmd_cutover(
     try:
         if not admitted():
             return 3
-        ordinary = not (source_replacement or reconcile_existing)
-        admitted_table = None
-        if not ordinary:
-            try:
-                admitted_table = require_routed_owner(captured_routing_dir)
-            except CoordinatorTokenContextError as token_error:
-                return refusal(str(token_error))
-        if not getattr(args, "recover", False) and (error := _config.reconcile_route_error(
-            captured_routing_dir, recover_empty=ordinary,
-            source_recovery_table=admitted_table if source_replacement else None,
-        )):
-            return refusal(error)
+        try:
+            admitted_table = admit_cutover_route(
+                captured_routing_dir, source_replacement=source_replacement,
+                reconcile_existing=reconcile_existing, recover=getattr(args, "recover", False),
+            )
+        except CoordinatorTokenContextError as route_error:
+            return refusal(str(route_error))
         if source_replacement or reconcile_existing:
             from .source_start import run_coordinator
 

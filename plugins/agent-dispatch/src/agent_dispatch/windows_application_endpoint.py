@@ -24,6 +24,20 @@ class OwnerUnresolved(ConnectionError):
     """Discovery could not establish an installation-owned endpoint."""
 
 
+def reconcile_route(
+    root: Path, run: Path, recover_empty: bool, source_recovery_table: dict[str, object] | None,
+) -> str | None:
+    try:
+        route = selected_url(
+            root, run, recover_empty=recover_empty, source_recovery_table=source_recovery_table,
+        )
+    except (OwnerUnresolved, CoordinatorStarting) as error:
+        return str(error)
+    print(f"agent-dispatch: coordinator reconciliation: {route or 'no live selected application route'}",
+          file=sys.stderr, flush=True)
+    return None
+
+
 def _listener_pid(host: str, port: int) -> int | None:
     """Attribute a TCP listener without sending credentials to a candidate port."""
     if sys.platform != "win32":
