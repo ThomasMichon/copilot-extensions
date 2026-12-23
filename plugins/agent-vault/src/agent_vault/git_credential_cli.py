@@ -95,14 +95,16 @@ def _call(
 
 
 def _probe(
-    route: CommandRoute, deadline: float,
-) -> tuple[dict[str, Any] | None, Owner]:
+    deadline: float,
+) -> tuple[dict[str, Any] | None, Owner, CommandRoute]:
     probe_deadline = min(time.monotonic() + 1.0, deadline)
     while True:
+        # Refresh route selection before each read-only ping so cutover can discover a successor.
+        route = CommandRoute()
         reply, owner = _call({"action": "ping"}, max(0.001, probe_deadline - time.monotonic()), route)
         remaining = probe_deadline - time.monotonic()
         if owner != "not_accepting_work" or remaining <= 0.05:
-            return reply, owner
+            return reply, owner, route
         time.sleep(0.05)
 
 
@@ -136,8 +138,7 @@ def command(operation: str) -> int:
     )
     budget = _timeout(allow_prompt)
     deadline = time.monotonic() + budget
-    route = CommandRoute()
-    ping, owner = _probe(route, deadline)
+    ping, owner, route = _probe(deadline)
     if interactive and owner == "unreachable":
         try:
             ready = cli.ensure_service(quiet=True)
@@ -146,9 +147,8 @@ def command(operation: str) -> int:
         except (OSError, RuntimeError, ValueError):
             ready = False
         if ready:
-            route = CommandRoute()
             deadline = time.monotonic() + budget
-            ping, owner = _probe(route, deadline)
+            ping, owner, route = _probe(deadline)
 
     context = ping.get("serving_context") if ping else None
     primary = context.get("primary_at_start") if isinstance(context, dict) else None
@@ -157,6 +157,17 @@ def command(operation: str) -> int:
         return _failure(owner, cache, "helper_timeout")
     if owner != "reachable" or not ping or not ping.get("ok"):
         return _failure(owner if owner != "reachable" else "unreachable", cache, "owner_unreachable")
+    qualified = route.qualify_health(ping)
+    if serving_context.unverified_provider(
+        qualified,
+        is_windows=_IS_WINDOWS,
+        delegated_core=qualified.get("_delegated_core") is True,
+        host_owned_selection=qualified.get("_host_owned_selection") is True,
+    ):
+        reason: Reason = (
+            "protected_cache_unavailable" if cache in _CACHE_UNAVAILABLE else "owner_unreachable"
+        )
+        return _failure("session_refused", cache, reason)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         return _failure(owner, cache, "helper_timeout")

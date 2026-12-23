@@ -9,10 +9,27 @@ from typing import Any, NoReturn
 
 import pytest
 
-from agent_vault import cli, gcm, git_credential_cli as helper, serving_context, winpipe
+from agent_vault import (
+    cli,
+    command_transport,
+    config,
+    extensions,
+    gcm,
+    git_credential_cli as helper,
+    rendezvous,
+    serving_context,
+    winpipe,
+)
 
 CANARY = "synthetic-credential-canary"
-PING = {"ok": True, "serving_context": {"primary_at_start": "readable"}}
+PING = {
+    "ok": True,
+    "serving_context": {
+        "state": "verified",
+        "context": "windows-interactive",
+        "primary_at_start": "readable",
+    },
+}
 
 
 @pytest.fixture(autouse=True)
@@ -174,10 +191,8 @@ def test_s4u_owner_refusal_never_activates_and_diagnostics_are_opt_in(
 @pytest.mark.parametrize("cache,response,reason", [
     ("readable", {"ok": False, "error": CANARY}, "helper_empty"),
     ("empty", {"ok": True, "username": CANARY}, "helper_empty"),
-    ("unreadable", {"ok": False, "error": CANARY}, "protected_cache_unavailable"),
-    ("unverified", {"ok": False, "code": "host_not_allowed", "error": CANARY}, "host_not_allowed"),
-    ("policy_unavailable", {"ok": False, "code": "helper_timeout", "error": CANARY}, "helper_timeout"),
-    (CANARY, {"ok": False, "error": CANARY}, "helper_empty"),
+    ("disabled", {"ok": False, "code": "host_not_allowed", "error": CANARY}, "host_not_allowed"),
+    ("readable", {"ok": False, "code": "helper_timeout", "error": CANARY}, "helper_timeout"),
 ])
 def test_s4u_lookup_reasons_do_not_expose_responses(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
@@ -185,11 +200,50 @@ def test_s4u_lookup_reasons_do_not_expose_responses(
 ) -> None:
     def send(request: dict[str, Any], **_: object) -> dict[str, Any]:
         if request["action"] == "ping":
-            return {"ok": True, "serving_context": {"primary_at_start": cache}}
+            return {
+                "ok": True,
+                "serving_context": {
+                    "state": "verified",
+                    "context": "windows-interactive",
+                    "primary_at_start": cache,
+                },
+            }
         return response
 
     monkeypatch.setattr(cli, "send_command", send)
-    _run(capsys, cache="unknown" if cache == CANARY else cache, reason=reason)
+    _run(capsys, cache=cache, reason=reason)
+
+
+@pytest.mark.parametrize("ping_reply,cache,reason", [
+    ({"ok": True}, "unknown", "owner_unreachable"),
+    ({"ok": True, "serving_context": {"state": "unverified", "context": "windows-interactive",
+                                      "primary_at_start": "readable"}}, "readable", "owner_unreachable"),
+    ({"ok": True, "serving_context": {"state": "verified", "context": "unix-user",
+                                      "primary_at_start": "readable"}}, "readable", "owner_unreachable"),
+    ({"ok": True, "serving_context": {"state": "verified", "context": "windows-interactive",
+                                      "primary_at_start": "unreadable"}}, "unreadable", "protected_cache_unavailable"),
+    ({"ok": True, "serving_context": {"state": "verified", "context": "windows-interactive",
+                                      "primary_at_start": "policy_unavailable"}},
+     "policy_unavailable", "protected_cache_unavailable"),
+    ({"ok": True, "serving_context": {"state": "verified", "context": "windows-interactive",
+                                      "primary_at_start": "unverified"}}, "unverified", "protected_cache_unavailable"),
+    ({"ok": True, "serving_context": {"state": "verified", "context": "windows-interactive",
+                                      "primary_at_start": CANARY}}, "unknown", "owner_unreachable"),
+])
+def test_unverified_windows_owner_is_refused_before_credential_lookup(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    ping_reply: dict[str, Any], cache: str, reason: str,
+) -> None:
+    actions: list[str] = []
+
+    def send(request: dict[str, Any], **_: object) -> dict[str, Any]:
+        actions.append(str(request["action"]))
+        assert request["action"] == "ping"
+        return ping_reply
+
+    monkeypatch.setattr(cli, "send_command", send)
+    _run(capsys, owner="session_refused", cache=cache, reason=reason)
+    assert actions == ["ping"]
 
 
 def test_ping_that_never_replies_hits_the_caller_deadline(
@@ -204,23 +258,64 @@ def test_ping_that_never_replies_hits_the_caller_deadline(
         blocked.set()
 
 
-def test_s4u_retries_a_transitioning_owner_without_reselecting_it(
+def test_s4u_retries_a_transitioning_owner_with_fresh_route_and_retains_successor(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    replies = iter([
-        {**PING, "accepting_work": False}, PING,
-        {"ok": False, "error": "service_transition", "retryable": True},
+    endpoints = iter([
+        rendezvous.Endpoint(transport="pipe", address="pipe-predecessor"),
+        rendezvous.Endpoint(transport="pipe", address="pipe-successor"),
     ])
-    requests: list[tuple[str, object]] = []
+    discovered: list[str] = []
+    calls: list[tuple[str, str]] = []
 
-    def send(request: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-        requests.append((request["action"], kwargs["_route"]))
-        return next(replies)
+    def discover(_context: Any, *, strict: bool = False, native_local_only: bool = False) -> rendezvous.Endpoint:
+        assert strict and not native_local_only
+        endpoint = next(endpoints)
+        discovered.append(endpoint.address)
+        return endpoint
+
+    def pipe_send(address: str, request: dict[str, Any], timeout: float | None) -> dict[str, Any]:
+        calls.append((address, str(request["action"])))
+        if address == "pipe-predecessor":
+            return {**PING, "accepting_work": False}
+        if request["action"] == "ping":
+            return PING
+        return {"ok": True, "username": "user", "password": CANARY}
+
+    def unused(*args: object, **kwargs: object) -> NoReturn:
+        pytest.fail("unexpected transport")
+
+    boundary = command_transport.TransportBoundary(
+        resolve_context=lambda: config.ResolvedVault(
+            vault_name="default", kpdb=None, group="default", port=0, sources={},
+        ),
+        discover=discover,
+        socket_send=unused,
+        tcp_send=unused,
+        pipe_send=pipe_send,
+        registry=lambda: extensions.ExtensionRegistry(),
+        transport_context=extensions.TransportContext,
+        is_windows=True,
+        is_wsl=False,
+        host="127.0.0.1",
+        unavailable=rendezvous.EndpointUnavailable,
+        invalid=rendezvous.EndpointStateError,
+    )
+
+    def send(request: dict[str, Any], timeout: float | None = 5.0, **kwargs: Any) -> dict[str, Any] | None:
+        return command_transport.send_command(boundary, request, timeout, **kwargs)
 
     monkeypatch.setattr(cli, "send_command", send)
-    _run(capsys, owner="not_accepting_work", reason="owner_unreachable")
-    assert [action for action, _ in requests] == ["ping", "ping", "git-credential"]
-    assert all(route is requests[0][1] for _, route in requests)
+    assert cli.cmd_git_credential(SimpleNamespace(op="get")) == 0
+    assert discovered == ["pipe-predecessor", "pipe-successor"]
+    assert calls == [
+        ("pipe-predecessor", "ping"),
+        ("pipe-successor", "ping"),
+        ("pipe-successor", "git-credential"),
+    ]
+    out, err = capsys.readouterr()
+    assert out == f"protocol=https\nhost=example.test\nusername=user\npassword={CANARY}\n"
+    assert not err
 
 
 def test_gcm_action_distinguishes_child_timeout_from_empty(monkeypatch: pytest.MonkeyPatch) -> None:
