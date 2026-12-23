@@ -27,6 +27,7 @@ import argparse
 import importlib
 import sys
 from pathlib import Path
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -48,15 +49,23 @@ _ADD_PARSERS_MODULES = [
     "agenda_cli", "owner_observation_cli", "worktree_data_cli", "handoff_head_observation",
     "resolve_cli", "finalize_cli", "attribution_prepare_cli", "identity_github_cli", "identity_vault_cli", "pr_state_cli", "status_cli", "status_bar_cli",
     "status_updater_cli", "status_monitor_cli", "historical_daemons_cli", "status_monitor_runtime", "status_monitor_reap_stale",
-    "pane_lifecycle", "handoff_cli", "handoff_successor_repair_cli", "handoff_cancel_cli", "list_cli", "claims_cli", "follow_ups_cli",
+    "pane_lifecycle", "handoff_cli", "handoff_successor_repair_cli", "handoff_cancel_cli", "launch_seed_clear",
+    "list_cli", "claims_cli", "follow_ups_cli", "closeout_plan_cli",
     "session_metadata_cli", "cleanup_gc_cli", "reap_cli", "reclaim_cli", "resource_producer_cli",
     "worktree_ops_cli", "picker_profiles_cli", "maintenance_cli", "python_cache_prune",
-    "installation_cli", "update_cli", "plugin_preparation", "repository_setup", "update_launch_cli", "context_cli", "services_cli",
+    "installation_cli", "update_cli", "plugin_preparation", "deploy_lease", "promoted_footprint_overlay",
+    "repository_setup", "update_launch_cli", "context_cli", "services_cli",
     "repos_cli", "related_cli", "git_cli", "pr_cli", "pr_author_cli", "session_binding_cli",
     "session_inspection_cli", "session_tracking_cli", "session_observations_cli", "record_cli", "worktree_status_audit",
     "picker_reconcile_cli", "launch_registry", "launch_attempt_inspection",
     "owner_observation_cli", "agenda_cli",
 ]
+
+# The full command map defers these imports until the command is invoked.
+_DEFERRED_COMMANDS = {
+    "deploy-lease": "cmd_deploy_lease",
+    "refresh-promoted-overlays": "cmd_refresh_promoted_overlays",
+}
 
 
 def _regenerate_lazy_dispatch_table() -> dict[str, tuple[str, str]]:
@@ -80,9 +89,19 @@ def _regenerate_lazy_dispatch_table() -> dict[str, tuple[str, str]]:
         if handler is None:
             continue
         handler_module = handler.__module__.rsplit(".", 1)[-1]
-        if handler_module != modname:
+        if handler_module == modname:
+            final[command] = (modname, handler.__name__)
             continue
-        final[command] = (modname, handler.__name__)
+        deferred = _DEFERRED_COMMANDS.get(command)
+        if deferred is None:
+            continue
+        args = argparse.Namespace()
+        module_stub = Mock(spec=[deferred])
+        with patch.object(m, "__import__", create=True, return_value=module_stub) as import_stub:
+            handler(args)
+        import_stub.assert_called_once_with(f"agent_worktrees.{modname}", fromlist=[deferred])
+        assert module_stub.mock_calls == [getattr(call, deferred)(args)]
+        final[command] = (modname, deferred)
     return final
 
 
@@ -273,6 +292,7 @@ def _deferred_only_global_names() -> frozenset[str]:
         (["state-root", "--pair", "--json"], 3),
         (["coordination-readiness"], 0),
         (["config-root", "--json"], 0),
+        (["closeout-plan", "--worktree-id", "invalid/id", "--json"], 2),
         (["launch-attempts", "a" * 32, "--json"], 0),
         (["knowledge", "control-plane"], 0),
         (["--project", "demo", "knowledge", "compose-plugins", "--json"], 0),
