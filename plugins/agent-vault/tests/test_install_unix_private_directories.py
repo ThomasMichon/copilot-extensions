@@ -137,6 +137,27 @@ def test_refuses_redirected_root_before_writing(
     assert not (stamp_home / ".local").exists()
 
 
+@pytest.mark.parametrize("packaged", [False, True])
+def test_refuses_double_slash_install_dir_before_writing(
+    stamp_home: Path, packaged_installer: Path, packaged: bool,
+) -> None:
+    if packaged:
+        packaged_installer.with_name("runtime-activation.sh").write_text(
+            "vault_runtime_activation() { :; }\n"
+            f"vault_bootstrap_python() {{ printf '%s\\n' {shlex.quote(sys.executable)}; }}\n",
+            encoding="utf-8",
+        )
+    root = stamp_home / "custom"
+    result = _invoke(
+        stamp_home, "--install-dir", f"/{root}",
+        packaged=packaged_installer if packaged else None, action="stamp",
+    )
+    assert result.returncode != 0, result.stdout + result.stderr
+    assert "unredirected" in result.stderr and f"/{root}" in result.stderr
+    assert not root.exists()
+    assert not (stamp_home / ".agent-vault").exists()
+
+
 def test_stamp_refuses_writable_custom_parent(stamp_home: Path) -> None:
     parent = stamp_home.parent / "nested"
     parent.mkdir()

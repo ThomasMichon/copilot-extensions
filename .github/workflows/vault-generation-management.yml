@@ -108,12 +108,12 @@ jobs:
           uv python install --no-bin --no-registry "$(cat libs/installer-engine/installer-instance-python-version.txt)"
           python tools/run-plugin-tests.py agent-vault \
             --test-file tests/test_install_unix_private_directories.py \
-            -k 'macos_ or stage_free_marketplace_command or marketplace_uninstall_preview' \
+            -k 'macos_ or stage_free_marketplace_command or marketplace_uninstall_preview or double_slash_install_dir' \
             --allow-explicit-tiers --max-files-per-sub-suite 1 \
             --timeout 120 --plugin-timeout 180 --test-timeout 30 \
             --max-memory-mb 1024 --max-processes 64 \
             --junit-dir qualification-evidence/vault-macos-staging
-      - name: Require macOS ACL, lifecycle and uninstall preview controls
+      - name: Require macOS ACL, lifecycle, preview and install path controls
         run: >-
           python -c "from pathlib import Path; import xml.etree.ElementTree as ET;
           cases=[c for p in Path('qualification-evidence/vault-macos-staging').rglob('*.xml')
@@ -123,6 +123,8 @@ jobs:
           'expected nineteen marketplace deadline and cleanup controls';
           assert sum('marketplace_uninstall_preview' in c.attrib['name'] for c in cases) == 2,
           'expected default and relative-path uninstall preview controls';
+          assert sum('double_slash_install_dir' in c.attrib['name'] for c in cases) == 2,
+          'expected ambiguous-path refusals for source and marketplace installs';
           assert all(c.find(t) is None for c in cases for t in ('skipped','error','failure'))"
       - uses: actions/upload-artifact@v4
         if: always()

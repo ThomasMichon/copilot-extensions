@@ -41,7 +41,15 @@ _parse_arguments() {
         esac
     done
 }
+
+_vault_check_path_root() {
+    case "$1" in
+        //|//[!/]*) _fail "Vault directory requires the serving user and an unredirected path: $1"; return 1 ;;
+    esac
+}
+
 _parse_arguments "$@"
+_vault_check_path_root "$INSTALL_DIR" || exit 1
 if [[ -n "$PROFILE" ]]; then
     case "$PROFILE" in base|ssh|federated-relay|ssh-federated-relay) ;; *) _fail 'Unsupported Vault installation profile'; exit 2 ;; esac
     case "$ACTION" in
@@ -92,6 +100,7 @@ _vault_acl_python() {
 
 unset vault_acl_python
 _prepare_vault_directory() {
+    _vault_check_path_root "$1" || return 1
     case "${OSTYPE:-}" in
         linux*)
             if [[ -z "${vault_acl_python:-}" ]]; then vault_acl_python="$(_vault_acl_python)" || return 1; fi

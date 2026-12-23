@@ -33,6 +33,7 @@ def _directory_admission() -> str:
     return (
         f"SCRIPT_DIR={shlex.quote(str(PLUGIN / 'scripts'))}\n"
         f"_vault_acl_python() {{ printf '%s\\n' {shlex.quote(sys.executable)}; }}\n"
+        + _function("_vault_check_path_root") + "\n"
         + _function("_prepare_vault_directory_macos") + "\n"
         + _function("_prepare_vault_directory") + "\n"
     )
