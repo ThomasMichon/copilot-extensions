@@ -253,6 +253,16 @@ def run_coordinator(
         )
         old, raw = None, None
 
+    if old is not None and _route_owner_state(old) in {"dead", "reused"}:
+        # A dead incumbent of another version cannot be drained, and withdrawing it here
+        # would overwrite previous-generation custody. Fail closed with the cause instead
+        # of probing the dead endpoint until the request times out.
+        raise RuntimeError(
+            f"routing table names a dead coordinator (pid {old.pid}, version {old.version}) "
+            "that source startup does not own; owner-led recovery is required "
+            "(reap the stale route with the dead-port watchdog, then retry)"
+        )
+
     if old is None and not start_if_missing:
         if (
             breadcrumb.read_breadcrumb(routing_root) is not None or table.get("previous") is not None
