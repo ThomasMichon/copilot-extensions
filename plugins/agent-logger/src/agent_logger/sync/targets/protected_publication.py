@@ -14,6 +14,7 @@ module at call time, so they stay single-sourced (and patchable) there.
 from __future__ import annotations
 
 import io
+import json
 import os
 import stat
 from contextlib import ExitStack
@@ -21,6 +22,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
 from agent_logger.sync import protection as _protection
+from agent_logger.sync.protected_archive_receipts import (
+    ProtectedArchiveError,
+    _atomic_replace_regular,
+)
 from agent_logger.sync.usage_evidence_protection import (
     EvidenceBundleUnpublishedError,
     RedactedEvidenceFile,
@@ -30,6 +35,8 @@ from agent_logger.sync.usage_evidence_protection import (
 from agent_logger.sync.worktree_state_preservation import refuse_collection_destination
 from agent_logger.usage_ledger import (
     ARTIFACT as _USAGE_EVIDENCE_ARTIFACT,
+    MAX_BYTES as _USAGE_EVIDENCE_MAX_BYTES,
+    SCHEMA as _USAGE_EVIDENCE_SCHEMA,
     UsageEvidenceError,
     is_usage_evidence_member,
     usage_evidence_shard_number,
@@ -173,11 +180,107 @@ def _write_derived_bytes(
             os.chmod(temporary_io, item.source_mode)
         except OSError:
             pass
-        _fs._unlink_replace_target(dst)
-        _fs._durable_replace(temporary, dst)
+        _atomic_replace_regular(temporary, dst)
     finally:
         _fs._unlink_replace_target(temporary)
     return _regular_file_tuple(dst), True
+
+
+def _read_v2_manifest_shard_names(path: Path) -> list[str] | None:
+    """Return ordered shard names from a regular v2 manifest file, else ``None``."""
+    try:
+        with _fs.open_regular_no_follow(path) as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _USAGE_EVIDENCE_MAX_BYTES:
+                return None
+            raw = stream.read(_USAGE_EVIDENCE_MAX_BYTES + 1)
+    except OSError:
+        return None
+    if len(raw) > _USAGE_EVIDENCE_MAX_BYTES:
+        return None
+    try:
+        doc = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeError, RecursionError):
+        return None
+    if (
+        not isinstance(doc, dict)
+        or doc.get("schema") != _USAGE_EVIDENCE_SCHEMA
+        or type(doc.get("version")) is not int
+        or doc.get("version") != 2
+    ):
+        return None
+    shards = doc.get("shards")
+    if not isinstance(shards, list) or not shards:
+        return None
+    names: list[str] = []
+    for entry in shards:
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+            return None
+        name = entry["name"]
+        if usage_evidence_shard_number(name) is None:
+            return None
+        names.append(name)
+    return names
+
+
+def _try_reuse_v2_evidence_bundle(
+    src_session: Path,
+    dst_session: Path,
+    receipt: _protection.Receipt | None,
+    fingerprint: str,
+) -> dict[str, dict[str, Any]] | None:
+    """Reuse a published v2 evidence bundle when source revisions and dest match."""
+    if receipt is None or receipt.settings != fingerprint:
+        return None
+    src_manifest_path = src_session / _USAGE_EVIDENCE_ARTIFACT
+    dst_manifest_path = dst_session / _USAGE_EVIDENCE_ARTIFACT
+    try:
+        src_m_info = _fs._lstat(src_manifest_path)
+    except OSError:
+        return None
+    if _fs.is_link_or_reparse(src_manifest_path, src_m_info.st_mode) or not stat.S_ISREG(
+        src_m_info.st_mode
+    ):
+        return None
+    manifest_reuse = _protection.reusable_entry(
+        receipt, fingerprint, _USAGE_EVIDENCE_ARTIFACT, src_m_info.st_size, src_m_info.st_mtime_ns,
+    )
+    if manifest_reuse is None or manifest_reuse["state"] != _protection.PUBLISHED:
+        return None
+    dst_m_tuple = _regular_file_tuple(dst_manifest_path)
+    if dst_m_tuple != (manifest_reuse["dest_size"], manifest_reuse["dest_mtime_ns"]):
+        return None
+
+    src_shards = _read_v2_manifest_shard_names(src_manifest_path)
+    dst_shards = _read_v2_manifest_shard_names(dst_manifest_path)
+    if src_shards is None or dst_shards is None or len(src_shards) != len(dst_shards):
+        return None
+
+    reused: dict[str, dict[str, Any]] = {_USAGE_EVIDENCE_ARTIFACT: manifest_reuse}
+    for src_name, dst_name in zip(src_shards, dst_shards, strict=True):
+        try:
+            src_s_info = _fs._lstat(src_session / src_name)
+        except OSError:
+            return None
+        if _fs.is_link_or_reparse(
+            src_session / src_name, src_s_info.st_mode
+        ) or not stat.S_ISREG(src_s_info.st_mode):
+            return None
+        shard_reuse = _protection.reusable_entry(
+            receipt, fingerprint, dst_name, src_s_info.st_size, src_s_info.st_mtime_ns,
+        )
+        if shard_reuse is None or shard_reuse["state"] != _protection.PUBLISHED:
+            return None
+        dst_s_tuple = _regular_file_tuple(dst_session / dst_name)
+        if dst_s_tuple != (shard_reuse["dest_size"], shard_reuse["dest_mtime_ns"]):
+            return None
+        reused[dst_name] = shard_reuse
+
+    # Reject if the receipt records any extra stale usage-evidence members.
+    receipt_ue_keys = {k for k in receipt.files if is_usage_evidence_member(k)}
+    if receipt_ue_keys != set(reused):
+        return None
+    return reused
 
 
 def _cleanup_stale_dest_shards(dst_session: Path, keep_names: set[str]) -> None:
@@ -577,6 +680,13 @@ def _publish_protected(
                     if is_v2_usage_evidence_manifest(src_session / _USAGE_EVIDENCE_ARTIFACT):
                         v2_evidence_sessions.add(sid)
                         receipt = receipts[sid]
+                        reused_bundle = _try_reuse_v2_evidence_bundle(
+                            src_session, dst_session, receipt, fingerprint,
+                        )
+                        if reused_bundle is not None:
+                            entries[sid].update(reused_bundle)
+                            current += len(reused_bundle)
+                            continue
                         try:
                             bundle = redact_sharded_evidence_bundle(src_session, sid)
                         except _protection.SourceChangedError:
@@ -640,23 +750,36 @@ def _publish_protected(
                             hold(manifest_rel, entry)
                             continue
                         if bundle is not None:
+                            prior_dst_manifest = _regular_file_tuple(
+                                dst_session / _USAGE_EVIDENCE_ARTIFACT
+                            )
+                            newly_written_shards: list[Path] = []
                             try:
                                 shard_results: list[
                                     tuple[RedactedEvidenceFile, tuple[int, int] | None, bool]
                                 ] = []
                                 for shard_item in bundle.shards:
+                                    dst_shard = dst_session / shard_item.published_name
                                     s_dest, s_replaced = _write_derived_bytes(
-                                        dst_session / shard_item.published_name,
+                                        dst_shard,
                                         shard_item,
                                         compare_existing=True,
                                     )
+                                    if s_replaced:
+                                        newly_written_shards.append(dst_shard)
                                     shard_results.append((shard_item, s_dest, s_replaced))
                                 m_dest, m_replaced = _write_derived_bytes(
                                     dst_session / bundle.manifest.published_name,
                                     bundle.manifest,
                                     compare_existing=True,
                                 )
-                            except OSError as exc:
+                            except (OSError, ProtectedArchiveError) as exc:
+                                if (
+                                    _regular_file_tuple(dst_session / _USAGE_EVIDENCE_ARTIFACT)
+                                    == prior_dst_manifest
+                                ):
+                                    for created_shard in newly_written_shards:
+                                        _fs._unlink_replace_target(created_shard)
                                 return PushResult(
                                     ok=False,
                                     detail=f"copy failed for {manifest_rel}: {exc}",

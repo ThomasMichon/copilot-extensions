@@ -435,6 +435,7 @@ def iter_sqlite_session_usage_pages(
                     if not page:
                         break
                     yield page
+                    reset_budget()
                     if len(page) < max_rows:
                         break
                     if page_index == effective_max_pages:

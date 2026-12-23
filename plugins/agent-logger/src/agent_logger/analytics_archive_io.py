@@ -196,14 +196,25 @@ def open_tar_member_bounded(
             source = tar.extractfile(info)
             if source is None:
                 raise ValueError(f"missing session archive member: {info.name!r}")
-            if capture_meta is not None and name in capture_meta:
+            should_capture = capture_meta is not None and (
+                name in capture_meta
+                or (
+                    "usage-evidence.json" in capture_meta
+                    and "/" not in name
+                    and usage_evidence_shard_number(name) is not None
+                )
+            )
+            if should_capture and capture_meta is not None:
                 mlimit = META_MEMBER_LIMITS.get(name, MAX_USAGE_EVIDENCE_BYTES)
                 if info.size > mlimit:
                     msg = (
                         f"session archive member {name!r} exceeds byte budget "
                         f"({info.size} > {mlimit})"
                     )
-                    if capture_errors is None or name != "usage-evidence.json":
+                    is_ue_member = name == "usage-evidence.json" or (
+                        "/" not in name and usage_evidence_shard_number(name) is not None
+                    )
+                    if capture_errors is None or not is_ue_member:
                         raise ValueError(msg)
                     capture_errors[name] = msg
                     with source:

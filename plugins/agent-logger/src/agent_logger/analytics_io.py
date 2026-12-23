@@ -7,7 +7,6 @@ import json
 import shutil
 import stat
 import tempfile
-from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -591,10 +590,18 @@ def open_analytics_session(
             if "usage-evidence.json" in ue_errors:
                 raise ValueError(ue_errors["usage-evidence.json"])
             if meta_done and "usage-evidence.json" in meta_captured:
-                return _parse_usage_evidence_for_ref(
-                    ref,
+                def _read_captured_shard(name: str, limit: int) -> bytes | None:
+                    if name in ue_errors:
+                        raise ValueError(ue_errors[name])
+                    data = meta_captured.get(name)
+                    if data is not None and len(data) > limit:
+                        raise ValueError(f"{name} exceeds byte budget (> {limit})")
+                    return data
+
+                return _parse_usage_evidence_bytes(
                     meta_captured["usage-evidence.json"],
-                    wrapper_prefix=prepared.wrapper_prefix,
+                    read_shard=_read_captured_shard,
+                    session_id=ref.id,
                 )
             return read_usage_evidence_fallback(ref, wrapper_prefix=prepared.wrapper_prefix)
 
@@ -856,14 +863,10 @@ def iter_events_lines(
                 meta_sink.update(capture_meta)
                 if meta_done_sink is not None:
                     meta_done_sink.append(True)
-            if (
-                capture_errs
-                and usage_evidence_error_sink is not None
-                and "usage-evidence.json" in capture_errs
-            ):
-                usage_evidence_error_sink["usage-evidence.json"] = capture_errs[
-                    "usage-evidence.json"
-                ]
+            if capture_errs and usage_evidence_error_sink is not None:
+                for err_name, err_msg in capture_errs.items():
+                    if is_usage_evidence_member(err_name):
+                        usage_evidence_error_sink[err_name] = err_msg
             return
 
     # Either canonical head is rotated OR canonical head is absent (possibly wrapped):

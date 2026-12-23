@@ -611,12 +611,12 @@ def test_targz_sharded_evidence_reads_do_not_re_decompress_per_shard(
 
     monkeypatch.setattr(tarfile, "open", counting_tar_open)
 
-    # 1. Analytics fast streaming path: 1 peek + 1 event stream + 1 batched shard scan (<= 3, never 6).
+    # 1. Analytics fast streaming path: 1 peek + 1 single stream pass capturing manifest & all shards (<= 2).
     stats = analytics.analyze_session(tar_ref, machine="synthetic")
     assert stats is not None
     assert stats["accounting_source"] == "usage-evidence"
     assert stats["usage"]["by_model"]["model-a"]["calls"] == 12
-    assert open_count <= 3, f"expected batched TAR read (<=3 opens), observed {open_count}"
+    assert open_count <= 2, f"expected single-pass TAR read (<=2 opens), observed {open_count}"
 
     # 2. Feature enrichment: exactly 1 TAR open for manifest + all 4 shards.
     open_count = 0
@@ -720,4 +720,141 @@ def test_redacted_sharded_evidence_stays_readable_across_sync_and_compaction(
     # Verify raw secret never entered the archive.
     for raw_member in analytics_io.read_usage_evidence_fallback(arc_ref):
         assert fake_secret not in json.dumps(raw_member)
+
+
+def test_paged_sqlite_reader_resets_deadline_on_generator_resumption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 5028043582: caller delay while suspended must not trigger post-yield timeout."""
+    db_path = tmp_path / "resume-deadline.db"
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE assistant_usage_events "
+            "(session_id TEXT, created_at TEXT, model TEXT, api_call_id TEXT)"
+        )
+        conn.executemany(
+            "INSERT INTO assistant_usage_events VALUES (?,?,?,?)",
+            [("s1", "2026-01-01T00:00:00Z", "m", f"c-{i}") for i in range(3)],
+        )
+
+    import time as time_mod
+
+    clock = 100.0
+    monkeypatch.setattr(time_mod, "monotonic", lambda: clock)
+    gen = iter_sqlite_session_usage_pages(db_path, "s1", max_rows=2, timeout=5.0, max_pages=10)
+    page1 = next(gen)
+    assert len(page1) == 2
+    clock += 100.0  # Simulate slow caller work while generator is suspended.
+    page2 = next(gen)
+    assert len(page2) == 1
+    clock += 100.0  # Simulate slow caller work after short final page before exhaustion.
+    assert list(gen) == []
+
+
+def test_redacted_push_preserves_prior_manifest_on_pre_rename_failure_and_reuses_unchanged_bundle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Findings 5028043476 & 5028043539: atomic manifest replace + receipt-backed bundle reuse."""
+    from agent_logger.sync import protection
+    from agent_logger.sync.targets import filesystem as fs_mod
+    from agent_logger.sync.targets import protected_publication
+
+    monkeypatch.setattr(usage_ledger, "MAX_RECORDS", 2)
+    monkeypatch.setattr(usage_ledger, "MAX_SESSION_RECORDS", 2 * usage_ledger.MAX_SHARDS)
+
+    data = _cfg(tmp_path, essential=True).as_dict()
+    data["sync"]["redact_secrets"] = True
+    data["sync"]["usage_capture"] = False
+    cfg = Config(data, tmp_path / "home")
+    sid = "reuse-atomic"
+    session = _create_session(cfg.sync_source, sid, include_transcript_usage=False)
+    (session / "workspace.yaml").write_text(f"id: {sid}\n", encoding="utf-8")
+
+    fake_secret = "ghp_" + "AbCdEf0123456789" * 2 + "XyZw"
+    coverage = {"session-store": "captured", "transcript": "captured"}
+
+    def _make_records(n: int) -> list[dict[str, Any]]:
+        return [
+            {
+                "source": "session-store",
+                "session_id": sid,
+                "values": {
+                    "created_at": f"2026-01-01T00:00:{i:02d}Z",
+                    "model": "model-a",
+                    "api_call_id": fake_secret if i == 0 else f"call-{i}",
+                    "input_tokens": 10,
+                    "output_tokens": 2,
+                },
+            }
+            for i in range(n)
+        ]
+
+    assert merge_session_evidence_pages(session, sid, [_make_records(4)], coverage=coverage)
+    assert engine.run_sync(cfg) == 0
+
+    published = tmp_path / "dest" / "synthetic" / "session-state" / sid
+    prior_manifest_bytes = (published / ARTIFACT).read_bytes()
+    prior_manifest = json.loads(prior_manifest_bytes)
+    prior_shards = {
+        e["name"]: (published / e["name"]).read_bytes() for e in prior_manifest["shards"]
+    }
+
+    # 1. Transcript-only change reuses unchanged v2 evidence bundle without re-redacting shards.
+    with (session / "events.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {"id": "ev-2", "type": "assistant.message", "timestamp": "2026-01-01T00:01:00Z"}
+            )
+            + "\n"
+        )
+    from agent_logger.sync import usage_evidence_protection
+
+    bundle_calls = 0
+    orig_bundle = usage_evidence_protection.redact_sharded_evidence_bundle
+
+    def spy_bundle(*args: Any, **kwargs: Any) -> Any:
+        nonlocal bundle_calls
+        bundle_calls += 1
+        return orig_bundle(*args, **kwargs)
+
+    evidence_transforms: list[str] = []
+    orig_transform = protection.transform_file
+
+    def spy_transform(member: str, *args: Any, **kwargs: Any) -> Any:
+        if is_usage_evidence_member(member):
+            evidence_transforms.append(member)
+        return orig_transform(member, *args, **kwargs)
+
+    monkeypatch.setattr(protected_publication, "redact_sharded_evidence_bundle", spy_bundle)
+    monkeypatch.setattr(protection, "transform_file", spy_transform)
+    assert engine.run_sync(cfg) == 0
+    assert bundle_calls == 0
+    assert evidence_transforms == []
+    assert (published / ARTIFACT).read_bytes() == prior_manifest_bytes
+
+    # 2. Pre-rename replacement failure on updated evidence leaves prior manifest + shards intact.
+    monkeypatch.undo()
+    monkeypatch.setattr(usage_ledger, "MAX_RECORDS", 2)
+    monkeypatch.setattr(usage_ledger, "MAX_SESSION_RECORDS", 2 * usage_ledger.MAX_SHARDS)
+    assert merge_session_evidence_pages(session, sid, [_make_records(6)], coverage=coverage)
+
+    real_durable_replace = fs_mod._durable_replace
+
+    def fail_manifest_replace(src: Path, dst: Path) -> None:
+        if dst.name == ARTIFACT:
+            raise OSError("simulated pre-rename manifest replacement failure")
+        real_durable_replace(src, dst)
+
+    monkeypatch.setattr(fs_mod, "_durable_replace", fail_manifest_replace)
+    assert engine.run_sync(cfg) != 0
+
+    # Prior published manifest and all its shards remain intact and readable.
+    assert (published / ARTIFACT).read_bytes() == prior_manifest_bytes
+    for name, raw in prior_shards.items():
+        assert (published / name).read_bytes() == raw
+    pub_ref = SessionRef(id=sid, kind="live", path=published, store=published.parent)
+    pub_stats = analytics.analyze_session(pub_ref, machine="synthetic")
+    assert pub_stats is not None
+    assert pub_stats["usage"]["by_model"]["model-a"]["calls"] == 4
+
 
