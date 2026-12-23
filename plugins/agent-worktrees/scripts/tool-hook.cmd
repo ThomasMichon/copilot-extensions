@@ -11,7 +11,7 @@ if "%PY%"=="?" for %%P in (py.exe) do if not "%%~$PATH:P"=="" set "PY=%%~$PATH:P
 if not "%PY:\WindowsApps\=%"=="%PY%" set "PY=?"
 if /i "%PY:~-6%"=="py.exe" set "PYARGS=-3"
 if "%PY%"=="?" call :try_venv "%USERPROFILE%\.copilot-extensions\apps\agent-worktrees"
-if "%PY%"=="?" call :try_venv "%USERPROFILE%\.agent-worktrees"
+if "%PY%"=="?" call :try_venv "%USERPROFILE%\.agent-worktrees" & rem footprint-path: allow legacy-install-venv-fallback
 set "PYTHONDONTWRITEBYTECODE=1"
 set "PYTHONUTF8=1"
 rem Leave the payload directory so plugin updates never find it held open.
