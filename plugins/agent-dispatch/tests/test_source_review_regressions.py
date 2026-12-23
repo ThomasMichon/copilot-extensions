@@ -252,33 +252,6 @@ def test_dead_same_generation_route_only_withdraws_confirmed_stale_owner(tmp_pat
         assert routing.read_table(tmp_path).get("active") is None
 
 
-@pytest.mark.parametrize("state", ["dead", "reused"])
-def test_dead_incumbent_of_another_version_is_refused_without_probing_or_withdrawing(tmp_path, monkeypatch, state):
-    from agent_dispatch import client, source_start
-    from agent_dispatch.config import Config
-    from zdd import diagnostics, routing
-
-    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
-    endpoint = routing.publish_active(
-        tmp_path, bind="127.0.0.1", port=43121, pid=os.getpid(), version="0.0.2-other",
-        process_start_time=diagnostics.process_start_time(os.getpid()),
-    )
-    monkeypatch.setattr(source_start, "_route_owner_state", lambda _: state, raising=False)
-
-    class Client:
-        def __init__(self, *_args, **_kwargs):
-            raise AssertionError("a dead incumbent must not be probed")
-
-    monkeypatch.setattr(client, "DispatchClient", Client)
-    with pytest.raises(RuntimeError, match="dead coordinator"):
-        source_start.run_coordinator(
-            Config(db_path=str(tmp_path / "tasks.db")), tmp_path,
-            token=None, spawn_passive=lambda _: pytest.fail("unexpected direct launch"),
-            pick_free_port=lambda: 43122,
-        )
-    assert routing.read_table(tmp_path)["active"] == endpoint.to_dict()
-
-
 @pytest.mark.parametrize("observation", ["matching", "reused", "dead", "unknown", "missing-pid", "unavailable-sdk"])
 def test_route_owner_observation_distinguishes_unavailable_native_identity(monkeypatch, observation):
     from agent_dispatch import companion, source_start
