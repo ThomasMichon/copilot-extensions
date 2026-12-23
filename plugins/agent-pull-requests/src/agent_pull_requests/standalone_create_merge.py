@@ -501,7 +501,9 @@ def run_create(
                 f"--claimant-dir {explicit_claimant_dir!r} does not trace to a tracked local worktree"
             )
 
-        repo, _, config = resolve_target(args, verb="create", require_number=False)
+        repo, _, config = resolve_target(
+            args, verb="create", require_number=False, state_root=root,
+        )
         driver = get_protocol_driver(config.protocol)
         if config.has_roles:
             raise ValueError(
@@ -791,7 +793,9 @@ def run_merge(
                 raise ValueError("--all cannot be combined with --number")
             if raw_key:
                 raise ValueError("--key is not supported with merge --all")
-            repo, _, config = resolve_target(args, verb="merge", require_number=False)
+            repo, _, config = resolve_target(
+                args, verb="merge", require_number=False, state_root=root,
+            )
             driver = get_protocol_driver(config.protocol)
             sweep_limit = 100
             open_prs = driver.list_pulls(repo, state="open", limit=sweep_limit, config=config)
@@ -847,7 +851,7 @@ def run_merge(
             print(json.dumps(out, indent=2, sort_keys=True))
             return 0
 
-        repo, number, config = resolve_pr_target(args, verb="merge")
+        repo, number, config = resolve_pr_target(args, verb="merge", state_root=root)
         driver = get_protocol_driver(config.protocol)
         method = str(getattr(args, "method", "squash") or "squash")
         explicit_now = bool(getattr(args, "now", False))

@@ -98,6 +98,7 @@ class AzureDevOpsProtocolDriver:
         return {
             "Authorization": auth,
             "Accept": "application/json",
+            "X-TFS-FedAuthRedirect": "Suppress",
         }
 
     def _token(self, config: ResolvedRepoConfig, token: ResolvedToken | None) -> ResolvedToken:
@@ -116,9 +117,17 @@ class AzureDevOpsProtocolDriver:
         token: ResolvedToken,
         json_body: Any | None = None,
     ) -> tuple[int, Any]:
-        status, payload, _ = http_json_request(
+        status, payload, resp_headers = http_json_request(
             method, url, headers=self._headers(token), json_body=json_body,
         )
+        content_type = str(resp_headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        if status == 203 or (200 <= status < 300 and content_type == "text/html"):
+            raise ProtocolError(
+                f"Azure DevOps returned a sign-in page instead of JSON (HTTP {status}); "
+                "credentials were not accepted — re-authenticate or refresh token",
+                transient=False,
+                http_status=status,
+            )
         return status, payload
 
     def _verify_repo_target(self, data: dict[str, Any], repo: str) -> None:

@@ -529,42 +529,76 @@ def read_cached_snapshot(
 def refine_config_from_master(
     args: Any, repo: str, config: ResolvedRepoConfig, *, state_root: Path,
 ) -> tuple[ResolvedRepoConfig, Any]:
-    """Adopt an unbound target's authoritative provider/endpoint from a covering federated master."""
-    from .master_cli import resolve_client_for_args
-    from .repo_config import normalize_protocol
+    """Adopt or verify an unbound/inferred target's provider/endpoint from a covering federated master."""
+    from contextlib import suppress
 
-    client = resolve_client_for_args(args, state_root=state_root)
+    from .master_cli import resolve_client_for_args
+    from .master_federation import MasterUnavailableError
+    from .repo_config import normalize_protocol
+    from .repository_contract import endpoint_matches
+
+    try:
+        client = resolve_client_for_args(args, state_root=state_root)
+    except (MasterUnavailableError, ValueError, OSError):
+        return config, None
     if client is None:
         return config, None
     scoped = client.for_repo(repo) if hasattr(client, "for_repo") else client
-    if config.binding_concrete or getattr(args, "protocol", None) or getattr(args, "api_base", None):
+    explicit_proto = normalize_protocol(getattr(args, "protocol", None))
+    explicit_api_raw = str(getattr(args, "api_base", None) or "").strip()
+    try:
+        explicit_api = _normalize_api_base(explicit_api_raw) if explicit_api_raw else ""
+    except ValueError:
+        explicit_api = ""
+
+    # Already concretely bound from local config (not merely inferred): nothing to refine.
+    if config.binding_concrete and config.source != "inferred":
         return config, scoped
-    target = scoped.resolve_target(repo)
+
+    try:
+        target = scoped.resolve_target(repo)
+    except (MasterUnavailableError, ValueError, OSError):
+        return config, scoped
     if target is None:
         return config, scoped
-    from contextlib import suppress
-
-    from .master_federation import MasterUnavailableError
 
     # Prime discovery metadata before caching per-target capabilities so subsequent
     # supports_dynamic_subscriptions() checks do not clear scoped._bindings.
     with suppress(MasterUnavailableError, ValueError, OSError):
         scoped.supports_dynamic_subscriptions()
-    binding = scoped._binding(target)
+    try:
+        binding = scoped._binding(target)
+    except (MasterUnavailableError, ValueError, OSError):
+        return config, scoped
+
     proto = normalize_protocol(binding.provider)
     if proto is None:
         return config, scoped
     norm_ep = _normalize_api_base(binding.endpoint)
     if proto == "github" and norm_ep in {"https://github.com", "https://api.github.com"}:
         norm_ep = ""
-    changed = proto != config.protocol or norm_ep != _normalize_api_base(config.api_base)
+
+    # If the caller supplied explicit --protocol / --api-base on an inferred repo,
+    # promote source="master" only when the covering master binding matches those selectors.
+    if explicit_proto is not None and explicit_proto != proto:
+        return config, scoped
+    if explicit_api:
+        if proto == "github" and not norm_ep:
+            if explicit_api not in {"https://github.com", "https://api.github.com"}:
+                return config, scoped
+        elif not norm_ep or (explicit_api != norm_ep and not endpoint_matches(proto, norm_ep, explicit_api)):
+            return config, scoped
+
+    effective_api = explicit_api or norm_ep
+    changed = proto != config.protocol or effective_api != _normalize_api_base(config.api_base)
     return replace(
         config,
         protocol=proto,
-        api_base=norm_ep,
+        api_base=effective_api,
+        source="master",
         binding_concrete=True,
-        token_command="" if changed else config.token_command,
-        token_env="" if changed else config.token_env,
+        token_command="" if (changed or config.source == "inferred") else config.token_command,
+        token_env="" if (changed or config.source == "inferred") else config.token_env,
     ), scoped
 
 
