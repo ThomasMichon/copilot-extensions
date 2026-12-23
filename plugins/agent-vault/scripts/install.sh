@@ -76,6 +76,54 @@ esac
 # shellcheck source=/dev/null
 . "$SCRIPT_DIR/../../../libs/installer-engine/installer-engine.sh"
 
+_prepare_vault_directory() (
+    local path="$1" private="${2:-0}" component expected attributes owner mode
+    local -a components
+    if [[ "$UID" != "$EUID" || "$path" != /* || "$path" == *$'\n'* || "$path/" == */../* ]]; then
+        _fail "Vault directory requires the serving user and an unredirected path: $path"
+        return 1
+    fi
+    cd -P / || return 1
+    IFS=/ read -r -a components <<< "$path"
+    owner=0 mode=0
+    for component in "${components[@]}"; do
+        [[ -n "$component" && "$component" != . ]] || continue
+        expected="${PWD%/}/$component"
+        if [[ ! -e "./$component" && ! -L "./$component" ]]; then
+            mkdir -m 700 -- "./$component" || [[ -d "./$component" ]] || return 1
+        fi
+        if [[ -L "./$component" ]] || ! cd -P -- "./$component" || [[ "$PWD" != "$expected" ]]; then
+            _fail "Vault directory requires an unredirected path: $expected"
+            return 1
+        fi
+        attributes="$(stat -c '%u %a' . 2>/dev/null || stat -f '%u %Lp' .)" || {
+            _fail "Cannot verify Vault directory ownership and permissions: $expected"; return 1;
+        }
+        read -r owner mode <<< "$attributes"
+        if [[ ( "$owner" != 0 && "$owner" != "$EUID" ) || -z "$mode" || "$mode" == *[!0-7]* ]]; then
+            _fail "Vault directory path has an untrusted owner or mode: $expected"
+            return 1
+        fi
+        # A trusted sticky ancestor protects its trusted child entries (e.g. /tmp).
+        if (( (8#$mode & 8#022) != 0 && (8#$mode & 8#1000) == 0 )); then
+            _fail "Vault directory path is group- or world-writable; inspect and recover it explicitly: $expected"
+            return 1
+        fi
+    done
+    if [[ "$PWD" == / || "$owner" != "$EUID" ]] ||
+       (( (8#$mode & 8#022) != 0 || (private == 1 && (8#$mode & 8#077) != 0) )); then
+        _fail "Vault directory requires safe serving-user ownership and permissions; inspect and recover it explicitly: $path"
+        return 1
+    fi
+)
+
+if [[ "$PLUGIN_DIR" == */.copilot/installed-plugins/* ]]; then
+    stage_payload_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$PLUGIN_DIR/plugin.json" | head -1)"
+    [[ "$stage_payload_name" == agent-vault ]] || { _fail 'Vault staging requires the agent-vault plugin identity'; exit 1; }
+    _prepare_vault_directory "$HOME/.agent-vault" || exit 1
+    _prepare_vault_directory "$HOME/.agent-vault/.install-stage" 1 || exit 1
+fi
+
 # === install-contract:v4 self-stage -- keep byte-identical across plugins ===
 # dotfiles #935: a plugin installer reads its own payload (src/, libs/,
 # pyproject.toml) to build the venv, so while it runs -- especially if it wedges
@@ -937,9 +985,7 @@ _install_service() {
         _fail "systemd is unavailable; service-enabled setup requires its native manager (--no-service remains client only)"
         return 1
     fi
-    # The rendezvous directory is also subject to the Unix serving-owner check.
-    _prepare_vault_directory "$RUN_DIR" || return 1
-    mkdir -p "$UNIT_DIR" "$INSTALL_DIR/logs" "$INSTALL_DIR/bin" || {
+    mkdir -p "$UNIT_DIR" "$RUN_DIR" "$INSTALL_DIR/logs" "$INSTALL_DIR/bin" || {
         _fail "Vault service directories cannot be prepared: $UNIT_DIR"; return 1;
     }
     _publish_service_assets || {
@@ -1082,6 +1128,16 @@ EOF
     fi
 }
 
+_prepare_service_installation() {
+    case "$ACTION" in install|update) ;; *) return 0 ;; esac
+    [[ "$NO_SERVICE" -ne 1 ]] || return 0
+    if ! command -v systemctl >/dev/null 2>&1; then
+        _fail "systemd is unavailable; service-enabled setup requires its native manager (--no-service remains client only)"
+        return 1
+    fi
+    _prepare_vault_directory "$RUN_DIR"
+}
+
 do_install() {
     _step 'agent-vault install'
     _ensure_runtime || return 1
@@ -1103,6 +1159,7 @@ do_start() {
         _fail "No service unit installed -- run: $0 install"
         exit 1
     fi
+    _prepare_vault_directory "$RUN_DIR" || return 1
     local python
     python="$(_active_vault_python)" || { _fail 'Vault selected runtime is unavailable'; return 1; }
     local readiness=0
@@ -1245,54 +1302,6 @@ _remove_vault_helper_files() {
 __install_lock_link=""
 __install_lock_fd=""
 
-_prepare_vault_directory() {
-    (
-        local path="$1" ancestor mode foreign
-        if [[ "$UID" != "$EUID" || "$path/" == */../* ]]; then
-            _fail "Vault directory requires the serving user and an unredirected path: $path"
-            return 1
-        fi
-
-        ancestor="$path"
-        while [[ ! -e "$ancestor" && ! -L "$ancestor" ]]; do
-            ancestor="$(dirname -- "$ancestor")" || return 1
-        done
-        if ! (cd -L -- "$ancestor" && [[ "$(pwd -L)" == "$(pwd -P)" ]]); then
-            _fail "Vault directory requires an unredirected path: $path"
-            return 1
-        fi
-        if ! mkdir -p -m 700 -- "$path" ||
-           ! cd -L -- "$path" ||
-           [[ ! -O . || "$(pwd -L)" != "$(pwd -P)" || "$(pwd -P)" == / ]]; then
-            _fail "Vault directory must be unredirected and owned by the serving user: $path"
-            return 1
-        fi
-        mode="$(stat -c '%a' . 2>/dev/null || stat -f '%Lp' .)" || {
-            _fail "Cannot verify Vault directory permissions: $path"; return 1;
-        }
-        case "$mode" in
-            ''|*[!0-7]*) _fail "Cannot verify Vault directory permissions: $path"; return 1 ;;
-        esac
-        (( (8#$mode & 8#022) == 0 )) && return 0
-
-        # Inspect without following links and chmod the directory pinned as cwd.
-        if ! foreign="$(find -P . ! -uid "$EUID" -prune -print)" || [[ -n "$foreign" ]]; then
-            _fail "Will not restrict Vault directory with foreign or unverified contents: $path"
-            return 1
-        fi
-        if [[ ! "$path" -ef . || -L "$path" ]] || ! chmod go-rwx .; then
-            _fail "Could not safely restrict Vault directory: $path"
-            return 1
-        fi
-        _warn "Restricted Vault directory access to its owner: $path"
-        if [[ ! "$path" -ef . || -L "$path" ]] ||
-           ! foreign="$(find -P . ! -uid "$EUID" -prune -print)" || [[ -n "$foreign" ]]; then
-            _fail "Vault directory changed during permission repair; refusing to continue: $path"
-            return 1
-        fi
-    )
-}
-
 _install_lock_timeout() {
     local __t="${COPILOT_PLUGIN_INSTALL_LOCK_TIMEOUT_SEC:-}"
     case "$__t" in
@@ -1390,7 +1399,7 @@ _exit_install_lock() {
 
 _enter_install_lock() {
     local __timeout="${1:-$(_install_lock_timeout)}"
-    _prepare_vault_directory "$INSTALL_DIR" || return 1
+    mkdir -p -m 700 -- "$INSTALL_DIR" || return 1
     if command -v flock >/dev/null 2>&1 && [[ "${COPILOT_EXT_NO_FLOCK:-}" != "1" ]]; then
         local __lock="$INSTALL_DIR/.install.lock"
         if [[ -L "$__lock" || ( -e "$__lock" && ! -f "$__lock" ) ]]; then
@@ -1466,6 +1475,7 @@ esac
 case "$ACTION:${DRY_RUN:-0}" in
     uninstall:1) ;;
     install:*|update:*|stamp:*|provision:*|start:*|uninstall:*)
+        _prepare_vault_directory "$INSTALL_DIR" || exit 1
         if ! _enter_install_lock; then
             _fail "Could not acquire the install transaction lock ($INSTALL_DIR/.install.lock) within $(_install_lock_timeout)s; refusing to proceed unlocked"
             exit 1
@@ -1473,6 +1483,7 @@ case "$ACTION:${DRY_RUN:-0}" in
         trap '_exit_install_lock' EXIT
         trap '_exit_install_lock; exit 130' INT
         trap '_exit_install_lock; exit 143' TERM
+        _prepare_service_installation || exit 1
         ;;
 esac
 

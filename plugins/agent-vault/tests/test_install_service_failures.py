@@ -21,13 +21,16 @@ def _functions() -> str:
     text = INSTALLER.read_text(encoding="utf-8")
     bodies = []
     for name in (
-        "_vault_selected_generation", "_publish_service_assets", "_prepare_vault_directory", "_install_service",
-        "_write_askpass", "do_install", "do_update",
+        "_vault_selected_generation", "_publish_service_assets", "_install_service",
+        "_prepare_service_installation", "_write_askpass", "do_install", "do_update",
         "do_start",
     ):
         match = re.search(rf"^{name}\(\) \{{.*?^\}}", text, re.M | re.S)
         assert match, name
         bodies.append(match.group())
+    directory = re.search(r"^_prepare_vault_directory\(\) \(.*?^\)", text, re.M | re.S)
+    assert directory
+    bodies.append(directory.group())
     return "\n".join(bodies)
 
 
@@ -38,7 +41,12 @@ def _invoke(
     if not bash:
         pytest.skip("native Bash unavailable")
     root = tmp_path / "runtime"
-    root.mkdir()
+    root.mkdir(mode=0o700)
+    if scenario in ("unsafe-rendezvous", "no-service"):
+        run = root / "run"
+        run.mkdir()
+        run.chmod(0o775)
+        (root / "current-version").write_text("incumbent\n", encoding="utf-8")
     blocker = tmp_path / "blocker"
     blocker.write_text("not a directory", encoding="utf-8")
     units = blocker / "units" if scenario == "mkdir" else tmp_path / "units"
@@ -135,6 +143,7 @@ INSTALL_DIR={shlex.quote(str(root))}
 SCRIPT_DIR={shlex.quote(str(INSTALLER.parent))}
 UNIT_DIR={shlex.quote(str(units))}
 RUN_DIR="$INSTALL_DIR/run"
+ACTION={shlex.quote(action.removeprefix('do_'))}
 SYSTEMD_UNIT=agent-vault-fixture.service
 SOCKET_PATH="$RUN_DIR/fixture.sock"
 PIPE_PATH=fixture-pipe
@@ -155,7 +164,8 @@ active_checks=0
 manager_failed=0
 _active_vault_python() {{ printf '%s\\n' "$LINK_PYTHON"; }}
 _ensure_runtime() {{
-    if [[ "$SCENARIO" == askpass-* ]]; then _write_askpass; else printf '%s\\n' 'runtime-ready'; fi
+    if [[ "$SCENARIO" == askpass-* ]]; then _write_askpass || return 1; else printf '%s\\n' 'runtime-ready'; fi
+    if [[ "$SCENARIO" == unsafe-rendezvous ]]; then printf '%s\\n' incoming > "$INSTALL_DIR/current-version"; fi
 }}
 _downgrade_guard() {{ :; }}
 _fail() {{ printf 'FAIL: %s\\n' "$1" >&2; }}
@@ -188,9 +198,9 @@ if [[ "$SCENARIO" == handoff-isolation ]]; then
     _vault_selected_generation() {{ [[ "$*" == "$LINK_PYTHON ready" ]]; }}
 fi
 if [[ "$SCENARIO" == retry-* ]]; then
-    if {action}; then printf '%s\\n' 'initial failure was ignored' >&2; exit 31; fi
+    if _prepare_service_installation && {action}; then printf '%s\\n' 'initial failure was ignored' >&2; exit 31; fi
 fi
-if {action}; then exit 0; else exit 19; fi
+if _prepare_service_installation && {action}; then exit 0; else exit 19; fi
 """
     env = os.environ.copy()
     env["HOME"] = str(tmp_path / "home")
@@ -209,6 +219,17 @@ if {action}; then exit 0; else exit 19; fi
     )
     commands = calls.read_text().splitlines() if calls.exists() else []
     return result, target, commands
+
+
+@pytest.mark.parametrize("action", ["do_install", "do_update", "do_start"])
+def test_unsafe_rendezvous_preserves_incumbent(tmp_path: Path, action: str) -> None:
+    result, target, commands = _invoke(tmp_path, action, "unsafe-rendezvous")
+    assert result.returncode == 19, result.stdout + result.stderr
+    assert "inspect and recover it explicitly" in result.stderr
+    assert not commands
+    assert target.read_bytes() == b"previous healthy unit"
+    assert (tmp_path / "runtime/current-version").read_text() == "incumbent\n"
+    assert stat.S_IMODE((tmp_path / "runtime/run").stat().st_mode) == 0o775
 
 
 @pytest.mark.parametrize("action", ["do_install", "do_update"])
@@ -245,6 +266,7 @@ def test_conditional_service_publication_reports_actual_generation_readiness(
         assert not (tmp_path / "runtime/bin").exists()
         if scenario == "no-service":
             assert "SKIP:" in result.stdout
+            assert stat.S_IMODE((tmp_path / "runtime/run").stat().st_mode) == 0o775
         else:
             assert "systemd is unavailable" in result.stderr
         assert target.read_bytes() == b"previous healthy unit"

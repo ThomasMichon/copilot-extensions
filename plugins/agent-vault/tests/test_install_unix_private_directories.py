@@ -1,6 +1,7 @@
 """Verify private Vault directories using the Unix installer's real stamp path."""
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import stat
@@ -10,18 +11,36 @@ from pathlib import Path
 import pytest
 
 INSTALLER = Path(__file__).resolve().parents[1] / "scripts" / "install.sh"
+ENGINE = INSTALLER.parents[3] / "libs" / "installer-engine" / "installer-engine.sh"
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="native POSIX installer")
 
 
 @pytest.fixture
 def stamp_home(tmp_path: Path) -> Path:
     home = tmp_path.resolve() / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     (home / "activation.json").write_text('{"enabled":true}', encoding="utf-8")
     return home
 
 
-def _stamp(home: Path, *args: str, foreign: bool = False) -> subprocess.CompletedProcess[str]:
+@pytest.fixture
+def packaged_installer(stamp_home: Path) -> Path:
+    payload = stamp_home / ".copilot" / "installed-plugins" / "test" / "agent-vault"
+    scripts = payload / "scripts"
+    scripts.mkdir(parents=True)
+    shutil.copyfile(INSTALLER.parent.parent / "plugin.json", payload / "plugin.json")
+    shutil.copyfile(ENGINE, scripts / ENGINE.name)
+    original = INSTALLER.read_text(encoding="utf-8")
+    source = '. "$SCRIPT_DIR/../../../libs/installer-engine/installer-engine.sh"'
+    assert source in original
+    entry = scripts / "install.sh"
+    entry.write_text(original.replace(source, '. "$SCRIPT_DIR/installer-engine.sh"'), encoding="utf-8")
+    return entry
+
+
+def _invoke(
+    home: Path, *args: str, packaged: Path | None = None,
+) -> subprocess.CompletedProcess[str]:
     bash = shutil.which("bash")
     if bash is None:
         pytest.skip("POSIX Bash unavailable")
@@ -34,12 +53,13 @@ def _stamp(home: Path, *args: str, foreign: bool = False) -> subprocess.Complete
     }
     if "UV_PYTHON_INSTALL_DIR" in os.environ:
         env["UV_PYTHON_INSTALL_DIR"] = os.environ["UV_PYTHON_INSTALL_DIR"]
-    script = 'umask 002; exec "$@"'
-    if foreign:
-        # Report a foreign entry from the ownership scan without requiring chown.
-        script = 'find() { printf "./foreign\\n"; }; export -f find; ' + script
+    command = [str(INSTALLER), "stamp", *args]
+    if packaged is not None:
+        env["COPILOT_PLUGIN_INSTALL_SMOKE"] = "1"
+        env["COPILOT_PLUGIN_INSTALL_SMOKE_SLEEP"] = "0"
+        command = [str(packaged), "status", *args]
     return subprocess.run(
-        [bash, "-c", script, "_", bash, str(INSTALLER), "stamp", *args],
+        [bash, "-c", 'umask 002; exec "$@"', "_", bash, *command],
         capture_output=True, text=True, timeout=120, env=env, cwd=home.parent,
     )
 
@@ -48,9 +68,11 @@ def _stamp(home: Path, *args: str, foreign: bool = False) -> subprocess.Complete
 def test_stamp_creates_private_root_under_group_umask(stamp_home: Path, custom: bool) -> None:
     root = stamp_home.parent / "nested" / "vault" if custom else stamp_home / ".agent-vault"
     args = ("--install-dir", "nested/vault") if custom else ()
-    result = _stamp(stamp_home, *args)
+    result = _invoke(stamp_home, *args)
     assert result.returncode == 0, result.stdout + result.stderr
     assert stat.S_IMODE(root.stat().st_mode) == 0o700
+    if custom:
+        assert stat.S_IMODE(root.parent.stat().st_mode) == 0o700
     assert (root / "payload-dir").is_file()
     assert stat.S_IMODE((stamp_home / ".local" / "bin").stat().st_mode) == 0o775
 
@@ -64,22 +86,27 @@ def test_stamp_preserves_owned_state(stamp_home: Path, existing_mode: int) -> No
     state.write_text("keep", encoding="utf-8")
     mode = stat.S_IMODE(state.stat().st_mode)
 
-    result = _stamp(stamp_home)
-    assert result.returncode == 0, result.stdout + result.stderr
-    must_restrict = existing_mode == 0o775
-    assert ("Restricted Vault directory" in result.stdout + result.stderr) is must_restrict
-    assert stat.S_IMODE(root.stat().st_mode) == (0o700 if must_restrict else existing_mode)
+    result = _invoke(stamp_home)
+    refused = existing_mode == 0o775
+    assert (result.returncode != 0) is refused, result.stdout + result.stderr
+    assert ("inspect and recover it explicitly" in result.stderr) is refused
+    assert stat.S_IMODE(root.stat().st_mode) == existing_mode
     assert stat.S_IMODE(state.stat().st_mode) == mode
     assert state.read_text(encoding="utf-8") == "keep"
+    if refused:
+        assert list(root.iterdir()) == [state]
 
 
-def test_stamp_refuses_redirected_root_before_opening_lock(stamp_home: Path) -> None:
+@pytest.mark.parametrize("packaged", [False, True])
+def test_refuses_redirected_root_before_writing(
+    stamp_home: Path, packaged_installer: Path, packaged: bool,
+) -> None:
     outside = stamp_home.parent / "outside"
     outside.mkdir()
     outside.chmod(0o775)
     (stamp_home / ".agent-vault").symlink_to(outside, target_is_directory=True)
 
-    result = _stamp(stamp_home)
+    result = _invoke(stamp_home, packaged=packaged_installer if packaged else None)
     assert result.returncode != 0
     assert "unredirected" in result.stdout + result.stderr
     assert stat.S_IMODE(outside.stat().st_mode) == 0o775
@@ -87,14 +114,28 @@ def test_stamp_refuses_redirected_root_before_opening_lock(stamp_home: Path) -> 
     assert not (stamp_home / ".local").exists()
 
 
-def test_stamp_refuses_foreign_contents_without_changing_permissions(stamp_home: Path) -> None:
-    root = stamp_home / ".agent-vault"
-    root.mkdir()
-    root.chmod(0o775)
-
-    result = _stamp(stamp_home, foreign=True)
+def test_stamp_refuses_writable_custom_parent(stamp_home: Path) -> None:
+    parent = stamp_home.parent / "nested"
+    parent.mkdir()
+    parent.chmod(0o775)
+    result = _invoke(stamp_home, "--install-dir", "nested/vault")
     assert result.returncode != 0
-    assert "foreign or unverified contents" in result.stdout + result.stderr
-    assert stat.S_IMODE(root.stat().st_mode) == 0o775
-    assert not list(root.iterdir())
+    assert "inspect and recover it explicitly" in result.stderr
+    assert stat.S_IMODE(parent.stat().st_mode) == 0o775
+    assert not list(parent.iterdir())
     assert not (stamp_home / ".local").exists()
+
+
+def test_packaged_installer_stages_inside_private_vault_root(
+    stamp_home: Path, packaged_installer: Path,
+) -> None:
+    root = stamp_home / ".agent-vault"
+    result = _invoke(stamp_home, packaged=packaged_installer)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert stat.S_IMODE(root.stat().st_mode) == 0o700
+    stage = root / ".install-stage"
+    assert stat.S_IMODE(stage.stat().st_mode) == 0o700
+    smoke = json.loads((root / "smoke.json").read_text(encoding="utf-8"))
+    assert smoke["staged"] is True
+    assert smoke["staged_from"] == str(packaged_installer.parent.parent)
+    assert Path(smoke["ran_from"]).is_relative_to(stage)
