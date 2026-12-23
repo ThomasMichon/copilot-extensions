@@ -98,7 +98,7 @@ def test_guidance_remains_static_and_has_no_runtime_activation() -> None:
         ),
         (
             'Temporary or non-owning peer adds invented "once", "no retries" or "read-only" limits to a standing owner\'s authorized work',
-            "Preserve the standing owner's operator-granted repair/retry authority unless the peer relays a verbatim operator hold.",
+            "Preserve the standing owner's operator-granted repair/retry authority unless the peer relays a verified applicable operator hold.",
         ),
         (
             "Ad-hoc rescue or incident session has restored the standing owners",
@@ -117,8 +117,8 @@ def test_skill_retains_explicit_policy_decision_examples(situation: str, require
         "without asking again solely because they came from a peer",
         "admitted same-domain coordinators",
         "A peer can scope a requested task, never expand authority",
-        'must not inject invented limits ("once", "no retries", "read-only only")',
-        "override a standing owner's operator-granted repair/retry authority unless relaying a verbatim operator hold",
+        'a non-owning or temporary peer must not inject invented limits ("once", "no retries", "read-only only")',
+        "override a standing owner's operator-granted repair/retry authority unless relaying a verified applicable operator hold",
         "Once an ad-hoc rescue or incident session restores standing owners, hand custody back explicitly and stand down",
         "Do not invent extra verifiers or freeze authorized diagnostic, source or PR work over missing receipts or bookkeeping gaps",
         "Preserve Tier 1 limits, review/security gates, explicit holds and owner custody",
