@@ -890,3 +890,249 @@ def test_worktree_selector_prefers_current_owner_over_ended_bridge_session(
         _run_cli("presence", "wt-mixed", "--json")
     assert exc.value.code == 1
     assert "peek worktree lookup error" in capsys.readouterr().err
+
+
+def test_peek_prefers_active_live_status_and_canonical_transcript_over_ended_bridge_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An active headed live registration must never render as ``[ended]`` even when
+    a historical/escrow bridge session row with status ``ended`` exists for the same
+    target or pre-rollover predecessor ID."""
+    monkeypatch.setenv("COPILOT_HOME", str(tmp_path))
+    old_id = "22222222-2222-2222-2222-222222222222"
+    new_id = "33333333-3333-3333-3333-333333333333"
+    _write_session(
+        str(tmp_path / "session-state"),
+        old_id,
+        [_ev("session.start", 0), _ev("user.message", 1, content="stale old prompt"),
+         _ev("session.shutdown", 2, shutdownType="routine")],
+    )
+    _write_session(
+        str(tmp_path / "session-state"),
+        new_id,
+        [
+            _ev("session.start", 10),
+            _ev("session.usage_record", 11, usage={"model": "gemini-4-neon"}),
+            _ev("user.message", 12, content="live post-rollover work"),
+            _ev("assistant.message", 13, content="Running live step 16"),
+            _ev("assistant.turn_start", 14, turnId="16"),
+        ],
+    )
+    ended_bridge = {
+        "session_id": old_id,
+        "acp_session_id": old_id,
+        "agent_name": "worktree-headed",
+        "status": "ended",
+    }
+    active_live = {
+        "session_id": new_id,
+        "worktree_id": "wt-live",
+        "status": "live",
+        "turn_state": "running",
+    }
+    _set_client(
+        monkeypatch,
+        get_session=lambda sid: ended_bridge if sid == old_id else {},
+        get_live_session=lambda sid: active_live if sid in (old_id, new_id) else {},
+        list_live_sessions=lambda: [active_live],
+    )
+
+    _run_cli("peek", old_id)
+    out = capsys.readouterr().out
+    assert "[live]" in out
+    assert "[ended]" not in out
+    assert "gemini-4-neon" in out
+    assert "Running live step 16" in out
+    assert "stale old prompt" not in out
+
+
+def test_peek_overlays_live_represented_stream_over_stale_or_shutdown_disk_transcript(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When on-disk events.jsonl lags behind the live driver-core pushed stream,
+    peek consumes the actual build_represented_result_snapshot() kinds
+    (assistant_message, tool_started, tool_finished) and merges newer messages,
+    tools, and busy presence."""
+    from agent_bridge.live_representation import LiveEventStore
+    from agent_bridge.result_snapshot import build_represented_result_snapshot
+
+    monkeypatch.setenv("COPILOT_HOME", str(tmp_path))
+    _write_session(
+        str(tmp_path / "session-state"),
+        _ACP,
+        # Stale shutdown without model_change so live assistant.usage must recover model.
+        [e for e in _events(shutdown="routine") if e.get("type") != "session.model_change"],
+    )
+    active_live = {
+        "session_id": _ACP,
+        "worktree_id": "wt-stream",
+        "status": "live",
+        "turn_state": "running",
+        "last_activity_at": 1798025000.0,
+    }
+    store = LiveEventStore()
+    store.ingest(_ACP, [
+        {"type": "user.message", "id": "live-1", "timestamp": 1798024990.0,
+         "data": {"content": "Earlier live prompt"}},
+        {"type": "assistant.usage", "id": "live-u1", "timestamp": 1798024991.0,
+         "data": {"model": "gemini-4-neon", "inputTokens": 100, "outputTokens": 20}},
+        {"type": "assistant.message", "id": "live-2", "timestamp": 1798024992.0,
+         "data": {"content": "Previous completed turn answer"}},
+        {"type": "assistant.turn_end", "id": "live-3", "timestamp": 1798024993.0, "data": {}},
+        {"type": "assistant.message", "id": "live-4", "timestamp": 1798024998.0,
+         "data": {"content": "Fresh live assistant update from driver-core"}},
+        {"type": "tool.execution_start", "id": "live-5", "timestamp": 1798024999.0,
+         "data": {"toolCallId": "tc-live-1", "toolName": "powershell", "arguments": {"command": "echo ok"}}},
+    ])
+    event_log = store.get(_ACP)
+    assert event_log is not None
+    live_result = build_represented_result_snapshot(
+        registration=active_live,
+        event_log=event_log,
+        requested_ref=_ACP,
+        position=None,
+    ).model_dump(mode="json")
+    assert live_result["state"]["usage_model"] == "gemini-4-neon"
+
+    _set_client(
+        monkeypatch,
+        get_live_session=lambda sid: active_live if sid == _ACP else {},
+        list_live_sessions=lambda: [active_live],
+        get_live_result_snapshot=lambda sid, **_kw: live_result if sid == _ACP else {},
+    )
+
+    _run_cli("peek", _ACP, "--json")
+    peek = json.loads(capsys.readouterr().out)
+    snap = peek["snapshot"]
+    assert snap["live_stream_merged"] is True
+    assert snap["model"] == "gemini-4-neon"
+    assert snap["presence"]["state"] == "busy"
+    assert snap["usage"]["premium_requests"] == 2  # disk usage retained
+    texts = [m["text"] for m in snap["recent_messages"]]
+    assert texts[-1] == "Fresh live assistant update from driver-core"
+    assert any(t["title"] == "powershell" for t in snap["recent_tool_calls"])
+
+
+def test_merge_live_snapshot_orders_chronologically_and_respects_unset_or_settled_state() -> None:
+    """Older live latest_result never displaces a newer disk prompt; unset turn_state
+    never invents busy presence; and newer live settlement clears stale disk busy
+    while preserving interactive vs autopilot mode semantics."""
+    from agent_bridge.events import EventLog
+    from agent_bridge.result_snapshot import build_represented_result_snapshot
+
+    # 1. Older latest_result (T=100) must sort BEFORE newer disk user prompt (T=200).
+    disk_snap: dict[str, Any] = {
+        "ok": True,
+        "last_activity_at": "2026-10-06T00:03:20Z",
+        "recent_messages": [
+            {"role": "user", "at": "2026-10-06T00:03:20Z", "text": "Current new prompt"},
+        ],
+        "recent_tool_calls": [],
+        "presence": {
+            "state": "idle", "confidence": "scanned", "reason": "ended",
+            "last_event": "assistant.turn_end", "last_event_at": "2026-10-06T00:03:00Z",
+            "mode": "autopilot", "pending_permissions": 0,
+        },
+    }
+    unset_reg = {"session_id": _ACP, "status": "live", "turn_state": None}
+    empty_log = EventLog()
+    unset_payload = build_represented_result_snapshot(
+        registration=unset_reg, event_log=empty_log, requested_ref=_ACP, position=None,
+    ).model_dump(mode="json")
+    unset_payload["latest_result"] = {
+        "availability": "available",
+        "value": {
+            "text": "Previous completed turn answer",
+            "started_at": "2026-10-06T00:01:30Z",
+            "completed_at": "2026-10-06T00:01:40Z",
+        },
+    }
+    merged_unset = ps.merge_live_represented_snapshot(
+        disk_snap, unset_payload, live_registration=unset_reg, recent_messages=8,
+    )
+    assert [m["text"] for m in merged_unset["recent_messages"]] == [
+        "Previous completed turn answer",
+        "Current new prompt",
+    ]
+    merged_one = ps.merge_live_represented_snapshot(
+        disk_snap, unset_payload, live_registration=unset_reg, recent_messages=1,
+    )
+    assert [m["text"] for m in merged_one["recent_messages"]] == ["Current new prompt"]
+    # Messages sharing a 130-char prefix but differing afterward must not collapse.
+    shared_prefix = "Step progress update with shared diagnostic header: " + ("x" * 90) + " "
+    prefix_disk = {
+        **disk_snap,
+        "recent_messages": [
+            {"role": "assistant", "at": "2026-10-06T00:01:00Z", "text": shared_prefix + "part-1"},
+        ],
+    }
+    prefix_payload = {
+        "state": {"at_rest": False},
+        "incremental": {
+            "items": [{
+                "kind": "assistant_message",
+                "summary": shared_prefix + "part-2",
+                "timestamp": 1791245160.0,
+            }],
+        },
+    }
+    merged_prefix = ps.merge_live_represented_snapshot(
+        prefix_disk, prefix_payload, live_registration=unset_reg, recent_messages=1,
+    )
+    assert merged_prefix["recent_messages"][0]["text"].endswith("part-2")
+    # Unset turn_state with no active tool must NOT overwrite disk idle with busy.
+    assert merged_unset["presence"]["state"] == "idle"
+
+    # 2. Newer live settlement clears stale disk busy/awaiting_input, honoring mode.
+    for mode, expected_state in (("autopilot", "idle"), ("interactive", "awaiting_input")):
+        stale_busy: dict[str, Any] = {
+            "ok": True,
+            "last_activity_at": "2026-10-06T00:01:00Z",
+            "recent_messages": [],
+            "recent_tool_calls": [],
+            "presence": {
+                "state": "busy", "confidence": "scanned", "reason": "mid-turn",
+                "last_event": "tool.execution_start", "last_event_at": "2026-10-06T00:01:00Z",
+                "mode": mode, "pending_permissions": 0,
+            },
+        }
+        settled_reg = {
+            "session_id": _ACP,
+            "status": "live",
+            "turn_state": "idle",
+            "last_activity_at": 1791245100.0,         # 2026-10-06T00:05:00Z
+            "last_turn_completed_at": 1791245100.0,   # strictly newer than disk 00:01:00Z
+        }
+        settled_payload = build_represented_result_snapshot(
+            registration=settled_reg, event_log=empty_log, requested_ref=_ACP, position=None,
+        ).model_dump(mode="json")
+        merged_settled = ps.merge_live_represented_snapshot(
+            stale_busy, settled_payload, live_registration=settled_reg,
+        )
+        assert merged_settled["presence"]["state"] == expected_state
+        assert merged_settled["presence"]["mode"] == mode
+
+
+def test_snapshot_local_recovers_model_and_messages_past_hook_and_tool_flood(
+    tmp_path: Path,
+) -> None:
+    """When heavy hook/tool traffic pushes model_change and user/assistant messages
+    out of the last tail_lines, snapshot_local still surfaces model and recent messages."""
+    root = str(tmp_path)
+    events: list[dict[str, Any]] = [
+        _ev("session.start", 0),
+        _ev("session.model_change", 1, newModel="claude-opus-5.6"),
+        _ev("user.message", 2, content="Investigate the regression"),
+        _ev("assistant.message", 3, content="Running deep trace"),
+        *[_ev("hook.start", 4 + (i % 50)) for i in range(60)],
+        *[_ev("hook.end", 4 + (i % 50)) for i in range(60)],
+        _ev("session.usage_record", 55, usage={"model": "gemini-4-neon"}),
+        _ev("assistant.turn_start", 56, turnId="17"),
+    ]
+    _write_session(root, _ACP, events)
+    snap = ps.snapshot_local(_ACP, session_state_root=root, tail_lines=20, recent_messages=4)
+    assert snap["ok"] is True
+    assert snap["model"] == "gemini-4-neon"
+    texts = [m["text"] for m in snap["recent_messages"]]
+    assert texts == ["Investigate the regression", "Running deep trace"]
+
