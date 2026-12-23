@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import sys
 import time
 from typing import Any
@@ -64,10 +65,11 @@ class ConstantTargetTransaction:
     backup_staging: Path
     nonce: str
     deadline: float
-    prior_was_flat: bool
+    prior_backup_eligible: bool
     prior_commit: str | None
     had_prior_manifest: bool
     remove_stale_marketplace: bool
+    prior_marker: bytes | None = None
     dirs: list[_DirRecord] = field(default_factory=list)
     files: list[_FileRecord] = field(default_factory=list)
     committed: bool = False
@@ -88,7 +90,7 @@ class ConstantTargetTransaction:
         saved_backup: Path | None = None
         if (
             save_backup
-            and self.prior_was_flat
+            and self.prior_backup_eligible
             and self.had_prior_manifest
             and os.path.lexists(self.backup_staging / _fs.MANIFEST_NAME)
         ):
@@ -177,11 +179,17 @@ class ConstantTargetTransaction:
         if errors:
             raise errors[0]
 
+        marker = self.target / _fs.IN_PROGRESS_MARKER_NAME
+        if self.prior_marker is None:
+            try:
+                marker.unlink(missing_ok=True)
+            except OSError:
+                pass
+        else:
+            _publish._write_file_atomic(
+                marker, self.prior_marker, mode=0o600, deadline=cleanup_deadline,
+            )
         self.rolled_back = True
-        try:
-            (self.target / _fs.IN_PROGRESS_MARKER_NAME).unlink(missing_ok=True)
-        except OSError:
-            pass
         if os.path.lexists(self.backup_staging):
             shutil.rmtree(self.backup_staging, ignore_errors=True)
 
@@ -222,15 +230,47 @@ def begin_constant_target_mirror(
     has_marketplace: bool,
     deadline: float,
     retained_out: list[Path] | None = None,
+    verify_prior_marketplace: bool = False,
 ) -> ConstantTargetTransaction:
     """Mirror verified ``staged`` directories and receipts into constant ``target`` transactionally."""
     preparation._remaining(deadline)
+    had_prior_manifest, prior_was_flat, prior_commit, prior_manifest_bytes = _inspect_prior_manifest(target)
+    marker = target / _fs.IN_PROGRESS_MARKER_NAME
+    prior_marker = None
+    if os.path.lexists(marker):
+        _fs.ordinary(marker)
+        if not stat.S_ISREG(marker.lstat().st_mode):
+            raise _fs.LocalPromotionError(f"Invalid interrupted promotion marker: {marker}")
+        with marker.open("rb") as stream:
+            prior_marker = stream.read(16385)
+        if len(prior_marker) > 16384:
+            raise _fs.LocalPromotionError(f"Interrupted promotion marker exceeds size budget: {marker}")
+    prior_backup_eligible = prior_marker is None and prior_was_flat
+    if verify_prior_marketplace and prior_backup_eligible and prior_manifest_bytes is not None:
+        try:
+            _verify_existing_marketplace(target, json.loads(prior_manifest_bytes), deadline=deadline)
+        except (OSError, UnicodeError, _fs.LocalPromotionError):
+            prior_backup_eligible = False
+            # The old bytes can still be needed for transaction rollback, but copying them
+            # must not traverse links or read non-ordinary entries.
+            prior_marketplace = target / _OPTIONAL_MARKETPLACE_DIR
+            _fs.ordinary(prior_marketplace)
+            if prior_marketplace.is_dir():
+                _fs.ordinary_tree(prior_marketplace, deadline=deadline)
+            prior_receipt = target / _OPTIONAL_MARKETPLACE_RECEIPT
+            _fs.ordinary(prior_receipt)
+            if os.path.lexists(prior_receipt):
+                receipt_mode = prior_receipt.lstat().st_mode
+                if not has_marketplace and stat.S_ISDIR(receipt_mode):
+                    _fs.ordinary_tree(prior_receipt, deadline=deadline)
+                elif not stat.S_ISREG(receipt_mode):
+                    raise _fs.LocalPromotionError(f"Invalid incumbent marketplace receipt: {prior_receipt}")
+
     _publish._ensure_windows_explicit_user_dir_acl(target)
     nonce = uuid.uuid4().hex[:12]
     backup_staging = target.parent / f".{target.name}.backup-{nonce}"
     procutil_module("_daemon_instance_owner").mkdir_private(backup_staging)
 
-    had_prior_manifest, prior_was_flat, prior_commit, prior_manifest_bytes = _inspect_prior_manifest(target)
     if prior_manifest_bytes is not None:
         _publish._write_temp_bytes(backup_staging / _fs.MANIFEST_NAME, prior_manifest_bytes, mode=0o600)
 
@@ -240,7 +280,7 @@ def begin_constant_target_mirror(
         json.dumps({"nonce": nonce, "backup": str(backup_staging)}, sort_keys=True) + "\n"
     ).encode("utf-8")
     _publish._write_file_atomic(
-        target / _fs.IN_PROGRESS_MARKER_NAME, marker_payload, mode=0o600, deadline=deadline,
+        marker, marker_payload, mode=0o600, deadline=deadline,
     )
 
     dir_names = [*_REQUIRED_DIRS]
@@ -254,10 +294,11 @@ def begin_constant_target_mirror(
         backup_staging=backup_staging,
         nonce=nonce,
         deadline=deadline,
-        prior_was_flat=prior_was_flat,
+        prior_backup_eligible=prior_backup_eligible,
         prior_commit=prior_commit,
         had_prior_manifest=had_prior_manifest,
         remove_stale_marketplace=not has_marketplace,
+        prior_marker=prior_marker,
     )
 
     try:
@@ -359,16 +400,20 @@ def begin_constant_target_mirror(
         raise
 
 
-def verify_staged_marketplace_for_restore(
+def _verify_existing_marketplace(
     staged: Path,
     manifest: dict[str, object],
     *,
     deadline: float,
-) -> None:
-    """Verify staged backup marketplace catalog and file digests before restoring live target."""
+) -> tuple[str, ...]:
+    """Verify an existing marketplace, returning only unlisted Python bytecode paths."""
     import _local_promoted_marketplace as _marketplace
 
-    marketplace_dir = manifest.get("marketplace_dir")
+    preparation._remaining(deadline)
+    if manifest.get("marketplace_dir") is None:
+        _marketplace.verify_marketplace_absent(staged)
+        return ()
+
     source_commit = manifest.get("source_commit")
     source_tree = manifest.get("source_tree")
     composition_tree = manifest.get("composition_tree")
@@ -378,20 +423,13 @@ def verify_staged_marketplace_for_restore(
         or not isinstance(composition_tree, str)
     ):
         raise _fs.LocalPromotionError("Rollback backup manifest is missing source/composition provenance")
-    if marketplace_dir is None:
-        _marketplace.verify_marketplace(
-            staged,
-            source_commit=source_commit,
-            source_tree=source_tree,
-            composition_tree=composition_tree,
-            expected_plugins=None,
-            deadline=deadline,
-        )
-        return
     market_root = staged / _marketplace.MARKETPLACE_DIR
-    manifest_files = [
-        rel for rel in _marketplace._MARKETPLACE_JSON_CANDIDATES if (market_root / rel).is_file()
-    ]
+    manifest_files = []
+    for rel in _marketplace._MARKETPLACE_JSON_CANDIDATES:
+        catalog = market_root / rel
+        _fs.ordinary(catalog)
+        if catalog.is_file():
+            manifest_files.append(rel)
     if not manifest_files:
         raise _fs.LocalPromotionError(f"Rollback backup marketplace is missing marketplace.json: {market_root}")
     expected = _marketplace._parse_marketplace_plugins(
@@ -405,13 +443,14 @@ def verify_staged_marketplace_for_restore(
             != expected
         ):
             raise _fs.LocalPromotionError("Rollback backup marketplace catalogs disagree")
-    _marketplace.verify_marketplace(
+    return _marketplace.verify_marketplace(
         staged,
         source_commit=source_commit,
         source_tree=source_tree,
         composition_tree=composition_tree,
         expected_plugins=expected,
         deadline=deadline,
+        allow_unlisted_bytecode=True,
     )
 
 
@@ -473,7 +512,8 @@ def restore_constant_target(
                 source_tree=backup_manifest["source_tree"],
                 deadline=deadline,
             )
-            verify_staged_marketplace_for_restore(staged, backup_manifest, deadline=deadline)
+            for rel in _verify_existing_marketplace(staged, backup_manifest, deadline=deadline):
+                _fs.relative_member(staged / _OPTIONAL_MARKETPLACE_DIR, rel, label="unlisted bytecode").unlink()
             has_marketplace = backup_manifest.get("marketplace_dir") is not None
             with _fs.hold_footprint_lease(target, exclusive=True, deadline=deadline):
                 created_target = False

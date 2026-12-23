@@ -22,6 +22,7 @@ def generation_health(
         "cache_observation": describe(vault._cache_observation_receiver),
         **cache_warm_selection.capabilities(),
         "accepting_work": vault._runtime_can_work,
+        "serving_context": getattr(vault, "_serving_context", {"state": "unverified"}),
         "diagnostics_versions": (
             [DIAGNOSTICS_VERSION] if getattr(vault, "_diagnostics", None) is not None else []
         ),

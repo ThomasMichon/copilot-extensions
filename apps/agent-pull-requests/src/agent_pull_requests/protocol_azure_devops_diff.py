@@ -69,6 +69,7 @@ def fetch_ado_pr_lineage(
     *,
     config: ResolvedRepoConfig,
     token: ResolvedToken,
+    pr: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Fetch latest PR iteration id, source/target commits, and exact merge base (common commit)."""
     iters_url = f"{driver._pr_base(config, repo)}/{number}/iterations?{_API_VERSION}"
@@ -95,11 +96,11 @@ def fetch_ado_pr_lineage(
     common_commit = _commit_id(latest.get("commonRefCommit"))
 
     if not source_sha or not target_sha:
-        pr = driver._fetch_pr_raw(repo, number, config=config, token=token)
+        pr_obj = pr if pr is not None else driver._fetch_pr_raw(repo, number, config=config, token=token)
         if not source_sha:
-            source_sha = _commit_id(pr.get("lastMergeSourceCommit"))
+            source_sha = _commit_id(pr_obj.get("lastMergeSourceCommit"))
         if not target_sha:
-            target_sha = _commit_id(pr.get("lastMergeTargetCommit"))
+            target_sha = _commit_id(pr_obj.get("lastMergeTargetCommit"))
 
     if not common_commit and source_sha and target_sha:
         repo_base = ado_repo_api_base(driver, config, repo)

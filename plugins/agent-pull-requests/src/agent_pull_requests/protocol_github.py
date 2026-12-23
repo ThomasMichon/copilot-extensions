@@ -32,9 +32,6 @@ from .github_contract import (
     THREAD_OWNER_QUERY as _THREAD_OWNER_QUERY,
 )
 from .github_contract import (
-    THREADS_QUERY as _THREADS_QUERY,
-)
-from .github_contract import (
     UNRESOLVE_THREAD_MUTATION as _UNRESOLVE_THREAD_MUTATION,
 )
 from .github_contract import (
@@ -54,6 +51,10 @@ from .protocol_base import (
 from .protocol_file_helpers import (
     fetch_github_diff as _fetch_github_diff,
     fetch_github_file as _fetch_github_file,
+)
+from .protocol_threads_helpers import (
+    fetch_github_reviewers as _fetch_github_reviewers,
+    fetch_github_threads as _fetch_github_threads,
 )
 from .review_request_guard import (
     GITHUB_CURRENT_HEAD_REVIEWS_QUERY,
@@ -285,6 +286,9 @@ class GitHubProtocolDriver:
             for lbl in labels_nodes
             if isinstance(lbl, dict) and isinstance(lbl.get("name"), str)
         ]
+        reviewers, reviewers_truncated = _fetch_github_reviewers(
+            self, owner, name, number, pr, config=config, token=tok,
+        )
         return {
             "repo": repo,
             "number": int(pr.get("number", number)),
@@ -303,9 +307,12 @@ class GitHubProtocolDriver:
             "mergeable": str(pr.get("mergeable") or ""),
             "mergeStateStatus": str(pr.get("mergeStateStatus") or ""),
             "reviewDecision": str(pr.get("reviewDecision") or ""),
+            "reviewers": reviewers,
+            "reviewers_truncated": reviewers_truncated,
             "headRefName": str(pr.get("headRefName") or ""),
             "baseRefName": str(pr.get("baseRefName") or ""),
             "headRefOid": str(pr.get("headRefOid") or ""),
+            "target_sha": str(pr.get("baseRefOid") or ""),
             "updatedAt": str(pr.get("updatedAt") or ""),
             "author": str(author_obj.get("login") or "") if isinstance(author_obj, dict) else "",
             "labels": labels,
@@ -452,52 +459,7 @@ class GitHubProtocolDriver:
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
-        owner, name = parse_repo_slug(repo)
-        tok = self._token(config, token)
-        threads: list[dict[str, Any]] = []
-        cursor: str | None = None
-        for _ in range(20):
-            payload = self._graphql(
-                _THREADS_QUERY,
-                {"owner": owner, "name": name, "number": number, "cursor": cursor},
-                config=config,
-                token=tok,
-            )
-            pr = self._require_pr_node(payload, repo, number)
-            rt = pr.get("reviewThreads") or {}
-            for node in rt.get("nodes") or []:
-                if not isinstance(node, dict):
-                    continue
-                thread_id = str(node.get("id") or "")
-                comments_conn = node.get("comments") or {}
-                comments = self._decode_thread_comments(comments_conn.get("nodes") or [])
-                c_page_info = comments_conn.get("pageInfo") or {}
-                comments_truncated = False
-                if thread_id and c_page_info.get("hasNextPage") and c_page_info.get("endCursor"):
-                    extra, comments_truncated = self._paginate_thread_comments(
-                        thread_id, str(c_page_info["endCursor"]), config=config, token=tok,
-                    )
-                    comments.extend(extra)
-                threads.append({
-                    "id": thread_id,
-                    "is_resolved": bool(node.get("isResolved", False)),
-                    "is_outdated": bool(node.get("isOutdated", False)),
-                    "path": str(node.get("path") or ""),
-                    "line": node.get("line") if node.get("line") is not None else node.get("originalLine"),
-                    "comments": comments,
-                    "comments_truncated": comments_truncated,
-                })
-            page_info = rt.get("pageInfo") or {}
-            if not page_info.get("hasNextPage") or not page_info.get("endCursor"):
-                break
-            cursor = str(page_info["endCursor"])
-        return {
-            "repo": repo,
-            "number": number,
-            "provider": "github",
-            "supported": True,
-            "threads": threads,
-        }
+        return _fetch_github_threads(self, repo, number, config=config, token=token)
 
     @staticmethod
     def _decode_thread_comments(nodes: list[Any]) -> list[dict[str, Any]]:

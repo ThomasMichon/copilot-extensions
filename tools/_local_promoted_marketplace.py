@@ -409,6 +409,13 @@ def _read_receipt(path: Path) -> dict[str, Any]:
     return parsed
 
 
+def verify_marketplace_absent(gen_root: Path) -> None:
+    if any(os.path.lexists(gen_root / name) for name in (MARKETPLACE_DIR, MARKETPLACE_MANIFEST_NAME)):
+        raise LocalPromotionError(
+            "Promoted generation unexpectedly contains marketplace artifacts for a commit without one"
+        )
+
+
 def verify_marketplace(
     gen_root: Path,
     *,
@@ -417,17 +424,15 @@ def verify_marketplace(
     composition_tree: str,
     expected_plugins: tuple[tuple[str, str], ...] | None,
     deadline: float,
-) -> None:
-    """Verify ``gen_root/marketplace`` and its integrity receipt against ``expected_plugins``."""
+    allow_unlisted_bytecode: bool = False,
+) -> tuple[str, ...]:
+    """Verify the marketplace and return any unlisted bytecode excluded from verification."""
     preparation._remaining(deadline)
     market_root = gen_root / MARKETPLACE_DIR
     receipt_path = gen_root / MARKETPLACE_MANIFEST_NAME
     if expected_plugins is None:
-        if os.path.lexists(market_root) or os.path.lexists(receipt_path):
-            raise LocalPromotionError(
-                "Promoted generation unexpectedly contains marketplace artifacts for a commit without one"
-            )
-        return
+        verify_marketplace_absent(gen_root)
+        return ()
 
     _fs.ordinary(market_root)
     if not market_root.is_dir():
@@ -505,7 +510,12 @@ def verify_marketplace(
             actual_files.add(rel)
 
     expected_file_set = set(files)
-    if actual_files != expected_file_set:
+    extra_files = actual_files - expected_file_set
+    bytecode = {
+        rel for rel in extra_files
+        if (part := PurePosixPath(rel)).parent.name == "__pycache__" and part.suffix == ".pyc"
+    } if allow_unlisted_bytecode else set()
+    if expected_file_set - actual_files or extra_files - bytecode:
         raise LocalPromotionError(
             "Promoted marketplace files on disk differ from marketplace-manifest.json"
         )
@@ -529,6 +539,7 @@ def verify_marketplace(
             raise LocalPromotionError(
                 f"Promoted marketplace file digest mismatch for {rel}: {actual_digest} != {expected_digest}"
             )
+    return tuple(sorted(bytecode))
 
 
 PersistentMarketplaceTransaction = _publish.PersistentMarketplaceTransaction

@@ -465,7 +465,7 @@ def normalize_check_rows(repo: str, number: int, payload: dict[str, Any]) -> lis
                 continue
             raw_kind = str(item.get("kind") or "check_run")
             kind = "status" if raw_kind == "status_context" else raw_kind
-            rows.append({
+            row: dict[str, object] = {
                 "repo": repo,
                 "number": number,
                 "head_sha": head_sha,
@@ -475,7 +475,14 @@ def normalize_check_rows(repo: str, number: int, payload: dict[str, Any]) -> lis
                 "status": str(item.get("status") or "").upper(),
                 "conclusion": str(item.get("conclusion") or "").upper(),
                 "details_url": str(item.get("details_url") or item.get("url") or ""),
-            })
+            }
+            if "is_blocking" in item:
+                row["is_blocking"] = bool(item["is_blocking"])
+            if item.get("evaluation_id"):
+                row["evaluation_id"] = str(item["evaluation_id"])
+            if item.get("description"):
+                row["description"] = str(item["description"])
+            rows.append(row)
         return rows
     rows.append({
         "repo": repo,
@@ -625,7 +632,8 @@ def run_status(
         else:
             master_result = None
             master_fallback_reason: str | None = None
-            if not want_threads:
+            bypass_master = want_threads or bool(getattr(args, "direct", False))
+            if not bypass_master:
                 try:
                     master_result = _fetch_from_master_if_covered(
                         args, repo, number, config, state_root=root, client=master_client,
@@ -651,6 +659,15 @@ def run_status(
                     if want_threads:
                         thread_data = driver.get_threads(repo, number, config=config)
                         status["threads"] = thread_data.get("threads", [])
+                        for key in (
+                            "issue_comments",
+                            "reviews",
+                            "threads_truncated",
+                            "issue_comments_truncated",
+                            "reviews_truncated",
+                        ):
+                            if key in thread_data:
+                                status[key] = thread_data[key]
                         if getattr(args, "resolve_threads", False):
                             resolved_ids: list[str] = []
                             for thread in status["threads"]:

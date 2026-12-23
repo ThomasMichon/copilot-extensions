@@ -28,12 +28,58 @@
 AW_PY=""
 AW_FENCED=""
 _aw_trace_buffer=""
+_aw_norm_path() {
+  _aw_np="$1"
+  _aw_np_prefix=""
+  case "$_aw_np" in
+    ///*) ;;
+    //*) _aw_np_prefix="//"; _aw_np="${_aw_np#//}" ;;
+  esac
+  while :; do
+    case "$_aw_np" in
+      *//*) _aw_np="${_aw_np%%//*}/${_aw_np#*//}" ;;
+      *) break ;;
+    esac
+  done
+  _aw_np="${_aw_np_prefix}${_aw_np}"
+  while [ "$_aw_np" != "/" ] && [ "$_aw_np" != "//" ] && [ "${_aw_np%/}" != "$_aw_np" ]; do
+    _aw_np="${_aw_np%/}"
+  done
+  printf '%s' "$_aw_np"
+}
+_aw_home="$(_aw_norm_path "${HOME:-}")"
 _aw_explicit_root=0
+_awr=""
 if [ -n "${AGENT_RT_ROOT:-}" ]; then
   _aw_explicit_root=1
   _awr="$AGENT_RT_ROOT"
 else
-  _awr="$HOME/.agent-worktrees"
+  if [ "${_aw_published_root:-}" = "app" ] && [ -n "$_aw_home" ]; then
+    _awr="$_aw_home/.copilot-extensions/apps/agent-worktrees"
+  else
+    _aw_self_src=""
+    if [ -n "${BASH_VERSION:-}" ]; then
+      eval '_aw_self_src="${BASH_SOURCE[0]:-}"'
+    elif [ -n "${ZSH_VERSION:-}" ]; then
+      eval '_aw_self_src="${(%):-%N}"'
+    fi
+    if [ -n "$_aw_self_src" ] && [ -n "$_aw_home" ]; then
+      case "$_aw_self_src" in
+        */resolve-runtime.sh|resolve-runtime.sh)
+          if [ "${_aw_self_src#*/}" != "$_aw_self_src" ]; then
+            _aw_self_bin=$(cd -P -- "${_aw_self_src%/*}" 2>/dev/null && pwd) || _aw_self_bin=""
+          else
+            _aw_self_bin=$(pwd -P 2>/dev/null) || _aw_self_bin=""
+          fi
+          _aw_app_cand=$(cd -P -- "$_aw_home/.copilot-extensions/apps/agent-worktrees/bin" 2>/dev/null && pwd) || _aw_app_cand=""
+          if [ -n "$_aw_self_bin" ] && [ "$_aw_self_bin" = "$_aw_app_cand" ]; then
+            _awr="$_aw_home/.copilot-extensions/apps/agent-worktrees"
+          fi
+          ;;
+      esac
+    fi
+    [ -n "$_awr" ] || _awr="${_aw_home:-$HOME}/.agent-worktrees" # footprint-path: allow legacy-fallback
+  fi
 fi
 
 # footprint-follow: 1
@@ -88,19 +134,20 @@ _aw_follow_record() {
 # This shell's start in the migration census's units (Linux /proc stat field
 # 22), or '-' when unknown. Never `set --`: this file is sourced.
 _aw_process_started() {
+  _aw_ppid="${1:-$$}"
   _aw_pstat=""
-  [ "$(uname -s 2>/dev/null)" = Linux ] && _aw_pstat=$(cat "/proc/$$/stat" 2>/dev/null)
+  [ "$(uname -s 2>/dev/null)" = Linux ] && _aw_pstat=$(cat "/proc/$_aw_ppid/stat" 2>/dev/null)
   _aw_pstart=$(printf '%s' "${_aw_pstat##*) }" | cut -d ' ' -f 20 2>/dev/null)
   case "$_aw_pstart" in ''|*[!0-9]*) printf '%s' - ;; *) printf '%s' "$_aw_pstart" ;; esac
 }
 
 _aw_follow_blocked=0
-if [ "${AGENT_RT_FOLLOW:-}" != 0 ] && [ -n "${HOME:-}" ]; then
-  _aw_home="${HOME%/}"
+if [ "${AGENT_RT_FOLLOW:-}" != 0 ] && [ -n "${_aw_home:-}" ]; then
   _aw_suite="$_aw_home/.copilot-extensions"
   _aw_fdir="$_aw_suite/footprint-migration"
   _aw_side=""
-  case "${_awr%/}" in
+  _aw_r_norm="$(_aw_norm_path "$_awr")"
+  case "$_aw_r_norm" in
     "$_aw_home/.agent-worktrees") _aw_side=legacy ;;
     "$_aw_suite/apps/agent-worktrees") _aw_side=new ;;
   esac
@@ -109,8 +156,14 @@ if [ "${AGENT_RT_FOLLOW:-}" != 0 ] && [ -n "${HOME:-}" ]; then
     if [ -n "$_aw_fence_id" ]; then
       # Registered so the migration's drain does not count this caller as a writer;
       # bound to the migration and this process incarnation, never a reused PID.
+      _aw_sub_pid=""
+      if [ -n "${BASH_VERSION:-}" ]; then
+        eval '_aw_sub_pid="${BASHPID:-}"'
+      fi
       { mkdir -p "$_aw_fdir/fence-waiters" &&
-        printf '%s %s\n' "$_aw_fence_id" "$(_aw_process_started)" > "$_aw_fdir/fence-waiters/$$"
+        printf '%s %s\n' "$_aw_fence_id" "$(_aw_process_started "$$")" > "$_aw_fdir/fence-waiters/$$" &&
+        { [ -z "$_aw_sub_pid" ] || [ "$_aw_sub_pid" = "$$" ] ||
+          printf '%s %s\n' "$_aw_fence_id" "$(_aw_process_started "$_aw_sub_pid")" > "$_aw_fdir/fence-waiters/$_aw_sub_pid"; }
       } 2>/dev/null || true
       # AGENT_RT_FENCE_WAIT may only shorten the 60s hold (diagnostics, tests).
       _aw_fence_wait=60
@@ -125,6 +178,7 @@ if [ "${AGENT_RT_FOLLOW:-}" != 0 ] && [ -n "${HOME:-}" ]; then
         _aw_fence_id=$(_aw_fence_active)
       done
       rm -f "$_aw_fdir/fence-waiters/$$" 2>/dev/null || true
+      [ -z "$_aw_sub_pid" ] || [ "$_aw_sub_pid" = "$$" ] || rm -f "$_aw_fdir/fence-waiters/$_aw_sub_pid" 2>/dev/null || true
       if [ -n "$_aw_fence_id" ]; then
         printf '%s\n' "footprint migration $_aw_fence_id is copying state; retry shortly" >&2
         _aw_follow_blocked=1
@@ -407,11 +461,12 @@ fi
 unset _awr _awv _awlkg _sub _slot _aw_environment _aw_source_present _aw_qualified_kind _aw_trace_source _aw_trace_version \
   _aw_trace_buffer _aw_follow_blocked _aw_home _aw_suite _aw_fdir _aw_side _aw_fence_id \
   _aw_fence_wait _aw_fence_deadline _aw_fsel _aw_rid _aw_cr _aw_pstat _aw_pstart _aw_fpid _aw_fexp _aw_fid _aw_fextra \
+  _aw_self_src _aw_self_bin _aw_app_cand _aw_published_root _aw_np _aw_np_prefix _aw_r_norm _aw_ppid _aw_sub_pid \
   _aw_bt_raw _aw_bt_plugin _aw_bt_extra _aw_bt_log_path _aw_bt_log_dir \
   _aw_bt_line _aw_bt_iso _aw_phase _aw_now_ms _aw_emitter \
   _aw_resolution_source _aw_result _aw_version _aw_dispatch_path \
   2>/dev/null || true
 unset -f _aw_marker_valid _aw_try_slot _aw_version_key \
-  _aw_fence_active _aw_follow_selector _aw_follow_record _aw_process_started \
+  _aw_fence_active _aw_follow_selector _aw_follow_record _aw_process_started _aw_norm_path \
   _aw_boot_trace_ms _aw_boot_trace_iso _aw_boot_trace_log _aw_boot_trace \
   2>/dev/null || true

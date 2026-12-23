@@ -183,6 +183,14 @@ documented maintenance path. Do not patch installed payload or runtime code.
 For machines consuming a **local promoted footprint**:
 - **Rollback:** `python3 tools/local_promoted_footprint.py --restore <backup-dir> --output <root>`,
   then re-run `<repo> update` and `python3 tools/runtime_smoke_test.py`.
+  Forward promotion checks the current marketplace receipt before backing it up.
+  If files are missing, changed, or unexpectedly present, promotion can
+  still install verified staged contents, but does not archive the damaged
+  marketplace as a rollback backup. A retry of a marked interruption
+  likewise rebuilds without archiving the partial live tree.
+  Unlisted bytecode directly under `__pycache__`
+  is not payload: restore omits it from the restored tree without changing the
+  backup. Manifest-listed files still require exact digests.
 - **Disk cleanup (pruning):** `python3 tools/local_promoted_footprint.py --prune-only --output <root>`
   (with `--protect-backup`, `--retain-backups`, and `--protect-generation`)
   prunes excess rollback backups, retired legacy generations, and orphaned

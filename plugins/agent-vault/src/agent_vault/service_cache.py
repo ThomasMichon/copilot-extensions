@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from .service import VaultService
 
 UNAVAILABLE = "service_cache_unavailable; selected protected cache could not be used"
+WRITE_FAILED = "service_cache_write_failed"
 
 
 class ServiceCacheUnavailable(RuntimeError):
@@ -156,7 +157,7 @@ def read(
                         generation = written
                         service._blocked_service_cache.discard(binding)
                     else:
-                        service._request_ctx.cache_warning = "service_cache_write_failed"
+                        service._request_ctx.cache_warning = WRITE_FAILED
                         if record is not None and record["value"] != value:
                             service._blocked_service_cache.add(binding)
                 service.cache[key] = value

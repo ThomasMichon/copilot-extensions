@@ -38,6 +38,13 @@ def add_parser(subparsers: Any, *, repo_type: Callable[[str], str], handler: Any
     from .worktree_author_parsers import add_binding_arguments
 
     add_binding_arguments(parser)
+    parser.add_argument(
+        "--format",
+        choices=("table", "json", "jsonl"),
+        default=None,
+        dest="out_format",
+        help="output format for standalone threads (table, json, or jsonl)",
+    )
     parser.add_argument("--json", action="store_true")
     parser.set_defaults(handler=handler)
 
@@ -78,6 +85,13 @@ def run(
     import os
     from .worktree_author import WORKTREES_COMMAND_ENV, resolve_project, resolve_worktrees_prefix
 
+    if getattr(args, "out_format", None) is not None:
+        msg = "--format is a standalone threads option and is not supported with --worktrees-command"
+        if getattr(args, "json", False) or getattr(args, "out_format", None) in {"json", "jsonl"}:
+            print(json.dumps({"repo": args.repo, "number": args.number, "error": msg}))
+        else:
+            print(f"agent-pull-requests threads: {msg}", file=sys.stderr)
+        return 2
     if (
         args.worktrees_command is None
         and prefix_factory is None

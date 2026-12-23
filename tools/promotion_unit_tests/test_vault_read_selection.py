@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from contextlib import nullcontext
+from functools import partial
 import importlib
 from pathlib import Path
 import sys
@@ -21,6 +22,7 @@ caller = importlib.import_module(f"{PACKAGE}.read_client")
 transport = importlib.import_module(f"{PACKAGE}.command_transport")
 selection = importlib.import_module(f"{PACKAGE}.cache_warm_selection")
 invocation = importlib.import_module(f"{PACKAGE}.invocation")
+OWNER_CHECK = {"state": "verified", "context": "windows-interactive", "primary_at_start": "readable"}
 
 
 def production_functions(name: str, functions: set[str], namespace: dict[str, Any]) -> None:
@@ -62,12 +64,17 @@ def peer(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     )
     cli = ModuleType(f"{PACKAGE}.cli")
     cache = ModuleType(f"{PACKAGE}.cache")
+    serving_context = ModuleType(f"{PACKAGE}.serving_context")
+    production_functions(
+        "serving_context", {"_verified_owner", "verified_windows_owner", "unverified_provider"},
+        serving_context.__dict__,
+    )
     persistent = SimpleNamespace(
         enabled=False, get=lambda *_a, **_kw: None,
         put=lambda *args, **_kw: state.writes.append(args) or True,
     )
     cache.__dict__["get_cache"] = lambda: persistent
-    for module in (config, cli, cache):
+    for module in (config, cli, cache, serving_context):
         monkeypatch.setitem(sys.modules, module.__name__, module)
         monkeypatch.setattr(package, module.__name__.rsplit(".", 1)[-1], module, raising=False)
 
@@ -82,6 +89,7 @@ def peer(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         if request["action"] == "ping":
             return {
                 "ok": True, "accepting_work": state.ready,
+                "serving_context": OWNER_CHECK,
                 "cache_warm_selection_versions": state.versions,
                 "cache_warm_read_selection_versions": state.read_versions,
                 **({"cache_warm_read_selection_actions": state.actions}
@@ -123,15 +131,18 @@ def peer(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         boundary, request, timeout, **options,
     )
     cli.__dict__.update(
-        IS_WSL=False, config=config, time=SimpleNamespace(
+        IS_WSL=False, IS_WINDOWS=True, config=config, time=SimpleNamespace(
             sleep=lambda _delay: setattr(state, "ready", True),
         ),
         start_service=lambda *_a: pytest.fail("unexpected activation"),
+        CommandRoute=transport.CommandRoute, partial=partial,
+        has_read_sender=transport.has_read_sender,
         startup_ping=transport.startup_ping,
         rendezvous=SimpleNamespace(EndpointUnavailable=EndpointUnavailable),
     )
     production_functions(
-        "cli", {"ensure_service", "_ready_for_work", "_startup_ping"}, cli.__dict__,
+        "cli", {"ensure_service", "_ready_for_work", "_startup_ping", "_unverified_windows_owner"},
+        cli.__dict__,
     )
     reads = {
         "__name__": f"{PACKAGE}.credential_reads", "__package__": PACKAGE,
