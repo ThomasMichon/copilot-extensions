@@ -15,7 +15,7 @@ pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows TCP listener ow
 
 
 @pytest.fixture
-def roots(tmp_path, monkeypatch):
+def roots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     app = tmp_path / ".copilot-extensions" / "apps" / "agent-dispatch"
     app.mkdir(parents=True)
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
@@ -26,12 +26,14 @@ def roots(tmp_path, monkeypatch):
     return app, tmp_path / ".agent-dispatch"
 
 
-def test_split_receipts_leave_live_legacy_owner_untouched(roots, monkeypatch, capsys):
+def test_split_receipts_leave_live_legacy_owner_untouched(
+    roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
     app, legacy = roots
-    requests = []
+    requests: list[str] = []
 
     class Health(BaseHTTPRequestHandler):
-        def do_GET(self):
+        def do_GET(self) -> None:
             requests.append(self.path)
             self.send_response(200)
             self.end_headers()
@@ -42,6 +44,7 @@ def test_split_receipts_leave_live_legacy_owner_untouched(roots, monkeypatch, ca
         thread.start()
         try:
             host, port = server.server_address[:2]
+            assert isinstance(host, str)
             url = f"http://{host}:{port}"
             routing.publish_active(legacy, bind=host, port=port, pid=os.getpid())
             rendezvous.write_endpoint(legacy / "run", "tcp", f"{host}:{port}")
@@ -50,7 +53,9 @@ def test_split_receipts_leave_live_legacy_owner_untouched(roots, monkeypatch, ca
             (app / "active.json").write_bytes((legacy / "active.json").read_bytes())
             with pytest.raises(OwnerUnresolved, match="both installations"):
                 config.client_url()
-            stale = {**routing.read_table(legacy)["active"], "pid": 99999999, "port": 1}
+            table = routing.read_table(legacy)
+            assert table is not None
+            stale = {**table["active"], "pid": 99999999, "port": 1}
             (app / "active.json").write_text(json.dumps({"active": stale}), encoding="utf-8")
             rendezvous.write_endpoint(app / "run", "tcp", f"{host}:1", pid=stale["pid"])
             monkeypatch.setattr(cli, "_spawn_coordinator_process", lambda: pytest.fail("duplicate start"))
@@ -71,7 +76,7 @@ def test_split_receipts_leave_live_legacy_owner_untouched(roots, monkeypatch, ca
             thread.join()
 
 
-def test_selected_receipt_requires_current_listener_and_birth(roots):
+def test_selected_receipt_requires_current_listener_and_birth(roots: tuple[Path, Path]) -> None:
     app, _ = roots
     import socket
 
@@ -82,13 +87,16 @@ def test_selected_receipt_requires_current_listener_and_birth(roots):
         routing.publish_active(app, bind=host, port=port, pid=os.getpid())
         assert config.client_url() == f"http://{host}:{port}"
         table = routing.read_table(app)
+        assert table is not None
         table["active"]["process_start_time"] = "1"
         (app / "active.json").write_text(json.dumps(table), encoding="utf-8")
         with pytest.raises(OwnerUnresolved, match="another process or generation"):
             config.client_url()
 
 
-def test_absent_application_route_does_not_invent_a_port(roots, monkeypatch):
+def test_absent_application_route_does_not_invent_a_port(
+    roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
     app, legacy = roots
     with pytest.raises(OwnerUnresolved, match="no live coordinator"):
         config.client_url()

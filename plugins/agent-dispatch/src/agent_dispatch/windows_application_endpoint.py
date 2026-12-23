@@ -7,7 +7,9 @@ import ipaddress
 import os
 import socket
 import struct
+import sys
 from pathlib import Path
+from typing import Any
 
 from zdd import breadcrumb, routing
 
@@ -22,6 +24,8 @@ class OwnerUnresolved(ConnectionError):
 
 def _listener_pid(host: str, port: int) -> int | None:
     """Attribute a TCP listener without sending credentials to a candidate port."""
+    if sys.platform != "win32":
+        raise OwnerUnresolved("native TCP listener ownership requires Windows")
     from ctypes import wintypes as w
 
     address = ipaddress.ip_address(host.strip("[]"))
@@ -59,7 +63,7 @@ def _listener_pid(host: str, port: int) -> int | None:
     raise OwnerUnresolved("Windows TCP listener ownership is unavailable")
 
 
-def _possible_incumbent(root: Path, run: Path, table: dict | None) -> bool:
+def _possible_incumbent(root: Path, run: Path, table: dict[str, Any] | None) -> bool:
     if os.path.lexists(breadcrumb.breadcrumb_path(root)):
         return True
     for key in ("active", "previous"):
