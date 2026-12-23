@@ -1806,6 +1806,78 @@ def test_ordinary_v1_capture_does_not_scan_session_directory(
     assert [p for p in session2.iterdir() if usage_evidence_shard_number(p.name) is not None] == []
 
 
+@pytest.mark.parametrize("target_name", ["ssh", "ssh-tunnel", "ingest"])
+def test_unsupported_remote_targets_reject_sharded_capture_and_transfer_before_effects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target_name: str,
+) -> None:
+    """rsync-based remote targets refuse sharded v2 capture and transfer before effects."""
+    import subprocess as _subprocess
+    from agent_logger import usage_capture
+    from agent_logger.sync.targets import build_target
+
+    data = _cfg(tmp_path, usage_capture_sharded=True).as_dict()
+    data["sync"]["target"] = target_name
+    if target_name in ("ssh", "ssh-tunnel"):
+        data["sync"]["targets"][target_name] = {"host": "example-host", "remote_path": "/srv/logs"}
+    else:
+        data["sync"]["targets"]["ingest"] = {"url": "rsync://example-host/logs"}
+    cfg = Config(data, tmp_path / "home")
+
+    sid = "remote-sharded"
+    session = _create_session(cfg.sync_source, sid, include_transcript_usage=False)
+    _create_distinct_store(cfg.sync_source, sid, 5)
+
+    called_capture = False
+    called_subprocess = False
+
+    def _forbid_capture(*args: Any, **kwargs: Any) -> Any:
+        nonlocal called_capture
+        called_capture = True
+        raise AssertionError("capture must not run when target refuses sharded v2")
+
+    def _forbid_subprocess(*args: Any, **kwargs: Any) -> Any:
+        nonlocal called_subprocess
+        called_subprocess = True
+        raise AssertionError("rsync must not run when target refuses sharded v2")
+
+    monkeypatch.setattr(usage_capture, "capture_for_sync_outcome", _forbid_capture)
+    monkeypatch.setattr(_subprocess, "run", _forbid_subprocess)
+
+    # 1. Scheduled sync with sync.usage_capture_sharded=True refuses before capture or rsync.
+    assert engine.run_sync(cfg) == 1
+    assert not called_capture
+    assert not called_subprocess
+    assert not (session / ARTIFACT).exists()
+
+    # 2. Direct target.push() on an existing v2 sharded bundle (even after updating shards)
+    #    refuses before spawning rsync --delete so remote last-good shards stay untouched.
+    monkeypatch.setattr(usage_ledger, "MAX_RECORDS", 2)
+    monkeypatch.setattr(usage_ledger, "MAX_SESSION_RECORDS", 2 * usage_ledger.MAX_SHARDS)
+    coverage = {"session-store": "captured", "transcript": "captured"}
+    recs = [
+        {
+            "source": "session-store",
+            "session_id": sid,
+            "values": {
+                "created_at": f"2026-01-01T00:00:{i:02d}Z",
+                "model": "model-a",
+                "api_call_id": f"r-{i}",
+                "input_tokens": 10,
+            },
+        }
+        for i in range(4)
+    ]
+    assert merge_session_evidence_pages(
+        session, sid, [recs], coverage=coverage, allow_sharded=True,
+    )
+    target = build_target(target_name, cfg.target_options(target_name))
+    push_res = target.push(cfg.sync_source, "synthetic", {sid})
+    assert not push_res.ok
+    assert "sharded v2 usage-evidence" in push_res.detail
+    assert not called_subprocess
+
+
+
 
 
 

@@ -46,10 +46,15 @@ version `2` follows an expand-then-enable sequence:
    redaction and corpus audit/normalization accept both version `1` and
    version `2` artifacts while producers keep emitting version `1` only unless
    `sync.usage_capture_sharded: true` is configured.
-2. **Producer opt-in:** Enable `sync.usage_capture_sharded: true` on machines
-   only after every analytics hub and `essential`-only sync peer consuming that
-   corpus supports version `2`. A future release may flip the default only
-   after the supported reader-upgrade and rollback window closes.
+2. **Producer opt-in (`local` and `onedrive` targets only):** Enable
+   `sync.usage_capture_sharded: true` on machines only after every analytics
+   hub and `essential`-only sync peer consuming that corpus supports version
+   `2`. Only the bundle-aware `local` and `onedrive` targets support sharded
+   version `2` capture and transfer; `ssh`, `ssh-tunnel` and `ingest` refuse
+   sharded capture and sharded transfers before effects so `rsync --delete`
+   cannot delete last-good remote shards ahead of manifest replacement. A
+   future release may flip the default only after the supported reader-upgrade
+   and rollback window closes.
 3. **Rollback and version `1` retention:** Version `1` remains the canonical
    format for all sessions within 20,000 records and 16 MiB and is not retired.
    Setting `sync.usage_capture_sharded: false` stops new version `2` emission

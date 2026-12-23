@@ -143,6 +143,52 @@ def is_v2_usage_evidence_manifest(path: Path) -> bool:
     )
 
 
+def find_sharded_usage_evidence_session(
+    source: Path, include_sessions: set[str] | None = None
+) -> str | None:
+    """Return the first selected session ID carrying v2 sharded usage evidence, or ``None``."""
+    session_state = source / "session-state"
+    if session_state.is_dir():
+        if include_sessions is not None:
+            for sid in sorted(include_sessions):
+                if is_v2_usage_evidence_manifest(session_state / sid / ARTIFACT):
+                    return sid
+        else:
+            try:
+                with os.scandir(session_state) as entries:
+                    names = sorted(
+                        entry.name
+                        for entry in entries
+                        if not entry.name.startswith(".") and entry.is_dir(follow_symlinks=False)
+                    )
+            except OSError:
+                names = []
+            for sid in names:
+                if is_v2_usage_evidence_manifest(session_state / sid / ARTIFACT):
+                    return sid
+    archived = source / "archived"
+    if archived.is_dir():
+        suffix = f".{ARTIFACT}"
+        try:
+            with os.scandir(archived) as entries:
+                arc_names = sorted(entry.name for entry in entries)
+        except OSError:
+            arc_names = []
+        for name in arc_names:
+            if name.endswith(suffix) and len(name) > len(suffix):
+                sid = name[: -len(suffix)]
+                if (include_sessions is None or sid in include_sessions) and (
+                    is_v2_usage_evidence_manifest(archived / name)
+                ):
+                    return sid
+            pos = name.rfind(".usage-evidence.")
+            if pos > 0 and usage_evidence_shard_number(name[pos + 1 :]) is not None:
+                sid = name[:pos]
+                if include_sessions is None or sid in include_sessions:
+                    return sid
+    return None
+
+
 def redact_sharded_evidence_bundle(
     session_dir: Path,
     session_id: str,

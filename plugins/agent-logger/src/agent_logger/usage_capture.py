@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from itertools import chain
 
+from agent_logger.sync.protection import PROTECTED_TARGETS
 from agent_logger.sync.publication_directory import publication_directory
 from agent_logger.usage_ledger import (
     UsageEvidenceError,
@@ -164,6 +165,12 @@ def capture_for_sync_outcome(
     sharded = sync_cfg.get("usage_capture_sharded", False)
     if type(sharded) is not bool:
         raise ValueError("sync.usage_capture_sharded must be a boolean")
+    if sharded and cfg.sync_target not in PROTECTED_TARGETS:
+        supported = " and ".join(sorted(PROTECTED_TARGETS))
+        raise ValueError(
+            "sync.usage_capture_sharded is supported only by the "
+            f"{supported} targets (configured: {cfg.sync_target})"
+        )
     if not enabled:
         return SyncAccountingOutcome(enabled=False, result=CaptureResult())
     accounting = capture_usage(
