@@ -231,17 +231,21 @@ def run_coordinator(
     behavior = behavior_identity(cfg) if not start_if_missing else None
     handles: dict[int, Any] = {}
 
-    if old is not None and old.version == __version__ and _route_owner_state(old) in {"dead", "reused"}:
+    if old is not None and (owner_state := _route_owner_state(old)) in {"dead", "reused"}:
         if not start_if_missing:
             raise RuntimeError("coordinator inactive state is unconfirmed")
-        if breadcrumb.read_breadcrumb(routing_root) is not None or table.get("previous") is not None:
-            raise RuntimeError("previous cutover remains unsettled; owner-led recovery is required")
+        if os.path.lexists(breadcrumb.breadcrumb_path(routing_root)) or table.get("previous") is not None:
+            raise RuntimeError(
+                f"previous cutover remains unsettled with a {owner_state} coordinator "
+                f"(pid {old.pid}, version {old.version}); owner-led recovery is required"
+            )
         stale = old
 
         def refuse_stale(current: dict[str, Any] | None) -> str | None:
             verify_selected()
             if (
                 current != raw or routing.read_table(routing_root, strict=True) != table
+                or os.path.lexists(breadcrumb.breadcrumb_path(routing_root))
                 or _route_owner_state(stale) not in {"dead", "reused"}
             ):
                 return "stale coordinator ownership changed or is unconfirmed"
@@ -364,11 +368,18 @@ def run_coordinator(
     )
     if breadcrumb.read_breadcrumb(routing_root) is not None:
         raise RuntimeError("previous cutover remains unsettled; owner-led recovery is required")
+    previous_raw = (routing.read_table(routing_root, strict=True) or {}).get("previous") if old is None else None
+    if previous_raw is not None:
+        previous = routing.Endpoint.from_dict(previous_raw) if isinstance(previous_raw, dict) else None
+        if previous is None or _route_owner_state(previous) not in {"dead", "reused"}:
+            raise RuntimeError("retained previous coordinator is not confirmed stale; owner-led recovery is required")
 
     def guard(current: dict[str, Any] | None) -> str | None:
         verify_selected()
         if current != raw:
             return "Source startup predecessor changed"
+        if old is None and (routing.read_table(routing_root, strict=True) or {}).get("previous") != previous_raw:
+            return "Source startup previous generation changed"
         if old is not None and not old_is_live():
             return "Source startup predecessor native ownership is unconfirmed"
         return None
@@ -472,6 +483,7 @@ def run_coordinator(
         version=__version__, spawn_passive=spawn, health_check=probe,
         make_client=make_client,
         pick_free_port=pick_free_port, refuse_old=guard, expected_old=old,
+        preserve_raw_active=old is None,
         routing_mod=LeaseCoordinatedRouting(routing, verify_selected),
         self_retirement=True, activate_successor=activate,
         serving_health_check=lambda host, port: probe(host, port, active=True),
