@@ -2719,8 +2719,11 @@ unchanged and records their physical identities in a private root-local
 present shared frontdoors without a valid matching proof; a legacy sealed
 installation must republish its own frontdoors with an updated installer
 before retrying removal. An older installer or uninstaller does not enforce
-the new proof contract. Rollback restores the original file identities under
-publication custody. A committed installation with unavailable proof storage
+the new proof contract. Before starting an incoming Manager, the installer
+retains incumbent launchers under publication custody. Private rollback
+records let the next installer safely release an interrupted attempt's
+retained files. Rollback restores the original file identities. A committed
+installation with unavailable proof storage
 warns without undoing selection; republishing repairs the proof before removal.
 The daemon's existing spawn lease prevents ordinary
 service startup during removal;

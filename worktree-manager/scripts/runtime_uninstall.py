@@ -26,7 +26,8 @@ import versioned_runtime as runtime
 SCRIPTS = Path(__file__).absolute().parent
 INVENTORY = ".manager-artifacts.json"
 FRONTDOOR_PROOF = ".manager-frontdoors.json"
-FRONTDOOR_NAMES = ("worktree-manager", "worktree-manager.cmd", "worktree-manager.ps1")
+LEGACY_FRONTDOORS = ("worktree-manager", "worktree-manager.cmd", "worktree-manager.ps1")
+APPLICATION_COMMANDS = frozenset({"worktree-manager", "worktree-manager-install"})
 FRONTDOOR_SCHEMA = "worktree-manager.frontdoor-publication"
 FRONTDOOR_LIMIT = 64 * 1024
 CONTRACT = {
@@ -223,6 +224,23 @@ def _manager_layout(slot: Path) -> tuple[dict[str, Any], Path, Path]:
     return project, contract, slot
 
 
+def _shared_frontdoor_names(slot: Path) -> frozenset[str]:
+    declaration = slot / "application.json"
+    if not os.path.lexists(declaration):
+        return frozenset(LEGACY_FRONTDOORS if os.name == "nt" else LEGACY_FRONTDOORS[:1])
+    _plain(declaration)
+    if not declaration.is_file():
+        raise ValueError("Manager application declaration is not a regular file")
+    commands = _json(declaration).get("commands", ["worktree-manager"])
+    if (
+        not isinstance(commands, list) or "worktree-manager" not in commands
+        or any(not isinstance(command, str) or command not in APPLICATION_COMMANDS for command in commands)
+        or len(set(commands)) != len(commands)
+    ):
+        raise ValueError("Manager application declaration names unsupported shared commands")
+    return frozenset(command + suffix for command in commands for suffix in ("", ".sh", ".cmd", ".ps1"))
+
+
 def seal_inventory(
     slot: Path, *, frontdoors: dict[str, str], provider: dict[str, Any],
     on_progress: Callable[[], None] | None = None,
@@ -233,6 +251,8 @@ def seal_inventory(
         raise ValueError("Manager inventory requires an unfinished, unsealed candidate")
     _project, contract, _source = _manager_layout(slot)
     _contract(contract)
+    if frontdoors and set(frontdoors) != _shared_frontdoor_names(slot):
+        raise ValueError("Manager construction inventory names unexpected shared commands")
     record = {
         "schema": "worktree-manager.artifact-inventory", "version": 1,
         "generation": slot.name, "slot": _state(slot),
@@ -332,6 +352,9 @@ def _validate_inventory(slot: Path) -> dict[str, Any]:
 def record_frontdoor_publication(root: Path, generation: str, created: dict[Path, Any]) -> None:
     """Persist the created shared commands while their publication leases are held."""
     publication = runtime._runtime_component("versioned_runtime_publication")
+    names = {path.name for path in created}
+    if len(names) != len(created) or names != _shared_frontdoor_names(root / "versions" / generation):
+        raise ValueError("Manager publication names unexpected shared commands")
     if any(publication.state_path(command) != state for command, state in created.items()):
         raise ValueError("Manager frontdoor changed before ownership was recorded")
     record = {
@@ -428,12 +451,13 @@ def _integration(root: Path, record: dict[str, Any]) -> tuple[dict[Path, Any], A
     if selected and selected != "worktree-manager":
         raise ValueError("Another control-plane provider is selected")
     publication = runtime._runtime_component("versioned_runtime_publication")
-    if set(record["frontdoors"]) - set(FRONTDOOR_NAMES):
+    shareable = _shared_frontdoor_names(root / "versions" / record["generation"])
+    if set(record["frontdoors"]) - shareable:
         raise ValueError("Inventory names an unknown frontdoor")
     proof, states = _frontdoor_proof(root, record, publication)
     owned = {}
     if local_bin.exists():
-        for name in FRONTDOOR_NAMES:
+        for name in sorted(shareable | set(LEGACY_FRONTDOORS)):
             path = local_bin / name
             state = publication.state_path(path)
             if state is None:

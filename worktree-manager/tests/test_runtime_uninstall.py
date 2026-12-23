@@ -615,6 +615,104 @@ def test_owned_frontdoors_do_not_require_discovery(
     assert (card.read_bytes() if card.exists() else None) == card_bytes
 
 
+def test_manager_application_publication_and_removal_bind_only_its_profile_commands(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = tmp_path / "manager-app"
+    slot = root / "versions" / "1.2.3"
+    with runtime.construction_lease(root, slot.name):
+        environment = slot / ".venv"
+        libraries = (environment / "Lib" if os.name == "nt" else environment / "lib" / "python3.13")
+        packages = libraries / "site-packages"
+        distribution = packages / "copilot_extensions_worktree_manager-1.2.3.dist-info"
+        distribution.mkdir(parents=True)
+        (distribution / "METADATA").write_text(
+            "Name: copilot-extensions-worktree-manager\nVersion: 1.2.3\n", encoding="utf-8",
+        )
+        references = packages / "worktree_manager" / "_runtime_assets" / "references"
+        references.mkdir(parents=True)
+        shutil.copyfile(SOURCE / "references" / "uninstall-contract.json", references / "uninstall-contract.json")
+        (slot / "application.json").write_text(json.dumps({
+            "name": "worktree-manager", "commands": ["worktree-manager", "worktree-manager-install"],
+        }), encoding="utf-8")
+        shutil.copyfile(
+            SOURCE.parent / "libs" / "installer-engine" / "runtime_application_binstubs.py",
+            slot / "runtime_application_binstubs.py",
+        )
+        python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        python.parent.mkdir()
+        shutil.copyfile(sys.executable, python)
+        stubs = si._expected_binstub_contents(application_slot=slot)
+        removal.seal_inventory(slot, frontdoors=stubs, provider=si._expected_control_plane_provider_manifest(root=root))
+        runtime.mark_complete(root, slot.name, payload_hash="a" * 64)
+    result = si._complete_slot(slot, slot, slot.name, root, previous=None, was_current=False, reused=False)
+    assert {Path(path).name for path in result.binstubs} == set(stubs)
+    ownership = json.loads((root / removal.FRONTDOOR_PROOF).read_bytes())
+    assert set(ownership["frontdoors"]) == set(stubs)
+    local = tree_bytes(root / "bin")
+    assert len(local) > len(stubs) and "setup.sh" in local
+    assert removal.uninstall(root, apply=True, as_json=True) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "removed"
+    assert not slot.exists() and all(not (si.local_bin() / name).exists() for name in stubs)
+    assert tree_bytes(root / "bin") == local
+
+
+def test_refused_launcher_retention_precedes_incoming_startup(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = tmp_path / "manager"
+    slot = fixture_slot(root)
+    stub = si.local_bin() / si._primary_binstub_name()
+    os.link(stub, stub.with_name("independently-linked"))
+    before = tree_bytes(tmp_path)
+
+    def startup(_slot: Path) -> None:
+        pytest.fail("unretained incumbent launcher must prevent incoming startup")
+
+    with pytest.raises(ValueError, match="single-link"):
+        si._complete_slot(slot, slot / "payload", slot.name, root, previous=slot.name,
+                          was_current=True, reused=True, after_activate=startup, transactional_activation=True)
+    observed = tree_bytes(tmp_path)
+    assert {name: observed[name] for name in before} == before
+    extras = [Path(name) for name in observed.keys() - before.keys()]
+    assert {path.name for path in extras} == {"before.0", "before.1", "context.json"}
+    assert all(path.parent.parent == Path("manager", ".installer-inputs") for path in extras)
+    assert capsys.readouterr().out == ""
+
+
+def test_retry_recovers_a_backup_left_before_replacement(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = tmp_path / "manager"
+    slot = fixture_slot(root)
+    stub = si.local_bin() / si._primary_binstub_name()
+    child = """
+import os, sys
+from pathlib import Path
+sys.path[:0] = sys.argv[1:3]
+from self_install_recovery import FrontdoorTransaction
+import versioned_runtime
+root, target = map(Path, sys.argv[3:])
+publication = versioned_runtime._runtime_component("versioned_runtime_publication")
+with publication.target_leases(root, [target]):
+    FrontdoorTransaction(publication).retain(target)
+    os._exit(17)
+"""
+    abandoned = run_owned([
+        getattr(sys, "_base_executable", sys.executable), "-I", "-S", "-B", "-c", child,
+        str(SOURCE / "scripts"), str(SOURCE / "src" / "worktree_manager"), str(root), str(stub),
+    ], timeout=15)
+    assert abandoned.returncode == 17, abandoned.stdout + abandoned.stderr
+    assert stub.lstat().st_nlink == 2
+    result = si._complete_slot(slot, slot / "payload", slot.name, root,
+                               previous=slot.name, was_current=True, reused=True)
+    assert result.action == "already-current" and stub.lstat().st_nlink == 1
+    assert not list(stub.parent.glob(".*.rollback"))
+    assert not list(stub.parent.glob(".*.manager-rollback.json"))
+    assert removal.uninstall(root, apply=True, as_json=True) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "removed"
+
+
 def test_uncommitted_publication_restores_the_original_shared_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:

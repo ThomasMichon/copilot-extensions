@@ -435,6 +435,8 @@ def _expected_frontdoor_contents(application_slot: Path | None) -> dict[Path, st
     result = {local_bin() / name: body for name, body in globals_text.items()}
     if application_slot is not None:
         root = application_slot.parent.parent
+        if root / "bin" == local_bin():
+            raise ValueError("Manager root-local and shared command directories must be distinct")
         result.update({root / "bin" / name: body for name, body in globals_text.items()})
         setup = _application_launchers(application_slot).global_binstubs(
             "setup", "WORKTREE_MANAGER_ROOT", ".worktree-manager", root=root,
@@ -633,27 +635,8 @@ def _deploy_binstubs(
                 p.chmod(0o755)
         else:
             publication = _runtime_installer().runtime._runtime_component("versioned_runtime_publication")
-            temporary = p.with_name(f".{p.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
-            try:
-                with os.fdopen(publication._created_file(temporary), "wb") as stream:
-                    stream.write(body.encode("utf-8"))
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                if os.name != "nt":
-                    temporary.chmod(0o755)
-                created = publication.state_path(temporary)
-                if _retain is not None:
-                    _retain(p)
-                replace = publication.replace_selector if application_slot is None else _replace_with_retry
-                try:
-                    replace(temporary, p)
-                finally:
-                    if _published is not None and not temporary.exists():
-                        _published[p] = created
-                if created is None or publication.state_path(p) != created:
-                    raise RuntimeError(f"Manager command changed during publication: {p}")
-            finally:
-                temporary.unlink(missing_ok=True)
+            replace = publication.replace_selector if application_slot is None else _replace_with_retry
+            publish_frontdoor(p, body, publication, replace, _published, _retain)
         if p.parent == lb:
             written.append(p)
     return written
@@ -717,7 +700,7 @@ def _acquire_install_cutover_lease(root: Path) -> tuple[Any, ModuleType]:
 
 
 from .self_install_recovery import reap_stranded_cutover_passive as _reap_stranded_cutover_passive  # noqa: F401 -- compatibility test seam
-from .self_install_recovery import FrontdoorTransaction, settle_frontdoors
+from .self_install_recovery import FrontdoorTransaction, publish_frontdoor, settle_frontdoors
 
 
 # ── legacy artifact recognition + cleanup ────────────────────────────────
@@ -901,8 +884,10 @@ def _complete_slot(
     before_publish: Callable[[], None] | None = None,
     after_activate: Callable[[Path], object] | None = None, transactional_activation: bool = False,
 ) -> SelfInstallResult:
-    stubs: list[Path] = []
     application_slot = slot if (slot / "application.json").is_file() else None
+    local = local_bin()
+    stubs = [local / name for name in _expected_binstub_contents(application_slot=application_slot)]
+    targets = list(_expected_frontdoor_contents(application_slot))
     installer = _runtime_installer()
     publication = installer.runtime._runtime_component("versioned_runtime_publication")
     frontdoors = FrontdoorTransaction(publication)
@@ -910,22 +895,22 @@ def _complete_slot(
     interrupted: BaseException | None = None
 
     def publish_frontdoors() -> None:
-        nonlocal stubs, started, leased, interrupted
+        nonlocal started, leased, interrupted
         if not leased:
-            publication_custody.enter_context(publication.target_leases(root, list(_expected_frontdoor_contents(application_slot))))
+            publication_custody.enter_context(publication.target_leases(root, targets))
             leased = True
         if not started:
             if before_publish is not None:
                 before_publish()
             if transactional_activation and after_activate is not None:
+                for path in targets:
+                    frontdoors.retain(path)
                 try:
                     after_activate(slot)
                 except installer.ActivationStarted as committed:
                     interrupted = committed.interruption
                 started = True
-        stubs = _deploy_binstubs(
-            application_slot=application_slot, _published=frontdoors.created, _retain=frontdoors.retain,
-        )
+        _deploy_binstubs(application_slot=application_slot, _published=frontdoors.created, _retain=frontdoors.retain)
 
     def mark_selected() -> None:
         nonlocal selected
@@ -934,7 +919,7 @@ def _complete_slot(
         selected = True
 
     def finish_publication() -> None:
-        if stubs:
+        if frontdoors.created:
             ownership = importlib.import_module("runtime_uninstall")
             ownership.record_frontdoor_publication(root, slot.name, {p: frontdoors.created[p] for p in stubs})
         _reconcile_control_plane_provider_manifest(payload, root)

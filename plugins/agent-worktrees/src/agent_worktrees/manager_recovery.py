@@ -148,50 +148,46 @@ def _prepare_project_adoption_evidence(
     )
     if probe.returncode == 0:
         return
-    legacy = _strict_legacy_alias(adoption)
-    if legacy is not None:
-        _write_adoption_evidence(legacy, evidence, advisory_supported=False)
-        return
-    adoption.verify()
+    strict = _strict_adoption_evidence(adoption)
+    if strict is None:
+        raise RecoveryRefused("Selected Manager reader cannot verify advisory registration evidence")
+    _write_adoption_evidence(strict, evidence, advisory_supported=False)
+
+
+def _strict_adoption_evidence(adoption: Adoption) -> Adoption | None:
     entries = tuple(sorted(adoption.registry.glob("*.json")))
-    registrations = tuple(path.name for path in entries)
-    if adoption.advisory_cards == "canonical" and entries == (adoption.registry / "worktree-manager.json",):
-        card = entries[0]
+    if len(entries) != 1:
+        return None
+    card = entries[0]
+    evidence = adoption.evidence
+    if adoption.advisory_cards == "legacy-alias":
+        if adoption.registrations != (card.name,) or not any(
+            path == card and digest is not None for path, digest in evidence
+        ):
+            return None
+    elif adoption.advisory_cards == "canonical" and card.name == "worktree-manager.json":
+        adoption.verify()
         body = _read(card)
-        if body is not None:
-            try:
-                document = json.loads(body)
-                manifest = providers._parse_control_plane_provider_manifest(
-                    document, source_path=str(card), selected_root=adoption.root,
-                )
-            except (TypeError, ValueError, RecursionError):
-                pass
-            else:
-                if (
-                    manifest.provider == "worktree-manager"
-                    and type(document.get("schema_version")) is int
-                    and document.get("minimum_version") == providers._MANAGER_VERSION_FLOOR
-                    and _is_generated_legacy_card(manifest, adoption.root, adoption.command)
-                ):
-                    strict = replace(
-                        adoption, advisory_cards="", registrations=registrations,
-                        evidence=(*adoption.evidence, (card, hashlib.sha256(body).hexdigest())),
-                    )
-                    strict.verify()
-                    _write_adoption_evidence(strict, evidence, advisory_supported=False)
-                    return
-    raise RecoveryRefused("Selected Manager reader cannot verify advisory registration evidence")
-
-
-def _strict_legacy_alias(adoption: Adoption) -> Adoption | None:
-    if adoption.advisory_cards != "legacy-alias" or len(adoption.registrations) != 1:
+        if body is None:
+            return None
+        try:
+            document = json.loads(body)
+            manifest = providers._parse_control_plane_provider_manifest(
+                document, source_path=str(card), selected_root=adoption.root,
+            )
+        except (TypeError, ValueError, RecursionError):
+            return None
+        if not (
+            manifest.provider == "worktree-manager"
+            and type(document.get("schema_version")) is int
+            and document.get("minimum_version") == providers._MANAGER_VERSION_FLOOR
+            and _is_generated_legacy_card(manifest, adoption.root, adoption.command)
+        ):
+            return None
+        evidence = (*evidence, (card, hashlib.sha256(body).hexdigest()))
+    else:
         return None
-    alias = adoption.registry / adoption.registrations[0]
-    if not any(path == alias and digest is not None for path, digest in adoption.evidence):
-        return None
-    strict = replace(adoption, advisory_cards="")
-    if tuple(path.name for path in sorted(strict.registry.glob("*.json"))) != strict.registrations:
-        return None
+    strict = replace(adoption, advisory_cards="", registrations=(card.name,), evidence=evidence)
     strict.verify()
     return strict
 
@@ -222,9 +218,9 @@ def _negotiate_source_recovery(
 
     if supports(bool(adoption.advisory_cards)):
         return adoption
-    legacy = _strict_legacy_alias(adoption)
-    if legacy is not None and supports(False):
-        return legacy
+    strict = _strict_adoption_evidence(adoption)
+    if strict is not None and supports(False):
+        return strict
     raise RecoveryRefused("Selected Manager source has an incompatible recovery protocol")
 
 

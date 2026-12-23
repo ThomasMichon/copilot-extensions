@@ -2,16 +2,97 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
+import re
 import stat
+import sys
 from collections.abc import Callable
+from dataclasses import asdict
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 import uuid
 
 log = logging.getLogger(__name__)
+_ESCROW_SCHEMA = "worktree-manager.frontdoor-rollback-v1"
+_ESCROW_LIMIT = 8192
+
+
+def _journal(path: Path) -> Path:
+    return path.with_name(f".{path.name}.manager-rollback.json")
+
+
+def _reserve_backup(path: Path, original: Any, publication: ModuleType) -> Path:
+    backup = path.with_name(f".{path.name}.{uuid.uuid4().hex}.rollback")
+    record = {"schema": _ESCROW_SCHEMA, "target": str(path), "backup": backup.name, "original": asdict(original)}
+    fd, name = publication._temporary_file(path.parent, ".manager-rollback-")
+    stage = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write((json.dumps(record, sort_keys=True) + "\n").encode())
+            stream.flush()
+            os.fsync(stream.fileno())
+        publication._publish_receipt(stage, _journal(path))
+        if sys.platform != "win32":
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    finally:
+        stage.unlink(missing_ok=True)
+    return backup
+
+
+def _check_link(path: Path, original: Any, *, links: int) -> None:
+    info = path.lstat()
+    # Windows name-based stats synthesize execute bits from extensions.
+    if (
+        not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
+        or (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink)
+        != (original.device, original.inode, original.size, original.modified, links)
+    ):
+        raise ValueError(f"Manager original frontdoor changed before publication: {path}")
+
+
+def _retire_backup(path: Path, publication: ModuleType) -> None:
+    journal = _journal(path)
+    state = publication.state_path(journal, private=True, max_bytes=_ESCROW_LIMIT)
+    if state is None:
+        return
+    try:
+        record = json.loads(publication.CopyPublication._bytes(journal, state), object_pairs_hook=publication._pairs)
+    except RecursionError as error:
+        raise ValueError(f"Invalid Manager frontdoor rollback record: {journal}") from error
+    if (
+        not isinstance(record, dict) or set(record) != {"schema", "target", "backup", "original"}
+        or record["schema"] != _ESCROW_SCHEMA
+        or not isinstance(record["target"], str) or Path(record["target"]) != path
+        or not isinstance(record["backup"], str)
+        or re.fullmatch(re.escape(f".{path.name}.") + r"[0-9a-f]{32}\.rollback", record["backup"]) is None
+    ):
+        raise ValueError(f"Invalid Manager frontdoor rollback record: {journal}")
+    backup = path.with_name(record["backup"])
+    original = publication.PhysicalState.parse(record["original"])
+    try:
+        info = backup.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if info.st_nlink == 2:
+            # An interrupted publisher may not yet have replaced the live name.
+            _check_link(path, original, links=2)
+            _check_link(backup, original, links=2)
+        elif publication.state_path(backup) != original:
+            raise ValueError(f"Unattributed Manager frontdoor rollback file: {backup}")
+        if publication.state_path(journal, private=True, max_bytes=_ESCROW_LIMIT) != state:
+            raise ValueError(f"Manager frontdoor rollback record changed: {journal}")
+        backup.unlink()
+    if publication.state_path(journal, private=True, max_bytes=_ESCROW_LIMIT) != state:
+        raise ValueError(f"Manager frontdoor rollback record changed: {journal}")
+    journal.unlink()
 
 
 class FrontdoorTransaction:
@@ -28,24 +109,23 @@ class FrontdoorTransaction:
                 raise RuntimeError(f"Manager frontdoor changed before publication retry: {path}")
             return
         if path in self.originals:
+            saved = self.originals[path]
+            if saved is not None:
+                _check_link(path, saved[1], links=2)
+                _check_link(saved[0], saved[1], links=2)
+            elif self.publication.state_path(path) is not None:
+                raise ValueError(f"Unexpected Manager frontdoor before publication: {path}")
             return
+        _retire_backup(path, self.publication)
         original = self.publication.state_path(path)
         if original is None:
             self.originals[path] = None
             return
-        backup = path.with_name(f".{path.name}.{uuid.uuid4().hex}.rollback")
-        os.link(path, backup, follow_symlinks=False)
+        backup = _reserve_backup(path, original, self.publication)
         self.originals[path] = (backup, original)
-        for name in (path, backup):
-            info = name.lstat()
-            # Windows name-based stats synthesize execute bits from extensions.
-            if (
-                not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400
-                or (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink) != (
-                    original.device, original.inode, original.size, original.modified, 2,
-                )
-            ):
-                raise RuntimeError(f"Manager original frontdoor changed before publication: {path}")
+        os.link(path, backup, follow_symlinks=False)
+        _check_link(path, original, links=2)
+        _check_link(backup, original, links=2)
 
     def recover(self) -> None:
         for path, created in self.created.items():
@@ -64,19 +144,41 @@ class FrontdoorTransaction:
                     raise RuntimeError(f"Manager restored frontdoor changed: {path}")
 
     def discard(self) -> None:
-        for saved in self.originals.values():
+        for path, saved in self.originals.items():
             if saved is None:
                 continue
-            backup, original = saved
             try:
-                info = backup.lstat()
-                if (info.st_dev, info.st_ino) != (original.device, original.inode):
-                    raise OSError("retained frontdoor was replaced")
-                backup.unlink()
-            except FileNotFoundError:
-                continue
-            except OSError as error:
-                log.warning("Could not release Manager frontdoor rollback file %s: %s", backup, error)
+                _retire_backup(path, self.publication)
+            except (OSError, ValueError) as error:
+                log.warning("Could not release Manager frontdoor rollback file for %s: %s", path, error)
+
+
+def publish_frontdoor(
+    path: Path, body: str, publication: ModuleType, replace: Callable[[Path, Path], None],
+    published: dict[Path, Any] | None, retain: Callable[[Path], None] | None,
+) -> None:
+    stage = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    try:
+        with os.fdopen(publication._created_file(stage), "wb") as stream:
+            stream.write(body.encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.name != "nt":
+            stage.chmod(0o755)
+        created = publication.state_path(stage)
+        if created is None:
+            raise RuntimeError(f"Manager command staging disappeared: {path}")
+        if retain is not None:
+            retain(path)
+        try:
+            replace(stage, path)
+        finally:
+            if published is not None and not stage.exists():
+                published[path] = created
+        if publication.state_path(path) != created:
+            raise RuntimeError(f"Manager command changed during publication: {path}")
+    finally:
+        stage.unlink(missing_ok=True)
 
 
 def settle_frontdoors(
