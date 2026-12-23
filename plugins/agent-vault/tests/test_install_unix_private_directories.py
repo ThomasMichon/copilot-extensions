@@ -30,9 +30,10 @@ def packaged_installer(stamp_home: Path) -> Path:
     scripts = payload / "scripts"
     scripts.mkdir(parents=True)
     shutil.copyfile(INSTALLER.parent.parent / "plugin.json", payload / "plugin.json")
-    shutil.copyfile(ENGINE, scripts / ENGINE.name)
-    shutil.copyfile(INSTALLER.with_name("runtime-activation.sh"), scripts / "runtime-activation.sh")
-    for name in ("bootstrap-uv.sh", "installer-instance-python-version.txt"):
+    shutil.copyfile(INSTALLER.parent.parent / "pyproject.toml", payload / "pyproject.toml")
+    for name in ("runtime-activation.sh", "source-runtime.sh", "uninstall-runtime.sh", "vault_linux_install_path.py"):
+        shutil.copyfile(INSTALLER.with_name(name), scripts / name)
+    for name in (ENGINE.name, "bootstrap-uv.sh", "installer-instance-python-version.txt", "installer_engine_stop.py"):
         shutil.copyfile(ENGINE.with_name(name), scripts / name)
     original = INSTALLER.read_text(encoding="utf-8")
     source = '. "$SCRIPT_DIR/../../../libs/installer-engine/installer-engine.sh"'
@@ -43,7 +44,7 @@ def packaged_installer(stamp_home: Path) -> Path:
 
 
 def _invoke(
-    home: Path, *args: str, packaged: Path | None = None, action: str = "stamp",
+    home: Path, *args: str, packaged: Path | None = None, action: str | None = None,
     colliding_stage: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     bash = shutil.which("bash")
@@ -59,11 +60,10 @@ def _invoke(
     }
     if "UV_PYTHON_INSTALL_DIR" in os.environ:
         env["UV_PYTHON_INSTALL_DIR"] = os.environ["UV_PYTHON_INSTALL_DIR"]
-    command = [str(INSTALLER), action, *args]
-    if packaged is not None:
+    if packaged is not None and action is None:
         env["COPILOT_PLUGIN_INSTALL_SMOKE"] = "1"
         env["COPILOT_PLUGIN_INSTALL_SMOKE_SLEEP"] = "0"
-        command = [str(packaged), "status", *args]
+    command = [str(packaged or INSTALLER), action or ("status" if packaged else "stamp"), *args]
     launch = "umask 002; exec \"$@\""
     if colliding_stage:
         launch = (
@@ -163,6 +163,59 @@ def test_service_provision_refusal_preserves_selected_profile_and_unit(stamp_hom
     assert not (stamp_home / "systemctl.calls").exists()
     assert stat.S_IMODE(run.stat().st_mode) == 0o500
     assert {path: path.read_text(encoding="utf-8") for path in incumbent} == incumbent
+
+
+@pytest.mark.parametrize("action", ["status", "stop"])
+def test_shell_only_marketplace_commands_do_not_need_a_stage_or_bootstrap(
+    stamp_home: Path, packaged_installer: Path, action: str,
+) -> None:
+    root = stamp_home / ".agent-vault"
+    root.mkdir()
+    root.chmod(0o775)
+    tools = stamp_home / "test-bin"
+    tools.mkdir()
+    for name, body in (("uv", "touch \"$HOME/uv-called\"; exit 92"), ("systemctl", "exit 1")):
+        tool = tools / name
+        tool.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        tool.chmod(0o700)
+
+    result = _invoke(stamp_home, packaged=packaged_installer, action=action)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert ("No deploy manifest" if action == "status" else "service not running") in result.stdout
+    assert not list(root.iterdir())
+    assert not (stamp_home / "uv-called").exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux ACL preflight and native removal")
+def test_marketplace_uninstall_dispatches_removal_without_managed_bootstrap(
+    stamp_home: Path, packaged_installer: Path,
+) -> None:
+    root = stamp_home / ".agent-vault"
+    root.mkdir(mode=0o700)
+    tools = stamp_home / "test-bin"
+    tools.mkdir()
+    (tools / "python3").symlink_to(sys.executable)
+    for name, body in (("uv", "touch \"$HOME/uv-called\"; exit 92"), ("systemctl", 'test "$2" = daemon-reload')):
+        tool = tools / name
+        tool.write_text(f"#!/bin/sh\n{body}\n", encoding="utf-8")
+        tool.chmod(0o700)
+    # Keep the real selection, staging, and lock, but do not census host processes to test dispatch.
+    packaged_installer.with_name("installer_engine_uninstall.py").write_text(
+        "import pathlib, sys\n"
+        "root = pathlib.Path(sys.argv[sys.argv.index('--root') + 1])\n"
+        "with (root / 'removal.calls').open('a') as log:\n"
+        "    log.write(sys.argv[-1] + '\\n')\n",
+        encoding="utf-8",
+    )
+    state = root / "state"
+    state.write_text("retained", encoding="utf-8")
+
+    result = _invoke(stamp_home, packaged=packaged_installer, action="uninstall")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (root / ".install-stage").is_dir()
+    assert (root / "removal.calls").read_text(encoding="utf-8").splitlines() == ["--check", "--remove-runtime"]
+    assert state.read_text(encoding="utf-8") == "retained"
+    assert not (stamp_home / "uv-called").exists()
 
 
 @pytest.mark.parametrize("legacy", [False, True])

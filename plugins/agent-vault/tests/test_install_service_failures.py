@@ -24,12 +24,12 @@ def _functions() -> str:
     for name in (
         "_vault_selected_generation", "_publish_service_assets", "_install_service",
         "_prepare_service_installation", "_write_askpass", "do_install", "do_update",
-        "do_start",
+        "do_start", "_prepare_vault_directory",
     ):
         match = re.search(rf"^{name}\(\) \{{.*?^\}}", text, re.M | re.S)
         assert match, name
         bodies.append(match.group())
-    directory = re.search(r"^_prepare_vault_directory\(\) \(.*?^\)", text, re.M | re.S)
+    directory = re.search(r"^_prepare_vault_directory_macos\(\) \(.*?^\)", text, re.M | re.S)
     assert directory
     bodies.append(directory.group())
     return "\n".join(bodies)
@@ -165,7 +165,7 @@ export RESTARTED={shlex.quote(str(tmp_path / 'restarted'))}
 active_checks=0
 manager_failed=0
 _active_vault_python() {{ printf '%s\\n' "$LINK_PYTHON"; }}
-_bootstrap_python() {{ printf '%s\\n' {shlex.quote(sys.executable)}; }}
+_vault_acl_python() {{ printf '%s\\n' {shlex.quote(sys.executable)}; }}
 _ensure_runtime() {{
     if [[ "$SCENARIO" == askpass-* ]]; then _write_askpass || return 1; else printf '%s\\n' 'runtime-ready'; fi
     if [[ "$SCENARIO" == *-rendezvous ]]; then printf '%s\\n' incoming > "$INSTALL_DIR/current-version"; fi

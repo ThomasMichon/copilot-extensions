@@ -81,20 +81,35 @@ _bootstrap_python() {
     vault_bootstrap_python
 }
 
-_prepare_vault_directory() (
+_vault_acl_python() {
+    if [[ "$ACTION" == uninstall ]]; then
+        . "$SCRIPT_DIR/uninstall-runtime.sh" || return 1
+        _uninstall_external_python "${INSTALL_DIR:-$HOME/.agent-vault}"
+    else
+        _bootstrap_python
+    fi
+}
+
+unset vault_acl_python
+_prepare_vault_directory() {
+    case "${OSTYPE:-}" in
+        linux*)
+            if [[ -z "${vault_acl_python:-}" ]]; then vault_acl_python="$(_vault_acl_python)" || return 1; fi
+            "$vault_acl_python" -I -S -B "$SCRIPT_DIR/vault_linux_install_path.py" "$1"
+            ;;
+        darwin*) _prepare_vault_directory_macos "$1" ;;
+        *) _fail "Vault directory ACL inspection requires Linux or macOS"; return 1 ;;
+    esac
+}
+
+_prepare_vault_directory_macos() (
     local path="$1" component expected attributes owner mode listing permissions delete_denial=0
     local mac_home_acl='^[[:blank:]]*0:[[:blank:]]+(group:)?everyone[[:blank:]]+deny[[:blank:]]+delete$'
-    local acl_python
     local -a components
     if [[ "$UID" != "$EUID" || "$path" != /* || "$path" == *$'\n'* || "$path/" == */../* ]]; then
         _fail "Vault directory requires the serving user and an unredirected path: $path"
         return 1
     fi
-    case "${OSTYPE:-}" in
-        linux*) acl_python="$(_bootstrap_python)" || return 1 ;;
-        darwin*) ;;
-        *) _fail "Vault directory ACL inspection requires Linux or macOS"; return 1 ;;
-    esac
     cd -P / || return 1
     IFS=/ read -r -a components <<< "$path"
     owner=0 mode=0
@@ -121,33 +136,17 @@ _prepare_vault_directory() (
             _fail "Vault directory path is group- or world-writable; inspect and recover it explicitly: $expected"
             return 1
         fi
-        if [[ "$OSTYPE" == linux* ]]; then
-            if ! "$acl_python" -I -S -B -c '
-import errno, os
-for key in ("system.posix_acl_access", "system.posix_acl_default"):
-    try:
-        os.getxattr(".", key, follow_symlinks=False)
-    except OSError as error:
-        if error.errno == errno.ENODATA:
-            continue
-    raise SystemExit(1)
-'; then
+        listing="$(LC_ALL=C /bin/ls -lde .)" || return 1
+        read -r permissions _ <<< "$listing"
+        delete_denial=0
+        if [[ "$listing" == *$'\n'* || "$permissions" == *[+?] ]]; then
+            # Permit only the standard macOS ancestor restriction, never a grant or an inherited ACL.
+            if [[ "$permissions" == *[+@] && "$listing" == *$'\n'* &&
+                  "${listing#*$'\n'}" =~ $mac_home_acl ]]; then
+                delete_denial=1
+            else
                 _fail "Vault directory path has unverifiable access control entries: $expected"
                 return 1
-            fi
-        else
-            listing="$(LC_ALL=C /bin/ls -lde .)" || return 1
-            read -r permissions _ <<< "$listing"
-            delete_denial=0
-            if [[ "$listing" == *$'\n'* || "$permissions" == *[+?] ]]; then
-                # Permit only the standard macOS ancestor restriction, never a grant or an inherited ACL.
-                if [[ "$permissions" == *[+@] && "$listing" == *$'\n'* &&
-                      "${listing#*$'\n'}" =~ $mac_home_acl ]]; then
-                    delete_denial=1
-                else
-                    _fail "Vault directory path has unverifiable access control entries: $expected"
-                    return 1
-                fi
             fi
         fi
     done
@@ -162,15 +161,18 @@ for key in ("system.posix_acl_access", "system.posix_acl_default"):
     fi
 )
 
-if [[ "$PLUGIN_DIR" == */.copilot/installed-plugins/* ]]; then
-    stage_payload_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$PLUGIN_DIR/plugin.json" | head -1)"
-    [[ "$stage_payload_name" == agent-vault ]] || { _fail 'Vault staging requires the agent-vault plugin identity'; exit 1; }
-    _prepare_vault_directory "$HOME/.agent-vault" || exit 1
-    _prepare_vault_directory "$HOME/.agent-vault/.install-stage" || exit 1
-    if [[ -n "$INSTALL_DIR" && "$INSTALL_DIR" != /* ]]; then
-        set -- "$@" --install-dir "$PWD/$INSTALL_DIR"
+# These shell-only handlers do not consume the payload or write a Vault stage.
+if [[ "$ACTION" != status && "$ACTION" != stop ]] || [[ -n "${COPILOT_PLUGIN_INSTALL_SMOKE:-}" ]]; then
+    if [[ "$PLUGIN_DIR" == */.copilot/installed-plugins/* ]]; then
+        stage_payload_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$PLUGIN_DIR/plugin.json" | head -1)"
+        [[ "$stage_payload_name" == agent-vault ]] || { _fail 'Vault staging requires the agent-vault plugin identity'; exit 1; }
+        if [[ -n "$INSTALL_DIR" && "$INSTALL_DIR" != /* ]]; then
+            INSTALL_DIR="$PWD/$INSTALL_DIR"
+            set -- "$@" --install-dir "$INSTALL_DIR"
+        fi
+        _prepare_vault_directory "$HOME/.agent-vault" || exit 1
+        _prepare_vault_directory "$HOME/.agent-vault/.install-stage" || exit 1
     fi
-fi
 
 # === install-contract:v4 self-stage -- keep byte-identical across plugins ===
 # dotfiles #935: a plugin installer reads its own payload (src/, libs/,
@@ -312,6 +314,7 @@ INSTALL_WATCHDOG
     esac
 fi
 # === end install-contract:v4 self-stage ===
+fi
 
 # === install-contract:v4 smoke seam (test-only) -- keep byte-identical ===
 # #935 install-flow test hook. When COPILOT_PLUGIN_INSTALL_SMOKE is set, prove

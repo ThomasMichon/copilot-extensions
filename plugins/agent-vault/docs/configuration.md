@@ -314,7 +314,10 @@ require a rendezvous directory.
 
 The installer refuses redirected paths, untrusted ownership, unverifiable
 ACLs, and paths that allow another user to replace components. Linux uses
-the prepared Python to inspect access and default ACLs directly. On macOS,
+one native access and default ACL walk per checked directory. It uses the
+prepared Python for setup, or the same external interpreter as runtime
+removal for uninstall. Marketplace `status` and `stop` do not stage the
+payload or require a prepared interpreter. On macOS,
 the standard non-inheriting `everyone deny delete` ACL is allowed on ancestors.
 The final Vault home, staging and rendezvous directories must be readable,
 writable and searchable by their owner. The installer leaves existing
