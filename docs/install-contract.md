@@ -2771,11 +2771,10 @@ copy, never the whole (possibly-wedged) install. Vault's Unix admission hook
 validates the staging ancestry and creates its invocation directory exclusively
 with mode `0700`; an existing invocation path aborts staging without copying
 or changing it. Other Unix installers retain their existing staging setup.
-Vault's pre-stage and stage-free watchdogs use private channels beneath a
-trusted absolute `TMPDIR`, falling back to the system `/tmp` when the configured
-directory cannot be admitted. This scratch is separate from the Vault state.
-Each pre-stage or stage-free command's deadline includes temporary directory
-discovery and FIFO creation. Staged execution retains its separate deadline.
+Vault's pre-stage and stage-free watchdogs use anonymous pipes, with no temp
+directory or FIFO files to create or remove. A reparented launcher signals
+dispatcher loss to the watchdog, even when its deadline is disabled. The
+separate staged-child watchdog keeps its existing deadline.
 PowerShell copies ordinary files
 through the native .NET file API rather than paying provider overhead per file.
 The complete tree is retained, including hidden entries, empty directories and

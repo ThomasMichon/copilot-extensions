@@ -198,199 +198,63 @@ _install_self_stage_directory() {
     _vault_create_self_stage_directory "$1"
 }
 
-_vault_cleanup_stage_free_command() {
-    trap '' HUP INT TERM
-    if [[ -n "$setup_guardian" ]]; then
-        local parent_pid ignored
-        parent_pid="$(ps -o ppid= -p "$setup_guardian")" || parent_pid=""
-        if [[ "$parent_pid" =~ ^[[:blank:]]*${dispatcher_pid}[[:blank:]]*$ ]]; then
-            kill -TERM "$setup_guardian" || true
-            IFS= read -r -t 2 ignored <&27 || true
-        fi
-    fi
-    exec 27<&-
-    if [[ -n "$guardian" ]]; then
-        trap '' PIPE
-        case "${1:-}" in
-            command) printf 'complete\n' >&23 || true ;;
-            timeout) : ;;
-            *) printf 'cancel\n' >&23 || true ;;
-        esac
-    fi
-    exec 23>&-
-    [[ -z "$guardian" ]] || wait "$guardian" || true
-    exec 22<&- 24<&- 25>&- 26>&-
-    if [[ -n "$channel_dir" ]]; then
-        rm -f -- "$channel_dir/lifetime" "$channel_dir/result" "$channel_dir/grace" || true
-        rmdir -- "$channel_dir" || true
-    fi
-}
-
 _vault_interrupt_stage_free_command() {
     [[ "$pending" != 0 ]] || pending="$1"
     [[ "$launching" == 0 ]] || return 0
-    _vault_cleanup_stage_free_command 2>/dev/null
+    trap '' HUP INT TERM
+    exec 24<&-
     exit "$pending"
 }
 
-_vault_deadline_temp_parent() (
-    local path="$1" parent component expected attributes owner mode listing permissions
-    local mac_home_acl='^[[:blank:]]*0:[[:blank:]]+(group:)?everyone[[:blank:]]+deny[[:blank:]]+delete$'
-    local -a components
-    [[ "$path" == /* && "$path" != *$'\n'* ]] || return 1
-    _vault_check_path_root "$path" || return 1
-    cd -P -- "$path" || return 1
-    [[ "$PWD" != / && "$PWD" != *$'\n'* ]] || return 1
-    parent="$PWD"
-    IFS=/ read -r -a components <<< "$parent"
-    cd -P / || return 1
-    # A private channel directory is only safe if its name cannot be replaced.
-    for component in "${components[@]}"; do
-        if [[ -n "$component" ]]; then
-            expected="${PWD%/}/$component"
-            [[ ! -L "./$component" ]] &&
-                cd -P -- "./$component" && [[ "$PWD" == "$expected" ]] || return 1
-        fi
-        attributes="$(_vault_unix_directory_owner_mode)" || return 1
-        read -r owner mode <<< "$attributes"
-        [[ ( "$owner" == "$EUID" || "$owner" == 0 ) && "$mode" =~ ^[0-7]+$ ]] || return 1
-        (( (8#$mode & 8#022) == 0 || (8#$mode & 8#1000) != 0 )) || return 1
-        if [[ "${OSTYPE:-}" == darwin* ]]; then
-            listing="$(LC_ALL=C /bin/ls -lde .)" || return 1
-            read -r permissions _ <<< "$listing"
-            if [[ "$listing" == *$'\n'* || "$permissions" == *[+?] ]]; then
-                [[ "$permissions" == *[+@] && "$listing" == *$'\n'* &&
-                   "${listing#*$'\n'}" =~ $mac_home_acl ]] || return 1
-            fi
-        fi
-    done
-    [[ -w . && -x . ]] || return 1
-    printf '%s\n' "$parent"
-)
-
-_vault_create_stage_free_channels() {
-    local parent directory
-    set +m
-    if [[ -z "${TMPDIR:-}" ]] || ! parent="$(_vault_deadline_temp_parent "$TMPDIR")"; then
-        parent="$(_vault_deadline_temp_parent /tmp)" || return
-    fi
-    directory="$(mktemp -d "$parent/agent-vault-deadline.XXXXXXXX")" || return
-    printf 'directory:%s\n' "$directory" || return
-    mkfifo -m 600 "$directory/lifetime" "$directory/result" "$directory/grace"
-}
-
-_vault_guard_stage_free_setup() {
-    local self worker alarm="" cancelled=0 status=0
-    trap 'cancelled=1' HUP INT TERM
-    self="$(exec /bin/sh -c 'printf "%s" "$PPID"')" || return 1
-    printf 'guardian:%s\n' "$self" || return 1
-    set -m
-    _vault_create_stage_free_channels &
-    worker=$!
-    if [[ "$timed" == 1 ]]; then
-        # Bound startup even if the caller is lost before the lifetime pipe exists.
-        (
-            set +m
-            /bin/sleep "$deadline" || exit 1
-            kill -TERM "$self" || exit 1
-            /bin/sleep 2
-        ) &
-        alarm=$!
-    fi
-    if [[ "$cancelled" == 0 ]]; then
-        wait "$worker" || status=$?
-        (( status > 128 )) || worker=""
-    fi
-    if [[ -n "$alarm" ]]; then
-        kill -KILL -- "-$alarm" || true
-        wait "$alarm" || true
-    fi
-    if [[ "$cancelled" != 0 ]]; then
-        if [[ -n "$worker" ]]; then
-            kill -KILL -- "-$worker" || true
-            wait "$worker" || true
-        fi
-        return 1
-    fi
-    printf 'setup:%s\n' "$status"
-}
-
-_vault_open_stage_free_channels() {
-    local frame remaining
-    # Bootstrap on an anonymous pipe so scratch discovery and creation are already timed.
-    exec 27< <(_vault_guard_stage_free_setup)
-    while :; do
-        if [[ "$timed" == 1 ]]; then
-            remaining=$((deadline - SECONDS))
-            (( remaining > 0 )) || return 124
-            IFS= read -r -t "$remaining" frame <&27 || return 124
-        else
-            IFS= TMOUT=0 read -r frame <&27 || return 1
-        fi
-        case "$frame" in
-            guardian:*)
-                setup_guardian="${frame#guardian:}"
-                [[ "$setup_guardian" =~ ^[1-9][0-9]*$ ]] || return 1
-                ;;
-            directory:*) channel_dir="${frame#directory:}" ;;
-            setup:*)
-                setup_guardian=""
-                [[ "$frame" == setup:0 && -n "$channel_dir" ]] || return 1
-                break
-                ;;
-            *) return 1 ;;
-        esac
-    done
-    exec 27<&-
-    [[ ! -L "$channel_dir" && -p "$channel_dir/lifetime" &&
-       -p "$channel_dir/result" && -p "$channel_dir/grace" ]] &&
-        # Temporary read/write opens let us acquire disjoint ends without blocking.
-        { exec 22<"$channel_dir/lifetime" 23>"$channel_dir/lifetime" \
-               24<"$channel_dir/result" 25>"$channel_dir/result" \
-               26<>"$channel_dir/grace"; } \
-               20<>"$channel_dir/lifetime" 21<>"$channel_dir/result" &&
-        rm -f -- "$channel_dir/lifetime" "$channel_dir/result" "$channel_dir/grace" &&
-        rmdir -- "$channel_dir" || return
-    channel_dir=""
-}
-
-_vault_report_stage_free_command() (
-    # Keep errexit in the action and the result descriptor out of it.
+_vault_report_stage_free_command() {
     set +e
     trap ':' TERM
-    (set -e; trap ':' TERM; "$@") 25>&-
-    printf 'command:%s\n' "$?" >&25
-)
+    (set -e; trap ':' TERM; "$@") >&22 2>&23 22>&- 23>&-
+    printf 'command:%s\n' "$?"
+}
+
+_vault_stage_free_dispatcher_alive() {
+    local parent_pid
+    # A reparented launcher proves the dispatcher is gone, even with no timer.
+    parent_pid="$(/bin/ps -o ppid= -p "$launcher_pid")" || return 1
+    [[ "$parent_pid" =~ ^[[:blank:]]*${dispatcher_pid}[[:blank:]]*$ ]]
+}
 
 _vault_own_stage_free_group() {
-    local owner_pid reporter outcome="" ignored
-    # The exec'd shell observes the live group leader rather than an inherited variable.
+    local owner_pid pgid outcome tick
+    SECONDS=0
     owner_pid="$(exec /bin/sh -c 'printf "%s" "$PPID"')" || return 1
     [[ "$owner_pid" =~ ^[1-9][0-9]*$ && "$owner_pid" != 1 && "$owner_pid" != "$$" ]] || return 1
+    pgid="$(/bin/ps -o pgid= -p "$owner_pid")" || return 1
+    [[ "$pgid" =~ ^[[:blank:]]*${owner_pid}[[:blank:]]*$ ]] || return 1
+    _vault_stage_free_dispatcher_alive || return 1
     set +m
-    _vault_report_stage_free_command "$@" 22<&- 24<&- 26>&- &
-    reporter=$!
+    exec 26< <(_vault_report_stage_free_command "$@")
+    exec 22>&- 23>&-
     exec 2>/dev/null
-    if [[ "$timed" == 1 ]]; then
-        # Bash 3.2 returns the same status on timeout and EOF; both require cancellation.
-        if ! IFS= read -r -t "$deadline" outcome <&22; then
-            printf 'timeout:124\n' >&25
+    trap '' PIPE
+    while :; do
+        tick="$SECONDS"
+        if IFS= read -r -t 1 outcome <&26; then
+            printf '%s\n' "$outcome" && return 0
+            break
         fi
-    else
-        IFS= TMOUT=0 read -r outcome <&22 || true
-    fi
-    exec 24<&- 25>&-
-    if [[ "$outcome" == complete ]]; then
-        wait "$reporter" || true
-        return 0
-    fi
+        if [[ "$timed" == 1 ]] && (( SECONDS >= deadline )); then
+            printf 'timeout:124\n' || true
+            break
+        fi
+        _vault_stage_free_dispatcher_alive || break
+        # Bash 3.2 also returns 1 for EOF. A closed reporter pipe does not wait a tick.
+        if (( SECONDS == tick )); then
+            printf 'command:1\n' || true
+            break
+        fi
+    done
 
-    # Keep the owner and reporter alive to reap on TERM; escalate only after grace.
+    exec 26<&-
     trap '' TERM
     kill -TERM -- "-$owner_pid" || true
-    # The owner holds both ends, so this wait cannot return early at EOF.
-    IFS= read -r -t 1 ignored <&26 || true
-    # A reaped reporter does not rule out descendants that ignored TERM.
+    /bin/sleep 1
     kill -KILL -- "-$owner_pid"
 }
 
@@ -401,15 +265,29 @@ _vault_guard_stage_free_command() {
     owner=$!
     exec 2>/dev/null
     set +m
-    exec 22<&- 24<&- 25>&- 26>&-
+    exec 22>&- 23>&-
     wait "$owner" || true
+}
+
+_vault_launch_stage_free_guard() {
+    local launcher_pid guardian
+    launcher_pid="$(exec /bin/sh -c 'printf "%s" "$PPID"')" || return 1
+    [[ "$launcher_pid" =~ ^[1-9][0-9]*$ ]] || return 1
+    trap ':' HUP INT TERM
+    set -m
+    _vault_guard_stage_free_command "$@" &
+    guardian=$!
+    set +m
+    exec 22>&- 23>&-
+    while ! wait "$guardian"; do
+        [[ -n "$(jobs -p)" ]] || break
+    done
 }
 
 _vault_marketplace_command() {
     local deadline="${AGENT_VAULT_INSTALL_DEADLINE_SEC:-${COPILOT_PLUGIN_INSTALL_DEADLINE_SEC:-480}}"
     [[ "$deadline" =~ ^-?[0-9]+$ ]] || deadline=480
-    local guardian="" launching=1 pending=0 timed=0 channel_dir="" result setup_result=0
-    local setup_guardian="" dispatcher_pid SECONDS=0
+    local launching=1 pending=0 timed=0 result extra dispatcher_pid
     dispatcher_pid="$(exec /bin/sh -c 'printf "%s" "$PPID"')" || return 1
     [[ "$dispatcher_pid" =~ ^[1-9][0-9]*$ ]] || return 1
     trap '_vault_interrupt_stage_free_command 129' HUP
@@ -420,31 +298,17 @@ _vault_marketplace_command() {
         deadline="${deadline#"${deadline%%[!0]*}"}"
         [[ ${#deadline} -le 18 ]] || deadline=480
     fi
-    _vault_open_stage_free_channels 2>/dev/null || setup_result=$?
-    if [[ "$setup_result" != 0 ]]; then
-        launching=0
-        _vault_interrupt_stage_free_command "$setup_result"
-    fi
-    if [[ "$timed" == 1 ]]; then
-        deadline=$((deadline - SECONDS))
-        if (( deadline <= 0 )); then
-            launching=0
-            _vault_interrupt_stage_free_command 124
-        fi
-    fi
-    # The guardian is outside both the dispatcher and command groups.
-    set -m
-    _vault_guard_stage_free_command "$@" 23>&- &
-    guardian=$!
-    set +m
-    exec 22<&- 25>&- 26>&-
+    # Anonymous pipes keep all supervision independent of temporary directories.
+    exec 22>&1 23>&2
+    exec 24< <(_vault_launch_stage_free_guard "$@" 2>/dev/null)
+    exec 22>&- 23>&-
     launching=0
     [[ "$pending" == 0 ]] || _vault_interrupt_stage_free_command "$pending"
-    # Both records fit in an atomic pipe write; the first completion wins.
     IFS= TMOUT=0 read -r result <&24 || _vault_interrupt_stage_free_command 1
-    # Also suppress job diagnostics that Bash emits after wait restores its own redirects.
-    _vault_cleanup_stage_free_command "${result%%:*}" 2>/dev/null
-    trap - HUP INT TERM PIPE
+    # The guard drains its owned group before closing the result pipe.
+    IFS= TMOUT=0 read -r extra <&24 && result=invalid
+    exec 24<&-
+    trap - HUP INT TERM
     case "$result" in
         command:*|timeout:*) return "${result#*:}" ;;
         *) return 1 ;;

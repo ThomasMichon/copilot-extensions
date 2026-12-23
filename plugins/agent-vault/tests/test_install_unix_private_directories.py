@@ -372,104 +372,24 @@ def test_stage_free_marketplace_command_bounds_the_uninstall_python_probe(
     assert not list(root.iterdir())
 
 
-@pytest.mark.parametrize(
-    ("parent_mode", "trusted"),
-    [(0o700, True), (0o1777, True), (0o777, False)],
-    ids=["private", "sticky", "writable"],
-)
-def test_stage_free_marketplace_command_uses_trusted_temp_parent(
-    stamp_home: Path, packaged_installer: Path, parent_mode: int, trusted: bool,
+@pytest.mark.parametrize("configured", [False, True])
+def test_stage_free_marketplace_command_needs_no_scratch(
+    stamp_home: Path, packaged_installer: Path, configured: bool,
 ) -> None:
-    parent = stamp_home / "scratch parent"
-    parent.mkdir()
-    parent.chmod(parent_mode)
-    tmpdir = parent / "configured temp"
-    tmpdir.mkdir(mode=0o700)
-    expected = tmpdir if trusted else Path("/tmp").resolve()
     tools = stamp_home / "test-bin"
     tools.mkdir(mode=0o700)
-    real_mktemp = shutil.which("mktemp")
-    assert real_mktemp is not None
-    mktemp = tools / "mktemp"
-    mktemp.write_text(
-        "#!/bin/sh\n"
-        f'case "$2" in {shlex.quote(str(expected))}/agent-vault-deadline.*) ;; *) exit 92 ;; esac\n'
-        'printf "used\\n" > "$HOME/temp-accepted"\n'
-        f'exec {shlex.quote(real_mktemp)} "$@"\n',
-        encoding="utf-8",
-    )
-    mktemp.chmod(0o700)
+    for name in ("mktemp", "mkfifo", "rm", "rmdir"):
+        tool = tools / name
+        tool.write_text(
+            '#!/bin/sh\nprintf called > "$HOME/scratch-called"\nexit 92\n', encoding="utf-8",
+        )
+        tool.chmod(0o700)
 
+    tmpdir = stamp_home / "missing temp" if configured else None
     result = _invoke(stamp_home, packaged=packaged_installer, action="status", tmpdir=tmpdir)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "No deploy manifest" in result.stdout
-    assert (stamp_home / "temp-accepted").read_text(encoding="utf-8") == "used\n"
-    assert not list(tmpdir.iterdir())
-    assert not (stamp_home / ".agent-vault").exists()
-
-
-@pytest.mark.parametrize("slow_tool", ["stat", "mkfifo"])
-def test_stage_free_marketplace_command_bounds_channel_setup(
-    stamp_home: Path, packaged_installer: Path, slow_tool: str,
-) -> None:
-    scratch = stamp_home / "scratch"
-    scratch.mkdir(mode=0o700)
-    tools = stamp_home / "test-bin"
-    tools.mkdir(mode=0o700)
-    tool = tools / slow_tool
-    real_tool = shutil.which(slow_tool)
-    assert real_tool is not None
-    tool.write_text(
-        '#!/bin/sh\nprintf "%s\\n" "$$" > "$HOME/channel-setup"\nsleep 3\n'
-        f'exec {shlex.quote(real_tool)} "$@"\n',
-        encoding="utf-8",
-    )
-    tool.chmod(0o700)
-
-    result = _invoke(
-        stamp_home, packaged=packaged_installer, action="status",
-        deadline_variable="AGENT_VAULT_INSTALL_DEADLINE_SEC", tmpdir=scratch,
-    )
-    assert result.returncode == 124, result.stdout + result.stderr
-    _assert_exited(int((stamp_home / "channel-setup").read_text(encoding="utf-8")))
-    assert "No deploy manifest" not in result.stdout
-    assert not list(scratch.iterdir())
-    assert not (stamp_home / ".agent-vault").exists()
-
-
-def test_stage_free_marketplace_command_reaps_setup_after_dispatcher_loss(
-    stamp_home: Path, packaged_installer: Path,
-) -> None:
-    tools = stamp_home / "test-bin"
-    tools.mkdir(mode=0o700)
-    stat_tool = tools / "stat"
-    stat_tool.write_text(
-        '#!/bin/sh\nprintf "%s\\n" "$$" > "$HOME/channel-setup"\nexec sleep 30\n', encoding="utf-8",
-    )
-    stat_tool.chmod(0o700)
-    env = {
-        "PATH": os.pathsep.join((str(tools), os.environ.get("PATH", os.defpath))),
-        "HOME": str(stamp_home),
-        "XDG_CONFIG_HOME": str(stamp_home / ".config"),
-        "AGENT_VAULT_INSTALL_DEADLINE_SEC": "2",
-    }
-    with subprocess.Popen(
-        ["bash", str(packaged_installer), "status"], cwd=stamp_home.parent,
-        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-    ) as dispatcher:
-        try:
-            marker = stamp_home / "channel-setup"
-            until = time.monotonic() + 2
-            while not (marker.is_file() and marker.stat().st_size):
-                assert dispatcher.poll() is None
-                assert time.monotonic() < until, "channel setup did not start"
-                time.sleep(0.01)
-            dispatcher.kill()
-            dispatcher.wait(timeout=2)
-            _assert_exited(int(marker.read_text(encoding="utf-8")))
-        finally:
-            if dispatcher.poll() is None:
-                dispatcher.kill()
+    assert not (stamp_home / "scratch-called").exists()
     assert not (stamp_home / ".agent-vault").exists()
 
 
@@ -526,39 +446,29 @@ def _full_stderr() -> Iterator[int]:
         os.close(reader)
 
 
-@pytest.mark.parametrize("failure", ["mktemp", "mkfifo"])
-def test_stage_free_marketplace_command_channel_failure_does_not_wait_on_stderr(
-    stamp_home: Path, packaged_installer: Path, failure: str,
+def test_stage_free_marketplace_command_bounds_blocked_output(
+    stamp_home: Path, packaged_installer: Path,
 ) -> None:
-    tools = stamp_home / "test-bin"
-    tools.mkdir(mode=0o700)
-    for name in ("mktemp", "mkfifo"):
-        tool = tools / name
-        if name == failure:
-            body = 'printf "channel creation failed\\n" >&2\nexit 1\n'
-        else:
-            body = 'mkdir -m 700 "$HOME/channel"\nprintf "%s\\n" "$HOME/channel"\n'
-        tool.write_text(f"#!/bin/sh\n{body}", encoding="utf-8")
-        tool.chmod(0o700)
     env = {
-        "PATH": os.pathsep.join((str(tools), os.environ.get("PATH", os.defpath))),
+        "PATH": os.environ.get("PATH", os.defpath),
         "HOME": str(stamp_home),
         "XDG_CONFIG_HOME": str(stamp_home / ".config"),
+        "AGENT_VAULT_INSTALL_DEADLINE_SEC": "1",
     }
-    with _full_stderr() as stderr:
+    with _full_stderr() as full_output:
         result = subprocess.run(
-            ["bash", str(packaged_installer), "stop"], cwd=stamp_home.parent,
-            env=env, stdout=subprocess.DEVNULL, stderr=stderr, timeout=5,
+            ["bash", str(packaged_installer), "status"], cwd=stamp_home.parent,
+            env=env, stdout=full_output, stderr=full_output, timeout=5,
         )
-    assert result.returncode == 1
-    assert not (stamp_home / "channel").exists()
+    assert result.returncode == 124
     assert not (stamp_home / ".agent-vault").exists()
 
 
 @pytest.mark.parametrize("scenario", [
-    "normal-completion", "timeout", "setup-timeout", "ignored-usr1-timeout", "near-deadline-timeout", "forced-timeout",
+    "normal-completion", "timeout", "setup-timeout", "ignored-usr1-timeout", "ignored-term-timeout",
+    "near-deadline-timeout", "forced-timeout",
     "descendant-timeout", "inherited-tmout-timeout", "hangup", "hangup-no-timer", "launch-guardian", "launch-timer",
-    "dispatcher-loss",
+    "dispatcher-loss", "dispatcher-loss-no-timer",
 ])
 def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     stamp_home: Path, packaged_installer: Path, scenario: str,
@@ -588,12 +498,12 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     )
     command = "tr" if scenario == "setup-timeout" else "systemctl"
     timed_out = scenario.endswith("timeout")
-    without_timer = scenario == "hangup-no-timer"
+    without_timer = scenario.endswith("-no-timer")
     near_deadline = scenario == "near-deadline-timeout"
     normal_completion = scenario == "normal-completion"
     force_stop = scenario == "forced-timeout"
     stubborn_descendant = scenario == "descendant-timeout"
-    dispatcher_loss = scenario == "dispatcher-loss"
+    dispatcher_loss = scenario.startswith("dispatcher-loss")
     tool_names = ("systemctl", "sleep", "tr") if command == "tr" else ("systemctl", "sleep")
     for name in tool_names:
         tool = tools / name
@@ -620,8 +530,8 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         "    case \"$1\" in\n"
         "        'guardian=$!') slot=guardian; pid=$! ;;\n"
         "        'owner=$!') slot=group-owner; pid=$! ;;\n"
-        "        'reporter=$!') slot=reporter; pid=$! ;;\n"
-        "        'IFS= read -r -t \"$deadline\" outcome '*) slot=timer-start ;;\n"
+        "        '_vault_report_stage_free_command \"$@\"') slot=reporter ;;\n"
+        "        'IFS= read -r -t 1 outcome '*) slot=timer-start ;;\n"
         "        'printf '\\''command:%s\\n'\\'''*) slot=command-report ;;\n"
         "    esac\n"
         "    [[ -n \"$slot\" ]] || return 0\n"
@@ -642,7 +552,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         env["FIXTURE_STUBBORN_DESCENDANT"] = "1"
     lifetime_reader, lifetime_writer = os.pipe()
     reserved: list[int] = []
-    while 20 <= lifetime_reader <= 26:
+    while lifetime_reader in (22, 23, 24, 26):
         reserved.append(lifetime_reader)
         lifetime_reader = os.dup(lifetime_reader)
     for fd in reserved:
@@ -650,8 +560,9 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     env["FIXTURE_LIFETIME_READER"] = str(lifetime_reader)
     pids: dict[str, int] = {}
     argv = ["bash", str(packaged_installer), "stop"]
-    if scenario == "ignored-usr1-timeout":
-        argv = ["bash", "-c", 'trap "" USR1; exec "$@"', "bash", *argv]
+    if scenario in ("ignored-usr1-timeout", "ignored-term-timeout"):
+        ignored = "TERM" if scenario == "ignored-term-timeout" else "USR1"
+        argv = ["bash", "-c", f'trap "" {ignored}; exec "$@"', "bash", *argv]
     if near_deadline or force_stop:
         legacy_read = 'unset BASHPID; BASHPID=1; read() { builtin read "$@" || return 1; }; . "$1" stop'
         argv = ["bash", "-c", legacy_read, "bash", str(packaged_installer)]
