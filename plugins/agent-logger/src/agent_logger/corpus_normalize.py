@@ -85,9 +85,8 @@ from agent_logger.corpus_audit_fs import (
 from agent_logger.corpus_audit_fs import (
     is_inuse_lock as _is_inuse_lock,
 )
-from agent_logger.corpus_audit_fs import (
-    raw_file_hashes as _raw_file_hashes,
-)
+from agent_logger.corpus_audit_fs import parse_sidecar_filename as _parse_sidecar_filename
+from agent_logger.corpus_audit_fs import raw_file_hashes as _raw_file_hashes
 from agent_logger.corpus_audit_fs import (
     read_present_sidecars_bounded as _read_present_sidecars_bounded,
 )
@@ -131,6 +130,7 @@ from agent_logger.sync.worktree_state_preservation import (
     WorktreeStatePreservationError,
     require_disposable_tree,
 )
+from agent_logger.usage_ledger import usage_evidence_shard_number
 
 CORPUS_NORMALIZE_SCHEMA = "agent-logger.corpus-normalize"
 CORPUS_JOURNAL_SCHEMA = "agent-logger.corpus-normalize-journal"
@@ -173,8 +173,10 @@ def _validate_journal_location(journal_path: Path, corpus_root: Path) -> None:
             f"normalization journal must live outside managed session stores: {journal_path}"
         )
     low_name = journal_path.name.casefold()
-    if low_name in _FORBIDDEN_JOURNAL_NAMES or any(
-        low_name.endswith(suf) for suf in _FORBIDDEN_JOURNAL_SUFFIXES
+    if (
+        low_name in _FORBIDDEN_JOURNAL_NAMES
+        or any(low_name.endswith(suf) for suf in _FORBIDDEN_JOURNAL_SUFFIXES)
+        or _parse_sidecar_filename(journal_path.name, case_insensitive=True) is not None
     ):
         raise ValueError(
             f"normalization journal cannot target a session or archive artifact: {journal_path}"
@@ -611,9 +613,10 @@ def _retire_identical_live_overlap_apply(
     if not agree or not arc_paths:
         return "skipped_conflict", {"reason": "archive_set_disagrees_or_unreadable"}
 
-    # Verify every reader-preferred sidecar (including usage-evidence.json)
-    # matches the verified archive, keeping the exact SHA-256 from that read.
-    sc_paths = _sidecar_paths_for_id(real_archived, session_id, store_index=store_index)
+    # Verify every reader-preferred sidecar (including usage-evidence.json and
+    # canonical shards) matches the verified archive, keeping the read SHA-256.
+    arc_shard_members = tuple(m for m in arc_digests if usage_evidence_shard_number(m) is not None)
+    sc_paths = _sidecar_paths_for_id(real_archived, session_id, store_index=store_index, extra_members=arc_shard_members)
     sidecars_ok, sc_mismatches, sc_before_stamps, sc_before_hashes = (
         _sidecars_agree_with_archive(
             real_archived, session_id, arc_digests, sidecar_paths=sc_paths
@@ -682,9 +685,7 @@ def _retire_identical_live_overlap_apply(
     current_arcs = _archive_set_for_id(
         real_archived, session_id, store_index=store_index
     )
-    current_sc_paths = _sidecar_paths_for_id(
-        real_archived, session_id, store_index=store_index
-    )
+    current_sc_paths = _sidecar_paths_for_id(real_archived, session_id, store_index=store_index, extra_members=arc_shard_members)
     arcs_unchanged = current_arcs == arc_paths and all(
         _file_stamp(p) == st for p, st in arc_before_stamps.items()
     )

@@ -25,6 +25,15 @@ from agent_logger import sessions
 from agent_logger.session_codecs import ArchiveMemberDigest
 from agent_logger.sessions import SessionRef
 from agent_logger.sync import protection as _protection
+from agent_logger.sync.usage_evidence_protection import (
+    EvidenceBundleUnpublishedError,
+    redact_sharded_evidence_bundle,
+)
+from agent_logger.usage_ledger import (
+    ARTIFACT as _USAGE_EVIDENCE_ARTIFACT,
+    UsageEvidenceError,
+    is_usage_evidence_member,
+)
 from agent_logger.sync.protected_archive_receipts import (
     ARCHIVE_FORMAT_ERRORS,
     ProtectedArchiveError as ProtectedArchiveError,
@@ -244,7 +253,30 @@ def _live_essential_digests(
         return None
 
     digests: dict[str, ArchiveMemberDigest] = {}
+    bundled_sources: set[str] = set()
+    if settings.redact_secrets and _USAGE_EVIDENCE_ARTIFACT in snapshot:
+        try:
+            bundle = redact_sharded_evidence_bundle(
+                real_live, real_live.name, expected_snapshot=snapshot,
+            )
+        except (
+            OSError,
+            UsageEvidenceError,
+            EvidenceBundleUnpublishedError,
+            _protection.SourceChangedError,
+        ):
+            return None
+        if bundle is not None:
+            bundled_sources = {
+                name for name in snapshot if is_usage_evidence_member(name)
+            }
+            for item in bundle.all_files():
+                digests[item.published_name] = ArchiveMemberDigest(
+                    len(item.data), hashlib.sha256(item.data).hexdigest(),
+                )
     for member, expected in snapshot.items():
+        if member in bundled_sources:
+            continue
         path = real_live / member
         hasher = hashlib.sha256()
         size = 0
@@ -358,7 +390,38 @@ def _archive_protected_session_with_snapshot(
         staging_dir = resolved_root / "src" / session_id
         staging_store = resolved_root / "store"
         staging_dir.mkdir(parents=True, exist_ok=True)
+        bundled_sources: set[str] = set()
+        if protection.redact_secrets and _USAGE_EVIDENCE_ARTIFACT in before_snapshot:
+            try:
+                bundle = redact_sharded_evidence_bundle(
+                    real_source, session_id, expected_snapshot=before_snapshot,
+                )
+            except (
+                OSError,
+                UsageEvidenceError,
+                EvidenceBundleUnpublishedError,
+                _protection.SourceChangedError,
+            ) as exc:
+                raise ProtectedArchiveError(
+                    f"cannot archive {session_id}: sharded usage evidence redaction failed: {exc}"
+                ) from exc
+            if bundle is not None:
+                bundled_sources = {
+                    name for name in before_snapshot if is_usage_evidence_member(name)
+                }
+                for item in bundle.all_files():
+                    dst_item = staging_dir / item.published_name
+                    dst_item.write_bytes(item.data)
+                    stamp = item.source_tuple[1] - (
+                        1_000_000_000 if item.outcome.changed else 0
+                    )
+                    try:
+                        os.utime(dst_item, ns=(item.source_atime_ns, stamp))
+                    except OSError:
+                        pass
         for member, expected in before_snapshot.items():
+            if member in bundled_sources:
+                continue
             src_path = real_source / member
             dst_path = staging_dir / member
             if protection.redact_secrets:
