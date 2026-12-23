@@ -174,19 +174,22 @@ _install_self_stage_directory() {
     mkdir -m 700 -- "$stage"
 }
 
-_vault_finish_stage_free_command() {
-    local result="$1" interrupted="$2"
-    trap '' INT TERM USR1
+_vault_cleanup_stage_free_command() {
+    local interrupted="$1"
+    trap '' HUP INT TERM USR1
     if [[ -n "$timer" ]]; then
         kill -TERM -- "-$timer" 2>/dev/null || true
-        wait "$timer" 2>/dev/null || true
     fi
     if [[ "$interrupted" == 1 && -n "$child" ]]; then
         kill -KILL -- "-$child" 2>/dev/null || true
+    fi
+    if [[ -n "$timer" ]]; then
+        wait "$timer" 2>/dev/null || true
+    fi
+    if [[ "$interrupted" == 1 && -n "$child" ]]; then
         wait "$child" 2>/dev/null || true
     fi
-    trap - INT TERM USR1
-    return "$result"
+    trap - HUP INT TERM USR1
 }
 
 _vault_marketplace_command() {
@@ -201,9 +204,10 @@ _vault_marketplace_command() {
         return
     fi
     local owner=$$ child="" timer="" rc=0
-    trap '_vault_finish_stage_free_command 130 1; exit 130' INT
-    trap '_vault_finish_stage_free_command 143 1; exit 143' TERM
-    trap '_fail "Vault marketplace command exceeded ${deadline}s deadline"; _vault_finish_stage_free_command 124 1; exit 124' USR1
+    trap '_vault_cleanup_stage_free_command 1; exit 129' HUP
+    trap '_vault_cleanup_stage_free_command 1; exit 130' INT
+    trap '_vault_cleanup_stage_free_command 1; exit 143' TERM
+    trap '_vault_cleanup_stage_free_command 1; exit 124' USR1
     # Keep both the command and its timer in installer-owned process groups, with no stage or marker.
     set -m
     "$@" &
@@ -212,7 +216,8 @@ _vault_marketplace_command() {
     timer=$!
     set +m
     wait "$child" || rc=$?
-    _vault_finish_stage_free_command "$rc" 0
+    _vault_cleanup_stage_free_command 0
+    return "$rc"
 }
 
 # Read-only previews and shell-only handlers do not write a Vault stage.

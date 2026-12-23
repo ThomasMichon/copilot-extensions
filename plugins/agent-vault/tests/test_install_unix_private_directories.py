@@ -5,10 +5,12 @@ import json
 import os
 import runpy
 import shutil
+import signal
 import stat
 import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -313,10 +315,78 @@ def test_stage_free_marketplace_command_retains_deadline(
     result = _invoke(stamp_home, *args, packaged=packaged_installer, action=action,
                      deadline_variable=deadline_variable)
     assert result.returncode == 124, result.stdout + result.stderr
-    assert "exceeded 1s deadline" in result.stderr
     assert (stamp_home / "slow-command").read_text(encoding="utf-8") == "started"
     assert not list(root.iterdir())
     assert stat.S_IMODE(root.stat().st_mode) == 0o775
+
+
+def _assert_exited(pid: int) -> None:
+    deadline = time.monotonic() + 3
+    while True:
+        status = subprocess.run(
+            ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=2,
+        )
+        if status.returncode == 1 or status.stdout.lstrip().startswith("Z"):
+            return
+        assert time.monotonic() < deadline, f"fixture process {pid} is still running"
+        time.sleep(0.05)
+
+
+@pytest.mark.parametrize("hangup", [False, True])
+def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
+    stamp_home: Path, packaged_installer: Path, hangup: bool,
+) -> None:
+    if sys.platform == "win32":
+        pytest.skip("native POSIX job control")
+    tools = stamp_home / "test-bin"
+    tools.mkdir(mode=0o700)
+    for name in ("systemctl", "sleep"):
+        tool = tools / name
+        duration = '\"$@\"' if name == "sleep" else "30"
+        tool.write_text(
+            f'#!/bin/sh\nprintf "%d\\n" "$$" > "$HOME/{name}.pid"\nexec /bin/sleep {duration}\n',
+            encoding="utf-8",
+        )
+        tool.chmod(0o700)
+    env = {
+        "PATH": os.pathsep.join((str(tools), os.environ.get("PATH", os.defpath))),
+        "HOME": str(stamp_home),
+        "XDG_CONFIG_HOME": str(stamp_home / ".config"),
+        "AGENT_VAULT_INSTALL_DEADLINE_SEC": "30" if hangup else "2",
+    }
+    read_end, write_end = os.pipe()
+    pids: list[int] = []
+    try:
+        os.set_blocking(write_end, False)
+        with pytest.raises(BlockingIOError):
+            while True:
+                os.write(write_end, b"x" * 512)
+        os.set_blocking(write_end, True)
+        with subprocess.Popen(
+            ["bash", str(packaged_installer), "stop"], cwd=stamp_home.parent,
+            env=env, stdout=subprocess.DEVNULL, stderr=write_end,
+        ) as process:
+            try:
+                until = time.monotonic() + 5
+                for name in ("systemctl", "sleep"):
+                    pid_file = stamp_home / f"{name}.pid"
+                    while not pid_file.exists() or not (value := pid_file.read_text(encoding="utf-8").strip()):
+                        assert time.monotonic() < until, f"fixture did not start {name}"
+                        time.sleep(0.05)
+                    pids.append(int(value))
+                if hangup:
+                    process.send_signal(signal.SIGHUP)
+                assert process.wait(timeout=6) == (129 if hangup else 124)
+                for pid in pids:
+                    _assert_exited(pid)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=3)
+        assert not (stamp_home / ".agent-vault").exists()
+    finally:
+        os.close(write_end)
+        os.close(read_end)
 
 
 @pytest.mark.parametrize("legacy", [False, True])
