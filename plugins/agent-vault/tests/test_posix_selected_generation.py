@@ -434,7 +434,7 @@ def test_posix_generation_probe_uses_the_selected_isolated_runtime(
     environment["AGENT_RT_ROOT"] = str(project)
     if staged:
         environment.update({
-            "HOME": str(home), "AGENT_VAULT_CONFIG": "native.json", "FIXTURE_PYTHON": str(python),
+            "HOME": f"{home}/", "AGENT_VAULT_CONFIG": "native.json", "FIXTURE_PYTHON": str(python),
         })
     command = [bash, str(script), "start"]
     if staged:

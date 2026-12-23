@@ -77,7 +77,8 @@ esac
 . "$SCRIPT_DIR/../../../libs/installer-engine/installer-engine.sh"
 
 _prepare_vault_directory() (
-    local path="$1" component expected attributes owner mode listing permissions
+    local path="$1" component expected attributes owner mode listing permissions delete_denial=0
+    local mac_home_acl='^[[:blank:]]*0:[[:blank:]]+(group:)?everyone[[:blank:]]+deny[[:blank:]]+delete$'
     local -a components
     if [[ "$UID" != "$EUID" || "$path" != /* || "$path" == *$'\n'* || "$path/" == */../* ]]; then
         _fail "Vault directory requires the serving user and an unredirected path: $path"
@@ -108,11 +109,17 @@ _prepare_vault_directory() (
             darwin*) listing="$(LC_ALL=C /bin/ls -lde .)" || return 1 ;;
             *)       listing="$(LC_ALL=C /bin/ls -ld .)" || return 1 ;;
         esac
-        # BSD lists ACL entries on separate lines; GNU marks extended/default ACLs with '+'.
+        # Permit only the standard macOS ancestor restriction, never a grant or an inherited ACL.
         read -r permissions _ <<< "$listing"
+        delete_denial=0
         if [[ "$listing" == *$'\n'* || "$permissions" == *[+?] ]]; then
-            _fail "Vault directory path has unverifiable access control entries: $expected"
-            return 1
+            if [[ "${OSTYPE:-}" == darwin* && "$permissions" == *[+@] && "$listing" == *$'\n'* &&
+                  "${listing#*$'\n'}" =~ $mac_home_acl ]]; then
+                delete_denial=1
+            else
+                _fail "Vault directory path has unverifiable access control entries: $expected"
+                return 1
+            fi
         fi
         # A trusted sticky ancestor protects its trusted child entries (e.g. /tmp).
         if (( (8#$mode & 8#022) != 0 && (8#$mode & 8#1000) == 0 )); then
@@ -120,6 +127,10 @@ _prepare_vault_directory() (
             return 1
         fi
     done
+    if (( delete_denial )); then
+        _fail "Vault directory path has unverifiable access control entries: $PWD"
+        return 1
+    fi
     if [[ "$PWD" == / || "$owner" != "$EUID" || ! -r . || ! -w . || ! -x . ]] ||
        (( (8#$mode & 8#722) != 8#700 )); then
         _fail "Vault directory requires safe serving-user ownership and permissions; inspect and recover it explicitly: $path"
@@ -139,8 +150,9 @@ if [[ "$PLUGIN_DIR" == */.copilot/installed-plugins/* ]]; then
     export _VAULT_SELF_STAGE_UMASK="$(umask)"
     umask 077
 elif [[ "${COPILOT_PLUGIN_INSTALL_STAGED:-}" == 1 &&
-        "$PLUGIN_DIR" == "$HOME/.agent-vault/.install-stage/"* &&
-        "${_VAULT_SELF_STAGE_UMASK:-}" =~ ^[0-7]{3,4}$ ]]; then
+        "${_VAULT_SELF_STAGE_UMASK:-}" =~ ^[0-7]{3,4}$ ]] &&
+     stage_root="$(cd -P -- "$HOME/.agent-vault/.install-stage" && pwd -P)" &&
+     [[ "$PLUGIN_DIR" == "$stage_root/"* ]]; then
     umask "$_VAULT_SELF_STAGE_UMASK"
     unset _VAULT_SELF_STAGE_UMASK
 fi

@@ -40,21 +40,22 @@ def packaged_installer(stamp_home: Path) -> Path:
 
 
 def _invoke(
-    home: Path, *args: str, packaged: Path | None = None,
+    home: Path, *args: str, packaged: Path | None = None, action: str = "stamp",
 ) -> subprocess.CompletedProcess[str]:
     bash = shutil.which("bash")
     if bash is None:
         pytest.skip("POSIX Bash unavailable")
     env = {
-        "PATH": os.environ.get("PATH", os.defpath),
+        "PATH": os.pathsep.join((str(home / "test-bin"), os.environ.get("PATH", os.defpath))),
         "HOME": str(home),
         "XDG_CONFIG_HOME": str(home / ".config"),
         "AGENT_VAULT_CONFIG": str(home / "activation.json"),
         "COPILOT_PLUGIN_INSTALL_LOCK_TIMEOUT_SEC": "1",
+        "UV_OFFLINE": "1",
     }
     if "UV_PYTHON_INSTALL_DIR" in os.environ:
         env["UV_PYTHON_INSTALL_DIR"] = os.environ["UV_PYTHON_INSTALL_DIR"]
-    command = [str(INSTALLER), "stamp", *args]
+    command = [str(INSTALLER), action, *args]
     if packaged is not None:
         env["COPILOT_PLUGIN_INSTALL_SMOKE"] = "1"
         env["COPILOT_PLUGIN_INSTALL_SMOKE_SLEEP"] = "0"
@@ -127,6 +128,33 @@ def test_stamp_refuses_writable_custom_parent(stamp_home: Path) -> None:
     assert not (stamp_home / ".local").exists()
 
 
+def test_service_provision_refusal_preserves_selected_profile_and_unit(stamp_home: Path) -> None:
+    root = stamp_home / ".agent-vault"
+    root.mkdir(mode=0o700)
+    run = root / "run"
+    run.mkdir(mode=0o500)
+    unit = stamp_home / ".config/systemd/user/agent-vault.service"
+    unit.parent.mkdir(parents=True)
+    incumbent = {
+        root / "runtime-profile.json": '{"schema":"agent-vault.runtime-profile","version":1,"profile":"base"}\n',
+        root / "current-version": "incumbent\n",
+        unit: "[Service]\nExecStart=/fixture/incumbent\n",
+    }
+    for path, data in incumbent.items():
+        path.write_text(data, encoding="utf-8")
+    systemctl = stamp_home / "test-bin/systemctl"
+    systemctl.parent.mkdir()
+    systemctl.write_text('#!/bin/sh\nprintf "%s\\n" "$@" >> "$HOME/systemctl.calls"\nexit 1\n', encoding="utf-8")
+    systemctl.chmod(0o700)
+
+    result = _invoke(stamp_home, "--profile", "ssh", action="provision")
+    assert result.returncode != 0
+    assert "inspect and recover it explicitly" in result.stderr and str(run) in result.stderr
+    assert not (stamp_home / "systemctl.calls").exists()
+    assert stat.S_IMODE(run.stat().st_mode) == 0o500
+    assert {path: path.read_text(encoding="utf-8") for path in incumbent} == incumbent
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_packaged_installer_uses_a_private_stage_without_changing_parent(
     stamp_home: Path, packaged_installer: Path, legacy: bool,
@@ -172,3 +200,20 @@ def test_packaged_installer_refuses_a_stage_with_extended_access_controls(
     assert result.returncode != 0
     assert "unverifiable access control entries" in result.stderr
     assert not list(stage.iterdir())
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="native macOS home directory ACL")
+def test_packaged_installer_accepts_standard_macos_ancestor_acl(
+    stamp_home: Path, packaged_installer: Path,
+) -> None:
+    configured = subprocess.run(
+        ["chmod", "+a", "everyone deny delete", str(stamp_home)], capture_output=True, text=True, timeout=10,
+    )
+    assert configured.returncode == 0, configured.stderr
+    listing = ["/bin/ls", "-lde", str(stamp_home)]
+    acl = subprocess.check_output(listing, text=True, timeout=10).splitlines()[1:]
+    assert len(acl) == 1 and acl[0].endswith("everyone deny delete")
+
+    result = _invoke(stamp_home, packaged=packaged_installer)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert subprocess.check_output(listing, text=True, timeout=10).splitlines()[1:] == acl
