@@ -14,6 +14,7 @@ from typing import Any
 from zdd import breadcrumb, routing
 
 from . import rendezvous
+from .config import CoordinatorStarting
 from .install_paths import legacy_install_dir
 from .source_start import _route_owner_state
 
@@ -63,8 +64,15 @@ def _listener_pid(host: str, port: int) -> int | None:
     raise OwnerUnresolved("Windows TCP listener ownership is unavailable")
 
 
+def _unsettled(root: Path) -> bool:
+    if not os.path.lexists(breadcrumb.breadcrumb_path(root)):
+        return False
+    record = breadcrumb.read_breadcrumb(root)
+    return record is None or breadcrumb.is_stale(record) or bool(breadcrumb.recovery_refusal(root, record))
+
+
 def _possible_incumbent(root: Path, run: Path, table: dict[str, Any] | None) -> bool:
-    if os.path.lexists(breadcrumb.breadcrumb_path(root)):
+    if _unsettled(root):
         return True
     for key in ("active", "previous"):
         raw = (table or {}).get(key)
@@ -110,15 +118,16 @@ def selected_url(root: Path, run: Path) -> str | None:
                 raise OwnerUnresolved("invalid active coordinator receipt")
             # Only format a numeric address, never an untrusted URL from a receipt.
             host = ep.client_host
-            if host.lower() == "localhost":
-                from .coordinator_observation import _loopback
-
-                host = _loopback(host, ep.port)
             if "%" in host:
                 raise OwnerUnresolved("scoped coordinator address is unsupported")
-            host = str(ipaddress.ip_address(host.strip("[]")))
             if not 0 < ep.port <= 65535 or not ep.process_start_time:
                 raise OwnerUnresolved("incomplete active coordinator receipt")
+            try:
+                host = str(ipaddress.ip_address(host.strip("[]")))
+            except ValueError:
+                # The server binds the first stream address returned by getaddrinfo.
+                addr = socket.getaddrinfo(host, ep.port, type=socket.SOCK_STREAM)[0][4][0]
+                host = str(ipaddress.ip_address(addr))
             route = f"http://{routing.format_authority(host, ep.port)}"
             listener = _listener_pid(host, ep.port)
             if listener is not None and (_route_owner_state(ep) != "matching" or listener != ep.pid):
@@ -129,14 +138,18 @@ def selected_url(root: Path, run: Path) -> str | None:
                 if routing.read_table(root, strict=True) == table and _route_owner_state(ep) == "matching":
                     return route
                 raise OwnerUnresolved("selected coordinator changed during discovery")
-        if os.path.lexists(breadcrumb.breadcrumb_path(root)):
+            if _route_owner_state(ep) == "matching":
+                raise CoordinatorStarting(f"{route}: selected coordinator has not started listening")
+        if _unsettled(root):
             raise OwnerUnresolved("selected coordinator cutover is unsettled")
         if legacy is not None and _possible_incumbent(legacy, legacy / "run", routing.read_table(legacy, strict=True)):
             raise OwnerUnresolved("legacy coordinator evidence does not own the selected application")
         if _possible_incumbent(root, run, table):
             raise OwnerUnresolved("selected coordinator receipt does not confirm listener ownership")
         return None
-    except (ValueError, OSError, TypeError, AttributeError, RuntimeError) as error:
+    except CoordinatorStarting:
+        raise
+    except (ValueError, OSError, TypeError, AttributeError, RuntimeError, IndexError) as error:
         reason = str(error) if isinstance(error, OwnerUnresolved) else "invalid or unreadable owner evidence"
         raise OwnerUnresolved(
             f"{route}: {reason}; verify the selected installation and its Windows startup registration"

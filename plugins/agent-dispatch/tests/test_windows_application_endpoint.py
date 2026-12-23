@@ -1,5 +1,7 @@
 import json
 import os
+import socket
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from threading import Thread
@@ -9,7 +11,7 @@ import pytest
 
 from agent_dispatch import __main__ as cli, config, installation_policy, rendezvous
 from agent_dispatch.windows_application_endpoint import OwnerUnresolved
-from zdd import routing
+from zdd import breadcrumb, routing
 
 pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows TCP listener ownership")
 
@@ -78,7 +80,6 @@ def test_split_receipts_leave_live_legacy_owner_untouched(
 
 def test_selected_receipt_requires_current_listener_and_birth(roots: tuple[Path, Path]) -> None:
     app, _ = roots
-    import socket
 
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
@@ -105,3 +106,34 @@ def test_absent_application_route_does_not_invent_a_port(
     assert config.client_url() == "http://127.0.0.1:45678"
     (app.parent.parent / "install-footprint").write_text("new", encoding="ascii")
     assert not installation_policy.windows_policy(legacy)["start_coordinator"]
+
+
+def test_lazy_start_waits_for_selected_listener_then_health(
+    roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, _ = roots
+    monkeypatch.setattr(installation_policy, "windows_policy", lambda *a, **kw: {"start_coordinator": True})
+    monkeypatch.setattr(cli, "_spawn_coordinator_process", lambda: pytest.fail("incumbent already published"))
+    health = iter([False, True])
+    monkeypatch.setattr(config, "_health_responsive", lambda *a, **kw: next(health))
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        host, port = listener.getsockname()
+        routing.publish_active(app, bind="dispatch.example", port=port, pid=os.getpid())
+        addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: addresses)
+        monkeypatch.setattr(time, "sleep", lambda _: listener.listen())
+        assert cli._lazy_start_coordinator(timeout=3)
+        assert config.client_url() == f"http://{host}:{port}"
+
+
+def test_resolved_breadcrumb_is_not_a_live_owner(roots: tuple[Path, Path]) -> None:
+    app, legacy = roots
+    legacy.mkdir()
+    for root in (app, legacy):
+        breadcrumb.write_breadcrumb(root, state="rolled_back")
+        assert not config.has_live_local_coordinator()
+        breadcrumb.breadcrumb_path(root).write_text("{}", encoding="utf-8")
+        with pytest.raises(OwnerUnresolved):
+            config.has_live_local_coordinator()
+        breadcrumb.clear_breadcrumb(root)

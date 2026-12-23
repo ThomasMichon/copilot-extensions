@@ -433,7 +433,13 @@ def _lazy_start_coordinator(*, timeout: float = 20.0, automatic: bool = True) ->
     """
     from . import config
 
-    if config.has_live_local_coordinator():
+    def ready() -> bool | None:
+        try:
+            return config.has_live_local_coordinator()
+        except config.CoordinatorStarting:
+            return None
+
+    if ready():
         return True
     if os.name == "nt":
         from .action_controls import action_decision
@@ -470,7 +476,7 @@ def _lazy_start_coordinator(*, timeout: float = 20.0, automatic: bool = True) ->
         except OSError:
             starter = False
     try:
-        if starter and not config.has_live_local_coordinator():
+        if starter and ready() is False:
             print(
                 "agent-dispatch: no local coordinator answering; starting one...",
                 file=sys.stderr,
@@ -478,10 +484,10 @@ def _lazy_start_coordinator(*, timeout: float = 20.0, automatic: bool = True) ->
             _spawn_coordinator_process()
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if config.has_live_local_coordinator():
+            if ready():
                 return True
             time.sleep(0.4)
-        return config.has_live_local_coordinator()
+        return ready() is True
     finally:
         if starter:
             try:

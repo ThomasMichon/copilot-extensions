@@ -474,6 +474,10 @@ def _discovered_endpoint_health_responsive(
     return _health_responsive(f"http://{host}:{port}", token=token)
 
 
+class CoordinatorStarting(ConnectionError):
+    """An identified incumbent has not yet begun serving requests."""
+
+
 def _windows_application_discovery() -> bool:
     from .install_paths import uses_application_install_dir
 
@@ -489,7 +493,7 @@ def reconcile_route_error(root: Path) -> str | None:
 
         try:
             route = selected_url(root, run_dir())
-        except OwnerUnresolved as error:
+        except (OwnerUnresolved, CoordinatorStarting) as error:
             return str(error)
         print(f"agent-dispatch: coordinator reconciliation: {route or 'no live selected application route'}",
               file=sys.stderr, flush=True)
@@ -530,13 +534,13 @@ def has_live_local_coordinator(*, token: str | None = None) -> bool:
     follow-up).
     """
     if _windows_application_discovery():
-        from .windows_application_endpoint import OwnerUnresolved, selected_url
+        from .windows_application_endpoint import selected_url
 
         url = selected_url(routing_dir(), run_dir())
         if url is None:
             return False
         if not _health_responsive(url, token=token):
-            raise OwnerUnresolved(f"{url}: selected coordinator owns the listener but health is unavailable")
+            raise CoordinatorStarting(f"{url}: selected coordinator owns the listener but health is unavailable")
         return True
     routed = _routing_url()
     if routed is not None:
