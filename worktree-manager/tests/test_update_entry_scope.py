@@ -219,7 +219,7 @@ def test_matching_card_cannot_authorize_replacement_of_unknown_launcher(
     assert path.read_bytes() == original
 
 
-@pytest.mark.parametrize("card_state", ["missing", "stale", "unreadable", "indirect", "aliases"])
+@pytest.mark.parametrize("card_state", ["missing", "stale", "unreadable", "indirect", "nonregular", "aliases"])
 def test_owned_application_launcher_can_be_repaired_without_current_card(
     admission: _Admission, monkeypatch: pytest.MonkeyPatch, card_state: str,
 ) -> None:
@@ -250,19 +250,22 @@ def test_owned_application_launcher_can_be_repaired_without_current_card(
     card = home / ".agent-worktrees" / "control-plane-providers.d" / "worktree-manager.json"
     if card_state != "missing":
         card.parent.mkdir(parents=True)
-        card.write_text("{stale or unreadable", encoding="utf-8")
+        if card_state == "nonregular":
+            card.mkdir()
+        else:
+            card.write_text("{stale or unreadable", encoding="utf-8")
     if card_state == "aliases":
         monkeypatch.delenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER")
         advertised = '{"provider":"worktree-manager"}'
         card.write_text(advertised, encoding="utf-8")
         card.with_name("previous-advertisement.json").write_text(advertised, encoding="utf-8")
-    if card_state in ("unreadable", "indirect"):
+    if card_state in ("unreadable", "indirect", "nonregular"):
         read = Path.read_text
 
         def read_text(path: Path, *args: Any, **kwargs: Any) -> str:
             if path == card:
-                if card_state == "indirect":
-                    pytest.fail("indirect discovery card contents must not be read")
+                if card_state != "unreadable":
+                    pytest.fail("non-ordinary discovery card contents must not be read")
                 raise PermissionError("test discovery card is unreadable")
             return read(path, *args, **kwargs)
 

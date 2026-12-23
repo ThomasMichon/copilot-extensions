@@ -106,12 +106,16 @@ def _manager_root_override(root: Path | None) -> Path | None:
 
 
 def _registered_manager_root() -> Path:
+    configured = os.environ.get("WORKTREE_MANAGER_ROOT", "").strip()
+    override = _manager_root_override(Path(configured).expanduser() if configured else None)
+    return override or _manager_layout_root()
+
+
+def _manager_layout_root() -> Path:
     """Resolve the installation independently of the discovery card."""
     from agent_procutil.footprint import peer_root
 
-    configured = os.environ.get("WORKTREE_MANAGER_ROOT", "").strip()
-    override = _manager_root_override(Path(configured).expanduser() if configured else None)
-    return override or _manager_application_root() or peer_root(_MANAGER, respect_env=False)
+    return _manager_application_root() or peer_root(_MANAGER, respect_env=False)
 
 
 def _version_slot_path(value: str, selected_root: Path) -> bool:
@@ -153,11 +157,17 @@ def _bind_manager_application_card(manifest: _ControlPlaneProviderManifest) -> _
             or not supplied.samefile(plain_expected)
         ):
             raise ValueError("Manager card must name the installed versionless binstub")
+    root = _registered_manager_root()
+    if not root.is_absolute():
+        raise ValueError("Manager application root must be absolute")
+    from .manager_launcher_ownership import require_application_binstub
+
+    require_application_binstub(expected, (root, _manager_layout_root()))
     command = (str(expected),)
     resident = (*command, "--resident-picker") if manifest.resident_picker_command else ()
     return replace(
         manifest, command=command, resident_picker_command=resident,
-        provider_root=str(_registered_manager_root()), layout_bound=True,
+        provider_root=str(root), layout_bound=True,
     )
 
 
@@ -329,6 +339,8 @@ def _discover_control_plane_provider_manifests(
     manager_app = _application_layout_selected()
     for path in entries:
         try:
+            if not path.is_file():
+                continue
             manifest = _parse_control_plane_provider_manifest(
                 json.loads(path.read_text(encoding="utf-8")),
                 source_path=str(path),

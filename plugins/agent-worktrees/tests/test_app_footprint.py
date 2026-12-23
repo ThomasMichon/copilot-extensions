@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_worktrees import app_footprint, config, registry_paths, status_monitor_cutover, status_monitor_runtime
+from test_manager_provider_card import write_application_binstub
 
 REPO = Path(__file__).resolve().parents[3]
 
@@ -281,6 +282,7 @@ def test_e18_app_footprint_discovers_machine_control_plane_provider_and_manager_
     manager_cmd = str(profile / ".local" / "bin" / (
         "worktree-manager.cmd" if os.name == "nt" else "worktree-manager"
     ))
+    write_application_binstub(Path(manager_cmd), manager_root, monkeypatch)
     (machine_dir / "worktree-manager.json").write_text(json.dumps({
         "schema_version": 1,
         "provider": "worktree-manager",
@@ -372,6 +374,7 @@ def test_e18_picker_bootstrap_build_discovers_machine_provider_on_app_footprint(
     manager_cmd = str(profile / ".local" / "bin" / (
         "worktree-manager.cmd" if os.name == "nt" else "worktree-manager"
     ))
+    write_application_binstub(Path(manager_cmd), suite / "apps" / "worktree-manager", monkeypatch)
     (machine_dir / "worktree-manager.json").write_text(json.dumps({
         "schema_version": 1,
         "provider": "worktree-manager",
@@ -389,6 +392,25 @@ def test_e18_picker_bootstrap_build_discovers_machine_provider_on_app_footprint(
     })
     assert built["bootstrap"]["project"] == "sample"
     assert built["manager_command"] == [manager_cmd, "--resident-picker"]
+
+    custom = tmp_path / "legacy-wrapper"
+    canonical = machine_dir / "worktree-manager.json"
+    canonical.write_text(json.dumps({
+        "schema_version": 1,
+        "provider": "worktree-manager",
+        "command": [str(custom)],
+        "minimum_version": "0.1.0",
+        "resident_picker": {
+            "version": 1, "command": [str(custom), "--resident-picker"],
+            "session": {"version": 1, "root": str(tmp_path / "legacy-manager")},
+        },
+    }), encoding="utf-8")
+    monkeypatch.setattr(control_plane_providers, "_application_layout_selected", lambda: False)
+    legacy = picker_bootstrap_runtime.build({
+        "contract_version": 1, "project": "sample", "cwd": str(anchor),
+    })
+    assert legacy["manager_command"] == [str(custom), "--resident-picker"]
+    assert "manager_session" not in legacy
 
 
 def test_session_start_hook_powershell_resolves_new_footprint_slot_not_legacy(

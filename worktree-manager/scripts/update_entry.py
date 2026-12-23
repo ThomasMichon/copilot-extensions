@@ -359,6 +359,8 @@ def validate_manager_ownership(
     for path in registrations:
         try:
             _ordinary(path)
+            if not stat.S_ISREG(path.lstat().st_mode):
+                raise RuntimeError(f"Control-plane registration is not a regular file: {path}")
             document = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError, RuntimeError):
             if path.name != "worktree-manager.json":

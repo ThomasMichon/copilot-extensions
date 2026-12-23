@@ -5,12 +5,23 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import runpy
 from typing import Any
 
 import pytest
 
 from agent_worktrees import control_plane_providers as providers, manager_recovery, update_driver_cli
+from agent_worktrees import manager_launcher_ownership
 from test_manager_recovery import legacy_stub
+
+
+def write_application_binstub(stub: Path, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = Path(__file__).resolve().parents[3] / "libs" / "installer-engine" / "runtime_application_binstubs.py"
+    monkeypatch.setattr(manager_launcher_ownership, "_trusted_application_renderer", lambda: source)
+    render = runpy.run_path(str(source))["global_binstubs"]
+    body = render("worktree-manager", "WORKTREE_MANAGER_ROOT", ".worktree-manager", root=root)[stub.name]
+    stub.parent.mkdir(parents=True, exist_ok=True)
+    stub.write_bytes(body.encode("utf-8"))
 
 
 def _card(home: Path) -> dict[str, Any]:
@@ -124,8 +135,13 @@ def test_application_card_binding_uses_the_normal_runtime_root(
     card = _card(tmp_path)
     card["command"] = [str(expected)]
     card.pop("resident_picker")
-    monkeypatch.setattr(providers, "_registered_manager_root", lambda: tmp_path / "current-manager")
+    root = tmp_path / "current-manager"
+    monkeypatch.setattr(providers, "_registered_manager_root", lambda: root)
     parsed = providers._parse_control_plane_provider_manifest(card, source_path=str(tmp_path / "card.json"))
+    write_application_binstub(expected, tmp_path / "stale", monkeypatch)
+    with pytest.raises(ValueError, match="does not match the selected installation"):
+        providers._bind_manager_application_card(parsed)
+    write_application_binstub(expected, root, monkeypatch)
     bound = providers._bind_manager_application_card(parsed)
     assert bound.layout_bound and Path(bound.provider_root) == tmp_path / "current-manager"
 
@@ -166,7 +182,9 @@ def test_legacy_worktrees_with_app_profile_requires_the_application_binstub(
     selector.write_text("new\n", encoding="utf-8")
     assert providers._discover_control_plane_provider_manifests(directory=registry) == {}
     name = "worktree-manager.cmd" if os.name == "nt" else "worktree-manager"
-    card["command"] = [str(tmp_path / ".local" / "bin" / name)]
+    expected = tmp_path / ".local" / "bin" / name
+    card["command"] = [str(expected)]
+    write_application_binstub(expected, suite / "apps" / "worktree-manager", monkeypatch)
     card_path.write_text(json.dumps(card), encoding="utf-8")
     found = providers._discover_control_plane_provider_manifests(directory=registry)["worktree-manager"]
     assert found.layout_bound and Path(found.provider_root) == suite / "apps" / "worktree-manager"
@@ -179,8 +197,9 @@ def test_manager_card_uses_canonical_frontdoor_for_equivalent_windows_spelling(
     home = tmp_path / "home"
     monkeypatch.setenv("USERPROFILE", str(home))
     expected = home / ".local" / "bin" / "worktree-manager.cmd"
-    expected.parent.mkdir(parents=True)
-    expected.write_text("versionless fixture", encoding="utf-8")
+    root = home / "selected"
+    monkeypatch.setattr(providers, "_registered_manager_root", lambda: root)
+    write_application_binstub(expected, root, monkeypatch)
     card = _card(home)
     equivalent = "\\\\?\\" + str(expected)
     card["command"] = [equivalent]
@@ -192,7 +211,7 @@ def test_manager_card_uses_canonical_frontdoor_for_equivalent_windows_spelling(
 
 
 @pytest.mark.parametrize("stale", (
-    "malformed", "nested", "older-slot", "missing", "unreadable", "indirect", "noncanonical",
+    "malformed", "nested", "older-slot", "missing", "unreadable", "indirect", "nonregular", "noncanonical",
 ))
 def test_update_adoption_uses_owned_manager_inputs_instead_of_stale_card(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale: str,
@@ -224,16 +243,18 @@ def test_update_adoption_uses_owned_manager_inputs_instead_of_stale_card(
             old["provider_root"] = str(root / "versions" / "1.0.0")
         if stale == "noncanonical":
             card = registry / "previous-advertisement.json"
-        if stale != "missing":
+        if stale == "nonregular":
+            card.mkdir()
+        elif stale != "missing":
             card.write_text(json.dumps(old), encoding="utf-8")
-        if stale in ("unreadable", "indirect"):
+        if stale in ("unreadable", "indirect", "nonregular"):
             read = Path.read_bytes
             is_symlink = Path.is_symlink
 
             def read_bytes(path: Path) -> bytes:
                 if path == card:
-                    if stale == "indirect":
-                        pytest.fail("indirect discovery card contents must not be read")
+                    if stale != "unreadable":
+                        pytest.fail("non-ordinary discovery card contents must not be read")
                     raise PermissionError("test discovery card is unreadable")
                 return read(path)
 
@@ -257,7 +278,7 @@ def test_update_adoption_uses_owned_manager_inputs_instead_of_stale_card(
     assert card not in dict(selection.adoption.evidence)
     if stale in ("malformed", "nested"):
         card.write_text("{concurrent metadata repair", encoding="utf-8")
-    elif stale != "missing":
+    elif stale not in ("missing", "nonregular"):
         replacement = _card(home)
         replacement["provider_root"] = str(root)
         card.write_text(json.dumps(replacement), encoding="utf-8")

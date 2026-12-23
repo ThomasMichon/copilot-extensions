@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,7 +18,10 @@ def _effective_registrations(registry: Path, advisory: str) -> list[str]:
         canonical = path.name == "worktree-manager.json"
         if canonical or advisory == "application":
             try:
-                if path.is_symlink() or path.resolve() != path.absolute():
+                if (
+                    not stat.S_ISREG(path.lstat().st_mode)
+                    or path.is_symlink() or path.resolve() != path.absolute()
+                ):
                     if canonical:
                         continue
                 else:
@@ -58,6 +62,8 @@ def verify_adoption(path: Path, root: Path) -> None:
         if item.is_symlink() or item.resolve() != item.absolute():
             raise RuntimeError(f"Manager adoption path became indirect: {item}")
         try:
+            if not stat.S_ISREG(item.lstat().st_mode):
+                raise RuntimeError(f"Manager adoption path is not a regular file: {item}")
             data = item.read_bytes()
         except FileNotFoundError:
             data = None

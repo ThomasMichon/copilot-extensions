@@ -43,12 +43,25 @@ def test_adoption_snapshot_detects_registry_change(adoption: SimpleNamespace) ->
         recovery.verify_adoption(adoption.path, adoption.root)
 
 
-def test_application_registry_snapshot_ignores_only_manager_advertisements(adoption: SimpleNamespace) -> None:
+def test_application_registry_snapshot_ignores_only_manager_advertisements(
+    adoption: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     record = json.loads(adoption.path.read_text(encoding="utf-8"))
     record.update(advisory_cards="application", effective_registrations=[])
     adoption.path.write_text(json.dumps(record), encoding="utf-8")
     (adoption.registry / "old-advertisement.json").write_text('{"provider":"worktree-manager"}', encoding="utf-8")
     canonical = adoption.registry / "worktree-manager.json"
+    canonical.mkdir()
+    read = Path.read_bytes
+
+    def read_bytes(path: Path) -> bytes:
+        if path == canonical and path.is_dir():
+            pytest.fail("non-regular discovery card must not be read")
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+    recovery.verify_adoption(adoption.path, adoption.root)
+    canonical.rmdir()
     canonical.write_text('{"provider":"worktree-manager"}', encoding="utf-8")
     recovery.verify_adoption(adoption.path, adoption.root)
     canonical.write_text('{"provider":"alternate"}', encoding="utf-8")

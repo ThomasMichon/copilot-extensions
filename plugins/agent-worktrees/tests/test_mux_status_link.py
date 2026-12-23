@@ -16,6 +16,7 @@ from work_coalescing_singleton import CoalescingServer, client as wcs_client
 from zdd import routing
 
 from agent_worktrees import config, control_plane_providers, mux_status_link
+from test_manager_provider_card import write_application_binstub
 
 _Manifest = control_plane_providers._ControlPlaneProviderManifest
 _Ensure = Callable[[_Manifest, Path], bool]
@@ -66,9 +67,11 @@ def test_stale_app_card_cannot_route_status_or_discovery(
     monkeypatch.setattr(control_plane_providers, "_manager_application_root", lambda: layout)
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     name = "worktree-manager.cmd" if os.name == "nt" else "worktree-manager"
+    stub = tmp_path / ".local" / "bin" / name
+    write_application_binstub(stub, layout, monkeypatch)
     card_path = tmp_path / "providers" / "worktree-manager.json"
     card = json.loads(card_path.read_text(encoding="utf-8"))
-    card["command"] = [str(tmp_path / ".local" / "bin" / name)]
+    card["command"] = [str(stub)]
     card_path.write_text(json.dumps(card), encoding="utf-8")
     if binding == "explicit":
         root = tmp_path / "explicit-manager"

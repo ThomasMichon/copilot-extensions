@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -55,6 +56,8 @@ def _read(path: Path) -> bytes | None:
     if path.is_symlink() or path.resolve() != path.absolute():
         raise RecoveryRefused(f"Manager ownership path is indirect: {path}")
     try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise RecoveryRefused(f"Manager ownership path is not a regular file: {path}")
         value = path.read_bytes()
     except FileNotFoundError:
         return None

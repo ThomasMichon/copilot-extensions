@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
+import re
+import stat
 from typing import Any
 
 
@@ -81,3 +83,37 @@ def owns_historical_application_launcher(name: str, body: bytes, root: Path, ren
         hashlib.sha256(renderer).hexdigest() in _OWNED_APPLICATION_RENDERERS
         and body == _rendered_launcher(name, root, renderer)
     )
+
+
+def _owned_file_bytes(path: Path) -> bytes | None:
+    try:
+        info = path.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or getattr(info, "st_file_attributes", 0) & 0x400
+            or path.resolve() != path.absolute()
+        ):
+            return None
+        with path.open("rb") as stream:
+            body = stream.read((128 << 10) + 1)
+        return body if len(body) <= 128 << 10 else None
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def require_application_binstub(stub: Path, roots: tuple[Path, ...]) -> None:
+    body = _owned_file_bytes(stub)
+    if body is not None:
+        for root in dict.fromkeys(roots):
+            if owns_current_application_launcher(stub.name, body, root):
+                return
+            marker = _owned_file_bytes(root / "current-version")
+            if marker is None:
+                continue
+            selection = marker.decode("utf-8").strip()
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", selection) or selection.endswith("."):
+                continue
+            renderer = _owned_file_bytes(root / "versions" / selection / "runtime_application_binstubs.py")
+            if renderer is not None and owns_historical_application_launcher(stub.name, body, root, renderer):
+                return
+    raise ValueError("Manager application binstub does not match the selected installation")
