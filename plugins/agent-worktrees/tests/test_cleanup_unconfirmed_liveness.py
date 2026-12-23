@@ -259,3 +259,26 @@ def test_active_hosted_execution_leg_takes_precedence_over_unavailable_session(
         assert "bound-session liveness is unconfirmed (not observed active)" in combined
         assert "active Copilot session in use" not in combined
     assert harness.reaped == []
+
+
+def test_mux_only_probe_failure_uses_generic_execution_liveness_wording(
+    tmp_path: Path,
+) -> None:
+    rec = make_record(tmp_path, status="finalized")
+    rec.pair_kind = "worktree"
+    rec.pair_role = "harness"
+    verdict = sessions.LiveVerdict(
+        active=False,
+        mux_live=False,
+        probes_ok=False,
+        mux_probe_ok=False,
+        bound_probe_ok=True,
+        unavailable_observations=["mux presence: blocked"],
+    )
+    err = cleanup_liveness.verdict_refusal_error(rec, verdict)
+    assert err.bucket == "liveness-unknown"
+    text = str(err)
+    assert "execution liveness is unconfirmed (not observed active)" in text
+    assert "bound-session liveness" not in text
+    assert "mux presence: blocked" in text
+    assert "cleanup --worktree-id wt1 --paired" in text

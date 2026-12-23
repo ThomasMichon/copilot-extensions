@@ -221,6 +221,7 @@ def format_unknown_liveness_reason(
     reasons: Sequence[str] = (),
     *,
     paired: bool = False,
+    subject: str = "bound-session liveness",
 ) -> str:
     """Format a fail-closed refusal for unconfirmed liveness with recovery steps."""
     unique = _dedupe(reasons)
@@ -229,7 +230,7 @@ def format_unknown_liveness_reason(
     wt_id = record.worktree_id
     retry = f"'{prefix} cleanup --worktree-id {wt_id} --paired'" if paired else "cleanup"
     return (
-        f"bound-session liveness is unconfirmed (not observed active){detail}; "
+        f"{subject} is unconfirmed (not observed active){detail}; "
         f"cleanup deferred. Next step: run "
         f"'{prefix} list --worktree-id {wt_id} --refresh --json' and "
         f"'{prefix} worktree-status-bundle --worktree {wt_id} --force-refresh --json' "
@@ -266,8 +267,9 @@ def format_verdict_refusal(
     reasons = list(live.unavailable_observations)
     if not reasons and not live.mux_probe_ok:
         reasons.append("mux presence observation is unavailable")
+    subject = "bound-session liveness" if live.mux_probe_ok else "execution liveness"
     reason = format_unknown_liveness_reason(
-        record, reasons, paired=_is_paired_harness(record),
+        record, reasons, paired=_is_paired_harness(record), subject=subject,
     )
     return f"{record.worktree_id}: {reason}"
 
