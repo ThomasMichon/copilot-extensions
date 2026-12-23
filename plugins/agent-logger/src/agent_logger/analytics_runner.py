@@ -198,9 +198,27 @@ def _run_owned_process_tree(
             **no_window_kwargs(),
             **extra,
         )
+        deadline = time.monotonic() + timeout
         try:
             returncode = proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
+            # Even after the direct wrapper exits cleanly, settle any lingering
+            # descendants in the dedicated POSIX process group within `timeout`
+            # (or kill them on expiry) so no child outlives the analytics lock.
+            if sys.platform != "win32":
+                pgid = proc.pid
+                while True:
+                    try:
+                        os.killpg(pgid, 0)
+                    except (ProcessLookupError, OSError):
+                        break
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(argv, timeout)
+                    time.sleep(0.05)
+            elif job is not None:
+                job.terminate_and_wait(_CLEANUP_RESERVE_SECONDS)
+                job.close()
+                job = None
+        except BaseException:
             _terminate_tree(proc, job)
             job = None
             raise

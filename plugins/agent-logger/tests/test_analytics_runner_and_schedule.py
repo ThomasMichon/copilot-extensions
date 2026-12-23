@@ -391,6 +391,56 @@ child.wait()
         assert not _pid_is_alive(child_pid), f"descendant pid={child_pid} survived timeout"
 
 
+def test_early_exiting_wrapper_settles_descendant_before_releasing_lock(tmp_path: Path) -> None:
+    """An early-exiting wrapper cannot leave a descendant running past the lock."""
+    home = tmp_path / "home"
+    corpus = tmp_path / "sessions"
+    out_dir = tmp_path / "analytics"
+    _write_sample_corpus(corpus)
+
+    child_pid_file = tmp_path / "orphan_child.pid"
+    early_wrapper = tmp_path / "early_exit_wrapper.py"
+    early_wrapper.write_text(
+        f"""\
+import pathlib, subprocess, sys
+child = subprocess.Popen(
+    [sys.executable, "-c", "import time; time.sleep(60)"],
+    stdin=subprocess.DEVNULL,
+)
+pathlib.Path({str(child_pid_file)!r}).write_text(str(child.pid), encoding="utf-8")
+sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    _write_config(
+        home,
+        {
+            "analytics": {
+                "enabled": True,
+                "corpus_root": str(corpus),
+                "out_dir": str(out_dir),
+                "on_complete": {
+                    "mode": "command",
+                    "command": [sys.executable, str(early_wrapper)],
+                    "timeout_seconds": 1,
+                },
+            }
+        },
+    )
+    cfg = load_config(home=home, include_repo=False)
+
+    res = run_configured_analytics(cfg)
+    assert (out_dir / "reports" / "latest.json").is_file()
+    if sys.platform != "win32":
+        assert res["status"] == "trigger_failed"
+    assert child_pid_file.is_file()
+    child_pid = int(child_pid_file.read_text(encoding="utf-8").strip())
+    deadline = time.monotonic() + 2.0
+    while _pid_is_alive(child_pid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not _pid_is_alive(child_pid), f"early-exit descendant pid={child_pid} survived"
+
+
 def test_reconcile_analytics_scheduled_task_lifecycle_and_legacy_migration(
     tmp_path: Path,
 ) -> None:
