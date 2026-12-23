@@ -7,7 +7,9 @@ import json
 import math
 import os
 import sys
+from collections.abc import Sequence
 from pathlib import Path
+from typing import TypedDict, cast
 
 from agent_logger.sync.lock import sync_lock
 from agent_logger.sync.provenance import short_unique_id
@@ -31,6 +33,15 @@ IDENTITY_FIELDS = (
     "api_call_id", "source_session_id", "sequence", "usage_id", "event_id",
 )
 
+Scalar = str | int | float | None
+
+
+class Observation(TypedDict):
+    key: str
+    source: str
+    values: dict[str, Scalar]
+    multiplicity: int
+
 
 class UsageEvidenceError(ValueError):
     """Unsafe, incompatible, conflicting or incomplete accounting evidence."""
@@ -41,7 +52,7 @@ def evidence_lock_path(session: Path) -> Path:
     return session.with_name(f".{session.name}.usage-evidence.lock")
 
 
-def validate_values(values: object) -> dict:
+def validate_values(values: object) -> dict[str, Scalar]:
     """Reject extra fields and invalid scalars rather than transporting content."""
     if not isinstance(values, dict) or not values:
         raise UsageEvidenceError("accounting values must be a nonempty object")
@@ -61,14 +72,14 @@ def validate_values(values: object) -> dict:
             or (type(value) is float and not math.isfinite(value))
         ):
             raise UsageEvidenceError("accounting numeric field is invalid")
-    return dict(values)
+    return cast(dict[str, Scalar], dict(values))
 
 
 def _canonical(value: object) -> str:
     return json.dumps(value, sort_keys=True, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
 
 
-def normalize_record(record: object, session_id: str) -> dict:
+def normalize_record(record: object, session_id: str) -> Observation:
     if not isinstance(record, dict) or record.get("session_id") != session_id:
         raise UsageEvidenceError("accounting session identity mismatch")
     source = record.get("source")
@@ -79,6 +90,8 @@ def normalize_record(record: object, session_id: str) -> dict:
         raise UsageEvidenceError("accounting timestamp is unavailable")
     if values.get("usage_id"):
         identity = {key: values.get(key) for key in ("usage_id", "source_session_id")}
+        if source == "transcript" and values.get("sequence") is not None:
+            identity["sequence"] = values["sequence"]
     elif values.get("event_id"):
         identity = {"event_id": values["event_id"]}
     else:
@@ -95,16 +108,16 @@ class UsageObservations:
 
     def __init__(self, session_id: str):
         self.session_id = session_id
-        self._records: dict[str, dict] = {}
+        self._records: dict[str, Observation] = {}
 
-    def add(self, record: dict) -> None:
+    def add(self, record: object) -> None:
         self._add_normalized(normalize_record(record, self.session_id), replay=False)
 
-    def _add_normalized(self, record: dict, *, replay: bool) -> None:
+    def _add_normalized(self, record: Observation, *, replay: bool) -> None:
         key = record["key"]
         previous = self._records.get(key)
         if previous is None:
-            self._records[key] = dict(record, values=dict(record["values"]))
+            self._records[key] = {**record, "values": dict(record["values"])}
             if len(self._records) > MAX_RECORDS:
                 raise UsageEvidenceError("accounting record limit exceeded")
             return
@@ -129,11 +142,13 @@ class UsageObservations:
         for record in incoming._records.values():
             self._add_normalized(record, replay=True)
 
-    def records(self) -> list[dict]:
+    def records(self) -> list[Observation]:
         return [self._records[key] for key in sorted(self._records)]
 
 
-def _merge(records: list, incoming: list, session_id: str) -> list[dict]:
+def _merge(
+    records: Sequence[object], incoming: Sequence[object], session_id: str,
+) -> list[Observation]:
     saved = UsageObservations(session_id)
     replay = UsageObservations(session_id)
     for batch, accumulator, is_replay in ((records, saved, False), (incoming, replay, True)):
@@ -148,7 +163,7 @@ def _merge(records: list, incoming: list, session_id: str) -> list[dict]:
 
 
 def merge_session_evidence(
-    session: Path, session_id: str, records: list[dict], *, coverage: dict[str, str],
+    session: Path, session_id: str, records: Sequence[object], *, coverage: dict[str, str],
 ) -> bool:
     """Atomically retain prior evidence; identical publication preserves mtime.
 
