@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from contextlib import ExitStack
 from collections.abc import Callable
 from pathlib import Path
@@ -174,7 +174,7 @@ class Adoption:
 
     def verify(self) -> None:
         if self.advisory_cards:
-            selected, entries = _registration(self.registry, root=self.root)
+            selected, entries = _registration(self.registry, root=self.root, advisory_cards=self.advisory_cards)
             if selected is None or selected.command != self.command or selected.provider != "worktree-manager":
                 raise RecoveryRefused("Manager provider selection changed during recovery")
         else:
@@ -210,7 +210,8 @@ class ControllerSelection:
     adoption: Adoption | None
 
     def verify(self) -> None:
-        selected, registrations = _registration(self.registry)
+        advisory_cards = self.adoption.advisory_cards if self.adoption is not None else ""
+        selected, registrations = _registration(self.registry, advisory_cards=advisory_cards)
         if selected != self.selected or registrations != self.registrations:
             raise RecoveryRefused("Manager provider selection changed during integration")
         if self.adoption is not None:
@@ -284,7 +285,7 @@ def _source(root: Path, slot: Path | None) -> tuple[str, str, list[tuple[Path, s
 
 
 def _registration(
-    directory: Path, *, root: Path | None = None,
+    directory: Path, *, root: Path | None = None, advisory_cards: str = "",
 ) -> tuple[providers._ControlPlaneProviderManifest | None, tuple[Path, ...]]:
     if directory.is_symlink() or directory.resolve() != directory.absolute():
         raise RecoveryRefused("Manager provider registry is indirect")
@@ -320,22 +321,27 @@ def _registration(
                 raise RecoveryRefused(f"Invalid control-plane registration: {path}") from error
             document = None
         declared = document.get("provider") if isinstance(document, dict) else None
-        legacy_root = document.get("provider_root") if isinstance(document, dict) else None
-        command = document.get("command") if isinstance(document, dict) else None
-        layout_bound = app_layout or declared is None
-        if path == card and declared == "worktree-manager" and not layout_bound:
-            try:
-                layout_bound = (
-                    isinstance(legacy_root, str) and providers._version_slot_path(legacy_root, root)
-                    or isinstance(command, list) and bool(command) and isinstance(command[0], str)
-                    and providers._version_slot_path(command[0], root)
-                )
-            except ValueError:
-                layout_bound = True
-        if layout_bound and (
-            path == card and declared in (None, "worktree-manager")
+        if not isinstance(declared, str) or not declared.strip():
+            declared = None
+        layout_bound = (
+            path == card and (declared is None or declared == "worktree-manager" and bool(advisory_cards))
             or app_layout and declared == "worktree-manager"
-        ):
+        )
+        if not layout_bound:
+            try:
+                manifest = providers._parse_control_plane_provider_manifest(
+                    document, source_path=str(path), selected_root=root,
+                )
+            except (TypeError, ValueError) as error:
+                if path != card or declared != "worktree-manager":
+                    raise RecoveryRefused(f"Invalid control-plane registration: {path}") from error
+                layout_bound = True
+            else:
+                if manifest.provider in manifests:
+                    raise RecoveryRefused(f"Duplicate control-plane registration: {manifest.provider}")
+                manifests[manifest.provider] = manifest
+                continue
+        if layout_bound:
             # The built-in card is only an advertisement. Do not execute or
             # derive update authority from its contents; prove the selected
             # installation and stable binstub separately in adopted_manager.
@@ -343,17 +349,7 @@ def _registration(
                 raise RecoveryRefused("Duplicate control-plane registration: worktree-manager")
             manifests["worktree-manager"] = layout_manager(card)
             advisory.add(path)
-            continue
-        try:
-            manifest = providers._parse_control_plane_provider_manifest(
-                document, source_path=str(path), selected_root=root,
-            )
-        except (TypeError, ValueError) as error:
-            raise RecoveryRefused(f"Invalid control-plane registration: {path}") from error
-        if manifest.provider in manifests:
-            raise RecoveryRefused(f"Duplicate control-plane registration: {manifest.provider}")
-        manifests[manifest.provider] = manifest
-    if app_layout and not manifests and _read(root / "current-version"):
+    if (app_layout or advisory_cards) and not manifests and _read(root / "current-version"):
         manifests["worktree-manager"] = layout_manager(card)
     effective = tuple(path for path in entries if path not in advisory)
     selected = os.environ.get(manager_launch_cli._CONTROL_PLANE_PROVIDER_ENV, "").strip()
@@ -366,9 +362,9 @@ def _registration(
     return next(iter(manifests.values()), None), effective
 
 
-def adopted_manager() -> Adoption | None:
+def adopted_manager(*, advisory_cards: str = "") -> Adoption | None:
     directory = providers._machine_control_plane_providers_dir()
-    selected, entries = _registration(directory)
+    selected, entries = _registration(directory, advisory_cards=advisory_cards)
     if selected is None:
         return None
     if selected.provider != "worktree-manager":
@@ -415,7 +411,7 @@ def adopted_manager() -> Adoption | None:
             for path, data in snapshots.items()
         ), *package_evidence), directory,
         tuple(path.name for path in entries), selected.minimum_version,
-        advisory_cards=("application" if providers._application_layout_selected() else "canonical")
+        advisory_cards=(advisory_cards or ("application" if providers._application_layout_selected() else "canonical"))
         if selected.layout_bound else "",
     )
     adoption.verify()
@@ -561,24 +557,33 @@ def _healthy(adoption: Adoption, env: dict[str, str]) -> bool:
     return registered is not None and registered.returncode == 0 and providers._parse_comparable_version(registered.stdout) == version
 
 
-def _repaired_manager_is_healthy(adoption: Adoption, env: dict[str, str]) -> bool:
-    if not adoption.advisory_cards:
-        return _healthy(adoption, env)
-    repaired = adopted_manager()
-    if (
-        repaired is None or repaired.root != adoption.root or repaired.command != adoption.command
-        or repaired.minimum_version < adoption.minimum_version
-    ):
-        return False
-    healthy = _healthy(repaired, env)
+def _verified_repaired_manager(adoption: Adoption, env: dict[str, str]) -> Adoption | None:
+    repaired = adopted_manager(advisory_cards=adoption.advisory_cards)
+    if repaired is None or repaired.root != adoption.root or repaired.command != adoption.command:
+        return None
+    repaired = replace(repaired, minimum_version=max(repaired.minimum_version, adoption.minimum_version))
+    if not _healthy(repaired, env):
+        return None
     repaired.verify()
-    return healthy
+    return repaired
 
 
-def recover() -> dict[str, str]:
+class RecoveryResult(dict[str, str]):
+    """Keep local adoption evidence separate from the recovery report."""
+
+    def __init__(
+        self, status: str, *, adoption: Adoption | None = None, source_commit: str | None = None,
+    ) -> None:
+        super().__init__(status=status)
+        if source_commit is not None:
+            self["source_commit"] = source_commit
+        self.adoption = adoption
+
+
+def recover() -> RecoveryResult:
     adoption = adopted_manager()
     if adoption is None:
-        return {"status": "not-adopted"}
+        return RecoveryResult("not-adopted")
     env = dict(os.environ)
     for name in (
         "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "__PYVENV_LAUNCHER__",
@@ -588,7 +593,7 @@ def recover() -> dict[str, str]:
     env["WORKTREE_MANAGER_ROOT"] = str(adoption.root)
     if _healthy(adoption, env):
         adoption.verify()
-        return {"status": "current"}
+        return RecoveryResult("current", adoption=adoption)
     slot = _slot(adoption.root, _read(adoption.root / "current-version"))
     if slot is not None and adoption.selected_application(slot):
         adoption.verify()
@@ -610,7 +615,7 @@ def recover() -> dict[str, str]:
         return _repair(adoption, env)
 
 
-def _repair(adoption: Adoption, env: dict[str, str]) -> dict[str, str]:
+def _repair(adoption: Adoption, env: dict[str, str]) -> RecoveryResult:
     git = shutil.which("git")
     uv = shutil.which("uv")
     if not git or not uv:
@@ -701,7 +706,8 @@ def _repair(adoption: Adoption, env: dict[str, str]) -> dict[str, str]:
         if result.returncode:
             detail = update_events.bounded((result.stdout or "") + (result.stderr or ""), 1600, tail=True)
             raise RecoveryRefused(f"Canonical Manager recovery failed (exit {result.returncode}): {detail}")
-        if not _repaired_manager_is_healthy(adoption, env):
+        repaired = _verified_repaired_manager(adoption, env)
+        if repaired is None:
             raise RecoveryRefused("Recovered Manager failed installed-runtime verification")
         output.ok("Adopted Worktree Manager recovered through its selected canonical source")
-        return {"status": "recovered", "source_commit": commit.stdout.strip()}
+        return RecoveryResult("recovered", source_commit=commit.stdout.strip(), adoption=repaired)

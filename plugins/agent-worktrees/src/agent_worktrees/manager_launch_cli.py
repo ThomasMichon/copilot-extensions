@@ -100,6 +100,11 @@ def _control_plane_provider_selection(
     selected = os.environ.get(_CONTROL_PLANE_PROVIDER_ENV, "").strip()
     if selected:
         manifest = manifests.get(selected)
+        if (
+            manifest is None and allow_unavailable_application and selected == _WORKTREE_MANAGER_BIN
+            and _cpp._application_layout_selected()
+        ):
+            return None, ""
         diagnostic = "" if manifest is not None else (
             f"Selected control-plane provider {bounded(selected, 120)!r} is not registered."
         )

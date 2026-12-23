@@ -27,7 +27,9 @@ def _effective_registrations(registry: Path, advisory: str) -> list[str]:
                 else:
                     document = json.loads(path.read_bytes())
                     provider = document.get("provider") if isinstance(document, dict) else None
-                    if provider == "worktree-manager" or canonical and provider is None:
+                    if provider == "worktree-manager" or (
+                        canonical and (not isinstance(provider, str) or not provider.strip())
+                    ):
                         continue
             except (OSError, RuntimeError, ValueError):
                 if canonical:

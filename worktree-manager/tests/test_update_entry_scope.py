@@ -57,8 +57,9 @@ def test_unregistered_canonical_launcher_is_admitted_without_writes(
     assert sorted(commands.iterdir()) == [path]
 
 
+@pytest.mark.parametrize("content", ["{stale", '{"provider":" "}', '{"provider":17}'])
 def test_stale_manager_card_does_not_veto_independently_owned_bootstrap_launcher(
-    admission: _Admission, canonical_launcher: tuple[str, bytes],
+    admission: _Admission, canonical_launcher: tuple[str, bytes], content: str,
 ) -> None:
     api, home, commands, payload = admission
     name, body = canonical_launcher
@@ -68,11 +69,11 @@ def test_stale_manager_card_does_not_veto_independently_owned_bootstrap_launcher
     registry = home / ".agent-worktrees/control-plane-providers.d"
     registry.mkdir(parents=True)
     card = registry / "worktree-manager.json"
-    card.write_text("{stale", encoding="utf-8")
+    card.write_text(content, encoding="utf-8")
     before = api["validate_manager_ownership"](root, payload)
     assert before[path] == body
     assert api["validate_manager_ownership"](root, payload, expected=before) == before
-    assert card.read_text(encoding="utf-8") == "{stale"
+    assert card.read_text(encoding="utf-8") == content
     path.write_bytes(b"foreign command")
     with pytest.raises(RuntimeError, match="Foreign Manager command preserved"):
         api["validate_manager_ownership"](root, payload)
@@ -219,7 +220,9 @@ def test_matching_card_cannot_authorize_replacement_of_unknown_launcher(
     assert path.read_bytes() == original
 
 
-@pytest.mark.parametrize("card_state", ["missing", "stale", "unreadable", "indirect", "nonregular", "aliases"])
+@pytest.mark.parametrize("card_state", [
+    "missing", "stale", "unreadable", "indirect", "nonregular", "aliases", "legacy-retry",
+])
 def test_owned_application_launcher_can_be_repaired_without_current_card(
     admission: _Admission, monkeypatch: pytest.MonkeyPatch, card_state: str,
 ) -> None:
@@ -228,12 +231,13 @@ def test_owned_application_launcher_can_be_repaired_without_current_card(
     slot = root / "versions" / "1.0.0"
     slot.mkdir(parents=True)
     (root / "current-version").write_text(slot.name, encoding="utf-8")
-    (slot / "pyproject.toml").write_text(
-        '[project]\nname = "uv-application-copilot-extensions-worktree-manager"\n', encoding="utf-8",
-    )
-    (slot / "application.json").write_text(json.dumps({
-        "name": "worktree-manager", "module": "worktree_manager.__main__:console_entry",
-    }), encoding="utf-8")
+    project = "copilot-extensions-worktree-manager"
+    if card_state != "legacy-retry":
+        project = "uv-application-" + project
+        (slot / "application.json").write_text(json.dumps({
+            "name": "worktree-manager", "module": "worktree_manager.__main__:console_entry",
+        }), encoding="utf-8")
+    (slot / "pyproject.toml").write_text(f"[project]\nname = {json.dumps(project)}\n", encoding="utf-8")
     trusted = payload.parent / "libs" / "installer-engine" / "runtime_application_binstubs.py"
     installed = slot / trusted.name
     staged = home / "bootstrap-payload"

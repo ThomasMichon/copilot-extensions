@@ -7,6 +7,7 @@ import io
 import json
 from pathlib import Path
 import runpy
+import subprocess
 from types import SimpleNamespace
 from typing import Any
 import zipfile
@@ -148,7 +149,9 @@ def test_missing_card_still_requires_exact_root_bound_application_launcher(
         return dict(fresh.evidence)[application.stub] == hashlib.sha256(body).hexdigest()
 
     monkeypatch.setattr(recovery, "_healthy", probe)
-    assert recovery._repaired_manager_is_healthy(missing.adoption, {})
+    repaired = recovery._verified_repaired_manager(missing.adoption, {})
+    assert repaired is not None
+    assert repaired.command == missing.adoption.command
     assert dict(missing.adoption.evidence)[application.stub] is None
     application.stub.write_bytes(body + b"\nforeign command\n")
     with pytest.raises(recovery.RecoveryRefused, match="does not belong|path is missing"):
@@ -169,8 +172,62 @@ def test_healthy_application_does_not_acquire_or_repair(
 ) -> None:
     monkeypatch.setattr(recovery, "_healthy", lambda *_args: True)
     monkeypatch.setattr(recovery, "_runtime_api", lambda: pytest.fail("healthy application was rebuilt"))
-    assert recovery.recover() == {"status": "current"}
+    result = recovery.recover()
+    assert result["status"] == "current"
+    assert result.adoption is not None and result.adoption.root == application.root
     assert not (application.root / ".installer-inputs").exists()
+
+
+def test_standalone_profile_refresh_uses_verified_manager_without_a_card(
+    application: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import config, installer, manager_launch_cli, registry_paths, update_integration
+
+    application.manifest.unlink()
+    monkeypatch.delenv("WORKTREE_MANAGER_ROOT", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(control_plane_providers, "_manager_application_root", lambda: application.root)
+    monkeypatch.setattr(recovery, "_healthy", lambda *_args: True)
+    monkeypatch.setattr(installer, "reconcile_binstubs", lambda: {})
+    monkeypatch.setattr(config, "project_name", lambda: "demo")
+    monkeypatch.setattr(config, "project_dir", lambda _name: application.root)
+    monkeypatch.setattr(config, "load_config", lambda *args, **kwargs: SimpleNamespace(machine="host"))
+    monkeypatch.setattr(registry_paths, "installation_context", lambda: None)
+    monkeypatch.setattr(
+        manager_launch_cli, "_discover_control_plane_provider_manifests",
+        lambda **_kwargs: pytest.fail("profile refresh re-discovered Manager after verification"),
+    )
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        assert kwargs["env"]["WORKTREE_MANAGER_ROOT"] == str(application.root)
+        return subprocess.CompletedProcess(argv, 0, json.dumps({
+            "schema": "copilot-extensions.terminal-profile-refresh",
+            "version": 1, "status": "verified_current",
+        }), "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert update_integration.finish(application.root, "windows", {})
+    assert calls == [[str(application.stub), "refresh-profiles", "demo", "--machine", "host"]]
+
+
+@pytest.mark.parametrize("change", [{"provider": ""}, {"provider": 123}, {"schema_version": 0}])
+def test_legacy_recovery_keeps_canonical_card_advisory_after_refresh(
+    adopted: SimpleNamespace, change: dict[str, object],
+) -> None:
+    original = _record(adopted.manifest)
+    _write(adopted.manifest, {**original, **change})
+    selected = recovery.controller_selection()
+    assert selected.adoption is not None
+    assert selected.adoption.advisory_cards == "canonical"
+    assert adopted.manifest not in dict(selected.adoption.evidence)
+    _write(adopted.manifest, original)
+    selected.adoption.verify()
+    selected.verify()
+    _write(adopted.manifest, {**original, "provider": "alternate"})
+    with pytest.raises(recovery.RecoveryRefused, match="provider selection changed"):
+        selected.verify()
 
 
 def test_unhealthy_application_is_not_repaired_with_a_raw_legacy_payload(

@@ -106,12 +106,18 @@ def _application_layout_selected() -> bool:
 def _manager_root_override(root: Path | None) -> Path | None:
     if root is None or not _application_layout_selected():
         return root
+    from .app_footprint import strip_extended_prefix
+
+    def normalized(path: Path) -> Path:
+        return Path(os.path.normpath(strip_extended_prefix(path)))
+
+    override = normalized(root)
     for profile in (os.environ.get("USERPROFILE"), os.environ.get("HOME"), str(Path.home())):
         if not profile:
             continue
-        home = Path(profile)
+        home = normalized(Path(profile))
         apps = home / ".copilot-extensions" / "apps"
-        if root == home / ".worktree-manager" or apps in root.parents:
+        if override == home / ".worktree-manager" or apps in override.parents:
             return None
     return root
 

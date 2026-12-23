@@ -378,13 +378,15 @@ def test_update_adoption_uses_owned_manager_inputs_instead_of_stale_card(
         manager_recovery.controller_selection()
 
 
+@pytest.mark.parametrize("card_present", [True, False])
 def test_layout_card_does_not_pin_profile_following_automatic_update(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, card_present: bool,
 ) -> None:
     layout = tmp_path / "layout-manager"
     registry = tmp_path / "providers"
     registry.mkdir()
-    (registry / "worktree-manager.json").write_text(json.dumps(_card(tmp_path)), encoding="utf-8")
+    if card_present:
+        (registry / "worktree-manager.json").write_text(json.dumps(_card(tmp_path)), encoding="utf-8")
     monkeypatch.setattr(providers, "_manager_application_root", lambda: layout)
     monkeypatch.setenv(providers._CONTROL_PLANE_PROVIDERS_DIR_ENV, str(registry))
     monkeypatch.delenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", raising=False)

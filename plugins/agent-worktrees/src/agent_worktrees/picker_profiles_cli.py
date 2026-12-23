@@ -9,7 +9,7 @@ import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from agent_procutil import no_window_kwargs
 
@@ -17,6 +17,9 @@ from . import config as cfg
 from .control_plane_providers import _ControlPlaneProviderManifest
 from . import installer as inst
 from . import output, validate as val
+
+if TYPE_CHECKING:
+    from .manager_recovery import Adoption
 
 CONTROLLER_PROFILE_REFRESH_CAPABILITY = "controller-profile-refresh/v1"
 
@@ -191,6 +194,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
 def _refresh_terminal_profiles(
     project: str | None = None, *, machine: str | None = None,
     manager: _ControlPlaneProviderManifest | None = None, verify: Callable[[], None] | None = None,
+    adoption: Adoption | None = None,
 ) -> bool:
     """Invoke the Manager's narrow owner surface, without staging an installer."""
     from .manager_launch_cli import _discover_control_plane_provider_manifests
@@ -198,14 +202,19 @@ def _refresh_terminal_profiles(
     from .update_events import bounded
 
     try:
-        if manager is None:
-            manager = _discover_control_plane_provider_manifests(
-                directory=_machine_control_plane_providers_dir(),
-            ).get("worktree-manager")
-        if manager is None or getattr(manager, "binding_unavailable", False):
-            output.warn("Could not refresh Windows Terminal profiles: Worktree Manager is unavailable")
-            return False
-        provider_root = getattr(manager, "provider_root", "")
+        if adoption is not None:
+            command = adoption.command
+            provider_root = str(adoption.root)
+        else:
+            if manager is None:
+                manager = _discover_control_plane_provider_manifests(
+                    directory=_machine_control_plane_providers_dir(),
+                ).get("worktree-manager")
+            if manager is None or getattr(manager, "binding_unavailable", False):
+                output.warn("Could not refresh Windows Terminal profiles: Worktree Manager is unavailable")
+                return False
+            command = manager.command
+            provider_root = getattr(manager, "provider_root", "")
         if provider_root and not Path(provider_root).is_absolute():
             raise ValueError("Manager profile provider root is not absolute")
         target_project = cfg.project_name() if project is None else project
@@ -216,7 +225,7 @@ def _refresh_terminal_profiles(
             ).machine
         if not isinstance(machine, str) or not machine.strip():
             raise ValueError("Cannot resolve machine key for terminal profile refresh")
-        arguments = [*manager.command, "refresh-profiles", target_project, "--machine", machine]
+        arguments = [*command, "refresh-profiles", target_project, "--machine", machine]
         from . import projects_registry, registry_paths
 
         context = registry_paths.installation_context()
@@ -236,6 +245,8 @@ def _refresh_terminal_profiles(
             arguments.append("--input-roots-stdin")
         if verify is not None:
             verify()
+        if adoption is not None:
+            adoption.verify()
         result = subprocess.run(
             arguments,
             input=input_text,

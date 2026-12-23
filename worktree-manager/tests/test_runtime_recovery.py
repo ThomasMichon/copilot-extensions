@@ -81,6 +81,9 @@ def test_application_registry_snapshot_ignores_only_manager_advertisements(
     monkeypatch.setattr(Path, "read_bytes", read_bytes)
     recovery.verify_adoption(adoption.path, adoption.root)
     canonical.rmdir()
+    for unnamed in ("", 42):
+        canonical.write_text(json.dumps({"provider": unnamed}), encoding="utf-8")
+        recovery.verify_adoption(adoption.path, adoption.root)
     canonical.write_text('{"provider":"worktree-manager"}', encoding="utf-8")
     recovery.verify_adoption(adoption.path, adoption.root)
     canonical.write_text('{"provider":"alternate"}', encoding="utf-8")

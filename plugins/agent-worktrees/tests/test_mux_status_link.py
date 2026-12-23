@@ -58,7 +58,9 @@ def _connected_payload(path: Path) -> dict[str, Any]:
                 mux_bin="psmux", attached_clients=1)
 
 
-@pytest.mark.parametrize("binding", ["unset", "explicit", "legacy-default", "app-default"])
+@pytest.mark.parametrize("binding", [
+    "unset", "explicit", "legacy-default", "app-default", "legacy-dotdot", "legacy-extended",
+])
 def test_stale_app_card_cannot_route_status_or_discovery(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, binding: str,
 ) -> None:
@@ -78,7 +80,7 @@ def test_stale_app_card_cannot_route_status_or_discovery(
         monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(root))
     else:
         root = layout
-        if binding == "legacy-default":
+        if binding.startswith("legacy-"):
             stale = tmp_path / ".worktree-manager"
         elif binding == "app-default":
             stale = tmp_path / ".copilot-extensions" / "apps" / "old-manager"
@@ -86,7 +88,14 @@ def test_stale_app_card_cannot_route_status_or_discovery(
             monkeypatch.delenv("WORKTREE_MANAGER_ROOT")
         else:
             stale.mkdir(parents=True)
-            monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(stale))
+            override = str(stale)
+            if binding == "legacy-dotdot":
+                override = str(stale / ".." / stale.name)
+            if binding == "legacy-extended":
+                if os.name != "nt":
+                    pytest.skip("Windows extended path syntax")
+                override = "\\\\?\\" + override
+            monkeypatch.setenv("WORKTREE_MANAGER_ROOT", override)
     root.mkdir()
     for candidate, port in [(stale, 10001), (root, 10002)]:
         mux_status_link.lock_path(candidate).write_text(json.dumps({
@@ -242,16 +251,24 @@ def test_discovery_uses_existing_authenticated_endpoint(
         server.close()
 
 
+@pytest.mark.parametrize("card_state", ["stale-binstub", "missing", "malformed"])
 def test_stale_application_binstub_cannot_block_a_serving_manager(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, card_state: str,
 ) -> None:
     root, _ = _selected_provider(monkeypatch, tmp_path)
     monkeypatch.setattr(control_plane_providers, "_manager_application_root", lambda: root)
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     (root / "current-version").write_text("1.0.0\n", encoding="utf-8")
+    card = tmp_path / "providers" / "worktree-manager.json"
+    if card_state == "missing":
+        card.unlink()
+    elif card_state == "malformed":
+        card.write_text("{", encoding="utf-8")
     payload = _connected_payload(tmp_path)
     assert mux_status_link.push_discovery_via_daemon(payload) == {
-        "applied": False, "reason": "daemon-unavailable",
+        "applied": False, "reason": (
+            "daemon-unavailable" if card_state == "stale-binstub" else "selected-manager-registration-unavailable"
+        ),
     }
     server = CoalescingServer(lambda kind, payload: {"applied": True}, linger_seconds=1, subscriber_ttl=3)
     server.start()

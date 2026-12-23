@@ -275,24 +275,18 @@ def _render_application_launchers(root: Path, body: bytes) -> dict[str, bytes]:
     }
 
 
-def _application_launcher_bytes(root: Path, slot: Path) -> dict[str, set[bytes]]:
+def _historical_application_renderer(root: Path, slot: Path) -> bytes | None:
     declaration = slot / "application.json"
     _ordinary_within(declaration, root)
     try:
         record = json.loads(declaration.read_bytes())
     except (FileNotFoundError, ValueError, RecursionError):
-        return {}
+        return None
     if (
         not isinstance(record, dict) or record.get("name") != "worktree-manager"
         or record.get("module") != "worktree_manager.__main__:console_entry"
     ):
-        return {}
-    candidates: list[bytes] = []
-    owner = Path(__file__).resolve().parent
-    trusted = owner / "runtime-input-provider" / "libs" / "installer-engine" / "runtime_application_binstubs.py"
-    _ordinary_within(trusted, owner)
-    if trusted.is_file():
-        candidates.append(trusted.read_bytes())
+        return None
     historical = slot / "runtime_application_binstubs.py"
     try:
         _ordinary_within(historical, root)
@@ -301,10 +295,21 @@ def _application_launcher_bytes(root: Path, slot: Path) -> dict[str, set[bytes]]
         with historical.open("rb") as stream:
             body = stream.read((128 << 10) + 1)
     except (OSError, RuntimeError):
-        pass
-    else:
-        if len(body) <= 128 << 10 and hashlib.sha256(body).hexdigest() in _OWNED_APPLICATION_RENDERERS:
-            candidates.append(body)
+        return None
+    return body if len(body) <= 128 << 10 and hashlib.sha256(body).hexdigest() in _OWNED_APPLICATION_RENDERERS else None
+
+
+def _application_launcher_bytes(root: Path, application_slot: Path | None) -> dict[str, set[bytes]]:
+    candidates: list[bytes] = []
+    owner = Path(__file__).resolve().parent
+    trusted = owner / "runtime-input-provider" / "libs" / "installer-engine" / "runtime_application_binstubs.py"
+    _ordinary_within(trusted, owner)
+    if trusted.is_file():
+        candidates.append(trusted.read_bytes())
+    if application_slot is not None:
+        historical = _historical_application_renderer(root, application_slot)
+        if historical is not None:
+            candidates.append(historical)
     result: dict[str, set[bytes]] = {}
     for body in candidates:
         for name, rendered in _render_application_launchers(root, body).items():
@@ -319,7 +324,7 @@ def validate_manager_ownership(
     _ordinary(root)
     marker = root / "current-version"
     _ordinary(marker)
-    application_launchers: dict[str, set[bytes]] = {}
+    application_slot: Path | None = None
     package_bound = False
     application = False
     if marker.exists():
@@ -342,7 +347,8 @@ def validate_manager_ownership(
                 raise RuntimeError("Manager slot belongs to another package")
             package_bound = True
             if application:
-                application_launchers = _application_launcher_bytes(root, slot)
+                application_slot = slot
+    application_launchers = _application_launcher_bytes(root, application_slot)
     home = Path(os.environ.get("USERPROFILE") or Path.home())
     local_bin = home / ".local" / "bin"
     _ordinary(local_bin)
@@ -368,16 +374,15 @@ def validate_manager_ownership(
             if path.name != "worktree-manager.json":
                 raise
             document = None
-        if path.name == "worktree-manager.json" and (
-            not isinstance(document, dict) or document.get("provider") is None
-        ):
+        provider = document.get("provider") if isinstance(document, dict) else None
+        if path.name == "worktree-manager.json" and (not isinstance(provider, str) or not provider.strip()):
             if manager_seen and not application:
                 raise RuntimeError("Duplicate Manager registration")
             manager_seen = True
             continue
         if not isinstance(document, dict):
             raise RuntimeError("Control-plane provider registration is not an object")
-        if document.get("provider") != "worktree-manager":
+        if provider != "worktree-manager":
             if not selected:
                 raise RuntimeError("Update bootstrap cannot replace another control-plane provider")
             continue

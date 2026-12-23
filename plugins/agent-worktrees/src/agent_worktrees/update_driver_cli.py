@@ -190,10 +190,12 @@ def _request_context(
                         install_footprint,
                     )
 
-                    if install_footprint(profile_home) == "new":
-                        root = application_runtime_dir("worktree-manager", profile_home)
-                    else:
-                        root = profile_home / ".worktree-manager"
+                    root = control_plane_providers._manager_application_root()
+                    if root is None:
+                        if install_footprint(profile_home) == "new":
+                            root = application_runtime_dir("worktree-manager", profile_home)
+                        else:
+                            root = profile_home / ".worktree-manager"
             else:
                 root = root or registered
         if root is not None:

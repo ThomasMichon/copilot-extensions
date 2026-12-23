@@ -297,7 +297,7 @@ def _require_manager_card_destination(path: Path) -> None:
     try:
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
-            return
+            raise OSError(f"Manager provider registration is indirect or not a regular file: {path}")
         document = json.loads(path.read_text(encoding="utf-8"))
     except (FileNotFoundError, ValueError, RecursionError):
         return

@@ -177,3 +177,25 @@ def test_registration_does_not_follow_an_indirect_registry(
     install._reconcile_control_plane_provider_manifest(slot, slot.parent.parent)
     assert not card.exists()
     assert "registry parent is indirect" in caplog.text
+
+
+def test_refresh_preserves_an_indirect_card_destination(
+    application: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import stat
+
+    slot, _, card = application
+    original = b'{"provider":"alternate"}'
+    card.write_bytes(original)
+    real_lstat = Path.lstat
+
+    def indirect(path: Path) -> os.stat_result:
+        if path == card:
+            return os.stat_result((stat.S_IFLNK, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        return real_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", indirect)
+    install._reconcile_control_plane_provider_manifest(slot, slot.parent.parent)
+    assert card.read_bytes() == original
+    assert "registration is indirect or not a regular file" in caplog.text
