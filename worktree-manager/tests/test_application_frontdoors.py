@@ -64,7 +64,6 @@ def test_windows_profile_frontdoors_do_not_inherit_the_default_descriptor(
     from ctypes import wintypes as w
 
     from agent_procutil import _daemon_instance_owner as owner
-    from worktree_manager import self_install_frontdoor_files as files
     from worktree_manager._windows_paths import strip_extended_prefix
 
     slot, global_bin = application
@@ -73,12 +72,13 @@ def test_windows_profile_frontdoors_do_not_inherit_the_default_descriptor(
     home = Path(prefix + str(profile)) if spelling == "extended-profile" else profile
     if spelling == "short-profile":
         home = profile.parent / "PROFIL~1"
-        expand = files._long_windows_directory
+        read_identity = type(profile).stat
 
-        def expand_alias(path: Path) -> Path | None:
-            return profile if strip_extended_prefix(path) == home else expand(path)
+        def stat_alias(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+            return read_identity(profile if strip_extended_prefix(path) == home else path,
+                                 follow_symlinks=follow_symlinks)
 
-        monkeypatch.setattr(files, "_long_windows_directory", expand_alias)
+        monkeypatch.setattr(type(profile), "stat", stat_alias)
     monkeypatch.setenv("USERPROFILE", str(home))
     registry = profile / "registry" / "providers"
     if spelling == "extended-destination":
@@ -136,20 +136,29 @@ def test_windows_profile_alias_destination_preserves_output_spelling(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from worktree_manager import self_install_frontdoor_files as files
+    from worktree_manager._windows_paths import strip_extended_prefix
 
     profile = tmp_path / "long user profile"
     alias = tmp_path / "LONGUS~1"
+    external = tmp_path / "external"
+    unreadable = tmp_path / "unreadable"
     profile.mkdir()
+    external.mkdir()
     monkeypatch.setenv("USERPROFILE", str(profile))
-    expand = files._long_windows_directory
+    read_identity = type(profile).stat
 
-    def expand_alias(path: Path) -> Path | None:
-        assert path in (profile, alias)
-        return profile if path == alias else expand(path)
+    def stat_alias(path: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        ordinary = strip_extended_prefix(path)
+        if ordinary == unreadable:
+            raise PermissionError("test directory identity is unreadable")
+        return read_identity(profile if ordinary == alias else path, follow_symlinks=follow_symlinks)
 
-    monkeypatch.setattr(files, "_long_windows_directory", expand_alias)
+    monkeypatch.setattr(type(profile), "stat", stat_alias)
     destination = alias / "new" / "provider.json"
     assert files._windows_profile_target(destination) == (destination, 2)
+    assert not files.is_windows_profile_output(external / "provider.json")
+    with pytest.raises(PermissionError, match="identity is unreadable"):
+        files.is_windows_profile_output(unreadable / "provider.json")
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows profile ACLs")

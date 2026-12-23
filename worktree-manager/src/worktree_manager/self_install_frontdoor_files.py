@@ -7,7 +7,6 @@ from contextlib import contextmanager
 import os
 from pathlib import Path
 import stat
-from typing import Any
 import uuid
 
 from agent_procutil._daemon_instance_owner import mkdir_private, open_private
@@ -22,28 +21,17 @@ def _native_windows_path(path: Path) -> Path:
     return Path(value)
 
 
-def _long_windows_directory(path: Path) -> Path | None:
-    import ctypes
-    from ctypes import wintypes
-
-    native: Any = ctypes
-    expand = native.WinDLL("kernel32", use_last_error=True).GetLongPathNameW
-    expand.argtypes = [wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD]
-    expand.restype = wintypes.DWORD
-    name = str(_native_windows_path(path))
-    size = int(expand(name, None, 0))
-    if not size:
-        error = native.get_last_error()
-        if error in (2, 3):
-            return None
-        raise native.WinError(error)
-    data = ctypes.create_unicode_buffer(size)
-    written = int(expand(name, data, size))
-    if not written:
-        raise native.WinError(native.get_last_error())
-    if written >= size:
-        raise OSError(f"Windows directory spelling changed during lookup: {path}")
-    return strip_extended_prefix(Path(data.value))
+def _same_windows_directory(home: Path, prefix: Path) -> bool:
+    expected = _native_windows_path(home).stat()
+    try:
+        observed = _native_windows_path(prefix).stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    if not stat.S_ISDIR(observed.st_mode):
+        return False
+    if not expected.st_ino or not observed.st_ino:
+        raise OSError(f"Could not establish Windows profile directory identity: {prefix}")
+    return os.path.samestat(expected, observed)
 
 
 def _windows_profile_target(path: Path) -> tuple[Path, int] | None:
@@ -55,10 +43,9 @@ def _windows_profile_target(path: Path) -> tuple[Path, int] | None:
             return target, len(comparable.relative_to(home).parts)
         depth = len(comparable.parts) - len(home.parts)
         if depth >= 0 and comparable.anchor.casefold() == home.anchor.casefold():
-            # Compare only the profile prefix; the output itself may not exist.
+            # Compare directory identity without listing ancestors or resolving the output.
             prefix = target.parents[depth - 1] if depth else target
-            long_home = _long_windows_directory(home)
-            if long_home is not None and _long_windows_directory(prefix) == long_home:
+            if _same_windows_directory(home, prefix):
                 return target, depth
     return None
 
