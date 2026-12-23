@@ -401,6 +401,13 @@ def _named_provider(document: Any) -> str | None:
     return provider if isinstance(provider, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", provider) else None
 
 
+def selected_manager_provider() -> str:
+    selected = os.environ.get("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", "").strip()
+    if selected and selected != "worktree-manager":
+        raise RuntimeError("Update bootstrap cannot replace a selected alternate provider")
+    return selected
+
+
 def validate_manager_ownership(
     root: Path, payload: Path, *, expected: dict[Path, bytes | None] | None = None,
     prepared_application: Path | None = None,
@@ -450,9 +457,7 @@ def validate_manager_ownership(
     _ordinary(registry)
     registrations = sorted(registry.glob("*.json"))
     canonical_manager_card = registry / "worktree-manager.json"
-    selected = os.environ.get("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", "").strip()
-    if selected and selected != "worktree-manager":
-        raise RuntimeError("Update bootstrap cannot replace a selected alternate provider")
+    selected = selected_manager_provider()
     registered_cards = {path: _read_provider_card(path, canonical=path == canonical_manager_card)
                         for path in registrations}
     primary = "worktree-manager.cmd" if os.name == "nt" else "worktree-manager"

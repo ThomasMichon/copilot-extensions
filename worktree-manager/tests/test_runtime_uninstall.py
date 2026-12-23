@@ -1169,6 +1169,85 @@ def test_refused_cutover_reports_rollback_only_if_the_original_route_is_preserve
             reused=True, after_activate=refused, transactional_activation=True, on_rollback=proved,
         )
     assert proofs == ([] if changed_route else [True])
+    assert self_install_recovery._journal(stub).exists() is changed_route
+    assert stub.lstat().st_ino == before.st_ino
+
+
+@pytest.mark.parametrize("recycled", [False, True])
+def test_stranded_mux_stop_rechecks_native_birth_after_authorizing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recycled: bool,
+) -> None:
+    from zdd.routing import Endpoint
+    from worktree_manager import mux_footprint_handoff as handoff
+
+    root = tmp_path / "manager"
+    generation, birth = "2.0.0", "127"
+    endpoint = Endpoint("127.0.0.1", 46201, 42, generation, 1, birth)
+    launcher = root / "versions" / generation / ".runtime-bootstrap" / "runtime_launcher.py"
+    events: list[object] = []
+    current = birth
+    monkeypatch.setattr(handoff, "process_start_time", lambda _pid: current)
+    monkeypatch.setattr(handoff, "_command_line", lambda *_args, **_kwargs: [
+        sys.executable, "-I", "-S", "-B", "-X", "utf8", str(launcher),
+        "-m", "worktree_manager", "mux-daemon", "run", f"--root={root}",
+    ])
+
+    def authorize() -> None:
+        nonlocal current
+        events.append("authorized")
+        if recycled:
+            current = "128"
+
+    def terminate(pid: int, expected: str, *, exit_timeout: float) -> dict[str, bool]:
+        events.append((pid, expected, exit_timeout))
+        return {"identity_verified": True, "exit_confirmed": True}
+
+    monkeypatch.setattr(handoff, "_terminate", terminate)
+    assert handoff.stop_unready_publication_daemon(root, endpoint, can_stop=lambda: True, authorize=authorize) is not recycled
+    assert events[:1] == ["authorized"]
+    assert events[1:] == ([] if recycled else [(42, birth, 5.0)])
+
+
+def test_resumed_launcher_journals_keep_one_binding_across_selector_workspaces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager import mux_daemon_cutover, mux_serving_observation, self_install_recovery as recovery
+
+    root = tmp_path / "manager"
+    slot = fixture_slot(root)
+    shared = si.local_bin() / si._primary_binstub_name()
+    local = root / "bin" / "setup.cmd"
+    local.parent.mkdir()
+    local.write_text("original setup", encoding="utf-8")
+    targets = [shared, local]
+    publication = runtime._runtime_component("versioned_runtime_publication")
+    original_context = root / ".installer-inputs" / "manager-selection-original" / "context.json"
+    new_context = root / ".installer-inputs" / "manager-selection-retry" / "context.json"
+    monkeypatch.setattr(mux_serving_observation, "observe", lambda _: {"state": "ready", "generation": slot.name})
+    with runtime._publication_lease(root), publication.target_leases(root, targets):
+        tx = recovery.FrontdoorTransaction(publication, root, slot.name)
+        tx.bind_selection(original_context)
+        for path in targets:
+            tx.retain(path)
+        tx.before_cutover()
+        mux_daemon_cutover.publish_route(46201, root=root, pid=os.getpid(), version=slot.name)
+        for path in targets:
+            recovery.publish_frontdoor(path, "incoming launcher", publication, publication.replace_selector,
+                                       tx.created, tx.retain, tx.record_replacement)
+            before, record = recovery._load_journal(path, publication)
+            record.pop("transaction")
+            recovery._write_journal(path, record, publication, before)
+
+        retry = recovery.FrontdoorTransaction(publication, root, slot.name)
+        retry.bind_selection(new_context)
+        retry.reconcile(targets)
+        retry.record_replacement(shared, retry.created[shared])
+        _, updated = recovery._load_journal(shared, publication)
+        _, unchanged = recovery._load_journal(local, publication)
+        assert updated["transaction"] == original_context.parent.name
+        assert updated["context"] == new_context.parent.name and unchanged["context"] == original_context.parent.name
+    assert recovery.settle_pending_manager_publication(root, slot.name) == (slot.name, slot.name)
+    assert all(recovery._journal(path).is_file() for path in targets)
 
 
 @pytest.mark.parametrize("attributable", [True, False])

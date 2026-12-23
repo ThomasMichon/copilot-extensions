@@ -661,7 +661,7 @@ def _install_payload(
             options.update(prepared_options)
         command_options = {"prepared_application": options["application"]} if options["application"] is not None else {}
         if args.repair_update:
-            settle_repair_publication(args)
+            settle_repair_publication(args, application=options["application"])
         prior_commands = (
             validate_manager_ownership(args.root, args.payload, **command_options) if args.repair_update else None
         )

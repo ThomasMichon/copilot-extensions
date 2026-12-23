@@ -154,6 +154,45 @@ def test_cold_takeover_requires_an_explicit_root_bound_update_request(
     assert attempts == [case == "explicit"] and custody_checks == ([True] if case == "explicit" else [])
 
 
+@pytest.mark.parametrize("case", ["alternate", "raw-app", "prepared-app", "legacy"])
+def test_incompatible_repairs_refuse_before_pending_publication_is_touched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
+) -> None:
+    import runtime_install_selection
+    from worktree_manager import self_install_recovery
+
+    bootstrap = Path(__file__).resolve().parents[1] / "scripts" / "runtime_install_inputs.py"
+    settle = runpy.run_path(str(bootstrap))["settle_repair_publication"]
+    monkeypatch.setenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", "other" if case == "alternate" else "worktree-manager")
+    root = tmp_path / "manager"
+    observed: list[str] = []
+
+    def raw_target(selected: Path) -> None:
+        assert selected == root
+        observed.append("target")
+        if case in ("raw-app", "prepared-app"):
+            raise RuntimeError("Manager application recovery requires prepared application inputs")
+
+    def recover(selected: Path) -> None:
+        assert selected == root
+        observed.append("recovery")
+
+    monkeypatch.setattr(runtime_install_selection, "require_legacy_repair_target", raw_target)
+    monkeypatch.setattr(self_install_recovery, "settle_pending_manager_publication", recover)
+    args = Namespace(root=root, update_participant=False)
+    if case == "alternate":
+        with pytest.raises(RuntimeError, match="selected alternate provider"):
+            settle(args, application=tmp_path / "prepared")
+        assert observed == []
+    elif case == "raw-app":
+        with pytest.raises(RuntimeError, match="requires prepared application inputs"):
+            settle(args)
+        assert observed == ["target"]
+    else:
+        settle(args, application=tmp_path / "prepared" if case == "prepared-app" else None)
+        assert observed == (["recovery"] if case == "prepared-app" else ["target", "recovery"])
+
+
 @pytest.mark.parametrize("selection", [None, b"\xff\n", "invalid../version", "deleted-slot", "broken-interpreter"])
 def test_prepared_repair_accepts_the_fallback_apps_own_historical_renderer(
     admission: _Admission, monkeypatch: pytest.MonkeyPatch, selection: str | bytes | None,

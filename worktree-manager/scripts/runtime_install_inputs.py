@@ -21,11 +21,19 @@ def validate_update_request(args: argparse.Namespace) -> None:
         _update_context_directory(os.environ)
 
 
-def settle_repair_publication(args: argparse.Namespace) -> None:
+def settle_repair_publication(args: argparse.Namespace, *, application: Path | None = None) -> None:
+    from runtime_install_selection import require_legacy_repair_target
+    from update_entry import selected_manager_provider
     from update_driver import core, participant, participant_environment
     from update_driver.participant import ENVIRONMENT_KEY
     from worktree_manager.self_install_recovery import settle_pending_manager_publication
 
+    def check_target() -> None:
+        selected_manager_provider()
+        if application is None:
+            require_legacy_repair_target(args.root)
+
+    check_target()
     witness = participant_environment().get(ENVIRONMENT_KEY) if getattr(args, "update_participant", False) else None
     if not witness:
         settle_pending_manager_publication(args.root)
@@ -48,6 +56,7 @@ def settle_repair_publication(args: argparse.Namespace) -> None:
         def reassert() -> None:
             custody.assert_owned()
             validate_update_request(args)
+            check_target()
 
         settle_pending_manager_publication(root, authorize_cold_takeover=reassert if explicit else None)
 

@@ -125,6 +125,10 @@ without restarting it. Stateful or unproven cutover records remain fenced.
 Unattended updates and ambiguous ownership or health do not authorize a stop.
 Rollback restores owned shared and root-local launchers from transaction
 journals without relying on the interrupted slot still being complete.
+An unacknowledged route change preserves those journals for the next update.
+The transaction identity survives retries that open a fresh selector workspace.
+Older installers refuse journals with this new binding; use the updated
+installation owner to settle an in-flight publication before downgrading.
 Project release staging can be retried after the publisher proves clean
 rollback. If the publisher exited without proving the outcome, an explicit
 update may ask the installer to reconcile the attempted generation's

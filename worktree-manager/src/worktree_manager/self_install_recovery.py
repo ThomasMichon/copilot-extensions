@@ -10,8 +10,9 @@ import os
 import re
 import stat
 import sys
+import time
 from collections.abc import Callable
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import asdict
 from pathlib import Path
 from types import ModuleType
@@ -177,10 +178,15 @@ def _load_journal(path: Path, publication: ModuleType) -> tuple[Any, dict[str, A
         raise ValueError(f"Invalid Manager frontdoor rollback record: {journal}") from error
     if (
         not isinstance(record, dict)
-        or set(record) - {"selectors", "generation", "root", "replacement", "context", "cutover_route", "strategy", "links"}
+        or set(record) - {"selectors", "generation", "root", "replacement", "context", "transaction",
+                          "cutover_route", "strategy", "links"}
         != {"schema", "target", "backup", "original"}
         or record["schema"] != _ESCROW_SCHEMA
         or not isinstance(record["target"], str) or Path(record["target"]) != path
+        or "transaction" in record and (
+            not isinstance(record["transaction"], str)
+            or re.fullmatch(r"(?:manager-selection-[a-zA-Z0-9_-]+|legacy-[0-9a-f]{64})", record["transaction"]) is None
+        )
         or (record["backup"] is None) != (record["original"] is None)
         or "strategy" in record and (
             record["strategy"] != "rename" or type(record.get("links")) is not int
@@ -525,6 +531,16 @@ def _recover_selector_receipts(
     return "rollback"
 
 
+def _transaction_binding(record: dict[str, Any]) -> str | None:
+    anchor = record.get("transaction") or record.get("context")
+    if isinstance(anchor, str):
+        return anchor
+    if "selectors" not in record:
+        return None
+    original = [record["selectors"], record.get("cutover_route")]
+    return "legacy-" + hashlib.sha256(json.dumps(original, sort_keys=True).encode()).hexdigest()
+
+
 class FrontdoorTransaction:
     """Keep the original file identities until selection settles under target leases."""
 
@@ -532,6 +548,7 @@ class FrontdoorTransaction:
         self.publication = publication
         self.root, self.generation = root, generation
         self.selection_context: Path | None = None
+        self.transaction_binding: str | None = None
         self.created: dict[Path, Any] = {}
         self.originals: dict[Path, tuple[Path, Any] | None] = {}
         self.moved: set[Path] = set()
@@ -567,6 +584,10 @@ class FrontdoorTransaction:
             self.generation = record["generation"]
         if self.generation != record["generation"]:
             raise ValueError("Settle the still-serving Manager generation before replacing it")
+        binding = _transaction_binding(record)
+        if self.transaction_binding is not None and binding != self.transaction_binding:
+            raise ValueError("Manager resume journals name different publication transactions")
+        self.transaction_binding = binding
         if installed:
             self.created[path] = self.publication.PhysicalState.parse(record["replacement"])
         self.originals[path] = (
@@ -616,6 +637,9 @@ class FrontdoorTransaction:
             record["replacement"] = asdict(replacement)
         if self.selection_context is not None:
             record["context"] = self.selection_context.parent.name
+        self.transaction_binding = self.transaction_binding or _transaction_binding(record)
+        if self.transaction_binding is not None:
+            record["transaction"] = self.transaction_binding
         _write_journal(path, record, self.publication, before)
         if replacement is not None and path not in self.created and record.get("strategy") == "rename":
             saved = self.originals[path]
@@ -792,31 +816,37 @@ def settle_frontdoors(
         committed = True
         finish()
     finally:
-        rolled_back = not (committed or started() or frontdoors.selector_unsettled)
-        if rolled_back:
-            frontdoors.recover()
-        if committed or rolled_back:
+        if committed:
             frontdoors.discard()
-        if rolled_back and on_rollback is not None and _rollback_proved(frontdoors):
+        elif not (started() or frontdoors.selector_unsettled) and _rollback_frontdoors(frontdoors) and on_rollback:
             on_rollback()
 
 
-def _rollback_proved(frontdoors: FrontdoorTransaction) -> bool:
-    from zdd import breadcrumb
-    from .mux_daemon_cutover import routing_dir
-
+def _rollback_frontdoors(frontdoors: FrontdoorTransaction) -> bool:
     root = frontdoors.root
     if root is None or "cutover_route" not in frontdoors.cutover_route:
+        frontdoors.recover()
+        frontdoors.discard()
         return False
-    try:
-        current = _route_state(root, frontdoors.publication)
-        return (
-            (asdict(current) if current is not None else None) == frontdoors.cutover_route["cutover_route"]
-            and not os.path.lexists(breadcrumb.breadcrumb_path(routing_dir(root)))
-            and not frontdoors.has_rollback(list(frontdoors.originals))
-        )
-    except (OSError, RuntimeError, ValueError):
-        return False
+    from zdd import breadcrumb, routing
+    from . import mux_daemon_cutover
+
+    directory = mux_daemon_cutover.routing_dir(root)
+    with ExitStack() as owner:
+        try:
+            owner.callback(mux_daemon_cutover._acquire_cutover_lock(root, timeout_s=1).release)
+            owner.enter_context(routing.routing_lock(directory, deadline=time.monotonic() + 1))
+            current = _route_state(root, frontdoors.publication)
+            if (
+                (asdict(current) if current is not None else None) != frontdoors.cutover_route["cutover_route"]
+                or os.path.lexists(breadcrumb.breadcrumb_path(directory))
+            ):
+                return False
+        except (OSError, RuntimeError, ValueError):
+            return False
+        frontdoors.recover()
+        frontdoors.discard()
+        return not frontdoors.has_rollback(list(frontdoors.originals))
 
 
 def settle_pending_manager_publication(
@@ -825,6 +855,7 @@ def settle_pending_manager_publication(
 ) -> tuple[str | None, str | None] | None:
     """Settle an attributable older Manager publication before admitting fresh inputs."""
     from . import self_install as owner
+    from .self_install_recovery_targets import check_local_journal_bindings, local_pending_targets
 
     root = root.resolve()
     targets = [
@@ -832,7 +863,9 @@ def settle_pending_manager_publication(
         for name in ("worktree-manager", "worktree-manager-install")
         for suffix in ("", ".cmd", ".ps1", ".sh")
     ]
-    seed = targets if any(os.path.lexists(_journal(path)) for path in targets) else _local_pending_targets(root)
+    seed = targets if any(os.path.lexists(_journal(path)) for path in targets) else local_pending_targets(
+        root, check_provider_registry_parents,
+    )
     if not seed:
         return None
     installer = owner._runtime_installer()
@@ -850,16 +883,16 @@ def settle_pending_manager_publication(
         raise ValueError("Manager recovery journals do not belong to the attempted generation")
     pending = FrontdoorTransaction(publication, bound_root)
     with runtime._publication_lease(bound_root):
-        extra = _local_pending_targets(bound_root)
+        extra = local_pending_targets(bound_root, check_provider_registry_parents)
         with publication.target_leases(bound_root, [*targets, *extra]):
             actual_root, all_records = _pending_installation(root, [*targets, *extra], supported, publication)
             if (
-                actual_root != bound_root or _local_pending_targets(bound_root) != extra
+                actual_root != bound_root or local_pending_targets(bound_root, check_provider_registry_parents) != extra
                 or {path: record for path, record in all_records.items() if path in seed} != records
                 or seed != targets and any(path in targets for path in all_records)
             ):
                 raise ValueError("Manager launcher journals changed before recovery custody")
-            _check_local_journal_bindings(bound_root, records, all_records, extra)
+            check_local_journal_bindings(bound_root, records, all_records, extra, _transaction_binding)
             before = runtime.current_version(bound_root, _tolerate_slot_error=True)
 
             def cold_takeover(refused: _UnreadyCutover) -> bool:
@@ -884,46 +917,6 @@ def settle_pending_manager_publication(
     if recover_generation is not None and pending.has_rollback([*targets, *extra]):
         raise ValueError("Manager recovery left frontdoor custody unsettled")
     return (before, previous) if bound_root == root else None
-
-
-def _local_pending_targets(root: Path) -> list[Path]:
-    directory = root / "bin"
-    check_provider_registry_parents(directory / "launcher")
-    pending = []
-    try:
-        with os.scandir(directory) as entries:
-            for index, entry in enumerate(entries):
-                if index >= 512:
-                    raise ValueError("Manager root-local launcher inventory exceeded its proof bound")
-                match = re.fullmatch(r"\.([A-Za-z0-9][A-Za-z0-9._-]*)\.manager-rollback\.json", entry.name)
-                if match is not None:
-                    pending.append(directory / match[1])
-    except FileNotFoundError:
-        return []
-    return sorted(pending)
-
-
-def _check_local_journal_bindings(
-    root: Path, seed: dict[Path, dict[str, Any]], all_records: dict[Path, dict[str, Any]], local: list[Path],
-) -> None:
-    if local and len({record.get("generation") for record in all_records.values()
-                      if isinstance(record.get("generation"), str)}) != 1:
-        raise ValueError("Manager root-local and shared journals name different transactions")
-    for path in local:
-        record = all_records.get(path)
-        if record is None or record.get("root") != str(root) or not isinstance(record.get("generation"), str):
-            raise ValueError(f"Manager root-local journal has no attributable owner: {path}")
-        peers = [other for other in seed.values() if other.get("root") == str(root)
-                 and other.get("generation") == record["generation"]]
-        if not peers or "selectors" in record and any(
-            "selectors" in other and (
-                other["selectors"] != record["selectors"] or other.get("context") != record.get("context")
-                or "cutover_route" in other and "cutover_route" in record
-                and other["cutover_route"] != record["cutover_route"]
-            )
-            for other in peers
-        ):
-            raise ValueError(f"Manager root-local journal belongs to another transaction: {path}")
 
 
 def _pending_installation(
