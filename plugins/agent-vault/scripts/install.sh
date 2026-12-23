@@ -96,8 +96,12 @@ case "$ACTION" in
         ;;
 esac
 
+_vault_load_installer_engine() {
+    # The activation reader matches the canonical source line verbatim.
 # shellcheck source=/dev/null
 . "$SCRIPT_DIR/../../../libs/installer-engine/installer-engine.sh"
+}
+if [[ -z "$vault_activation_origin" ]]; then _vault_load_installer_engine; fi
 
 _bootstrap_python() {
     . "$SCRIPT_DIR/runtime-activation.sh" || return 1
@@ -206,6 +210,7 @@ _vault_create_self_stage_directory() {
 _vault_prepare_linux_stage() {
     if [[ -n "$vault_activation_origin" ]]; then
         (cd "$vault_activation_origin" && _vault_check_activation "$activation_project") || return "$?"
+        _vault_load_installer_engine || return 1
     fi
     _vault_create_self_stage_directory "$1" || return 1
 }

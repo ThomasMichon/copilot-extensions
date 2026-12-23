@@ -493,10 +493,12 @@ def test_linux_marketplace_activation_is_bounded_before_staging(
         f"resolve_uv_bootstrap_python() {{ printf '%s\\n' {shlex.quote(str(python))}; }}\n",
         encoding="utf-8",
     )
+    packaged_installer.with_name("installer-engine.sh").unlink()
 
     result = _invoke(
         stamp_home, packaged=packaged_installer, action="stamp",
         deadline_variable="AGENT_VAULT_INSTALL_DEADLINE_SEC",
+        deadline_seconds=1 if expected == 124 else 3,
     )
     assert result.returncode == expected, result.stdout + result.stderr
     assert (stamp_home / "activation-probe").read_text(encoding="utf-8").splitlines() == [str(stamp_home.parent)] * 2
