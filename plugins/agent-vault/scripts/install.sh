@@ -301,6 +301,14 @@ _vault_stage_free_lifeline() {
     fi
 }
 
+_vault_open_stage_free_lifeline() {
+    local fd="${1#/dev/fd/}"
+    lifeline_pid=$!
+    [[ "$1" == /dev/fd/* && "$fd" =~ ^[0-9]+$ && "$fd" != 25 ]] || return 1
+    # Bash 3.2 otherwise leaves the original writer open after fd 25 is closed.
+    exec 25>&"$fd"-
+}
+
 _vault_stage_free_guard_status() {
     local alive=1
     if kill -0 "$lifeline_pid" 2>/dev/null; then
@@ -402,9 +410,8 @@ _vault_marketplace_command() {
     trap '_vault_interrupt_stage_free_command 130' INT
     trap '_vault_interrupt_stage_free_command 143' TERM
     # A relative pipe read ends on either the deadline or dispatcher cancellation.
-    exec 25> >(_vault_stage_free_lifeline)
-    lifeline_pid=$!
-    if ! watchdog_ps="$(_vault_stage_free_tool /bin/ps)" ||
+    if ! _vault_open_stage_free_lifeline >(_vault_stage_free_lifeline) ||
+       ! watchdog_ps="$(_vault_stage_free_tool /bin/ps)" ||
        ! watchdog_sleep="$(_vault_stage_free_tool /bin/sleep)" ||
        ! dispatcher_pid="$(exec /bin/sh -c 'printf "%s" "$PPID"')" ||
        [[ ! "$dispatcher_pid" =~ ^[1-9][0-9]*$ ]]; then

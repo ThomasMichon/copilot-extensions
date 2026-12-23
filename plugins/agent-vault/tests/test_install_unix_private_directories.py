@@ -634,6 +634,13 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         packaged_installer.write_text(
             source.replace(entry, entry + '    "$HOME/test-bin/setup-probe"\n'), encoding="utf-8",
         )
+    if scenario == "join-reporter":
+        source = packaged_installer.read_text(encoding="utf-8")
+        report = "    printf 'command:%s\\n' \"$?\"\n"
+        assert source.count(report) == 1
+        packaged_installer.write_text(
+            source.replace(report, report + "    fixture_pause reporter-exit\n"), encoding="utf-8",
+        )
     if startup_probe or inflight_probe:
         ps = shutil.which("ps")
         assert ps is not None
@@ -688,9 +695,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         "        'IFS= TMOUT=0 read -r _'|'_vault_stage_free_read \"$deadline\" _')\n"
         "            if [[ \"$1\" == '_vault_stage_free_read \"$deadline\" _' ]]; then slot=lifeline-timer; fi\n"
         "            if [[ \"$FIXTURE_PAUSE_SLOT\" == lifeline-exit ]]; then trap 'fixture_pause lifeline-exit' EXIT; fi ;;\n"
-        "        'printf '\\''command:%s\\n'\\'''*)\n"
-        "            slot=command-report\n"
-        "            if [[ \"$FIXTURE_PAUSE_SLOT\" == reporter-exit ]]; then trap 'fixture_pause reporter-exit' EXIT; fi ;;\n"
+        "        'printf '\\''command:%s\\n'\\'''*) slot=command-report ;;\n"
         "    esac\n"
         "    [[ -n \"$slot\" ]] || return 0\n"
         "    [[ -n \"$pid\" ]] || pid=\"$(exec /bin/sh -c 'printf \"%s\" \"$PPID\"')\"\n"
