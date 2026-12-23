@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 from typing import TYPE_CHECKING, Any
 
@@ -252,7 +253,7 @@ def test_parser_and_private_transport_preserve_one_selection_and_skip_expiry(
 
     async def exercise(socket_path: str | None = None) -> None:
         connections = VaultConnections(vault, service.handle_client)
-        if socket_path is not None:
+        if sys.platform != "win32" and socket_path is not None:
             listener = await asyncio.start_unix_server(connections.callback("unix"), socket_path)
             endpoint = Endpoint("unix", socket_path, source="fixture")
             port = 0
