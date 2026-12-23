@@ -28,8 +28,12 @@ Use the existing peer procedure when intake or leadership authority is disputed.
 
 Ordinary task-relevant inspection, source fixes, bounded validation and
 designated issue/PR publication need no extra generic permission question when
-the charter covers them. Diagnose a concrete failure read-only before choosing
-a remedy; a slow review is not a failure. Preserve stricter applicable gates.
+the charter covers them. Read an operator request as authorizing the full
+ordinary arc to the stated working outcome (diagnose, implement/repair, test,
+bounded retry after fixes, verify) rather than a single-step ceiling; naming a
+first step or example sets the entry point, not a prohibition on the obvious
+next in-charter step. Diagnose a concrete failure read-only before choosing a
+remedy; a slow review is not a failure. Preserve stricter applicable gates.
 
 Identify the assigned product and designated repositories before classifying a
 prerequisite as in scope. Supporting tools and harnesses are not assigned source
@@ -115,18 +119,31 @@ operation, not new scope, unless the fix changes the operations, targets,
 owners, information flow or effects.
 
 An explicit pin, single attempt, deadline, budget, pause, revocation or
-narrowing remains binding. For a revision pin or single-attempt limit,
-explicit means the operator stated it, or chose it when a broader option was
-also offered. A pin or one-shot limit the agent wrote into its own question, as
-part of the only approving option, is the agent's proposal: record it under
-interpretation as a precaution, not as an operator limit. Inspect the evidence
-behind a precaution before relaxing it, within the granted class and effects;
-never clear another owner's hold this way. This origin test covers only pins
-and one-shot limits. A cap in an accepted class-level rerun policy, and any
-expiry, time window, budget, deadline or resource bound the operator accepted,
-is part of the granted scope and binds whoever drafted it. So do not invent an
-expiry: draft options valid until the task completes, revocation or a hold,
-and add a time window only when a real constraint requires one.
+narrowing remains binding. Distinguish real **operator holds** from
+non-holds and agent precautions:
+
+- An operator hold exists only when the operator explicitly forbids or pauses
+  a named action class (for example, "do not touch X" or "hold Y until Z").
+  Descriptive status facts ("X is off"), priority cues ("focus on A first"),
+  one-turn read-only probes ("check X read-only") and an agent's own
+  sequencing precautions are not operator holds.
+- Keep any self-imposed precaution scoped to the smallest affected target and
+  failing operation -- never freeze independent healthy hosts or workers
+  needed to unblock the failure -- and clear it yourself once satisfied or
+  superseded instead of asking the operator for a waiver.
+
+For a revision pin or single-attempt limit, explicit means the operator stated
+it, or chose it when a broader option was also offered. A pin or one-shot limit
+the agent wrote into its own question, as part of the only approving option, is
+the agent's proposal: record it under interpretation as a precaution, not as an
+operator limit. Inspect the evidence behind a precaution before relaxing it,
+within the granted class and effects; never clear another owner's real hold
+this way. This origin test covers only pins, one-shot limits and agent-imposed
+precautions. A cap in an accepted class-level rerun policy, and any expiry,
+time window, budget, deadline or resource bound the operator accepted, is part
+of the granted scope and binds whoever drafted it. So do not invent an expiry:
+draft options valid until the task completes, revocation or a hold, and add a
+time window only when a real constraint requires one.
 Record actual use when the grant limits repetitions; do not reset it at a new
 session, branch or handoff. Unknown admission/outcome requires the existing
 owner's observation/idempotency recovery, not blind replay.
@@ -159,8 +176,10 @@ operation class would need approval a second time, ask once for class-level
 pre-clearance instead of per invocation.
 
 The same framing applies to every question about how to proceed, whether an
-interactive choice form, a decision packet or a plain question. Before sending
-it, check the options:
+interactive choice form, a decision packet or a plain question -- and to every
+peer steer or sub-agent delegation (do not inject invented "once", "no retries",
+"read-only first" or "stop on first error" fences when delegating to an owner
+that already holds broader authority). Before sending it, check the options:
 
 - Scope: each option names the real decision or operation class, not only the
   narrowest next action.

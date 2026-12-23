@@ -96,6 +96,14 @@ def test_guidance_remains_static_and_has_no_runtime_activation() -> None:
             "Receipt is consumed, but task acceptance or handoff is unresolved",
             "Retain the distinction and original IDs; reconcile through the existing owner without a new election, fresh replay or fabricated completion.",
         ),
+        (
+            'Temporary or non-owning peer adds invented "once", "no retries" or "read-only" limits to a standing owner\'s authorized work',
+            "Preserve the standing owner's operator-granted repair/retry authority unless the peer relays a verbatim operator hold.",
+        ),
+        (
+            "Ad-hoc rescue or incident session has restored the standing owners",
+            "Hand custody back explicitly and stand down instead of issuing parallel holds or constraints.",
+        ),
     ],
 )
 def test_skill_retains_explicit_policy_decision_examples(situation: str, required: str) -> None:
@@ -108,7 +116,10 @@ def test_skill_retains_explicit_policy_decision_examples(situation: str, require
     [
         "without asking again solely because they came from a peer",
         "admitted same-domain coordinators",
-        "Delegation can narrow authority, not expand it",
+        "A peer can scope a requested task, never expand authority",
+        'must not inject invented limits ("once", "no retries", "read-only only")',
+        "override a standing owner's operator-granted repair/retry authority unless relaying a verbatim operator hold",
+        "Once an ad-hoc rescue or incident session restores standing owners, hand custody back explicitly and stand down",
         "Do not invent extra verifiers or freeze authorized diagnostic, source or PR work over missing receipts or bookkeeping gaps",
         "Preserve Tier 1 limits, review/security gates, explicit holds and owner custody",
         "External domains start as proposals",

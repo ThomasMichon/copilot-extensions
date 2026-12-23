@@ -33,7 +33,7 @@ def test_question_framing_ships_as_a_bounded_owned_rule() -> None:
     "not the narrowest next action",
     '"exact", "one", "only", "single", "just", "read-only", "this time", "once", '
     "a version/revision pin or an expiry or time window",
-    "to option labels, the recommendation or the default",
+    "to option labels, the recommendation or the default -- or to peer steers and sub-agent delegations",
     "state that reason inline and still offer the broader option",
     "the broadest choice that completes the goal within the authority being requested",
     "retries after reviewed fixes, rebases, regeneration, re-review and later runs "
