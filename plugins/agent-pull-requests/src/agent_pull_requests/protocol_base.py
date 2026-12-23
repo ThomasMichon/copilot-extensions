@@ -896,37 +896,22 @@ class PRProtocolDriver(TypingProtocol):
     ) -> dict[str, Any]: ...
 
     def post_comment(
-        self,
-        repo: str,
-        number: int,
-        body: str,
-        *,
-        config: ResolvedRepoConfig,
-        token: ResolvedToken | None = None,
+        self, repo: str, number: int, body: str, *,
+        path: str | None = None, line: int | None = None, end_line: int | None = None,
+        side: str | None = None, thread_id: str | None = None, commit_sha: str = "",
+        config: ResolvedRepoConfig, token: ResolvedToken | None = None,
     ) -> dict[str, Any]: ...
 
     def submit_review(
-        self,
-        repo: str,
-        number: int,
-        *,
-        event: str,
-        body: str = "",
-        commit_sha: str = "",
-        comments: tuple[dict[str, Any], ...] = (),
-        config: ResolvedRepoConfig,
-        token: ResolvedToken | None = None,
+        self, repo: str, number: int, *, event: str, body: str = "",
+        commit_sha: str = "", comments: tuple[dict[str, Any], ...] = (),
+        config: ResolvedRepoConfig, token: ResolvedToken | None = None,
     ) -> dict[str, Any]: ...
 
     def set_thread_resolved(
-        self,
-        repo: str,
-        number: int,
-        thread_id: str,
-        *,
-        resolved: bool,
-        config: ResolvedRepoConfig,
-        token: ResolvedToken | None = None,
+        self, repo: str, number: int, thread_id: str, *,
+        resolved: bool, resolution_status: str | None = None,
+        config: ResolvedRepoConfig, token: ResolvedToken | None = None,
     ) -> dict[str, Any]: ...
 
     def request_review(

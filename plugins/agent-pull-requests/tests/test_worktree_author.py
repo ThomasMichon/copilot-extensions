@@ -354,7 +354,7 @@ def test_worktree_fallback_dry_run_never_dispatches_mutation(
     aw = _fake_aw(tmp_path)
     monkeypatch.setenv(worktree_author.WORKTREES_COMMAND_ENV, str(aw))
     monkeypatch.setattr(worktree_author, "run_command", lambda *_a, **_k: pytest.fail("must not mutate"))
-    rc = cli.main(argv)
+    rc = cli.main([argv[0], "--worktrees-command", str(aw), *argv[1:]])
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["dry_run"] is True
