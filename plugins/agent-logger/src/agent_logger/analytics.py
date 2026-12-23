@@ -874,18 +874,9 @@ def _analyze_prepared_session(
         "total_guidance_ingested_tokens_est": total_guidance_est,
     }
 
-    # Reconcile metadata captured late during single-pass canonical TAR streaming.
-    workspace, origin = prepared.workspace, prepared.origin
+    # Reconcile origin.json captured during single-pass canonical TAR streaming.
+    origin = prepared.origin
     effective_machine = machine or origin.get("machine") or origin.get("host") or "unknown"
-    cwd = cwd or workspace.get("cwd") or ""
-    git_root = git_root or workspace.get("git_root") or ""
-    branch = branch or workspace.get("branch") or ""
-    repository = repository or workspace.get("repository") or ""
-    raw_summary = workspace.get("summary") or raw_summary
-    ws_c = parse_iso_timestamp(workspace.get("created_at"))
-    ws_u = parse_iso_timestamp(workspace.get("updated_at"))
-    first_ts = ws_c if (ws_c and (first_ts is None or ws_c < first_ts)) else first_ts
-    last_ts = ws_u if (ws_u and (last_ts is None or ws_u > last_ts)) else last_ts
 
     uncompleted_subagents = max(0, subagents_started - subagents_completed)
     unclosed_turns = max(0, turn_start_count - turn_end_count)
@@ -902,11 +893,20 @@ def _analyze_prepared_session(
         venue_kind=venue_kind, chain_status=chain_status, wrapper_prefix=prepared.wrapper_prefix,
     )
     journal_capped = bool(
-        chain_status and (chain_status.limit_exceeded or chain_status.prefix_unclassified)
+        chain_status
+        and (
+            chain_status.limit_exceeded
+            or chain_status.prefix_unclassified
+            or chain_status.body_oversized
+        )
     )
     journal_broken = bool(
         chain_status
-        and (chain_status.missing_predecessor or chain_status.invalid_predecessor)
+        and (
+            chain_status.segment_count == 0
+            or chain_status.missing_predecessor
+            or chain_status.invalid_predecessor
+        )
     )
 
     return {

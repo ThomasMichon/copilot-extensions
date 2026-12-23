@@ -1651,3 +1651,178 @@ def test_round13_casefold_policy_isolation_streaming_tar_and_audit_resilience(
         by_rk[("missing_archive_sidecar", "sess-pend-sc")]["settle_reason"]
         == "pending_replacement_recovery"
     )
+
+
+def test_round14_missing_head_adjacent_ue_ws_day_bounded_body_warm_policy_and_audit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from agent_logger.journal_chain import segment_number
+    from agent_logger.sync.analytics_hook import _hub_ref_admitted
+
+    # 1. Overlong segment_number returns None without ValueError
+    assert segment_number(f"events.{'9' * 5000}.jsonl") is None
+
+    # 2. Archive missing events.jsonl with adjacent <id>.usage-evidence.json:
+    #    retains usage evidence AND marks limits.complete=False (not journal_capped)!
+    adj_arc = tmp_path / "adj_arc"
+    adj_arc.mkdir()
+    no_head_zip = adj_arc / "sess-nohead.zip"
+    with zipfile.ZipFile(no_head_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("workspace.yaml", b"id: sess-nohead\n")
+    (adj_arc / "sess-nohead.usage-evidence.json").write_text(
+        json.dumps({
+            "records": [{
+                "source": "session-store",
+                "values": {
+                    "model": "model-alpha",
+                    "input_tokens": 333,
+                    "output_tokens": 77,
+                    "created_at": "2026-12-15T10:00:05Z",
+                },
+            }]
+        }),
+        encoding="utf-8",
+    )
+    doc_nh = analyze_session(no_head_zip)
+    assert doc_nh["accounting_source"] == "usage-evidence"
+    assert doc_nh["usage"]["totals"]["total_tokens"] == 410
+    assert doc_nh["limits"]["complete"] is False
+    assert doc_nh["limits"]["journal_capped"] is False
+
+    # 3. Canonical TAR missing workspace.yaml sidecar prepares workspace BEFORE replay
+    #    so untimestamped turns bucket into workspace created_at day (not "unknown")!
+    ws_arc = tmp_path / "ws_arc"
+    ws_arc.mkdir()
+    ws_tar = ws_arc / "sess-ws-day.tar.gz"
+    untimestamped_ev = (
+        json.dumps({"type": "assistant.turn_start", "data": {"turnId": "t1"}})
+        + "\n"
+        + json.dumps({
+            "type": "assistant.usage",
+            "data": {
+                "apiCallId": "c1",
+                "model": "model-alpha",
+                "inputTokens": 100,
+                "outputTokens": 50,
+            },
+        })
+        + "\n"
+    ).encode()
+    ws_yaml = (
+        b"id: sess-ws-day\n"
+        b"created_at: 2026-12-14T12:00:00Z\n"
+        b"updated_at: 2026-12-14T12:05:00Z\n"
+    )
+    with tarfile.open(ws_tar, "w:gz") as tf:
+        for mname, data in (("events.jsonl", untimestamped_ev), ("workspace.yaml", ws_yaml)):
+            mi = tarfile.TarInfo(name=mname)
+            mi.size = len(data)
+            tf.addfile(mi, io.BytesIO(data))
+    doc_wsd = analyze_session(ws_tar)
+    assert doc_wsd["start_day"] == "2026-12-14"
+    assert "2026-12-14" in doc_wsd["by_day"]
+    assert "unknown" not in doc_wsd["by_day"]
+    assert doc_wsd["turns"]["wall_duration_ms"] == 300_000.0
+
+    # 4. Leading attachment before rotated TAR members routes straight to 1 staging pass!
+    lead_arc = tmp_path / "lead_arc"
+    lead_arc.mkdir()
+    lead_tar = lead_arc / "sess-lead-att.tar.gz"
+    evs_l = _sample_events("sess-lead-att")
+    seg1_b = (json.dumps(evs_l[0]) + "\n" + json.dumps(evs_l[1]) + "\n").encode()
+    head_b = (
+        json.dumps({"type": "session.journal_link", "data": {"previousFile": "events.1.jsonl"}})
+        + "\n"
+        + "\n".join(json.dumps(e) for e in evs_l[2:])
+        + "\n"
+    ).encode()
+    with tarfile.open(lead_tar, "w:gz") as tf:
+        for mname, data in (
+            ("attachments/big.bin", b"A" * 65536),
+            ("events.1.jsonl", seg1_b),
+            ("events.jsonl", head_b),
+        ):
+            mi = tarfile.TarInfo(name=mname)
+            mi.size = len(data)
+            tf.addfile(mi, io.BytesIO(data))
+    (lead_arc / "sess-lead-att.workspace.yaml").write_text("id: sess-lead-att\n")
+    (lead_arc / "sess-lead-att.origin.json").write_text('{"machine": "host-lead"}')
+    tar_pass_count = 0
+    orig_obt2 = session_codecs._open_bounded_tar
+
+    @contextmanager
+    def _cnt_obt2(*args: Any, **kwargs: Any) -> Iterator[Any]:
+        nonlocal tar_pass_count
+        tar_pass_count += 1
+        with orig_obt2(*args, **kwargs) as tf:
+            yield tf
+
+    monkeypatch.setattr(analytics_archive_io, "_open_bounded_tar", _cnt_obt2)
+    monkeypatch.setattr(session_codecs, "_open_bounded_tar", _cnt_obt2)
+    doc_lead = analyze_session(lead_tar)
+    assert doc_lead["provenance"]["journal_segments"] == 2
+    assert tar_pass_count == 2  # 1 tiny header peek + 1 single staging pass (NO double decode!)
+
+    # 5. Oversized body line after prefix is discarded in chunks, sets limits.complete=False,
+    #    and replay continues cleanly with subsequent valid records!
+    body_ss = tmp_path / "body_ss"
+    s_body = _make_live_session(body_ss, "sess-bigbody", _sample_events("sess-bigbody"))
+    evs_b = _sample_events("sess-bigbody")
+    huge_mid = json.dumps({"type": "user.message", "data": {"content": "M" * 800}})
+    tail_lines = "\n".join(json.dumps(e) for e in evs_b[2:])
+    (s_body / "events.jsonl").write_text(
+        json.dumps(evs_b[0]) + "\n" + huge_mid + "\n" + tail_lines + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("agent_logger.journal_chain._MAX_REPLAY_PREFIX_LINE_CHARS", 600)
+    doc_body = analyze_session(s_body)
+    assert doc_body["limits"]["complete"] is False
+    assert doc_body["limits"]["journal_capped"] is True
+    assert doc_body["usage"]["totals"]["total_tokens"] == 4500
+
+    # 6. Warm policy metadata cache avoids re-decompressing unchanged TARs missing sidecars
+    #    AND still enforces updated denylist rules + catches RecursionError on origin.json!
+    warm_arc = tmp_path / "warm_arc"
+    s_wm = _make_live_session(tmp_path / "_wm", "sess-warm", _sample_events("sess-warm"))
+    (s_wm / "workspace.yaml").write_text("id: sess-warm\nrepository: acme/warm-repo\n")
+    sessions.archive_session(s_wm, warm_arc, codec="targz")
+    (warm_arc / "sess-warm.workspace.yaml").unlink()
+    wm_ref = sessions.SessionRef(
+        id="sess-warm", kind="archive", path=warm_arc / "sess-warm.tar.gz", store=warm_arc
+    )
+    mcache: dict[str, dict[str, Any]] = {}
+    tar_pass_count = 0
+    cfg_allow = SimpleNamespace(
+        sync_repo_allowlist=["warm-repo"], sync_repo_denylist=[],
+        sync_repo_allowlist_fail_closed=True, sync_require_repo_opt_in=False,
+    )
+    cfg_deny = SimpleNamespace(
+        sync_repo_allowlist=[], sync_repo_denylist=["warm-repo"],
+        sync_repo_allowlist_fail_closed=False, sync_require_repo_opt_in=False,
+    )
+    assert _hub_ref_admitted(wm_ref, cfg_allow, meta_cache=mcache) is True
+    assert tar_pass_count == 1
+    assert _hub_ref_admitted(wm_ref, cfg_deny, meta_cache=mcache) is False
+    assert tar_pass_count == 1  # ZERO extra TAR decompressions on warm cache hit!
+
+    # 7. Audit: rotated-only live dir overlapping healthy archive reports BOTH broken chain
+    #    AND live_archive_overlap_divergent; uppercase sidecar suffix matched on CI store!
+    r14_corpus = tmp_path / "r14_corpus"
+    r14_ss = r14_corpus / "host-r14" / "session-state"
+    r14_arc = r14_corpus / "host-r14" / "archived"
+    s_ov = _make_live_session(
+        tmp_path / "_r14", "sess-r14", _sample_events("sess-r14"), age_hours=72
+    )
+    sessions.archive_session(s_ov, r14_arc, codec="targz")
+    (r14_arc / "sess-r14.workspace.yaml").rename(r14_arc / "sess-r14.WORKSPACE.YAML")
+    lh = r14_ss / "sess-r14"
+    lh.mkdir(parents=True)
+    (lh / "events.1.jsonl").write_text('{"type":"session.start"}\n', encoding="utf-8")
+    monkeypatch.setattr("agent_logger.corpus_audit.store_is_case_insensitive", lambda _p: True)
+    r14_audit = audit_corpus(r14_corpus, source_filter="host-r14", writers_quiesced=True)
+    by_r14 = {(f["kind"], f["session_id"]): f for f in r14_audit["findings"]}
+    assert ("broken_journal_chain", "sess-r14") in by_r14
+    assert ("live_archive_overlap_divergent", "sess-r14") in by_r14
+    assert ("missing_archive_sidecar", "sess-r14") not in by_r14

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import tarfile
 import zipfile
@@ -10,11 +11,52 @@ from pathlib import Path
 from typing import Any
 
 from agent_logger import sessions
-from agent_logger.analytics_daily import compile_daily_analytics
+from agent_logger.analytics_daily import _atomic_write_json, _stat_token, compile_daily_analytics
 from agent_logger.analytics_io import read_workspace_and_origin_compat
 from agent_logger.analytics_pricing import load_rate_card
 from agent_logger.sync.origin import resolve_repo_opt_in
 from agent_logger.sync.timing import timed_call
+
+_POLICY_META_CACHE_VERSION = 1
+_POLICY_META_CACHE_FILENAME = ".policy-meta-cache.json"
+
+
+def _policy_meta_stamp(ref: sessions.SessionRef) -> str:
+    """Identity stamp covering the archive/live source and both selector sidecars."""
+    if ref.kind == "live":
+        return "|".join((
+            f"ws={_stat_token(ref.path / 'workspace.yaml')}",
+            f"org={_stat_token(ref.path / 'origin.json')}",
+        ))
+    ws_sc = ref._sidecar("workspace.yaml")
+    org_sc = ref._sidecar("origin.json")
+    return "|".join((
+        f"arc={_stat_token(ref.path)}",
+        f"ws={_stat_token(ws_sc) if ws_sc is not None else 'absent'}",
+        f"org={_stat_token(org_sc) if org_sc is not None else 'absent'}",
+    ))
+
+
+def _load_policy_meta_cache(cache_path: Path) -> dict[str, dict[str, Any]]:
+    if not cache_path.is_file():
+        return {}
+    try:
+        data = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, RecursionError):
+        return {}
+    if not isinstance(data, dict) or data.get("version") != _POLICY_META_CACHE_VERSION:
+        return {}
+    entries = data.get("entries")
+    if not isinstance(entries, dict):
+        return {}
+    return {str(k): v for k, v in entries.items() if isinstance(v, dict)}
+
+
+def _save_policy_meta_cache(cache_path: Path, entries: dict[str, dict[str, Any]]) -> None:
+    _atomic_write_json(
+        cache_path,
+        {"version": _POLICY_META_CACHE_VERSION, "entries": entries},
+    )
 
 
 def _repo_tokens(value: str) -> set[str]:
@@ -40,8 +82,15 @@ def _hub_ref_admitted(
     cfg: Any,
     *,
     errors: list[str] | None = None,
+    meta_cache: dict[str, dict[str, Any]] | None = None,
+    meta_cache_dirty: list[bool] | None = None,
 ) -> bool:
-    """Re-verify a hub session/archive against the current sync policy."""
+    """Re-verify a hub session/archive against the current sync policy.
+
+    Reuses validated parsed ``(workspace, origin)`` metadata from *meta_cache*
+    when the archive and sidecar file identities still match, then applies the
+    *current* policy rules without re-decompressing unchanged TAR archives.
+    """
     allowlist = [p.lower() for p in (cfg.sync_repo_allowlist or [])]
     denylist = [p.lower() for p in (cfg.sync_repo_denylist or [])]
     fail_closed = bool(cfg.sync_repo_allowlist_fail_closed)
@@ -49,22 +98,39 @@ def _hub_ref_admitted(
     if not allowlist and not denylist and not require_opt_in:
         return True
 
-    try:
-        ws, origin = read_workspace_and_origin_compat(ref)
-    except (
-        OSError,
-        ValueError,
-        tarfile.TarError,
-        zipfile.BadZipFile,
-        zlib.error,
-        EOFError,
-        NotImplementedError,
-    ) as exc:
-        msg = f"session-sync: analytics policy rejected unreadable session {ref.id}: {exc}"
-        if errors is not None:
-            errors.append(msg)
-        print(msg, file=sys.stderr)
-        return False
+    cache_key = str(ref.path)
+    stamp = _policy_meta_stamp(ref) if meta_cache is not None else ""
+    cached = meta_cache.get(cache_key) if meta_cache is not None else None
+    if (
+        isinstance(cached, dict)
+        and cached.get("stamp") == stamp
+        and isinstance(cached.get("workspace"), dict)
+        and isinstance(cached.get("origin"), dict)
+    ):
+        ws = cached["workspace"]
+        origin = cached["origin"]
+    else:
+        try:
+            ws, origin = read_workspace_and_origin_compat(ref)
+        except (
+            OSError,
+            ValueError,
+            RecursionError,
+            tarfile.TarError,
+            zipfile.BadZipFile,
+            zlib.error,
+            EOFError,
+            NotImplementedError,
+        ) as exc:
+            msg = f"session-sync: analytics policy rejected unreadable session {ref.id}: {exc}"
+            if errors is not None:
+                errors.append(msg)
+            print(msg, file=sys.stderr)
+            return False
+        if meta_cache is not None:
+            meta_cache[cache_key] = {"stamp": stamp, "workspace": ws, "origin": origin}
+            if meta_cache_dirty is not None:
+                meta_cache_dirty.append(True)
     candidates = [
         str(v).strip()
         for v in (
@@ -154,7 +220,11 @@ def run_post_push_analytics(
         )
         if corpus_root is not None:
             # Re-verify hub live sessions and archives against the current sync
-            # policy so narrowed allowlists or new denylists exclude stale items.
+            # policy so narrowed allowlists or new denylists exclude stale items,
+            # while reusing validated metadata for unchanged archives on warm hits.
+            meta_cache_path = out_dir / _POLICY_META_CACHE_FILENAME
+            meta_cache = _load_policy_meta_cache(meta_cache_path)
+            meta_cache_dirty: list[bool] = []
             summary = timed_call(
                 "daily-analytics",
                 compile_daily_analytics,
@@ -163,8 +233,15 @@ def run_post_push_analytics(
                 machine=machine,
                 rate_card=rc,
                 tz_name=analytics_cfg["timezone"],
-                session_filter=lambda ref: _hub_ref_admitted(ref, cfg),
+                session_filter=lambda ref: _hub_ref_admitted(
+                    ref,
+                    cfg,
+                    meta_cache=meta_cache,
+                    meta_cache_dirty=meta_cache_dirty,
+                ),
             )
+            if meta_cache_dirty:
+                _save_policy_meta_cache(meta_cache_path, meta_cache)
         else:
             # Raw-source fallback (e.g. SSH/ingest): restrict strictly to
             # sessions admitted by the sync policy before reading metadata.

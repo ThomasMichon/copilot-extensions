@@ -22,7 +22,10 @@ from agent_logger.analytics_aggregate import (
     aggregate_tools,
     slice_session_for_window,
 )
-from agent_logger.analytics_archive_io import select_archive_refs_wrapper_aware
+from agent_logger.analytics_archive_io import (
+    select_archive_refs_wrapper_aware,
+    store_is_case_insensitive,
+)
 from agent_logger.analytics_pricing import (
     RateCard,
     parse_iso_timestamp,
@@ -274,6 +277,9 @@ def _iter_source_sessions_analytics(
                 seen,
                 source_key=source.key,
                 pair_stamp=_archive_pair_stamp,
+                live_case_insensitive=(
+                    store_is_case_insensitive(live_root) if live_root is not None else False
+                ),
                 validate_source=source.validate,
                 validate_ref_fn=validate_session_ref,
                 pair_cache=pair_cache,

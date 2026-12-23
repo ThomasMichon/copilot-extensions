@@ -22,7 +22,9 @@ from agent_logger.journal_chain import (
     segment_number,
 )
 from agent_logger.session_codecs import (
+    MAX_ARCHIVE_BYTES,
     ArchiveMemberDigest,
+    Codec,
     TarGzCodec,
     _check_tar_trailer,
     _copy_and_digest,
@@ -304,9 +306,27 @@ def audit_archive_single_pass(
 
 
 def store_is_case_insensitive(store: Path) -> bool:
-    """Detect whether *store* treats filenames case-insensitively without writing."""
-    if os.name == "nt":
-        return True
+    """Detect whether *store* itself treats filenames case-insensitively without writing.
+
+    Probes an entry inside *store* (respecting per-directory NTFS case
+    sensitivity on Windows as well as macOS APFS and Linux/WSL mounts).
+    """
+    try:
+        with os.scandir(store) as it:
+            for entry in it:
+                alt_name = entry.name.swapcase()
+                if alt_name == entry.name:
+                    continue
+                st1 = entry.stat(follow_symlinks=False)
+                try:
+                    st2 = (store / alt_name).lstat()
+                except FileNotFoundError:
+                    return False
+                except OSError:
+                    break
+                return (st1.st_dev, st1.st_ino) == (st2.st_dev, st2.st_ino)
+    except OSError:
+        pass
     for candidate in (store, store.parent):
         alt_name = candidate.name.swapcase()
         if alt_name == candidate.name:
@@ -384,12 +404,138 @@ def read_tar_metadata_single_pass(
     return wrap_data if resolved_wrap else root_data
 
 
+def codec_supports_bounded_staging(codec: Codec) -> bool:
+    return type(codec).stage_members_bounded is not Codec.stage_members_bounded
+
+
+def codec_supports_bounded_reads(codec: Codec) -> bool:
+    return type(codec).read_member_bounded is not Codec.read_member_bounded
+
+
+def stage_archive_selected(
+    archive: Path,
+    dest_dir: Path,
+    session_id: str,
+    *,
+    include_meta: bool,
+    wanted_meta: frozenset[str] | None = None,
+    wrapper_prefix: str | None = None,
+) -> tuple[str, Path, dict[str, Path], dict[str, str]]:
+    """Run ONE strict bounded codec pass staging journal files and unshadowed metadata."""
+    codec = sessions.codec_for_archive(archive)
+    wrap_candidate = f"{session_id}/"
+    active_meta = (
+        wanted_meta
+        if wanted_meta is not None
+        else (frozenset(META_MEMBER_LIMITS) if include_meta else frozenset())
+    )
+
+    def _want_logical(logical: str) -> bool:
+        return is_journal_segment_name(logical) or logical in active_meta
+
+    def _mapper(member: str) -> str | None:
+        if wrapper_prefix is not None:
+            if wrapper_prefix:
+                if not member.startswith(wrapper_prefix):
+                    return None
+                logical = member[len(wrapper_prefix) :]
+                return f"wrapped/{logical}" if _want_logical(logical) else None
+            return f"root/{member}" if _want_logical(member) else None
+        if "/" not in member and _want_logical(member):
+            return f"root/{member}"
+        if member.startswith(wrap_candidate):
+            logical = member[len(wrap_candidate) :]
+            if "/" not in logical and _want_logical(logical):
+                return f"wrapped/{logical}"
+        return None
+
+    def _member_limit(member: str) -> int | None:
+        if "/" not in member:
+            return META_MEMBER_LIMITS.get(member)
+        if member.startswith(wrap_candidate):
+            logical = member[len(wrap_candidate) :]
+            if "/" not in logical:
+                return META_MEMBER_LIMITS.get(logical)
+        return None
+
+    oversized_raw: dict[str, str] = {}
+
+    def _record_oversized(name: str, size: int, limit: int) -> None:
+        oversized_raw[name] = (
+            f"session archive member {name!r} exceeds byte budget ({size} > {limit})"
+        )
+
+    if codec_supports_bounded_staging(codec):
+        all_members, raw_staged = codec.stage_members_bounded(
+            archive,
+            dest_dir,
+            _mapper,
+            max_bytes=MAX_ARCHIVE_BYTES,
+            member_limits=_member_limit,
+            on_oversized=_record_oversized,
+        )
+    else:
+        all_members = codec.list_members(archive)
+        raw_staged = {}
+        total_bytes = 0
+        for member in all_members:
+            mapped = _mapper(member)
+            if mapped is None:
+                continue
+            mlimit = _member_limit(member)
+            out_path = dest_dir / mapped
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            with codec.open_member(archive, member) as src:
+                if src is None:
+                    continue
+                written = 0
+                exceeded = False
+                with out_path.open("wb") as dst:
+                    while chunk := src.read(1024 * 1024):
+                        written += len(chunk)
+                        total_bytes += len(chunk)
+                        if mlimit is not None and written > mlimit:
+                            _record_oversized(member, written, mlimit)
+                            exceeded = True
+                            break
+                        if total_bytes > MAX_ARCHIVE_BYTES:
+                            raise ValueError("session archive exceeds staging byte budget")
+                        dst.write(chunk)
+                if exceeded:
+                    out_path.unlink(missing_ok=True)
+                    continue
+            raw_staged[member] = out_path
+
+    resolved = (
+        wrapper_prefix
+        if wrapper_prefix is not None
+        else detect_archive_wrapper_prefix(all_members, session_id)
+    )
+    chosen_subdir = dest_dir / ("wrapped" if resolved else "root")
+    staged_logical: dict[str, Path] = {}
+    oversized_logical: dict[str, str] = {}
+    for member, path in raw_staged.items():
+        if resolved:
+            if member.startswith(resolved):
+                staged_logical[member[len(resolved) :]] = path
+        elif "/" not in member:
+            staged_logical[member] = path
+    for member, msg in oversized_raw.items():
+        if resolved:
+            if member.startswith(resolved):
+                oversized_logical[member[len(resolved) :]] = msg
+        elif "/" not in member:
+            oversized_logical[member] = msg
+    return resolved, chosen_subdir, staged_logical, oversized_logical
+
+
 def select_archive_refs_wrapper_aware(
     archived_root: Path,
     seen_live_ids: set[str],
     *,
     source_key: str,
     pair_stamp: Callable[[list[sessions.SessionRef]], str | None],
+    live_case_insensitive: bool | None = None,
     validate_source: Callable[[], None] | None = None,
     validate_ref_fn: Callable[[sessions.SessionRef], None] | None = None,
     pair_cache: dict[str, str] | None = None,
@@ -397,16 +543,18 @@ def select_archive_refs_wrapper_aware(
 ) -> list[sessions.SessionRef]:
     """Select archived session refs with wrapper-aware multi-format agreement checks."""
     ci = store_is_case_insensitive(archived_root)
-    seen_keys = {s.casefold() if ci else s for s in seen_live_ids}
+    cross_ci = ci and (ci if live_case_insensitive is None else live_case_insensitive)
+    seen_keys = {s.casefold() if cross_ci else s for s in seen_live_ids}
     refs: list[sessions.SessionRef] = []
     by_key: dict[str, list[sessions.SessionRef]] = defaultdict(list)
     for entry in sorted(archived_root.iterdir(), key=lambda p: p.name):
         stem = sessions.archive_stem(entry)
         if stem is None:
             continue
-        skey = stem.casefold() if ci else stem
-        if skey in seen_keys:
+        live_lookup = stem.casefold() if cross_ci else stem
+        if live_lookup in seen_keys:
             continue
+        skey = stem.casefold() if ci else stem
         if validate_ref_fn is None and not entry.is_file():
             continue
         by_key[skey].append(

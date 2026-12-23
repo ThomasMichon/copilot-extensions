@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import shutil
+import stat
 import tempfile
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
@@ -33,22 +34,23 @@ from agent_logger.journal_chain import (
     _read_prefix_status,
     inspect_journal_chain,
     is_plain_segment,
+    iter_bounded_lines,
     iter_history_lines_with_status,
     live_segment_opener,
-    segment_number,
 )
 from agent_logger.session_codecs import (
-    MAX_ARCHIVE_BYTES,
-    Codec,
     TarGzCodec,
     _open_zip,
     _zip_members,
 )
+from agent_logger.sync.provenance import is_link_or_reparse
 
 _MAX_META_SIDECAR_BYTES = _aio.MAX_META_SIDECAR_BYTES
 _MAX_USAGE_EVIDENCE_BYTES = _aio.MAX_USAGE_EVIDENCE_BYTES
 _META_MEMBER_LIMITS = _aio.META_MEMBER_LIMITS
-_is_journal_segment_name = _aio.is_journal_segment_name
+_codec_supports_bounded_staging = _aio.codec_supports_bounded_staging
+_codec_supports_bounded_reads = _aio.codec_supports_bounded_reads
+_stage_archive_selected = _aio.stage_archive_selected
 _read_tar_metadata_single_pass = _aio.read_tar_metadata_single_pass
 _zip_read_member_bounded = _aio.zip_read_member_bounded
 _zip_segment_opener = _aio.zip_segment_opener
@@ -79,12 +81,26 @@ def _read_file_bounded(path: Path, max_bytes: int, label: str) -> bytes:
     return data
 
 
+def _adjacent_usage_evidence(ref: sessions.SessionRef) -> Path | None:
+    """Return regular non-link adjacent ``<id>.usage-evidence.json`` beside an archive."""
+    if not ref.is_archive or ref.store is None:
+        return None
+    cand = ref.store / f"{ref.id}.usage-evidence.json"
+    try:
+        info = cand.lstat()
+    except OSError:
+        return None
+    if is_link_or_reparse(cand, info.st_mode) or not stat.S_ISREG(info.st_mode):
+        return None
+    return cand
+
+
 def _parse_origin_bytes(raw: bytes | None) -> dict[str, Any]:
     if not raw:
         return {}
     try:
         parsed = json.loads(raw.decode("utf-8", errors="replace"))
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, RecursionError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
 
@@ -94,7 +110,7 @@ def _parse_usage_evidence_bytes(raw: bytes | None) -> list[dict[str, Any]]:
         return []
     try:
         payload = json.loads(raw)
-    except (json.JSONDecodeError, UnicodeDecodeError):
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
         return []
     if not isinstance(payload, dict):
         return []
@@ -140,139 +156,6 @@ def _read_sidecars_presence(
         else {}
     )
     return workspace, has_ws, origin, has_org
-
-
-def _codec_supports_bounded_staging(codec: Codec) -> bool:
-    return type(codec).stage_members_bounded is not Codec.stage_members_bounded
-
-
-def _codec_supports_bounded_reads(codec: Codec) -> bool:
-    return type(codec).read_member_bounded is not Codec.read_member_bounded
-
-
-def _stage_archive_selected(
-    archive: Path,
-    dest_dir: Path,
-    session_id: str,
-    *,
-    include_meta: bool,
-    wanted_meta: frozenset[str] | None = None,
-    wrapper_prefix: str | None = None,
-) -> tuple[str, Path, dict[str, Path], dict[str, str]]:
-    """Run ONE strict bounded codec pass staging journal files and unshadowed metadata.
-
-    Returns ``(resolved_wrap, journal_dir, staged_logical, oversized_logical)``.
-    Over-limit metadata candidates are recorded by layout without staging any
-    bytes, so non-selected layout attachments never fail analytics and fallback-
-    only members (``usage-evidence.json``) fail only if fallback accounting runs.
-    Read-only custom codecs that do not implement ``stage_members_bounded`` stay
-    on the existing ``list_members`` / ``open_member`` reader contract.
-    """
-    codec = sessions.codec_for_archive(archive)
-    wrap_candidate = f"{session_id}/"
-    active_meta = (
-        wanted_meta
-        if wanted_meta is not None
-        else (_ARCHIVE_META_NAMES if include_meta else frozenset())
-    )
-
-    def _want_logical(logical: str) -> bool:
-        return _is_journal_segment_name(logical) or logical in active_meta
-
-    def _mapper(member: str) -> str | None:
-        if wrapper_prefix is not None:
-            if wrapper_prefix:
-                if not member.startswith(wrapper_prefix):
-                    return None
-                logical = member[len(wrapper_prefix) :]
-                return f"wrapped/{logical}" if _want_logical(logical) else None
-            return f"root/{member}" if _want_logical(member) else None
-        if "/" not in member and _want_logical(member):
-            return f"root/{member}"
-        if member.startswith(wrap_candidate):
-            logical = member[len(wrap_candidate) :]
-            if "/" not in logical and _want_logical(logical):
-                return f"wrapped/{logical}"
-        return None
-
-    def _member_limit(member: str) -> int | None:
-        if "/" not in member:
-            return _META_MEMBER_LIMITS.get(member)
-        if member.startswith(wrap_candidate):
-            logical = member[len(wrap_candidate) :]
-            if "/" not in logical:
-                return _META_MEMBER_LIMITS.get(logical)
-        return None
-
-    oversized_raw: dict[str, str] = {}
-
-    def _record_oversized(name: str, size: int, limit: int) -> None:
-        oversized_raw[name] = (
-            f"session archive member {name!r} exceeds byte budget ({size} > {limit})"
-        )
-
-    if _codec_supports_bounded_staging(codec):
-        all_members, raw_staged = codec.stage_members_bounded(
-            archive,
-            dest_dir,
-            _mapper,
-            max_bytes=MAX_ARCHIVE_BYTES,
-            member_limits=_member_limit,
-            on_oversized=_record_oversized,
-        )
-    else:
-        all_members = codec.list_members(archive)
-        raw_staged = {}
-        total_bytes = 0
-        for member in all_members:
-            mapped = _mapper(member)
-            if mapped is None:
-                continue
-            mlimit = _member_limit(member)
-            out_path = dest_dir / mapped
-            out_path.parent.mkdir(parents=True, exist_ok=True)
-            with codec.open_member(archive, member) as src:
-                if src is None:
-                    continue
-                written = 0
-                exceeded = False
-                with out_path.open("wb") as dst:
-                    while chunk := src.read(1024 * 1024):
-                        written += len(chunk)
-                        total_bytes += len(chunk)
-                        if mlimit is not None and written > mlimit:
-                            _record_oversized(member, written, mlimit)
-                            exceeded = True
-                            break
-                        if total_bytes > MAX_ARCHIVE_BYTES:
-                            raise ValueError("session archive exceeds staging byte budget")
-                        dst.write(chunk)
-                if exceeded:
-                    out_path.unlink(missing_ok=True)
-                    continue
-            raw_staged[member] = out_path
-
-    resolved = (
-        wrapper_prefix
-        if wrapper_prefix is not None
-        else detect_archive_wrapper_prefix(all_members, session_id)
-    )
-    chosen_subdir = dest_dir / ("wrapped" if resolved else "root")
-    staged_logical: dict[str, Path] = {}
-    oversized_logical: dict[str, str] = {}
-    for member, path in raw_staged.items():
-        if resolved:
-            if member.startswith(resolved):
-                staged_logical[member[len(resolved) :]] = path
-        elif "/" not in member:
-            staged_logical[member] = path
-    for member, msg in oversized_raw.items():
-        if resolved:
-            if member.startswith(resolved):
-                oversized_logical[member[len(resolved) :]] = msg
-        elif "/" not in member:
-            oversized_logical[member] = msg
-    return resolved, chosen_subdir, staged_logical, oversized_logical
 
 
 def inspect_archive_journal_chain_bounded(
@@ -354,7 +237,11 @@ def read_member_compat(
         if not p.is_file():
             return None
         return _read_file_bounded(p, limit, member) if limit is not None else p.read_bytes()
-    sidecar = ref._sidecar(member)
+    sidecar = (
+        _adjacent_usage_evidence(ref)
+        if member == "usage-evidence.json"
+        else ref._sidecar(member)
+    )
     if sidecar is not None and sidecar.is_file():
         return (
             _read_file_bounded(sidecar, limit, member)
@@ -475,13 +362,21 @@ class PreparedAnalyticsSession:
         return read_usage_evidence_fallback(self._ref, wrapper_prefix=self.wrapper_prefix)
 
 
+_CANONICAL_STREAM_FIRST_MEMBERS: frozenset[str] = frozenset({
+    HEAD_SEGMENT,
+    "origin.json",
+    "usage-evidence.json",
+    "workspace.yaml",
+})
+
+
 def _tar_needs_staging_fast(archive: Path, session_id: str) -> bool:
     """Peek only the first non-root TAR header under the codec's byte/header budgets.
 
-    Returns ``True`` when the first entry indicates a ``<id>/`` wrapper
-    (directory or file header) OR a rotated segment (e.g. ``events.1.jsonl``,
-    which ``TarGzCodec.archive_dir`` writes before ``events.jsonl``), routing
-    straight to single-pass bounded staging without redundant decompression.
+    Routes straight to single-pass bounded staging for wrapped ``<id>/``
+    archives, rotated ``events.<n>.jsonl`` headers, AND ambiguous leading
+    attachments before ``events.jsonl`` so large leading attachments are never
+    decompressed twice.
     """
     codec = sessions.codec_for_archive(archive)
     if not isinstance(codec, TarGzCodec):
@@ -490,11 +385,9 @@ def _tar_needs_staging_fast(archive: Path, session_id: str) -> bool:
     if first_name is None:
         return False
     cleaned = first_name.replace("\\", "/").lstrip("./").rstrip("/")
-    return (
-        cleaned == session_id
-        or cleaned.startswith(f"{session_id}/")
-        or ("/" not in cleaned and segment_number(cleaned) is not None)
-    )
+    if cleaned == session_id or cleaned.startswith(f"{session_id}/"):
+        return True
+    return cleaned not in _CANONICAL_STREAM_FIRST_MEMBERS
 
 
 @contextmanager
@@ -567,8 +460,8 @@ def open_analytics_session(
                 )
 
             def _zip_usage_evidence() -> list[dict[str, Any]]:
-                ue_sidecar = ref._sidecar("usage-evidence.json")
-                if ue_sidecar is not None and ue_sidecar.is_file():
+                ue_sidecar = _adjacent_usage_evidence(ref)
+                if ue_sidecar is not None:
                     return _parse_usage_evidence_bytes(
                         _read_file_bounded(
                             ue_sidecar, _MAX_USAGE_EVIDENCE_BYTES, "usage-evidence.json"
@@ -594,21 +487,23 @@ def open_analytics_session(
             )
             return
 
-    # Streaming path for canonical unrotated TARs (even when optional sidecars
-    # like origin.json or workspace.yaml are absent) and custom read-only codecs
-    # that do not implement bounded staging: zero temp-disk writes!
+    # Streaming path for canonical unrotated TARs with workspace.yaml sidecar
+    # (even when optional origin.json sidecar is absent) and custom read-only
+    # codecs that do not implement bounded staging: zero temp-disk writes!
+    # Missing workspace.yaml sidecar uses staging so workspace timestamps and
+    # attributes are always available before event replay begins.
     if (
-        isinstance(codec, TarGzCodec) and not _tar_needs_staging_fast(ref.path, ref.id)
+        isinstance(codec, TarGzCodec)
+        and has_ws
+        and not _tar_needs_staging_fast(ref.path, ref.id)
     ) or not _codec_supports_bounded_staging(codec):
         if not isinstance(codec, TarGzCodec) and (not has_ws or not has_org):
             workspace, origin = read_workspace_and_origin_compat(ref)
         wrap_sink: list[str] = []
-        ue_sidecar = ref._sidecar("usage-evidence.json")
-        has_ue_sidecar = ue_sidecar is not None and ue_sidecar.is_file()
+        ue_sidecar = _adjacent_usage_evidence(ref)
+        has_ue_sidecar = ue_sidecar is not None
         meta_captured: dict[str, bytes | None] = {}
         if isinstance(codec, TarGzCodec):
-            if not has_ws:
-                meta_captured["workspace.yaml"] = None
             if not has_org:
                 meta_captured["origin.json"] = None
             if not has_ue_sidecar:
@@ -630,10 +525,6 @@ def open_analytics_session(
             finally:
                 if wrap_sink:
                     prepared.wrapper_prefix = wrap_sink[-1]
-                if not has_ws and (ws_b := meta_captured.get("workspace.yaml")) is not None:
-                    prepared.workspace = sessions.parse_workspace_text(
-                        ws_b.decode("utf-8", errors="replace")
-                    )
                 if not has_org and (org_b := meta_captured.get("origin.json")) is not None:
                     prepared.origin = _parse_origin_bytes(org_b)
 
@@ -663,10 +554,10 @@ def open_analytics_session(
         yield prepared
         return
 
-    # Missing at least one sidecar OR wrapped/rotated TAR archive: run ONE strict
-    # bounded pass staging journals and unshadowed metadata under per-layout limits.
-    ue_sidecar = ref._sidecar("usage-evidence.json")
-    has_ue = ue_sidecar is not None and ue_sidecar.is_file()
+    # Missing workspace.yaml sidecar OR wrapped/rotated/ambiguous TAR archive:
+    # run ONE strict bounded pass staging journals and unshadowed metadata.
+    ue_sidecar = _adjacent_usage_evidence(ref)
+    has_ue = ue_sidecar is not None
     wanted_meta = frozenset(
         name
         for name, present in (
@@ -865,18 +756,29 @@ def iter_events_lines(
                         stop_on_valid_link=True,
                     )
                     if not declared or first_prev is None:
-                        status = JournalChainStatus(
-                            segments=(HEAD_SEGMENT,),
-                            invalid_predecessor=first_invalid,
-                            declared_rotation=declared,
-                            prefix_oversized=first_oversized,
-                            prefix_unclassified=first_unclassified,
-                        )
-                        if chain_status_sink is not None:
-                            chain_status_sink.append(status)
-                        if not first_unclassified:
-                            yield from pending
-                            yield from text
+                        body_oversized = False
+
+                        def _mark_head_body_oversized() -> None:
+                            nonlocal body_oversized
+                            body_oversized = True
+
+                        try:
+                            if not first_unclassified:
+                                yield from pending
+                                yield from iter_bounded_lines(
+                                    text, on_oversized=_mark_head_body_oversized
+                                )
+                        finally:
+                            status = JournalChainStatus(
+                                segments=(HEAD_SEGMENT,),
+                                invalid_predecessor=first_invalid,
+                                declared_rotation=declared,
+                                prefix_oversized=first_oversized,
+                                prefix_unclassified=first_unclassified,
+                                body_oversized=body_oversized,
+                            )
+                            if chain_status_sink is not None:
+                                chain_status_sink.append(status)
                         completed_canonical = True
                     else:
                         abandon_probe.append(True)

@@ -40,6 +40,7 @@ class JournalChainStatus:
     cutoff_pruned: bool = False
     prefix_oversized: bool = False
     prefix_unclassified: bool = False
+    body_oversized: bool = False
 
     @property
     def segment_count(self) -> int:
@@ -57,6 +58,7 @@ class JournalChainStatus:
             self.segment_count == 0
             or self.cutoff_pruned
             or self.prefix_unclassified
+            or self.body_oversized
         ):
             return None
         return True
@@ -67,7 +69,13 @@ def segment_number(name: str) -> int | None:
     if not (name.startswith("events.") and name.endswith(".jsonl")):
         return None
     digits = name[len("events.") : -len(".jsonl")]
-    if not digits.isascii() or not digits.isdigit() or digits.startswith("0"):
+    if (
+        not digits
+        or len(digits) > 18
+        or not digits.isascii()
+        or not digits.isdigit()
+        or digits.startswith("0")
+    ):
         return None
     return int(digits)
 
@@ -304,6 +312,55 @@ def _next_bounded_line(
     if len(line) > max_chars:
         return line, True
     return line, False
+
+
+def iter_bounded_lines(
+    lines: Iterable[str],
+    *,
+    max_line_chars: int | None = None,
+    on_oversized: Callable[[], None] | None = None,
+    skip_lines: int = 0,
+) -> Generator[str, None, None]:
+    """Yield lines from *lines* capped at *max_line_chars*, discarding oversized lines in chunks.
+
+    Prevents a single multi-hundred-MiB event line after the journal prefix from
+    exhausting memory while still continuing with subsequent valid records.
+    """
+    limit = _MAX_REPLAY_PREFIX_LINE_CHARS if max_line_chars is None else max_line_chars
+    readline = getattr(lines, "readline", None)
+    if callable(readline):
+        line_index = 0
+        while True:
+            chunk = readline(limit + 1)
+            if not isinstance(chunk, str) or not chunk:
+                return
+            if len(chunk) > limit and not chunk.endswith("\n"):
+                while True:
+                    drain = readline(1024 * 1024)
+                    if not isinstance(drain, str) or not drain or drain.endswith("\n"):
+                        break
+                if line_index >= skip_lines and on_oversized is not None:
+                    on_oversized()
+                line_index += 1
+                continue
+            if len(chunk) > limit:
+                if line_index >= skip_lines and on_oversized is not None:
+                    on_oversized()
+                line_index += 1
+                continue
+            if line_index >= skip_lines:
+                yield chunk
+            line_index += 1
+        return
+
+    for line_index, line in enumerate(lines):
+        if line_index < skip_lines:
+            continue
+        if len(line) > limit:
+            if on_oversized is not None:
+                on_oversized()
+            continue
+        yield line
 
 
 def _finish_line_for_replay(
@@ -714,6 +771,12 @@ def iter_history_lines_with_status(
                 break
             previous = next_prev
         replayed: list[str] = []
+        body_oversized = False
+
+        def _mark_body_oversized() -> None:
+            nonlocal body_oversized
+            body_oversized = True
+
         try:
             for name, skip, seg_unclassified in reversed(plan):
                 if seg_unclassified:
@@ -725,12 +788,19 @@ def iter_history_lines_with_status(
                             missing = name
                         continue
                     replayed.append(name)
-                    for index, line in enumerate(lines):
-                        if index >= skip:
-                            yield line
+                    yield from iter_bounded_lines(
+                        lines,
+                        max_line_chars=max_replay_line_chars,
+                        on_oversized=_mark_body_oversized,
+                        skip_lines=skip,
+                    )
             if not head_unclassified:
                 yield from pending
-                yield from head_lines
+                yield from iter_bounded_lines(
+                    head_lines,
+                    max_line_chars=max_replay_line_chars,
+                    on_oversized=_mark_body_oversized,
+                )
         finally:
             status_sink.append(
                 JournalChainStatus(
@@ -742,6 +812,7 @@ def iter_history_lines_with_status(
                     cutoff_pruned=cutoff_pruned,
                     prefix_oversized=prefix_oversized,
                     prefix_unclassified=prefix_unclassified,
+                    body_oversized=body_oversized,
                 )
             )
 

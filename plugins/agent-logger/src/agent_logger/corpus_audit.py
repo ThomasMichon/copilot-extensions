@@ -104,10 +104,14 @@ def validate_min_settle_hours(hours: float) -> int:
     return round(hours * 3600.0 * 1_000_000_000)
 
 
-def _parse_sidecar_filename(name: str) -> tuple[str, str] | None:
+def _parse_sidecar_filename(
+    name: str, *, case_insensitive: bool = False
+) -> tuple[str, str] | None:
+    folded = name.casefold() if case_insensitive else name
     for member in RECOGNIZED_SIDECARS:
         suffix = f".{member}"
-        if name.endswith(suffix) and len(name) > len(suffix):
+        target = suffix.casefold() if case_insensitive else suffix
+        if folded.endswith(target) and len(name) > len(suffix):
             return name[: -len(suffix)], member
     return None
 
@@ -200,10 +204,15 @@ def _audit_source(
             "details": {"active_replacement": has_active_replacement},
         })
 
-    store_ci = store_is_case_insensitive(archived_root or live_root or source.path)
+    live_ci = store_is_case_insensitive(live_root) if live_root is not None else False
+    arc_ci = store_is_case_insensitive(archived_root) if archived_root is not None else False
+    cross_ci = live_ci and arc_ci
 
-    def _id_key(raw_id: str) -> str:
-        return raw_id.casefold() if store_ci else raw_id
+    def _live_key(raw_id: str) -> str:
+        return raw_id.casefold() if live_ci else raw_id
+
+    def _arc_key(raw_id: str) -> str:
+        return raw_id.casefold() if arc_ci else raw_id
 
     live_sessions: dict[str, Path] = {}
     if live_root is not None:
@@ -230,7 +239,7 @@ def _audit_source(
             if events_file.exists() or events_file.is_symlink():
                 if not is_plain_segment(events_file):
                     raise SourceLayoutError(f"linked or non-regular journal head: {events_file}")
-                live_sessions[_id_key(name)] = entry
+                live_sessions[_live_key(name)] = entry
                 stats["live_sessions"] += 1
                 chain = inspect_journal_chain(live_segment_opener(entry))
                 if _record_journal_finding(
@@ -257,6 +266,7 @@ def _audit_source(
                         )
                     rotated_segs.append((seg_num, child.name))
                 if rotated_segs:
+                    live_sessions[_live_key(name)] = entry
                     stats["live_sessions"] += 1
                     stats["broken_journal_chains"] += 1
                     findings.append({
@@ -304,16 +314,20 @@ def _audit_source(
             if is_link_or_reparse(entry, info.st_mode):
                 raise SourceLayoutError(f"linked entry in archived store: {entry}")
             stem = sessions.archive_stem(entry)
-            parsed = _parse_sidecar_filename(entry.name) if stem is None else None
+            parsed = (
+                _parse_sidecar_filename(entry.name, case_insensitive=arc_ci)
+                if stem is None
+                else None
+            )
             if not stat.S_ISREG(info.st_mode):
                 if stem is not None or parsed is not None:
                     raise SourceLayoutError(f"session observation is not regular: {entry}")
                 continue
             if stem is not None:
-                archives_by_key.setdefault(_id_key(stem), []).append((stem, entry))
+                archives_by_key.setdefault(_arc_key(stem), []).append((stem, entry))
             elif parsed is not None:
                 sidecars_found.append((parsed[0], parsed[1], entry))
-                sidecars_by_key.setdefault(_id_key(parsed[0]), {})[parsed[1]] = entry
+                sidecars_by_key.setdefault(_arc_key(parsed[0]), {})[parsed[1]] = entry
 
     stats["archived_sessions"] = len(archives_by_key)
 
@@ -321,7 +335,7 @@ def _audit_source(
     # verified surviving copy, since origin.json/workspace.yaml/annotations may
     # be the last surviving attribution or evidence).
     for sid, member, sc_path in sidecars_found:
-        if _id_key(sid) in archives_by_key:
+        if _arc_key(sid) in archives_by_key:
             continue
         kind = (
             "orphan_archive_sidecar"
@@ -525,9 +539,10 @@ def _audit_source(
                     },
                 })
 
-        if group_key in live_sessions and arc_paths and archived_root is not None:
+        live_match_key = group_key if cross_ci else sid
+        if live_match_key in live_sessions and arc_paths and archived_root is not None:
             stats["overlaps"] += 1
-            live_dir = live_sessions[group_key]
+            live_dir = live_sessions[live_match_key]
             if not all_logical_agree:
                 findings.append({
                     "kind": "live_archive_overlap_divergent",
