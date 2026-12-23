@@ -19,9 +19,11 @@ from . import footprint_migration_lifecycle as lifecycle
 from . import footprint_migration_monitor as monitors
 from . import footprint_migration_preflight as preflight_mod
 from . import footprint_migration_processes as processes
+from . import footprint_migration_registration_backends as registration_backends
 from . import footprint_migration_registrations as registrations_mod
 from . import footprint_migration_services as services
 from . import footprint_migration_state as states
+from . import windows_logon_startup
 from .footprint_migration_footprints import (
     SERVICE_TIMEOUT_S as SERVICE_TIMEOUT_S,
     STAGE_DEADLINE_S as STAGE_DEADLINE_S,
@@ -94,6 +96,24 @@ class ReceiverSteps:
             else registrations_mod.host_backend(home)
         )
         return registrations_mod.Registrations(home, backend)
+
+    def _reconcile_windows_logon(
+        self, context: Context, incoming: str,
+    ) -> dict[str, Any] | None:
+        if incoming != registrations_mod.NEW:
+            return None
+        backend = (
+            self.registrations if self.registrations is not None
+            else registrations_mod.host_backend(context.home)
+        )
+        if not isinstance(backend, registration_backends.WindowsBackend):
+            return None
+        return windows_logon_startup.reconcile(
+            context.home,
+            backend=backend,
+            migration_id=context.migration_id,
+            vault_options=self.service_options.get("agent-vault", ()),
+        )
 
     @staticmethod
     def _sides(context: Context) -> tuple[str, str]:
@@ -534,6 +554,10 @@ class ReceiverSteps:
         reg_result, reg_errors = self._registrations(home).align(context.migration_id, incoming)
         if any(reg_result.values()):
             result["registrations"] = reg_result
+        logon_report = self._reconcile_windows_logon(context, incoming)
+        if logon_report is not None:
+            result["windowsLogonStartup"] = logon_report
+            reg_errors = [*reg_errors, *(logon_report.get("errors") or ())]
         result["started"], failures, advice = self._attempt_start(
             context, starting, side=self._side(context, outgoing=False),
         )
@@ -705,6 +729,10 @@ class ReceiverSteps:
             if any(reg_result.values()):
                 result["registrations"] = reg_result
             failures += reg_errors
+            logon_report = self._reconcile_windows_logon(context, incoming)
+            if logon_report is not None:
+                result["windowsLogonStartup"] = logon_report
+                failures += list(logon_report.get("errors") or ())
         except Exception as error:  # noqa: BLE001 - the services still start on the kept side
             failures.append(f"registration alignment failed: {_failure(error)}")
         result["started"], started_failures, advice = self._attempt_start(
