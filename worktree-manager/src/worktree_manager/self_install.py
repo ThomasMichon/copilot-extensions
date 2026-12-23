@@ -903,12 +903,12 @@ def _complete_slot(
                     except installer.ActivationStarted as committed:
                         interrupted = committed.interruption
                 started = True
-        frontdoors.mark_effects()
         _deploy_binstubs(
             application_slot=application_slot, root=legacy_root, _published=frontdoors.created,
             _retain=frontdoors.retain, _record_replacement=frontdoors.record_replacement,
             _resume_legacy=application_slot is None and frontdoors.resumed and project_attempt is None,
         )
+        frontdoors.mark_effects()
         frontdoors.verify_resume()
 
     def mark_selected() -> None:
@@ -920,7 +920,7 @@ def _complete_slot(
     def finish_publication() -> None:
         if frontdoors.created:
             ownership = importlib.import_module("runtime_uninstall")
-            ownership.record_frontdoor_publication(root, slot.name, {p: frontdoors.created[p] for p in stubs})
+            ownership.record_frontdoor_publication(root, slot.name, {p: frontdoors.created[p] for p in stubs}, previous=previous)
         _reconcile_control_plane_provider_manifest(payload, root)
 
     def reconcile_selection() -> None:
@@ -945,7 +945,7 @@ def _complete_slot(
             finish_publication, selected=lambda: selected, started=lambda: started or frontdoors.resumed,
             after_activation=after_activate if not transactional_activation else None, slot=slot,
             on_rollback=on_rollback,
-            record_settlement=record_settlement,
+            record_settlement=record_settlement, rollback_exists=lambda: frontdoors.has_rollback(targets),
         )
     if interrupted is not None:
         raise interrupted

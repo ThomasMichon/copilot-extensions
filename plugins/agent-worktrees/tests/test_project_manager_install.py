@@ -350,14 +350,12 @@ def test_reconciliation_receipt_requires_explicit_custody_and_installer_proof(
     if case in ("manual", "settled", "unattributed", "automatic-after-admission", "unstarted"):
         assert custody.assert_owned.call_count == (2 if case == "manual" else 1)
         open_attempt.assert_called_once_with(root, slot.name, token, start=False)
+        settle.assert_called_once_with(
+            root, recover_generation=slot.name, project_attempt=token, record_settlement=store,
+            settlement_known=case == "settled", authorize_cold_takeover=ANY,
+        )
         if case == "unstarted":
-            settle.assert_not_called()
             assert outcome == "no-effect"
-        else:
-            settle.assert_called_once_with(
-                root, recover_generation=slot.name, project_attempt=token, record_settlement=store,
-                settlement_known=case == "settled", authorize_cold_takeover=ANY,
-            )
     else:
         open_attempt.assert_not_called()
         settle.assert_not_called()

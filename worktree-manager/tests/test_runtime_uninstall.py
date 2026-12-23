@@ -641,24 +641,35 @@ def test_project_settlement_survives_interruption_before_journal_discard(
     ) is None
 
 
-@pytest.mark.parametrize("failure", ["adoption", "selector"])
-def test_project_installer_proves_no_effect_on_prepublication_refusal(tmp_path: Path, failure: str) -> None:
+@pytest.mark.parametrize("failure", ["adoption", "selector", "launcher", "journal"])
+def test_project_installer_proves_no_effect_on_prepublication_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
+) -> None:
+    from worktree_manager import self_install_recovery as recovery
+
     root = tmp_path / "manager"
     incoming = fixture_slot(root, "2.0.0")
     incumbent = fixture_slot(root)
     launchers = [si.local_bin() / name for name in si._expected_binstub_contents(root=root)]
     before = {path: path.read_bytes() for path in launchers}
     outcomes: list[str] = []
+    if failure == "journal":
+        def fail_journal(*_args: object, **_kwargs: object) -> None:
+            raise RuntimeError("Manager journal unavailable")
+
+        monkeypatch.setattr(recovery, "_write_journal", fail_journal)
 
     def verify() -> dict[Path, bytes | None]:
         if failure == "adoption":
             raise RuntimeError("Manager adoption changed")
+        if failure == "launcher":
+            return {launchers[0]: b"unattributed expectation"}
         return dict(before)
 
-    with pytest.raises(RuntimeError, match="Manager adoption changed|Manager selection changed"):
+    with pytest.raises((RuntimeError, ValueError), match="Manager .*?(?:changed|unavailable)"):
         si._complete_slot(
             incoming, incoming / "payload", incoming.name, root,
-            previous=incumbent.name if failure == "adoption" else "unexpected",
+            previous="unexpected" if failure == "selector" else incumbent.name,
             was_current=False, reused=True, before_publish=verify, project_attempt="c" * 32,
             record_settlement=outcomes.append,
         )
@@ -744,25 +755,22 @@ def test_owned_frontdoors_do_not_require_discovery(
     assert (card.read_bytes() if card.exists() else None) == card_bytes
 
 
-def test_manager_application_publication_and_removal_bind_only_its_profile_commands(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str],
-) -> None:
-    root = tmp_path / "manager-app"
-    slot = root / "versions" / "1.2.3"
+def _application_slot(root: Path, generation: str, commands: list[str]) -> Path:
+    slot = root / "versions" / generation
     with runtime.construction_lease(root, slot.name):
         environment = slot / ".venv"
         libraries = (environment / "Lib" if os.name == "nt" else environment / "lib" / "python3.13")
         packages = libraries / "site-packages"
-        distribution = packages / "copilot_extensions_worktree_manager-1.2.3.dist-info"
+        distribution = packages / f"copilot_extensions_worktree_manager-{generation}.dist-info"
         distribution.mkdir(parents=True)
         (distribution / "METADATA").write_text(
-            "Name: copilot-extensions-worktree-manager\nVersion: 1.2.3\n", encoding="utf-8",
+            f"Name: copilot-extensions-worktree-manager\nVersion: {generation}\n", encoding="utf-8",
         )
         references = packages / "worktree_manager" / "_runtime_assets" / "references"
         references.mkdir(parents=True)
         shutil.copyfile(SOURCE / "references" / "uninstall-contract.json", references / "uninstall-contract.json")
         (slot / "application.json").write_text(json.dumps({
-            "name": "worktree-manager", "commands": ["worktree-manager", "worktree-manager-install"],
+            "name": "worktree-manager", "commands": commands,
         }), encoding="utf-8")
         shutil.copyfile(
             SOURCE.parent / "libs" / "installer-engine" / "runtime_application_binstubs.py",
@@ -774,6 +782,15 @@ def test_manager_application_publication_and_removal_bind_only_its_profile_comma
         stubs = si._expected_binstub_contents(application_slot=slot)
         removal.seal_inventory(slot, frontdoors=stubs, provider=si._expected_control_plane_provider_manifest(root=root))
         runtime.mark_complete(root, slot.name, payload_hash="a" * 64)
+    return slot
+
+
+def test_manager_application_publication_and_removal_bind_only_its_profile_commands(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = tmp_path / "manager-app"
+    slot = _application_slot(root, "1.2.3", ["worktree-manager", "worktree-manager-install"])
+    stubs = si._expected_binstub_contents(application_slot=slot)
     result = si._complete_slot(slot, slot, slot.name, root, previous=None, was_current=False, reused=False)
     assert {Path(path).name for path in result.binstubs} == set(stubs)
     ownership = json.loads((root / removal.FRONTDOOR_PROOF).read_bytes())
@@ -784,6 +801,29 @@ def test_manager_application_publication_and_removal_bind_only_its_profile_comma
     assert json.loads(capsys.readouterr().out)["status"] == "removed"
     assert not slot.exists() and all(not (si.local_bin() / name).exists() for name in stubs)
     assert tree_bytes(root / "bin") == local
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_uninstall_carries_only_exact_previously_published_omitted_commands(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], replaced: bool,
+) -> None:
+    root = tmp_path / "manager-app"
+    previous = _application_slot(root, "1.2.3", ["worktree-manager", "worktree-manager-install"])
+    si._complete_slot(previous, previous, previous.name, root, previous=None, was_current=False, reused=False)
+    omitted = {path for path in si.local_bin().iterdir() if path.name in removal.OPTIONAL_FRONTDOORS}
+    assert omitted
+    slot = _application_slot(root, "2.0.0", ["worktree-manager"])
+    si._complete_slot(slot, slot, slot.name, root, previous=previous.name, was_current=False, reused=False)
+    ownership = json.loads((root / removal.FRONTDOOR_PROOF).read_bytes())
+    assert set(ownership["omitted"]) == {path.name for path in omitted}
+    changed = sorted(omitted)[0]
+    if replaced:
+        replacement = changed.with_name(".replacement")
+        replacement.write_bytes(changed.read_bytes())
+        replacement.replace(changed)
+    assert removal.uninstall(root, apply=True, as_json=True) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "removed"
+    assert {path for path in omitted if path.exists()} == ({changed} if replaced else set())
 
 
 def test_refused_launcher_retention_precedes_incoming_startup(

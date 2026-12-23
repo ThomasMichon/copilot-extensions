@@ -190,14 +190,13 @@ def reconcile(root: Path, generation: str, project: str, token: str) -> None:
         reassert()
         with _attempt(root, generation, token, start=False) as attempt:
             outcome = attempt.settlement()
-            if outcome is None and not attempt.effects_possible():
-                attempt.settle("no-effect")
-                outcome = "no-effect"
             if outcome != "no-effect":
-                self_install_recovery.settle_pending_manager_publication(
+                recovered = self_install_recovery.settle_pending_manager_publication(
                     root, recover_generation=generation, project_attempt=token, record_settlement=attempt.settle,
                     settlement_known=outcome is not None, authorize_cold_takeover=authorize_cold_takeover,
                 )
+                if recovered is None and outcome is None and not attempt.effects_possible():
+                    attempt.settle("no-effect")
             if attempt.settlement() is None:
                 raise RuntimeError("Manager publisher left no attributable installation recovery journal")
     print(json.dumps({

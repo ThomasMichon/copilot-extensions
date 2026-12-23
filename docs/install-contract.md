@@ -2768,7 +2768,9 @@ before retrying removal. Legacy shared launchers are byte-distinct across roots,
 so even an older uninstaller using a stale card and byte comparison refuses
 a different root's launchers. Current removal accepts a retained untagged
 inventory only if the physical publication proof matches and stripping the
-expected root tag reproduces the sealed digest. When no shared launcher remains, damaged or stale
+expected root tag reproduces the sealed digest. A new generation carries the
+previous physical proof for omitted optional launchers so removal can clean
+up only those unchanged files. When no shared launcher remains, damaged or stale
 proof is preserved without blocking removal of verified slots. An owned
 discovery card is cleaned up separately under the writer's target lease after
 required removal; a changed or

@@ -656,10 +656,12 @@ class FrontdoorTransaction:
             return
         if path in self.reconciled:
             raise ValueError(f"Manager cannot replace a settled journal before recording the attempt outcome: {path}")
-        self.mark_effects()
+        if os.path.lexists(_journal(path)):
+            self.mark_effects()
         _retire_backup(path, self.publication, root=self.root, settled=False, project_attempt=self.project_attempt)
         original = self._original(path)
         backup = _reserve_backup(path, original, self.publication, self.root, self.generation, self.project_attempt)
+        self.mark_effects()
         if backup is None:
             self.originals[path] = None
             return
@@ -715,9 +717,7 @@ class FrontdoorTransaction:
                     raise
                 log.warning("Could not release Manager frontdoor rollback file for %s: %s", path, error)
 
-    def settle(
-        self, record: Callable[[str], None], outcome: str,
-    ) -> None:
+    def settle(self, record: Callable[[str], None], outcome: str) -> None:
         if os.name != "nt":
             directories = {path.parent for path in (*self.originals, *self.reconciled)}
             if self.root is not None:
@@ -778,44 +778,42 @@ def settle_frontdoors(
     finish: Callable[[], None], *, selected: Callable[[], bool], started: Callable[[], bool],
     after_activation: Callable[[Path], object] | None, slot: Path, on_rollback: Callable[[], None] | None = None,
     record_settlement: Callable[[str], None] | None = None,
+    rollback_exists: Callable[[], bool] = lambda: False,
 ) -> None:
     committed = False
     try:
         try:
             activate()
         except BaseException:
-            if selected():
-                committed = True
-                finish()
-                if record_settlement is not None:
-                    frontdoors.settle(record_settlement, "published")
-                    frontdoors.discard()
+            committed = selected()
             raise
         if after_activation is not None and not selected():
             after_activation(slot)
         committed = True
-        finish()
-        if record_settlement is not None:
-            frontdoors.settle(record_settlement, "published")
-            frontdoors.discard()
     except Exception:
         if record_settlement is not None and not (
-            committed or started() or frontdoors.effects_possible or frontdoors.selector_unsettled
+            committed or started() or frontdoors.effects_possible or frontdoors.selector_unsettled or rollback_exists()
         ):
             record_settlement("no-effect")
         raise
     finally:
-        if committed and record_settlement is None:
-            frontdoors.discard()
-        elif not committed and not (started() or frontdoors.selector_unsettled) and _rollback_frontdoors(
+        if committed:
+            discard = record_settlement is None
+            try:
+                finish()
+                if record_settlement is not None:
+                    frontdoors.settle(record_settlement, "published")
+                    discard = True
+            finally:
+                if discard:
+                    frontdoors.discard()
+        elif not (started() or frontdoors.selector_unsettled) and _rollback_frontdoors(
             frontdoors, record_settlement,
         ) and on_rollback:
             on_rollback()
 
 
-def _rollback_frontdoors(
-    frontdoors: FrontdoorTransaction, record_settlement: Callable[[str], None] | None = None,
-) -> bool:
+def _rollback_frontdoors(frontdoors: FrontdoorTransaction, record_settlement: Callable[[str], None] | None = None) -> bool:
     root = frontdoors.root
     if root is None or "cutover_route" not in frontdoors.cutover_route:
         frontdoors.recover()

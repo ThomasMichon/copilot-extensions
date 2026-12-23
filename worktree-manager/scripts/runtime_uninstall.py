@@ -28,6 +28,7 @@ INVENTORY = ".manager-artifacts.json"
 FRONTDOOR_PROOF = ".manager-frontdoors.json"
 LEGACY_FRONTDOORS = ("worktree-manager", "worktree-manager.cmd", "worktree-manager.ps1")
 APPLICATION_COMMANDS = frozenset({"worktree-manager", "worktree-manager-install"})
+OPTIONAL_FRONTDOORS = frozenset({"worktree-manager-install", "worktree-manager-install.cmd", "worktree-manager-install.ps1"})
 FRONTDOOR_SCHEMA = "worktree-manager.frontdoor-publication"
 FRONTDOOR_LIMIT = 64 * 1024
 CONTRACT = {
@@ -349,7 +350,9 @@ def _validate_inventory(slot: Path) -> dict[str, Any]:
     return dict(record, entries={**record["entries"], **extras})
 
 
-def record_frontdoor_publication(root: Path, generation: str, created: dict[Path, Any]) -> None:
+def record_frontdoor_publication(
+    root: Path, generation: str, created: dict[Path, Any], *, previous: str | None = None,
+) -> None:
     """Persist the created shared commands while their publication leases are held."""
     publication = runtime._runtime_component("versioned_runtime_publication")
     names = {path.name for path in created}
@@ -357,11 +360,21 @@ def record_frontdoor_publication(root: Path, generation: str, created: dict[Path
         raise ValueError("Manager publication names unexpected shared commands")
     if any(publication.state_path(command) != state for command, state in created.items()):
         raise ValueError("Manager frontdoor changed before ownership was recorded")
-    record = {
+    record: dict[str, Any] = {
         "schema": FRONTDOOR_SCHEMA, "version": 1, "root": str(root.resolve()),
         "generation": generation, "frontdoors": {command.name: asdict(state)
                                                   for command, state in created.items()},
     }
+    try:
+        _, prior = _read_frontdoor_proof(root.resolve(), publication)
+        if prior and prior["generation"] in (previous, generation):
+            older = {**prior.get("omitted", {}), **prior["frontdoors"]}
+            omitted = {name: asdict(publication.PhysicalState.parse(older[name]))
+                       for name in (OPTIONAL_FRONTDOORS - names) & older.keys()}
+            if omitted:
+                record["omitted"] = omitted
+    except (OSError, ValueError, TypeError):
+        pass
     try:
         _store_frontdoor_proof(root / FRONTDOOR_PROOF, publication, record)
     except (OSError, ValueError) as error:
@@ -392,9 +405,7 @@ def _store_frontdoor_proof(path: Path, publication: ModuleType, record: dict[str
         stage.unlink(missing_ok=True)
 
 
-def _frontdoor_proof(
-    root: Path, record: dict[str, Any], publication: ModuleType,
-) -> tuple[Any, dict[str, Any]]:
+def _read_frontdoor_proof(root: Path, publication: ModuleType) -> tuple[Any, dict[str, Any]]:
     path = root / FRONTDOOR_PROOF
     state = publication.state_path(path, private=True, max_bytes=FRONTDOOR_LIMIT)
     if state is None:
@@ -406,15 +417,27 @@ def _frontdoor_proof(
         raise ValueError("Invalid Manager frontdoor publication proof") from error
     if (
         not isinstance(data, dict)
-        or set(data) != {"schema", "version", "root", "generation", "frontdoors"}
+        or set(data) - {"omitted"} != {"schema", "version", "root", "generation", "frontdoors"}
         or data["schema"] != FRONTDOOR_SCHEMA or type(data["version"]) is not int or data["version"] != 1
-        or data["root"] != str(root) or data["generation"] != record["generation"]
+        or data["root"] != str(root) or not isinstance(data["generation"], str)
         or not isinstance(data["frontdoors"], dict)
-        or set(data["frontdoors"]) != set(record["frontdoors"])
+        or not isinstance(omitted := data.get("omitted", {}), dict)
+        or set(omitted) - OPTIONAL_FRONTDOORS or set(omitted) & data["frontdoors"].keys()
     ):
         raise ValueError("Invalid Manager frontdoor publication proof")
+    return state, data
+
+
+def _frontdoor_proof(
+    root: Path, record: dict[str, Any], publication: ModuleType,
+) -> tuple[Any, dict[str, Any]]:
+    state, data = _read_frontdoor_proof(root, publication)
+    if not data:
+        return state, {}
+    if data["generation"] != record["generation"] or set(data["frontdoors"]) != set(record["frontdoors"]):
+        raise ValueError("Invalid Manager frontdoor publication proof")
     return state, {name: publication.PhysicalState.parse(value)
-                   for name, value in data["frontdoors"].items()}
+                   for name, value in {**data.get("omitted", {}), **data["frontdoors"]}.items()}
 
 
 def _owned_provider_registration(
@@ -493,6 +516,15 @@ def _integration(root: Path, record: dict[str, Any]) -> tuple[dict[Path, Any], A
             )
         ):
             raise ValueError(f"Changed or foreign Manager frontdoor preserved: {path}")
+    if directory is not None:
+        for name in (OPTIONAL_FRONTDOORS - shareable) & states.keys():
+            path = local_bin / name
+            try:
+                live = publication.state_path(path)
+            except (OSError, ValueError):
+                continue
+            if live is not None and live == states[name]:
+                owned[path] = live
     return owned, proof
 
 
