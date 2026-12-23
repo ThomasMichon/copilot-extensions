@@ -488,8 +488,8 @@ def _known_relation(relation: dict[str, Any]) -> dict[str, Any]:
             "ended_at",
         })
     known = {key: relation.get(key) for key in keys}
-    lineage = known.get("lineage")
-    if role == "bound" and isinstance(lineage, dict):
+    if role == "bound" and isinstance(known.get("lineage"), dict):
+        lineage = known["lineage"]
         known["lineage"] = {
             key: lineage.get(key)
             for key in ("predecessor", "successor", "handoff_ordinal")
@@ -1689,42 +1689,6 @@ def audit_relation(
     return item
 
 
-def reciprocal_local_binding(session_id: str) -> Any | None:
-    """Resolve one matching local bound relation without requiring complete history."""
-    try:
-        if is_restored(session_id):
-            return None
-        projection = read(session_id)
-        if projection is None:
-            return None
-        metadata = projection_metadata(projection)
-        if metadata["overflow"] or metadata["omitted_relations"]:
-            return None
-    except ProjectionError:
-        return None
-    bound = [item for item in projection["relations"] if item.get("role") == "bound"]
-    if len(bound) != 1:
-        return None
-    project, worktree_id = bound[0].get("project"), bound[0].get("worktree_id")
-    if not all(
-        _safe_identity_token(part) and Path(part).name == part
-        for part in (project, worktree_id)
-    ):
-        return None
-    record = _default_record_loader(project, worktree_id)
-    if (
-        record is None
-        or record.repo != project
-        or record.worktree_id != worktree_id
-        or _classify_relation(
-            record, session_id, role="bound", projection=projection,
-            restored=False, record_loader=_default_record_loader,
-        )["status"] != "current"
-    ):
-        return None
-    return record
-
-
 def backfill_relations(
     records: list[Any],
     *,
@@ -1949,7 +1913,7 @@ def recovery_report(
                 entry = record.session_entry(session_id)
                 if entry is not None and entry.state == "handed-off":
                     item["successor_session_id"] = entry.successor
-                    terminal: dict[str, object] = {"status": "error", "terminal_session_id": None}
+                    terminal = {"status": "error", "terminal_session_id": None}
                     try:
                         from . import controller_lineage
 
