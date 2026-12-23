@@ -88,8 +88,9 @@ is not leased, proved, or restored with the frontdoor transaction.
 Doctor reports a missing, stale, or foreign-owned card as a separate
 diagnostic without marking the installed core unavailable.
 Worktrees derives the Manager installation root from its own selected
-layout (or an explicit root override) and reads the current slot marker;
-registration that pins a slot under the selected Manager's `versions`
+layout (or an explicit root override) for slot lookup, resident Picker
+attachment, and mux status and discovery. Registration that pins a slot
+under the selected Manager's `versions`
 directory is refused. Application installations also require the standard
 versionless profile binstub; legacy registrations retain custom command
 support and the existing minimum-version health check.
