@@ -368,8 +368,19 @@ def iter_sqlite_session_usage_pages(
                 }
                 if not set(_REQUIRED).issubset(schema):
                     raise UsageReadError("accounting store required columns are missing")
+                declared_lower = {column.lower() for column in schema}
+                rowid_column = next(
+                    (alias for alias in ("_rowid_", "rowid", "oid") if alias not in declared_lower),
+                    None,
+                )
+                if rowid_column is None:
+                    raise UsageRowLimitError(
+                        "accounting store intrinsic rowid is shadowed by declared columns"
+                    )
                 try:
-                    connection.execute("SELECT rowid FROM assistant_usage_events LIMIT 0")
+                    connection.execute(
+                        f"SELECT {rowid_column} FROM assistant_usage_events LIMIT 0"  # noqa: S608 - fixed allowlist
+                    )
                 except sqlite3.OperationalError as exc:
                     raise UsageRowLimitError(
                         "accounting store table cannot be paged by rowid"
@@ -383,14 +394,15 @@ def iter_sqlite_session_usage_pages(
                     connection.execute(f"PRAGMA busy_timeout = {remaining_time}")
                     if last_rowid is None:
                         cursor = connection.execute(
-                            f"SELECT rowid, {projection} FROM assistant_usage_events "  # noqa: S608 - fixed allowlist
-                            "WHERE session_id = ? ORDER BY rowid LIMIT ?",
+                            f"SELECT {rowid_column}, {projection} FROM assistant_usage_events "  # noqa: S608 - fixed allowlist
+                            f"WHERE session_id = ? ORDER BY {rowid_column} LIMIT ?",
                             (session_id, max_rows),
                         )
                     else:
                         cursor = connection.execute(
-                            f"SELECT rowid, {projection} FROM assistant_usage_events "  # noqa: S608 - fixed allowlist
-                            "WHERE session_id = ? AND rowid > ? ORDER BY rowid LIMIT ?",
+                            f"SELECT {rowid_column}, {projection} FROM assistant_usage_events "  # noqa: S608 - fixed allowlist
+                            f"WHERE session_id = ? AND {rowid_column} > ? "
+                            f"ORDER BY {rowid_column} LIMIT ?",
                             (session_id, last_rowid, max_rows),
                         )
                     page: list[dict[str, Any]] = []
@@ -430,8 +442,8 @@ def iter_sqlite_session_usage_pages(
                         remaining_time = max(0, int((deadline - time.monotonic()) * 1000))
                         connection.execute(f"PRAGMA busy_timeout = {remaining_time}")
                         more = connection.execute(
-                            "SELECT 1 FROM assistant_usage_events "
-                            "WHERE session_id = ? AND rowid > ? LIMIT 1",
+                            "SELECT 1 FROM assistant_usage_events "  # noqa: S608 - fixed allowlist
+                            f"WHERE session_id = ? AND {rowid_column} > ? LIMIT 1",
                             (session_id, last_rowid),
                         ).fetchone()
                         if more is not None:

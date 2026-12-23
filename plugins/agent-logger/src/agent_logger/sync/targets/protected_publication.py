@@ -13,6 +13,7 @@ module at call time, so they stay single-sourced (and patchable) there.
 
 from __future__ import annotations
 
+import io
 import os
 import stat
 from contextlib import ExitStack
@@ -20,7 +21,19 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
 
 from agent_logger.sync import protection as _protection
+from agent_logger.sync.usage_evidence_protection import (
+    EvidenceBundleUnpublishedError,
+    RedactedEvidenceFile,
+    is_v2_usage_evidence_manifest,
+    redact_sharded_evidence_bundle,
+)
 from agent_logger.sync.worktree_state_preservation import refuse_collection_destination
+from agent_logger.usage_ledger import (
+    ARTIFACT as _USAGE_EVIDENCE_ARTIFACT,
+    UsageEvidenceError,
+    is_usage_evidence_member,
+    usage_evidence_shard_number,
+)
 
 # ``filesystem`` imports this module while it is still loading; binding the
 # partially initialised module is safe because it is only read at call time.
@@ -135,6 +148,51 @@ def _protected_copy(
         finally:
             _fs._unlink_replace_target(temporary)
     return outcome, source_tuple, _regular_file_tuple(dst), True
+
+
+def _write_derived_bytes(
+    dst: Path,
+    item: RedactedEvidenceFile,
+    *,
+    compare_existing: bool = True,
+) -> tuple[tuple[int, int] | None, bool]:
+    """Durably publish pre-derived bytes at *dst*, preserving identical destinations."""
+    refuse_collection_destination(dst)
+    if compare_existing and _same_content(io.BytesIO(item.data), dst, len(item.data)):
+        return _regular_file_tuple(dst), False
+    temporary = dst.with_name(f".{dst.name}.{_fs.short_unique_id()}.tmp")
+    temporary_io = _fs._windows_extended_path(temporary)
+    try:
+        with open(temporary_io, "xb") as target:
+            target.write(item.data)
+            target.flush()
+            os.fsync(target.fileno())
+        stamp = item.source_tuple[1] - (1_000_000_000 if item.outcome.changed else 0)
+        try:
+            os.utime(temporary_io, ns=(item.source_atime_ns, stamp))
+            os.chmod(temporary_io, item.source_mode)
+        except OSError:
+            pass
+        _fs._unlink_replace_target(dst)
+        _fs._durable_replace(temporary, dst)
+    finally:
+        _fs._unlink_replace_target(temporary)
+    return _regular_file_tuple(dst), True
+
+
+def _cleanup_stale_dest_shards(dst_session: Path, keep_names: set[str]) -> None:
+    try:
+        with os.scandir(_fs._windows_extended_path(dst_session)) as listing:
+            stale = [
+                entry.name
+                for entry in listing
+                if usage_evidence_shard_number(entry.name) is not None
+                and entry.name not in keep_names
+            ]
+    except OSError:
+        return
+    for name in stale:
+        _fs._unlink_replace_target(dst_session / name)
 
 
 def _read_receipt(dest: Path, session_id: str) -> _protection.Receipt | None:
@@ -415,6 +473,7 @@ def _publish_protected(
     withheld: list[dict[str, str]] = []
     receipts: dict[str, _protection.Receipt | None] = {}
     entries: dict[str, dict[str, dict[str, Any]]] = {}
+    v2_evidence_sessions: set[str] = set()
 
     def hold(rel: Path, entry: dict[str, Any]) -> None:
         item = _protection_entry(rel, entry["reason"], entry["prior_copy"])
@@ -509,6 +568,117 @@ def _publish_protected(
                 if sid not in entries:
                     receipts[sid] = _read_receipt(dest, sid)
                     entries[sid] = {}
+                if is_usage_evidence_member(member):
+                    if sid in v2_evidence_sessions:
+                        continue
+                    src_session = source / "session-state" / sid
+                    dst_session = dest / "session-state" / sid
+                    manifest_rel = Path("session-state") / sid / _USAGE_EVIDENCE_ARTIFACT
+                    if is_v2_usage_evidence_manifest(src_session / _USAGE_EVIDENCE_ARTIFACT):
+                        v2_evidence_sessions.add(sid)
+                        receipt = receipts[sid]
+                        try:
+                            bundle = redact_sharded_evidence_bundle(src_session, sid)
+                        except _protection.SourceChangedError:
+                            locked_paths.append(manifest_rel)
+                            if receipt is not None and receipt.settings == fingerprint:
+                                for rname, rentry in receipt.files.items():
+                                    if is_usage_evidence_member(rname):
+                                        entries[sid][rname] = rentry
+                            continue
+                        except OSError as exc:
+                            if _fs._is_windows_sharing_violation(exc):
+                                locked_paths.append(manifest_rel)
+                                if receipt is not None and receipt.settings == fingerprint:
+                                    for rname, rentry in receipt.files.items():
+                                        if is_usage_evidence_member(rname):
+                                            entries[sid][rname] = rentry
+                                continue
+                            return PushResult(
+                                ok=False,
+                                detail=f"copy failed for {manifest_rel}: {exc}",
+                            )
+                        except EvidenceBundleUnpublishedError as exc:
+                            prev_manifest = (
+                                receipt.files.get(_USAGE_EVIDENCE_ARTIFACT)
+                                if receipt is not None
+                                else None
+                            )
+                            dest_tuple = _regular_file_tuple(
+                                dst_session / _USAGE_EVIDENCE_ARTIFACT
+                            )
+                            entry = _protection.unpublished_entry(
+                                exc.outcome.state,
+                                exc.outcome.reason or "",
+                                *exc.source_tuple,
+                                _protection.classify_prior_copy(prev_manifest, dest_tuple),
+                                dest_tuple,
+                            )
+                            entries[sid][_USAGE_EVIDENCE_ARTIFACT] = entry
+                            hold(manifest_rel, entry)
+                            continue
+                        except UsageEvidenceError:
+                            prev_manifest = (
+                                receipt.files.get(_USAGE_EVIDENCE_ARTIFACT)
+                                if receipt is not None
+                                else None
+                            )
+                            manifest_src_tuple = _regular_file_tuple(
+                                src_session / _USAGE_EVIDENCE_ARTIFACT
+                            ) or (0, 0)
+                            dest_tuple = _regular_file_tuple(
+                                dst_session / _USAGE_EVIDENCE_ARTIFACT
+                            )
+                            entry = _protection.unpublished_entry(
+                                _protection.DEFERRED,
+                                _protection.REASON_MALFORMED_RECORD,
+                                *manifest_src_tuple,
+                                _protection.classify_prior_copy(prev_manifest, dest_tuple),
+                                dest_tuple,
+                            )
+                            entries[sid][_USAGE_EVIDENCE_ARTIFACT] = entry
+                            hold(manifest_rel, entry)
+                            continue
+                        if bundle is not None:
+                            try:
+                                shard_results: list[
+                                    tuple[RedactedEvidenceFile, tuple[int, int] | None, bool]
+                                ] = []
+                                for shard_item in bundle.shards:
+                                    s_dest, s_replaced = _write_derived_bytes(
+                                        dst_session / shard_item.published_name,
+                                        shard_item,
+                                        compare_existing=True,
+                                    )
+                                    shard_results.append((shard_item, s_dest, s_replaced))
+                                m_dest, m_replaced = _write_derived_bytes(
+                                    dst_session / bundle.manifest.published_name,
+                                    bundle.manifest,
+                                    compare_existing=True,
+                                )
+                            except OSError as exc:
+                                return PushResult(
+                                    ok=False,
+                                    detail=f"copy failed for {manifest_rel}: {exc}",
+                                )
+                            keep_names = {s.published_name for s in bundle.shards}
+                            _cleanup_stale_dest_shards(dst_session, keep_names)
+                            for item, d_tuple, was_replaced in [
+                                *shard_results,
+                                (bundle.manifest, m_dest, m_replaced),
+                            ]:
+                                current += 1
+                                redacted += item.outcome.redacted
+                                if was_replaced:
+                                    copied += 1
+                                    nbytes += item.source_tuple[0]
+                                if d_tuple is not None:
+                                    entries[sid][item.published_name] = (
+                                        _protection.published_entry(
+                                            *item.source_tuple, *d_tuple, item.outcome,
+                                        )
+                                    )
+                            continue
                 receipt = receipts[sid]
                 if receipt is not None:
                     previous = receipt.files.get(member)

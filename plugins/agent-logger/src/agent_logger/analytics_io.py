@@ -45,11 +45,11 @@ from agent_logger.session_codecs import (
 )
 from agent_logger.sync.provenance import is_link_or_reparse
 from agent_logger.usage_ledger import (
-    SCHEMA as _USAGE_EVIDENCE_SCHEMA,
     UsageEvidenceError,
     is_usage_evidence_member,
-    load_sharded_evidence_manifest,
 )
+
+_parse_usage_evidence_bytes = _aio.parse_usage_evidence_bytes
 
 _MAX_META_SIDECAR_BYTES = _aio.MAX_META_SIDECAR_BYTES
 _MAX_USAGE_EVIDENCE_BYTES = _aio.MAX_USAGE_EVIDENCE_BYTES
@@ -117,47 +117,6 @@ def _parse_origin_bytes(raw: bytes | None, *, strict: bool = False) -> dict[str,
             raise ValueError("origin.json must be a JSON object")
         return {}
     return parsed
-
-
-def _parse_usage_evidence_bytes(
-    raw: bytes | None,
-    *,
-    read_shard: Callable[[str, int], bytes | None] | None = None,
-    session_id: str | None = None,
-) -> list[dict[str, Any]]:
-    if not raw:
-        return []
-    try:
-        payload = json.loads(raw.lstrip(b"\xef\xbb\xbf"))
-    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
-        return []
-    if not isinstance(payload, dict):
-        return []
-    if (
-        payload.get("schema") == _USAGE_EVIDENCE_SCHEMA
-        and type(payload.get("version")) is int
-        and payload.get("version") == 2
-    ):
-        if read_shard is None:
-            raise UsageEvidenceError("sharded usage evidence requires a shard reader")
-        records, _, _ = load_sharded_evidence_manifest(
-            payload,
-            read_shard,
-            expected_session_id=session_id,
-            case_insensitive_session_id=True,
-        )
-    else:
-        raw_records = payload.get("records")
-        if not isinstance(raw_records, list):
-            return []
-        records = raw_records
-    by_source: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for rec in records:
-        if isinstance(rec, dict) and isinstance(rec.get("source"), str):
-            by_source[rec["source"]].append(rec)
-    if by_source.get("session-store"):
-        return by_source["session-store"]
-    return by_source.get("transcript", [])
 
 
 def _read_sidecars_presence(
@@ -388,15 +347,29 @@ def _read_adjacent_shard(ref: sessions.SessionRef, name: str, limit: int) -> byt
     return _read_file_bounded(shard_sidecar, limit, name)
 
 
+def _parse_usage_evidence_for_ref(
+    ref: sessions.SessionRef,
+    raw: bytes | None,
+    *,
+    wrapper_prefix: str | None = None,
+) -> list[dict[str, Any]]:
+    return _aio.parse_usage_evidence_for_ref(
+        ref,
+        raw,
+        read_adjacent=lambda name, limit: _read_adjacent_shard(ref, name, limit),
+        read_fallback=lambda name, limit: read_member_compat(
+            ref, name, wrapper_prefix=wrapper_prefix, max_bytes=limit
+        ),
+    )
+
+
 def read_usage_evidence_fallback(
     ref: sessions.SessionRef, *, wrapper_prefix: str | None = None
 ) -> list[dict[str, Any]]:
-    return _parse_usage_evidence_bytes(
+    return _parse_usage_evidence_for_ref(
+        ref,
         read_member_compat(ref, "usage-evidence.json", wrapper_prefix=wrapper_prefix),
-        read_shard=lambda name, limit: read_member_compat(
-            ref, name, wrapper_prefix=wrapper_prefix, max_bytes=limit
-        ),
-        session_id=ref.id,
+        wrapper_prefix=wrapper_prefix,
     )
 
 
@@ -618,12 +591,10 @@ def open_analytics_session(
             if "usage-evidence.json" in ue_errors:
                 raise ValueError(ue_errors["usage-evidence.json"])
             if meta_done and "usage-evidence.json" in meta_captured:
-                return _parse_usage_evidence_bytes(
+                return _parse_usage_evidence_for_ref(
+                    ref,
                     meta_captured["usage-evidence.json"],
-                    read_shard=lambda name, limit: read_member_compat(
-                        ref, name, wrapper_prefix=prepared.wrapper_prefix, max_bytes=limit
-                    ),
-                    session_id=ref.id,
+                    wrapper_prefix=prepared.wrapper_prefix,
                 )
             return read_usage_evidence_fallback(ref, wrapper_prefix=prepared.wrapper_prefix)
 

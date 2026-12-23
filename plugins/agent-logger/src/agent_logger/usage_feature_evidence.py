@@ -19,7 +19,7 @@ def enrich_features(
     features: dict[str, Any], ref: SessionRef, *, usage_store: Path | None = None,
     additional_records: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    from agent_logger.usage_reader import read_session_member
+    from agent_logger.usage_reader import read_session_evidence_members, read_session_member
     from agent_logger.usage_sqlite import (
         UsageRowLimitError,
         iter_sqlite_session_usage_pages,
@@ -27,9 +27,21 @@ def enrich_features(
     )
 
     records: list[dict[str, Any]] = list(additional_records or [])
+    if ref.kind == "archive":
+        evidence_members = read_session_evidence_members(ref)
+
+        def _read_member(name: str, limit: int) -> bytes | None:
+            data = evidence_members.get(name)
+            if data is not None and len(data) > limit:
+                raise UsageEvidenceError("accounting artifact byte limit exceeded")
+            return data
+    else:
+        def _read_member(name: str, limit: int) -> bytes | None:
+            return read_session_member(ref, name, max_bytes=limit)
+
     saved_records, _, _ = load_session_evidence_from_reader(
         None,
-        lambda name, limit: read_session_member(ref, name, max_bytes=limit),
+        _read_member,
         accepted_session_ids=frozenset({ref.id.lower(), features["session_id"].lower()}),
         case_insensitive_session_id=True,
         require_coverage=False,

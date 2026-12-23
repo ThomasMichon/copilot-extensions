@@ -596,11 +596,18 @@ def merge_session_evidence_pages(
             finally:
                 directory.unlink(temporary_manifest)
                 if not committed:
-                    for shard_name in newly_published:
-                        try:
-                            directory.unlink(shard_name)
-                        except OSError:
-                            pass
+                    prior_still_installed = False
+                    try:
+                        installed = _read_protected_member(directory, ARTIFACT, MAX_BYTES)
+                        prior_still_installed = installed == prior
+                    except (OSError, UsageEvidenceError):
+                        prior_still_installed = False
+                    if prior_still_installed:
+                        for shard_name in newly_published:
+                            try:
+                                directory.unlink(shard_name)
+                            except OSError:
+                                pass
             _cleanup_unreferenced_shards(directory, referenced_shards)
             return True
 

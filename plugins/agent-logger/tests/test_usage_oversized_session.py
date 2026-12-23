@@ -171,6 +171,7 @@ def test_single_oversized_session_above_per_read_and_artifact_caps_end_to_end(
     assert manifest_path.stat().st_mtime_ns == mtime_before
 
     # Sync (with session_files: essential) publishes manifest and all shards.
+    cfg._data["sync"]["usage_capture"] = False
     assert engine.run_sync(cfg) == 0
     published = tmp_path / "dest" / "synthetic" / "session-state" / sid
     assert (published / ARTIFACT).read_bytes() == manifest_path.read_bytes()
@@ -199,7 +200,7 @@ def test_single_oversized_session_above_per_read_and_artifact_caps_end_to_end(
     assert zip_stats["usage"]["by_model"]["model-a"]["calls"] == row_count
     assert zip_stats["usage"]["by_model"]["model-a"]["input_tokens_total"] == row_count * 10
 
-    # Downstream reader 3: TAR.GZ archive analytics (both staged and streaming paths).
+    # Downstream reader 3: TAR.GZ archive analytics.
     tar_path = tmp_path / "archives" / f"{sid}.tar.gz"
     with tarfile.open(tar_path, "w:gz") as tf:
         for child in sorted(session.iterdir()):
@@ -230,20 +231,35 @@ def test_single_oversized_session_above_per_read_and_artifact_caps_end_to_end(
     assert enriched["calls"][0]["output_tokens"] == 3
     assert enriched["evidence_join"]["paired_calls_by_source"] == {"session-store": 1}
 
-    # Incremental update adds 250 new rows, updates shards cleanly, and retires stale shards.
-    old_shard_names = {entry["name"] for entry in manifest["shards"]}
-    _create_distinct_store(cfg.sync_source, sid, 250, start_idx=row_count)
-    updated = capture_usage(cfg.sync_source, None)
+
+def test_oversized_session_incremental_update_retires_stale_shards(tmp_path: Path) -> None:
+    """Growing an above-cap session adds new rows without double-counting and retires old shards."""
+    initial_rows = 21_000
+    sid = "oversized-grow"
+    session = _create_session(tmp_path, sid, include_transcript_usage=False)
+    _create_distinct_store(tmp_path, sid, initial_rows)
+
+    first = capture_usage(tmp_path, None)
+    assert first.complete
+    assert first.updated == 1
+    manifest_path = session / ARTIFACT
+    old_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert old_manifest["version"] == 2
+    assert old_manifest["record_count"] == initial_rows
+    old_shard_names = {entry["name"] for entry in old_manifest["shards"]}
+
+    _create_distinct_store(tmp_path, sid, 250, start_idx=initial_rows)
+    updated = capture_usage(tmp_path, None)
     assert updated.complete
     assert updated.updated == 1
     new_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    assert new_manifest["record_count"] == row_count + 250
+    assert new_manifest["record_count"] == initial_rows + 250
     new_shard_names = {entry["name"] for entry in new_manifest["shards"]}
     on_disk_shards = {
         p.name for p in session.iterdir() if usage_evidence_shard_number(p.name) is not None
     }
     assert on_disk_shards == new_shard_names
-    assert old_shard_names - new_shard_names  # at least one old shard retired cleanly
+    assert old_shard_names - new_shard_names
 
 
 def test_paged_sqlite_reader_preserves_single_snapshot_and_rejects_file_swap(
@@ -461,3 +477,247 @@ def test_sharding_splits_by_byte_budget_even_below_record_cap(
     for entry in manifest["shards"]:
         assert entry["bytes"] <= 4096
         assert (session / entry["name"]).stat().st_size == entry["bytes"]
+
+
+def test_post_rename_manifest_fsync_failure_retains_installed_shards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 5027813255: post-rename dir-fsync failure must not delete live shards."""
+    monkeypatch.setattr(usage_ledger, "MAX_RECORDS", 4)
+    monkeypatch.setattr(usage_ledger, "MAX_SESSION_RECORDS", 4 * usage_ledger.MAX_SHARDS)
+    session = _create_session(tmp_path, "s1")
+    coverage = {"session-store": "captured", "transcript": "captured"}
+
+    def _rec(idx: int) -> dict[str, Any]:
+        return {
+            "source": "session-store",
+            "session_id": "s1",
+            "values": {
+                "created_at": f"2026-01-01T00:00:{idx:02d}Z",
+                "model": "model-a",
+                "api_call_id": f"call-{idx}",
+                "input_tokens": 10,
+            },
+        }
+
+    assert merge_session_evidence_pages(
+        session, "s1", [[_rec(i) for i in range(6)]], coverage=coverage
+    )
+    real_replace = PublicationDirectory.replace
+
+    def replace_then_fail(self: PublicationDirectory, src: str, dst: str) -> None:
+        real_replace(self, src, dst)
+        if dst == ARTIFACT:
+            raise OSError("simulated post-rename directory fsync failure")
+
+    monkeypatch.setattr(PublicationDirectory, "replace", replace_then_fail)
+    with pytest.raises(OSError, match="post-rename"):
+        merge_session_evidence_pages(
+            session, "s1", [[_rec(i) for i in range(10)]], coverage=coverage
+        )
+
+    # Installed new manifest and EVERY shard it references remain intact and readable.
+    records, _, _ = load_session_evidence_from_reader(
+        "s1",
+        lambda name, limit: (session / name).read_bytes() if (session / name).is_file() else None,
+    )
+    assert len(records) == 10
+
+
+def test_paged_sqlite_reader_handles_shadowed_rowid_duplicates_and_rejects_fully_shadowed(
+    tmp_path: Path,
+) -> None:
+    """Finding 5027813304: declared rowid with duplicates across pages must not skip rows."""
+    shadow_db = tmp_path / "shadow-rowid.db"
+    with closing(sqlite3.connect(shadow_db)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE assistant_usage_events ("
+            "rowid INTEGER, session_id TEXT, created_at TEXT, model TEXT, api_call_id TEXT)"
+        )
+        # All 5 rows have duplicate declared rowid=1 across a max_rows=2 page boundary.
+        conn.executemany(
+            "INSERT INTO assistant_usage_events VALUES (?,?,?,?,?)",
+            [(1, "s1", "2026-01-01T00:00:00Z", "m", f"dup-{i}") for i in range(5)],
+        )
+    pages = list(iter_sqlite_session_usage_pages(shadow_db, "s1", max_rows=2, max_pages=10))
+    assert [len(p) for p in pages] == [2, 2, 1]
+    assert [r["values"]["api_call_id"] for p in pages for r in p] == [f"dup-{i}" for i in range(5)]
+
+    all_shadow_db = tmp_path / "all-shadowed.db"
+    with closing(sqlite3.connect(all_shadow_db)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE assistant_usage_events ("
+            "rowid INTEGER, _rowid_ INTEGER, oid INTEGER, "
+            "session_id TEXT, created_at TEXT, model TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO assistant_usage_events VALUES (1, 1, 1, 's1', '2026-01-01T00:00:00Z', 'm')"
+        )
+    with pytest.raises(UsageRowLimitError, match="shadowed"):
+        list(iter_sqlite_session_usage_pages(all_shadow_db, "s1", max_rows=1, max_pages=5))
+
+
+def test_targz_sharded_evidence_reads_do_not_re_decompress_per_shard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 5027813336: 4-shard TAR.GZ reads must batch shards in one archive traversal."""
+    monkeypatch.setattr(usage_ledger, "MAX_RECORDS", 3)
+    monkeypatch.setattr(usage_ledger, "MAX_SESSION_RECORDS", 3 * usage_ledger.MAX_SHARDS)
+    sid = "tar-batched"
+    session = _create_session(tmp_path / "src", sid, include_transcript_usage=False)
+    (session / "workspace.yaml").write_text("id: tar-batched\n", encoding="utf-8")
+    coverage = {"session-store": "captured", "transcript": "captured"}
+    records = [
+        {
+            "source": "session-store",
+            "session_id": sid,
+            "values": {
+                "created_at": f"2026-01-01T00:00:{i:02d}Z",
+                "model": "model-a",
+                "api_call_id": f"call-{i:02d}",
+                "input_tokens": 10,
+                "output_tokens": 2,
+            },
+        }
+        for i in range(12)
+    ]
+    assert merge_session_evidence_pages(session, sid, [records], coverage=coverage)
+    manifest = json.loads((session / ARTIFACT).read_text(encoding="utf-8"))
+    assert len(manifest["shards"]) == 4
+
+    archive_dir = tmp_path / "archives"
+    archive_dir.mkdir(parents=True)
+    tar_path = archive_dir / f"{sid}.tar.gz"
+    # Place events.jsonl first + workspace.yaml sidecar so analytics uses the fast streaming path.
+    (archive_dir / f"{sid}.workspace.yaml").write_text("id: tar-batched\n", encoding="utf-8")
+    ordered_members = [
+        "events.jsonl",
+        "workspace.yaml",
+        ARTIFACT,
+        *[entry["name"] for entry in manifest["shards"]],
+    ]
+    with tarfile.open(tar_path, "w:gz") as tf:
+        for name in ordered_members:
+            tf.add(session / name, arcname=name)
+
+    tar_ref = SessionRef(id=sid, kind="archive", path=tar_path, store=archive_dir)
+    real_tar_open = tarfile.open
+    open_count = 0
+
+    def counting_tar_open(*args: Any, **kwargs: Any) -> Any:
+        nonlocal open_count
+        open_count += 1
+        return real_tar_open(*args, **kwargs)
+
+    monkeypatch.setattr(tarfile, "open", counting_tar_open)
+
+    # 1. Analytics fast streaming path: 1 peek + 1 event stream + 1 batched shard scan (<= 3, never 6).
+    stats = analytics.analyze_session(tar_ref, machine="synthetic")
+    assert stats is not None
+    assert stats["accounting_source"] == "usage-evidence"
+    assert stats["usage"]["by_model"]["model-a"]["calls"] == 12
+    assert open_count <= 3, f"expected batched TAR read (<=3 opens), observed {open_count}"
+
+    # 2. Feature enrichment: exactly 1 TAR open for manifest + all 4 shards.
+    open_count = 0
+    features = {
+        "session_id": sid,
+        "calls": [
+            {"api_call_id": "call-11", "model": None, "input_tokens": None, "output_tokens": None}
+        ],
+        "warnings": ["unknown-model"],
+    }
+    enriched = enrich_features(features, tar_ref)
+    assert enriched["calls"][0]["input_tokens"] == 10
+    assert open_count == 1, f"expected 1 TAR open for all shards, observed {open_count}"
+
+
+@pytest.mark.parametrize("codec", ["zip", "targz"])
+def test_redacted_sharded_evidence_stays_readable_across_sync_and_compaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, codec: str,
+) -> None:
+    """Finding 5027813201: secret redaction rebuilds shard names/digests in sync & compaction."""
+    from agent_logger.sync import protected_archive, protection
+
+    monkeypatch.setattr(usage_ledger, "MAX_RECORDS", 2)
+    monkeypatch.setattr(usage_ledger, "MAX_SESSION_RECORDS", 2 * usage_ledger.MAX_SHARDS)
+
+    data = _cfg(tmp_path, essential=True).as_dict()
+    data["sync"]["redact_secrets"] = True
+    cfg = Config(data, tmp_path / "home")
+    sid = f"redact-{codec}"
+    session = _create_session(cfg.sync_source, sid, include_transcript_usage=False)
+    (session / "workspace.yaml").write_text(f"id: {sid}\n", encoding="utf-8")
+
+    # Build a synthetic secret-shaped string without embedding a static literal.
+    fake_secret = "ghp_" + "AbCdEf0123456789" * 2 + "XyZw"
+    coverage = {"session-store": "captured", "transcript": "captured"}
+    records = [
+        {
+            "source": "session-store",
+            "session_id": sid,
+            "values": {
+                "created_at": f"2026-01-01T00:00:{i:02d}Z",
+                "model": "model-a",
+                "api_call_id": fake_secret if i == 0 else f"call-{i}",
+                "input_tokens": 10,
+                "output_tokens": 4,
+            },
+        }
+        for i in range(4)
+    ]
+    assert merge_session_evidence_pages(session, sid, [records], coverage=coverage)
+    src_manifest = json.loads((session / ARTIFACT).read_text(encoding="utf-8"))
+    assert src_manifest["version"] == 2
+    assert len(src_manifest["shards"]) == 2
+
+    # 1. Protected transfer (sync with redact_secrets=true, session_files=essential).
+    cfg._data["sync"]["usage_capture"] = False  # preserve synthetic 2-record-cap sharded fixture
+    assert engine.run_sync(cfg) == 0
+    published = tmp_path / "dest" / "synthetic" / "session-state" / sid
+    pub_manifest = json.loads((published / ARTIFACT).read_text(encoding="utf-8"))
+    assert pub_manifest["version"] == 2
+    assert pub_manifest["record_count"] == 4
+    # Secret-containing shard got redacted and renamed with its updated sha256.
+    pub_text = (published / ARTIFACT).read_text(encoding="utf-8")
+    for entry in pub_manifest["shards"]:
+        pub_text += (published / entry["name"]).read_text(encoding="utf-8")
+    assert fake_secret not in pub_text
+    assert "[REDACTED]" in pub_text
+    assert {e["name"] for e in pub_manifest["shards"]} != {
+        e["name"] for e in src_manifest["shards"]
+    }
+
+    pub_ref = SessionRef(id=sid, kind="live", path=published, store=published.parent)
+    pub_stats = analytics.analyze_session(pub_ref, machine="synthetic")
+    assert pub_stats is not None
+    assert pub_stats["accounting_source"] == "usage-evidence"
+    assert pub_stats["usage"]["by_model"]["model-a"]["calls"] == 4
+    assert pub_stats["usage"]["by_model"]["model-a"]["input_tokens_total"] == 40
+
+    # Doctor confirms zero unprotected destination copies.
+    from agent_logger.sync.targets import build_target
+
+    target = build_target(cfg.sync_target, cfg.target_options(cfg.sync_target))
+    target.protection = cfg.sync_protection
+    target.doctor_machine = "synthetic"
+    doc = target.doctor()
+    prot_rows = [row for row in doc.checks if row[0] == "session protection"]
+    assert prot_rows and "no destination copies outside these settings found" in prot_rows[0][2]
+
+    # 2. Protected compaction (zip & targz) redacts shards + manifest consistently.
+    settings = protection.ProtectionSettings(redact_secrets=True, session_files="essential")
+    arc_store = tmp_path / f"arc-{codec}"
+    arc_ref = protected_archive.archive_protected_session(
+        session, arc_store, codec=codec, protection=settings,
+    )
+    assert protected_archive.archive_covers_live_essential(arc_ref, session, settings)
+    arc_stats = analytics.analyze_session(arc_ref, machine="synthetic")
+    assert arc_stats is not None
+    assert arc_stats["accounting_source"] == "usage-evidence"
+    assert arc_stats["usage"]["by_model"]["model-a"]["calls"] == 4
+    assert arc_stats["usage"]["by_model"]["model-a"]["input_tokens_total"] == 40
+    # Verify raw secret never entered the archive.
+    for raw_member in analytics_io.read_usage_evidence_fallback(arc_ref):
+        assert fake_secret not in json.dumps(raw_member)
+
