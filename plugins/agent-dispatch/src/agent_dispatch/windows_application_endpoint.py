@@ -1,0 +1,139 @@
+"""Resolve Windows application clients without borrowing another installation's route."""
+
+from __future__ import annotations
+
+import ctypes
+import ipaddress
+import os
+import socket
+import struct
+from pathlib import Path
+
+from zdd import breadcrumb, routing
+
+from . import rendezvous
+from .install_paths import legacy_install_dir
+from .source_start import _route_owner_state
+
+
+class OwnerUnresolved(ConnectionError):
+    """Discovery could not establish an installation-owned endpoint."""
+
+
+def _listener_pid(host: str, port: int) -> int | None:
+    """Attribute a TCP listener without sending credentials to a candidate port."""
+    from ctypes import wintypes as w
+
+    address = ipaddress.ip_address(host.strip("[]"))
+    ipv4 = address.version == 4
+    family = socket.AF_INET if ipv4 else socket.AF_INET6
+    query = ctypes.WinDLL("iphlpapi").GetExtendedTcpTable
+    query.argtypes = [w.LPVOID, ctypes.POINTER(w.DWORD), w.BOOL, w.ULONG, w.ULONG, w.ULONG]
+    query.restype = w.DWORD
+    size = w.DWORD()
+    for _ in range(4):
+        if size.value > 16 * 1024 * 1024:
+            break
+        buf = ctypes.create_string_buffer(size.value) if size.value else None
+        result = query(buf, ctypes.byref(size), False, family, 3, 0)  # OWNER_PID_LISTENER
+        if result == 122:
+            continue
+        if result or buf is None or not 4 <= size.value <= len(buf):
+            break
+        raw = buf.raw
+        count, = struct.unpack_from("<I", raw)
+        stride = 24 if ipv4 else 56
+        if count > (size.value - 4) // stride:
+            break
+        owners = []
+        for i in range(count):
+            offset = 4 + stride * i
+            addr_offset, port_offset = (4, 8) if ipv4 else (0, 20)
+            bound = raw[offset + addr_offset:offset + addr_offset + len(address.packed)]
+            bound_port, = struct.unpack_from("!H", raw, offset + port_offset)
+            if bound_port == port and (bound == address.packed or (address.is_loopback and not any(bound))):
+                owners.append(struct.unpack_from("<I", raw, offset + stride - 4)[0])
+        if len(owners) > 1 or 0 in owners:
+            raise OwnerUnresolved("Windows TCP listener ownership is ambiguous")
+        return owners[0] if owners else None
+    raise OwnerUnresolved("Windows TCP listener ownership is unavailable")
+
+
+def _possible_incumbent(root: Path, run: Path, table: dict | None) -> bool:
+    if os.path.lexists(breadcrumb.breadcrumb_path(root)):
+        return True
+    for key in ("active", "previous"):
+        raw = (table or {}).get(key)
+        if raw is not None:
+            ep = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
+            if ep is None or _route_owner_state(ep) not in {"dead", "reused"}:
+                return True
+    if os.path.lexists(rendezvous.endpoint_file(run)):
+        receipt = rendezvous.read_endpoint(run)
+        return not receipt or not receipt.pid or rendezvous.pid_alive(receipt.pid)
+    return False
+
+
+def _also_claimed_by_legacy(legacy: Path, ep: routing.Endpoint) -> bool:
+    table = routing.read_table(legacy, strict=True)
+    active = (table or {}).get("active")
+    if isinstance(active, dict) and (
+        active.get("pid"), active.get("process_start_time")
+    ) == (ep.pid, ep.process_start_time):
+        return True
+    receipt = rendezvous.read_endpoint(legacy / "run")
+    return bool(receipt and receipt.pid == ep.pid and receipt.transport == "tcp"
+                and receipt.tcp_host_port[1] == ep.port)
+
+
+def selected_url(root: Path, run: Path) -> str | None:
+    """None means no incumbent evidence. An unresolved incumbent blocks ordinary startup."""
+    route = "selected application active.json"
+    try:
+        machine_app = Path.home() / ".copilot-extensions" / "apps" / "agent-dispatch"
+        legacy_root = legacy_install_dir().resolve()
+        if root.resolve().is_relative_to(legacy_root) or run.resolve().is_relative_to(legacy_root):
+            raise OwnerUnresolved("application discovery directories point into the legacy installation")
+        legacy = legacy_root if (
+            root == machine_app and run == root / "run" and not os.environ.get("COPILOT_EXTENSIONS_CONTEXT")
+        ) else None
+        table = routing.read_table(root, strict=True)
+        raw = (table or {}).get("active")
+        if raw is not None:
+            ep = routing.Endpoint.from_dict(raw) if isinstance(raw, dict) else None
+            if (not ep or ep.pid is None or ep.pid <= 0 or type(raw.get("pid")) is not int
+                    or type(raw.get("port")) is not int):
+                raise OwnerUnresolved("invalid active coordinator receipt")
+            # Only format a numeric address, never an untrusted URL from a receipt.
+            host = ep.client_host
+            if host.lower() == "localhost":
+                from .coordinator_observation import _loopback
+
+                host = _loopback(host, ep.port)
+            if "%" in host:
+                raise OwnerUnresolved("scoped coordinator address is unsupported")
+            host = str(ipaddress.ip_address(host.strip("[]")))
+            if not 0 < ep.port <= 65535 or not ep.process_start_time:
+                raise OwnerUnresolved("incomplete active coordinator receipt")
+            route = f"http://{routing.format_authority(host, ep.port)}"
+            listener = _listener_pid(host, ep.port)
+            if listener is not None and (_route_owner_state(ep) != "matching" or listener != ep.pid):
+                raise OwnerUnresolved("selected listener belongs to another process or generation")
+            if listener == ep.pid:
+                if legacy is not None and _also_claimed_by_legacy(legacy, ep):
+                    raise OwnerUnresolved("both installations claim the same coordinator")
+                if routing.read_table(root, strict=True) == table and _route_owner_state(ep) == "matching":
+                    return route
+                raise OwnerUnresolved("selected coordinator changed during discovery")
+        if os.path.lexists(breadcrumb.breadcrumb_path(root)):
+            raise OwnerUnresolved("selected coordinator cutover is unsettled")
+        if legacy is not None and _possible_incumbent(legacy, legacy / "run", routing.read_table(legacy, strict=True)):
+            raise OwnerUnresolved("legacy coordinator evidence does not own the selected application")
+        if _possible_incumbent(root, run, table):
+            raise OwnerUnresolved("selected coordinator receipt does not confirm listener ownership")
+        return None
+    except (ValueError, OSError, TypeError, AttributeError, RuntimeError) as error:
+        reason = str(error) if isinstance(error, OwnerUnresolved) else "invalid or unreadable owner evidence"
+        raise OwnerUnresolved(
+            f"{route}: {reason}; verify the selected installation and its Windows startup registration"
+        ) from None

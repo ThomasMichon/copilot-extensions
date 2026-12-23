@@ -474,6 +474,14 @@ def _discovered_endpoint_health_responsive(
     return _health_responsive(f"http://{host}:{port}", token=token)
 
 
+def _windows_application_discovery() -> bool:
+    from .install_paths import uses_application_install_dir
+
+    return os.name == "nt" and uses_application_install_dir(install_dir()) and not (
+        os.environ.get(ENDPOINT_ENV) or os.environ.get("AGENT_DISPATCH_PORT")
+    )
+
+
 def has_live_local_coordinator(*, token: str | None = None) -> bool:
     """True if a local coordinator is discoverable **and** answering its probe.
 
@@ -507,6 +515,15 @@ def has_live_local_coordinator(*, token: str | None = None) -> bool:
     would 401 and be misclassified as dead (ThomasMichon/copilot-extensions#3066
     follow-up).
     """
+    if _windows_application_discovery():
+        from .windows_application_endpoint import OwnerUnresolved, selected_url
+
+        url = selected_url(routing_dir(), run_dir())
+        if url is None:
+            return False
+        if not _health_responsive(url, token=token):
+            raise OwnerUnresolved(f"{url}: selected coordinator owns the listener but health is unavailable")
+        return True
     routed = _routing_url()
     if routed is not None:
         return _url_listening(routed) and _health_responsive(routed, token=token)
@@ -537,6 +554,15 @@ def client_url(*, local: bool = False) -> str:
     override = os.environ.get("AGENT_DISPATCH_URL")
     if override and not local:
         return override
+    if _windows_application_discovery():
+        from .windows_application_endpoint import OwnerUnresolved, selected_url
+
+        url = selected_url(routing_dir(), run_dir())
+        if url is None:
+            raise OwnerUnresolved(
+                "selected application active.json has no live coordinator; verify the Windows startup registration"
+            )
+        return url
     cfg = load_config()
     try:
         from .netinfo import is_wsl, resolve_wsl_client_url

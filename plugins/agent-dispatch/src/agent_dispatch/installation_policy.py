@@ -33,6 +33,14 @@ def windows_policy(
         default["primary_start_supervisor"] = True
     if os.name != "nt":
         return default
+    from .install_paths import _selector_is_new, uses_legacy_install_dir
+
+    if (not os.environ.get("COPILOT_EXTENSIONS_CONTEXT") and uses_legacy_install_dir(root)
+            and _selector_is_new(Path.home() / ".copilot-extensions")):
+        default.update(start_coordinator=False, start_supervisor=False)
+        if include_primary:
+            default["primary_start_supervisor"] = False
+        return default
     selector = os.environ.get("AGENT_DISPATCH_INSTALLATION_CONFIG")
     if selector and not Path(selector).is_absolute():
         raise ValueError("native installation configuration selector must be absolute")

@@ -1,0 +1,99 @@
+import json
+import os
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+from threading import Thread
+from urllib.request import urlopen
+
+import pytest
+
+from agent_dispatch import __main__ as cli, config, installation_policy, rendezvous
+from agent_dispatch.windows_application_endpoint import OwnerUnresolved
+from zdd import routing
+
+pytestmark = pytest.mark.skipif(os.name != "nt", reason="Windows TCP listener ownership")
+
+
+@pytest.fixture
+def roots(tmp_path, monkeypatch):
+    app = tmp_path / ".copilot-extensions" / "apps" / "agent-dispatch"
+    app.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    for key in (config.RUN_DIR_ENV, config.ROUTING_DIR_ENV, config.ENDPOINT_ENV,
+                "AGENT_DISPATCH_PORT", "AGENT_DISPATCH_URL", "COPILOT_EXTENSIONS_CONTEXT"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(app))
+    return app, tmp_path / ".agent-dispatch"
+
+
+def test_split_receipts_leave_live_legacy_owner_untouched(roots, monkeypatch, capsys):
+    app, legacy = roots
+    requests = []
+
+    class Health(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(json.dumps({"status": "ok", "slot": {"pid": os.getpid()}}).encode())
+
+    with HTTPServer(("127.0.0.1", 0), Health) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            host, port = server.server_address[:2]
+            url = f"http://{host}:{port}"
+            routing.publish_active(legacy, bind=host, port=port, pid=os.getpid())
+            rendezvous.write_endpoint(legacy / "run", "tcp", f"{host}:{port}")
+            with urlopen(url + "/health", timeout=2) as response:
+                assert json.load(response)["slot"]["pid"] == os.getpid()
+            (app / "active.json").write_bytes((legacy / "active.json").read_bytes())
+            with pytest.raises(OwnerUnresolved, match="both installations"):
+                config.client_url()
+            stale = {**routing.read_table(legacy)["active"], "pid": 99999999, "port": 1}
+            (app / "active.json").write_text(json.dumps({"active": stale}), encoding="utf-8")
+            rendezvous.write_endpoint(app / "run", "tcp", f"{host}:1", pid=stale["pid"])
+            monkeypatch.setattr(cli, "_spawn_coordinator_process", lambda: pytest.fail("duplicate start"))
+            for probe in (config.client_url, cli._lazy_start_coordinator):
+                with pytest.raises(OwnerUnresolved, match="legacy coordinator"):
+                    probe()
+            for args in (["print-endpoint"], ["--local", "health"], ["--local", "deploy", "--json"]):
+                assert cli.main(args) != 0
+                assert "legacy coordinator" in capsys.readouterr().err
+            assert requests == ["/health"]
+            monkeypatch.setenv(config.ROUTING_DIR_ENV, str(legacy))
+            with pytest.raises(OwnerUnresolved, match="directories point into the legacy installation"):
+                config.client_url()
+            monkeypatch.setenv("AGENT_DISPATCH_URL", url)
+            assert config.client_url() == url
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def test_selected_receipt_requires_current_listener_and_birth(roots):
+    app, _ = roots
+    import socket
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        host, port = listener.getsockname()
+        routing.publish_active(app, bind=host, port=port, pid=os.getpid())
+        assert config.client_url() == f"http://{host}:{port}"
+        table = routing.read_table(app)
+        table["active"]["process_start_time"] = "1"
+        (app / "active.json").write_text(json.dumps(table), encoding="utf-8")
+        with pytest.raises(OwnerUnresolved, match="another process or generation"):
+            config.client_url()
+
+
+def test_absent_application_route_does_not_invent_a_port(roots, monkeypatch):
+    app, legacy = roots
+    with pytest.raises(OwnerUnresolved, match="no live coordinator"):
+        config.client_url()
+    assert not config.has_live_local_coordinator()
+    monkeypatch.setenv("AGENT_DISPATCH_PORT", "45678")
+    assert config.client_url() == "http://127.0.0.1:45678"
+    (app.parent.parent / "install-footprint").write_text("new", encoding="ascii")
+    assert not installation_policy.windows_policy(legacy)["start_coordinator"]
