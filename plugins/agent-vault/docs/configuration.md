@@ -322,17 +322,15 @@ prepared Python for setup, or the same external interpreter as runtime
 removal for uninstall. Marketplace `status` and `stop` do not stage the
 payload or require a prepared interpreter. `uninstall --dry-run` also skips
 staging and uses the existing read-only removal and service checks, including
-on legacy directories that would not pass write admission. After routing,
-these marketplace commands run setup and execution under the same installer
-deadline and return exit code `124` on timeout without waiting to write a
-diagnostic. These commands use private system-temporary completion and
-cancellation pipes unlinked before the action starts. The group leader
-waits on the dispatcher's lifeline, so expiry or loss of the dispatcher
-triggers cleanup without a separate timer process. Normal completion reaps
-workers without signaling them; cancellation gives them time to exit and
-reap before the live group leader kills any remaining members. A separate
-guardian stays outside both process groups and reaps the leader even on
-escalation.
+on legacy directories that would not pass write admission. These maintenance
+commands preserve absolute path spelling to select existing systemd unit names.
+After routing, the marketplace watchdog covers setup and execution and returns
+exit code `124` on timeout without waiting to write a diagnostic. Its anonymous
+pipes require no temporary files. A relative alarm limits the dispatcher's
+lifeline, so either expiry or dispatcher loss triggers group cleanup. Normal
+completion reaps workers without signaling them; cancellation gives them time
+to exit before the live group leader kills any remaining members. A separate
+guardian outside the command group reaps its leader even on escalation.
 On Linux, this watchdog also bounds the Python and ACL checks that admit a
 marketplace staging directory, before the separate staged-child watchdog can
 start.

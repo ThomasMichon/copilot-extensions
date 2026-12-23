@@ -49,7 +49,10 @@ _vault_check_path_root() {
 }
 
 _parse_arguments "$@"
-_vault_check_path_root "$INSTALL_DIR" || exit 1
+case "$ACTION:$DRY_RUN" in
+    status:*|stop:*|uninstall:1) ;;
+    *) _vault_check_path_root "$INSTALL_DIR" || exit 1 ;;
+esac
 if [[ -n "$PROFILE" ]]; then
     case "$PROFILE" in base|ssh|federated-relay|ssh-federated-relay) ;; *) _fail 'Unsupported Vault installation profile'; exit 2 ;; esac
     case "$ACTION" in

@@ -1,6 +1,7 @@
 """Verify private Vault directories using the Unix installer's real stamp path."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import runpy
@@ -264,6 +265,34 @@ def test_stage_free_marketplace_command_preserves_relative_service_identity(
     assert not (stamp_home / ".agent-vault").exists()
 
 
+def test_stage_free_marketplace_command_targets_legacy_unit(
+    stamp_home: Path, packaged_installer: Path,
+) -> None:
+    root = stamp_home / "legacy-vault"
+    root.mkdir()
+    legacy_path = f"/{root}"
+    suffix = hashlib.sha256(legacy_path.lower().encode()).hexdigest()[:12]
+    unit_name = f"agent-vault-{suffix}.service"
+    unit = stamp_home / ".config/systemd/user" / unit_name
+    unit.parent.mkdir(parents=True)
+    unit.touch()
+    tools = stamp_home / "test-bin"
+    tools.mkdir(mode=0o700)
+    systemctl = tools / "systemctl"
+    systemctl.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/systemctl.calls"\n', encoding="utf-8")
+    systemctl.chmod(0o700)
+
+    for action in ("status", "stop"):
+        result = _invoke(stamp_home, "--install-dir", legacy_path, packaged=packaged_installer, action=action)
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    assert (stamp_home / "systemctl.calls").read_text(encoding="utf-8").splitlines() == [
+        f"--user {verb} {unit_name}" for verb in ("is-active", "is-enabled", "is-active", "stop")
+    ]
+    assert unit.is_file()
+    assert not (stamp_home / ".agent-vault").exists()
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux ACL preflight and native removal")
 @pytest.mark.parametrize("custom", [False, True])
 def test_marketplace_uninstall_dispatches_removal_without_managed_bootstrap(
@@ -307,13 +336,14 @@ def test_marketplace_uninstall_dispatches_removal_without_managed_bootstrap(
     assert not (stamp_home / "uv-called").exists()
 
 
-@pytest.mark.parametrize("custom", [False, True])
+@pytest.mark.parametrize("layout", ["default", "relative", "legacy-double-slash"])
 def test_marketplace_uninstall_preview_does_not_stage_or_change_legacy_home(
-    stamp_home: Path, packaged_installer: Path, custom: bool,
+    stamp_home: Path, packaged_installer: Path, layout: str,
 ) -> None:
-    root = stamp_home / ("custom/vault" if custom else ".agent-vault")
+    root = stamp_home / (".agent-vault" if layout == "default" else "custom/vault")
     root.mkdir(parents=True)
-    args = ("--install-dir", "custom/vault") if custom else ()
+    root_arg = f"/{root}" if layout == "legacy-double-slash" else "custom/vault"
+    args = () if layout == "default" else ("--install-dir", root_arg)
     root.chmod(0o775)
     state = root / "state"
     state.write_text("retained", encoding="utf-8")
@@ -333,7 +363,8 @@ def test_marketplace_uninstall_preview_does_not_stage_or_change_legacy_home(
     result = _invoke(stamp_home, "--dry-run", *args, packaged=packaged_installer, action="uninstall")
     assert result.returncode == 0, result.stdout + result.stderr
     assert "checked finite removal" in result.stdout
-    assert f"state at {root} would be kept" in result.stdout
+    reported_root = root_arg if layout == "legacy-double-slash" else root
+    assert f"state at {reported_root} would be kept" in result.stdout
     assert "dry run complete -- nothing was changed" in result.stdout
     assert list(root.iterdir()) == [state]
     assert stat.S_IMODE(root.stat().st_mode) == 0o775
