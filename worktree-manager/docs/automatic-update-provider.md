@@ -118,7 +118,9 @@ or start it, submit an update, or change any schedule. A local disable,
 conflicting ownership, competing fleet trigger, or in-flight or unverified
 handoff blocks the write. A retained Linux daily self-sweep does not block the
 declaration when the installed Agent Machines inventory verifies its guarded
-action and idle state without loading or modifying the units. On the next
+action, idle state, and inherited policy-root settings without loading or
+modifying the units. A conflicting user-manager environment blocks apply.
+On the next
 sweep, Agent Machines skips the suite phase and retains repository and
 maintenance-safe machine reconciliation. Absent ownership retains the
 standalone sweep behavior. The update receiver's admission and origin rules

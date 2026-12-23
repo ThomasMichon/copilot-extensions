@@ -64,10 +64,13 @@ def inventory_legacy_updates(
             lock_pid = lock_pid or live_tier_lock_owner(kind, "sweep", home)
             observed = read_linux_scheduler_presence(kind, "sweep", home=home)
             present = observed.definition_present or observed.loaded or observed.activation_present
-            if observed.loaded and kind == "self" and external_handoff:
-                from .linux_sweep_handoff import loaded_self_sweep_body
+            if (
+                kind == "self" and external_handoff
+                and (observed.loaded or observed.definition_present)
+            ):
+                from .linux_sweep_handoff import retained_self_sweep_body
 
-                body = loaded_self_sweep_body(observed, home if home is not None else Path.home())
+                body = retained_self_sweep_body(observed, home if home is not None else Path.home())
                 lock_pid = live_tier_lock_owner(kind, "sweep", home)
                 artifacts.append(LegacyUpdateArtifact(
                     kind, identity, True, None, lock_pid is not None, None, False,

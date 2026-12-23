@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import self_update_tasks, systemd_manager_reader as reader
+from .automatic_update_ownership import ownership_policy_path
 from .linux_scheduler_activity import read_loaded_units, require_idle
 from .linux_scheduler_binding import _require_fragment
 from .linux_scheduler_effective import _execution
@@ -21,17 +22,48 @@ if TYPE_CHECKING:
     from .linux_scheduler_preflight import LinuxSchedulerPresence
 
 
-def _read_loaded(expected: reader.ManagerObservation) -> tuple[ReferencedUnit, ...]:
+_BINDING_VARIABLES = frozenset({
+    "HOME", "USERPROFILE", "WORKTREE_MANAGER_ROOT", "COPILOT_EXTENSIONS_CONTEXT",
+})
+
+
+async def _binding_environment(bus: MessageBus, owner: str) -> dict[str, str]:
+    from dbus_fast import Variant
+
+    raw = reader._value(await reader._call(
+        bus, owner, reader._MANAGER_PATH, "org.freedesktop.DBus.Properties",
+        "Get", "ss", [reader._MANAGER_INTERFACE, "Environment"],
+    ), "v")
+    if not isinstance(raw, Variant) or raw.signature != "as" or not isinstance(raw.value, list):
+        raise reader.ManagerReadError("self-sweep manager environment is unavailable")
+    evidence: dict[str, str] = {}
+    for entry in raw.value:
+        if not isinstance(entry, str):
+            raise reader.ManagerReadError("invalid self-sweep manager environment")
+        name, separator, value = entry.partition("=")
+        if name in _BINDING_VARIABLES:
+            if not separator or name in evidence:
+                raise reader.ManagerReadError("ambiguous self-sweep manager environment")
+            evidence[name] = value
+    return evidence
+
+
+def _read_loaded(
+    expected: reader.ManagerObservation,
+) -> tuple[tuple[ReferencedUnit, ...], dict[str, str]]:
     async def observe(
         bus: MessageBus, path: Path, uid: int, names: tuple[str, ...], deadline: float,
-    ) -> tuple[ReferencedUnit, ...]:
+    ) -> tuple[tuple[ReferencedUnit, ...], dict[str, str]]:
         current = await reader._observe(bus, path, uid, names, deadline)
         if current != expected:
             raise reader.ManagerReadError("self-sweep manager or loaded units changed")
+        environment = await _binding_environment(bus, current.manager_owner)
         units = await read_loaded_units(bus, current)
         if await reader._observe(bus, path, uid, names, deadline) != current:
             raise reader.ManagerReadError("self-sweep manager or loaded units changed")
-        return units
+        if await _binding_environment(bus, current.manager_owner) != environment:
+            raise reader.ManagerReadError("self-sweep manager environment changed")
+        return units, environment
 
     return asyncio.run(reader._read_manager_bus(
         tuple(unit.name for unit in expected.units), observe,
@@ -39,15 +71,24 @@ def _read_loaded(expected: reader.ManagerObservation) -> tuple[ReferencedUnit, .
     ))
 
 
-def loaded_self_sweep_body(observed: LinuxSchedulerPresence, home: Path) -> str:
-    """Prove the update-relevant projection without loading, reloading or stopping units."""
+def retained_self_sweep_body(observed: LinuxSchedulerPresence, home: Path) -> str:
+    """Prove the update-relevant settings without loading or stopping units."""
     directory = observed.directory
     _, _, body = _inspect_linux_definition_proof(
         "self", self_update_tasks, "sweep", observed.files, directory=directory, home=home,
     )
     if not body:
-        raise RetirementRefused("loaded self-sweep lacks an owned stored definition")
-    units = _read_loaded(observed.manager)
+        raise RetirementRefused("retained self-sweep lacks an owned stored definition")
+    units, inherited = _read_loaded(observed.manager)
+    expected_root = ownership_policy_path(home).parent
+    for key, expected_path in (
+        ("HOME", home), ("USERPROFILE", home), ("WORKTREE_MANAGER_ROOT", expected_root),
+    ):
+        value = inherited.get(key)
+        if value and (not Path(value).is_absolute() or Path(value) != expected_path):
+            raise RetirementRefused(f"self-sweep manager environment has a conflicting {key}")
+    if inherited.get("COPILOT_EXTENSIONS_CONTEXT"):
+        raise RetirementRefused("self-sweep manager environment selects a separate installation context")
     if tuple(item.unit for item in units) != tuple(
         unit for unit in observed.manager.units if isinstance(unit, reader.LoadedUnit)
     ):
