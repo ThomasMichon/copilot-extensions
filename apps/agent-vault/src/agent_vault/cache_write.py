@@ -24,9 +24,39 @@ class CacheWriteStage(StrEnum):
     READBACK = "readback"
 
 
+class CacheWriteReason(StrEnum):
+    REPLICA_ACL_MISMATCH = "replica-acl-mismatch"
+    REPLICA_UNREADABLE = "replica-unreadable"
+
+
+WRITE_REASON_MESSAGES: dict[CacheWriteReason, str] = {
+    CacheWriteReason.REPLICA_ACL_MISMATCH: "machine-fallback security descriptor is not owner-private",
+    CacheWriteReason.REPLICA_UNREADABLE: "machine-fallback directory or file is unreadable",
+}
+
+
 @dataclass
 class CacheWriteReport:
     stage: CacheWriteStage | None = None
+    reason: CacheWriteReason | None = None
+
+
+def format_write_report(report: CacheWriteReport | None) -> str | None:
+    if report is None or report.stage is None:
+        return None
+    parts = [f"write_stage={report.stage.value}"]
+    if report.reason is not None:
+        parts.append(
+            f"write_reason={report.reason.value} ({WRITE_REASON_MESSAGES[report.reason]})",
+        )
+    return "; ".join(parts)
+
+
+def format_local_failure(cache: object, entry: str, field: str) -> str:
+    base = f"cache update failed: {entry} [{field}]"
+    report = getattr(cache, "_last_write_report", None)
+    detail = format_write_report(report) if isinstance(report, CacheWriteReport) else None
+    return f"{base} ({detail})" if detail else base
 
 
 def write_unlocked(
@@ -35,8 +65,11 @@ def write_unlocked(
     report: CacheWriteReport | None,
 ) -> bool:
     from .cache import IS_WINDOWS, _path_exists
-    from .cache_machine import MachineReadStore, write_copy
+    from .cache_machine import MachineReadStore, ReplicaUnreadableError, write_copy
+    from .ssh_key_files import SecurityDescriptorError, SecurityDescriptorUnavailableError
 
+    if report is not None:
+        report.reason = None
     if isinstance(store, MachineReadStore):
         return False
     if report is not None:
@@ -80,7 +113,16 @@ def write_unlocked(
                 os.chmod(tmp_path, 0o600)
             if report is not None:
                 report.stage = CacheWriteStage.REPLICA
-            write_copy(cache, store, ciphertext)
+            try:
+                write_copy(cache, store, ciphertext)
+            except SecurityDescriptorError:
+                if report is not None:
+                    report.reason = CacheWriteReason.REPLICA_ACL_MISMATCH
+                raise
+            except (SecurityDescriptorUnavailableError, ReplicaUnreadableError):
+                if report is not None:
+                    report.reason = CacheWriteReason.REPLICA_UNREADABLE
+                raise
             if report is not None:
                 report.stage = CacheWriteStage.PRIMARY_REPLACE
             os.replace(tmp_path, str(cache._cache_file))
@@ -98,6 +140,7 @@ def write_unlocked(
             raise
         if report is not None:
             report.stage = None
+            report.reason = None
         return True
     except Exception:
         return False

@@ -651,7 +651,7 @@ class VaultService:
         client = request.get("_client", "")
         kpdb: Any = request.get("kpdb") or (self._default_kpdb if action == "ping" else resolve_kpdb(required=False))
         kpdb = canonical_kpdb(kpdb) if isinstance(kpdb, str) and kpdb else kpdb
-        group = "" if ("group" in request and request["group"] is None and action not in ("ping", "unlock")) else request.get("group")
+        group = "" if ("group" in request and request["group"] is None and action not in ("ping", "unlock", "cache-maintenance")) else request.get("group")
         vault_name = request.get("vault", "") or ""
 
         reason_parts = [f"action={action}"]

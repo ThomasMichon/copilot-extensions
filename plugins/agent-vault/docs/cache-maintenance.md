@@ -118,9 +118,10 @@ Missing values, locked state, an unreadable primary, an unavailable configured
 replica and unverified writes have fixed, credential-free failures. Unknown
 effects are not permission to replay.
 
-For population, a failure may carry an additive v1 `write_stage`. The
-selected-service CLI reports only recognized stages, never the provider's raw
-error text, paths, or record details. Older providers can omit the field.
+For population, a failure may carry an additive v1 `write_stage` and optional
+`write_reason`. The selected-service CLI reports only recognized stages and
+reasons, never the provider's raw error text, paths, or record details. Older
+providers can omit these fields.
 
 | Stage | What could not be confirmed |
 |---|---|
@@ -131,6 +132,11 @@ error text, paths, or record details. Older providers can omit the field.
 | `primary-replace` | The primary file replacement did not return success. |
 | `primary-sync` | The primary was replaced but its directory sync did not return success. |
 | `readback` | The post-write protected record could not be read or did not match the value and generation. |
+
+| Reason | Meaning |
+|---|---|
+| `replica-acl-mismatch` | The `machine-fallback` security descriptor is not owner-private. |
+| `replica-unreadable` | The `machine-fallback` directory or file is unreadable. |
 
 These are observed stages, not operating-system root causes or proof that
 no state changed. They do not authorize a retry, an alternate owner, or a

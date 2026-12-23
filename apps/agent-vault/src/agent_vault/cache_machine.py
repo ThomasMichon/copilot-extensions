@@ -13,7 +13,13 @@ import uuid
 
 from . import kek
 from .cache_dpapi import CacheDecryptionUnavailable, CacheProtectionError
-from .ssh_key_files import WindowsSecurity, _ordinary, _require
+from .ssh_key_files import (
+    SecurityDescriptorError,
+    SecurityDescriptorUnavailableError,
+    WindowsSecurity,
+    _ordinary,
+    _require,
+)
 
 CAPABILITY = "windows-machine-cache-v1"
 DIRECTORY = "machine-fallback"
@@ -22,6 +28,10 @@ MAGIC = b"AVC1M"
 MAX_BYTES = 16 * 1024 * 1024
 if TYPE_CHECKING:
     from .cache import PersistentCache
+
+
+class ReplicaUnreadableError(OSError):
+    """Machine-fallback directory or file could not be read or replaced."""
 
 
 class MachineReadStore(dict[str, Any]):
@@ -73,26 +83,47 @@ def _source(cache: PersistentCache, primary: bytes | None = None) -> str:
     return hashlib.sha256(subject).hexdigest()
 
 
+def _require_replica(path: Path, security: WindowsSecurity, *, directory: bool) -> None:
+    try:
+        _require(path, security, directory=directory)
+    except (SecurityDescriptorError, SecurityDescriptorUnavailableError):
+        raise
+    except OSError as exc:
+        raise ReplicaUnreadableError("Machine cache location is unreadable") from exc
+
+
+def _replica_exists(path: Path) -> bool:
+    from .cache import _path_exists
+
+    try:
+        return _path_exists(path)
+    except OSError as exc:
+        raise ReplicaUnreadableError("Machine cache location is unreadable") from exc
+
+
 def _directory(cache: PersistentCache, security: WindowsSecurity) -> Path:
     directory = cache._base_dir / DIRECTORY
-    _require(directory, security, directory=True)
+    _require_replica(directory, security, directory=True)
     return directory
 
 
 def write_copy(cache: PersistentCache, store: dict[str, Any], primary: bytes) -> None:
     """Publish a matching candidate before its primary atomic replacement."""
-    from .cache import _path_exists
     from .central_read_backup import COLLECTION as OWNER_ONLY_COLLECTION
 
-    if not enabled(cache):
+    try:
+        is_enabled = enabled(cache)
+    except OSError as exc:
+        raise ReplicaUnreadableError("Machine cache location is unreadable") from exc
+    if not is_enabled:
         return
     if isinstance(store, MachineReadStore):
         raise CacheProtectionError("Machine cache reads cannot replace the primary")
     security = _security()
     directory = _directory(cache, security)
     target = directory / FILENAME
-    if _path_exists(target):
-        _require(target, security, directory=False)
+    if _replica_exists(target):
+        _require_replica(target, security, directory=False)
     envelope = json.dumps({
         "v": 1, "source": _source(cache, primary),
         "store": {key: value for key, value in store.items() if key != OWNER_ONLY_COLLECTION},
@@ -101,18 +132,26 @@ def write_copy(cache: PersistentCache, store: dict[str, Any], primary: bytes) ->
     if len(ciphertext) > MAX_BYTES:
         raise CacheProtectionError("Machine cache exceeds its size limit")
     temporary = directory / (".machine-cache-" + uuid.uuid4().hex + ".tmp")
-    descriptor = security.create(temporary, directory=False)
+    try:
+        descriptor = security.create(temporary, directory=False)
+    except OSError as exc:
+        raise ReplicaUnreadableError("Machine cache location is unreadable") from exc
+    if descriptor is None:
+        raise ReplicaUnreadableError("Machine cache location is unreadable")
     try:
         with os.fdopen(descriptor, "wb") as stream:
-            _require(temporary, security, directory=False)
+            _require_replica(temporary, security, directory=False)
             stream.write(ciphertext)
             stream.flush()
             os.fsync(stream.fileno())
         _directory(cache, security)
-        if _path_exists(target):
-            _require(target, security, directory=False)
-        os.replace(temporary, target)
-        _require(target, security, directory=False)
+        if _replica_exists(target):
+            _require_replica(target, security, directory=False)
+        try:
+            os.replace(temporary, target)
+        except OSError as exc:
+            raise ReplicaUnreadableError("Machine cache location is unreadable") from exc
+        _require_replica(target, security, directory=False)
     finally:
         with contextlib.suppress(OSError):
             temporary.unlink(missing_ok=True)
