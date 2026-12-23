@@ -10,6 +10,15 @@ Do not maintain a second independently evolving registrar schema.
 
 ## Coordinator environment (not portable authority)
 
+On Windows, `print-endpoint` and unqualified clients of a standalone application
+use its selected generation's `active.json`. The process birth and the Windows
+TCP listener owner must agree. An unanswered ownership question is not a reason
+to try port 9847, adopt the legacy queue, or start a second coordinator.
+If discovery reports a stale or conflicting owner after reboot, check the
+footprint selector and the root named by the Windows startup registration.
+Use `--url` only for an independently verified, explicitly chosen endpoint.
+Discovery does not change receipts, registrations, or the running coordinator.
+
 Optional command telemetry uses the exact local `consumer-telemetry.json`
 [admission policy](consumer-telemetry-command.md), not a new environment command
 override. Each approved root supplies the shared `.agent-telemetry` declaration.

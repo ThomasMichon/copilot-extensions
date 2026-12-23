@@ -1,0 +1,9 @@
+{
+  "comment": "Verify Windows application coordinator ownership before selecting or replacing its endpoint.",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}
