@@ -41,12 +41,11 @@ def empty_registry() -> Iterator[ExtensionRegistry]:
 
 
 @pytest.fixture(autouse=True)
-def clean_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def clean_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, hermetic_vault_ipc: Path) -> None:
     """Isolate discovery from ambient config + env so tests are deterministic."""
     for var in (
         "AGENT_VAULT_ENDPOINT",
         "AGENT_VAULT_PORT",
-        "AGENT_VAULT_HOME",
         "AGENT_VAULT_INSTALLATION_ID",
         "AGENT_VAULT_HOST",
         "AGENT_VAULT",
@@ -69,13 +68,8 @@ def clean_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 
 
 @pytest.fixture
-def run_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    d = tmp_path / "run"
-    d.mkdir()
-    # Isolate via the env var so BOTH cli (config.run_dir()) and service
-    # (its by-name-imported run_dir) resolve to this dir at call time.
-    monkeypatch.setenv("AGENT_VAULT_RUN_DIR", str(d))
-    return d
+def run_dir(hermetic_vault_ipc: Path) -> Path:
+    return hermetic_vault_ipc / "run"
 
 
 def _write_tcp(directory: Path, port: int | None, host: str = "127.0.0.1") -> Path:
@@ -176,7 +170,10 @@ def test_native_start_port_policy_with_unrelated_healthy_legacy_tcp(
     tagged: bool,
 ) -> None:
     unrelated = _EchoServer({"ok": True, "pid": 123, "cli": "locked"})
-    selected = _EchoServer({"ok": True, "pid": 456, "cli": "locked"})
+    selected = _EchoServer({
+        "ok": True, "pid": 456, "cli": "locked",
+        "serving_context": {"state": "verified", "context": "windows-interactive", "primary_at_start": "empty"},
+    })
     launches: list[list[str]] = []
 
     def start_selected(arguments: list[str]) -> None:
@@ -186,6 +183,7 @@ def test_native_start_port_policy_with_unrelated_healthy_legacy_tcp(
     monkeypatch.setattr(cli, "IS_WINDOWS", True)
     monkeypatch.setattr(cli, "IS_WSL", False)
     monkeypatch.setattr(cli, "_runtime_active", lambda: True)
+    monkeypatch.setattr(launch, "request_interactive_owner", lambda: False)
     monkeypatch.setattr(launch, "spawn_service", start_selected)
     monkeypatch.setattr(config, "DEFAULT_TCP_PORT", unrelated.port)
     if tagged:
@@ -210,7 +208,7 @@ def test_strict_failed_selection_never_contacts_legacy_tcp(
     monkeypatch.setattr(cli, "IS_WSL", False)
     monkeypatch.setattr(cli, "IS_WINDOWS", transport == "pipe")
     endpoint = rendezvous.Endpoint.parse(
-        r"pipe:\\.\pipe\example-unreachable" if transport == "pipe" else "unix:/example-unreachable",
+        r"pipe:\\.\pipe\example-unreachable" if transport == "pipe" else f"unix:{run_dir / 'unreachable.sock'}",
     )
     monkeypatch.setattr(cli, "_discover_endpoint", lambda *_a, **_kw: endpoint)
     monkeypatch.setattr(cli, "pipe_send", lambda *_a, **_kw: None)
@@ -257,6 +255,14 @@ def test_core_only_startup_keeps_fallback_extension_without_native_dial(
 def test_discover_returns_none_without_file(run_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "IS_WSL", False)
     assert cli._discover_endpoint(config.resolve_context()) is None
+
+
+def test_fixture_refuses_unix_socket_outside_private_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(config.ENDPOINT_ENV, f"unix:{tmp_path / 'outside.sock'}")
+    with pytest.raises(pytest.fail.Exception, match="Unix socket outside its private runtime"):
+        cli._discover_endpoint(config.resolve_context(), strict=True)
 
 
 def test_discover_reads_live_local_tcp_file(run_dir: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -420,6 +426,7 @@ def test_send_command_omits_client_kpdb_for_windows_source(
     winrun.mkdir()
     _write_pipe_with_tcp_alt(winrun, 45999)  # no listener -> falls to the capture xport
     monkeypatch.setenv("AGENT_VAULT_WINDOWS_RUN_DIR", str(winrun))
+    monkeypatch.setattr(cli, "_send_tcp", lambda *_a, **_kw: None)
     captured: dict[str, Any] = {}
 
     def _capture(
@@ -495,9 +502,9 @@ def test_send_command_legacy_tcp_fallback(
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Unix sockets are POSIX-only")
 def test_send_command_discovers_unix(
-    run_dir: Path, monkeypatch: pytest.MonkeyPatch, empty_registry: ExtensionRegistry, tmp_path: Path,
+    run_dir: Path, monkeypatch: pytest.MonkeyPatch, empty_registry: ExtensionRegistry,
 ) -> None:
-    sock_path = str(tmp_path / "disc.sock")
+    sock_path = str(run_dir / "disc.sock")
     server = _EchoServer({"ok": True}, unix_path=sock_path)
     try:
         rendezvous.write_endpoint(run_dir, "unix", sock_path)

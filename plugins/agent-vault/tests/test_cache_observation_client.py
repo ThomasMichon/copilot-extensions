@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from agent_vault import cli
+from agent_vault import cli, config, rendezvous
 from agent_vault.cache_observation_contract import describe, empty_snapshot, supported, valid_snapshot
 from agent_vault.rendezvous import Endpoint
 
@@ -19,6 +20,7 @@ else:
     from .test_cache_targets import selected as selected
 
 RECEIVER = "1" * 32
+pytestmark = pytest.mark.usefixtures("hermetic_vault_ipc")
 
 
 @pytest.mark.parametrize("failure", [
@@ -172,3 +174,28 @@ def test_strict_primary_coverage_on_selected_windows_pipe(
         else ["ping"] if case in {"owner-mismatch", "pipe-unavailable"}
         else ["ping", "cache-observation"]
     )
+
+
+@pytest.mark.parametrize(("transport", "address"), [
+    ("tcp", "127.0.0.1:10170"),
+    ("pipe", r"\\other-machine\pipe\synthetic"),
+])
+def test_strict_primary_coverage_filters_endpoint_file_before_contact(
+    selected: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    transport: str, address: str,
+) -> None:
+    repository = configure(selected, monkeypatch)
+    monkeypatch.setattr(cli, "IS_WINDOWS", True)
+    monkeypatch.setattr(cli, "IS_WSL", False)
+    monkeypatch.setenv("AGENT_VAULT_RUN_DIR", str(tmp_path))
+    monkeypatch.delenv(config.ENDPOINT_ENV, raising=False)
+    record = Endpoint(transport, address).to_record()
+    (tmp_path / "endpoint.json").write_text(json.dumps(record), encoding="utf-8")
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("strict inspection contacted a nonlocal transport")
+
+    monkeypatch.setattr(rendezvous, "connect_probe", forbidden)
+    monkeypatch.setattr(cli, "_send_tcp", forbidden)
+    monkeypatch.setattr(cli, "pipe_send", forbidden)
+    assert cli.main(["--configuration-root", str(repository), "cache-inspect", "--require-primary-coverage"]) == 1

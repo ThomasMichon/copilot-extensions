@@ -579,6 +579,31 @@ def read_endpoint_strict(runtime_dir: Path | str) -> Endpoint | None:
         raise EndpointStateError(f"{path}: malformed endpoint state: {exc}") from exc
 
 
+def is_local_native_endpoint(endpoint: Endpoint, *, is_windows: bool) -> bool:
+    if endpoint.source == "windows":
+        return False
+    if not is_windows:
+        return endpoint.transport == "unix" and endpoint.address.startswith("/")
+    prefix = "\\\\.\\pipe\\"
+    return (
+        endpoint.transport == "pipe"
+        and endpoint.address.casefold().startswith(prefix)
+        and len(endpoint.address) > len(prefix)
+    )
+
+
+def discover_local_native(
+    runtime_dir: Path, override: str | None, installation: str | None, *, is_windows: bool,
+) -> Endpoint | None:
+    """Resolve local IPC without network probes or foreign endpoint discovery."""
+    ep = Endpoint.parse(override, source="env") if override is not None else read_endpoint_strict(runtime_dir)
+    if ep is None or not is_local_native_endpoint(ep, is_windows=is_windows):
+        return None
+    if override is None and (installation and ep.installation_id not in (None, installation) or is_stale(ep)):
+        raise EndpointUnavailable("Selected local Vault endpoint is unavailable")
+    return ep
+
+
 def is_stale(ep: Endpoint | None, *, probe: Callable[[Endpoint], bool] | None = None) -> bool:
     """True if the endpoint is known-dead.
 

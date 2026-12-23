@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import sys
-import tempfile
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -32,6 +31,7 @@ else:
     from .test_service_cache import cached_service as cached_service
 
 ServiceFixture = tuple[service.VaultService, cache.PersistentCache, str, list[float]]
+pytestmark = pytest.mark.usefixtures("hermetic_vault_ipc")
 
 
 @pytest.fixture
@@ -241,6 +241,7 @@ def test_unreadable_artifact_retains_independent_metadata_but_not_qualification(
 def test_parser_and_private_transport_preserve_one_selection_and_skip_expiry(
     observation_service: ServiceFixture, selected: Any, monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str], caller_database: bool, native: bool,
+    hermetic_vault_ipc: Path,
 ) -> None:
     vault, persistent, kpdb, clock = observation_service
     repository, _caller, _registry = selected
@@ -298,9 +299,7 @@ def test_parser_and_private_transport_preserve_one_selection_and_skip_expiry(
             await connections.close([listener], [], lambda: None)
             assert not connections.clients and not connections.workers and not connections.work
     if native:
-        # The supervised pytest base can already exceed AF_UNIX's path limit.
-        with tempfile.TemporaryDirectory(prefix="vault-test-", dir="/tmp") as directory:
-            asyncio.run(exercise(str(Path(directory) / "v.sock")))
+        asyncio.run(exercise(str(hermetic_vault_ipc / "v.sock")))
     else:
         asyncio.run(exercise())
 

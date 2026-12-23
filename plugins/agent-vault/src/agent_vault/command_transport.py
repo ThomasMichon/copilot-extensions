@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 from .cache_warm_selection import KEY_ACTIONS, MUTATION_ACTIONS, PASSWORD_ACTIONS, READ_ACTIONS
+from .rendezvous import is_local_native_endpoint
 
 if TYPE_CHECKING:
     from .config import ResolvedVault
@@ -196,13 +197,16 @@ def send_command(
 
     host, port = boundary.host, context.port
     discovery_error: RuntimeError | None = None
+    native_local_only = _route is not None and _route.native_local_only
     try:
-        discovered = boundary.discover(context, strict=strict_endpoint)
+        if native_local_only:
+            discovered = boundary.discover(context, strict=True, native_local_only=True)
+        else:
+            discovered = boundary.discover(context, strict=strict_endpoint)
     except (boundary.unavailable, boundary.invalid) as error:
         if not strict_endpoint:
             raise
         discovered, discovery_error = None, error
-    native_local_only = _route is not None and _route.native_local_only
     discovered_unix: str | None = None
     discovered_pipe: str | None = None
     if discovered is not None:
@@ -272,7 +276,7 @@ def send_command(
     if native_local_only:
         if discovery_error is not None:
             raise discovery_error
-        if discovered is None or (boundary.is_wsl and discovered.source == "windows"):
+        if discovered is None or not is_local_native_endpoint(discovered, is_windows=boundary.is_windows):
             return None
         request = project(request)
         if discovered_pipe is not None and boundary.is_windows:
