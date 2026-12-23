@@ -19,6 +19,7 @@ import pytest
 from agent_pull_requests.master_cli import wrap_daemon_bound_fetch
 from agent_pull_requests.protocol_azure_devops import AzureDevOpsProtocolDriver
 from agent_pull_requests.protocol_base import (
+    MAX_TOKEN_COMMAND_STDOUT_BYTES,
     ProtocolError,
     ResolvedToken,
     basic_pat_auth_header,
@@ -556,8 +557,8 @@ def test_github_account_resolution_and_token_precedence(
     assert get_protocol_driver("azure-devops").protocol == "azure-devops"
 
 
-def test_token_command_preserves_quoted_entry_name(tmp_path: Path) -> None:
-    entry = "Example Space/CI Identity (author)"
+@pytest.mark.parametrize("entry", ["Example Space/CI Identity (author)", "Example/Read & Write"])
+def test_token_command_preserves_quoted_entry_name(tmp_path: Path, entry: str) -> None:
     fixture = tmp_path / "credential helper.py"
     fixture.write_text(
         "import sys\n"
@@ -576,6 +577,24 @@ def test_token_command_preserves_quoted_entry_name(tmp_path: Path) -> None:
     result = resolve_driver_token(config)
     assert result.value == "fixture-value"
     assert result.auth_kind == "token"
+
+
+@pytest.mark.parametrize("output_size", [0, MAX_TOKEN_COMMAND_STDOUT_BYTES + 1])
+def test_token_command_refuses_empty_or_oversized_stdout(
+    tmp_path: Path, output_size: int,
+) -> None:
+    fixture = tmp_path / "credential helper.py"
+    fixture.write_text(f"import sys\nsys.stdout.write('x' * {output_size})\n", encoding="utf-8")
+    args = [sys.executable, str(fixture)]
+    command = " ".join(f'"{arg}"' for arg in args) if os.name == "nt" else shlex.join(args)
+    config = ResolvedRepoConfig(
+        repo="example/project",
+        protocol="gitea",
+        perspective="author",
+        token_command=command,
+    )
+    with pytest.raises(ProtocolError, match="Gitea authentication unavailable"):
+        resolve_driver_token(config)
 
 
 def test_review_fixes_cross_endpoint_isolation_and_binding_cache_reuse(

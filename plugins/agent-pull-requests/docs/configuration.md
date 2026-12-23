@@ -51,3 +51,10 @@ watch, fetch a credential, mutate a provider or transfer custody.
 Keep tokens, personal watch state, review evidence and private source links
 outside shareable configuration examples. Installation manifests/receipts and
 runtime selection are governed by the installation owner, not by PR preferences.
+## Native provider token command
+
+The native driver executes a configured `pr.token_command` as shell text
+(`cmd.exe` on Windows, `/bin/sh` on POSIX). Quote arguments for the selected
+shell and return only the token on stdout. The driver refuses empty output,
+stdout larger than 16 KiB, and unsuccessful commands without logging their
+output.
