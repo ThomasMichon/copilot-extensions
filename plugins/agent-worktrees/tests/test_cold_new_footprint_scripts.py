@@ -135,9 +135,10 @@ def test_resolve_runtime_selects_app_root_on_cold_new_footprint(
     assert not (home / ".agent-worktrees").exists()
     # AGENT_RT_FOLLOW=0 retains opt-out to the default legacy root.
     assert run_resolve({"AGENT_RT_FOLLOW": "0"}) is None
-    # Malformed selector fails closed (does not resolve the app root).
-    (home / ".copilot-extensions" / "install-footprint").write_text("newer\n", encoding="ascii")
-    assert run_resolve() is None
+    # Malformed and multi-line selectors fail closed (do not resolve the app root).
+    for bad in ("newer\n", "new\n\n", "new\nextra\n"):
+        (home / ".copilot-extensions" / "install-footprint").write_text(bad, encoding="ascii")
+        assert run_resolve() is None
 
 
 def test_launch_command_sh_honors_cold_new_footprint(tmp_path: Path) -> None:
@@ -165,6 +166,17 @@ def test_launch_command_sh_honors_cold_new_footprint(tmp_path: Path) -> None:
     (app_bin / "resolve-runtime.sh").write_text(
         f"AW_PY='{_posix(fake_py)}'\n", encoding="utf-8",
     )
+    # AGENT_RT_FOLLOW=0 must retain the legacy default and NOT invoke the app resolver.
+    opt_out = subprocess.run(
+        [bash, _posix(_SCRIPTS / "launch-command.sh"), "--", "printf", "opt-out"],
+        capture_output=True, text=True,
+        env=_clean_env(home, {"AGENT_RT_FOLLOW": "0"}), timeout=60, creationflags=_NO_WINDOW,
+    )
+    assert opt_out.returncode == 0, opt_out.stderr
+    assert opt_out.stdout == "opt-out"
+    time.sleep(0.3)
+    assert not marker.exists()
+
     res = subprocess.run(
         [bash, _posix(_SCRIPTS / "launch-command.sh"), "--", "printf", "hello-cold"],
         capture_output=True, text=True, env=_clean_env(home), timeout=60, creationflags=_NO_WINDOW,
@@ -196,16 +208,44 @@ def test_hook_facts_post_tool_root_honors_cold_new_footprint(tmp_path: Path) -> 
     assert not (home / ".agent-worktrees").exists()
 
 
-def test_nudge_status_uses_app_and_repos_roots_on_cold_new_footprint(tmp_path: Path) -> None:
+def test_nudge_status_uses_app_and_repos_roots_on_cold_new_footprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     home, _ = _cold_new_home(tmp_path, with_slot=False)
+    # 1. Standard `<project>.worktrees/<id>` layout resolves in O(1) without iterdir.
+    direct_checkout = tmp_path / "src" / "demo.worktrees" / "wt-direct-1"
+    direct_checkout.mkdir(parents=True)
+    direct_tracking = (
+        home / ".copilot-extensions" / "repos" / "demo" / "worktrees" / "wt-direct-1.yaml"
+    )
+    direct_tracking.parent.mkdir(parents=True)
+    direct_tracking.write_text(
+        "status: active\nstatus_note_at: '2026-12-22T00:00:00Z'\n", encoding="utf-8",
+    )
+    nudge = _load_script("nudge_status")
+    real_iterdir = Path.iterdir
+    repos_scans = 0
+
+    def counting_iterdir(self: Path) -> Any:
+        nonlocal repos_scans
+        if self == home / ".copilot-extensions" / "repos":
+            repos_scans += 1
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", counting_iterdir)
+    assert nudge._find_tracking_yaml(str(direct_checkout), home) == ("wt-direct-1", direct_tracking)
+    assert repos_scans == 0
+
+    # 2. Non-standard checkout layout scans once, caches by mtime, and reuses the cache.
     checkout = tmp_path / "src" / "wt-cold-1"
     checkout.mkdir(parents=True)
     tracking = home / ".copilot-extensions" / "repos" / "demo" / "worktrees" / "wt-cold-1.yaml"
-    tracking.parent.mkdir(parents=True)
     tracking.write_text("status: active\nstatus_note_at: '2026-12-22T00:00:00Z'\n", encoding="utf-8")
 
-    nudge = _load_script("nudge_status")
     assert nudge._find_tracking_yaml(str(checkout), home) == ("wt-cold-1", tracking)
+    assert repos_scans == 1
+    assert nudge._find_tracking_yaml(str(checkout), home) == ("wt-cold-1", tracking)
+    assert repos_scans == 1
     nudge.decide({"cwd": str(checkout)}, env={}, home=home)
     assert (_app(home) / "nudge-state" / "wt-cold-1.json").is_file()
     assert not (home / ".agent-worktrees").exists()

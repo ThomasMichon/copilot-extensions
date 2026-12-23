@@ -64,15 +64,19 @@ _aw_fence_active() {
 _aw_follow_selector() {
   if [ ! -e "$_aw_suite/install-footprint" ] && [ ! -L "$_aw_suite/install-footprint" ]; then printf legacy; return 0; fi
   [ -f "$_aw_suite/install-footprint" ] && [ ! -L "$_aw_suite/install-footprint" ] || return 0
-  if printf 'new' | cmp -s - "$_aw_suite/install-footprint" 2>/dev/null \
-      || printf 'new\n' | cmp -s - "$_aw_suite/install-footprint" 2>/dev/null \
-      || printf 'new\r\n' | cmp -s - "$_aw_suite/install-footprint" 2>/dev/null; then
-    printf new
-  elif printf 'legacy' | cmp -s - "$_aw_suite/install-footprint" 2>/dev/null \
-      || printf 'legacy\n' | cmp -s - "$_aw_suite/install-footprint" 2>/dev/null \
-      || printf 'legacy\r\n' | cmp -s - "$_aw_suite/install-footprint" 2>/dev/null; then
-    printf legacy
-  fi
+  _aw_fline=""
+  _aw_fextra=""
+  {
+    IFS= read -r _aw_fline || [ -n "$_aw_fline" ] || return 0
+    if IFS= read -r _aw_fextra || [ -n "$_aw_fextra" ]; then
+      return 0
+    fi
+  } < "$_aw_suite/install-footprint" 2>/dev/null || return 0
+  _aw_cr=$(printf '\r')
+  case "$_aw_fline" in
+    new|"new$_aw_cr") printf new ;;
+    legacy|"legacy$_aw_cr") printf legacy ;;
+  esac
 }
 
 # selected.json is written by footprint_follow.write_selected (indent=2).

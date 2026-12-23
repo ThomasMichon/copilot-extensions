@@ -481,11 +481,14 @@ if [[ ( "$RESOLUTION_STATUS" == ready &&
     fi
     _aw_fp_sel="$HOME/.copilot-extensions/install-footprint"
     if [[ "${AGENT_RT_FOLLOW:-}" != 0 && -f "$_aw_fp_sel" && ! -L "$_aw_fp_sel" ]]; then
-        if printf 'new' | cmp -s - "$_aw_fp_sel" 2>/dev/null \
-            || printf 'new\n' | cmp -s - "$_aw_fp_sel" 2>/dev/null \
-            || printf 'new\r\n' | cmp -s - "$_aw_fp_sel" 2>/dev/null; then
-            RUNTIME_ROOT="$HOME/.copilot-extensions/apps/agent-worktrees"
-            _AW_NEW_FOOTPRINT=1
+        _aw_fp_line=""
+        _aw_fp_extra=""
+        if { { IFS= read -r -n 16 _aw_fp_line || [[ -n "$_aw_fp_line" ]]; } &&
+             ! IFS= read -r -n 1 _aw_fp_extra && [[ -z "$_aw_fp_extra" ]]; } < "$_aw_fp_sel" 2>/dev/null; then
+            if [[ "$_aw_fp_line" == "new" || "$_aw_fp_line" == $'new\r' ]]; then
+                RUNTIME_ROOT="$HOME/.copilot-extensions/apps/agent-worktrees"
+                _AW_NEW_FOOTPRINT=1
+            fi
         fi
     fi
 elif [[ ( "$RESOLUTION_STATUS" == ready &&

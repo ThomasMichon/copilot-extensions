@@ -31,11 +31,14 @@ if [[ -z "$_aw_uses_default_setup" ]]; then
     if [[ -z "$_aw_rt_root" ]]; then
         _aw_sel="$HOME/.copilot-extensions/install-footprint"
         _aw_rt_root="$HOME/.agent-worktrees" # footprint-path: allow legacy-default-root
-        if [[ -f "$_aw_sel" && ! -L "$_aw_sel" ]]; then
-            if printf 'new' | cmp -s - "$_aw_sel" 2>/dev/null \
-                || printf 'new\n' | cmp -s - "$_aw_sel" 2>/dev/null \
-                || printf 'new\r\n' | cmp -s - "$_aw_sel" 2>/dev/null; then
-                _aw_rt_root="$HOME/.copilot-extensions/apps/agent-worktrees"
+        if [[ "${AGENT_RT_FOLLOW:-}" != 0 && -f "$_aw_sel" && ! -L "$_aw_sel" ]]; then
+            _aw_fp_line=""
+            _aw_fp_extra=""
+            if { { IFS= read -r -n 16 _aw_fp_line || [[ -n "$_aw_fp_line" ]]; } &&
+                 ! IFS= read -r -n 1 _aw_fp_extra && [[ -z "$_aw_fp_extra" ]]; } < "$_aw_sel" 2>/dev/null; then
+                if [[ "$_aw_fp_line" == "new" || "$_aw_fp_line" == $'new\r' ]]; then
+                    _aw_rt_root="$HOME/.copilot-extensions/apps/agent-worktrees"
+                fi
             fi
         fi
     fi

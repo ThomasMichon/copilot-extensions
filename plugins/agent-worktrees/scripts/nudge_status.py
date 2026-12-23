@@ -119,6 +119,62 @@ def _is_new_footprint(home: Path, env: Mapping[str, str] | None = None) -> bool:
         return False
 
 
+_REPOS_CACHE_MAX_BYTES = 16384
+
+
+def _cached_repo_worktree_dirs(home: Path, repos_dir: Path) -> list[Path]:
+    """Return ``repos/<project>/worktrees`` dirs using an mtime-invalidated cache.
+
+    Avoids rescanning every repository directory on repeated post-tool fallback
+    invocations when ``.copilot-extensions/repos`` has not changed.
+    """
+    try:
+        repos_mtime_ns = repos_dir.stat().st_mtime_ns
+    except OSError:
+        return []
+    cache_path = (
+        home / ".copilot-extensions" / "apps" / "agent-worktrees"
+        / "nudge-state" / ".repos-worktrees-cache.json"
+    )
+    try:
+        with cache_path.open("rb") as stream:
+            raw = stream.read(_REPOS_CACHE_MAX_BYTES + 1)
+        if len(raw) <= _REPOS_CACHE_MAX_BYTES:
+            cached = json.loads(raw.decode("utf-8"))
+            if (
+                isinstance(cached, dict)
+                and cached.get("version") == 1
+                and cached.get("repos_mtime_ns") == repos_mtime_ns
+                and isinstance(cached.get("projects"), list)
+                and all(isinstance(p, str) and p and "/" not in p and "\\" not in p
+                        for p in cached["projects"])
+            ):
+                return [repos_dir / proj / "worktrees" for proj in cached["projects"]]
+    except (OSError, ValueError, TypeError):
+        pass
+    projects: list[str] = []
+    try:
+        for entry in repos_dir.iterdir():
+            if entry.is_dir() and (entry / "worktrees").is_dir():
+                projects.append(entry.name)
+    except OSError:
+        return []
+    projects.sort()
+    # Persist only when the follow lease admits writes (never while fenced).
+    if _follow(home, home / ".copilot-extensions" / "apps" / "agent-worktrees") is not None:
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache_path.with_suffix(f".{os.getpid()}.tmp")
+            tmp.write_text(
+                json.dumps({"version": 1, "repos_mtime_ns": repos_mtime_ns, "projects": projects}),
+                encoding="utf-8",
+            )
+            os.replace(tmp, cache_path)
+        except OSError:
+            pass
+    return [repos_dir / proj / "worktrees" for proj in projects]
+
+
 def _find_tracking_yaml(cwd: str, home: Path) -> tuple[str, Path] | None:
     """Resolve ``(worktree_id, tracking_yaml)`` for the worktree owning *cwd*.
 
@@ -131,28 +187,47 @@ def _find_tracking_yaml(cwd: str, home: Path) -> tuple[str, Path] | None:
         p = Path(cwd).resolve()
     except Exception:
         return None
-    wt_dirs: list[Path] = []
+    ancestors = (p, *p.parents)
     if _is_new_footprint(home):
         repos_dir = home / ".copilot-extensions" / "repos"
         if repos_dir.is_dir():
-            wt_dirs.extend(
-                d / "worktrees" for d in repos_dir.iterdir()
-                if d.is_dir() and (d / "worktrees").is_dir()
-            )
+            # O(1) fast path: standard `<project>.worktrees/<worktree_id>` layout
+            # needs a single stat with zero repository directory enumeration.
+            for cand in ancestors:
+                name = cand.name
+                parent_name = cand.parent.name
+                if name and parent_name.endswith(".worktrees"):
+                    project = parent_name[: -len(".worktrees")]
+                    if project:
+                        direct = repos_dir / project / "worktrees" / f"{name}.yaml"
+                        if direct.is_file():
+                            followed = _follow(home, direct, project=True)
+                            if followed is not None and followed.is_file():
+                                return (name, followed)
+            wt_dirs = _cached_repo_worktree_dirs(home, repos_dir)
+            for cand in ancestors:
+                name = cand.name
+                if not name:
+                    continue
+                for wdir in wt_dirs:
+                    yml = wdir / f"{name}.yaml"
+                    if yml.is_file():
+                        followed = _follow(home, yml, project=True)
+                        return (name, followed) if followed is not None and followed.is_file() else None
     # Only real project roots (a ``~/.<project>/worktrees/`` dir) are candidates
     # -- pre-filter so we never stat-probe unrelated home dotdirs (.cache, .ssh,
     # .config, ...) on every tool call.
-    wt_dirs.extend(
+    legacy_dirs = [
         d / "worktrees" for d in home.glob(".*")
         if (d / "worktrees").is_dir()
-    )
-    if not wt_dirs:
+    ]
+    if not legacy_dirs:
         return None
-    for cand in (p, *p.parents):
+    for cand in ancestors:
         name = cand.name
         if not name:
             continue
-        for wdir in wt_dirs:
+        for wdir in legacy_dirs:
             yml = wdir / f"{name}.yaml"
             if yml.is_file():
                 followed = _follow(home, yml, project=True)
