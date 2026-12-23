@@ -320,9 +320,11 @@ prepared Python for setup, or the same external interpreter as runtime
 removal for uninstall. Marketplace `status` and `stop` do not stage the
 payload or require a prepared interpreter. `uninstall --dry-run` also skips
 staging and uses the existing read-only removal and service checks, including
-on legacy directories that would not pass write admission. These marketplace
-commands still obey the configured installer deadline and return exit code
-`124` on timeout without waiting to write a diagnostic. On macOS,
+on legacy directories that would not pass write admission. After routing,
+these marketplace commands run setup and execution under the same installer
+deadline and return exit code `124` on timeout without waiting to write a
+diagnostic. A non-positive deadline disables the timer, not cancellation of
+installer-owned helper processes. On macOS,
 the standard non-inheriting `everyone deny delete` ACL is allowed on ancestors.
 The final Vault home, staging and rendezvous directories must be readable,
 writable and searchable by their owner. The installer leaves existing

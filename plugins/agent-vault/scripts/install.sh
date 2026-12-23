@@ -203,27 +203,21 @@ _vault_interrupt_stage_free_command() {
 }
 
 _vault_marketplace_command() {
-    if [[ "$stage_free_marketplace" != 1 ]]; then
-        "$@"
-        return
-    fi
     local deadline="${AGENT_VAULT_INSTALL_DEADLINE_SEC:-${COPILOT_PLUGIN_INSTALL_DEADLINE_SEC:-480}}"
     [[ "$deadline" =~ ^-?[0-9]+$ ]] || deadline=480
-    if [[ "$deadline" == -* || "$deadline" =~ ^0+$ ]]; then
-        "$@"
-        return
-    fi
     local owner=$$ child="" timer="" rc=0 launching=1 pending=0
     trap '_vault_interrupt_stage_free_command 129' HUP
     trap '_vault_interrupt_stage_free_command 130' INT
     trap '_vault_interrupt_stage_free_command 143' TERM
-    trap '_vault_interrupt_stage_free_command 124' USR1
-    # Keep both jobs in installer-owned groups and record both before honoring an interrupt.
+    # Record every installer-owned job before honoring an interrupt.
     set -m
     "$@" &
     child=$!
-    (sleep "$deadline" && kill -USR1 "$owner") &
-    timer=$!
+    if [[ "$deadline" != -* && ! "$deadline" =~ ^0+$ ]]; then
+        trap '_vault_interrupt_stage_free_command 124' USR1
+        (sleep "$deadline" && kill -USR1 "$owner") &
+        timer=$!
+    fi
     set +m
     launching=0
     [[ "$pending" == 0 ]] || _vault_interrupt_stage_free_command "$pending"
@@ -429,44 +423,46 @@ fi
 # is the authoritative TOTAL bound, this just shortens single-request stalls.
 if [[ -z "${UV_HTTP_TIMEOUT:-}" ]]; then export UV_HTTP_TIMEOUT=60; fi
 
-PKG_SRC_DIR="$PLUGIN_DIR/src/agent_vault"
+_vault_initialize_paths() {
+    local legacy_cmp install_cmp
+    PKG_SRC_DIR="$PLUGIN_DIR/src/agent_vault"
 
-INSTALL_DIR="${INSTALL_DIR:-$HOME/.agent-vault}"
-if [[ "$INSTALL_DIR" != /* ]]; then
-    INSTALL_DIR="$PWD/$INSTALL_DIR"
-fi
-LEGACY_INSTALL_DIR="$HOME/.agent-vault"
-legacy_cmp="$(printf '%s' "$LEGACY_INSTALL_DIR" | tr '\\' '/' | tr '[:upper:]' '[:lower:]')"
-install_cmp="$(printf '%s' "$INSTALL_DIR" | tr '\\' '/' | tr '[:upper:]' '[:lower:]')"
-if [[ "$install_cmp" == "$legacy_cmp" ]]; then
-    SERVICE_SUFFIX=""
-    SYSTEMD_UNIT="agent-vault.service"
-else
-    if command -v sha256sum >/dev/null 2>&1; then
-        SERVICE_SUFFIX="$(printf '%s' "$install_cmp" | sha256sum | awk '{print substr($1,1,12)}')"
-    elif command -v shasum >/dev/null 2>&1; then
-        SERVICE_SUFFIX="$(printf '%s' "$install_cmp" | shasum -a 256 | awk '{print substr($1,1,12)}')"
-    else
-        SERVICE_SUFFIX="$(printf '%s' "$install_cmp" | cksum | awk '{print $1}')"
+    INSTALL_DIR="${INSTALL_DIR:-$HOME/.agent-vault}"
+    if [[ "$INSTALL_DIR" != /* ]]; then
+        INSTALL_DIR="$PWD/$INSTALL_DIR"
     fi
-    SYSTEMD_UNIT="agent-vault-${SERVICE_SUFFIX}.service"
-fi
-INSTALLATION_ID="${AGENT_VAULT_INSTALLATION_ID:-}"
-RUN_DIR="$INSTALL_DIR/run"
-SOCKET_PATH="$RUN_DIR/agent-vault.sock"
-PIPE_PATH="\\\\.\\pipe\\agent-vault${SERVICE_SUFFIX:+-$SERVICE_SUFFIX}"
-PID_FILE="$RUN_DIR/agent-vault-service.pid"
-LOG_FILE="$INSTALL_DIR/logs/agent-vault-service.log"
-PORT_ENV_LINE=""
-if [[ -n "$INSTALLATION_ID" ]]; then
-    PORT_ENV_LINE="Environment=AGENT_VAULT_PORT=0"
-fi
-VENV_DIR="$INSTALL_DIR/.venv"
-LOCAL_BIN="$HOME/.local/bin"
-VENV_PYTHON="$VENV_DIR/bin/python"
-STUB="$LOCAL_BIN/agent-vault"
-ASKPASS="$LOCAL_BIN/vault-askpass"
-UNIT_DIR="$HOME/.config/systemd/user"
+    LEGACY_INSTALL_DIR="$HOME/.agent-vault"
+    legacy_cmp="$(printf '%s' "$LEGACY_INSTALL_DIR" | tr '\\' '/' | tr '[:upper:]' '[:lower:]')"
+    install_cmp="$(printf '%s' "$INSTALL_DIR" | tr '\\' '/' | tr '[:upper:]' '[:lower:]')"
+    if [[ "$install_cmp" == "$legacy_cmp" ]]; then
+        SERVICE_SUFFIX=""
+        SYSTEMD_UNIT="agent-vault.service"
+    else
+        if command -v sha256sum >/dev/null 2>&1; then
+            SERVICE_SUFFIX="$(printf '%s' "$install_cmp" | sha256sum | awk '{print substr($1,1,12)}')"
+        elif command -v shasum >/dev/null 2>&1; then
+            SERVICE_SUFFIX="$(printf '%s' "$install_cmp" | shasum -a 256 | awk '{print substr($1,1,12)}')"
+        else
+            SERVICE_SUFFIX="$(printf '%s' "$install_cmp" | cksum | awk '{print $1}')"
+        fi
+        SYSTEMD_UNIT="agent-vault-${SERVICE_SUFFIX}.service"
+    fi
+    INSTALLATION_ID="${AGENT_VAULT_INSTALLATION_ID:-}"
+    RUN_DIR="$INSTALL_DIR/run"
+    SOCKET_PATH="$RUN_DIR/agent-vault.sock"
+    PIPE_PATH="\\\\.\\pipe\\agent-vault${SERVICE_SUFFIX:+-$SERVICE_SUFFIX}"
+    PID_FILE="$RUN_DIR/agent-vault-service.pid"
+    LOG_FILE="$INSTALL_DIR/logs/agent-vault-service.log"
+    PORT_ENV_LINE=""
+    if [[ -n "$INSTALLATION_ID" ]]; then
+        PORT_ENV_LINE="Environment=AGENT_VAULT_PORT=0"
+    fi
+    VENV_DIR="$INSTALL_DIR/.venv"
+    LOCAL_BIN="$HOME/.local/bin"
+    VENV_PYTHON="$VENV_DIR/bin/python"
+    STUB="$LOCAL_BIN/agent-vault"
+    ASKPASS="$LOCAL_BIN/vault-askpass"
+    UNIT_DIR="$HOME/.config/systemd/user"
 
 # === install-contract:v3 versioned-venv (agent-vault: .venv-as-symlink) ===
 # Immutable per-version runtime (#581): build the venv into versions/<version>
@@ -477,26 +473,27 @@ UNIT_DIR="$HOME/.config/systemd/user"
 # ALWAYS versioned -- the env opt-out (COPILOT_EXT_NO_VERSIONED /
 # AGENT_VAULT_VERSIONED) and the legacy in-place fork are retired;
 # scripts/versioned_runtime.py owns the swap + migration + gc.
-LINK_DIR="$VENV_DIR"
-LINK_PYTHON="$VENV_PYTHON"
-VERSIONED_RUNTIME=1
-SRC_VERSION=""
-if [[ -f "$PLUGIN_DIR/pyproject.toml" ]]; then
-    SRC_VERSION="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' "$PLUGIN_DIR/pyproject.toml" | head -n1)"
-fi
-if [[ -z "$SRC_VERSION" ]]; then
-    echo "[FAIL] Cannot determine plugin version from pyproject.toml (required for the versioned runtime)." >&2
-    exit 1
-fi
-VENV_DIR="$INSTALL_DIR/versions/$SRC_VERSION"
-VENV_PYTHON="$VENV_DIR/bin/python"
+    LINK_DIR="$VENV_DIR"
+    LINK_PYTHON="$VENV_PYTHON"
+    VERSIONED_RUNTIME=1
+    SRC_VERSION=""
+    if [[ -f "$PLUGIN_DIR/pyproject.toml" ]]; then
+        SRC_VERSION="$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' "$PLUGIN_DIR/pyproject.toml" | head -n1)"
+    fi
+    if [[ -z "$SRC_VERSION" ]]; then
+        echo "[FAIL] Cannot determine plugin version from pyproject.toml (required for the versioned runtime)." >&2
+        exit 1
+    fi
+    VENV_DIR="$INSTALL_DIR/versions/$SRC_VERSION"
+    VENV_PYTHON="$VENV_DIR/bin/python"
 # Marker-only: retire the `.venv` symlink (uniform-runtime-resolution, #765).
 # LINK_PYTHON now points at the versioned slot directly (the link is no longer
 # created) -- this is what the systemd ExecStart + version checks use. LINK_DIR is
 # kept ONLY to derive `--link-name` so activate/gc can still find and REMOVE any
 # pre-existing `.venv` link.
-LINK_PYTHON="$VENV_PYTHON"
+    LINK_PYTHON="$VENV_PYTHON"
 # === end install-contract:v3 versioned-venv ===
+}
 
 # === install-contract:v3 versioned-venv helpers (agent-vault) ===
 _versioned_activate() {
@@ -1588,7 +1585,32 @@ _enter_install_lock() {
 }
 # === end install-transaction lock ===
 
+_vault_dispatch() {
+    case "$ACTION" in
+        install)   do_install || exit 1 ;;
+        stamp)     do_stamp || exit 1 ;;
+        provision) do_install || exit 1 ;;
+        update)    do_update || exit 1 ;;
+        start)     do_start ;;
+        stop)      do_stop ;;
+        status)    do_status ;;
+        uninstall) do_uninstall ;;
+        *) _fail "Unknown action: $ACTION (use: install|stamp|provision|update|status|start|stop|uninstall)"; exit 2 ;;
+    esac
+}
+
+_vault_run_stage_free_action() {
+    _vault_initialize_paths
+    _vault_dispatch
+}
+
 . "$SCRIPT_DIR/source-runtime.sh"
+if [[ "$stage_free_marketplace" == 1 ]]; then
+    _vault_marketplace_command _vault_run_stage_free_action
+    exit 0
+fi
+
+_vault_initialize_paths
 PACKAGE_VERSION="$SRC_VERSION"
 SOURCE_RUNTIME_IDENTITY=""
 RUNTIME_PROFILE=""
@@ -1649,15 +1671,5 @@ case "$ACTION:${DRY_RUN:-0}" in
         reconcile_installer_instances "$SCRIPT_DIR" "" "$INSTALL_DIR"
         ;;
 esac
-case "$ACTION" in
-    install)   do_install || exit 1 ;;
-    stamp)     do_stamp || exit 1 ;;
-    provision) do_install || exit 1 ;;
-    update)    do_update || exit 1 ;;
-    start)     do_start ;;
-    stop)      _vault_marketplace_command do_stop ;;
-    status)    _vault_marketplace_command do_status ;;
-    uninstall) _vault_marketplace_command do_uninstall ;;
-    *) _fail "Unknown action: $ACTION (use: install|stamp|provision|update|status|start|stop|uninstall)"; exit 2 ;;
-esac
+_vault_dispatch
 exit 0

@@ -335,7 +335,9 @@ def _assert_exited(pid: int) -> None:
         time.sleep(0.05)
 
 
-@pytest.mark.parametrize("scenario", ["timeout", "hangup", "launch-child", "launch-timer"])
+@pytest.mark.parametrize("scenario", [
+    "timeout", "setup-timeout", "hangup", "hangup-no-timer", "launch-child", "launch-timer",
+])
 def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     stamp_home: Path, packaged_installer: Path, scenario: str,
 ) -> None:
@@ -350,7 +352,11 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         "lifetime = int(os.environ['FIXTURE_LIFETIME_READER'])\n"
         "raise SystemExit(1 if select.select([lifetime], [], [], float(duration))[0] else 0)\n"
     )
-    for name in ("systemctl", "sleep"):
+    command = "tr" if scenario == "setup-timeout" else "systemctl"
+    timed_out = scenario.endswith("timeout")
+    without_timer = scenario == "hangup-no-timer"
+    tool_names = ("systemctl", "sleep", "tr") if command == "tr" else ("systemctl", "sleep")
+    for name in tool_names:
         tool = tools / name
         duration = '"$@"' if name == "sleep" else "30"
         tool.write_text(
@@ -362,7 +368,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         "PATH": os.pathsep.join((str(tools), os.environ.get("PATH", os.defpath))),
         "HOME": str(stamp_home),
         "XDG_CONFIG_HOME": str(stamp_home / ".config"),
-        "AGENT_VAULT_INSTALL_DEADLINE_SEC": "2" if scenario == "timeout" else "30",
+        "AGENT_VAULT_INSTALL_DEADLINE_SEC": "0" if without_timer else ("2" if timed_out else "30"),
     }
     during_launch = scenario.startswith("launch-")
     if during_launch:
@@ -397,18 +403,26 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                 if during_launch:
                     assert process.wait(timeout=6) == 129
                 until = time.monotonic() + 5
-                names = ("child", "timer") if during_launch else ("systemctl", "sleep")
+                names: tuple[str, ...]
+                if during_launch:
+                    names = ("child", "timer")
+                else:
+                    names = (command,) if without_timer else (command, "sleep")
                 for name in names:
                     pid_file = stamp_home / f"{name}.pid"
                     while not pid_file.exists() or not (value := pid_file.read_text(encoding="utf-8").strip()):
                         assert time.monotonic() < until, f"fixture did not start {name}"
                         time.sleep(0.05)
                     pids.append(int(value))
-                if scenario == "hangup":
+                if scenario.startswith("hangup"):
                     process.send_signal(signal.SIGHUP)
-                assert process.wait(timeout=6) == (124 if scenario == "timeout" else 129)
+                assert process.wait(timeout=6) == (124 if timed_out else 129)
                 for pid in pids:
                     _assert_exited(pid)
+                if without_timer:
+                    assert not (stamp_home / "sleep.pid").exists()
+                if scenario == "setup-timeout":
+                    assert not (stamp_home / "systemctl.pid").exists()
             finally:
                 # EOF lets both stand-ins leave even if installer cleanup failed.
                 os.close(lifetime_writer)
