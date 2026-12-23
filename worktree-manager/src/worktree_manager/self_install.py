@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import importlib.util
+import logging
 import os
 import re
 import shutil
@@ -35,6 +36,7 @@ from types import ModuleType
 from typing import Any, cast
 
 import worktree_manager
+from agent_procutil._daemon_instance_owner import _current_sids, _path_owner_sid, open_private
 
 from .runtime_identity import (
     running_payload_dir as running_payload_dir,
@@ -57,6 +59,7 @@ STAGING_DIR = "staging"
 CONTROL_PLANE_PROVIDERS_SUBDIR = "control-plane-providers.d"
 CONTROL_PLANE_PROVIDERS_DIR_ENV = "AGENT_WORKTREES_CONTROL_PLANE_PROVIDERS_DIR"
 _VERSION_RE = re.compile(r'__version__\s*=\s*"([^"]+)"')
+_LOG = logging.getLogger(__name__)
 
 
 def manager_repo(root: Path | None = None) -> str:
@@ -237,22 +240,26 @@ def _expected_control_plane_provider_manifest(
     template = json.loads(
         _provider_manifest_template_path(payload_dir).read_text(encoding="utf-8")
     )
-    template["command"] = [str((local_bin() / _primary_binstub_name()).resolve())]
-    template["resident_picker"] = {
-        "version": 1, "command": [*template["command"], "--resident-picker"],
-        "session": {"version": 1, "root": str((root or default_root()).resolve())},
+    binstub = str((local_bin() / _primary_binstub_name()).absolute())
+    installation = str((root or default_root()).absolute())
+    return {
+        "schema_version": template["schema_version"],
+        "provider": "worktree-manager",
+        "description": template.get("description", "copilot-extensions Worktree Manager"),
+        "minimum_version": template["minimum_version"],
+        "command": [binstub],
+        "resident_picker": {
+            "version": 1, "command": [binstub, "--resident-picker"],
+            "session": {"version": 1, "root": installation},
+        },
+        "provider_root": installation,
     }
-    template["provider_root"] = str((root or default_root()).resolve())
-    return cast(dict[str, object], template)
 
 
 def _control_plane_provider_manifest_path(
     payload_dir: Path | None = None, *, root: Path | None = None
 ) -> Path:
-    provider = str(
-        _expected_control_plane_provider_manifest(payload_dir, root=root).get("provider") or ""
-    ).strip()
-    return control_plane_providers_dir() / f"{provider}.json"
+    return control_plane_providers_dir() / "worktree-manager.json"
 
 
 def _control_plane_provider_manifest_is_stale(
@@ -260,16 +267,25 @@ def _control_plane_provider_manifest_is_stale(
 ) -> bool:
     path = _control_plane_provider_manifest_path(payload_dir, root=root)
     try:
+        if path.is_symlink() or not path.is_file():
+            return True
+        if sys.platform == "win32":
+            if _path_owner_sid(path) != _current_sids(os.getpid())[0]:
+                return True
+        elif path.stat().st_uid != os.getuid():
+            return True
         current = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        return bool(current != _expected_control_plane_provider_manifest(payload_dir, root=root))
+    except (OSError, ValueError, KeyError, TypeError):
         return True
-    return bool(current != _expected_control_plane_provider_manifest(payload_dir, root=root))
 
 
 def _write_control_plane_provider_manifest(
     payload_dir: Path | None = None, *, root: Path | None = None
 ) -> Path:
     path = _control_plane_provider_manifest_path(payload_dir, root=root)
+    if not _control_plane_provider_manifest_is_stale(payload_dir, root=root):
+        return path
     path.parent.mkdir(parents=True, exist_ok=True)
     # A unique per-writer temp name -- a concurrent repair (two
     # worktree-manager instances independently detecting and fixing the
@@ -277,17 +293,28 @@ def _write_control_plane_provider_manifest(
     # the loser's os.replace() would raise FileNotFoundError after the
     # winner already moved it.
     tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
-    tmp.write_text(
-        json.dumps(
-            _expected_control_plane_provider_manifest(payload_dir, root=root),
-            indent=2,
-            sort_keys=True,
-        )
-        + "\n",
-        encoding="utf-8",
+    body = json.dumps(
+        _expected_control_plane_provider_manifest(payload_dir, root=root),
+        indent=2, sort_keys=True,
     )
-    _replace_with_retry(tmp, path)
+    if os.name == "nt":
+        stream = os.fdopen(open_private(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY), "w", encoding="utf-8")
+    else:
+        stream = tmp.open("x", encoding="utf-8")
+    try:
+        with stream:
+            stream.write(body + "\n")
+        _replace_with_retry(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
     return path
+
+
+def _reconcile_control_plane_provider_manifest(payload: Path, root: Path) -> None:
+    try:
+        _write_control_plane_provider_manifest(payload, root=root)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        _LOG.warning("Manager activated; could not refresh the provider registration: %s", error)
 
 
 def _replace_with_retry(src: Path, dst: Path, *, attempts: int = 10, delay_s: float = 0.01) -> None:
@@ -849,11 +876,10 @@ def _complete_slot(
     def publish_frontdoors() -> None:
         nonlocal stubs, started, leased, interrupted
         publication = installer.runtime._runtime_component("versioned_runtime_publication")
-        targets = [*(
+        targets = list(
             _expected_frontdoor_contents(application_slot)
             if application_slot is not None else (local_bin() / name for name in _binstub_files())
-        ),
-                   _control_plane_provider_manifest_path(payload, root=root)]
+        )
         if not leased:
             publication_custody.enter_context(publication.target_leases(root, targets))
             leased = True
@@ -877,10 +903,6 @@ def _complete_slot(
             _deploy_binstubs(application_slot=application_slot, _published=published)
             if application_slot is not None else _deploy_binstubs()
         )
-        provider = _write_control_plane_provider_manifest(payload, root=root)
-        if application_slot is not None:
-            published[provider] = publication.state_path(provider)
-
     installer = _runtime_installer()
     if before_publish is not None:
         before_publish()
@@ -899,6 +921,7 @@ def _complete_slot(
             publication = installer.runtime._runtime_component("versioned_runtime_publication")
             recover_frontdoors(publication, root, baseline, contents, published, _replace_with_retry)
         raise
+    _reconcile_control_plane_provider_manifest(payload, root)
     return SelfInstallResult(
         version=version, action="already-current"
         if was_current and reused and previous == slot.name else "installed",

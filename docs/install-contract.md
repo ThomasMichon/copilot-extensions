@@ -80,6 +80,15 @@ records the read-only default, new app-root selection and failure boundaries.
 This initial consumer is not complete promotion/Manager-reference adoption;
 the receiving effort retains those pending gates.
 
+The built-in Manager provider registration is a regenerable, versionless
+discovery card. It names the stable binstub and a constant compatibility
+floor, not a selected slot or a content proof. The installer reconciles
+the card after activation and warns if it cannot refresh it. The card
+is not leased, proved, or restored with the frontdoor transaction.
+Worktrees derives the Manager installation root from its own selected
+layout (or an explicit root override) and reads the current slot marker;
+registration with an explicit version-slot path is refused.
+
 **Preparing the Manager footprint.**
 
 The repository tooling entry `tools/application_footprint.py` prepares the

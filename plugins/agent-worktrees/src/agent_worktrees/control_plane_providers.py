@@ -14,8 +14,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import threading
-from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,6 +24,8 @@ _CONTROL_PLANE_PROVIDERS_SUBDIR = "control-plane-providers.d"
 _CONTROL_PLANE_PROVIDERS_DIR_ENV = "AGENT_WORKTREES_CONTROL_PLANE_PROVIDERS_DIR"
 
 _CONTROL_PLANE_PROVIDER_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_MANAGER = "worktree-manager"
+_MANAGER_VERSION_FLOOR = "0.1.0-dev21"
 
 
 @dataclass(frozen=True)
@@ -73,6 +73,38 @@ def _machine_control_plane_providers_dir() -> Path:
         return Path(configured).expanduser()
     home = Path(os.environ.get("USERPROFILE") or Path.home())
     return home / ".agent-worktrees" / _CONTROL_PLANE_PROVIDERS_SUBDIR  # marketplace-isolation: allow standalone-manager-registration
+
+
+def _manager_application_root() -> Path | None:
+    from . import app_footprint
+
+    try:
+        app = app_footprint.current()
+    except ValueError:
+        return None
+    return app.suite / "apps" / _MANAGER if app is not None else None
+
+
+def _registered_manager_root() -> Path:
+    """Resolve the installation independently of the discovery card."""
+    from agent_procutil.footprint import peer_root
+
+    configured = os.environ.get("WORKTREE_MANAGER_ROOT", "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return _manager_application_root() or peer_root(_MANAGER, respect_env=False)
+
+
+def _version_slot_path(value: str) -> bool:
+    if "versions" in value.replace("\\", "/").casefold().split("/"):
+        return True
+    path = Path(value)
+    if not path.is_absolute() or path.drive.startswith("\\\\"):
+        return False
+    try:
+        return "versions" in (part.casefold() for part in path.resolve().parts)
+    except (OSError, RuntimeError):
+        return True
 
 
 class _LeakedTestTmpPathManifestError(ValueError):
@@ -194,6 +226,17 @@ def _parse_control_plane_provider_manifest(
             f"likely overwrote {source_path} instead of using an isolated "
             "sandbox; delete it and re-run the real install/update to repair."
         )
+    if provider == _MANAGER:
+        if len(command) != 1 or (
+            resident_command and resident_command != (*command, "--resident-picker")
+        ):
+            raise ValueError("Manager registration must use a versionless command")
+        if any(_version_slot_path(path) for path in (command[0], provider_root, session_root)):
+            raise ValueError("Manager registration must not point into a version slot")
+        floor = _parse_comparable_version(_MANAGER_VERSION_FLOOR)
+        if floor is not None and minimum_version < floor:
+            minimum_version = floor
+            minimum_version_text = _MANAGER_VERSION_FLOOR
     return _ControlPlaneProviderManifest(
         provider=provider,
         command=tuple(command),
@@ -223,12 +266,18 @@ def _discover_control_plane_provider_manifests(
         entries = sorted(root.glob("*.json"))
     except OSError:
         return manifests
+    manager_app = _manager_application_root()
     for path in entries:
         try:
             manifest = _parse_control_plane_provider_manifest(
                 json.loads(path.read_text(encoding="utf-8")),
                 source_path=str(path),
             )
+            if manager_app is not None and manifest.provider == _MANAGER:
+                home = Path(os.environ.get("USERPROFILE") or Path.home())
+                bin_name = f"{_MANAGER}.cmd" if os.name == "nt" else _MANAGER
+                if manifest.command != (str(home / ".local" / "bin" / bin_name),):
+                    raise ValueError("Manager card must name the installed versionless binstub")
         except _LeakedTestTmpPathManifestError as exc:
             output.warn(f"Ignoring a corrupt control-plane provider manifest at {path}: {exc}")
             continue
@@ -236,55 +285,3 @@ def _discover_control_plane_provider_manifests(
             continue
         manifests.setdefault(manifest.provider, manifest)
     return manifests
-
-
-_PROVIDER_ROOT_CACHE_LOCK = threading.Lock()
-_PROVIDER_ROOT_CACHE: tuple[
-    tuple[str, str, str, str],
-    tuple[int, int, int, int] | None,
-    tuple[str, tuple[int, int, int, int] | None] | None,
-    Path,
-] | None = None
-
-
-def _path_stat_sig(path: Path) -> tuple[int, int, int, int] | None:
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    return (st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino)
-
-
-def _cached_app_provider_root(
-    provider: str,
-    fallback: Path,
-    *,
-    selected_env: str,
-    select: Callable[[Path], tuple[_ControlPlaneProviderManifest | None, str]],
-    providers_dir: Path,
-    cacheable: bool,
-) -> Path:
-    """Resolve ``provider``'s manifest root with stat-validated reuse across repeated sweeps."""
-    global _PROVIDER_ROOT_CACHE
-    key = (provider, str(providers_dir), selected_env, str(fallback))
-    dir_sig = _path_stat_sig(providers_dir)
-    if cacheable:
-        with _PROVIDER_ROOT_CACHE_LOCK:
-            cached = _PROVIDER_ROOT_CACHE
-        if cached is not None and cached[0] == key and cached[1] == dir_sig:
-            file_entry = cached[2]
-            if file_entry is None or _path_stat_sig(Path(file_entry[0])) == file_entry[1]:
-                return cached[3]
-    manifest, _ = select(providers_dir)
-    resolved = fallback
-    file_entry = None
-    if manifest is not None and manifest.provider == provider and manifest.provider_root:
-        candidate = Path(manifest.provider_root)
-        if candidate.is_absolute() and candidate != Path(candidate.anchor):
-            resolved = candidate
-            if manifest.source_path:
-                file_entry = (manifest.source_path, _path_stat_sig(Path(manifest.source_path)))
-    if cacheable:
-        with _PROVIDER_ROOT_CACHE_LOCK:
-            _PROVIDER_ROOT_CACHE = (key, dir_sig, file_entry, resolved)
-    return resolved

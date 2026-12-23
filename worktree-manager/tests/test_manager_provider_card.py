@@ -1,0 +1,99 @@
+"""Manager publishes its versionless registration outside activation custody."""
+
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from worktree_manager import self_install as install
+
+
+@pytest.fixture
+def application(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, Path]:
+    repo = Path(__file__).resolve().parents[2]
+    root = tmp_path / "manager"
+    slot = root / "versions" / "2.0.0"
+    (slot / "references").mkdir(parents=True)
+    (slot / "application.json").write_text("{}", encoding="utf-8")
+    shutil.copyfile(
+        repo / "libs" / "installer-engine" / "runtime_application_binstubs.py",
+        slot / "runtime_application_binstubs.py",
+    )
+    shutil.copyfile(
+        repo / "worktree-manager" / "references" / "control-plane-provider.json",
+        slot / "references" / "control-plane-provider.json",
+    )
+    bin_dir = tmp_path / "bin"
+    registry = tmp_path / "providers"
+    registry.mkdir()
+    monkeypatch.setattr(install, "local_bin", lambda: bin_dir)
+    monkeypatch.setattr(install, "control_plane_providers_dir", lambda: registry)
+    return slot, bin_dir, registry / "worktree-manager.json"
+
+
+@pytest.mark.parametrize("fail_write", (False, True))
+def test_registration_is_reconciled_only_after_marker_publication(
+    application: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture, fail_write: bool,
+) -> None:
+    slot, bin_dir, card = application
+    root = slot.parent.parent
+    old_card = b'{"obsolete":"unverified discovery metadata"}'
+    card.write_bytes(old_card)
+    installer = install._runtime_installer()
+    publication = installer.runtime._runtime_component("versioned_runtime_publication")
+    state_path = publication.state_path
+    target_leases = publication.target_leases
+    replace = install._replace_with_retry
+
+    def prove_frontdoor(path: Path, **options: Any) -> Any:
+        assert path != card
+        return state_path(path, **options)
+
+    def lease_frontdoors(base: Path, targets: list[Path]) -> Any:
+        assert card not in targets
+        return target_leases(base, targets)
+
+    def activate(base: Path, version: str, **options: Any) -> None:
+        options["before_publish"]()
+        assert card.read_bytes() == old_card
+        install._write_marker(base, version)
+
+    def publish(source: Path, target: Path) -> None:
+        if target == card:
+            assert install.current_version(root) == slot.name
+            if fail_write:
+                raise PermissionError("fixture cannot update provider registration")
+        replace(source, target)
+
+    monkeypatch.setattr(publication, "state_path", prove_frontdoor)
+    monkeypatch.setattr(publication, "target_leases", lease_frontdoors)
+    monkeypatch.setattr(installer, "activate", activate)
+    monkeypatch.setattr(install, "_replace_with_retry", publish)
+    result = install._complete_slot(slot, slot, "2.0.0", root, previous=None, was_current=False, reused=False)
+    assert result.action == "installed"
+    if fail_write:
+        assert "could not refresh the provider registration" in caplog.text
+        assert card.read_bytes() == old_card
+        return
+
+    expected_bin = str(bin_dir / install._primary_binstub_name())
+    assert json.loads(card.read_text(encoding="utf-8")) == {
+        "schema_version": 1,
+        "provider": "worktree-manager",
+        "description": "copilot-extensions Worktree Manager",
+        "minimum_version": "0.1.0-dev21",
+        "command": [expected_bin],
+        "provider_root": str(root),
+        "resident_picker": {
+            "version": 1, "command": [expected_bin, "--resident-picker"],
+            "session": {"version": 1, "root": str(root)},
+        },
+    }
+    initial_id = card.stat().st_ino
+    install._write_control_plane_provider_manifest(slot, root=root)
+    assert card.stat().st_ino == initial_id

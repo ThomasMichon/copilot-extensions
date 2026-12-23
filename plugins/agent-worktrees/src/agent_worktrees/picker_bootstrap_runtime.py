@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from . import config as cfg, git_ops, tracking
 from . import control_plane_providers as providers
@@ -47,7 +48,7 @@ def _invocation(cwd: Path, project: str, anchor: Path) -> tuple[bool, str | None
     return True, None
 
 
-def build(payload: dict) -> dict:
+def build(payload: dict[str, Any]) -> dict[str, Any]:
     if (
         not isinstance(payload, dict) or set(payload) - _FIELDS
         or type(payload.get("contract_version")) is not int
@@ -98,5 +99,7 @@ def build(payload: dict) -> dict:
     result = {"bootstrap": bootstrap, "manager_command": list(manifest.resident_picker_command)}
     session_root = getattr(manifest, "resident_picker_session_root", "")
     if session_root:
+        if manifest.provider == "worktree-manager":
+            session_root = str(providers._registered_manager_root().absolute())
         result["manager_session"] = {"version": 1, "root": session_root}
     return result

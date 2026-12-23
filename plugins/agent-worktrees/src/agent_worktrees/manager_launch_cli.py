@@ -314,37 +314,7 @@ def _usable_worktree_manager() -> tuple[str, ...] | None:
 
 
 def _worktree_manager_root() -> Path:
-    configured = os.environ.get(_WORKTREE_MANAGER_ROOT_ENV, "").strip()
-    if configured:
-        return Path(configured).expanduser()
-    from . import app_footprint
-
-    try:
-        app = app_footprint.current()
-    except ValueError:
-        app = None
-    if app is not None:
-        providers_dir_fn = _core_helper(
-            "_control_plane_providers_dir", _control_plane_providers_dir,
-        )
-        discover = _core_helper(
-            "_discover_control_plane_provider_manifests",
-            _discover_control_plane_provider_manifests,
-        )
-        return _cpp._cached_app_provider_root(
-            _WORKTREE_MANAGER_BIN,
-            app.suite / "apps" / _WORKTREE_MANAGER_BIN,
-            selected_env=os.environ.get(_CONTROL_PLANE_PROVIDER_ENV, "").strip(),
-            select=lambda directory: _control_plane_provider_selection(directory=directory),
-            providers_dir=providers_dir_fn(),
-            cacheable=(
-                providers_dir_fn is _control_plane_providers_dir
-                and discover is _discover_control_plane_provider_manifests
-            ),
-        )
-    from agent_procutil.footprint import peer_root
-
-    return peer_root("worktree-manager", respect_env=False)
+    return _cpp._registered_manager_root()
 
 
 def _current_version_slot(root: Path) -> Path | None:
@@ -352,13 +322,11 @@ def _current_version_slot(root: Path) -> Path | None:
         version = (root / "current-version").read_text(encoding="utf-8").strip()
     except OSError:
         return None
-    if not version:
+    if not version or version in (".", "..") or any(char in version for char in ("/", "\\", "\0")):
         return None
     versions_dir = (root / "versions").resolve()
     slot = (versions_dir / version).resolve()
-    try:
-        slot.relative_to(versions_dir)
-    except ValueError:
+    if slot.parent != versions_dir:
         return None
     return slot
 
