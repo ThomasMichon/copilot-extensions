@@ -988,3 +988,19 @@ def test_manager_update_handoff_carries_only_explicit_scoped_capability(monkeypa
     with pytest.raises(SystemExit):
         manager_launch_cli._exec_worktree_manager(["fixture-manager"], None, subcommand=["picker"])
     assert "UPDATE_DRIVER_WITNESS" not in seen["env"]
+
+
+@pytest.mark.parametrize("overrides,expected_timeout", [
+    ({}, 12000.0),
+    ({"force": True}, 12000.0),
+    ({"no_manager": True}, 7200.0),
+    ({"target": "agent-bridge"}, 7200.0),
+    ({"phase": "preflight"}, 7200.0),
+])
+def test_engine_update_request_scales_runner_timeout_for_full_suite_only(
+    queued, overrides, expected_timeout,
+):
+    seen, _request = queued
+    assert boundary.cmd_update_request(_args(**overrides)) == 4
+    assert seen["runner"].timeout == expected_timeout
+
