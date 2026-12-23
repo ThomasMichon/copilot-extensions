@@ -400,7 +400,7 @@ def test_posix_generation_probe_uses_the_selected_isolated_runtime(
     )
     script = tmp_path / "probe.sh"
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(mode=0o700)
     payload = home / ".copilot/installed-plugins/example/agent-vault"
     if staged:
         scripts = payload / "scripts"
