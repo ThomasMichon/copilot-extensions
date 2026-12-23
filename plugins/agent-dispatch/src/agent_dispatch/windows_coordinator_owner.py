@@ -126,7 +126,7 @@ def require_same_owner(pid: int | None, birth: str | None, *, successor: bool = 
 
 def require_routed_owner(routing_root: Path) -> dict[str, Any] | None:
     if not is_windows():
-        return
+        return None
     from zdd import routing
 
     table = routing.read_table(routing_root, strict=True) or {}

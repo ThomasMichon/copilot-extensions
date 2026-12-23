@@ -121,24 +121,11 @@ def test_source_start_requires_completed_selected_physical_generation(tmp_path, 
         source_start.require_selected_source()
 
 
-@pytest.fixture
-def source_callback_policy(monkeypatch, tmp_path):
-    from agent_dispatch import config, installation_policy, source_start
-
-    monkeypatch.setattr(installation_policy, "windows_policy", lambda *a, **k: {
-        "start_coordinator": True, "start_supervisor": True,
-        "primary_start_supervisor": True, "windows_scheduled_task": "unmanaged",
-    })
-    monkeypatch.setattr(config, "routing_dir", lambda: tmp_path)
-    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
-
-
-def test_source_start_callback_never_deploys_or_succeeds_after_failed_coordinator(
-    monkeypatch, tmp_path, source_callback_policy,
-):
+def test_source_start_callback_never_deploys_or_succeeds_after_failed_coordinator(monkeypatch):
     from agent_dispatch import coordinator_cli, source_start
 
     calls = []
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: Path("app"))
     monkeypatch.setattr(source_start, "supervisor_plan", lambda root: None)
     monkeypatch.setattr(source_start, "prepare_scheduled_launchers", lambda *_a, **_k: None)
     monkeypatch.setattr(coordinator_cli, "_cmd_cutover", lambda args, **kwargs: (
@@ -148,14 +135,13 @@ def test_source_start_callback_never_deploys_or_succeeds_after_failed_coordinato
     assert source_start.command(argparse.Namespace(json=True)) == 1
     assert len(calls) == 1
     assert calls[0]["source_replacement"] is True
-    assert calls[0]["source_environment"]["AGENT_DISPATCH_INSTALL_DIR"] == str(tmp_path)
+    assert calls[0]["source_environment"]["AGENT_DISPATCH_INSTALL_DIR"] == "app"
 
 
-def test_source_start_callback_reports_supervisor_failure_as_failure(
-    monkeypatch, source_callback_policy,
-):
+def test_source_start_callback_reports_supervisor_failure_as_failure(monkeypatch):
     from agent_dispatch import coordinator_cli, source_start
 
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: Path("app"))
     monkeypatch.setattr(source_start, "supervisor_plan", lambda root: None)
     monkeypatch.setattr(source_start, "prepare_scheduled_launchers", lambda *_a, **_k: None)
     monkeypatch.setattr(coordinator_cli, "_cmd_cutover", lambda args, **kwargs: 0)
