@@ -188,9 +188,9 @@ _vault_cleanup_stage_free_command() {
     fi
     exec 23>&-
     [[ -z "$guardian" ]] || wait "$guardian" || true
-    exec 22<&- 24<&- 25>&- 26<&- 27>&-
+    exec 22<&- 24<&- 25>&- 26>&-
     if [[ -n "$channel_dir" ]]; then
-        rm -f -- "$channel_dir/lifetime" "$channel_dir/result" "$channel_dir/timer" || true
+        rm -f -- "$channel_dir/lifetime" "$channel_dir/result" "$channel_dir/grace" || true
         rmdir -- "$channel_dir" || true
     fi
 }
@@ -204,13 +204,13 @@ _vault_interrupt_stage_free_command() {
 
 _vault_open_stage_free_channels() {
     channel_dir="$(mktemp -d /tmp/agent-vault-deadline.XXXXXXXX)" || return
-    mkfifo -m 600 "$channel_dir/lifetime" "$channel_dir/result" "$channel_dir/timer" &&
+    mkfifo -m 600 "$channel_dir/lifetime" "$channel_dir/result" "$channel_dir/grace" &&
         # Temporary read/write opens let us acquire disjoint ends without blocking.
         { exec 22<"$channel_dir/lifetime" 23>"$channel_dir/lifetime" \
                24<"$channel_dir/result" 25>"$channel_dir/result" \
-               26<"$channel_dir/timer" 27>"$channel_dir/timer"; } \
-               20<>"$channel_dir/lifetime" 21<>"$channel_dir/result" 28<>"$channel_dir/timer" &&
-        rm -f -- "$channel_dir/lifetime" "$channel_dir/result" "$channel_dir/timer" &&
+               26<>"$channel_dir/grace"; } \
+               20<>"$channel_dir/lifetime" 21<>"$channel_dir/result" &&
+        rm -f -- "$channel_dir/lifetime" "$channel_dir/result" "$channel_dir/grace" &&
         rmdir -- "$channel_dir" || return
     channel_dir=""
 }
@@ -223,32 +223,22 @@ _vault_report_stage_free_command() (
     printf 'command:%s\n' "$?" >&25
 )
 
-_vault_report_stage_free_timeout() {
-    local cancelled
-    # The owner holds the write end, so a failed read is expiry, not cancellation EOF.
-    if ! IFS= read -r -t "$deadline" cancelled <&26; then
-        printf 'timeout:124\n' >&25
-        printf 'expired\n' >&23
-    fi
-}
-
 _vault_own_stage_free_group() {
-    local owner_pid="${BASHPID:-}" reporter timer="" outcome="" ignored
+    local owner_pid="${BASHPID:-}" reporter outcome="" ignored
     # Bash 3.2 lacks BASHPID; the exec'd shell observes this live owner as its parent.
     [[ -n "$owner_pid" ]] || owner_pid="$(exec /bin/sh -c 'printf "%s" "$PPID"')"
     [[ "$owner_pid" =~ ^[1-9][0-9]*$ && "$owner_pid" != 1 && "$owner_pid" != "$$" ]] || return 1
     set +m
-    _vault_report_stage_free_command "$@" 22<&- 23>&- 24<&- 26<&- 27>&- &
+    _vault_report_stage_free_command "$@" 22<&- 24<&- 26>&- &
     reporter=$!
+    exec 2>/dev/null
     if [[ "$timed" == 1 ]]; then
-        _vault_report_stage_free_timeout 22<&- 24<&- 27>&- &
-        timer=$!
-    fi
-    exec 2>/dev/null 23>&-
-    IFS= TMOUT=0 read -r outcome <&22 || true
-    if [[ -n "$timer" ]]; then
-        [[ "$outcome" == expired ]] || printf 'cancel\n' >&27
-        wait "$timer" || true
+        # Bash 3.2 returns the same status on timeout and EOF; both require cancellation.
+        if ! IFS= read -r -t "$deadline" outcome <&22; then
+            printf 'timeout:124\n' >&25
+        fi
+    else
+        IFS= TMOUT=0 read -r outcome <&22 || true
     fi
     exec 24<&- 25>&-
     if [[ "$outcome" == complete ]]; then
@@ -259,8 +249,8 @@ _vault_own_stage_free_group() {
     # Keep the owner and reporter alive to reap on TERM; escalate only after grace.
     trap '' TERM
     kill -TERM -- "-$owner_pid" || true
-    # Reuse the now-idle timer channel, without consuming the dispatcher's results.
-    while IFS= read -r -t 1 ignored <&26; do :; done
+    # The owner holds both ends, so this wait cannot return early at EOF.
+    IFS= read -r -t 1 ignored <&26 || true
     # A reaped reporter does not rule out descendants that ignored TERM.
     kill -KILL -- "-$owner_pid"
 }
@@ -272,7 +262,7 @@ _vault_guard_stage_free_command() {
     owner=$!
     exec 2>/dev/null
     set +m
-    exec 22<&- 23>&- 24<&- 25>&- 26<&- 27>&-
+    exec 22<&- 24<&- 25>&- 26>&-
     wait "$owner" || true
 }
 
@@ -292,10 +282,10 @@ _vault_marketplace_command() {
     fi
     # The guardian is outside both the dispatcher and command groups.
     set -m
-    _vault_guard_stage_free_command "$@" &
+    _vault_guard_stage_free_command "$@" 23>&- &
     guardian=$!
     set +m
-    exec 22<&- 25>&- 26<&- 27>&-
+    exec 22<&- 25>&- 26>&-
     launching=0
     [[ "$pending" == 0 ]] || _vault_interrupt_stage_free_command "$pending"
     # Both records fit in an atomic pipe write; the first completion wins.

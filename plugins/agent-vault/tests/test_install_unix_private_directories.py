@@ -405,6 +405,7 @@ def test_stage_free_marketplace_command_channel_failure_does_not_wait_on_stderr(
 @pytest.mark.parametrize("scenario", [
     "normal-completion", "timeout", "setup-timeout", "ignored-usr1-timeout", "near-deadline-timeout", "forced-timeout",
     "descendant-timeout", "inherited-tmout-timeout", "hangup", "hangup-no-timer", "launch-guardian", "launch-timer",
+    "dispatcher-loss",
 ])
 def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     stamp_home: Path, packaged_installer: Path, scenario: str,
@@ -439,6 +440,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     normal_completion = scenario == "normal-completion"
     force_stop = scenario == "forced-timeout"
     stubborn_descendant = scenario == "descendant-timeout"
+    dispatcher_loss = scenario == "dispatcher-loss"
     tool_names = ("systemctl", "sleep", "tr") if command == "tr" else ("systemctl", "sleep")
     for name in tool_names:
         tool = tools / name
@@ -466,8 +468,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         "        'guardian=$!') slot=guardian; pid=$! ;;\n"
         "        'owner=$!') slot=group-owner; pid=$! ;;\n"
         "        'reporter=$!') slot=reporter; pid=$! ;;\n"
-        "        'timer=$!') slot=timer; pid=$! ;;\n"
-        "        'IFS= read -r -t \"$deadline\" cancelled '*) slot=timer-start ;;\n"
+        "        'IFS= read -r -t \"$deadline\" outcome '*) slot=timer-start ;;\n"
         "        'printf '\\''command:%s\\n'\\'''*) slot=command-report ;;\n"
         "    esac\n"
         "    [[ -n \"$slot\" ]] || return 0\n"
@@ -488,7 +489,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         env["FIXTURE_STUBBORN_DESCENDANT"] = "1"
     lifetime_reader, lifetime_writer = os.pipe()
     reserved: list[int] = []
-    while 20 <= lifetime_reader <= 28:
+    while 20 <= lifetime_reader <= 26:
         reserved.append(lifetime_reader)
         lifetime_reader = os.dup(lifetime_reader)
     for fd in reserved:
@@ -525,9 +526,6 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                     pids["reporter"] = observe_pid("reporter")
                     pids[command] = observe_pid(command)
                     grouped = ["reporter", command]
-                    if not without_timer:
-                        pids["timer"] = observe_pid("timer")
-                        grouped.append("timer")
                     if stubborn_descendant:
                         pids["descendant"] = observe_pid("descendant")
                         grouped.append("descendant")
@@ -541,7 +539,6 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                     # The group must settle after expiry even with the dispatcher stopped.
                     process.send_signal(signal.SIGSTOP)
                     try:
-                        _assert_exited(pids["timer"], reaped=True)
                         _assert_exited(observe_pid("command-report"), reaped=True)
                         for name in (command, "group-owner"):
                             _assert_exited(pids[name], reaped=True)
@@ -552,15 +549,20 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                 if scenario.startswith("hangup"):
                     assert os.getpgid(process.pid) == process.pid
                     os.killpg(process.pid, signal.SIGHUP)
-                assert process.wait(timeout=6) == (124 if timed_out else (0 if normal_completion else 129))
+                if dispatcher_loss:
+                    process.kill()
+                    expected = -signal.SIGKILL
+                else:
+                    expected = 124 if timed_out else (0 if normal_completion else 129)
+                assert process.wait(timeout=6) == expected
                 for name, pid in pids.items():
-                    reaped = name in ("guardian", "group-owner", "timer") or (
+                    reaped = name in ("guardian", "group-owner") or (
                         not force_stop and command != "tr" and name != "descendant"
                     )
+                    if dispatcher_loss and name == "guardian":
+                        reaped = False
                     _assert_exited(pid, reaped=reaped)
                 assert not (stamp_home / "sleep.pid").exists()
-                if without_timer:
-                    assert not (stamp_home / "timer.pid").exists()
                 if scenario == "setup-timeout":
                     assert not (stamp_home / "systemctl.pid").exists()
             finally:
