@@ -55,13 +55,14 @@ def packaged_installer(stamp_home: Path) -> Path:
 def _invoke(
     home: Path, *args: str, packaged: Path | None = None, action: str | None = None,
     colliding_stage: bool = False, deadline_variable: str | None = None, tmpdir: Path | None = None,
+    home_value: str | None = None, deadline_seconds: int = 1,
 ) -> subprocess.CompletedProcess[str]:
     bash = shutil.which("bash")
     if bash is None:
         pytest.skip("POSIX Bash unavailable")
     env = {
         "PATH": os.pathsep.join((str(home / "test-bin"), os.environ.get("PATH", os.defpath))),
-        "HOME": str(home),
+        "HOME": str(home) if home_value is None else home_value,
         "XDG_CONFIG_HOME": str(home / ".config"),
         "AGENT_VAULT_CONFIG": str(home / "activation.json"),
         "COPILOT_PLUGIN_INSTALL_LOCK_TIMEOUT_SEC": "1",
@@ -70,7 +71,7 @@ def _invoke(
     if "UV_PYTHON_INSTALL_DIR" in os.environ:
         env["UV_PYTHON_INSTALL_DIR"] = os.environ["UV_PYTHON_INSTALL_DIR"]
     if deadline_variable is not None:
-        env[deadline_variable] = "1"
+        env[deadline_variable] = str(deadline_seconds)
     if tmpdir is not None:
         env["TMPDIR"] = str(tmpdir)
     if packaged is not None and action is None:
@@ -240,6 +241,29 @@ def test_shell_only_marketplace_commands_do_not_need_a_stage_or_bootstrap(
     assert not (stamp_home / "uv-called").exists()
 
 
+def test_stage_free_marketplace_command_preserves_relative_service_identity(
+    stamp_home: Path, packaged_installer: Path,
+) -> None:
+    tools = stamp_home / "test-bin"
+    tools.mkdir(mode=0o700)
+    systemctl = tools / "systemctl"
+    systemctl.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$HOME/systemctl.calls"\n', encoding="utf-8")
+    systemctl.chmod(0o700)
+
+    for home in (str(stamp_home), f"{stamp_home.parent}//{stamp_home.name}"):
+        result = _invoke(stamp_home, "--install-dir", "custom/vault",
+                         packaged=packaged_installer, action="stop", home_value=home)
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    active, stop, alias_active, alias_stop = (stamp_home / "systemctl.calls").read_text(
+        encoding="utf-8",
+    ).splitlines()
+    assert active.startswith("--user is-active agent-vault-")
+    assert stop == active.replace("is-active", "stop")
+    assert (alias_active, alias_stop) == (active, stop)
+    assert not (stamp_home / ".agent-vault").exists()
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux ACL preflight and native removal")
 @pytest.mark.parametrize("custom", [False, True])
 def test_marketplace_uninstall_dispatches_removal_without_managed_bootstrap(
@@ -264,7 +288,8 @@ def test_marketplace_uninstall_dispatches_removal_without_managed_bootstrap(
         tool.chmod(0o700)
     # Keep the real selection, staging, and lock, but do not census host processes to test dispatch.
     packaged_installer.with_name("installer_engine_uninstall.py").write_text(
-        "import pathlib, sys\n"
+        "import os, pathlib, sys\n"
+        "assert pathlib.Path.cwd() == pathlib.Path(os.environ['HOME']).resolve()\n"
         "root = pathlib.Path(sys.argv[sys.argv.index('--root') + 1])\n"
         "with (root / 'removal.calls').open('a') as log:\n"
         "    log.write(sys.argv[-1] + '\\n')\n",
@@ -296,7 +321,10 @@ def test_marketplace_uninstall_preview_does_not_stage_or_change_legacy_home(
     tools.mkdir(mode=0o700)
     (tools / "python3").symlink_to(sys.executable)
     packaged_installer.with_name("installer_engine_uninstall.py").write_text(
-        "import sys\nassert sys.argv[-1] == '--check'\nprint('checked finite removal')\n", encoding="utf-8",
+        "import os, pathlib, sys\n"
+        "assert pathlib.Path.cwd() == pathlib.Path(os.environ['HOME']).resolve()\n"
+        "assert sys.argv[-1] == '--check'\nprint('checked finite removal')\n",
+        encoding="utf-8",
     )
     packaged_installer.with_name("installer_engine_stop.py").write_text(
         "import sys\nassert sys.argv[1] in ('capture', 'pids')\n", encoding="utf-8",
@@ -492,7 +520,7 @@ def test_stage_free_marketplace_command_uses_path_when_watchdog_tools_are_not_in
 
     result = _invoke(
         stamp_home, packaged=packaged_installer, action="stop",
-        deadline_variable="AGENT_VAULT_INSTALL_DEADLINE_SEC",
+        deadline_variable="AGENT_VAULT_INSTALL_DEADLINE_SEC", deadline_seconds=2,
     )
     assert result.returncode == 124, result.stdout + result.stderr
     assert set(log.read_text(encoding="utf-8").splitlines()) == {"ps", "sleep"}
@@ -503,6 +531,7 @@ def test_stage_free_marketplace_command_uses_path_when_watchdog_tools_are_not_in
     "normal-completion", "join-reporter", "join-lifeline", "join-lifeline-hangup", "timeout", "setup-timeout",
     "prelaunch-timeout", "ignored-usr1-timeout", "ignored-term-timeout",
     "near-deadline-timeout", "late-result-timeout", "forced-timeout",
+    "guardian-startup-timeout", "setup-term-success-timeout", "setup-inherited-term-ignore-timeout",
     "descendant-timeout", "inherited-tmout-timeout", "hangup", "hangup-no-timer", "interrupt", "terminate",
     "startup-probe-timeout", "inflight-probe-timeout", "probe-hangup-no-timer",
     "launch-guardian", "launch-timer",
@@ -523,6 +552,11 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
         "else:\n"
         "    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))\n"
+        "if name == 'setup-probe':\n"
+        "    def complete_on_term(*_):\n"
+        "        pathlib.Path(os.environ['HOME'], 'setup-term-success').touch()\n"
+        "        sys.exit(0)\n"
+        "    signal.signal(signal.SIGTERM, complete_on_term)\n"
         "if name == 'systemctl' and os.environ.get('FIXTURE_STUBBORN_DESCENDANT'):\n"
         "    child = 'import os, pathlib, select, signal, sys; signal.signal(signal.SIGTERM, signal.SIG_IGN); ' \\\n"
         "        'pathlib.Path(os.environ[\"HOME\"], \"descendant.pid\").write_text(str(os.getpid())); ' \\\n"
@@ -534,7 +568,9 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         "    pathlib.Path(os.environ['HOME'], 'command-finished').touch()\n"
         "raise SystemExit(1 if closed else 0)\n"
     )
-    command = "tr" if scenario == "setup-timeout" else "systemctl"
+    term_during_setup = scenario in ("setup-term-success-timeout", "setup-inherited-term-ignore-timeout")
+    guard_startup_timeout = scenario == "guardian-startup-timeout"
+    command = "setup-probe" if term_during_setup else "tr" if scenario == "setup-timeout" else "systemctl"
     timed_out = scenario.endswith("timeout")
     without_timer = scenario.endswith("-no-timer")
     near_deadline = scenario == "near-deadline-timeout"
@@ -551,7 +587,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         "hangup": signal.SIGHUP, "hangup-no-timer": signal.SIGHUP,
         "interrupt": signal.SIGINT, "terminate": signal.SIGTERM, "probe-hangup-no-timer": signal.SIGHUP,
     }.get(scenario)
-    tool_names = ("systemctl", "sleep", "tr") if command == "tr" else ("systemctl", "sleep")
+    tool_names = ("systemctl", "sleep") if command == "systemctl" else ("systemctl", "sleep", command)
     for name in tool_names:
         tool = tools / name
         duration = '"$@"' if name == "sleep" else "30"
@@ -560,6 +596,13 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
             encoding="utf-8",
         )
         tool.chmod(0o700)
+    if term_during_setup:
+        source = packaged_installer.read_text(encoding="utf-8")
+        entry = "_vault_initialize_paths() {\n"
+        assert entry in source
+        packaged_installer.write_text(
+            source.replace(entry, entry + '    "$HOME/test-bin/setup-probe"\n'), encoding="utf-8",
+        )
     if startup_probe or inflight_probe:
         ps = shutil.which("ps")
         assert ps is not None
@@ -603,6 +646,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         "    local slot= pid=\n"
         "    case \"$1\" in\n"
         "        'guardian=$!') slot=guardian; pid=$! ;;\n"
+        "        'local owner') slot=before-owner ;;\n"
         "        'owner=$!') slot=group-owner; pid=$! ;;\n"
         "        'exec 26< <(_vault_report_stage_free_command \"$@\")') slot=reporter-launch ;;\n"
         "        '_vault_report_stage_free_command \"$@\"') slot=reporter ;;\n"
@@ -628,6 +672,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     env["FIXTURE_HUP_SLOT"] = {"launch-guardian": "guardian", "launch-timer": "timer-start"}.get(scenario, "")
     pause_slot = {
         "late-result-timeout": "timer-start", "prelaunch-timeout": "lifeline-probe",
+        "guardian-startup-timeout": "before-owner",
         "join-reporter": "reporter-exit", "join-lifeline": "lifeline-exit", "join-lifeline-hangup": "lifeline-exit",
     }.get(scenario, "")
     env["FIXTURE_PAUSE_SLOT"] = pause_slot
@@ -653,8 +698,8 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     env["FIXTURE_PAUSE_FD"] = str(pause_reader)
     pids: dict[str, int] = {}
     argv = ["bash", str(packaged_installer), "stop"]
-    if scenario in ("ignored-usr1-timeout", "ignored-term-timeout"):
-        ignored = "TERM" if scenario == "ignored-term-timeout" else "USR1"
+    if scenario in ("ignored-usr1-timeout", "ignored-term-timeout", "setup-inherited-term-ignore-timeout"):
+        ignored = "USR1" if scenario == "ignored-usr1-timeout" else "TERM"
         argv = ["bash", "-c", f'trap "" {ignored}; exec "$@"', "bash", *argv]
     if near_deadline or force_stop:
         legacy_read = 'unset BASHPID; BASHPID=1; read() { builtin read "$@" || return 1; }; . "$1" stop'
@@ -676,6 +721,11 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         ) as process:
             try:
                 pids["guardian"] = observe_pid("guardian")
+                if guard_startup_timeout:
+                    observe_pid(pause_slot)
+                    time.sleep(2.15)
+                    os.close(pause_writer)
+                    pause_writer = -1
                 pids["group-owner"] = observe_pid("group-owner")
                 if during_launch:
                     assert process.wait(timeout=6) == 129
@@ -686,7 +736,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                     time.sleep(2.15)
                     os.close(pause_writer)
                     pause_writer = -1
-                else:
+                elif not guard_startup_timeout:
                     pids["reporter"] = observe_pid("reporter")
                     pids[command] = observe_pid(command)
                     grouped = ["reporter", command]
@@ -759,9 +809,13 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                         reaped = False
                     _assert_exited(pid, reaped=reaped)
                 assert not (stamp_home / "sleep.pid").exists()
-                if scenario in ("setup-timeout", "prelaunch-timeout", "startup-probe-timeout"):
+                if term_during_setup:
+                    assert (stamp_home / "setup-term-success").exists()
+                if term_during_setup or guard_startup_timeout or scenario in (
+                    "setup-timeout", "prelaunch-timeout", "startup-probe-timeout",
+                ):
                     assert not (stamp_home / "systemctl.pid").exists()
-                if prelaunch_timeout or startup_probe:
+                if prelaunch_timeout or startup_probe or guard_startup_timeout:
                     assert not (stamp_home / "reporter-launch.pid").exists()
                     assert not (stamp_home / "reporter.pid").exists()
             finally:

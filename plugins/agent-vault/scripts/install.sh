@@ -201,7 +201,7 @@ _install_self_stage_directory() {
 _vault_report_stage_free_command() {
     set +e
     trap ':' TERM
-    (set -e; trap ':' TERM; "$@") >&22 2>&23 22>&- 23>&-
+    (set -e; trap 'exit 143' TERM; "$@") >&22 2>&23 22>&- 23>&-
     printf 'command:%s\n' "$?"
 }
 
@@ -286,7 +286,6 @@ _vault_stage_free_expired() {
 
 _vault_own_stage_free_group() {
     local owner_pid reporter_pid outcome= tick record alive
-    SECONDS=0
     owner_pid="$(exec /bin/sh -c 'printf "%s" "$PPID"')" || return 1
     [[ "$owner_pid" =~ ^[1-9][0-9]*$ && "$owner_pid" != 1 && "$owner_pid" != "$$" ]] || return 1
     kill -0 -- "-$owner_pid" || return 1
@@ -380,6 +379,7 @@ _vault_launch_stage_free_guard() {
 }
 
 _vault_marketplace_command() {
+    SECONDS=0
     local deadline="${AGENT_VAULT_INSTALL_DEADLINE_SEC:-${COPILOT_PLUGIN_INSTALL_DEADLINE_SEC:-480}}"
     [[ "$deadline" =~ ^-?[0-9]+$ ]] || deadline=480
     local launching=1 pending=0 timed=0 result extra dispatcher_pid lifeline_pid launcher_pid settled=0
@@ -425,11 +425,6 @@ _vault_marketplace_command() {
         *) return 1 ;;
     esac
 }
-
-if [[ "$PLUGIN_DIR" == */.copilot/installed-plugins/* && -n "$INSTALL_DIR" && "$INSTALL_DIR" != /* ]]; then
-    INSTALL_DIR="${HOME%/}/$INSTALL_DIR"
-    set -- "$@" --install-dir "$INSTALL_DIR"
-fi
 
 # Read-only previews and shell-only handlers do not write a Vault stage.
 stage_free_marketplace=0
@@ -1801,7 +1796,9 @@ _vault_dispatch() {
 }
 
 _vault_run_stage_free_action() {
+    cd "$HOME" || return 1
     _vault_initialize_paths
+    if _vault_stage_free_expired; then return 124; fi
     _vault_dispatch
 }
 
