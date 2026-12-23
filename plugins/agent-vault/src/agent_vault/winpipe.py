@@ -23,7 +23,8 @@ import json
 import logging
 import sys
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Any, cast
+from threading import local
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 if TYPE_CHECKING:
     import asyncio
@@ -42,6 +43,20 @@ _SE_KERNEL_OBJECT = 6
 _LABEL_SECURITY_INFORMATION = 0x00000010
 _SDDL_REVISION_1 = 1
 _MEDIUM_INTEGRITY_SACL_SDDL = "S:(ML;;NW;;;ME)"
+PipeError = Literal["access_denied", "timeout", "unreachable"]
+_pipe_state = local()
+
+
+def classify_pipe_error(code: int | None) -> PipeError:
+    if code == 5:  # ERROR_ACCESS_DENIED
+        return "access_denied"
+    if code in (_ERROR_PIPE_BUSY, 121):  # ERROR_SEM_TIMEOUT
+        return "timeout"
+    return "unreachable"
+
+
+def last_pipe_error() -> PipeError | None:
+    return getattr(_pipe_state, "error", None)
 
 
 def _kernel32() -> Any:
@@ -93,6 +108,7 @@ def pipe_send(
     pipe, timeout, protocol error) so callers can fall through to another
     transport. Off Windows this always returns ``None``.
     """
+    _pipe_state.error = None
     if not IS_WINDOWS:
         return None
     import time
@@ -108,21 +124,30 @@ def pipe_send(
             if handle and handle != _INVALID_HANDLE_VALUE:
                 break
             err = k32.GetLastError()
-            if err == _ERROR_PIPE_BUSY and time.monotonic() < deadline:
-                k32.WaitNamedPipeW(pipe_path, 200)
-                continue
+            remaining = deadline - time.monotonic()
+            if err == _ERROR_PIPE_BUSY and remaining > 0:
+                if k32.WaitNamedPipeW(pipe_path, min(200, max(1, int(remaining * 1000)))):
+                    continue
+                err = k32.GetLastError()
+                if err == 121 and time.monotonic() < deadline:
+                    continue
+            _pipe_state.error = classify_pipe_error(err)
             return None
 
         data = (json.dumps(request) + "\n").encode()
         written = ctypes.c_uint32(0)
         if not k32.WriteFile(handle, data, len(data), ctypes.byref(written), None):
+            _pipe_state.error = classify_pipe_error(k32.GetLastError())
             return None
 
         buf = ctypes.create_string_buffer(4096)
         out = b""
         while b"\n" not in out:
             read = ctypes.c_uint32(0)
-            if not k32.ReadFile(handle, buf, 4096, ctypes.byref(read), None) or read.value == 0:
+            if not k32.ReadFile(handle, buf, 4096, ctypes.byref(read), None):
+                _pipe_state.error = classify_pipe_error(k32.GetLastError())
+                break
+            if read.value == 0:
                 break
             out += buf.raw[: read.value]
         if not out:

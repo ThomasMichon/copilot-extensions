@@ -12,6 +12,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from . import update_auth_diagnostics
 from ._git_credential_route import (
     router_helper,
     NON_INTERACTIVE,
@@ -91,9 +92,10 @@ class SourceAuth:
     status: str = "unavailable"
     fix: str = ""
     duration_ms: int = 0
+    diagnostics: dict[str, object] | None = None
 
     def summary(self) -> dict[str, object]:
-        return {
+        result: dict[str, object] = {
             "id": self.source.id,
             "host": self.source.host,
             "owner": self.source.owner,
@@ -106,6 +108,9 @@ class SourceAuth:
             "fix": self.fix,
             "duration_ms": self.duration_ms,
         }
+        if self.diagnostics is not None:
+            result["diagnostics"] = self.diagnostics
+        return result
 
 
 @dataclasses.dataclass
@@ -353,6 +358,7 @@ def _alternatives(
         "GIT_ASKPASS": "",
         "SSH_ASKPASS": "",
         "CE_UPDATE_AUTH_READONLY": "1",
+        "CE_UPDATE_AUTH_DIAGNOSTICS": "1",
         "CE_UPDATE_AUTH_ROUTES": "{}",
         "CE_UPDATE_AUTH_BASE_CONFIG": base_config(env),
     }
@@ -378,13 +384,24 @@ def _alternatives(
         if fill.status == 0 and not fill.truncated and not fill.timed_out else {}
     )
     filled_secret = filled.get(SECRET_KEY)
+    native = bool(filled.get("authtype") and filled.get("credential"))
     check = {"status": "timeout" if fill.timed_out else "denied"}
-    if filled.get("authtype") and filled.get("credential"):
+    if native:
         check = _check_native(
             {key: filled[key] for key in ("authtype", "credential")}, src, expected, env, runner,
         )
     elif filled_secret:
         check = _check_token(filled_secret, src, expected, env, runner)
+    if check["status"] != "ok":
+        item.diagnostics = update_auth_diagnostics.build_fill_diagnostics(
+            src, env, runner, item.helper_chain, stderr=fill.stderr, timed_out=fill.timed_out,
+            has_credentials=native or bool(filled_secret), provider_status=check["status"],
+            expected_account=expected,
+        )
+        reason = str(item.diagnostics["reason"])
+        if reason == "helper_timeout":
+            check["status"] = "timeout"
+        check["reason"] = reason
     attempts.append({"method": "fill", **check})
     return attempts
 
@@ -437,7 +454,11 @@ def report(
                 if item.alternative:
                     item.status = "fixable_by_fallback"
                 else:
-                    item.alternative = next(iter(attempts), None)
+                    item.alternative = (
+                        next((a for a in attempts if a["status"] == "mismatch"), None)
+                        or next((a for a in attempts if a["method"] == "fill"), None)
+                        or next(iter(attempts), None)
+                    )
                     item.status = (
                         "mismatch"
                         if any(a["status"] == "mismatch" for a in attempts)
