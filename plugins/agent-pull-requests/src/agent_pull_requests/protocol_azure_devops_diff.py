@@ -372,11 +372,11 @@ def fetch_ado_diff(
         if entry.get("original_path")
     }
 
-    base_commit = common_commit or target_sha
+    base_commit = common_commit
     diff_parts: list[str] = []
     omitted_files: list[dict[str, str]] = []
     total_bytes = 0
-    synthesized_count = 0
+    attempted_count = 0
     truncated = pages_truncated
     budget_exhausted = False
 
@@ -394,7 +394,7 @@ def fetch_ado_diff(
             omitted_files.append({"path": path, "reason": "diff_budget_exceeded"})
             truncated = True
             continue
-        if synthesized_count >= max_files:
+        if attempted_count >= max_files:
             omitted_files.append({"path": path, "reason": "max_files_exceeded"})
             truncated = True
             continue
@@ -409,6 +409,7 @@ def fetch_ado_diff(
             omitted_files.append({"path": path, "reason": "missing_commit_sha"})
             continue
 
+        attempted_count += 1
         base_bytes = b""
         if need_base:
             b_raw, b_reason = _fetch_ado_blob(
@@ -454,7 +455,6 @@ def fetch_ado_diff(
             total_bytes += hunk_bytes
         if omit_reason:
             omitted_files.append({"path": path, "reason": omit_reason})
-        synthesized_count += 1
 
     payload: dict[str, Any] = {
         "repo": repo,
@@ -506,7 +506,12 @@ def fetch_ado_file(
         elif norm_ref == "target":
             commit_sha = lineage["target_sha"]
         else:
-            commit_sha = lineage["common_commit"] or lineage["target_sha"]
+            commit_sha = lineage["common_commit"]
+            if not commit_sha:
+                raise ProtocolError(
+                    f"Azure DevOps PR #{number} exact merge base is unavailable for --ref 'base'; "
+                    "use --ref target or an explicit commit SHA"
+                )
         if not commit_sha:
             raise ProtocolError(
                 f"Azure DevOps PR #{number} did not expose a commit SHA for --ref {norm_ref!r}"

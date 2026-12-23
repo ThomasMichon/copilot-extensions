@@ -176,23 +176,99 @@ def normalize_diff_path_filters(paths: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(normalized)
 
 
-def _strip_diff_path_prefix(raw: str, prefix: str) -> str:
+_GIT_SIMPLE_ESCAPES = {
+    "a": b"\a",
+    "b": b"\b",
+    "t": b"\t",
+    "n": b"\n",
+    "v": b"\v",
+    "f": b"\f",
+    "r": b"\r",
+    "\\": b"\\",
+    '"': b'"',
+}
+
+
+def _unescape_git_path(raw: str) -> str:
+    """Decode Git C-quoted paths (including octal UTF-8 byte escapes)."""
     cleaned = raw.strip()
-    if len(cleaned) >= 2 and cleaned[0] == '"' and cleaned[-1] == '"':
-        cleaned = cleaned[1:-1]
-    if cleaned.startswith(prefix):
+    if len(cleaned) < 2 or cleaned[0] != '"' or cleaned[-1] != '"':
+        return cleaned
+    inner = cleaned[1:-1]
+    buf = bytearray()
+    i = 0
+    n = len(inner)
+    while i < n:
+        ch = inner[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = inner[i + 1]
+            if nxt in _GIT_SIMPLE_ESCAPES:
+                buf.extend(_GIT_SIMPLE_ESCAPES[nxt])
+                i += 2
+                continue
+            if i + 3 < n and all(c in "01234567" for c in inner[i + 1 : i + 4]):
+                buf.append(int(inner[i + 1 : i + 4], 8) & 0xFF)
+                i += 4
+                continue
+        buf.extend(ch.encode("utf-8"))
+        i += 1
+    return buf.decode("utf-8", errors="replace")
+
+
+def _strip_diff_path_prefix(raw: str, prefix: str) -> str:
+    cleaned = _unescape_git_path(raw)
+    if prefix and cleaned.startswith(prefix):
         cleaned = cleaned[len(prefix):]
     return cleaned.lstrip("/")
+
+
+def _parse_diff_git_header(header: str) -> tuple[str, str] | None:
+    """Extract ``(a_path, b_path)`` from a ``diff --git ...`` line, handling Git C-quoting."""
+    if not header.startswith("diff --git "):
+        return None
+    rest = header[len("diff --git "):].strip()
+    if rest.startswith('"'):
+        i = 1
+        n = len(rest)
+        while i < n:
+            if rest[i] == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if rest[i] == '"':
+                i += 1
+                break
+            i += 1
+        first = rest[:i]
+        second = rest[i:].strip()
+        if first and second:
+            return (
+                _strip_diff_path_prefix(first, "a/"),
+                _strip_diff_path_prefix(second, "b/"),
+            )
+    elif ' "b/' in rest:
+        first, _, tail = rest.partition(' "b/')
+        if first and tail:
+            return (
+                _strip_diff_path_prefix(first, "a/"),
+                _strip_diff_path_prefix('"b/' + tail, "b/"),
+            )
+    m = _DIFF_GIT_RE.match(header)
+    if m is not None:
+        return (
+            _strip_diff_path_prefix(m.group(1), "a/"),
+            _strip_diff_path_prefix(m.group(2), "b/"),
+        )
+    return None
 
 
 def _section_paths(section: list[str]) -> set[str]:
     found: set[str] = set()
     header = section[0].rstrip("\r\n")
-    m = _DIFF_GIT_RE.match(header)
-    if m is not None:
-        found.add(_strip_diff_path_prefix(m.group(1), "a/"))
-        found.add(_strip_diff_path_prefix(m.group(2), "b/"))
-    for line in section[1:8]:
+    parsed_hdr = _parse_diff_git_header(header)
+    if parsed_hdr is not None:
+        found.add(parsed_hdr[0])
+        found.add(parsed_hdr[1])
+    for line in section[1:12]:
         if line.startswith("--- "):
             cand = line[4:].split("\t", 1)[0].rstrip("\r\n")
             if cand != "/dev/null":
@@ -201,6 +277,9 @@ def _section_paths(section: list[str]) -> set[str]:
             cand = line[4:].split("\t", 1)[0].rstrip("\r\n")
             if cand != "/dev/null":
                 found.add(_strip_diff_path_prefix(cand, "b/"))
+        elif line.startswith(("rename from ", "rename to ", "copy from ", "copy to ")):
+            cand = line.split(" ", 2)[2].rstrip("\r\n")
+            found.add(_strip_diff_path_prefix(cand, ""))
         elif line.startswith("@@ "):
             break
     found.discard("")
@@ -359,7 +438,10 @@ def fetch_github_file(
                         http_status=c_status,
                     )
             if not commit_sha:
-                commit_sha = base_sha
+                raise ProtocolError(
+                    f"GitHub PR #{number} exact merge base is unavailable for --ref 'base'; "
+                    "use --ref target or an explicit commit SHA"
+                )
         if not commit_sha:
             raise ProtocolError(
                 f"GitHub PR #{number} did not expose a commit SHA for --ref {norm_ref!r}"
@@ -487,7 +569,12 @@ def fetch_gitea_file(
         elif norm_ref == "target":
             commit_sha = base_sha
         else:
-            commit_sha = merge_base or base_sha
+            commit_sha = merge_base
+            if not commit_sha:
+                raise ProtocolError(
+                    f"Gitea PR #{number} exact merge base is unavailable for --ref 'base'; "
+                    "use --ref target or an explicit commit SHA"
+                )
         if not commit_sha:
             raise ProtocolError(
                 f"Gitea PR #{number} did not expose a commit SHA for --ref {norm_ref!r}"

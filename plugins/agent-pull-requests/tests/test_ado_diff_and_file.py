@@ -494,3 +494,149 @@ def test_standalone_cli_diff_path_and_file_verb(
         "file", "--repo", "Proj/App", "--number", "8", "--path", "src/a.py", "--ref", "main", "--json",
     ]) == 2
     capsys.readouterr()
+
+
+def test_review_round1_fixes_merge_base_fail_closed_quoted_renames_attempt_cap_and_text_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Regression coverage for Copilot review findings on PR #17134."""
+    # 1. Quoted pure renames and C-quoted octal UTF-8 paths match --path filter cleanly.
+    quoted_diff = (
+        'diff --git "a/docs/old file.md" "b/docs/caf\\303\\251.md"\n'
+        'similarity index 100%\n'
+        'rename from "docs/old file.md"\n'
+        'rename to "docs/caf\\303\\251.md"\n'
+        'diff --git a/plain name.py "b/src/r\\303\\251sum\\303\\251.py"\n'
+        'similarity index 100%\n'
+        'rename from plain name.py\n'
+        'rename to "src/r\\303\\251sum\\303\\251.py"\n'
+    )
+    f_cafe = filter_unified_diff_by_paths(quoted_diff, ("docs/café.md",))
+    assert 'rename to "docs/caf\\303\\251.md"' in f_cafe and "plain name.py" not in f_cafe
+    f_old = filter_unified_diff_by_paths(quoted_diff, ("docs/old file.md",))
+    assert 'rename from "docs/old file.md"' in f_old
+    f_mixed = filter_unified_diff_by_paths(quoted_diff, ("src/résumé.py",))
+    assert "plain name.py" in f_mixed and "old file.md" not in f_mixed
+
+    # 2. ADO: missing exact merge base never substitutes target tip; attempted unavailable/oversized blobs count toward max_files.
+    src_sha = "1" * 40
+    tgt_sha = "2" * 40
+    item_calls = 0
+
+    def _ado_no_mb_handler(
+        _m: str, path: str, _h: dict[str, str], _raw: bytes,
+    ) -> tuple[int, dict[str, str], bytes]:
+        nonlocal item_calls
+        parsed = urlsplit(path)
+        if parsed.path.endswith("/iterations"):
+            return _json_resp(200, {"value": [{
+                "id": 1, "sourceRefCommit": {"commitId": src_sha}, "targetRefCommit": {"commitId": tgt_sha},
+            }]})
+        if parsed.path.endswith("/diffs/commits"):
+            return _json_resp(404, {"message": "no common commit"})
+        if parsed.path.endswith("/iterations/1/changes"):
+            return _json_resp(200, {"changeEntries": [
+                {"changeType": "edit", "item": {"path": "/edited.py"}},
+                {"changeType": "add", "item": {"path": "/big1.bin"}},
+                {"changeType": "add", "item": {"path": "/big2.bin"}},
+                {"changeType": "add", "item": {"path": "/big3.bin"}},
+            ]})
+        if parsed.path.endswith("/items"):
+            item_calls += 1
+            return _blob_resp(b"z" * 1024)
+        return _json_resp(404, {})
+
+    ado_srv = _LoopbackServer(_ado_no_mb_handler)
+    try:
+        ado_cfg = ResolvedRepoConfig(
+            repo="Proj/App", protocol="azure-devops", perspective="reviewer",
+            api_base=ado_srv.base_url, source="master",
+        )
+        ado_tok = ResolvedToken(value="tok", auth_kind="bearer")
+        ado = AzureDevOpsProtocolDriver()
+
+        # get_diff omits edited file with missing_commit_sha instead of diffing against target tip,
+        # and max_files=2 stops after 2 attempted blob fetches (big1, big2) instead of fetching big3.
+        d = fetch_ado_diff(ado, "Proj/App", 5, max_file_bytes=256, max_files=2, config=ado_cfg, token=ado_tok)
+        assert d["common_commit"] == ""
+        assert d["truncated"] is True
+        omitted = {(o["path"], o["reason"]) for o in d["omitted_files"]}
+        assert ("/edited.py", "missing_commit_sha") in omitted
+        assert ("/big1.bin", "file_too_large") in omitted
+        assert ("/big2.bin", "file_too_large") in omitted
+        assert ("/big3.bin", "max_files_exceeded") in omitted
+        assert item_calls == 2
+
+        # get_file --ref base fails closed instead of substituting target_sha:
+        with pytest.raises(ProtocolError, match="exact merge base is unavailable"):
+            ado.get_file("Proj/App", 5, "edited.py", ref="base", config=ado_cfg, token=ado_tok)
+    finally:
+        ado_srv.close()
+
+    # 3. GitHub & Gitea: missing exact merge base fails closed on --ref base instead of substituting target tip.
+    def _gh_no_mb(_m: str, path: str, _h: dict[str, str], _raw: bytes) -> tuple[int, dict[str, str], bytes]:
+        if "/pulls/9" in path:
+            return _json_resp(200, {"head": {"sha": src_sha}, "base": {"sha": tgt_sha}})
+        if "/compare/" in path:
+            return _json_resp(404, {"message": "Not Found"})
+        return _json_resp(404, {})
+
+    gh_srv = _LoopbackServer(_gh_no_mb)
+    try:
+        gh_cfg = ResolvedRepoConfig(
+            repo="octo/demo", protocol="github", perspective="reviewer",
+            api_base=f"{gh_srv.base_url}/api/v3",
+        )
+        with pytest.raises(ProtocolError, match="exact merge base is unavailable"):
+            GitHubProtocolDriver().get_file(
+                "octo/demo", 9, "a.py", ref="base", config=gh_cfg,
+                token=ResolvedToken(value="t", auth_kind="bearer"),
+            )
+    finally:
+        gh_srv.close()
+
+    def _gt_no_mb(_m: str, path: str, _h: dict[str, str], _raw: bytes) -> tuple[int, dict[str, str], bytes]:
+        if "/pulls/4" in path:
+            return _json_resp(200, {"head": {"sha": src_sha}, "base": {"sha": tgt_sha}, "merge_base": ""})
+        return _json_resp(404, {})
+
+    gt_srv = _LoopbackServer(_gt_no_mb)
+    try:
+        gt_cfg = ResolvedRepoConfig(
+            repo="org/app", protocol="gitea", perspective="reviewer", api_base=gt_srv.base_url,
+        )
+        with pytest.raises(ProtocolError, match="exact merge base is unavailable"):
+            GiteaProtocolDriver().get_file(
+                "org/app", 4, "a.py", ref="base", config=gt_cfg,
+                token=ResolvedToken(value="t", auth_kind="token"),
+            )
+    finally:
+        gt_srv.close()
+
+    # 4. Plain-text `diff` warns on stderr when truncated or omitted_files is non-empty.
+    class _PartialDiffDriver:
+        protocol = "azure-devops"
+
+        def get_diff(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+            return {
+                "repo": repo, "number": number, "provider": config.protocol,
+                "supported": True, "diff": "",
+                "omitted_files": [{"path": "/big.yaml", "reason": "file_too_large"}],
+                "truncated": True,
+            }
+
+    state_root = tmp_path / "apr-warn-state"
+    state_root.mkdir()
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_STATE_DIR", str(state_root))
+    monkeypatch.setenv("AGENT_WORKTREES_HOME", str(tmp_path / "wt-warn"))
+    monkeypatch.setattr("agent_pull_requests.standalone_cli.get_protocol_driver", lambda _p: _PartialDiffDriver())
+    monkeypatch.setattr("agent_pull_requests.standalone_inspect.enroll_for_read", lambda *a, **kw: None)
+    assert cli.main([
+        "diff", "--repo", "Proj/App", "--number", "11",
+        "--protocol", "azure-devops", "--api-base", "https://dev.azure.com/demo",
+    ]) == 0
+    captured = capsys.readouterr()
+    assert "warning: incomplete diff" in captured.err
+    assert "1 file(s) omitted" in captured.err
+    assert "diff truncated" in captured.err
+

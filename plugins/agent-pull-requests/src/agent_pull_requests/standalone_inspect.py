@@ -59,6 +59,19 @@ def run_diff(
         )
     else:
         print(str(payload.get("diff") or ""))
+        omitted = payload.get("omitted_files") or []
+        is_truncated = bool(payload.get("truncated"))
+        if is_truncated or omitted:
+            parts: list[str] = []
+            if omitted:
+                parts.append(f"{len(omitted)} file(s) omitted")
+            if is_truncated:
+                parts.append("diff truncated")
+            print(
+                f"agent-pull-requests: warning: incomplete diff for {repo}#{number} "
+                f"({', '.join(parts)}); pass --json for omitted_files details or --path to inspect specific files",
+                file=sys.stderr,
+            )
     return 1 if unsupported else 0
 
 
