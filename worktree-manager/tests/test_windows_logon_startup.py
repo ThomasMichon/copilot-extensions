@@ -121,6 +121,15 @@ def _make_app_slot(
             pkg = site / stub_module
             pkg.mkdir(parents=True, exist_ok=True)
             (pkg / "__init__.py").write_text("", encoding="utf-8")
+            if stub_module == "agent_dispatch":
+                (pkg / "action_controls.py").write_text(
+                    "import os\n"
+                    "from types import SimpleNamespace\n"
+                    "def action_decision(action: str, *, automatic: bool = False):\n"
+                    "    inhibited = os.environ.get('LOGON_TEST_INHIBIT_DISPATCH') == '1'\n"
+                    "    return SimpleNamespace(inhibited=inhibited, error=False)\n",
+                    encoding="utf-8",
+                )
             (pkg / "__main__.py").write_text(
                 "import json, os, sys\n"
                 "from pathlib import Path\n"
@@ -306,7 +315,8 @@ def test_reconcile_skips_legacy_footprint_incomplete_slots_opt_outs_and_foreign_
     assert skipped_legacy["status"] == "skipped"
     assert fake_reg.keys == {}
 
-    # Switch to new: dispatch opted out via installation.json, vault incomplete, bridge foreign Run value.
+    # Switch to new: dispatch opted out via installation.json, vault incomplete,
+    # bridge has a case-different foreign Run value name, and a substring lookalike is also foreign.
     _write_selector(home, "new")
     dispatch_root = home / ".copilot-extensions" / "apps" / "agent-dispatch"
     (dispatch_root / "installation.json").write_text(
@@ -320,9 +330,10 @@ def test_reconcile_skips_legacy_footprint_incomplete_slots_opt_outs_and_foreign_
         encoding="utf-8",
     )
     _make_app_slot(home, "agent-vault", complete=False)
-    _make_app_slot(home, "agent-bridge", complete=True)
+    bridge_root = _make_app_slot(home, "agent-bridge", complete=True)
+    lookalike_cmd = f'powershell.exe -File "{bridge_root / "logon.ps1"}.custom"'
     fake_reg.keys[backends.RUN_KEY] = {
-        "copilot-extensions-agent-bridge": (r'C:\custom\bridge.exe', FakeWinreg.REG_SZ),
+        "Copilot-Extensions-Agent-Bridge": (lookalike_cmd, FakeWinreg.REG_SZ),
     }
 
     report = logon.reconcile(home, backend=backend, enforce_length_limit=False)
@@ -333,7 +344,77 @@ def test_reconcile_skips_legacy_footprint_incomplete_slots_opt_outs_and_foreign_
         "agent-vault": "no-complete-slot",
         "agent-bridge": "foreign-run-value",
     }
-    assert _run_map(fake_reg)["copilot-extensions-agent-bridge"] == r'C:\custom\bridge.exe'
+    assert _run_map(fake_reg) == {"Copilot-Extensions-Agent-Bridge": lookalike_cmd}
+
+
+def test_post_update_recovers_vault_configuration_root_from_applied_journal_and_refreshes_rewritten_legacy_run(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "h"
+    _write_selector(home, "new")
+    _make_app_slot(home, "agent-vault")
+    vault_cfg = tmp_path / "persisted-vault-cfg"
+    vault_cfg.mkdir()
+
+    # Persist an applied forward migration journal with Vault restartOptions.
+    mig_dir = home / ".copilot-extensions" / "footprint-migration" / "m-applied-1"
+    mig_dir.mkdir(parents=True)
+    (mig_dir / "journal.json").write_text(
+        json.dumps({
+            "schema": "copilot-extensions.footprint-migration-journal",
+            "version": 1,
+            "migrationId": "m-applied-1",
+            "direction": "legacy-to-new",
+            "state": "applied",
+            "startedAt": "2026-12-23T00:00:00Z",
+            "restartOptions": {"agent-vault": ["--configuration-root", str(vault_cfg)]},
+        }),
+        encoding="utf-8",
+    )
+
+    # Seed an old held ledger record for Run\agent-dispatch, then rewrite and re-enable the legacy Run value.
+    old_legacy_cmd = f'powershell.exe -File "{home}\\.agent-dispatch\\old-serve.ps1"'
+    new_legacy_cmd = f'conhost.exe --headless powershell.exe -File "{home}\\.agent-dispatch\\serve-service.ps1"'
+    (home / ".copilot-extensions" / "footprint-migration" / "registrations.json").write_text(
+        json.dumps({
+            "schema": regs.LEDGER_SCHEMA,
+            "version": 1,
+            "held": {
+                "run-value:agent-dispatch": {
+                    "kind": backends.RUN_VALUE,
+                    "name": "agent-dispatch",
+                    "command": old_legacy_cmd,
+                    "apps": ["agent-dispatch"],
+                    "side": regs.LEGACY,
+                    "restoreOn": regs.LEGACY,
+                    "restore": {"approval": None},
+                    "heldBy": "m-applied-1",
+                }
+            },
+        }),
+        encoding="utf-8",
+    )
+    fake_reg = FakeWinreg()
+    fake_reg.keys[backends.RUN_KEY] = {"agent-dispatch": (new_legacy_cmd, FakeWinreg.REG_SZ)}
+    backend = backends.WindowsBackend(powershell=FakeTasks(), registry=fake_reg)
+
+    # Post-update reconcile passes no explicit vault_options -> recovers from journal & refreshes legacy Run ledger.
+    report = logon.reconcile(home, backend=backend, enforce_length_limit=False)
+    assert report["status"] == "ok"
+    assert report["registered"] == ["agent-vault"]
+    assert report["heldLegacyRun"] == ["run-value:agent-dispatch"]
+    assert not _is_run_enabled(fake_reg, "agent-dispatch")
+
+    cfg_doc = json.loads((home / ".copilot-extensions" / "apps" / "agent-vault" / "logon-config.json").read_text(encoding="utf-8"))
+    assert cfg_doc["configuration_root"] == str(vault_cfg)
+
+    # Rollback now sees the refreshed command and restores legacy Run\agent-dispatch cleanly.
+    _write_selector(home, "legacy")
+    align_legacy, errors = regs.Registrations(home, backend, windows=True).align("m-rb", regs.LEGACY)
+    assert errors == []
+    assert align_legacy["changed"] == []
+    assert "run-value:agent-dispatch" in align_legacy["enabled"]
+    assert _is_run_enabled(fake_reg, "agent-dispatch")
 
 
 def test_reconcile_preserves_manual_operator_disable_and_enforces_260_unit_limit(
@@ -395,15 +476,18 @@ def test_generated_logon_ps1_launches_all_three_services_and_fails_closed_on_hol
     )
     assert report["registered"] == ["agent-dispatch", "agent-vault", "agent-bridge"]
 
-    def _run_script(app: str) -> subprocess.CompletedProcess[str]:
+    def _run_script(app: str, *, extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
         env = {
             k: v for k, v in os.environ.items()
             if k.upper() not in {
                 "PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV", "AGENT_RT_ROOT",
                 "AGENT_DISPATCH_INSTALL_DIR", "AGENT_VAULT_HOME", "AGENT_BRIDGE_INSTALL_DIR",
+                "LOGON_TEST_INHIBIT_DISPATCH",
             }
         }
         env["LOGON_TEST_OUT"] = str(out_log)
+        if extra_env:
+            env.update(extra_env)
         return subprocess.run(
             [
                 str(PWSH), "-NoProfile", "-ExecutionPolicy", "Bypass",
@@ -434,8 +518,14 @@ def test_generated_logon_ps1_launches_all_three_services_and_fails_closed_on_hol
     assert by_mod["agent_bridge"]["argv"] == ["__source-start"]
     assert by_mod["agent_bridge"]["AGENT_BRIDGE_INSTALL_DIR"] == str(app_roots["agent-bridge"])
 
-    # 2. Fail closed on legacy selector, active fence, recovery hold, and active maintenance.
+    # 2. Dispatch automatic admission inhibition exits 3 without invoking __source-start.
     out_log.unlink()
+    inhibited = _run_script("agent-dispatch", extra_env={"LOGON_TEST_INHIBIT_DISPATCH": "1"})
+    assert inhibited.returncode == 3
+    assert not out_log.exists()
+
+    # 3. Fail closed on legacy selector, active fence, unresolved recovery (corrupt selector),
+    #    canonical enter_maintenance() marker/sidecar, and active maintenance notice.
     _write_selector(home, "legacy")
     assert _run_script("agent-dispatch").returncode == 0
     assert not out_log.exists()
@@ -449,18 +539,49 @@ def test_generated_logon_ps1_launches_all_three_services_and_fails_closed_on_hol
     assert not out_log.exists()
     fence.unlink()
 
+    # Unresolved recovery (corrupt selector) blocks; once selector is repaired to 'new',
+    # a leftover recovery marker does NOT suppress startup.
     recovery = mig_dir / "recovery"
     recovery.write_text("m-1\n", encoding="ascii")
+    _write_selector(home, "corrupt")
     assert _run_script("agent-vault").returncode == 0
     assert not out_log.exists()
+    _write_selector(home, "new")
+    assert _run_script("agent-bridge").returncode == 0
+    assert out_log.is_file()
+    out_log.unlink()
     recovery.unlink()
 
-    maint = home / ".copilot-extensions" / "maintenance.json"
-    maint.write_text(
-        json.dumps({"version": 1, "status": "active", "ownerSessionId": "s1", "startedAt": "2026-12-23T00:00:00Z", "summary": "hold"}),
+    # Canonical enter_maintenance() marker + sidecar (no 'status' field).
+    suite = home / ".copilot-extensions"
+    maint_marker = suite / "maintenance"
+    maint_sidecar = suite / "maintenance.json"
+    maint_marker.write_text("", encoding="utf-8")
+    maint_sidecar.write_text(
+        json.dumps({
+            "schema": "copilot-extensions.installation-maintenance",
+            "version": 1,
+            "owner": "test",
+            "pid": os.getpid(),
+            "reason": "migration",
+        }),
         encoding="utf-8",
     )
     assert _run_script("agent-dispatch").returncode == 0
+    assert not out_log.exists()
+    maint_marker.unlink()
+    # Sidecar alone with canonical schema also holds.
+    assert _run_script("agent-dispatch").returncode == 0
+    assert not out_log.exists()
+    maint_sidecar.unlink()
+
+    # Vault fails closed when logon-config.json is corrupt or its configuration_root disappears.
+    cfg_file = app_roots["agent-vault"] / logon.LOGON_CONFIG_NAME
+    vault_cfg_dir.rmdir()
+    assert _run_script("agent-vault").returncode == 0
+    assert not out_log.exists()
+    cfg_file.write_text("{broken-json", encoding="utf-8")
+    assert _run_script("agent-vault").returncode == 0
     assert not out_log.exists()
 
 

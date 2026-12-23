@@ -1,10 +1,9 @@
 {
-  "schema_version": 1,
+  "comment": "Reconcile idempotent Windows install-footprint=new user-logon startup for agent-dispatch, locked agent-vault, and agent-bridge while holding stale legacy HKCU Run entries for rollback-safe migration",
   "changes": [
     {
       "plugin": "worktree-manager",
-      "bump": "patch",
-      "summary": "Reconcile idempotent Windows install-footprint=new user-logon startup for agent-dispatch, locked agent-vault, and agent-bridge while holding stale legacy HKCU Run entries for rollback-safe migration"
+      "type": "patch"
     }
   ]
 }

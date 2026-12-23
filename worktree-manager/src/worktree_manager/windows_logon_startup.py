@@ -174,58 +174,102 @@ def _vault_configuration_root(options: Sequence[str]) -> str | None:
         if any(ch in candidate for ch in ("\r", "\n", "\0")):
             return None
         path = Path(candidate)
-        if path.is_absolute() and path.is_dir() and not _is_reparse_or_link(path):
+        if path.is_absolute() and _ordinary_dir(path):
             return str(path)
         return None
     return None
 
 
+def _persisted_vault_options(home: Path) -> tuple[str, ...]:
+    """Recover persisted Vault startup options from applied/owed migration journals."""
+    try:
+        applied = states.latest_applied(home)
+    except (OSError, ValueError):
+        applied = None
+    if isinstance(applied, dict):
+        raw = applied.get("restartOptions")
+        if isinstance(raw, dict):
+            opts = raw.get("agent-vault")
+            if isinstance(opts, list) and all(isinstance(item, str) for item in opts):
+                return tuple(opts)
+    try:
+        owed = states.owed_start_options(home, forward=True, current="").get("agent-vault")
+    except (OSError, ValueError):
+        owed = None
+    return tuple(owed) if owed else ()
+
+
 def render_logon_script(spec: ResidentServiceSpec) -> str:
     """Render the self-checking, fail-closed PowerShell logon launcher for ``spec``."""
     args_literal = ", ".join(f"'{arg}'" for arg in spec.args)
-    vault_opts_block = ""
     if spec.app == "agent-vault":
         vault_opts_block = (
             "$cfgPath = Join-Path $appRoot 'logon-config.json'\n"
             "$prefixArgs = @()\n"
-            "if ([IO.File]::Exists($cfgPath)) {\n"
+            "if (Test-Path -LiteralPath $cfgPath) {\n"
             "    try {\n"
             "        $cfgItem = Get-Item -LiteralPath $cfgPath -Force -ErrorAction Stop\n"
-            "        if (-not $cfgItem.PSIsContainer -and -not ($cfgItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $cfgItem.Length -le 4096) {\n"
-            "            $cfgDoc = [IO.File]::ReadAllText($cfgItem.FullName) | ConvertFrom-Json -ErrorAction Stop\n"
-            f"            if ($cfgDoc -is [pscustomobject] -and [string]$cfgDoc.schema -ceq '{LOGON_CONFIG_SCHEMA}' -and $cfgDoc.version -eq 1 -and $cfgDoc.configuration_root -is [string] -and $cfgDoc.configuration_root) {{\n"
-            "                if ([IO.Path]::IsPathRooted($cfgDoc.configuration_root) -and [IO.Directory]::Exists($cfgDoc.configuration_root)) {\n"
-            "                    $prefixArgs = @('--configuration-root', [string]$cfgDoc.configuration_root)\n"
-            "                }\n"
-            "            }\n"
-            "        }\n"
-            "    } catch {}\n"
+            "        if ($cfgItem.PSIsContainer -or ($cfgItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $cfgItem.Length -gt 4096) { exit 0 }\n"
+            "        $cfgDoc = [IO.File]::ReadAllText($cfgItem.FullName) | ConvertFrom-Json -ErrorAction Stop\n"
+            f"        if (-not ($cfgDoc -is [pscustomobject]) -or [string]$cfgDoc.schema -cne '{LOGON_CONFIG_SCHEMA}' -or $cfgDoc.version -ne 1 -or -not ($cfgDoc.configuration_root -is [string]) -or -not $cfgDoc.configuration_root) {{ exit 0 }}\n"
+            "        $cfgRoot = [string]$cfgDoc.configuration_root\n"
+            "        if (-not [IO.Path]::IsPathRooted($cfgRoot) -or -not (Test-OrdinaryPath $cfgRoot -Directory)) { exit 0 }\n"
+            "        $prefixArgs = @('--configuration-root', $cfgRoot)\n"
+            "    } catch { exit 0 }\n"
             "}\n"
         )
     else:
         vault_opts_block = "$prefixArgs = @()\n"
 
+    if spec.app == "agent-dispatch":
+        admission_block = (
+            "& $python -I -B -X utf8 -c \"from agent_dispatch.action_controls import action_decision; "
+            "d = action_decision('automatic-runtime-reconcile', automatic=True); "
+            "raise SystemExit(3 if d.inhibited or d.error else 0)\"\n"
+            "if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }\n"
+        )
+    else:
+        admission_block = ""
+
     return (
         f"{LOGON_SCRIPT_MARKER}\n"
         "$ErrorActionPreference = 'Stop'\n"
+        "function Test-OrdinaryPath {\n"
+        "    param([Parameter(Mandatory)][string]$Path, [switch]$Directory)\n"
+        "    try {\n"
+        "        $full = [IO.Path]::GetFullPath($Path)\n"
+        "        $item = Get-Item -LiteralPath $full -Force -ErrorAction Stop\n"
+        "        if ($Directory) { if (-not $item.PSIsContainer) { return $false } } else { if ($item.PSIsContainer) { return $false } }\n"
+        "        $cur = $full\n"
+        "        while ($cur) {\n"
+        "            $attr = [IO.File]::GetAttributes($cur)\n"
+        "            if ($attr -band [IO.FileAttributes]::ReparsePoint) { return $false }\n"
+        "            $parent = [IO.Path]::GetDirectoryName($cur)\n"
+        "            if (-not $parent -or $parent -ceq $cur) { break }\n"
+        "            $cur = $parent\n"
+        "        }\n"
+        "        return $true\n"
+        "    } catch { return $false }\n"
+        "}\n"
+        "\n"
         "$appRoot = $PSScriptRoot\n"
+        "if (-not (Test-OrdinaryPath $appRoot -Directory)) { exit 0 }\n"
         "$appsDir = Split-Path -Parent $appRoot\n"
         "$suite = Split-Path -Parent $appsDir\n"
         "if ((Split-Path -Leaf $appsDir) -cne 'apps' -or (Split-Path -Leaf $suite) -cne '.copilot-extensions') { exit 0 }\n"
         "\n"
-        "# 1. Fail closed unless install-footprint is strictly 'new'.\n"
+        "# 1. Fail closed unless install-footprint is strictly 'new' (also blocks unresolved recovery).\n"
         "$selPath = Join-Path $suite 'install-footprint'\n"
-        "if (-not [IO.File]::Exists($selPath)) { exit 0 }\n"
+        "if (-not (Test-OrdinaryPath $selPath)) { exit 0 }\n"
         "try {\n"
         "    $selItem = Get-Item -LiteralPath $selPath -Force -ErrorAction Stop\n"
-        "    if (($selItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $selItem.Length -gt 64) { exit 0 }\n"
+        "    if ($selItem.Length -gt 64) { exit 0 }\n"
         "    $selRaw = [IO.File]::ReadAllText($selItem.FullName)\n"
         "} catch { exit 0 }\n"
         "if ($selRaw -cne 'new' -and $selRaw -cne \"new`n\" -and $selRaw -cne \"new`r`n\") { exit 0 }\n"
         "\n"
-        "# 2. Respect active footprint-migration fences and unresolved recovery holds.\n"
+        "# 2. Respect active footprint-migration copy-window fences.\n"
         "$migDir = Join-Path $suite 'footprint-migration'\n"
-        "if ([IO.File]::Exists((Join-Path $migDir 'recovery'))) { exit 0 }\n"
         "$fencePath = Join-Path $migDir 'fence'\n"
         "if ([IO.File]::Exists($fencePath)) {\n"
         "    try {\n"
@@ -235,36 +279,36 @@ def render_logon_script(spec: ResidentServiceSpec) -> str:
         "    } catch { exit 0 }\n"
         "}\n"
         "\n"
-        "# 3. Respect an active maintenance notice.\n"
+        "# 3. Respect canonical enter_maintenance() marker/sidecar and active maintenance notices.\n"
+        "if (Test-Path -LiteralPath (Join-Path $suite 'maintenance')) { exit 0 }\n"
         "$maintPath = Join-Path $suite 'maintenance.json'\n"
         "if ([IO.File]::Exists($maintPath)) {\n"
         "    try {\n"
         "        $maint = [IO.File]::ReadAllText($maintPath) | ConvertFrom-Json -ErrorAction Stop\n"
-        "        if ($maint -is [pscustomobject] -and $maint.version -eq 1 -and [string]$maint.status -ceq 'active') { exit 0 }\n"
-        "    } catch {}\n"
+        "        if ($maint -is [pscustomobject] -and $maint.version -eq 1 -and ([string]$maint.status -ceq 'active' -or [string]$maint.schema -ceq 'copilot-extensions.installation-maintenance')) { exit 0 }\n"
+        "    } catch { exit 0 }\n"
         "}\n"
         "\n"
-        "# 4. Resolve a complete, non-reparse selected slot.\n"
+        "# 4. Resolve a complete, non-reparse selected slot, completion marker, and interpreter.\n"
         "$python = $null\n"
         "foreach ($selName in @('current-version', 'last-known-good')) {\n"
         "    $mPath = Join-Path $appRoot $selName\n"
-        "    if (-not [IO.File]::Exists($mPath)) { continue }\n"
+        "    if (-not (Test-OrdinaryPath $mPath)) { continue }\n"
         "    try { $ver = [IO.File]::ReadAllText($mPath).Trim() } catch { continue }\n"
         "    if (-not $ver -or $ver -cnotmatch '^[0-9][0-9A-Za-z._+-]*$') { continue }\n"
         "    $slot = Join-Path (Join-Path $appRoot 'versions') $ver\n"
-        "    $slotItem = Get-Item -LiteralPath $slot -Force -ErrorAction SilentlyContinue\n"
-        "    if (-not $slotItem -or -not $slotItem.PSIsContainer -or ($slotItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }\n"
-        "    $venvItem = Get-Item -LiteralPath (Join-Path $slot '.venv') -Force -ErrorAction SilentlyContinue\n"
-        "    if ($venvItem -and ($venvItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }\n"
+        "    if (-not (Test-OrdinaryPath $slot -Directory)) { continue }\n"
+        "    $completePath = Join-Path $slot '.install-complete.json'\n"
+        "    if (-not (Test-OrdinaryPath $completePath)) { continue }\n"
         "    try {\n"
-        "        $rawComplete = [IO.File]::ReadAllText((Join-Path $slot '.install-complete.json'))\n"
+        "        $rawComplete = [IO.File]::ReadAllText($completePath)\n"
         "        if ($rawComplete -cnotmatch '^\\{\"version\": \"[^\"\\\\]+\", \"completed_at\": \"[^\"\\\\]+\", \"pid\": (0|[1-9][0-9]*)(, \"payload_hash\": \"[^\"\\\\]+\")?\\}$') { continue }\n"
         "        $completeDoc = $rawComplete | ConvertFrom-Json -ErrorAction Stop\n"
         "        if (-not ($completeDoc -is [pscustomobject]) -or [string]$completeDoc.version -cne $ver) { continue }\n"
         "    } catch { continue }\n"
         "    foreach ($rel in @('.venv\\Scripts\\python.exe', 'Scripts\\python.exe')) {\n"
         "        $cand = Join-Path $slot $rel\n"
-        "        if (Test-Path -LiteralPath $cand -PathType Leaf) { $python = $cand; break }\n"
+        "        if (Test-OrdinaryPath $cand) { $python = $cand; break }\n"
         "    }\n"
         "    if ($python) { break }\n"
         "}\n"
@@ -275,6 +319,7 @@ def render_logon_script(spec: ResidentServiceSpec) -> str:
         "$env:AGENT_RT_ROOT = $appRoot\n"
         "$env:PYTHONUTF8 = '1'\n"
         f"{vault_opts_block}"
+        f"{admission_block}"
         f"$cmdArgs = @('-I', '-B', '-X', 'utf8', '-m', '{spec.module}') + $prefixArgs + @({args_literal})\n"
         "& $python @cmdArgs\n"
         "exit $LASTEXITCODE\n"
@@ -362,12 +407,11 @@ def _write_run_value(registry: Any, name: str, command: str) -> None:
         registry.SetValueEx(key, name, 0, reg_sz, command)
 
 
-def _is_owned_script_command(command: object, script_path: Path) -> bool:
+def _is_owned_script_command(command: object, expected_cmd: str) -> bool:
+    """True only when ``command`` equals the canonical managed Run command (ignoring slash/case)."""
     if not isinstance(command, str):
         return False
-    folded = command.replace("/", "\\").casefold()
-    target = str(script_path).replace("/", "\\").casefold()
-    return target in folded
+    return command.replace("/", "\\").casefold() == expected_cmd.replace("/", "\\").casefold()
 
 
 def _hold_stale_legacy_run_values(
@@ -377,10 +421,12 @@ def _hold_stale_legacy_run_values(
 ) -> list[str]:
     """Disable enabled legacy HKCU Run entries for managed services via StartupApproved + ledger.
 
-    Preserves the legacy Run value's exact command string and records its prior
-    ``StartupApproved\\Run`` state in ``footprint-migration/registrations.json``
-    with ``restoreOn: "legacy"`` so ``footprint migrate --rollback`` restores it
-    cleanly. Never touches SSH carriers or foreign Run entries.
+    Preserves the legacy Run value's exact command string and records/refreshes its
+    current command and ``StartupApproved\\Run`` state in
+    ``footprint-migration/registrations.json`` with ``restoreOn: "legacy"`` so
+    ``footprint migrate --rollback`` restores it cleanly even if it was rewritten
+    and re-enabled after an earlier hold. Never touches SSH carriers or foreign
+    Run entries.
     """
     matcher = registrations_mod.Matcher(home, windows=True)
     held_ledger = registrations_mod.read_ledger(home)
@@ -394,19 +440,18 @@ def _hold_stale_legacy_run_values(
         if not any(app in _MANAGED_APPS for app in match.apps):
             continue
         restore = backend.capture(reg)
-        if reg.key not in held_ledger:
-            held_ledger[reg.key] = {
-                "kind": reg.kind,
-                "name": reg.name,
-                "command": reg.command,
-                "apps": list(match.apps),
-                "side": match.side,
-                "restoreOn": registrations_mod.LEGACY,
-                "restore": restore,
-                "heldBy": migration_id,
-                "heldAt": "reconcile",
-            }
-            registrations_mod._write_ledger(home, held_ledger)
+        held_ledger[reg.key] = {
+            "kind": reg.kind,
+            "name": reg.name,
+            "command": reg.command,
+            "apps": list(match.apps),
+            "side": match.side,
+            "restoreOn": registrations_mod.LEGACY,
+            "restore": restore,
+            "heldBy": migration_id,
+            "heldAt": "reconcile",
+        }
+        registrations_mod._write_ledger(home, held_ledger)
         backend.disable(reg, restore)
         held_now.append(reg.key)
     return held_now
@@ -454,12 +499,16 @@ def reconcile(
     registry = backend.registry
     apps_root = states.suite_root(home) / "apps"
     existing_run = _read_run_values(registry)
+    existing_by_fold: dict[str, tuple[str, object]] = {
+        name.casefold(): (name, value) for name, value in existing_run.items()
+    }
     registered: list[str] = []
     unchanged: list[str] = []
     skipped: list[dict[str, str]] = []
     errors: list[str] = []
 
-    vault_config_root = _vault_configuration_root(vault_options)
+    effective_vault_options = tuple(vault_options) if vault_options else _persisted_vault_options(home)
+    vault_config_root = _vault_configuration_root(effective_vault_options)
 
     for spec in RESIDENT_SERVICES:
         app_root = apps_root / spec.app
@@ -482,8 +531,10 @@ def reconcile(
             errors.append(f"{spec.app}: {error}")
             continue
 
-        current_val = existing_run.get(spec.run_name)
-        if current_val is not None and current_val != expected_cmd and not _is_owned_script_command(current_val, script_path):
+        matched_entry = existing_by_fold.get(spec.run_name.casefold())
+        existing_name = matched_entry[0] if matched_entry is not None else spec.run_name
+        current_val = matched_entry[1] if matched_entry is not None else None
+        if current_val is not None and not _is_owned_script_command(current_val, expected_cmd):
             skipped.append({"app": spec.app, "reason": "foreign-run-value"})
             continue
 
@@ -494,21 +545,21 @@ def reconcile(
                 config_changed = _write_vault_logon_config(app_root, vault_config_root)
             run_changed = current_val != expected_cmd
             if run_changed:
-                _write_run_value(registry, spec.run_name, expected_cmd)
-                existing_run[spec.run_name] = expected_cmd
+                _write_run_value(registry, existing_name, expected_cmd)
+                existing_by_fold[spec.run_name.casefold()] = (existing_name, expected_cmd)
             # Re-enable if a prior rollback held this exact new-footprint entry in the ledger;
             # never override a manual Task Manager disable that has no ledger entry.
             reenabled = False
-            reg_key = f"{backends.RUN_VALUE}:{spec.run_name}"
+            reg_key = f"{backends.RUN_VALUE}:{existing_name}"
             held_ledger = registrations_mod.read_ledger(home)
             entry = held_ledger.get(reg_key)
             if (
                 isinstance(entry, dict)
                 and entry.get("restoreOn") == registrations_mod.NEW
-                and entry.get("command") == expected_cmd
+                and _is_owned_script_command(entry.get("command"), expected_cmd)
             ):
                 backend.enable(
-                    backends.Registration(backends.RUN_VALUE, spec.run_name, expected_cmd, enabled=False),
+                    backends.Registration(backends.RUN_VALUE, existing_name, expected_cmd, enabled=False),
                     entry.get("restore") or {},
                 )
                 held_ledger.pop(reg_key, None)

@@ -19,6 +19,7 @@ from . import footprint_migration_lifecycle as lifecycle
 from . import footprint_migration_monitor as monitors
 from . import footprint_migration_preflight as preflight_mod
 from . import footprint_migration_processes as processes
+from . import footprint_migration_registration_backends as registration_backends
 from . import footprint_migration_registrations as registrations_mod
 from . import footprint_migration_services as services
 from . import footprint_migration_state as states
@@ -105,7 +106,7 @@ class ReceiverSteps:
             self.registrations if self.registrations is not None
             else registrations_mod.host_backend(context.home)
         )
-        if not isinstance(backend, registrations_mod.backends.WindowsBackend):
+        if not isinstance(backend, registration_backends.WindowsBackend):
             return None
         return windows_logon_startup.reconcile(
             context.home,
