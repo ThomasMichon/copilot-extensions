@@ -153,7 +153,7 @@
     {
       "name": "agent-conduct-guidance",
       "description": "Independent ambient conduct modules and scoped task-time procedures: useful autonomy and operator pre-clearance, decision-scoped operator questions, maintenance standby, consented elevation, multi-agent authority and custody, headless process hygiene, scratch-space hygiene, secret-pattern masking avoidance and skeptical blocker review. Optional assignment prompt/contract authoring imposes no delegation strategy.",
-      "version": "0.2.10-dev1",
+      "version": "0.2.11-dev1",
       "source": "plugins/agent-conduct-guidance"
     },
     {
