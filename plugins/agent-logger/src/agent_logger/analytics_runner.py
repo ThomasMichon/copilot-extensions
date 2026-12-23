@@ -154,6 +154,7 @@ def _run_windows_job_tree(
             **no_window_kwargs(),
         )
         deadline = time.monotonic() + float(timeout)
+        retained_cleanup = False
         try:
             returncode = proc.wait(timeout=float(timeout))
             if job is not None:
@@ -162,20 +163,34 @@ def _run_windows_job_tree(
                     if remaining <= 0:
                         raise subprocess.TimeoutExpired(argv, timeout)
                     time.sleep(min(0.05, remaining))
-        except BaseException:
+        except BaseException as exc:
             if job is not None:
+                owned_job = job
+
+                def _retry_windows_cleanup(retry_deadline: float) -> None:
+                    rem = max(0.05, retry_deadline - time.monotonic())
+                    if owned_job.handle:
+                        owned_job.terminate_and_wait(rem)
+                    rem2 = max(0.05, retry_deadline - time.monotonic())
+                    proc.wait(timeout=rem2)
+
                 try:
-                    job.terminate_and_wait(_CLEANUP_RESERVE_SECONDS)
-                finally:
-                    job.close()
+                    _retry_windows_cleanup(time.monotonic() + _CLEANUP_RESERVE_SECONDS)
+                except BaseException as cleanup_exc:
+                    retained_cleanup = True
+                    raise OwnedCleanupError(
+                        proc,
+                        owned_job,
+                        cleanup_retry=_retry_windows_cleanup,
+                        phase="job-retire",
+                        cause=cleanup_exc,
+                        process_settlement="unconfirmed",
+                        job_settlement="unconfirmed",
+                    ) from exc
                 job = None
-            try:
-                proc.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                pass
             raise
         finally:
-            if job is not None:
+            if job is not None and not retained_cleanup:
                 job.close()
         out_fh.seek(0)
         err_fh.seek(0)
@@ -184,11 +199,50 @@ def _run_windows_job_tree(
         return subprocess.CompletedProcess(argv, returncode, stdout=stdout, stderr=stderr)
 
 
+def _posix_group_is_empty(proc: subprocess.Popen[bytes]) -> bool:
+    """Return True only when *proc*'s dedicated POSIX group has no live members.
+
+    Requires *proc* to remain unreaped so its PID/PGID cannot be recycled.
+    Uses ``_zombie_only_group`` on Darwin and ``/proc/<pid>/stat`` on Linux.
+    """
+    if sys.platform == "darwin":
+        return _zombie_only_group(proc)
+    pgid = proc.pid
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return False
+    for entry in proc_root.iterdir():
+        name = entry.name
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        try:
+            stat_text = (entry / "stat").read_text(encoding="ascii", errors="replace")
+        except OSError:
+            continue
+        _, sep, tail = stat_text.rpartition(") ")
+        if not sep:
+            continue
+        fields = tail.split()
+        if len(fields) < 3:
+            continue
+        state = fields[0]
+        try:
+            pgrp = int(fields[2])
+        except ValueError:
+            continue
+        if pgrp != pgid:
+            continue
+        if pid != proc.pid or state not in {"Z", "X", "x"}:
+            return False
+    return True
+
+
 def _settle_posix_group_unreaped(proc: subprocess.Popen[bytes]) -> None:
     """Retire *proc*'s dedicated POSIX process group before reaping *proc*."""
     def _settle_until(deadline: float) -> None:
         _retire_posix_group(proc)
-        while not _zombie_only_group(proc):
+        while not _posix_group_is_empty(proc):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("POSIX process group still has active members")
@@ -218,18 +272,21 @@ def _run_posix_owned_tree(
         tempfile.TemporaryFile() as out_fh,
         tempfile.TemporaryFile() as err_fh,
     ):
-        proc = subprocess.Popen(
+        proc, _ = spawn_sync_in_kill_on_close_job(
             argv,
+            require_job=False,
+            allow_breakaway=False,
             stdin=subprocess.DEVNULL,
             stdout=out_fh,
             stderr=err_fh,
             start_new_session=True,
+            **no_window_kwargs(),
         )
         deadline = time.monotonic() + float(timeout)
         try:
             while True:
                 exited = _observe_unreaped(proc) is not None
-                if exited and _zombie_only_group(proc):
+                if exited and _posix_group_is_empty(proc):
                     returncode = proc.wait(timeout=2.0)
                     break
                 remaining = deadline - time.monotonic()

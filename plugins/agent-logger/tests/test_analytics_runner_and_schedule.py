@@ -545,6 +545,84 @@ def test_owned_cleanup_error_retries_settlement_and_reraises_when_unconfirmed(
         run_configured_analytics(cfg_st, runner=_raise_unconfirmed, platform_name="win32")
 
 
+def test_windows_job_cleanup_failure_retains_handle_and_exit0_command_succeeds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exit-0 command succeeds on both Linux and Windows; Job terminate failure retains handle."""
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    from agent_logger.analytics_runner import _run_windows_job_tree
+
+    # 1. Real exit-0 command succeeds end-to-end (exercises Linux /proc group check on Linux CI)
+    home = tmp_path / "home"
+    corpus = tmp_path / "sessions"
+    out_dir = tmp_path / "analytics"
+    _write_sample_corpus(corpus)
+    ok_marker = tmp_path / "exit0.ok"
+    ok_script = tmp_path / "ok_trigger.py"
+    ok_script.write_text(
+        f"import pathlib\npathlib.Path({str(ok_marker)!r}).write_text('ok', encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    _write_config(
+        home,
+        {
+            "analytics": {
+                "enabled": True,
+                "corpus_root": str(corpus),
+                "out_dir": str(out_dir),
+                "on_complete": {
+                    "mode": "command",
+                    "command": [sys.executable, str(ok_script)],
+                    "timeout_seconds": 15,
+                },
+            }
+        },
+    )
+    res = run_configured_analytics(load_config(home=home, include_repo=False))
+    assert res["status"] == "ok"
+    assert res["trigger"]["status"] == "ok"
+    assert ok_marker.read_text(encoding="utf-8") == "ok"
+
+    # 2. Failed Job terminate_and_wait() preserves Job handle in OwnedCleanupError without closing
+    class _FakeProc:
+        pid = 99999
+        returncode: int | None = None
+
+        def wait(self, timeout: float | None = None) -> int:
+            raise subprocess.TimeoutExpired(["fake"], 1)
+
+    class _FailingJob:
+        def __init__(self) -> None:
+            self.handle = 12345
+            self.closed = False
+            self.terminate_calls = 0
+
+        def terminate_and_wait(self, timeout_seconds: float) -> None:
+            self.terminate_calls += 1
+            raise TimeoutError("still active")
+
+        def close(self) -> None:
+            self.closed = True
+            self.handle = 0
+
+    fake_proc = _FakeProc()
+    fake_job = _FailingJob()
+    monkeypatch.setattr(
+        "agent_logger.analytics_runner.spawn_sync_in_kill_on_close_job",
+        lambda *a, **kw: (fake_proc, fake_job),
+    )
+    with pytest.raises(OwnedCleanupError) as exc_info:
+        _run_windows_job_tree(["fake"], timeout=1)
+    assert exc_info.value.job is fake_job
+    assert fake_job.closed is False
+    assert fake_job.terminate_calls == 1
+    with pytest.raises(TimeoutError):
+        exc_info.value.retry_cleanup(deadline=time.monotonic() + 2.0)
+    assert fake_job.terminate_calls == 2
+    assert fake_job.closed is False
+
+
 def test_reconcile_analytics_scheduled_task_lifecycle_and_legacy_migration(
     tmp_path: Path,
 ) -> None:

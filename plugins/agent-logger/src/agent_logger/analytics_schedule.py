@@ -82,17 +82,20 @@ def _resolve_python(home: Path) -> Path:
     raise RuntimeError(f"agent-logger runtime interpreter not found in {slot}")
 
 
-def _terminate_tree(proc: subprocess.Popen[bytes], job: JobHandle | None) -> None:
+def _terminate_tree(proc: subprocess.Popen[bytes], job: JobHandle | None) -> bool:
+    """Terminate *proc*/Job with bounded retry; return True only when confirmed empty."""
     if job is not None:
-        try:
-            job.terminate_and_wait(_CLEANUP_RESERVE_SECONDS)
-        finally:
-            job.close()
-        try:
-            proc.wait(timeout=1.0)
-        except subprocess.TimeoutExpired:
-            pass
-        return
+        for _attempt in range(2):
+            try:
+                job.terminate_and_wait(_CLEANUP_RESERVE_SECONDS)
+            except (OSError, TimeoutError):
+                continue
+            try:
+                proc.wait(timeout=2.0)
+                return True
+            except subprocess.TimeoutExpired:
+                return False
+        return False
     deadline = time.monotonic() + _CLEANUP_RESERVE_SECONDS
     if os.name != "nt":
         try:
@@ -107,7 +110,7 @@ def _terminate_tree(proc: subprocess.Popen[bytes], job: JobHandle | None) -> Non
     grace = min(5.0, max(0.1, _CLEANUP_RESERVE_SECONDS / 2.0))
     try:
         proc.wait(timeout=grace)
-        return
+        return True
     except subprocess.TimeoutExpired:
         pass
     if proc.poll() is None:
@@ -124,8 +127,10 @@ def _terminate_tree(proc: subprocess.Popen[bytes], job: JobHandle | None) -> Non
         remaining = max(0.1, deadline - time.monotonic())
         try:
             proc.wait(timeout=remaining)
+            return True
         except subprocess.TimeoutExpired:
-            pass
+            return False
+    return True
 
 
 def main() -> int:
@@ -138,6 +143,7 @@ def main() -> int:
         stream.write(f"[{_now_utc()}] start\\n")
         stream.flush()
         job: JobHandle | None = None
+        retained_cleanup = False
         try:
             python_exe = _resolve_python(home)
             env = {
@@ -170,11 +176,18 @@ def main() -> int:
                     f"terminating job/process pid={proc.pid}\\n"
                 )
                 stream.flush()
-                _terminate_tree(proc, job)
-                job = None
-                stream.write(f"[{_now_utc()}] exit=124 (timed out)\\n")
+                settled = _terminate_tree(proc, job)
+                if settled:
+                    job = None
+                    stream.write(f"[{_now_utc()}] exit=124 (timed out, tree settled)\\n")
+                    stream.flush()
+                    return 124
+                retained_cleanup = True
+                stream.write(
+                    f"[{_now_utc()}] exit=125 (timed out, cleanup unconfirmed; job retained)\\n"
+                )
                 stream.flush()
-                return 124
+                return 125
             stream.write(f"[{_now_utc()}] exit={returncode}\\n")
             stream.flush()
             return returncode
@@ -183,7 +196,7 @@ def main() -> int:
             stream.flush()
             return 1
         finally:
-            if job is not None:
+            if job is not None and not retained_cleanup:
                 job.close()
 
 
