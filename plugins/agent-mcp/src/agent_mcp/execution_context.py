@@ -77,10 +77,13 @@ def semantic_environment(cfg: Any, *, trace_bookkeeping: bool = False) -> dict[s
     return environment
 
 
-def _identity(cfg: Any, key: str, *, trace_bookkeeping: bool = False) -> str:
-    # Dynamic acquisition, resilient reconnectable stdio, and routed/CLI execution
-    # need direct execution rather than retained-pipe shared custody.
-    if (
+def _identity(
+    cfg: Any, key: str, *, trace_bookkeeping: bool = False, scoped: bool = False,
+) -> str:
+    # Global shared serve excludes dynamic-auth, HTTP, resilient-stdio, and
+    # routed bridges; private per-scope warm hosts (scoped=True) isolate their
+    # pool per caller scope and still verify exact config/env/cwd equivalence.
+    if not scoped and (
         cfg.routing is not None
         or cfg.server.type != "stdio"
         or cfg.server.uses_resilient_stdio
@@ -116,18 +119,20 @@ def _identity(cfg: Any, key: str, *, trace_bookkeeping: bool = False) -> str:
     return hmac.new(bytes.fromhex(key), data, hashlib.sha256).hexdigest()
 
 
-def request_fields(handle: Any, bridge: str) -> dict[str, Any]:
+def request_fields(handle: Any, bridge: str, *, scoped: bool = False) -> dict[str, Any]:
     from . import incoming
     from .config import load_config
 
     if incoming.launch_generation() is None:
         return {}  # unmanaged development retains its existing peer contract
     return fields_for_peer(
-        load_config(bridge, repository_root=Path.cwd()), incoming._ping(handle),
+        load_config(bridge, repository_root=Path.cwd()),
+        incoming._ping(handle),
+        scoped=scoped,
     )
 
 
-def fields_for_peer(cfg: Any, reply: Any) -> dict[str, Any]:
+def fields_for_peer(cfg: Any, reply: Any, *, scoped: bool = False) -> dict[str, Any]:
     """Bind this caller's complete context to an already authenticated peer."""
     peer = reply.get("execution_context") if isinstance(reply, dict) else None
     if not isinstance(peer, dict) or peer.get("contract") != _CONTRACT:
@@ -140,7 +145,7 @@ def fields_for_peer(cfg: Any, reply: Any) -> dict[str, Any]:
             raise ValueError("invalid context key length")
         mode = peer.get("trace_bookkeeping")
         trace_bookkeeping = type(mode) is int and mode == 1
-        digest = _identity(cfg, key, trace_bookkeeping=trace_bookkeeping)
+        digest = _identity(cfg, key, trace_bookkeeping=trace_bookkeeping, scoped=scoped)
     except (ValueError, TypeError) as exc:
         raise SharingUnavailable("caller execution context cannot be qualified") from exc
     context: dict[str, Any] = {"contract": _CONTRACT, "digest": digest}
@@ -155,6 +160,7 @@ def load_config(
     loader: Callable[..., Any],
     *,
     repository_root: Path | None,
+    scoped: bool = False,
 ) -> Any:
     from . import incoming
 
@@ -167,7 +173,7 @@ def load_config(
     if type(mode) is not int or mode not in (0, 1):
         raise SharingUnavailable("unsupported caller trace-bookkeeping identity mode")
     cfg = loader(bridge, repository_root=repository_root)
-    expected = _identity(cfg, _KEY, trace_bookkeeping=mode == 1)
+    expected = _identity(cfg, _KEY, trace_bookkeeping=mode == 1, scoped=scoped)
     actual = supplied.get("digest")
     if not isinstance(actual, str) or not hmac.compare_digest(actual, expected):
         raise SharingUnavailable("caller execution context differs; no work accepted")

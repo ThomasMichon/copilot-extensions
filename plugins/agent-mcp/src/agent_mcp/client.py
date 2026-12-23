@@ -247,11 +247,19 @@ class OneShotSession:
                         await transport.aclose()
 
     async def force_close_transport(self) -> None:
-        """Close/reap the owned transport or router directly after a timed-out teardown."""
+        """Close/reap the owned transport or router targets directly after a timed-out teardown."""
         if self._client is not None:
             self._client.fail_pending("one-shot session force-closing")
         if self._router is not None:
-            await self._router.aclose()
+            router_any: Any = self._router
+            sessions = list(router_any._sessions.values())
+            router_any._sessions.clear()
+            router_any._session_configs.clear()
+            if sessions:
+                await asyncio.gather(
+                    *(s.force_close_transport() for s in sessions),
+                    return_exceptions=True,
+                )
         if self._transport is not None:
             await self._transport.aclose()
 

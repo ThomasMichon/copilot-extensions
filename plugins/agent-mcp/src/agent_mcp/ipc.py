@@ -206,11 +206,17 @@ async def request_via_socket(
                 if layout is not None
                 else None
             )
+            req.update(await asyncio.to_thread(
+                execution_context.request_fields,
+                socket_path,
+                str(req.get("bridge") or ""),
+                scoped=True,
+            ))
         else:
             admission = await asyncio.to_thread(incoming.ensure_current, socket_path)
-        req.update(await asyncio.to_thread(
-            execution_context.request_fields, socket_path, str(req.get("bridge") or ""),
-        ))
+            req.update(await asyncio.to_thread(
+                execution_context.request_fields, socket_path, str(req.get("bridge") or ""),
+            ))
         if admission is not None:
             req["generation"] = admission.generation
             req["runtime_root"] = admission.root

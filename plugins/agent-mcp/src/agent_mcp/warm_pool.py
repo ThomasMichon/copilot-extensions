@@ -239,6 +239,12 @@ class WarmPool:
         if keys:
             await asyncio.gather(*(self._evict(key) for key in keys), return_exceptions=True)
 
+    def close_budget(self) -> float:
+        """Total bounded time needed for ``close_all()`` including transport escalation."""
+        drain = max(0.0, self._evict_timeout)
+        close = max(0.0, self._close_timeout)
+        return drain + close + 2.0
+
     @property
     def size(self) -> int:
         return len(self._entries) + self._opening

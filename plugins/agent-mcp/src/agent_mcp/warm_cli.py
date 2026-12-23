@@ -99,26 +99,37 @@ def _read_meta(socket_path: Path) -> dict[str, Any]:
         return {}
 
 
+def _is_confirmed_dead_error(exc: BaseException) -> bool:
+    """True only when a connect failure proves no listener exists on the handle."""
+    cause = exc.__cause__ if isinstance(exc, sockio.HostUnreachableError) else exc
+    if isinstance(cause, (ConnectionRefusedError, FileNotFoundError)):
+        return True
+    if isinstance(exc, sockio.HostUnreachableError) and cause is None:
+        # Missing sidecar on Windows ("no serve endpoint for ...").
+        return "no serve endpoint" in str(exc)
+    return False
+
+
 def _probe_warm(socket_path: Path, *, timeout: float = 1.5) -> tuple[str, dict[str, Any] | None]:
     """Classify a warm host handle as ``alive``, ``dead``, or ``inconclusive``.
 
-    Only confirmed connection-refused / absent-socket errors return ``dead``;
-    a timeout or transient read failure returns ``inconclusive`` so callers
-    never unlink a live host's endpoint under load.
+    Applies ``timeout`` to both connection establishment and reply reading, and
+    returns ``dead`` only on confirmed refused/absent endpoints so transient
+    timeouts or permission errors never unlink a live host's handle.
     """
+    deadline = time.monotonic() + timeout
     try:
-        conn, token = sockio._connect(str(socket_path))
-    except (ConnectionRefusedError, FileNotFoundError, sockio.HostUnreachableError):
-        return "dead", None
-    except OSError:
-        return "inconclusive", None
+        conn, token = sockio._connect(str(socket_path), timeout=timeout)
+    except OSError as exc:
+        return ("dead", None) if _is_confirmed_dead_error(exc) else ("inconclusive", None)
     try:
-        conn.settimeout(timeout)
+        remaining = max(0.05, deadline - time.monotonic())
+        conn.settimeout(remaining)
         req: dict[str, Any] = {"op": "ping"}
         if token is not None:
             req["token"] = token
         conn.sendall((json.dumps(req) + "\n").encode("utf-8"))
-        line = sockio._read_ack_line(conn)
+        line = sockio._read_ack_line(conn, deadline=deadline)
         reply = json.loads(line) if line else None
         if isinstance(reply, dict) and reply.get("ok") is True:
             return "alive", reply
@@ -153,21 +164,23 @@ def _host_matches_generation(reply: dict[str, Any]) -> bool:
 
 
 def _shutdown_warm(socket_path: Path, *, timeout: float = 2.0) -> bool:
-    """Send a clean shutdown op to a warm host."""
+    """Send a clean shutdown op to a warm host with bounded connect and I/O."""
+    deadline = time.monotonic() + timeout
     try:
-        conn, token = sockio._connect(str(socket_path))
+        conn, token = sockio._connect(str(socket_path), timeout=timeout)
     except OSError:
         return False
     try:
-        conn.settimeout(timeout)
+        remaining = max(0.05, deadline - time.monotonic())
+        conn.settimeout(remaining)
         req: dict[str, Any] = {"op": "shutdown"}
         if token is not None:
             req["token"] = token
         conn.sendall((json.dumps(req) + "\n").encode("utf-8"))
-        line = sockio._read_ack_line(conn)
+        line = sockio._read_ack_line(conn, deadline=deadline)
         reply = json.loads(line) if line else None
         return isinstance(reply, dict) and reply.get("ok") is True
-    except (OSError, ValueError):
+    except (TimeoutError, OSError, ValueError):
         return False
     finally:
         sockio._close(conn)
@@ -459,9 +472,12 @@ def try_serve_call(
         return None
     ref = _abs_bridge_ref(bridge_ref)
     try:
-        resp = asyncio.run(
-            ipc.call_via_socket(sock, ref, tool, arguments, skip_admission=skip_admission)
-        )
+        if skip_admission:
+            resp = asyncio.run(
+                ipc.call_via_socket(sock, ref, tool, arguments, skip_admission=True)
+            )
+        else:
+            resp = asyncio.run(ipc.call_via_socket(sock, ref, tool, arguments))
     except (incoming.AdmissionRefused, incoming.OutcomeUnknown) as exc:
         print(f"agent-mcp call: {exc}", file=sys.stderr)
         return 1
@@ -490,9 +506,12 @@ def cmd_tools(args: argparse.Namespace) -> int:
     if sock is not None:
         ref = _abs_bridge_ref(args.bridge)
         try:
-            resp = asyncio.run(
-                ipc.list_tools_via_socket(sock, ref, skip_admission=skip_admission)
-            )
+            if skip_admission:
+                resp = asyncio.run(
+                    ipc.list_tools_via_socket(sock, ref, skip_admission=True)
+                )
+            else:
+                resp = asyncio.run(ipc.list_tools_via_socket(sock, ref))
             if isinstance(resp, dict) and resp.get("ok") and isinstance(resp.get("tools"), list):
                 tools = resp["tools"]
         except incoming.AdmissionRefused as exc:
@@ -610,16 +629,28 @@ def cmd_warm(args: argparse.Namespace) -> int:
                 with contextlib.suppress(OSError):
                     _meta_path(sock).unlink(missing_ok=True)
                 cleaned = True
-            stopped.append({"scope": e["scope"], "stopped": was_stopped, "cleaned": cleaned})
+            failed = not was_stopped and not cleaned
+            stopped.append({
+                "scope": e["scope"],
+                "stopped": was_stopped,
+                "cleaned": cleaned,
+                "failed": failed,
+            })
+        any_failed = any(row["failed"] for row in stopped)
         if args.json:
             print(json.dumps({"stopped": stopped}))
         elif not stopped:
             print("No matching warm MCP hosts to stop.")
         else:
             for row in stopped:
-                label = "stopped" if row["stopped"] else "cleaned stale"
+                if row["stopped"]:
+                    label = "stopped"
+                elif row["cleaned"]:
+                    label = "cleaned stale"
+                else:
+                    label = "failed to stop"
                 print(f"{label}: {row['scope']}")
-        return 0
+        return 1 if any_failed else 0
     return 2
 
 

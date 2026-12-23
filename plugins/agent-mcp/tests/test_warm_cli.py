@@ -396,3 +396,164 @@ def test_effective_scope_binds_caller_cwd_for_installed_runtime(
     eff, host_cwd = warm_cli._effective_scope("session:1", proj)
     assert host_cwd == proj.resolve()
     assert str(proj.resolve()) in eff
+
+
+async def test_server_close_completes_pool_transport_escalation(tmp_path: Path) -> None:
+    """Server._close() must give WarmPool enough budget to run force_close_transport."""
+    sock = tmp_path / "serve.sock"
+    pool = WarmPool(idle_timeout=60.0, evict_timeout=0.05, close_timeout=0.1)
+    server = Server(
+        sock, pool=pool, idle_timeout=0, close_grace=0.1,
+        enable_lease=False, publish_control=False,
+    )
+
+    class _HungEscalate:
+        cfg = parse_config({"server": {"type": "http", "url": "http://127.0.0.1:9"}, "auth": {"kind": "none"}})
+        forced = False
+
+        async def __aexit__(self, *_: Any) -> None:
+            await asyncio.sleep(60.0)
+
+        async def force_close_transport(self) -> None:
+            self.forced = True
+
+    from agent_mcp.warm_pool import _WarmEntry
+
+    sess = _HungEscalate()
+    pool._entries["k"] = _WarmEntry(sess)  # type: ignore[arg-type]
+    pool._key_locks["k"] = asyncio.Lock()
+
+    task = asyncio.create_task(server.serve_forever())
+    await _wait_ready(sock)
+    server.stop()
+    await asyncio.wait_for(task, timeout=3.0)
+    assert sess.forced is True
+    assert pool.size == 0
+    assert serve_socket_if_available(str(sock)) is None
+
+
+async def test_routed_force_close_bypasses_hung_policy() -> None:
+    """OneShotSession.force_close_transport() reaps routed targets even if policy.aclose hangs."""
+    from agent_mcp.client import OneShotSession
+    from agent_mcp.routing import RoutedCore
+
+    cfg = parse_config({
+        "routing": {
+            "parameter": "org",
+            "catalog": "a",
+            "targets": {
+                "a": {"server": {"type": "http", "url": "http://127.0.0.1:9"}, "auth": {"kind": "none"}},
+            },
+        },
+    })
+    core: Any = RoutedCore(cfg)
+
+    class _HungPolicy:
+        async def aclose(self) -> None:
+            await asyncio.sleep(60.0)
+
+    class _FakeTargetSession:
+        forced = False
+
+        async def force_close_transport(self) -> None:
+            self.forced = True
+
+    target_sess = _FakeTargetSession()
+    core._policies["a"] = _HungPolicy()
+    core._sessions["a"] = target_sess
+    session = OneShotSession(cfg)
+    session._router = core
+
+    await asyncio.wait_for(session.force_close_transport(), timeout=1.0)
+    assert target_sess.forced is True
+    assert not core._sessions
+
+
+def test_probe_warm_treats_timeout_and_permission_causes_as_inconclusive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_mcp import sockio
+
+    sock = tmp_path / "warm.sock"
+
+    def _timeout_connect(*_a: Any, **_kw: Any) -> Any:
+        try:
+            raise TimeoutError("timed out")
+        except TimeoutError as exc:
+            raise sockio.HostUnreachableError("timeout") from exc
+
+    monkeypatch.setattr(sockio, "_connect", _timeout_connect)
+    assert warm_cli._probe_warm(sock)[0] == "inconclusive"
+
+    def _refused_connect(*_a: Any, **_kw: Any) -> Any:
+        try:
+            raise ConnectionRefusedError("refused")
+        except ConnectionRefusedError as exc:
+            raise sockio.HostUnreachableError("refused") from exc
+
+    monkeypatch.setattr(sockio, "_connect", _refused_connect)
+    assert warm_cli._probe_warm(sock)[0] == "dead"
+
+
+async def test_superseded_host_still_answers_ping_and_shutdown_but_refuses_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After runtime selection changes, old host still probes/shuts down cleanly."""
+    from agent_mcp import incoming
+
+    sock = tmp_path / "serve.sock"
+    server = Server(sock, idle_timeout=60.0, enable_lease=False, publish_control=False)
+    task = asyncio.create_task(server.serve_forever())
+    await _wait_ready(sock)
+    try:
+        monkeypatch.setattr(incoming, "accepts", lambda _s, _r: False)
+        pong = await request_via_socket(sock, {"op": "ping"}, skip_admission=True)
+        assert pong and pong["ok"] is True
+        refused = await request_via_socket(
+            sock, {"op": "call", "bridge": "x", "tool": "t"}, skip_admission=True,
+        )
+        assert refused and refused["ok"] is False
+        assert "generation changed" in refused["error"]
+        shut = await request_via_socket(sock, {"op": "shutdown"}, skip_admission=True)
+        assert shut and shut["ok"] is True
+        await asyncio.wait_for(task, timeout=2.0)
+    finally:
+        if not task.done():
+            server.stop()
+            await asyncio.wait_for(task, timeout=2.0)
+
+
+def test_scoped_execution_context_accepts_http_routed_and_command_auth() -> None:
+    from agent_mcp import execution_context
+
+    http_cmd_cfg = parse_config({
+        "server": {"type": "http", "url": "https://example.invalid/mcp"},
+        "auth": {"kind": "command", "command": ["echo", "tok"], "parse": "raw"},
+    })
+    key = "ab" * 32
+    with pytest.raises(execution_context.SharingUnavailable):
+        execution_context._identity(http_cmd_cfg, key, scoped=False)
+    digest = execution_context._identity(http_cmd_cfg, key, scoped=True)
+    assert len(digest) == 64
+
+
+def test_warm_stop_reports_failure_and_returns_nonzero_on_inconclusive_host(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    home = tmp_path / "mcp-home"
+    home.mkdir()
+    monkeypatch.setenv("AGENT_MCP_HOME", str(home))
+    sock = warm_cli.warm_socket_path("stuck-scope", home)
+    sock.parent.mkdir(parents=True, exist_ok=True)
+    warm_cli._write_meta(sock, {"scope": "stuck-scope", "pid": 99999})
+    handle = sock if _HAS_AF_UNIX else _endpoint_path(sock)
+    handle.write_text(json.dumps({"port": 12345, "token": "t"}), encoding="utf-8")
+
+    monkeypatch.setattr(warm_cli, "_probe_warm", lambda *a, **kw: ("inconclusive", None))
+    rc = cli.main(["warm", "stop", "--scope", "stuck-scope"])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "failed to stop: stuck-scope" in out
+    assert handle.exists()

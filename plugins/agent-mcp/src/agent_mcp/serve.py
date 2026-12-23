@@ -200,6 +200,7 @@ class Server:
         self._control_server: asyncio.AbstractServer | None = None
         self._connections: set[asyncio.Task[Any]] = set()
         self._busy_connections: set[asyncio.Task[Any]] = set()
+        self._attached_connections: set[asyncio.Task[Any]] = set()
         self._closing = False
         # A caller-supplied token (the cutover CLI injects one via
         # AGENT_MCP_CONTROL_TOKEN so it knows the token of a daemon it spawns
@@ -304,10 +305,9 @@ class Server:
         if self._token is not None and req.get("token") != self._token:
             return {"ok": False, "error": "unauthorized"}
         op = req.get("op")
-        if not incoming.accepts(self, req):
-            return {"ok": False, "error": "serving generation changed; request not accepted"}
         if op == "ping":
-            # Health probes must not reset the idle self-eviction clock.
+            # Health/generation probes remain readable even after selection moves
+            # so callers can identify and retire superseded hosts; never resets idle.
             return {
                 **incoming.ping_reply(self), "configuration_context": CONTEXT_VERSION,
                 "caller_path": True,
@@ -315,6 +315,8 @@ class Server:
             }
         if op == "shutdown":
             return {"ok": True}
+        if not incoming.accepts(self, req):
+            return {"ok": False, "error": "serving generation changed; request not accepted"}
         self._touch()  # real work resets the idle self-evict clock
         if op in ("call", "list"):
             bridge = req.get("bridge")
@@ -323,7 +325,9 @@ class Server:
             try:
                 root = request_root(req)
                 cfg = execution_context.load_config(
-                    bridge, req, load_config, repository_root=root)
+                    bridge, req, load_config, repository_root=root,
+                    scoped=not self._publish_control,
+                )
             except Exception as exc:
                 return execution_context.config_failure(exc)
             raw_caller_path = req.get("caller_path")
@@ -462,6 +466,9 @@ class Server:
         session = BridgeSession(cfg, sink)
         # Opening an upstream is live work too: reserve before the first await,
         # or a slow connect can let the idle sweeper evict this host mid-attach.
+        owner = asyncio.current_task()
+        if owner is not None:
+            self._attached_connections.add(owner)
         self._attached += 1
         self._touch()
         try:
@@ -502,6 +509,8 @@ class Server:
                 except Exception as exc:
                     log.warning("session aclose error for %s: %s", bridge, exc)
             finally:
+                if owner is not None:
+                    self._attached_connections.discard(owner)
                 self._attached -= 1
                 self._touch()
                 log.info("session detached: %s (%d live)", bridge, self._attached)
@@ -650,30 +659,34 @@ class Server:
         if self._control_server is not None:
             self._control_server.close()
         background = {task for task in (sweeper, late_lease) if task is not None}
-        connections = set(self._connections)
-        for task in background | (connections - self._busy_connections):
+        attached = set(self._attached_connections)
+        non_attached = set(self._connections) - attached
+        for task in background | (non_attached - self._busy_connections):
             task.cancel()
-        tasks = background | connections
-        if tasks:
-            timeout = self._close_grace if self._close_grace > 0 else None
-            _, pending = await asyncio.wait(tasks, timeout=timeout)
+        bounded = background | non_attached
+        if bounded:
+            _, pending = await asyncio.wait(
+                bounded, timeout=self._close_grace if self._close_grace > 0 else None,
+            )
             if pending:
                 log.warning("serve: %d task(s) did not finish in %.1fs; cancelling",
                             len(pending), self._close_grace)
                 for task in pending:
                     task.cancel()
                 await asyncio.wait(pending, timeout=1.0)
+        if attached:
+            await asyncio.gather(*attached, return_exceptions=True)
         wc = asyncio.create_task(server.wait_closed())
         await asyncio.wait({wc}, timeout=2.0)
         if not wc.done():
             wc.cancel()
         await self._stop_control_listener()
-        pc = asyncio.create_task(self.pool.close_all())
-        _, p_pending = await asyncio.wait(
-            {pc}, timeout=self._close_grace if self._close_grace > 0 else None,
+        pool_budget = (
+            max(self._close_grace, self.pool.close_budget()) if self._close_grace > 0 else None
         )
-        if p_pending:
-            log.warning("serve: warm pool close timed out after %.1fs", self._close_grace)
+        pc = asyncio.create_task(self.pool.close_all())
+        if (await asyncio.wait({pc}, timeout=pool_budget))[1]:
+            log.warning("serve: warm pool close timed out after %.1fs", pool_budget or 0.0)
             pc.cancel()
         self._cleanup_endpoint()
 
@@ -889,10 +902,12 @@ class Server:
             while True:
                 await asyncio.sleep(interval)
                 if self._publish_control and await source_serving.inspect_replacement(self):
-                    log.info("serve: ready replacement published; draining displaced owner")
-                    self._draining = True
-                    self._stop.set()
-                    return
+                    if not self._draining:
+                        log.info("serve: ready replacement published; draining displaced owner")
+                        self._draining = True
+                    if self._attached == 0:
+                        self._stop.set()
+                        return
                 await self.pool.sweep_idle()
                 self._maybe_idle_evict()
         except asyncio.CancelledError:
@@ -901,22 +916,16 @@ class Server:
     def _maybe_idle_evict(self) -> None:
         """Self-evict when idle for ``idle_timeout`` or past ``max_lifetime``."""
         now = time.monotonic()
-        if (
-            self._max_lifetime > 0
-            and self._attached == 0
-            and not self._busy_connections
-            and now - self._started_at >= self._max_lifetime
-        ):
+        if (self._max_lifetime > 0 and self._attached == 0
+                and not self._busy_connections and now - self._started_at >= self._max_lifetime):
             log.info("serve: reached max lifetime %.0fs; evicting host", self._max_lifetime)
             self._stop.set()
             return
-        if self._idle_timeout <= 0:
-            return
-        if self._attached > 0 or self.pool.size > 0:
+        if self._idle_timeout <= 0 or self._attached > 0 or self.pool.size > 0:
             return
         if now - self._last_active > self._idle_timeout:
-            log.info("serve: idle for %.0fs with no attached sessions; "
-                     "evicting host", self._idle_timeout)
+            log.info("serve: idle for %.0fs with no attached sessions; evicting host",
+                     self._idle_timeout)
             self._stop.set()
 
 
