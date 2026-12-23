@@ -10,6 +10,8 @@ if not "%PY:\WindowsApps\=%"=="%PY%" set "PY=?"
 if "%PY%"=="?" for %%P in (py.exe) do if not "%%~$PATH:P"=="" set "PY=%%~$PATH:P"
 if not "%PY:\WindowsApps\=%"=="%PY%" set "PY=?"
 if /i "%PY:~-6%"=="py.exe" set "PYARGS=-3"
+if "%PY%"=="?" call :try_venv "%USERPROFILE%\.copilot-extensions\apps\agent-worktrees"
+if "%PY%"=="?" call :try_venv "%USERPROFILE%\.agent-worktrees"
 set "PYTHONDONTWRITEBYTECODE=1"
 set "PYTHONUTF8=1"
 rem Leave the payload directory so plugin updates never find it held open.
@@ -22,4 +24,15 @@ if not "%PY%"=="?" if exist "%~dp0hook_client.py" (
 )
 rem No interpreter or client was started, so stdin is still available.
 "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%~dp0tool-hook-fallback.ps1" %1
+exit /b 0
+
+:try_venv
+if not exist "%~1\current-version" exit /b 0
+for /f "usebackq delims=" %%V in ("%~1\current-version") do (
+    if exist "%~1\versions\%%V\.venv\Scripts\python.exe" (
+        set "PY=%~1\versions\%%V\.venv\Scripts\python.exe"
+        exit /b 0
+    )
+    exit /b 0
+)
 exit /b 0
