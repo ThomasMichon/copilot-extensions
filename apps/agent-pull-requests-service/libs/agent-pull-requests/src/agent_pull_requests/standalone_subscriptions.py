@@ -11,7 +11,9 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
+import time
 from typing import Any
+import weakref
 
 from .dynamic_subscriptions import (
     DEFAULT_PR_MAX_STALENESS_SECONDS,
@@ -92,10 +94,16 @@ def _try_master_subscription(
             return False, None, str(exc)
     if client is None:
         return False, None, ""
+    outage = _active_master_outage(client)
+    if outage is not None:
+        return False, None, str(outage)
     try:
         repo_val = payload.get("repo")
         if isinstance(repo_val, str) and repo_val.strip() and hasattr(client, "for_repo"):
             client = client.for_repo(repo_val.strip())
+            scoped_outage = _active_master_outage(client)
+            if scoped_outage is not None:
+                return False, None, str(scoped_outage)
         if not client.supports_dynamic_subscriptions():
             return False, None, ""
         if operation == "ensure":
@@ -104,7 +112,11 @@ def _try_master_subscription(
             return True, client.retire_subscription(payload), ""
         if operation == "observe":
             return True, client.observe_subscription(payload), ""
-    except (MasterUnavailableError, ValueError, OSError) as exc:
+    except MasterUnavailableError as exc:
+        if exc.code in _MASTER_OUTAGE_BACKOFF_CODES:
+            _record_master_outage(client, exc)
+        return False, None, str(exc)
+    except (ValueError, OSError) as exc:
         return False, None, str(exc)
     return False, None, ""
 
@@ -526,45 +538,229 @@ def read_cached_snapshot(
     return None
 
 
+MASTER_OUTAGE_BACKOFF_SECONDS = 30.0
+_MASTER_OUTAGE_BACKOFF_CODES = frozenset({
+    "master_unreachable",
+    "master_timeout",
+    "master_http_error",
+    "master_credential_unavailable",
+})
+_CLIENT_OUTAGES: weakref.WeakKeyDictionary[Any, tuple[float, Any]] = weakref.WeakKeyDictionary()
+
+
+def _client_now(client: Any) -> float:
+    mono = getattr(client, "_monotonic", None)
+    return float(mono()) if callable(mono) else time.monotonic()
+
+
+def _record_master_outage(client: Any, exc: Any, *, backoff_seconds: float = MASTER_OUTAGE_BACKOFF_SECONDS) -> None:
+    if client is None:
+        return
+    try:
+        _CLIENT_OUTAGES[client] = (_client_now(client) + max(0.0, float(backoff_seconds)), exc)
+    except TypeError:
+        pass
+
+
+def _active_master_outage(client: Any) -> Any | None:
+    if client is None:
+        return None
+    try:
+        entry = _CLIENT_OUTAGES.get(client)
+    except TypeError:
+        return None
+    if entry is None:
+        return None
+    expires_at, exc = entry
+    if _client_now(client) < expires_at:
+        return exc
+    try:
+        _CLIENT_OUTAGES.pop(client, None)
+    except TypeError:
+        pass
+    return None
+
+
+MASTER_FALLBACK_ERROR_CODES = frozenset({
+    "master_unreachable",
+    "master_timeout",
+    "master_http_error",
+    "master_inventory_incomplete",
+    "master_inventory_stale",
+    "master_pr_not_found",
+    "master_pr_stale",
+    "master_pr_observation_error",
+    "master_pr_facts_unavailable",
+    "master_credential_unavailable",
+    "master_target_unconfigured",
+})
+
+
+def master_fallback_code(exc: BaseException) -> str | None:
+    """Return error code when a federated-master failure permits direct forge fallback.
+
+    Security and integrity errors (identity mismatch, refused redirect, invalid or
+    oversize response) remain fail-closed and return ``None``.
+    """
+    from .master_federation import MasterUnavailableError
+
+    if isinstance(exc, MasterUnavailableError) and exc.code in MASTER_FALLBACK_ERROR_CODES:
+        return exc.code
+    return None
+
+
 def refine_config_from_master(
     args: Any, repo: str, config: ResolvedRepoConfig, *, state_root: Path,
 ) -> tuple[ResolvedRepoConfig, Any]:
-    """Adopt an unbound target's authoritative provider/endpoint from a covering federated master."""
-    from .master_cli import resolve_client_for_args
-    from .repo_config import normalize_protocol
-
-    client = resolve_client_for_args(args, state_root=state_root)
-    if client is None:
-        return config, None
-    scoped = client.for_repo(repo) if hasattr(client, "for_repo") else client
-    if config.binding_concrete or getattr(args, "protocol", None) or getattr(args, "api_base", None):
-        return config, scoped
-    target = scoped.resolve_target(repo)
-    if target is None:
-        return config, scoped
+    """Adopt or verify an unbound/inferred target's provider/endpoint from a covering federated master."""
     from contextlib import suppress
 
+    from .master_cli import resolve_client_for_args
     from .master_federation import MasterUnavailableError
+    from .repo_config import normalize_protocol
+    from .repository_contract import endpoint_matches
+
+    try:
+        client = resolve_client_for_args(args, state_root=state_root)
+    except MasterUnavailableError as exc:
+        if master_fallback_code(exc) is None or not config.binding_concrete:
+            raise
+        return config, None
+    except (ValueError, OSError):
+        if not config.binding_concrete:
+            raise
+        return config, None
+    if client is None:
+        return config, None
+    def _handle_outage(exc: Any, *clients: Any) -> tuple[ResolvedRepoConfig, Any]:
+        if master_fallback_code(exc) is None:
+            raise exc
+        if exc.code in _MASTER_OUTAGE_BACKOFF_CODES:
+            for item in clients:
+                _record_master_outage(item, exc)
+        if not config.binding_concrete:
+            raise MasterUnavailableError(
+                exc.code,
+                f"{exc}; target {repo!r} has no concrete local binding — "
+                "pass explicit --protocol/--api-base or bind the repository locally",
+                retryable=getattr(exc, "retryable", False),
+                refresh_hint_sent=getattr(exc, "refresh_hint_sent", False),
+            ) from exc
+        return config, clients[-1]
+
+    existing_outage = _active_master_outage(client)
+    if existing_outage is not None:
+        return _handle_outage(existing_outage, client)
+    try:
+        scoped = client.for_repo(repo) if hasattr(client, "for_repo") else client
+    except MasterUnavailableError as exc:
+        return _handle_outage(exc, client)
+    except (ValueError, OSError):
+        if not config.binding_concrete:
+            raise
+        return config, client
+    explicit_proto = normalize_protocol(getattr(args, "protocol", None))
+    explicit_api_raw = str(getattr(args, "api_base", None) or "").strip()
+    try:
+        explicit_api = _normalize_api_base(explicit_api_raw) if explicit_api_raw else ""
+    except ValueError:
+        explicit_api = ""
+
+    # Already concretely bound from local config (not merely inferred): nothing to refine.
+    if config.binding_concrete and config.source != "inferred":
+        return config, scoped
+
+    scoped_outage = _active_master_outage(scoped)
+    if scoped_outage is not None:
+        return _handle_outage(scoped_outage, client, scoped)
+    try:
+        target = scoped.resolve_target(repo)
+    except MasterUnavailableError as exc:
+        return _handle_outage(exc, client, scoped)
+    except (ValueError, OSError):
+        if not config.binding_concrete:
+            raise
+        return config, scoped
+    if target is None:
+        return config, scoped
 
     # Prime discovery metadata before caching per-target capabilities so subsequent
     # supports_dynamic_subscriptions() checks do not clear scoped._bindings.
     with suppress(MasterUnavailableError, ValueError, OSError):
         scoped.supports_dynamic_subscriptions()
-    binding = scoped._binding(target)
-    proto = normalize_protocol(binding.provider)
-    if proto is None:
+    try:
+        binding = scoped._binding(target)
+    except MasterUnavailableError as exc:
+        return _handle_outage(exc, client, scoped)
+    except (ValueError, OSError):
+        if not config.binding_concrete:
+            raise
         return config, scoped
-    norm_ep = _normalize_api_base(binding.endpoint)
-    if proto == "github" and norm_ep in {"https://github.com", "https://api.github.com"}:
-        norm_ep = ""
-    changed = proto != config.protocol or norm_ep != _normalize_api_base(config.api_base)
+
+    if hasattr(binding, "repo"):
+        bound_repo = str(getattr(binding, "repo", "") or "").strip()
+        if not bound_repo or bound_repo.casefold() != repo.casefold():
+            raise MasterUnavailableError(
+                "master_identity_mismatch",
+                f"expected {repo!r}, got {bound_repo!r}",
+            )
+
+    proto = normalize_protocol(getattr(binding, "provider", None))
+    if proto is None:
+        raise MasterUnavailableError(
+            "master_identity_mismatch",
+            f"unsupported or missing master provider {getattr(binding, 'provider', None)!r} for {repo!r}",
+        )
+    raw_ep = _normalize_api_base(getattr(binding, "endpoint", "") or "")
+    if not raw_ep:
+        raise MasterUnavailableError(
+            "master_identity_mismatch",
+            f"missing master endpoint for {repo!r} (provider={proto!r})",
+        )
+    norm_ep = "" if (proto == "github" and raw_ep in {"https://github.com", "https://api.github.com"}) else raw_ep
+
+    # Treat both explicit CLI flags and already-concrete inferred bindings (such as a
+    # checkout remote or an ADO org/Project/repo slug) as constraints before promoting.
+    # A concrete public github.com binding carries api_base="" and must remain pinned to
+    # public GitHub rather than being redirected to a GitHub Enterprise master.
+    config_api = _normalize_api_base(config.api_base) if config.api_base else ""
+    if config.protocol == "github" and config_api in {"https://github.com", "https://api.github.com"}:
+        config_api = ""
+    concrete_public_github = (
+        config.binding_concrete
+        and config.protocol == "github"
+        and not config_api
+        and explicit_proto is None
+        and not explicit_api
+    )
+    constrained_proto = explicit_proto or (config.protocol if config.binding_concrete else None)
+    constrained_api = explicit_api or (config_api if config.binding_concrete else "")
+
+    if constrained_proto is not None and constrained_proto != proto:
+        return config, scoped
+    if concrete_public_github and norm_ep:
+        return config, scoped
+    if constrained_api:
+        if proto == "github" and not norm_ep:
+            if constrained_api not in {"https://github.com", "https://api.github.com"}:
+                return config, scoped
+        elif not norm_ep or (
+            constrained_api != norm_ep and not endpoint_matches(proto, norm_ep, constrained_api)
+        ):
+            return config, scoped
+
+    effective_api = constrained_api or norm_ep
+    if proto == "github" and effective_api in {"https://github.com", "https://api.github.com"}:
+        effective_api = ""
+    changed = proto != config.protocol or effective_api != _normalize_api_base(config.api_base)
     return replace(
         config,
         protocol=proto,
-        api_base=norm_ep,
+        api_base=effective_api,
+        source="master",
         binding_concrete=True,
-        token_command="" if changed else config.token_command,
-        token_env="" if changed else config.token_env,
+        token_command="" if (changed or config.source == "inferred") else config.token_command,
+        token_env="" if (changed or config.source == "inferred") else config.token_env,
     ), scoped
 
 
@@ -574,17 +770,31 @@ def fetch_from_master_if_covered(
 ) -> tuple[PRSnapshot, dict[str, Any]] | None:
     """Fetch PR state from the configured federated master when it covers ``repo``."""
     from .master_cli import _master_binding_matches, resolve_client_for_args
+    from .master_federation import MasterUnavailableError
 
     active = client if client is not None else resolve_client_for_args(args, state_root=state_root)
     if active is None:
         return None
-    if hasattr(active, "for_repo"):
-        active = active.for_repo(repo)
-    has_binding = config.binding_concrete or bool(getattr(args, "protocol", None) or getattr(args, "api_base", None))
-    if has_binding:
-        if not _master_binding_matches(active, repo, config.protocol, config.api_base):
+    outage = _active_master_outage(active)
+    if outage is not None:
+        raise outage
+    root_client = active
+    try:
+        if hasattr(active, "for_repo"):
+            active = active.for_repo(repo)
+        scoped_outage = _active_master_outage(active)
+        if scoped_outage is not None:
+            raise scoped_outage
+        has_binding = config.binding_concrete or bool(getattr(args, "protocol", None) or getattr(args, "api_base", None))
+        if has_binding:
+            if not _master_binding_matches(active, repo, config.protocol, config.api_base):
+                return None
+            return active.fetch_pr(repo, number, expected_provider=config.protocol)
+        if not active.covers(repo):
             return None
-        return active.fetch_pr(repo, number, expected_provider=config.protocol)
-    if not active.covers(repo):
-        return None
-    return active.fetch_pr(repo, number, expected_provider=None)
+        return active.fetch_pr(repo, number, expected_provider=None)
+    except MasterUnavailableError as exc:
+        if exc.code in _MASTER_OUTAGE_BACKOFF_CODES:
+            _record_master_outage(root_client, exc)
+            _record_master_outage(active, exc)
+        raise

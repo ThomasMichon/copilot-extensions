@@ -6,9 +6,11 @@ import argparse
 import json
 import re
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from .cli_convergence import build_mutation_dry_run
+from .create_attribution import attributed_body
 from .protocol_base import ProtocolError, ResolvedToken, enforce_ado_mutation_allowed
 from .repo_config import ResolvedRepoConfig
 from .standalone_cli import emit_error
@@ -71,7 +73,7 @@ def find_reusable_open_pr(
             cand_head_repo and cand_head_repo.casefold() != repo.casefold()
         ):
             continue
-        return dict(item)
+        return {**item, "body": cand_status.get("body")}
     return None
 
 
@@ -147,8 +149,12 @@ def execute_create_dry_run(
     eff_body: str,
     explicit_head: object,
     config: ResolvedRepoConfig,
+    cwd: Path,
+    worktree_id: str | None,
+    source_head_sha: str,
+    peer_prefix: Callable[[], list[str]] | None,
 ) -> int:
-    """Verify body sections, credentials, and read-only target reachability for ``create --dry-run``."""
+    """Verify credentials, target reachability, and body/source policy without publishing."""
     no_open = bool(getattr(args, "no_open", False))
     if no_open:
         prerequisites: dict[str, object] = {
@@ -161,6 +167,7 @@ def execute_create_dry_run(
             "credentials_verified": None,
             "target_reachable": None,
             "required_body_sections_ok": None,
+            "source_attribution_ok": None,
         }
     else:
         resolved_tok = _resolve_driver_token_once(driver, config)
@@ -195,6 +202,16 @@ def execute_create_dry_run(
             prerequisites["existing_pr_number"] = int(existing_pr["number"])
         if resolved_tok is not None and resolved_tok.auth_kind:
             prerequisites["auth_kind"] = resolved_tok.auth_kind
+        try:
+            attributed_body(
+                args, config, cwd=cwd, worktree_id=worktree_id, head=source_head_sha,
+                body=eff_body, existing=existing_pr, peer_prefix=peer_prefix, driver=driver,
+            )
+        except (ValueError, RuntimeError, OSError) as exc:
+            prerequisites["source_attribution_ok"] = False
+            emit_dry_run_error(str(exc), repo=repo, exc=exc, prerequisites=prerequisites)
+            return 2 if isinstance(exc, ValueError) else 1
+        prerequisites["source_attribution_ok"] = True
     args.repo = repo
     args.head = head
     args.base = base

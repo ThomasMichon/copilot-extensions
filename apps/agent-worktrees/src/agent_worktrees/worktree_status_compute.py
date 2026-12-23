@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import dataclasses
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import Any, Protocol
 
 from . import config as cfg
@@ -27,12 +27,21 @@ class _CleanupOwner(Protocol):
     ) -> git_ops.WorktreeStateInfo: ...
 
 
-def _worktree_status_fact(value: object, *, confirmed: bool, observed_at: float) -> dict[str, Any]:
+def _worktree_status_fact(
+    value: object,
+    *,
+    confirmed: bool,
+    observed_at: float,
+    unavailable: Sequence[str] | None = None,
+) -> dict[str, Any]:
     """Wrap one fact per the effort's response shape: never a single
     all-or-nothing freshness flag for the whole bundle (see the
     ``agent-worktrees-external-status-accelerator`` effort README's Phase 1
     design and the vision's ``marked-not-multiplied-uncertainty``)."""
-    return {"value": value, "confirmed": confirmed, "observed_at": observed_at}
+    fact: dict[str, Any] = {"value": value, "confirmed": confirmed, "observed_at": observed_at}
+    if unavailable:
+        fact["unavailable"] = list(unavailable)
+    return fact
 
 
 def refresh_unconfirmed_liveness(
@@ -228,11 +237,17 @@ def compute(
             # git_state above, rather than serializing the partial/default
             # verdict as if it were a real observation.
             facts["liveness"] = _worktree_status_fact(
-                _liveness_last_known(), confirmed=False, observed_at=time.time()
+                _liveness_last_known(),
+                confirmed=False,
+                observed_at=time.time(),
+                unavailable=verdict.unavailable_observations or None,
             )
-    except Exception:
+    except Exception as exc:
         facts["liveness"] = _worktree_status_fact(
-            _liveness_last_known(), confirmed=False, observed_at=time.time()
+            _liveness_last_known(),
+            confirmed=False,
+            observed_at=time.time(),
+            unavailable=[str(exc) or type(exc).__name__],
         )
 
     try:

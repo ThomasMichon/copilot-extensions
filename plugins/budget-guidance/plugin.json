@@ -1,7 +1,7 @@
 {
   "name": "budget-guidance",
   "description": "Read monthly quota and usage from the requesting Copilot session on demand.",
-  "version": "0.3.34-dev1",
+  "version": "0.3.35-dev1",
   "author": {
     "name": "Thomas Michon"
   },

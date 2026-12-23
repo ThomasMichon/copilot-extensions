@@ -21,6 +21,7 @@ from .cli_convergence import (
     sanitize_outbound_mentions,
 )
 from .cli_idempotency import IdempotencyLedger, ReconcileResult
+from .create_attribution import attributed_body
 from .dynamic_subscriptions import _normalize_api_base
 from .protocol_base import ProtocolError, strip_wip_title
 from .protocol_drivers import get_protocol_driver, resolve_driver_and_config
@@ -469,6 +470,7 @@ def run_create(
     watch_request: WatchRequest | None = None,
     state_root: Path | None = None,
     journal_claim: Callable[..., str | None] | None = None,
+    peer_prefix: Callable[[], list[str]] | None = None,
 ) -> int:
     json_mode = bool(getattr(args, "json", False))
     root = resolve_state_root(explicit=state_root)
@@ -501,7 +503,9 @@ def run_create(
                 f"--claimant-dir {explicit_claimant_dir!r} does not trace to a tracked local worktree"
             )
 
-        repo, _, config = resolve_target(args, verb="create", require_number=False)
+        repo, _, config = resolve_target(
+            args, verb="create", require_number=False, state_root=root,
+        )
         driver = get_protocol_driver(config.protocol)
         if config.has_roles:
             raise ValueError(
@@ -608,6 +612,8 @@ def run_create(
             return execute_create_dry_run(
                 args, driver=driver, repo=repo, head=head, base=base, eff_title=eff_title,
                 eff_body=eff_body, explicit_head=explicit_head, config=config,
+                cwd=cwd, worktree_id=worktree_id, source_head_sha=source_head_sha,
+                peer_prefix=peer_prefix,
             )
 
         # Resolve idempotency BEFORE pushing local commits so replays never re-push
@@ -643,10 +649,16 @@ def run_create(
             else None
         )
 
-        if existing_pr is None and not getattr(args, "no_open", False):
+        if not getattr(args, "no_open", False):
             try:
-                _validate_required_body_sections(eff_body, config.required_body_sections)
-            except ValueError:
+                if existing_pr is None:
+                    _validate_required_body_sections(eff_body, config.required_body_sections)
+                eff_body = attributed_body(
+                    args, config, cwd=cwd, worktree_id=worktree_id, head=source_head_sha,
+                    body=eff_body, existing=existing_pr,
+                    peer_prefix=peer_prefix, driver=driver,
+                )
+            except (ValueError, RuntimeError, OSError):
                 if ledger is not None:
                     ledger.release_not_attempted(scope, raw_key, token)
                 raise
@@ -791,7 +803,9 @@ def run_merge(
                 raise ValueError("--all cannot be combined with --number")
             if raw_key:
                 raise ValueError("--key is not supported with merge --all")
-            repo, _, config = resolve_target(args, verb="merge", require_number=False)
+            repo, _, config = resolve_target(
+                args, verb="merge", require_number=False, state_root=root,
+            )
             driver = get_protocol_driver(config.protocol)
             sweep_limit = 100
             open_prs = driver.list_pulls(repo, state="open", limit=sweep_limit, config=config)
@@ -847,7 +861,7 @@ def run_merge(
             print(json.dumps(out, indent=2, sort_keys=True))
             return 0
 
-        repo, number, config = resolve_pr_target(args, verb="merge")
+        repo, number, config = resolve_pr_target(args, verb="merge", state_root=root)
         driver = get_protocol_driver(config.protocol)
         method = str(getattr(args, "method", "squash") or "squash")
         explicit_now = bool(getattr(args, "now", False))

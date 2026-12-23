@@ -578,7 +578,7 @@ def test_review_round3_fail_closed_slot_remote_parked_and_cache_publisher(
 
     # 1. Refused/missing slot fails closed instead of falling back to ~/.agent-worktrees
     monkeypatch.delenv("AGENT_WORKTREES_HOME", raising=False)
-    monkeypatch.setattr(agent_plugin_runtime, "resolve_installed_plugin_slot", lambda _name: None)
+    monkeypatch.setattr(agent_plugin_runtime, "resolve_installed_plugin_slot", lambda _name, **_kw: None)
     assert terminal_bridge._default_runtime_home() is None
     assert terminal_bridge._resident_call("health", {}) is None
 

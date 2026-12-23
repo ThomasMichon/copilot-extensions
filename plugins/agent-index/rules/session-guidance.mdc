@@ -3,5 +3,5 @@ description: 'Search indexed repositories and configured sources'
 alwaysApply: true
 ---
 
-PATH: `agent-index` provides semantic and lexical search; verify hits at source.
+Prefer `agent-index` on PATH for enabled semantic and lexical sources: `status` checks coverage; `search "<query>" --limit 5 --json` finds leads. Verify at source.
 Read `instructions/agent-index/session-guidance.instructions.md` in the already-disclosed session folder if present. Its absence is not an error.

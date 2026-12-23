@@ -85,6 +85,18 @@ A worktree's active objective can span many Copilot sessions, context windows,
 phases, commits, and pull requests. Session succession is not worktree
 completion.
 
+- At start, resume and before publication, check the repository, branch,
+  `git status -sb`, staged and unstaged diffs, `agent-worktrees claims show`
+  and the target PR. A clean checkout can still have unpushed commits or
+  open PRs. Check each related worktree you own, not just the current one.
+- Stage only the intended paths or hunks. Coordinate overlapping edits with
+  their owner; don't reset, stash, publish or take over their changes.
+  Keep unrelated work out of the current review. Route separate findings
+  to their owner rather than expanding your assignment.
+- Before leaving the lane, account for WIP, commits, open reviews and holds.
+  Carry the branch, PR/head, outstanding actions and wake route into an
+  accepted handoff. A follow-up flag or archive alone transfers nothing.
+  For review through landing use `agent-pull-requests:pull-requests`.
 - Consuming a handoff starts a new relay leg; it is not evidence that the
   worktree is done. Re-read the founding request, continuing objective,
   successor work roster, and any cited effort or issue.

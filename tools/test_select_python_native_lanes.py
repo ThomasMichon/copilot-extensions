@@ -2,14 +2,80 @@
 
 from __future__ import annotations
 
+import re
+import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 import select_python_native_lanes as lanes
 
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github" / "workflows" / "python-selection-native.yml"
+DARWIN_TEST = "libs/agent-procutil/tests/test_darwin_caller_owned.py"
+
+
+def admits(condition: str, selection: dict[str, bool]) -> bool:
+    flags = []
+    for arm in condition.split("||"):
+        match = re.fullmatch(r"needs\.changes\.outputs\.(\w+) == 'true'", " ".join(arm.split()))
+        assert match is not None, arm
+        flags.append(match[1])
+    return any(selection[flag] for flag in flags)
+
+
+def test_darwin_test_only_admits_its_macos_job_and_both_proof_steps() -> None:
+    jobs = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]
+    selection = lanes.classify_paths([DARWIN_TEST, ".changefiles/test.json"])
+    assert jobs["changes"]["outputs"]["darwin_caller_owned"] == "${{ steps.select.outputs.darwin_caller_owned }}"
+    assert [name for name, job in jobs.items() if name != "changes" and admits(job["if"], selection)] == [
+        "macos-admission-a",
+    ]
+    steps = jobs["macos-admission-a"]["steps"]
+    proof_names = {
+        "Qualify native macOS support admission and owned-group cleanup",
+        "Require actual macOS support, bounded execution and caller-death controls",
+    }
+    proof = [step["if"] for step in steps if step.get("name") in proof_names]
+    assert len(proof) == 2
+    for paths in (
+        [DARWIN_TEST], ["plugins/agent-mcp/scripts/install.sh"],
+        ["libs/agent-procutil/src/agent_procutil/_darwin_caller_owned.py"], [],
+    ):
+        scoped = lanes.classify_paths(paths)
+        assert all(admits(condition, scoped) for condition in proof)
+        if not paths or paths[0].endswith("/_darwin_caller_owned.py"):
+            assert scoped["all"] and all(
+                admits(job["if"], scoped) for name, job in jobs.items() if name != "changes"
+            )
+
+
+def test_rename_into_darwin_test_keeps_old_subsystem(tmp_path: Path) -> None:
+    def git(*args: str) -> str:
+        return subprocess.check_output(
+            ["git", *args], cwd=tmp_path, encoding="utf-8",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), timeout=15,
+        ).strip()
+
+    git("init", "-q")
+    old = "plugins/agent-mcp/tests/test_previous.py"
+    (tmp_path / old).parent.mkdir(parents=True)
+    (tmp_path / old).write_text("def test_old():\n    pass\n", encoding="utf-8")
+    git("add", ".")
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "base")
+    base = git("rev-parse", "HEAD")
+    (tmp_path / DARWIN_TEST).parent.mkdir(parents=True)
+    git("mv", old, DARWIN_TEST)
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-qm", "rename")
+    selected = lanes.classify_paths(lanes.changed_files_from_git("pull_request", base, "HEAD", tmp_path) or [])
+    assert not selected["all"] and selected["mcp"] and selected["darwin_caller_owned"]
+
+
+@pytest.mark.parametrize("event", ["workflow_dispatch", "pull_request"])
+def test_unavailable_diff_retains_full_native_selection(event: str, tmp_path: Path) -> None:
+    selected = lanes.classify_paths(lanes.changed_files_from_git(event, "unavailable", "HEAD", tmp_path) or [])
+    assert all(selected.values())
 
 
 def test_single_plugin_change_selects_only_its_subsystem() -> None:
@@ -164,8 +230,6 @@ def test_every_workflow_trigger_path_selects_at_least_one_subsystem() -> None:
 
 
 def test_workflow_steps_have_valid_job_env_no_github_job_and_unique_junit_dirs() -> None:
-    import re
-
     text = WORKFLOW.read_text(encoding="utf-8")
     assert "github.job" not in text
     raw = yaml.safe_load(text)

@@ -54,20 +54,24 @@ agent-pull-requests [-p <project>] cursor   [--repo <owner/repo> --number <n>]
 agent-pull-requests [-p <project>] merge    [--repo <owner/repo> --number <n>] [--now] [--squash|--merge|--rebase] [--auto] [--delete-branch] [--key <k>] [--json]
 agent-pull-requests [-p <project>] ready    [--repo <owner/repo> --number <n>] [--json]
 agent-pull-requests [-p <project>] nudge    [--json]
-agent-pull-requests [-p <project>] complete [--dry-run] [--json]
+agent-pull-requests [-p <project>] complete --worktrees-command <path> [--dry-run] [--json]
 agent-pull-requests [-p <project>] diff     [--repo <owner/repo> --number <n>] [--json]
 agent-pull-requests [-p <project>] threads  [--repo <owner/repo> --number <n>] [--json]
 agent-pull-requests [-p <project>] comment  (--body <b> | --body-file <f>) [--repo <owner/repo> --number <n> --expected-head <sha> --operation-id <id>] [--json]
 agent-pull-requests [-p <project>] review   (--approve | --request-changes | --comment) [--body <b>] [--json]
 agent-pull-requests [-p <project>] abandon  --reason <r> [--confirm] [--json]
 agent-pull-requests [-p <project>] set      [--url <u>] [--number <n>] [--state <s>] [--branch <b>] [--json]
-agent-pull-requests [-p <project>] research [--repo <owner/repo>] [--json]
+agent-pull-requests [-p <project>] research --worktrees-command <path> [--repo <owner/repo>] [--json]
 agent-pull-requests [-p <project>] bar      [args...]
 agent-pull-requests [-p <project>] rounds   [args...]
 agent-pull-requests attribution parse (--text <t> | --body-file <f>) [--json]
 agent-pull-requests attribution sweep --repo <owner/repo> --worktrees-command <path> [--fleet] [--commands <f>] [--author <u>] [--owner-machine <m>] [--unattributed-only] [--match-patch-id] [--timeout <s>] [--overall-timeout <s>] [--max-output-bytes <n>] [--json]
 agent-pull-requests attribution decode <token-or-marker> --worktrees-command <path> [--json]
 ```
+
+For live provider research or local checkout reconciliation, pass the path
+to the trusted `agent-worktrees` launcher. Standalone `subscriptions
+resolve-config --json` shows local configuration, not live branch protection.
 
 ## Source attribution (`attribution`)
 
@@ -213,6 +217,32 @@ Reads one GitHub pull request and reports:
 - title and URL
 
 ## `create`
+
+For a tracked local source, native `create` uses the Worktrees owner's
+read-only `attribution-prepare` operation before pushing. The PR client
+still publishes through its configured provider. Supply the description
+without a source marker. Public codename mode never falls back to private
+fields. Disabled attribution and unmanaged default-mode checkouts do not
+require that peer.
+
+For closed systems using `pr.source_attribution: true`, the opening body
+must carry a plaintext worktree, machine and opening commit, plus session
+when available. Native private creation requires a matching registered
+destination, positive repository privacy evidence from GitHub or Gitea,
+uniquely tracked source and verified checkout head; `--no-attribution` is not a
+substitute. A reused PR keeps its original marker. If the source cannot be
+verified, reconcile through its owner or use the explicitly bound
+`--worktrees-command` route, including for delegated `--head` creation.
+Never infer the source from branch text or copy raw markers across hosts.
+Native `create --dry-run` checks the same source policy and reports
+`source_attribution_ok` without returning the marker or publishing.
+Push-only (`--no-open`) previews and completed keyed replays skip that check.
+Worktrees-backed Gitea description updates use the verified base repository's
+visibility to preserve a permitted opening marker, not the editor's identity
+or a fork's visibility. A visibility change during the edit requires reconciliation.
+Only a standalone Markdown HTML comment counts. Quoted and fenced examples
+are not ownership evidence. Close open code fences and HTML comments before
+submitting a description so the appended marker remains readable.
 
 ```text
 agent-pull-requests create --repo <owner/repo> --head <branch> [--base <branch>] --title <t> [--body <b>] [--draft] [--claimant-dir <abs-path>] [--json]

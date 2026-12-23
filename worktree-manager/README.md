@@ -40,6 +40,11 @@ plugins. It is the one piece that must work *before* the plugins do.
   root, run `python3 tools/runtime_smoke_test.py` (locally or with
   `--ssh <alias>`) to verify CLI aliases, services, Picker TUI, and launch plans.
 
+Terminal snapshots and the title-cache watcher use the selected
+`agent-worktrees` status monitor. A direct application install does not need
+a legacy migration map. If its selected slot is missing or invalid, terminal
+reads report unavailable rather than consulting the old footprint.
+
 ## Bare entry and first-run diagnostics
 
 The [automatic-update provider primitives](docs/automatic-update-provider.md)

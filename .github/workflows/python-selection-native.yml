@@ -407,6 +407,7 @@ jobs:
     outputs:
       all: ${{ steps.select.outputs.all }}
       command_bootstrap: ${{ steps.select.outputs.command_bootstrap }}
+      darwin_caller_owned: ${{ steps.select.outputs.darwin_caller_owned }}
       index: ${{ steps.select.outputs.index }}
       mcp: ${{ steps.select.outputs.mcp }}
       codespaces: ${{ steps.select.outputs.codespaces }}
@@ -1883,7 +1884,7 @@ jobs:
       if: needs.changes.outputs.all == 'true' || needs.changes.outputs.vault == 'true'
   macos-admission-a:
     needs: changes
-    if: needs.changes.outputs.all == 'true' || needs.changes.outputs.codespaces == 'true' || needs.changes.outputs.containers
+    if: needs.changes.outputs.all == 'true' || needs.changes.outputs.darwin_caller_owned == 'true' || needs.changes.outputs.codespaces == 'true' || needs.changes.outputs.containers
       == 'true' || needs.changes.outputs.dispatch == 'true' || needs.changes.outputs.logger == 'true' || needs.changes.outputs.mcp
       == 'true' || needs.changes.outputs.pull_requests == 'true' || needs.changes.outputs.vault == 'true' || needs.changes.outputs.worktrees
       == 'true'
@@ -1924,11 +1925,11 @@ jobs:
     - *id010
     - *id011
     - name: Qualify native macOS support admission and owned-group cleanup
-      if: needs.changes.outputs.all == 'true' || needs.changes.outputs.mcp == 'true'
+      if: needs.changes.outputs.all == 'true' || needs.changes.outputs.mcp == 'true' || needs.changes.outputs.darwin_caller_owned == 'true'
       run: python tools/run-plugin-tests.py agent-procutil --test-file tests/test_darwin_caller_owned.py --allow-explicit-tiers
         --junit-dir qualification-evidence/darwin-caller-owned
     - name: Require actual macOS support, bounded execution and caller-death controls
-      if: needs.changes.outputs.all == 'true' || needs.changes.outputs.mcp == 'true'
+      if: needs.changes.outputs.all == 'true' || needs.changes.outputs.mcp == 'true' || needs.changes.outputs.darwin_caller_owned == 'true'
       run: python -c "from pathlib import Path; import xml.etree.ElementTree as ET; cases=[c for p in Path('qualification-evidence/darwin-caller-owned').rglob('*.xml')
         for c in ET.parse(p).iter('testcase') if c.attrib['name'].startswith('test_native_darwin_')]; assert {c.attrib['name']
         for c in cases}=={ 'test_native_darwin_kqueue_and_libproc_construction', 'test_native_darwin_guard_identity_and_bounded_execution',

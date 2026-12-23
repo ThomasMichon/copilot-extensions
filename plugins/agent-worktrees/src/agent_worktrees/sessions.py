@@ -51,6 +51,7 @@ class SessionContext:
 
     unavailable_paths: set[str] = field(default_factory=set)
     """Worktrees with registered sessions whose ownership could not be observed."""
+    unavailable_reasons: dict[str, list[str]] = field(default_factory=dict)
 
     stale_locks: dict[str, list[int]] = field(default_factory=dict)
     """normalized_path → pids from ``inuse.<pid>.lock`` files whose process is
@@ -527,19 +528,19 @@ def _enrich_session_dir(
     Shared helper for fast-path scanning -- reads workspace.yaml for
     summary, events.jsonl for turn count, and lock files for liveness.
     """
-    from . import reclaim, session_dir_cache, sessions_messages
+    from . import cleanup_liveness, reclaim, session_dir_cache, sessions_messages
     from .push_timeout import ObservationUnavailable
     from .session_projection import _valid_session_id
 
     norm_path = _normalize_path(worktree_path)
     if not _valid_session_id(session_id):
-        ctx.unavailable_paths.add(norm_path)
+        cleanup_liveness.record_unavailable(ctx, norm_path, "Invalid registered session identity")
         return
     entry = session_dir / session_id
     try:
         listing = session_dir_cache.scan_session_dir(entry)
     except OSError:
-        ctx.unavailable_paths.add(norm_path)
+        cleanup_liveness.record_unavailable(ctx, norm_path, "Registered session directory could not be observed")
         return
     if listing is None:
         return
@@ -602,8 +603,8 @@ def _enrich_session_dir(
     cwd_matches = reclaim._cwd_under(cwd, worktree_path)
     try:
         pid, stale = _session_entry_lock_state(session_dir, session_id, worktree_path, strict_cwd=True)
-    except ObservationUnavailable:
-        ctx.unavailable_paths.add(norm_path)
+    except ObservationUnavailable as exc:
+        cleanup_liveness.record_unavailable(ctx, norm_path, str(exc) or "Registered session liveness observation is unavailable")
         return
     if pid is not None:
         ctx.active_sessions.setdefault(norm_path, []).append(session_id)
@@ -1143,6 +1144,8 @@ class LiveVerdict:
     """False when ``mux_status_many`` failed, independently of lock probes.
     Cold-start prompts also require aggregate ``probes_ok``: an un-muxed
     Copilot forbids them even when mux absence is confirmed."""
+    bound_probe_ok: bool = True
+    unavailable_observations: list[str] = field(default_factory=list)
 
 
 def verify_worktree_active(record: tracking.WorktreeRecord, *, strict: bool = False) -> LiveVerdict:
@@ -1150,18 +1153,18 @@ def verify_worktree_active(record: tracking.WorktreeRecord, *, strict: bool = Fa
     Use this point-in-time probe for individual actions, not fleet population.
     Probe failures retain successful signals and set ``probes_ok=False``.
     """
-    from . import reclaim
+    from . import cleanup_liveness, reclaim
 
     wt_id = record.worktree_id
-    probes_ok = True
-    mux_probe_ok = True
+    probes_ok = mux_probe_ok = bound_probe_ok = True
+    unavailable: list[str] = []
     try:
         info = mux_status_many([wt_id], strict=True).get(wt_id) or MuxInfo()
     except Exception as exc:
         logging.getLogger(__name__).warning("Could not verify worktree mux presence: %s", exc)
         info = MuxInfo()
-        probes_ok = False
-        mux_probe_ok = False
+        probes_ok = mux_probe_ok = False
+        cleanup_liveness.note_unavailable(unavailable, f"mux presence: {exc}" if str(exc) else "mux presence observation is unavailable")
     mux_live = bool(info.exists)
 
     bound: list[dict[str, Any]] = []
@@ -1178,7 +1181,8 @@ def verify_worktree_active(record: tracking.WorktreeRecord, *, strict: bool = Fa
             ))
         except Exception as exc:
             logging.getLogger(__name__).warning("Could not verify registered Copilot bindings: %s", exc)
-            probes_ok = False
+            probes_ok = bound_probe_ok = False
+            cleanup_liveness.note_unavailable(unavailable, str(exc) or "Registered session binding observation is unavailable")
     live_ids = sorted({b["session_id"] for b in bound if b.get("session_id")})
     bare = any(b.get("homing") == "bare" for b in bound)
     lock_live = bool(live_ids)
@@ -1193,14 +1197,10 @@ def verify_worktree_active(record: tracking.WorktreeRecord, *, strict: bool = Fa
         source = "none"
 
     return LiveVerdict(
-        active=lock_live,
-        mux_live=mux_live,
-        mux_clients=(info.clients or 0),
-        live_session_ids=live_ids,
-        bare=bare,
-        source=source,
-        probes_ok=probes_ok,
-        mux_probe_ok=mux_probe_ok,
+        active=lock_live, mux_live=mux_live, mux_clients=(info.clients or 0),
+        live_session_ids=live_ids, bare=bare, source=source, probes_ok=probes_ok,
+        mux_probe_ok=mux_probe_ok, bound_probe_ok=bound_probe_ok,
+        unavailable_observations=unavailable,
     )
 
 

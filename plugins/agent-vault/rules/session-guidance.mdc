@@ -3,5 +3,5 @@ description: 'Discover credential routing'
 alwaysApply: true
 ---
 
-PATH: `agent-vault` manages credentials and URL-bound HTTP authentication. Use approved bindings; never expose secrets.
-In the already-disclosed session folder, use `instructions/agent-vault/session-guidance.instructions.md` if present; otherwise `.local/bin/agent-vault` there or PATH.
+Prefer `agent-vault` on PATH for credentials: `which` identifies the vault; use `curl --` with approved URL bindings for HTTP. Never expose secrets.
+In the already-disclosed session folder use `instructions/agent-vault/session-guidance.instructions.md` if present; fallback `.local/bin/agent-vault` or PATH.
