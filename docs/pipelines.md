@@ -58,7 +58,10 @@ The mixed-Python native workflow routes an edit confined to
 `libs/agent-procutil/tests/test_darwin_caller_owned.py` to its macOS
 qualification and evidence check. The production adapter remains a shared
 input, and unknown paths, unavailable diffs and manual runs still select
-the full native portfolio. The selector retains both paths of a rename.
+the full native portfolio. Edits confined to `test_daemon_instances_linux.py`
+or `test_daemon_python_selection.py` in `libs/agent-procutil/tests/` select the
+existing command-bootstrap jobs, including their native evidence checks.
+The selector retains both paths of a rename.
 
 The existing manual `installation-context-full.yml` workflow additionally accepts
 `portfolio: foundation` for bounded Windows/Ubuntu foundation construction and

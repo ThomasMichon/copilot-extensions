@@ -31,6 +31,7 @@ from .repo_config import ResolvedRepoConfig
 from .standalone_inspect import (
     run_author_capabilities as run_author_capabilities,
     run_bar as run_bar,
+    run_bundle as run_bundle,
     run_diff as run_diff,
     run_file as run_file,
     run_research as run_research,

@@ -43,12 +43,16 @@ Forwarding and passive cutover reserve that same socket-state directory before
 creating the child, including when an explicit socket lives outside the home.
 Socket/log spellings stay lexical so linked parents cannot be hidden by resolution.
 
-Resident shutdown stops accepting new work and joins accepted connections.
-In-flight `call`/`list` requests and attached sessions retain their existing
-natural-drain boundary; idle connections close. A single shielded cleanup owner
-retains the instance admission and singleton lease until upstream/session,
-listener and background-task teardown settles, including repeated caller
-cancellation and partial control-listener startup failure.
+Resident shutdown stops accepting new work and joins accepted connections
+within a bounded close grace (`close_grace`, default 5 s) before cancelling
+remaining wedged handlers and tearing down `WarmPool` entries under bounded
+drain and close timeouts (`evict_timeout` and `close_timeout`, default 5 s
+each), so a hung upstream cannot stall idle eviction or turn `serve` into an
+immortal process. Health `ping` operations do not reset the idle self-eviction
+clock. A single shielded cleanup owner retains the instance admission and
+singleton lease until upstream/session, listener and background-task teardown
+settles, including repeated caller cancellation and partial control-listener
+startup failure.
 
 Legacy control-channel cutover also requires an observed zero attached-session
 count before retiring its predecessor. `--force` remains accepted for caller
@@ -265,13 +269,39 @@ identity-matched fleet, and continues through the CLI surface. It stops only
 when both surfaces fail.
 
 `call` executes the same decorator pipeline as the MCP bridge, including
-conditional `gate`/`input_gate` authorization. `materialize` and one-shot
-`list_tools` discover the raw catalog (with the top-level `tools:` filter), not
-the decorator-shaped catalog; shape-only decorators can therefore yield a wider
-fallback catalog that the agent must document. Request-scoped routing below
-that pipeline applies identically to both surfaces. A credential
+conditional `gate`/`input_gate` authorization. `materialize`, `tools`, and
+one-shot `list_tools` discover the raw catalog (with the top-level `tools:`
+filter), not the decorator-shaped catalog; shape-only decorators can therefore
+yield a wider fallback catalog that the agent must document. Request-scoped
+routing below that pipeline applies identically to both surfaces. A credential
 failure, denied operation, confirmation gate, or unavailable upstream still
 fails honestly.
+
+### Scoped CLI warm reuse and fast tool discovery
+
+Any agent can call an MCP bridge directly from the CLI without cold-spawning
+the upstream server on every call:
+
+```bash
+agent-mcp tools --warm <bridge> [--tool <name>] [--json]
+agent-mcp call  --warm <bridge> <tool> --request-file <args.json>
+agent-mcp warm status [--scope <scope>] [--json]
+agent-mcp warm stop [--scope <scope> | --all] [--json]
+```
+
+- `--warm` (or `AGENT_MCP_CALL_WARM=1` or `--warm-scope <scope>`) ensures an
+  on-demand, idle-exiting warm host under `$AGENT_MCP_HOME/warm/<hash>/`
+  isolated to the resolved scope (explicit `--warm-scope`, `AGENT_MCP_WARM_SCOPE`,
+  `COPILOT_AGENT_SESSION_ID`, or `default`).
+- Scoped warm hosts run with `publish_control=False` and their own per-scope
+  singleton lease, avoiding cross-session identity reuse and global cutover
+  lock contention.
+- Each scoped warm host self-evicts after `--warm-ttl` seconds of inactivity
+  (default 120 s; `ping` does not reset the timer), obeys a bounded maximum
+  lifetime, and optionally stops automatically when `--owner-pid` exits.
+- `agent-mcp tools <bridge>` lists visible tools or describes one `--tool`
+  with its `inputSchema` over the warm host (or cold fallback) without writing
+  a `materialize` shim farm to disk.
 
 Identity-affecting values belong in the bridge config/overlay, not only in
 `mcp-servers.env`, because shell fallback does not inherit frontmatter-only env.

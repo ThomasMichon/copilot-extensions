@@ -291,7 +291,11 @@ async def run_backend(
     except Exception as exc:
         await server._send(writer, execution_context.config_failure(exc))
         return
+    owner = asyncio.current_task()
+    attached_connections = getattr(server, "_attached_connections", None)
     server._attached += 1
+    if owner is not None and isinstance(attached_connections, set):
+        attached_connections.add(owner)
     server._touch()
     try:
         await server._send(
@@ -301,5 +305,7 @@ async def run_backend(
         )
         await BackendSession(reader, writer, request, qualify).run()
     finally:
+        if owner is not None and isinstance(attached_connections, set):
+            attached_connections.discard(owner)
         server._attached -= 1
         server._touch()

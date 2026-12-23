@@ -56,8 +56,10 @@ _EXACT_PAYLOAD_TEST_MAP: dict[str, tuple[str, ...]] = {
     "libs/payload-invocation/tests/test_ssh_installer_registry.py": ("ssh", "bridge"),
 }
 
-# This test and its evidence assertion run only in the first macOS job.
+# Exact native test inputs, not production code or shared test helpers.
 _EXACT_NATIVE_TEST_MAP: dict[str, tuple[str, ...]] = {
+    "libs/agent-procutil/tests/test_daemon_instances_linux.py": ("command_bootstrap",),
+    "libs/agent-procutil/tests/test_daemon_python_selection.py": ("command_bootstrap",),
     "libs/agent-procutil/tests/test_darwin_caller_owned.py": ("darwin_caller_owned",),
 }
 

@@ -396,39 +396,14 @@ async def _run_call(cfg: Any, tool: str, arguments: dict[str, Any]) -> int:
 
 
 def _try_serve_call(bridge_ref: str, tool: str, arguments: dict[str, Any],
-                    *, no_serve: bool) -> int | None:
-    """Attempt the call via a running ``agent-mcp serve`` daemon.
+                    *, no_serve: bool, args: argparse.Namespace | None = None) -> int | None:
+    """Attempt the call via a scoped warm host or running ``agent-mcp serve``."""
+    from .warm_cli import try_serve_call
 
-    Returns an exit code when the daemon handled the request (success *or* a
-    real upstream/config error), or ``None`` when the daemon is unavailable so
-    the caller falls back to the stateless one-shot cold path.
-    """
-    from . import incoming, ipc
-    socket = None if no_serve else ipc.serve_socket_if_available()
-    if socket is None:
-        return None
-    # The daemon's CWD may differ from ours: send an absolute bridge path so it
-    # resolves the same config (a bridge *name* passes through unchanged).
-    ref = bridge_ref
-    try:
-        p = Path(bridge_ref)
-        if p.exists():
-            ref = str(p.resolve())
-    except OSError:
-        pass
-    import asyncio
-    try:
-        resp = asyncio.run(ipc.call_via_socket(socket, ref, tool, arguments))
-    except (incoming.AdmissionRefused, incoming.OutcomeUnknown) as exc:
-        print(f"agent-mcp call: {exc}", file=sys.stderr)
-        return 1
-    except OSError:
-        return None  # socket vanished/refused -> fall back to cold path
-    if not resp.get("ok"):
-        print(f"agent-mcp call: {resp.get('error', 'serve error')}", file=sys.stderr)
-        return 1
-    return _emit_call_output(resp.get("content") or "", resp.get("structured"),
-                             bool(resp.get("isError")), tool=tool)
+    effective = args if args is not None else argparse.Namespace(no_serve=no_serve)
+    return try_serve_call(
+        bridge_ref, tool, arguments, args=effective, emit_output=_emit_call_output,
+    )
 
 
 def _cmd_call(args: argparse.Namespace) -> int:
@@ -457,9 +432,8 @@ def _cmd_call(args: argparse.Namespace) -> int:
         print(f"agent-mcp call: invalid JSON arguments: {exc}", file=sys.stderr)
         return 1
 
-    # Fast path: a running serve daemon holds the upstream warm. Falls through
-    # to the cold one-shot path when the daemon is absent.
-    served = _try_serve_call(bridge_ref, tool, arguments, no_serve=args.no_serve)
+    # Fast path: scoped --warm host or running serve daemon holds the upstream warm.
+    served = _try_serve_call(bridge_ref, tool, arguments, no_serve=args.no_serve, args=args)
     if served is not None:
         return served
 
@@ -880,6 +854,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="bypass a running 'agent-mcp serve' daemon and use "
                              "the stateless one-shot path directly")
     p_call.set_defaults(func=_cmd_call)
+    from .warm_cli import register_cli as register_warm_cli
+
+    register_warm_cli(sub, p_call)
 
     p_digest = sub.add_parser(
         "source-digest",

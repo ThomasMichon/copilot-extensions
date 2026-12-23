@@ -19,7 +19,7 @@ from single_instance_lease import AlreadyRunningError, SingleInstance
 from single_instance_lease.supersession import pid_alive as _pid_exists
 from agent_procutil._daemon_instance_identity import runtime_slot_paths
 
-from . import __version__, config
+from . import __version__, config, configuration
 from .config import home_dir, installation_id
 from .rendezvous import Endpoint, read_endpoint
 from .service_connections import Closable, VaultConnections, settle_owned
@@ -250,7 +250,7 @@ class ServiceGeneration:
                 "Static TCP ports are not supported; local agent-vault always uses "
                 "a dynamic loopback port (0)"
             )
-        self.requested_port = config.daemon_bind_port(config.resolve_context())
+        self.requested_port = config.daemon_bind_port(configuration.resident_startup_context())
         self.service._runtime_can_work = False
         try:
             self.generation_lease.acquire()
@@ -528,7 +528,7 @@ class ServiceGeneration:
             if not self._publish_writer_pid():
                 return
             self.service._runtime_can_work = True
-            context = self.api.resolve_context()
+            context = configuration.resident_startup_context()
             self.api.get_registry().run_startup(
                 self.service,
                 self.api.StartupContext(

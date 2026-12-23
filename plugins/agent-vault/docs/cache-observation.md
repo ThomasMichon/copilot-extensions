@@ -53,6 +53,19 @@ valid but incomplete snapshot; exit 1 means incompatible/unavailable transport,
 invalid selection or unconfirmed response. Effect owners must recheck their
 own preconditions later; inspection grants no maintenance permission.
 
+For a continuity probe, opt in with `cache-inspect --require-primary-coverage`.
+This mode requires one selected Vault, a nonempty target list, and a verified
+running owner reached over its local Unix socket or Windows named pipe. It
+does not try TCP, delegated transports, or a different service. The same
+receiver must answer the health and observation requests. Exit 0 requires a
+complete snapshot and every target eligible on the **primary**; a complete
+snapshot with a missing, stale, blocked or revoked record still exits 2.
+Absent or incompatible proof exits 1. With `--json`, the coverage summary
+includes only `state`, the opaque receiver incarnation, `covered` and `total`.
+This verifies metadata coverage at the observation boundary, not a credential
+read, continued eligibility after the request, or a successful runtime update.
+Existing invocations and the observation wire protocol are unchanged.
+
 ## Validation portfolio
 
 The three actor-free Vault observation presentation controls in

@@ -47,6 +47,12 @@ unconfigured readers and installers retain their current behavior. A later
 holder replacement has its own admission, continuity and retirement gate;
 this helper cannot start, stop, replace or respawn a process.
 
+The [strict primary coverage probe](cache-observation.md#metadata-and-qualification)
+provides a nonactivating check on one verified native service and its approved
+cache targets. A passing probe is evidence of primary coverage for that receiver
+only; still verify the actual cache-only consumer and the publication/retirement
+boundaries independently.
+
 ## Incoming-first serving
 
 `service_generation.py` owns endpoint and work custody;

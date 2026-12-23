@@ -473,3 +473,96 @@ def run_author_capabilities(args: argparse.Namespace, *, state_root: Path | None
         return 2 if isinstance(exc, ValueError) else 1
     print(json.dumps(payload, indent=2, sort_keys=True))
     return 0
+
+
+def run_bundle(
+    args: argparse.Namespace,
+    *,
+    watch_request: WatchRequest | None = None,
+    state_root: Path | None = None,
+) -> int:
+    """Fetch PR status, checks, threads, and diff concurrently in one process with one token."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from .protocol_base import ResolvedToken
+    from .protocol_drivers import get_protocol_driver
+    from .standalone_cli import emit_error, resolve_pr_target
+
+    json_mode = bool(getattr(args, "json", False))
+    root = resolve_state_root(explicit=state_root)
+    try:
+        raw_paths = tuple(str(p) for p in (getattr(args, "paths", None) or ()))
+        path_filters = normalize_diff_path_filters(raw_paths) if raw_paths else ()
+        include_checks = not bool(getattr(args, "no_checks", False))
+        include_threads = not bool(getattr(args, "no_threads", False))
+        include_diff = not bool(getattr(args, "no_diff", False))
+        repo, number, config = resolve_pr_target(args, verb="bundle", state_root=root)
+        driver = get_protocol_driver(config.protocol)
+        resolved_tok: ResolvedToken | None = None
+        resolver = getattr(driver, "resolve_token", None)
+        if callable(resolver):
+            cand = resolver(config)
+            if isinstance(cand, ResolvedToken):
+                resolved_tok = cand
+        tok_kwargs: dict[str, Any] = {"token": resolved_tok} if resolved_tok is not None else {}
+
+        tasks: dict[str, Any] = {
+            "status": lambda: driver.get_status(repo, number, config=config, **tok_kwargs),
+        }
+        if include_checks:
+            tasks["checks"] = lambda: driver.get_checks(repo, number, config=config, **tok_kwargs)
+        if include_threads:
+            tasks["threads"] = lambda: driver.get_threads(repo, number, config=config, **tok_kwargs)
+        if include_diff:
+            diff_kwargs: dict[str, Any] = dict(tok_kwargs)
+            if path_filters:
+                diff_kwargs["paths"] = path_filters
+            tasks["diff"] = lambda: driver.get_diff(repo, number, config=config, **diff_kwargs)
+
+        results: dict[str, Any] = {}
+        with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+            futures = {key: pool.submit(fn) for key, fn in tasks.items()}
+            for key, fut in futures.items():
+                results[key] = fut.result()
+
+        enroll_for_review_lifecycle(
+            repo, number, config=config, watch_request=watch_request, state_root=root,
+        )
+        payload: dict[str, Any] = {
+            "ok": True,
+            "repo": repo,
+            "number": number,
+            "provider": config.protocol,
+            "status": results.get("status"),
+            "checks": results.get("checks"),
+            "threads": results.get("threads"),
+            "diff": results.get("diff"),
+        }
+        if isinstance(payload.get("diff"), dict):
+            _warn_incomplete_diff(repo, number, payload["diff"])
+    except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
+        emit_error(
+            str(exc),
+            json_mode=json_mode,
+            repo=getattr(args, "repo", None),
+            number=getattr(args, "number", None),
+        )
+        return 2 if isinstance(exc, ValueError) else 1
+    if json_mode:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    else:
+        raw_st = payload.get("status")
+        raw_ch = payload.get("checks")
+        raw_th = payload.get("threads")
+        raw_df = payload.get("diff")
+        st: dict[str, Any] = raw_st if isinstance(raw_st, dict) else {}
+        ch: dict[str, Any] = raw_ch if isinstance(raw_ch, dict) else {}
+        th: dict[str, Any] = raw_th if isinstance(raw_th, dict) else {}
+        df: dict[str, Any] = raw_df if isinstance(raw_df, dict) else {}
+        print(
+            f"{repo}#{number} ({config.protocol}): state={st.get('state') or 'unknown'} "
+            f"checks={ch.get('state') or 'skipped'} "
+            f"threads={len(th.get('threads') or []) if th else 'skipped'} "
+            f"diff_bytes={len(str(df.get('diff') or '')) if df else 'skipped'}"
+        )
+    return 0

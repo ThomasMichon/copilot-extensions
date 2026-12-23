@@ -278,3 +278,25 @@ def register_worktree_author_parsers(
     add_binding_arguments(file_read)
     file_read.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     file_read.set_defaults(handler=simple_handler)
+
+    bundle = subparsers.add_parser(
+        "bundle",
+        help="fetch PR status, checks, threads, and diff concurrently in one call (standalone)",
+        allow_abbrev=False,
+    )
+    bundle.add_argument("--repo", default=None, type=repo_type, help="target repo slug (default: active worktree PR)")
+    bundle.add_argument("--number", default=None, type=int, help="PR number (default: active worktree PR)")
+    bundle.add_argument(
+        "--path",
+        dest="paths",
+        action="append",
+        default=[],
+        help="restrict diff output to one or more repository-relative file paths (repeatable)",
+    )
+    bundle.add_argument("--no-checks", action="store_true", dest="no_checks", help="omit checks/policy fetch")
+    bundle.add_argument("--no-threads", action="store_true", dest="no_threads", help="omit discussion threads fetch")
+    bundle.add_argument("--no-diff", action="store_true", dest="no_diff", help="omit unified diff fetch")
+    bundle.add_argument("--claimant-dir", default=None, help="absolute path to tracked claimant worktree")
+    add_binding_arguments(bundle)
+    bundle.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    bundle.set_defaults(handler=simple_handler)
