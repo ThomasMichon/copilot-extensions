@@ -438,8 +438,8 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         "        'guardian=$!') slot=guardian; pid=$! ;;\n"
         "        'owner=$!') slot=group-owner; pid=$! ;;\n"
         "        'reporter=$!') slot=reporter; pid=$! ;;\n"
-        "        'IFS= read -r -t \"$deadline\" outcome '*) slot=timer-start ;;\n"
-        "        'IFS= read -r outcome '*) slot=timer-reported ;;\n"
+        "        'timer=$!') slot=timer; pid=$! ;;\n"
+        "        'IFS= read -r -t \"$deadline\" cancelled '*) slot=timer-start ;;\n"
         "        'printf '\\''command:%s\\n'\\'''*) slot=command-report ;;\n"
         "    esac\n"
         "    [[ -n \"$slot\" ]] || return 0\n"
@@ -458,7 +458,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         env["FIXTURE_IGNORE_TERM"] = "1"
     lifetime_reader, lifetime_writer = os.pipe()
     reserved: list[int] = []
-    while 20 <= lifetime_reader <= 25:
+    while 20 <= lifetime_reader <= 28:
         reserved.append(lifetime_reader)
         lifetime_reader = os.dup(lifetime_reader)
     for fd in reserved:
@@ -468,8 +468,9 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     argv = ["bash", str(packaged_installer), "stop"]
     if scenario == "ignored-usr1-timeout":
         argv = ["bash", "-c", 'trap "" USR1; exec "$@"', "bash", *argv]
-    if near_deadline:
-        argv = ["bash", "-c", 'unset BASHPID; . "$1" stop', "bash", str(packaged_installer)]
+    if near_deadline or force_stop:
+        legacy_read = 'unset BASHPID; read() { builtin read "$@" || return 1; }; . "$1" stop'
+        argv = ["bash", "-c", legacy_read, "bash", str(packaged_installer)]
 
     def observe_pid(name: str) -> int:
         until = time.monotonic() + 5
@@ -492,7 +493,11 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                 else:
                     pids["reporter"] = observe_pid("reporter")
                     pids[command] = observe_pid(command)
-                    for name in ("reporter", command):
+                    grouped = ["reporter", command]
+                    if not without_timer:
+                        pids["timer"] = observe_pid("timer")
+                        grouped.append("timer")
+                    for name in grouped:
                         assert os.getpgid(pids[name]) == pids["group-owner"]
                     assert os.getpgid(pids["guardian"]) != pids["group-owner"]
                 if normal_completion:
@@ -502,7 +507,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                     # Hold the dispatcher across both events: timer first, completed action second.
                     process.send_signal(signal.SIGSTOP)
                     try:
-                        assert observe_pid("timer-reported") == pids["group-owner"]
+                        _assert_exited(pids["timer"], reaped=True)
                         os.close(lifetime_writer)
                         lifetime_writer = -1
                         _assert_exited(observe_pid("command-report"), reaped=True)
@@ -514,9 +519,11 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                     process.send_signal(signal.SIGHUP)
                 assert process.wait(timeout=6) == (124 if timed_out else (0 if normal_completion else 129))
                 for name, pid in pids.items():
-                    reaped = name in ("guardian", "group-owner") or not (force_stop or command == "tr")
+                    reaped = name in ("guardian", "group-owner", "timer") or not (force_stop or command == "tr")
                     _assert_exited(pid, reaped=reaped)
                 assert not (stamp_home / "sleep.pid").exists()
+                if without_timer:
+                    assert not (stamp_home / "timer.pid").exists()
                 if scenario == "setup-timeout":
                     assert not (stamp_home / "systemctl.pid").exists()
             finally:
