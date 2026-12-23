@@ -8,7 +8,16 @@ from pathlib import Path
 
 import pytest
 
+from _installation_context_fixtures import patch_profile
+from worktree_manager import agent_plugin_runtime
 from worktree_manager.core_install import core_status
+
+
+@pytest.fixture(autouse=True)
+def isolated_core_context(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setenv("AGENT_HOME", str(tmp_path))
+    patch_profile(monkeypatch, agent_plugin_runtime, tmp_path)
 
 
 def _new_footprint_app(home: Path) -> tuple[Path, Path]:
