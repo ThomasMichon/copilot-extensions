@@ -26,10 +26,16 @@ def add_parser(subparsers: Any, *, repo_type: Callable[[str], str], handler: Any
         return repo_type(value)
 
     parser = subparsers.add_parser(
-        "diff", help="read a native unified diff on demand", allow_abbrev=False,
+        "diff", help="read a unified diff on demand", allow_abbrev=False,
     )
     parser.add_argument("--repo", default=None, type=repository)
     parser.add_argument("--number", default=None, type=_positive_number)
+    parser.add_argument(
+        "--path",
+        action="append",
+        default=None,
+        help="restrict diff output to one or more repository file paths (repeatable)",
+    )
     parser.add_argument("--worktrees-command", default=None, type=validate_selector)
     parser.add_argument("--claimant-dir", default=None)
     from .worktree_author_parsers import add_binding_arguments
@@ -77,6 +83,13 @@ def run(
     import os
     from .worktree_author import WORKTREES_COMMAND_ENV, resolve_project, resolve_worktrees_prefix
 
+    if getattr(args, "path", None):
+        msg = "--path filtering is a standalone diff option and is not supported with --worktrees-command"
+        if getattr(args, "json", False):
+            print(json.dumps({"repo": args.repo, "number": args.number, "error": msg}))
+        else:
+            print(f"agent-pull-requests diff: {msg}", file=sys.stderr)
+        return 2
     if (
         args.worktrees_command is None
         and prefix_factory is None

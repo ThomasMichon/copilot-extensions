@@ -64,6 +64,29 @@ class CoreStatus:
         return self.state == "installed"
 
 
+def _diagnostic_runtime_dir(home: Path | None = None) -> Path:
+    """Return the selected runtime directory for diagnostics when no complete slot resolved."""
+    resolved_home = home or _home()
+    legacy = runtime_dir(resolved_home)
+    if os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip():
+        return legacy
+    from .application_footprints import install_footprint
+    from .footprint_follow import selected_root
+
+    try:
+        followed = selected_root(legacy, home=resolved_home)
+        if followed is not None:
+            return followed
+        if (
+            install_footprint(resolved_home) == "new"
+            and not os.path.lexists(resolved_home / ".copilot-extensions" / "marketplaces")
+        ):
+            return resolved_home / ".copilot-extensions" / "apps" / "agent-worktrees"
+    except (OSError, ValueError):
+        pass
+    return legacy
+
+
 def core_status(home: Path | None = None) -> CoreStatus:
     # A read-only discovery may use the selected shared application: a clean
     # new-footprint install has no footprint-migration receipt to follow.
@@ -71,7 +94,7 @@ def core_status(home: Path | None = None) -> CoreStatus:
         "agent-worktrees", allow_shared_application=True,
         **({"environment": {**os.environ, "AGENT_HOME": str(home)}} if home is not None else {}),
     )
-    rt = slot.parent.parent if slot is not None else runtime_dir(home)
+    rt = slot.parent.parent if slot is not None else _diagnostic_runtime_dir(home)
     venv = slot is not None or (rt / ".venv").exists() or (rt / "versions").exists()
     runtime_present = rt.is_dir()
     stub = global_binstub(home)

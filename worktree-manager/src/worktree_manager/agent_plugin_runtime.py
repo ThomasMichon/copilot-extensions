@@ -28,6 +28,7 @@ import importlib.util
 import json
 import os
 import re
+import stat
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -482,6 +483,115 @@ def _policy_is_invalid(environment: dict[str, str] | None = None) -> bool:
     return policy.get("state") in {"invalid", "unsupported"}
 
 
+_APPLICATION_DECLARATION_LIMIT = 4 << 20
+_CURRENT_VERSION_LIMIT = 4096
+
+
+def _read_ordinary_regular_bytes(path: Path, *, root: Path, limit: int) -> bytes | None:
+    """Read an ordinary regular file under ``root`` within ``limit`` bytes."""
+    from ._dual_layout_fs import check_ordinary_path
+
+    check_ordinary_path(path, root=root)
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+        return None
+    with path.open("rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            return None
+        data = stream.read(limit + 1)
+    return data if len(data) <= limit else None
+
+
+def _validated_application_declaration(
+    app_slot: Path, plugin_id: str, version: str, *, root: Path,
+) -> bool:
+    """Confirm ``app_slot/application.json`` proves ownership for ``plugin_id``."""
+    raw = _read_ordinary_regular_bytes(
+        app_slot / "application.json", root=root, limit=_APPLICATION_DECLARATION_LIMIT,
+    )
+    if raw is None:
+        return False
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, TypeError):
+        return False
+    if not isinstance(data, dict) or data.get("name") != plugin_id:
+        return False
+    if "construction" in data:
+        construction = data["construction"]
+        if not isinstance(construction, dict):
+            return False
+        if "runtime_version" in construction:
+            declared_version = construction["runtime_version"]
+            if (
+                not isinstance(declared_version, str)
+                or re.fullmatch(
+                    re.escape(declared_version) + r"(?:[.+]repair\.[0-9a-f]{32})?",
+                    version,
+                )
+                is None
+            ):
+                return False
+    if "commands" in data:
+        commands = data["commands"]
+        if not isinstance(commands, list) or plugin_id not in commands:
+            return False
+    return True
+
+
+def _resolve_shared_application_slot(
+    plugin_id: str, *, environment: dict[str, str] | None = None,
+) -> tuple[bool, Path | None]:
+    """Resolve a directly selected shared application slot when ``install-footprint`` is ``new``.
+
+    Returns ``(handled, slot)``. When ``handled`` is ``True``, the caller must
+    return ``slot`` directly and must not fall back to a legacy root.
+    """
+    from ._dual_layout_fs import check_ordinary_path
+    from .application_footprints import install_footprint
+    from .footprint_follow import recovery_hold
+
+    home = _state_home(environment)
+    try:
+        if recovery_hold(home) is not None:
+            return True, None
+        if install_footprint(home) != "new":
+            return False, None
+        suite = home / ".copilot-extensions"
+        if os.path.lexists(suite / "marketplaces"):
+            return True, None
+        app = suite / "apps" / plugin_id
+        check_ordinary_path(app, root=suite)
+        manifest_path = app / "deploy-manifest.json"
+        has_manifest = os.path.lexists(manifest_path)
+        if has_manifest:
+            check_ordinary_path(manifest_path, root=suite)
+            if _validated_legacy_root(app, plugin_id) is None:
+                return True, None
+        marker_bytes = _read_ordinary_regular_bytes(
+            app / "current-version", root=app, limit=_CURRENT_VERSION_LIMIT,
+        )
+        if marker_bytes is None:
+            return True, None
+        version = marker_bytes.decode("utf-8").strip()
+        if not re.fullmatch(r"[0-9][A-Za-z0-9._+-]*", version):
+            return True, None
+        app_slot = app / "versions" / version
+        complete = app_slot / ".install-complete.json"
+        check_ordinary_path(complete, root=app)
+        decl_path = app_slot / "application.json"
+        if os.path.lexists(decl_path):
+            if not _validated_application_declaration(app_slot, plugin_id, version, root=app):
+                return True, None
+        elif not has_manifest:
+            return True, None
+        if not stat.S_ISREG(complete.lstat().st_mode) or _slot_python(app_slot) is None:
+            return True, None
+        return True, app_slot
+    except (OSError, UnicodeDecodeError, ValueError):
+        return True, None
+
+
 def resolve_installed_plugin_slot(
     plugin_id: str, *,
     environment: dict[str, str] | None = None,
@@ -510,8 +620,10 @@ def resolve_installed_plugin_slot(
     legacy.
     An explicitly supplied environment with a context never falls back to a
     shared slot when that context cannot select a valid cell. Read-only
-    consumers may opt in to a selected shared source-form application without
-    a migration map; a missing or unverified selected app fails closed.
+    consumers may opt in to a selected shared application footprint without
+    a migration map (verified via ``versions/<ver>/application.json`` or
+    ``deploy-manifest.json``); a missing, damaged or unowned selected app
+    fails closed.
     """
     _validate_plugin_id(plugin_id)
     if _policy_is_invalid(environment):
@@ -533,33 +645,9 @@ def resolve_installed_plugin_slot(
         # serves, and an incomplete one fails closed, never the outgoing slot.
         return _select_complete_slot(followed)
     if allow_shared_application:
-        from ._dual_layout_fs import check_ordinary_path
-        from .application_footprints import install_footprint
-        from .footprint_follow import recovery_hold
-
-        home = _state_home(environment)
-        try:
-            if recovery_hold(home) is not None:
-                return None
-            if install_footprint(home) == "new":
-                suite = home / ".copilot-extensions"
-                if os.path.lexists(suite / "marketplaces"):
-                    return None
-                app = suite / "apps" / plugin_id
-                check_ordinary_path(app / "deploy-manifest.json", root=suite)
-                if _validated_legacy_root(app, plugin_id) is None:
-                    return None
-                marker = app / "current-version"
-                check_ordinary_path(marker, root=app)
-                version = marker.read_text(encoding="utf-8").strip()
-                if not re.fullmatch(r"[0-9][A-Za-z0-9._+-]*", version):
-                    return None
-                app_slot = app / "versions" / version
-                complete = app_slot / ".install-complete.json"
-                check_ordinary_path(complete, root=app)
-                return app_slot if complete.is_file() and _slot_python(app_slot) is not None else None
-        except (OSError, ValueError):
-            return None
+        handled, app_slot = _resolve_shared_application_slot(plugin_id, environment=environment)
+        if handled:
+            return app_slot
     if _validated_legacy_root(legacy_root, plugin_id) is not None:
         slot = _select_complete_slot(legacy_root)
         if slot is not None:

@@ -150,7 +150,8 @@ before acting; registration alone is not proof of delivery.
 | `ready` | Move a draft PR to ready-for-review (does not grant merge consent) |
 | `nudge` | Request an automated reviewer re-review (e.g., bound bot reviewer) |
 | `complete` | Reconcile the worktree onto upstream after its PR merges (distinct from `agent-worktrees finalize`) |
-| `diff` | Read the PR's unified diff |
+| `diff` | Read the PR's unified diff (supports repeatable `--path <file>` filtering; synthesizes bounded unified diffs with exact merge-base metadata on Azure DevOps) |
+| `file` | Read a bounded repository file at a PR revision (`--path`, `--ref head\|base\|target\|<40-char-sha>`, `--start-line`, `--end-line`, `--max-bytes`) |
 | `threads` | Read review discussion threads (and native reply fingerprints) |
 | `comment` | Post a general comment (`--body` / `--body-file`) |
 | `review` | Submit a review verdict (`--approve` / `--request-changes` / `--comment`, `--body`) |

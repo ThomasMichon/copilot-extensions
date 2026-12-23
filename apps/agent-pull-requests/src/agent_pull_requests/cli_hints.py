@@ -11,7 +11,7 @@ from typing import NoReturn
 
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _PR_NUMBER_VERBS = frozenset({
-    "status", "wait", "checks", "merge", "diff", "threads", "cursor",
+    "status", "wait", "checks", "merge", "diff", "file", "threads", "cursor",
     "comment", "review", "ready", "nudge", "abandon",
 })
 _PR_TARGET_VERBS = _PR_NUMBER_VERBS | frozenset({"list"})
@@ -26,6 +26,7 @@ _VALUE_OPTIONS = frozenset({
     "--reviewer", "--work-item", "--publication-origin", "--publication-label", "--key",
     "--reason", "--subscriber-id", "--registration-id", "--author", "--filter", "--scope",
     "--ttl", "--idle-ttl", "--max-staleness", "--cwd", "--dir", "--target", "--provider",
+    "--path", "--ref", "--start-line", "--end-line", "--max-bytes",
 })
 
 

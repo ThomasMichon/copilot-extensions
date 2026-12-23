@@ -32,6 +32,7 @@ from .standalone_inspect import (
     run_author_capabilities as run_author_capabilities,
     run_bar as run_bar,
     run_diff as run_diff,
+    run_file as run_file,
     run_research as run_research,
     run_rounds as run_rounds,
     run_threads as run_threads,

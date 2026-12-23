@@ -42,16 +42,18 @@ from .github_contract import (
     parse_repo_slug,
 )
 from .protocol_base import (
-    MAX_DIFF_BYTES,
     ProtocolError,
     ResolvedToken,
     bearer_auth_header,
     http_json_request,
-    http_request,
     is_transient_status,
     normalize_review_event,
     reject_disallowed_mention,
     resolve_driver_token,
+)
+from .protocol_file_helpers import (
+    fetch_github_diff as _fetch_github_diff,
+    fetch_github_file as _fetch_github_file,
 )
 from .review_request_guard import (
     GITHUB_CURRENT_HEAD_REVIEWS_QUERY,
@@ -426,36 +428,21 @@ class GitHubProtocolDriver:
         }
 
     def get_diff(
-        self,
-        repo: str,
-        number: int,
-        *,
-        config: ResolvedRepoConfig,
+        self, repo: str, number: int, *, paths: tuple[str, ...] = (),
+        config: ResolvedRepoConfig, token: ResolvedToken | None = None,
+    ) -> dict[str, Any]:
+        return _fetch_github_diff(self, repo, number, paths=paths, config=config, token=token)
+
+    def get_file(
+        self, repo: str, number: int | None, path: str, *, ref: str = "head",
+        start_line: int | None = None, end_line: int | None = None,
+        max_bytes: int = 262_144, config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
-        owner, name = parse_repo_slug(repo)
-        tok = self._token(config, token)
-        rest_base, _ = github_endpoints(config.api_base)
-        url = f"{rest_base}/repos/{quote(owner, safe='')}/{quote(name, safe='')}/pulls/{number}"
-        status, raw, _ = http_request(
-            "GET",
-            url,
-            headers=self._headers(tok, accept="application/vnd.github.v3.diff"),
-            max_bytes=MAX_DIFF_BYTES,
+        return _fetch_github_file(
+            self, repo, number, path, ref=ref, start_line=start_line,
+            end_line=end_line, max_bytes=max_bytes, config=config, token=token,
         )
-        if status != 200:
-            raise ProtocolError(
-                f"GitHub PR #{number} diff failed (HTTP {status})",
-                transient=is_transient_status(status),
-                http_status=status,
-            )
-        return {
-            "repo": repo,
-            "number": number,
-            "provider": "github",
-            "supported": True,
-            "diff": raw.decode("utf-8", errors="replace"),
-        }
 
     def get_threads(
         self,

@@ -215,3 +215,30 @@ def register_worktree_author_parsers(
     set_pr.add_argument("--worktrees-command", default=None, type=validate_selector)
     set_pr.add_argument("--json", action="store_true")
     set_pr.set_defaults(handler=simple_handler)
+
+    file_read = subparsers.add_parser(
+        "file",
+        help="read a bounded repository file at a PR revision (head, merge-base, target, or commit SHA)",
+        allow_abbrev=False,
+    )
+    file_read.add_argument("--repo", default=None, type=repo_type, help="target repo slug (default: active worktree PR)")
+    file_read.add_argument("--number", default=None, type=int, help="PR number (required unless --ref is a 40-char commit SHA)")
+    file_read.add_argument("--path", required=True, help="repository-relative file path to read")
+    file_read.add_argument(
+        "--ref",
+        default="head",
+        help="revision to read: head (default), base (PR merge base), target (target branch), or a 40-char commit SHA",
+    )
+    file_read.add_argument("--start-line", default=None, type=int, dest="start_line", help="1-based inclusive start line")
+    file_read.add_argument("--end-line", default=None, type=int, dest="end_line", help="1-based inclusive end line")
+    file_read.add_argument(
+        "--max-bytes",
+        default=None,
+        type=int,
+        dest="max_bytes",
+        help="maximum file size in bytes (default: 262144, max: 1048576)",
+    )
+    file_read.add_argument("--claimant-dir", default=None, help="absolute path to tracked claimant worktree")
+    add_binding_arguments(file_read)
+    file_read.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    file_read.set_defaults(handler=simple_handler)
