@@ -1,0 +1,13 @@
+{
+  "comment": "Verify live marketplace rollback inputs and omit unlisted Python bytecode on restore",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

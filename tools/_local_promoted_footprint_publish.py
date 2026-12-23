@@ -222,15 +222,22 @@ def begin_constant_target_mirror(
     has_marketplace: bool,
     deadline: float,
     retained_out: list[Path] | None = None,
+    verify_prior_marketplace: bool = False,
 ) -> ConstantTargetTransaction:
     """Mirror verified ``staged`` directories and receipts into constant ``target`` transactionally."""
     preparation._remaining(deadline)
+    had_prior_manifest, prior_was_flat, prior_commit, prior_manifest_bytes = _inspect_prior_manifest(target)
+    if verify_prior_marketplace and prior_was_flat and prior_manifest_bytes is not None:
+        try:
+            _verify_existing_marketplace(target, json.loads(prior_manifest_bytes), deadline=deadline)
+        except (OSError, _fs.LocalPromotionError) as error:
+            raise _fs.LocalPromotionError(f"Existing marketplace cannot be backed up: {error}") from error
+
     _publish._ensure_windows_explicit_user_dir_acl(target)
     nonce = uuid.uuid4().hex[:12]
     backup_staging = target.parent / f".{target.name}.backup-{nonce}"
     procutil_module("_daemon_instance_owner").mkdir_private(backup_staging)
 
-    had_prior_manifest, prior_was_flat, prior_commit, prior_manifest_bytes = _inspect_prior_manifest(target)
     if prior_manifest_bytes is not None:
         _publish._write_temp_bytes(backup_staging / _fs.MANIFEST_NAME, prior_manifest_bytes, mode=0o600)
 
@@ -359,13 +366,13 @@ def begin_constant_target_mirror(
         raise
 
 
-def verify_staged_marketplace_for_restore(
+def _verify_existing_marketplace(
     staged: Path,
     manifest: dict[str, object],
     *,
     deadline: float,
-) -> None:
-    """Verify staged backup marketplace catalog and file digests before restoring live target."""
+) -> tuple[str, ...]:
+    """Verify an existing marketplace, returning only unlisted Python bytecode paths."""
     import _local_promoted_marketplace as _marketplace
 
     marketplace_dir = manifest.get("marketplace_dir")
@@ -379,7 +386,7 @@ def verify_staged_marketplace_for_restore(
     ):
         raise _fs.LocalPromotionError("Rollback backup manifest is missing source/composition provenance")
     if marketplace_dir is None:
-        _marketplace.verify_marketplace(
+        return _marketplace.verify_marketplace(
             staged,
             source_commit=source_commit,
             source_tree=source_tree,
@@ -387,7 +394,6 @@ def verify_staged_marketplace_for_restore(
             expected_plugins=None,
             deadline=deadline,
         )
-        return
     market_root = staged / _marketplace.MARKETPLACE_DIR
     manifest_files = [
         rel for rel in _marketplace._MARKETPLACE_JSON_CANDIDATES if (market_root / rel).is_file()
@@ -405,13 +411,14 @@ def verify_staged_marketplace_for_restore(
             != expected
         ):
             raise _fs.LocalPromotionError("Rollback backup marketplace catalogs disagree")
-    _marketplace.verify_marketplace(
+    return _marketplace.verify_marketplace(
         staged,
         source_commit=source_commit,
         source_tree=source_tree,
         composition_tree=composition_tree,
         expected_plugins=expected,
         deadline=deadline,
+        allow_unlisted_bytecode=True,
     )
 
 
@@ -473,7 +480,8 @@ def restore_constant_target(
                 source_tree=backup_manifest["source_tree"],
                 deadline=deadline,
             )
-            verify_staged_marketplace_for_restore(staged, backup_manifest, deadline=deadline)
+            for rel in _verify_existing_marketplace(staged, backup_manifest, deadline=deadline):
+                _fs.relative_member(staged / _OPTIONAL_MARKETPLACE_DIR, rel, label="unlisted bytecode").unlink()
             has_marketplace = backup_manifest.get("marketplace_dir") is not None
             with _fs.hold_footprint_lease(target, exclusive=True, deadline=deadline):
                 created_target = False

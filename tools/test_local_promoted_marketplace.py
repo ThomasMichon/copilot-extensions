@@ -230,28 +230,62 @@ def test_existing_matches_detects_marketplace_tampering_and_reuses_without_compo
     finally:
         monkeypatch.setattr(preparation, "_git", real_git)
 
-    # 1. Modifying a single byte of a skill file invalidates reuse and repairs the constant target.
+    # 1. Modified payload invalidates reuse and cannot be retained as a rollback backup.
     skill_file = output / "marketplace" / "plugins" / "efforts" / "skills" / "planning-efforts" / "SKILL.md"
-    skill_file.write_text("# Tampered\n", encoding="utf-8")
-    rebuilt_mod = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
-    assert rebuilt_mod["action"] == "promoted"
-    assert skill_file.read_text(encoding="utf-8") == "# Efforts\n"
+    original = skill_file.read_bytes()
+    skill_file.write_bytes(b"# Tampered\n")
+    with pytest.raises(producer.LocalPromotionError, match="Existing marketplace cannot be backed up: .*digest mismatch"):
+        producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert skill_file.read_bytes() == b"# Tampered\n"
+    skill_file.write_bytes(original)
 
     # 2. Injecting an extra file inside marketplace/ also invalidates reuse.
     rogue = output / "marketplace" / "plugins" / "efforts" / "rogue.txt"
     rogue.write_text("injected\n", encoding="utf-8")
-    rebuilt_extra = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
-    assert rebuilt_extra["action"] == "promoted"
-    assert not rogue.exists()
+    with pytest.raises(producer.LocalPromotionError, match="Existing marketplace cannot be backed up: .*files on disk"):
+        producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert rogue.read_text(encoding="utf-8") == "injected\n"
+    rogue.unlink()
 
-    # 3. On POSIX, stripping execute bits without changing file bytes invalidates reuse and rebuilds.
+    # 3. On POSIX, stripping execute bits invalidates reuse even when the file bytes match.
     if os.name != "nt":
         script_path = output / "marketplace" / "plugins" / "demo-app" / "scripts" / "session-start.sh"
         assert stat.S_IMODE(script_path.stat().st_mode) & 0o111
         script_path.chmod(0o644)
-        rebuilt_chmod = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
-        assert rebuilt_chmod["action"] == "promoted"
-        assert stat.S_IMODE(script_path.stat().st_mode) & 0o111
+        with pytest.raises(producer.LocalPromotionError, match="Existing marketplace cannot be backed up: .*mode mismatch"):
+            producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+        assert not stat.S_IMODE(script_path.stat().st_mode) & 0o111
+
+
+def test_restore_discards_only_unlisted_marketplace_bytecode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _main_commit, _dev_commit = base_tests._make_repo(tmp_path)
+    dev_commit = _write_full_marketplace(repo)
+    base_tests._install_fake_pipeline(monkeypatch)
+    output = tmp_path / "promoted"
+    producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+
+    relative = Path("plugins/efforts/__pycache__/helper.cpython-313.pyc")
+    cached = output / "marketplace" / relative
+    cached.parent.mkdir(parents=True)
+    cached.write_bytes(b"locally generated")
+    second = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv", force=True)
+    backup = Path(second["previous_backup"])
+    backup_bytecode = backup / "marketplace" / relative
+    assert backup_bytecode.read_bytes() == b"locally generated"
+
+    rogue = backup_bytecode.parent / "unexpected.py"
+    rogue.write_text("unexpected\n", encoding="utf-8")
+    restore_target = tmp_path / "restored"
+    with pytest.raises(producer.LocalPromotionError, match="files on disk differ"):
+        producer.restore_local(restore_target, backup)
+    assert not restore_target.exists()
+    rogue.unlink()
+
+    assert producer.restore_local(restore_target, backup)["action"] == "restored"
+    assert not (restore_target / "marketplace" / relative).exists()
+    assert backup_bytecode.read_bytes() == b"locally generated"
 
 
 def test_export_marketplace_fails_closed_on_missing_plugin_json_vendor_pointer_and_symlinks(

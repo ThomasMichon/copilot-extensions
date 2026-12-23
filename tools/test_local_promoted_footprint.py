@@ -470,7 +470,7 @@ def test_promote_local_rebuilds_when_closure_project_and_artifacts_deleted(
     assert (output / "wheels" / "beta-app" / "beta_app-0.1.0-py3-none-any.whl").is_file()
 
 
-def test_promote_local_rebuilds_when_marketplace_metadata_is_incomplete(
+def test_promote_local_refuses_backup_when_marketplace_metadata_is_incomplete(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repo, _main_commit, _dev_commit = _make_repo(tmp_path)
@@ -497,11 +497,13 @@ def test_promote_local_rebuilds_when_marketplace_metadata_is_incomplete(
     unchanged = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
     assert unchanged["action"] == "unchanged"
 
-    # Removing an exported payload-only plugin manifest invalidates reuse and repairs constant target.
+    # An incomplete live marketplace cannot be the rollback source for a new publication.
+    selector = (output / "promoted-footprint.json").read_bytes()
     (output / "marketplace" / "plugins" / "efforts" / "plugin.json").unlink()
-    rebuilt = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
-    assert rebuilt["action"] == "promoted"
-    assert (output / "marketplace" / "plugins" / "efforts" / "plugin.json").is_file()
+    with pytest.raises(producer.LocalPromotionError, match="Existing marketplace cannot be backed up"):
+        producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert (output / "promoted-footprint.json").read_bytes() == selector
+    assert not (output / "marketplace" / "plugins" / "efforts" / "plugin.json").exists()
 
 
 def test_promote_local_reader_lease_blocks_mirror_until_released(
