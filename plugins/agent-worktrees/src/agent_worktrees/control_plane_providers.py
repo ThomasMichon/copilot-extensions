@@ -127,7 +127,7 @@ def _manager_layout_root() -> Path:
     from agent_procutil.footprint import peer_root
 
     if os.environ.get("COPILOT_EXTENSIONS_CONTEXT"):
-        return Path.home() / ".worktree-manager"
+        return Path.home() / ".worktree-manager"  # footprint-path: allow cells use legacy Manager regardless of profile selector
     return _manager_application_root() or peer_root(_MANAGER, respect_env=False)
 
 
