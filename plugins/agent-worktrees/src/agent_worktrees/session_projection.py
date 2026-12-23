@@ -1689,6 +1689,42 @@ def audit_relation(
     return item
 
 
+def reciprocal_local_binding(session_id: str) -> Any | None:
+    """Resolve one matching local bound relation without requiring complete history."""
+    try:
+        if is_restored(session_id):
+            return None
+        projection = read(session_id)
+        if projection is None:
+            return None
+        metadata = projection_metadata(projection)
+        if metadata["overflow"] or metadata["omitted_relations"]:
+            return None
+    except ProjectionError:
+        return None
+    bound = [item for item in projection["relations"] if item.get("role") == "bound"]
+    if len(bound) != 1:
+        return None
+    project, worktree_id = bound[0].get("project"), bound[0].get("worktree_id")
+    if not all(
+        _safe_identity_token(part) and Path(part).name == part
+        for part in (project, worktree_id)
+    ):
+        return None
+    record = _default_record_loader(project, worktree_id)
+    if (
+        record is None
+        or record.repo != project
+        or record.worktree_id != worktree_id
+        or _classify_relation(
+            record, session_id, role="bound", projection=projection,
+            restored=False, record_loader=_default_record_loader,
+        )["status"] != "current"
+    ):
+        return None
+    return record
+
+
 def backfill_relations(
     records: list[Any],
     *,

@@ -57,6 +57,10 @@ def add_parsers(sub) -> None:
     )
     sp.add_argument("--session-id", required=True, help="Exact Copilot session id")
     sp.add_argument(
+        "--telemetry-origin", action="store_true",
+        help="Read the direct managed-session telemetry origin instead of mux details",
+    )
+    sp.add_argument(
         "--json", action="store_true", help="Emit JSON (the default; accepted for consistency)"
     )
 
@@ -111,9 +115,15 @@ def cmd_session_binding(args: argparse.Namespace) -> int:
     ``found`` keeps its meaning (a live mux binding). ``terminal`` is the
     terminal identity recorded at session start for any session, mux or not.
     """
+    session_id = getattr(args, "session_id", None)
+    if getattr(args, "telemetry_origin", False):
+        from .telemetry_origin import origin_report
+
+        output._json_output(origin_report(session_id))
+        return 0
+
     from . import terminal_identity
 
-    session_id = getattr(args, "session_id", None)
     binding = sessions.mux_binding_for_session(session_id) if session_id else None
     try:
         terminal = terminal_identity.read_session_terminal(session_id)

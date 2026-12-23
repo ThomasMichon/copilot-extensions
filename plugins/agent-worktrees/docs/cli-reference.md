@@ -822,7 +822,7 @@ nor assumes a simultaneous fleet upgrade.
 | `session-tail` | Emit one Copilot session's last N message-bearing turns by session id (`--limit N`, JSON), including per-turn `tool_names` and an ending-state signal (`complete` / `assistant_turn_in_progress` / `assistant_offer_pending`) |
 | `session-observations` | Read metadata-only recorded tool statistics and reported subagent lifecycle for one session (`<session-id> --json`); [versioned contract and coverage](session-observations.md) |
 | `session-attention` | Read one root agent's last-reported busy, idle or awaiting-operator pulse (`<session-id> --json`), with explicitly unknown runtime continuity; [versioned contract and limitations](session-attention.md) |
-| `session-binding` | Report one session's live mux binding (`found`, `worktree_id`, `mux_session`, `pane_id`, `pane_pid`, `copilot_pid`, ...) plus its recorded `terminal` identity (`--session-id <sid> --json`). `found` still means "a live mux binding exists"; `terminal` is present for any session whose start was recorded, muxed or not -- see [Terminal identity](#terminal-identity) |
+| `session-binding` | Report one session's live mux binding (`found`, `worktree_id`, `mux_session`, `pane_id`, `pane_pid`, `copilot_pid`, ...) plus its recorded `terminal` identity (`--session-id <sid> --json`). `found` still means "a live mux binding exists"; `terminal` is present for any session whose start was recorded, muxed or not -- see [Terminal identity](#terminal-identity). For the separate telemetry projection, use `--telemetry-origin`. |
 | `session-lock` | Write/remove a session-state lattice lock beside Copilot's session state (bridge/mux liveness marker) |
 | `execution-leg` | Provider-neutral JSON process boundary for a worktree's externally owned execution identity. `get` reads the generic record (including the legacy `session_backend` compatibility view) and fails closed for opaque schemas. `reserve` atomically fences an `ensure` or `dispose` lifecycle operation as `unknown` under the record/finalize locks and records a bounded owner/token lease plus the prior binding; a live lease rejects competitors, while an expired unchanged lease is reconciled and safely taken over. Token-bound `set` commits it and `release` rolls it back without allowing revisions to move backward; stale tokens fail closed. Unreserved `set`/`clear` retain optimistic `--if-match-revision` fencing. The bare launcher consults `execution-leg get` only to resume an already-established AHP leg; creating a new AHP session now belongs exclusively to Worktree Manager |
 | `reconcile-sessions` | Run one bounded record/session/projection reconciliation pass and emit machine-readable repair and conflict counts; suitable for an optional low-duty scheduled backstop |
@@ -1146,6 +1146,16 @@ The session-start compatibility bootstrap does not stamp or provision a missing
 runtime. Explicit setup or the first tool invocation owns installation instead;
 the Windows first-use dispatcher reports its provisioning progress on stderr and
 respects the selected update authority.
+
+### Direct telemetry origin
+
+`session-binding --session-id <sid> --telemetry-origin` reports `schema: agent-worktrees.telemetry-origin.v1`. A `direct` result includes the canonical `repository_id` and `worktree_id` in `origin`. Worktrees matches the session projection to the registered worktree's current session record. It does not use the caller's directory or the mux pane's directory.
+
+Missing, stale, ambiguous, restored, and delegated bindings return `state: unknown` with `origin: null`. Unmanaged sessions, including sessions run directly in an anchor checkout, do not have this binding.
+
+Use the session ID that the application verified when it accepted the operation. Do not use a session ID from an event or a target label. Read the origin once for the operation, not for each event. This result identifies the local origin; it does not prove that the process is still running, that another operation acts on its behalf, or that a sink can receive its events.
+
+Check the exact schema in the response from the executable you selected. If it does not support the option or returns an unknown result, treat the origin as unavailable. Do not infer it from the ordinary mux report.
 
 ### Terminal identity
 

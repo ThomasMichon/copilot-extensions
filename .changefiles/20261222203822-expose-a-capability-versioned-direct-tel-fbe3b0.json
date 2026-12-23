@@ -1,0 +1,9 @@
+{
+  "comment": "Expose a capability-versioned direct telemetry origin for current managed sessions.",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

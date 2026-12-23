@@ -831,6 +831,57 @@ def test_recovery_report_points_to_validated_bound_worktree(
     )
 
 
+@pytest.mark.parametrize(
+    "evidence",
+    ["direct", "missing", "stale", "ambiguous", "restored", "delegated", "unregistered"],
+)
+def test_session_binding_telemetry_origin(
+    tmp_path, tmp_tracking_dir, monkeypatch, monkeypatch_config, capfd, evidence
+):
+    from agent_worktrees import project_state, repos
+
+    session_dir = _session_root(tmp_path, monkeypatch)
+    record = _record(tmp_tracking_dir)
+    if evidence == "delegated":
+        record.caller_worktree = "parent-wt"
+    project_tracking = tmp_path / ".example" / "worktrees"
+    project_tracking.mkdir(parents=True)
+    tracking.save_record(record, project_tracking / "wt-a.yaml")
+    if evidence != "missing":
+        assert session_projection.sync_bound(record, "session-a") == "written"
+    if evidence in {"stale", "ambiguous"}:
+        sidecar = session_dir / session_projection.SIDECAR_NAME
+        projection = json.loads(sidecar.read_text(encoding="utf-8"))
+        if evidence == "stale":
+            projection["relations"][0]["is_head"] = False
+        else:
+            projection["relations"].append({**projection["relations"][0], "project": "other"})
+        sidecar.write_text(json.dumps(projection), encoding="utf-8")
+    if evidence == "restored":
+        (session_dir / "rescued-origin.json").write_text("{}", encoding="utf-8")
+
+    registry = tmp_path / "repos.yaml"
+    remote = "https://git.example.test/projects/example.git"
+    if evidence != "unregistered":
+        registry.write_text(f"repos:\n  example:\n    remote: {remote}\n", encoding="utf-8")
+    monkeypatch.setattr(repos, "_repos_yaml_path", lambda: registry)
+    # A caller's current directory and selected project are not origin evidence.
+    monkeypatch.chdir(tmp_path)
+
+    assert cli.main(["session-binding", "--session-id", "session-a", "--telemetry-origin"]) == 0
+    result = json.loads(capfd.readouterr().out)
+    assert result["schema"] == "agent-worktrees.telemetry-origin.v1"
+    if evidence == "direct":
+        assert result["state"] == "direct"
+        assert result["origin"] == {
+            "repository_id": project_state.canonical_repository_id("example", remote=remote),
+            "worktree_id": "wt-a",
+        }
+    else:
+        assert result["state"] == "unknown"
+        assert result["origin"] is None
+
+
 def test_recovery_report_surfaces_handoff_successor(
     tmp_path, tmp_tracking_dir, monkeypatch, monkeypatch_config
 ):
