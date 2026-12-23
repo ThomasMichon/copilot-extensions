@@ -92,6 +92,7 @@ ROOT_SCAFFOLDING = frozenset({
     "installation-context.ps1", "installation-context.sh", "guest-environment.ps1",
     "guest-environment.sh", "json-query.awk", "serve-service.ps1", "supervise-service.ps1",
     "supervise-service.sh", "service.ps1", "service.sh", "start-agent-bridge.ps1",
+    "logon.ps1", "logon-config.json",
 })
 
 

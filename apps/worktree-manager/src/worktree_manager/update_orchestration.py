@@ -240,6 +240,22 @@ def reconcile_post_update(
     footprint = application_footprints.install_footprint()
     if footprint == "new":
         footprint_migration_shims.install(home)
+        if sys.platform == "win32":
+            try:
+                from . import windows_logon_startup
+
+                logon_report = windows_logon_startup.reconcile(home)
+                if logon_report.get("registered"):
+                    apps_list = ", ".join(logon_report["registered"])
+                    say(f"Reconciled Windows new-footprint logon startup for: {apps_list}")
+                if logon_report.get("heldLegacyRun"):
+                    held_list = ", ".join(logon_report["heldLegacyRun"])
+                    say(f"Held stale legacy HKCU Run entry(s): {held_list}")
+                if logon_report.get("errors"):
+                    errs = "; ".join(logon_report["errors"])
+                    say(f"Windows logon startup reconciliation warning(s): {errs}")
+            except Exception as error:  # noqa: BLE001 - best-effort post-update logon startup
+                say(f"Windows logon startup reconciliation skipped: {error}")
         try:
             legacy_daemons = footprint_migration_monitor.reconcile_post_update_legacy_daemons(home)
             if legacy_daemons.get("replacement_monitor_failed"):
