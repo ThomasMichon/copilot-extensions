@@ -44,6 +44,9 @@ def describe(report: auth.AuthReport) -> None:
     for item in report.results:
         account = f" as {item.expected_account}" if item.expected_account else ""
         output.info(f"{item.source.id}{account}: {item.status} ({item.duration_ms} ms)")
+        if item.diagnostics is not None and item.status not in ("ok", "anonymous"):
+            keys = ("reason", "caller_context", "helper_selected", "owner_reachability", "protected_cache")
+            output.info("  " + " ".join(f"{key}={item.diagnostics[key]}" for key in keys))
         if item.fix:
             output.warn(f"fix {item.source.id}: {item.fix}")
 
