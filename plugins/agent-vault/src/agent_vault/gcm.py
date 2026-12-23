@@ -21,6 +21,7 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Any, Literal
 
 from agent_procutil import no_window_kwargs
 
@@ -88,7 +89,7 @@ def _find_gcm() -> str | None:
     return None
 
 
-_gcm_path_cache: str | None | bool = False  # False = not yet resolved
+_gcm_path_cache: str | None | Literal[False] = False  # False = not yet resolved
 
 
 def _get_gcm_path() -> str | None:
@@ -101,7 +102,7 @@ def _get_gcm_path() -> str | None:
     return _gcm_path_cache
 
 
-def _parse_credential_output(stdout: str) -> dict | None:
+def _parse_credential_output(stdout: str) -> dict[str, str | bool] | None:
     """Parse git-credential protocol output into a dict.
 
     Returns the dict (with ``ok: True``) when it carries at least username and
@@ -117,7 +118,7 @@ def _parse_credential_output(stdout: str) -> dict | None:
         if key and value:
             result[key] = value
     if "username" in result and "password" in result:
-        return {"ok": True, **result}
+        return {**result, "ok": True}
     return None
 
 
@@ -127,12 +128,13 @@ def git_credential_fill(
     path: str = "",
     username: str = "",
     allow_prompt: bool = True,
-) -> dict | None:
+) -> dict[str, str | bool] | None:
     """Delegate to GCM to obtain a credential for a host.
 
     Returns a dict with protocol/host/username/password on success, ``None`` on
-    failure. Prefers calling git-credential-manager directly to avoid recursion
-    through our own credential helper, then falls back to ``git credential fill``
+    failure, or raises ``TimeoutError`` if a child timed out and no fallback
+    returned credentials. Prefers calling git-credential-manager directly to
+    avoid recursion through our helper, then falls back to ``git credential fill``
     with a recursion guard. When ``allow_prompt`` is False, GCM is forced
     non-interactive so a cache miss fails fast instead of prompting where the
     caller cannot see it.
@@ -152,6 +154,7 @@ def git_credential_fill(
     env[RECURSION_GUARD_ENV] = "1"
 
     timeout = _gcm_timeout()
+    timed_out = False
 
     # Strategy 1: call GCM directly (avoids the credential-helper chain).
     gcm = _get_gcm_path()
@@ -168,6 +171,7 @@ def git_credential_fill(
                 log.debug("GCM (direct) returned credentials for %s", host)
                 return result
         except subprocess.TimeoutExpired:
+            timed_out = True
             log.warning("GCM timed out for %s (%ds)", host, timeout)
         except Exception as exc:  # noqa: BLE001 -- best-effort delegation
             log.debug("GCM direct call failed: %s", exc)
@@ -187,14 +191,17 @@ def git_credential_fill(
                 log.debug("git credential fill returned credentials for %s", host)
                 return result
         except subprocess.TimeoutExpired:
+            timed_out = True
             log.warning("git credential fill timed out for %s (%ds)", host, timeout)
         except Exception as exc:  # noqa: BLE001 -- best-effort delegation
             log.debug("git credential fill failed: %s", exc)
 
+    if timed_out:
+        raise TimeoutError
     return None
 
 
-def git_credential_action(request: dict) -> dict:
+def git_credential_action(request: dict[str, Any]) -> dict[str, str | bool]:
     """Resolve the daemon ``git-credential`` action by delegating to GCM.
 
     Independent of KeePassXC -- does not require a vault unlock. Honors
@@ -209,9 +216,12 @@ def git_credential_action(request: dict) -> dict:
     if not host:
         return {"ok": False, "error": "No host provided"}
     if not is_gcm_allowed(host):
-        return {"ok": False, "error": f"Host not in GCM allowlist: {host}"}
+        return {"ok": False, "code": "host_not_allowed", "error": f"Host not in GCM allowlist: {host}"}
 
-    result = git_credential_fill(protocol, host, path, username, allow_prompt=allow_prompt)
+    try:
+        result = git_credential_fill(protocol, host, path, username, allow_prompt=allow_prompt)
+    except TimeoutError:
+        return {"ok": False, "code": "helper_timeout", "error": "Git credential lookup timed out"}
     if result:
         return result
     return {"ok": False, "error": f"GCM returned no credentials for {host}"}

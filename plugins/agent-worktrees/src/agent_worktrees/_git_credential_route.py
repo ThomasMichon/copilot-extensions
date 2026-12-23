@@ -9,15 +9,19 @@ from collections.abc import Mapping
 from .repo_urls import remote_host
 from .update_auth_bootstrap import publish_group
 
+MYPY = False
+if MYPY:
+    from typing import TextIO
+
 SECRET_KEY = "pass" + "word"
 NATIVE_KEY = "CE_UPDATE_AUTH_NATIVE_CREDENTIAL"
 NON_INTERACTIVE = {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
 _REQUEST_LIMIT = 1024 * 1024
 
 
-def read_request(stream) -> str:
+def read_request(stream: TextIO) -> str:
     """Git terminates one credential request with a blank line, not necessarily EOF."""
-    lines = []
+    lines: list[str] = []
     size = 0
     while True:
         line = stream.readline(_REQUEST_LIMIT - size + 1)
@@ -123,7 +127,18 @@ def run_chain(
         input=request,
         timeout=helper_timeout(env),
     )
-    return result.stdout if result.status == 0 and not result.truncated else ""
+    if env.get("CE_UPDATE_AUTH_DIAGNOSTICS") == "1":
+        import json
+
+        from .update_auth_diagnostics import ROUTE_MARKER, VAULT_MARKER, parse_stderr_diagnostics
+
+        vault, route = parse_stderr_diagnostics(result.stderr)
+        if result.timed_out:
+            route = {"reason": "helper_timeout"}
+        for prefix, diagnostic in ((VAULT_MARKER, vault), (ROUTE_MARKER, route)):
+            if diagnostic is not None:
+                print(prefix + json.dumps(diagnostic, separators=(",", ":")), file=sys.stderr)
+    return result.stdout if result.status == 0 and not result.truncated and not result.timed_out else ""
 
 
 def route(operation: str, stdin: str, env: Mapping[str, str]) -> str:
