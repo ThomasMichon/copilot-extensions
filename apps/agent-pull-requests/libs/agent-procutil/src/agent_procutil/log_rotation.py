@@ -13,13 +13,14 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from ._daemon_instance_owner import _creation_attributes, mkdir_private
+
 DEFAULT_MAX_BYTES = 10 * 1024 * 1024
 DEFAULT_BACKUP_COUNT = 3
 MAX_BACKUP_COUNT = 20
 MAX_BYTES_ENV = "COPILOT_EXTENSIONS_DAEMON_LOG_MAX_BYTES"
 BACKUP_COUNT_ENV = "COPILOT_EXTENSIONS_DAEMON_LOG_BACKUPS"
 _LOG_MODE = 0o600
-_LOG_DIR_MODE = 0o700
 _COPY_CHUNK_BYTES = 65536
 _LOCK_RETRY_DEADLINE_S = 2.0
 _PATH_LOCKS_GUARD = threading.Lock()
@@ -370,8 +371,9 @@ def open_append_daemon_log(log_file: str | Path) -> BinaryIO:
     On Windows, opens via ``CreateFileW`` with ``FILE_APPEND_DATA | SYNCHRONIZE``
     (omitting ``FILE_WRITE_DATA``) so the kernel appends every write at current
     EOF even across concurrent generations and external in-place truncations,
-    avoiding stale-offset NUL padding. On POSIX, delegates to
-    ``agent_procutil._open_daemon_log`` (``O_APPEND`` + ``0600`` tightening).
+    avoiding stale-offset NUL padding. New log parents and files grant explicit
+    access to TokenUser; existing permissions are not rewritten. On POSIX,
+    delegates to ``agent_procutil._open_daemon_log`` (``O_APPEND`` + ``0600`` tightening).
     """
     path_str = os.fspath(log_file)
     if sys.platform != "win32":
@@ -383,9 +385,9 @@ def open_append_daemon_log(log_file: str | Path) -> BinaryIO:
     import msvcrt
     from ctypes import wintypes
 
-    parent = os.path.dirname(path_str)
-    if parent:
-        os.makedirs(parent, mode=_LOG_DIR_MODE, exist_ok=True)
+    parent = Path(path_str).parent
+    if parent != Path(".") and not parent.is_dir():
+        mkdir_private(parent, parents=True, exist_ok=True)
     kernel: Any = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateFileW.argtypes = [
         wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
@@ -399,16 +401,17 @@ def open_append_daemon_log(log_file: str | Path) -> BinaryIO:
         # FILE_APPEND_DATA (0x4) | SYNCHRONIZE (0x100000), share R|W|D (7), OPEN_ALWAYS (4)
         invalid = ctypes.c_void_p(-1).value
         deadline = time.monotonic() + _LOCK_RETRY_DEADLINE_S
-        while True:
-            handle = kernel.CreateFileW(
-                target, 0x0004 | 0x00100000, 7, None, 4, 0x00000080, None,
-            )
-            if handle is not None and handle != invalid:
-                break
-            err = ctypes.get_last_error()
-            if err != 32 or time.monotonic() >= deadline:
-                raise ctypes.WinError(err)
-            time.sleep(0.01)
+        with _creation_attributes(directory=False) as attributes:
+            while True:
+                handle = kernel.CreateFileW(
+                    target, 0x0004 | 0x00100000, 7, ctypes.byref(attributes), 4, 0x00000080, None,
+                )
+                if handle is not None and handle != invalid:
+                    break
+                err = ctypes.get_last_error()
+                if err != 32 or time.monotonic() >= deadline:
+                    raise ctypes.WinError(err)
+                time.sleep(0.01)
         try:
             return msvcrt.open_osfhandle(handle, os.O_WRONLY | os.O_BINARY | os.O_APPEND)
         except BaseException:

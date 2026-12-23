@@ -85,8 +85,10 @@ in the running generation, separately from an installed CLI's capability.
 Counts and status are scoped to the selected database/group and request source; no entry names,
 database paths, credential values or callback exception messages are included.
 Full ping never reloads configuration to select warming status. An omitted group
-uses the retained default-warming context; if none is known, status reports
-`context-unavailable` rather than guessing from another group's work.
+uses the retained default-warming context; a locked database with no warming
+history reports plain `idle`, while an unlocked database or one with warming
+work for another group reports `context-unavailable` rather than guessing from
+another group's work.
 
 `agent-vault ping` renders this status conservatively. Unsupported, malformed or
 inconsistent metadata is unknown, never a successful warming claim. Older

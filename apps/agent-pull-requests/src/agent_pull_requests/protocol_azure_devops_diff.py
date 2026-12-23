@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import difflib
 import json
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 import re
 from typing import Any
 from urllib.parse import quote, urlencode
 
 from .github_contract import parse_repo_slug
+from .protocol_ado_auth_cache import invalidate_ado_aad_on_auth_rejection
 from .protocol_azure_devops_helpers import ado_error_detail as _error_detail
 from .protocol_base import (
     ProtocolError,
@@ -34,6 +37,7 @@ DEFAULT_ADO_DIFF_MAX_FILE_BYTES = 262_144
 DEFAULT_ADO_DIFF_MAX_TOTAL_BYTES = 1_048_576
 DEFAULT_ADO_DIFF_MAX_FILES = 50
 DEFAULT_ADO_DIFF_MAX_LINE_WORK = 4_000_000
+DEFAULT_ADO_DIFF_MAX_WORKERS = 6
 _HUNK_HDR_RE = re.compile(r"^@@ -(\d+)(,\d+)? \+(\d+)(,\d+)? @@(.*)$")
 
 
@@ -159,11 +163,13 @@ def _fetch_ado_blob(
             "GET", url, headers=headers, max_bytes=max_bytes,
         )
     except ProtocolError as exc:
+        if exc.http_status in (203, 401):
+            invalidate_ado_aad_on_auth_rejection(exc.http_status, "", token)
         if f"exceeded {max_bytes}-byte budget" in str(exc) and exc.http_status in (200, 206):
             return None, "file_too_large"
         raise
     ct = str(resp_headers.get("content-type") or "").split(";", 1)[0].strip().lower()
-    if status == 203 or (200 <= status < 300 and ct == "text/html"):
+    if invalidate_ado_aad_on_auth_rejection(status, ct, token):
         raise ProtocolError(
             f"Azure DevOps returned a sign-in page instead of file content (HTTP {status}); "
             "credentials were not accepted — re-authenticate or refresh token",
@@ -417,6 +423,7 @@ def fetch_ado_diff(
     max_file_bytes: int = DEFAULT_ADO_DIFF_MAX_FILE_BYTES,
     max_total_bytes: int = DEFAULT_ADO_DIFF_MAX_TOTAL_BYTES,
     max_files: int = DEFAULT_ADO_DIFF_MAX_FILES,
+    max_workers: int = DEFAULT_ADO_DIFF_MAX_WORKERS,
     config: ResolvedRepoConfig,
     token: ResolvedToken | None = None,
 ) -> dict[str, Any]:
@@ -475,6 +482,9 @@ def fetch_ado_diff(
     truncated = pages_truncated
     budget_exhausted = False
 
+    # Pass 1: classify candidates deterministically before issuing bounded concurrent blob GETs.
+    candidates: list[tuple[dict[str, str], bool, bool, bool, bool, bool]] = []
+    overflow_omitted: list[dict[str, str]] = []
     for entry in changed_files:
         path = entry["path"]
         orig_path = entry.get("original_path", "")
@@ -484,59 +494,71 @@ def fetch_ado_diff(
         )
         if is_source_rename_only and path.lstrip("/") in rename_sources:
             continue
-
-        if budget_exhausted:
-            omitted_files.append({"path": path, "reason": "diff_budget_exceeded"})
-            truncated = True
-            continue
         if attempted_count >= max_files:
-            omitted_files.append({"path": path, "reason": "max_files_exceeded"})
+            overflow_omitted.append({"path": path, "reason": "max_files_exceeded"})
             truncated = True
             continue
-
         is_add = "add" in tokens and "rename" not in tokens
         is_delete = "delete" in tokens and "rename" not in tokens and "edit" not in tokens
         is_rename = ("rename" in tokens and "sourcerename" not in tokens) or bool(orig_path)
-
         need_base = not is_add
         need_head = not is_delete
         if (need_base and not base_commit) or (need_head and not source_sha):
             omitted_files.append({"path": path, "reason": "missing_commit_sha"})
             continue
-
         attempted_count += 1
-        base_bytes = b""
+        candidates.append((entry, is_add, is_delete, is_rename, need_base, need_head))
+
+    def _fetch_pair(
+        cand: tuple[dict[str, str], bool, bool, bool, bool, bool],
+    ) -> tuple[bytes | None, str, bytes | None, str]:
+        entry, _is_add, _is_delete, _is_rename, need_base, need_head = cand
+        path = entry["path"]
+        orig_path = entry.get("original_path", "")
+        b_raw: bytes | None = b""
+        b_reason = ""
         if need_base:
             b_raw, b_reason = _fetch_ado_blob(
                 driver, repo, orig_path or path, base_commit,
                 max_bytes=max_file_bytes, config=config, token=tok,
             )
             if b_raw is None:
-                if b_reason == "is_directory":
-                    continue
-                reason = "blob_unavailable" if b_reason == "not_found" else b_reason
-                omitted_files.append({"path": path, "reason": reason})
-                continue
-            base_bytes = b_raw
-
-        head_bytes = b""
+                return None, b_reason, b"", ""
+        h_raw: bytes | None = b""
+        h_reason = ""
         if need_head:
             h_raw, h_reason = _fetch_ado_blob(
                 driver, repo, path, source_sha,
                 max_bytes=max_file_bytes, config=config, token=tok,
             )
-            if h_raw is None:
-                if h_reason == "is_directory":
-                    continue
-                reason = "blob_unavailable" if h_reason == "not_found" else h_reason
-                omitted_files.append({"path": path, "reason": reason})
-                continue
-            head_bytes = h_raw
+        return b_raw, b_reason, h_raw, h_reason
+
+    def _consume_pair(
+        cand: tuple[dict[str, str], bool, bool, bool, bool, bool],
+        fetched: tuple[bytes | None, str, bytes | None, str],
+    ) -> None:
+        nonlocal total_bytes, truncated, budget_exhausted
+        entry, is_add, is_delete, is_rename, _nb, _nh = cand
+        b_raw, b_reason, h_raw, h_reason = fetched
+        path = entry["path"]
+        orig_path = entry.get("original_path", "")
+        if b_raw is None:
+            if b_reason == "is_directory":
+                return
+            reason = "blob_unavailable" if b_reason == "not_found" else b_reason
+            omitted_files.append({"path": path, "reason": reason})
+            return
+        if h_raw is None:
+            if h_reason == "is_directory":
+                return
+            reason = "blob_unavailable" if h_reason == "not_found" else h_reason
+            omitted_files.append({"path": path, "reason": reason})
+            return
 
         old_rel = (orig_path or path).lstrip("/")
         new_rel = path.lstrip("/")
         hunk, omit_reason = _synthesize_unified_diff(
-            old_rel, new_rel, base_bytes, head_bytes,
+            old_rel, new_rel, b_raw, h_raw,
             is_add=is_add, is_delete=is_delete, is_rename=is_rename,
             base_mode=entry.get("original_mode", ""),
             head_mode=entry.get("mode", ""),
@@ -547,11 +569,59 @@ def fetch_ado_diff(
                 omitted_files.append({"path": path, "reason": "diff_budget_exceeded"})
                 truncated = True
                 budget_exhausted = True
-                continue
+                return
             diff_parts.append(hunk)
             total_bytes += hunk_bytes
         if omit_reason:
             omitted_files.append({"path": path, "reason": omit_reason})
+
+    # Pass 2: consume blob GETs in deterministic order via a bounded in-flight window so
+    # exhausting max_total_bytes stops further scheduling and ignores unused post-budget results.
+    worker_count = max(1, min(int(max_workers), len(candidates))) if candidates else 1
+    if worker_count > 1:
+        next_idx = 0
+        in_flight: deque[
+            tuple[
+                tuple[dict[str, str], bool, bool, bool, bool, bool],
+                Future[tuple[bytes | None, str, bytes | None, str]],
+            ]
+        ] = deque()
+        with ThreadPoolExecutor(max_workers=worker_count) as pool:
+            while next_idx < len(candidates) and len(in_flight) < worker_count:
+                cand = candidates[next_idx]
+                in_flight.append((cand, pool.submit(_fetch_pair, cand)))
+                next_idx += 1
+            while in_flight:
+                cand, fut = in_flight.popleft()
+                if budget_exhausted:
+                    fut.cancel()
+                    omitted_files.append({"path": cand[0]["path"], "reason": "diff_budget_exceeded"})
+                    truncated = True
+                    continue
+                _consume_pair(cand, fut.result())
+                if not budget_exhausted and next_idx < len(candidates):
+                    nxt = candidates[next_idx]
+                    in_flight.append((nxt, pool.submit(_fetch_pair, nxt)))
+                    next_idx += 1
+            while next_idx < len(candidates):
+                omitted_files.append({"path": candidates[next_idx][0]["path"], "reason": "diff_budget_exceeded"})
+                truncated = True
+                next_idx += 1
+    else:
+        for cand in candidates:
+            if budget_exhausted:
+                omitted_files.append({"path": cand[0]["path"], "reason": "diff_budget_exceeded"})
+                truncated = True
+                continue
+            _consume_pair(cand, _fetch_pair(cand))
+
+    if overflow_omitted:
+        if budget_exhausted:
+            omitted_files.extend(
+                {"path": item["path"], "reason": "diff_budget_exceeded"} for item in overflow_omitted
+            )
+        else:
+            omitted_files.extend(overflow_omitted)
 
     payload: dict[str, Any] = {
         "repo": repo,

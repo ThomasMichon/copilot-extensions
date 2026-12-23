@@ -227,18 +227,33 @@ class OneShotSession:
         await self._teardown()
 
     async def _teardown(self) -> None:
-        pipeline, client, transport = self._pipeline, self._client, self._transport
-        if pipeline is not None:
-            await pipeline.aclose()
-        if self._router is not None:
-            await self._router.aclose()
-        if client is not None:
-            client.fail_pending("one-shot session closing")
-        if transport is not None:
+        pipeline, router, client, transport = (
+            self._pipeline, self._router, self._client, self._transport,
+        )
+        try:
+            if pipeline is not None:
+                await pipeline.aclose()
+        finally:
             try:
-                await transport.end_input()
+                if router is not None:
+                    await router.aclose()
             finally:
-                await transport.aclose()
+                if client is not None:
+                    client.fail_pending("one-shot session closing")
+                if transport is not None:
+                    try:
+                        await transport.end_input()
+                    finally:
+                        await transport.aclose()
+
+    async def force_close_transport(self) -> None:
+        """Close/reap the owned transport or router targets directly after a timed-out teardown."""
+        if self._client is not None:
+            self._client.fail_pending("one-shot session force-closing")
+        if self._router is not None:
+            await self._router.force_close_transports()
+        if self._transport is not None:
+            await self._transport.aclose()
 
     async def _negotiate(self) -> None:
         """Settle the upstream's protocol era before any list/call.

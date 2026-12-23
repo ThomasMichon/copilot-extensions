@@ -47,6 +47,7 @@ _HOT_STDIO_VERBS: frozenset[str] = frozenset(
         "bridge",
         "forward",
         "serve",
+        "warm",
         "session-owner-capabilities",
         "session-owner-entry",
         "exec-client",

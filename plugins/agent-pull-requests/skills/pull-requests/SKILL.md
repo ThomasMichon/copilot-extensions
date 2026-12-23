@@ -152,6 +152,7 @@ before acting; registration alone is not proof of delivery.
 | `complete` | Reconcile the worktree onto upstream after its PR merges (distinct from `agent-worktrees finalize`) |
 | `diff` | Read the PR's unified diff (supports repeatable `--path <file>` filtering and `--format table\|json\|jsonl`; synthesizes bounded unified diffs with exact merge-base metadata on Azure DevOps) |
 | `file` | Read a bounded repository file at a PR revision (`--path`, `--ref head\|base\|target\|<40-char-sha>`, `--start-line`, `--end-line`, `--max-bytes`) |
+| `bundle` | Fetch PR `status`, `checks`, `threads`, and `diff` concurrently in one process with one resolved token (`--path`, `--no-checks`, `--no-threads`, `--no-diff`, `--json`) |
 | `threads` | Read review discussion threads, top-level PR comments, and review summaries (`--format table\|json\|jsonl`) |
 | `comment` | Post a general comment, inline review comment (`--path`, `--line`, `[--end-line]`, `[--side RIGHT\|LEFT]`), or thread reply (`--thread <id>`), with validating `--dry-run` and `--expected-head` |
 | `review` | Submit a review verdict (`--approve` / `--request-changes` / `--comment`, plus Azure DevOps native `--approve-with-suggestions` / `--wait-for-author` / `--reject` / `--reset-vote`, `--body` / `--body-file`, batch `--comments-file`, and validating `--dry-run`) |
