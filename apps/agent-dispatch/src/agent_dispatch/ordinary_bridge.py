@@ -23,6 +23,10 @@ from .ordinary_agent_facts import (
 from .ordinary_agent_storage import (
     record_created_agent as record_created_agent, record_resumed_agent as record_resumed_agent,
 )
+from .ordinary_invocation import KEYED_NATIVE_PROTOCOL as KEYED_NATIVE_PROTOCOL
+
+# Mirrors agent_bridge.protocol.KEYED_WORKSPACE_NO_PAIR_PROTOCOL_VERSION.
+KEYED_WORKSPACE_NO_PAIR_PROTOCOL = 53
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -360,8 +364,6 @@ def start(
         )
     from .workspace_binding import bind_allocation
     from .spawn_factories import SpawnPreparationRetained
-    if execution_machine is None and no_pair:
-        raise BridgeUnavailable("legacy ordinary Bridge create cannot express the no-pair allocation override")
     if execution_machine is not None and not info:
         from .ordinary_pool_startup import prepare_owned_workspace
         try:
@@ -666,10 +668,17 @@ def start(
             if owned_creation:
                 current_task(client, task)
             target = f"{project}@{agent}" if project and "@" not in agent else agent
-            from .ordinary_invocation import KEYED_NATIVE_PROTOCOL
+            use_bridge_no_pair = bool(no_pair and not assigned)
+            required_protocol = (
+                max(KEYED_NATIVE_PROTOCOL, KEYED_WORKSPACE_NO_PAIR_PROTOCOL)
+                if use_bridge_no_pair
+                else KEYED_NATIVE_PROTOCOL
+            )
             argv = ["--json", "create", target, "--require-agent-hosting",
                     "--creation-key", reservation["creation_key"],
-                    "--min-daemon-protocol", str(KEYED_NATIVE_PROTOCOL)]
+                    "--min-daemon-protocol", str(required_protocol)]
+            if use_bridge_no_pair:
+                argv.append("--no-pair")
             if assigned:
                 argv += ["--worktree-id", reservation["worktree"]]
             if charter:
