@@ -3,14 +3,23 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Any
 
 from .self_install_frontdoor_files import staged_output
 
 log = logging.getLogger(__name__)
 
 
-def recover_frontdoors(publication, root, baseline, contents, published, replace) -> None:
+def recover_frontdoors(
+    publication: Any,
+    root: Path,
+    baseline: Mapping[Path, Any],
+    contents: Mapping[Path, bytes | None],
+    published: Mapping[Path, Any],
+    replace: Callable[[Path, Path], None],
+) -> None:
     """Restore only the exact front doors created by this uncommitted attempt."""
     with publication.target_leases(root, list(published)):
         for path, created in published.items():
@@ -20,13 +29,18 @@ def recover_frontdoors(publication, root, baseline, contents, published, replace
             if baseline[path] is None:
                 path.unlink()
             else:
+                before = contents[path]
+                if before is None:
+                    raise RuntimeError(f"Manager recovery preimage is missing: {path}")
                 with staged_output(
-                    path, contents[path], mode=baseline[path].mode & 0o7777, suffix=".recover",
+                    path, before, mode=baseline[path].mode & 0o7777, suffix=".recover",
                 ) as temporary:
                     replace(temporary, path)
 
 
-def reap_stranded_cutover_passive(root: Path, slot: Path, mux_daemon_cutover) -> str | None:
+def reap_stranded_cutover_passive(
+    root: Path, slot: Path, mux_daemon_cutover: Any,
+) -> str | None:
     """Run under the caller's install lease; leave the recovery record intact."""
     try:
         try:

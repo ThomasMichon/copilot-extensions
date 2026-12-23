@@ -11,32 +11,34 @@ import uuid
 
 from agent_procutil._daemon_instance_owner import mkdir_private, open_private
 
+from ._windows_paths import strip_extended_prefix
 
-def _windows_profile_relative(path: Path) -> Path | None:
+
+def _windows_profile_target(path: Path) -> tuple[Path, int] | None:
     if os.name == "nt":
-        absolute_path = Path(os.path.abspath(path))
-        home = Path.home()
-        if absolute_path.is_relative_to(home):
-            return absolute_path.relative_to(home)
+        target = Path(os.path.abspath(path))
+        comparable = strip_extended_prefix(target)
+        home = strip_extended_prefix(Path.home())
+        if comparable.is_relative_to(home):
+            return target, len(comparable.relative_to(home).parts)
     return None
 
 
 def is_windows_profile_output(path: Path) -> bool:
-    return _windows_profile_relative(path) is not None
+    return _windows_profile_target(path) is not None
 
 
 def ensure_output_directory(path: Path) -> None:
-    relative = _windows_profile_relative(path)
-    if relative is None:
+    profile_target = _windows_profile_target(path)
+    if profile_target is None:
         path.mkdir(parents=True, exist_ok=True)
         return
-    directory = Path.home()
-    for part in ("", *relative.parts):
-        directory /= part
+    target, depth = profile_target
+    for index, directory in enumerate(reversed((target, *target.parents[:depth]))):
         try:
             metadata = directory.lstat()
         except FileNotFoundError:
-            if not part:
+            if not index:
                 raise
             mkdir_private(directory, exist_ok=True)
             metadata = directory.lstat()

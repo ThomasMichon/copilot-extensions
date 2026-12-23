@@ -56,8 +56,9 @@ def test_full_publication_covers_all_commands_and_neutral_setup(
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows profile ACLs")
+@pytest.mark.parametrize("extended", ("neither", "destination", "profile"))
 def test_windows_profile_frontdoors_do_not_inherit_the_default_descriptor(
-    application: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+    application: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, extended: str,
 ) -> None:
     import ctypes as c
     from ctypes import wintypes as w
@@ -66,8 +67,11 @@ def test_windows_profile_frontdoors_do_not_inherit_the_default_descriptor(
 
     slot, global_bin = application
     profile = global_bin.parent
-    monkeypatch.setenv("USERPROFILE", str(profile))
+    prefix = "\\\\?\\"
+    monkeypatch.setenv("USERPROFILE", prefix + str(profile) if extended == "profile" else str(profile))
     registry = profile / "registry" / "providers"
+    if extended == "destination":
+        registry = Path(prefix + str(registry))
     monkeypatch.setenv(install.CONTROL_PLANE_PROVIDERS_DIR_ENV, str(registry))
     monkeypatch.setattr(install, "_expected_control_plane_provider_manifest", lambda *a, **k: {
         "provider": "example",
@@ -80,7 +84,7 @@ def test_windows_profile_frontdoors_do_not_inherit_the_default_descriptor(
     outputs = [provider, *install._expected_frontdoor_contents(slot)]
     before = {path: path.read_bytes() for path in outputs}
 
-    def fail_after_frontdoors(_root, _version, **options):
+    def fail_after_frontdoors(_root: Path, _version: str, **options: Any) -> None:
         options["before_publish"]()
         raise RuntimeError("selector publication failed")
 
@@ -92,8 +96,9 @@ def test_windows_profile_frontdoors_do_not_inherit_the_default_descriptor(
         )
     assert {path: path.read_bytes() for path in outputs} == before
 
-    security = c.WinDLL("advapi32", use_last_error=True)
-    kernel = c.WinDLL("kernel32", use_last_error=True)
+    native: Any = c
+    security = native.WinDLL("advapi32", use_last_error=True)
+    kernel = native.WinDLL("kernel32", use_last_error=True)
     security.GetNamedSecurityInfoW.argtypes = [
         w.LPWSTR, c.c_int, w.DWORD, w.LPVOID, w.LPVOID, w.LPVOID, w.LPVOID, c.POINTER(w.LPVOID),
     ]
