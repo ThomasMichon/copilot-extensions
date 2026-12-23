@@ -11,8 +11,10 @@ from types import ModuleType, SimpleNamespace
 
 import pytest
 
+from _installation_context_fixtures import patch_profile
 from worktree_manager import __main__ as wm
 from worktree_manager import (
+    agent_plugin_runtime,
     core_install,
     daemon_health,
     doctor_cli,
@@ -85,6 +87,7 @@ def _setup_home(monkeypatch: pytest.MonkeyPatch, home: Path, *, footprint: str =
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    patch_profile(monkeypatch, agent_plugin_runtime, home)
     suite = home / ".copilot-extensions"
     suite.mkdir(parents=True, exist_ok=True)
     (suite / "install-footprint").write_text(f"{footprint}\n", encoding="utf-8")
