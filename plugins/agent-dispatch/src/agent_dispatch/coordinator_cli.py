@@ -221,7 +221,7 @@ def _cmd_control_readiness(args: argparse.Namespace) -> int:
         data_token = explicit_token or _config.shared_token()
     else:
         surl = _config.shared_url()
-        if surl and not _live_local_coordinator():
+        if surl and not _config.primary_responsive(_live_local_coordinator):
             url = surl
             data_token = explicit_token or _config.shared_token()
             use_shared_control = True
@@ -697,7 +697,8 @@ def _cmd_cutover(
     try:
         if not admitted():
             return 3
-        if not getattr(args, "recover", False) and (error := _config.reconcile_route_error(captured_routing_dir)):
+        ordinary = not (source_replacement or reconcile_existing)
+        if not getattr(args, "recover", False) and (error := _config.reconcile_route_error(captured_routing_dir, recover_empty=ordinary)):
             return refusal(error)
         if source_replacement or reconcile_existing:
             from .source_start import run_coordinator

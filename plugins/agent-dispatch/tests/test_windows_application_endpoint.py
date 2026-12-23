@@ -1,4 +1,5 @@
 import json
+from argparse import Namespace
 import os
 import socket
 import time
@@ -64,6 +65,9 @@ def test_split_receipts_leave_live_legacy_owner_untouched(
             for probe in (config.client_url, cli._lazy_start_coordinator):
                 with pytest.raises(OwnerUnresolved, match="legacy coordinator"):
                     probe()
+            monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", "\\\\?\\" + str(app))
+            with pytest.raises(OwnerUnresolved, match="legacy coordinator"):
+                cli._lazy_start_coordinator()
             for args in (["print-endpoint"], ["--local", "health"], ["--local", "deploy", "--json"]):
                 assert cli.main(args) != 0
                 assert "legacy coordinator" in capsys.readouterr().err
@@ -137,3 +141,45 @@ def test_resolved_breadcrumb_is_not_a_live_owner(roots: tuple[Path, Path]) -> No
         with pytest.raises(OwnerUnresolved):
             config.has_live_local_coordinator()
         breadcrumb.clear_breadcrumb(root)
+
+
+def test_unresponsive_verified_primary_preserves_configured_failover(
+    roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_dispatch import remote_dispatch
+
+    app, _ = roots
+    monkeypatch.delenv("AGENT_DISPATCH_TASK_AUTHORITY", raising=False)
+    monkeypatch.setenv("AGENT_DISPATCH_SHARED_URL", "https://standby.example")
+    monkeypatch.setenv("AGENT_DISPATCH_FAILOVER_MACHINE", "standby")
+    monkeypatch.setattr(remote_dispatch, "is_peer_machine", lambda _: True)
+    monkeypatch.setattr(config, "_health_responsive", lambda *a, **kw: False)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        host, port = listener.getsockname()
+        routing.publish_active(app, bind=host, port=port, pid=os.getpid())
+        assert cli._resolve_client_target(Namespace())[0] == "https://standby.example"
+        assert cli._should_ssh_failover(Namespace()) == "standby"
+
+
+def test_deploy_recovers_empty_predecessor_before_start(
+    roots: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from zdd.cutover import CutoverOrchestrator
+
+    app, _ = roots
+    breadcrumb.write_breadcrumb(app, state="started", old=None)
+    with pytest.raises(OwnerUnresolved):
+        config.has_live_local_coordinator()
+
+    class ReachedStart(Exception):
+        pass
+
+    def stop_before_start(_self: object, **kwargs: object) -> None:
+        raise ReachedStart
+
+    monkeypatch.setattr(CutoverOrchestrator, "run", stop_before_start)
+    with pytest.raises(ReachedStart):
+        cli.main(["--local", "deploy", "--json"])
+    assert (breadcrumb.read_breadcrumb(app) or {}).get("state") == "rolled_back"

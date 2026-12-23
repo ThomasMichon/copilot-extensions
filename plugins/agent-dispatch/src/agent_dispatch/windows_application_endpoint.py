@@ -16,7 +16,7 @@ from zdd import breadcrumb, routing
 from . import rendezvous
 from .config import CoordinatorStarting
 from .install_paths import legacy_install_dir
-from .source_start import _route_owner_state
+from .source_start import _path_name, _route_owner_state
 
 
 class OwnerUnresolved(ConnectionError):
@@ -64,15 +64,17 @@ def _listener_pid(host: str, port: int) -> int | None:
     raise OwnerUnresolved("Windows TCP listener ownership is unavailable")
 
 
-def _unsettled(root: Path) -> bool:
+def _unsettled(root: Path, recover_empty: bool = False) -> bool:
     if not os.path.lexists(breadcrumb.breadcrumb_path(root)):
         return False
     record = breadcrumb.read_breadcrumb(root)
-    return record is None or breadcrumb.is_stale(record) or bool(breadcrumb.recovery_refusal(root, record))
+    if record is None or breadcrumb.recovery_refusal(root, record):
+        return True
+    return breadcrumb.is_stale(record) and not (recover_empty and record.get("old") is None)
 
 
-def _possible_incumbent(root: Path, run: Path, table: dict[str, Any] | None) -> bool:
-    if _unsettled(root):
+def _possible_incumbent(root: Path, run: Path, table: dict[str, Any] | None, *, recover_empty: bool = False) -> bool:
+    if _unsettled(root, recover_empty):
         return True
     for key in ("active", "previous"):
         raw = (table or {}).get(key)
@@ -98,13 +100,14 @@ def _also_claimed_by_legacy(legacy: Path, ep: routing.Endpoint) -> bool:
                 and receipt.tcp_host_port[1] == ep.port)
 
 
-def selected_url(root: Path, run: Path) -> str | None:
+def selected_url(root: Path, run: Path, *, recover_empty: bool = False) -> str | None:
     """None means no incumbent evidence. An unresolved incumbent blocks ordinary startup."""
     route = "selected application active.json"
     try:
-        machine_app = Path.home() / ".copilot-extensions" / "apps" / "agent-dispatch"
-        legacy_root = legacy_install_dir().resolve()
-        if root.resolve().is_relative_to(legacy_root) or run.resolve().is_relative_to(legacy_root):
+        machine_app = _path_name((Path.home() / ".copilot-extensions" / "apps" / "agent-dispatch").resolve())
+        legacy_root = _path_name(legacy_install_dir().resolve())
+        root, run = _path_name(root.resolve()), _path_name(run.resolve())
+        if root.is_relative_to(legacy_root) or run.is_relative_to(legacy_root):
             raise OwnerUnresolved("application discovery directories point into the legacy installation")
         legacy = legacy_root if (
             root == machine_app and run == root / "run" and not os.environ.get("COPILOT_EXTENSIONS_CONTEXT")
@@ -140,11 +143,9 @@ def selected_url(root: Path, run: Path) -> str | None:
                 raise OwnerUnresolved("selected coordinator changed during discovery")
             if _route_owner_state(ep) == "matching":
                 raise CoordinatorStarting(f"{route}: selected coordinator has not started listening")
-        if _unsettled(root):
-            raise OwnerUnresolved("selected coordinator cutover is unsettled")
         if legacy is not None and _possible_incumbent(legacy, legacy / "run", routing.read_table(legacy, strict=True)):
             raise OwnerUnresolved("legacy coordinator evidence does not own the selected application")
-        if _possible_incumbent(root, run, table):
+        if _possible_incumbent(root, run, table, recover_empty=recover_empty and raw is None):
             raise OwnerUnresolved("selected coordinator receipt does not confirm listener ownership")
         return None
     except CoordinatorStarting:

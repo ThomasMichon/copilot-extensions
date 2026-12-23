@@ -73,6 +73,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
+from collections.abc import Callable
 
 from .install_paths import install_dir
 
@@ -478,6 +479,13 @@ class CoordinatorStarting(ConnectionError):
     """An identified incumbent has not yet begun serving requests."""
 
 
+def primary_responsive(probe: Callable[[], bool]) -> bool:
+    try:
+        return probe()
+    except CoordinatorStarting:
+        return False
+
+
 def _windows_application_discovery() -> bool:
     from .install_paths import uses_application_install_dir
 
@@ -486,13 +494,13 @@ def _windows_application_discovery() -> bool:
     )
 
 
-def reconcile_route_error(root: Path) -> str | None:
+def reconcile_route_error(root: Path, *, recover_empty: bool = False) -> str | None:
     if _windows_application_discovery():
         import sys
         from .windows_application_endpoint import OwnerUnresolved, selected_url
 
         try:
-            route = selected_url(root, run_dir())
+            route = selected_url(root, run_dir(), recover_empty=recover_empty)
         except (OwnerUnresolved, CoordinatorStarting) as error:
             return str(error)
         print(f"agent-dispatch: coordinator reconciliation: {route or 'no live selected application route'}",
@@ -564,10 +572,8 @@ def client_url(*, local: bool = False) -> str:
        default gateway for NAT; cached best-effort), taking the **port from the
        rendezvous file** (the Windows-side ``endpoint.json``) when present, else
        the fixed default.
-    3. Otherwise -- standalone Linux, the Windows host, **or (by default) a WSL
-       guest**, each owning its own per-environment coordinator -- the
-       **discovered** local endpoint (zdd routing table -> ``AGENT_DISPATCH_ENDPOINT``
-       -> rendezvous file), falling back to the fixed ``http://127.0.0.1:9847``.
+    3. A Windows application requires its verified native owner; other local
+       environments retain routing, rendezvous and fixed-port compatibility.
     """
     override = os.environ.get("AGENT_DISPATCH_URL")
     if override and not local:

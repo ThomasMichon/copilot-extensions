@@ -37,6 +37,7 @@ from .config import (
     client_url,
     failover_machine,
     has_live_local_coordinator,
+    primary_responsive,
     shared_control_token,
     shared_token,
     shared_url,
@@ -289,7 +290,7 @@ def _resolve_client_target(args: argparse.Namespace, *, read_only: bool = False)
     # probe (and only fall back) when a shared URL is configured, so the common
     # single-machine case pays nothing and behaves exactly as before.
     surl = shared_url()
-    if surl and not has_live_local_coordinator():
+    if surl and not primary_responsive(has_live_local_coordinator):
         return surl, (token or shared_token())
     return client_url(), (token or client_token())
 
@@ -314,7 +315,7 @@ def _should_ssh_failover(args: argparse.Namespace) -> str | None:
 
     if not remote_dispatch.is_peer_machine(machine):
         return None
-    if has_live_local_coordinator():
+    if primary_responsive(has_live_local_coordinator):
         return None
     return machine
 
