@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import shlex
+from typing import Any
 
 from zdd.diagnostics import process_start_time, terminate_pid_if_identity
 
@@ -102,11 +103,12 @@ class CoordinatorProcess:
     zdd reads pid again at publication, so no shared cutover redesign is needed.
     """
 
-    def __init__(self, launcher):
+    def __init__(self, launcher: Any, *, require_same_token: bool = False) -> None:
         self.launcher = launcher
         self.pid = launcher.pid
         self.launcher_token = process_start_time(self.pid)
         self.server_token = self.launcher_token
+        self.require_same_token = require_same_token
 
     def accept_health(self, payload: dict) -> bool:
         slot = payload.get("slot")
@@ -123,6 +125,10 @@ class CoordinatorProcess:
             pair = verified_pair(self.launcher.pid, self.launcher_token)
             if pid not in pair:
                 raise RuntimeError("healthy server is not the spawned coordinator")
+            if self.require_same_token:
+                from .windows_coordinator_owner import require_same_owner
+
+                require_same_owner(pid, pair[pid], successor=True)
             self.pid, self.server_token = pid, pair[pid]
             return True
         except (OSError, RuntimeError, ValueError) as exc:

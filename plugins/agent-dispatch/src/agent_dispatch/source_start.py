@@ -941,18 +941,28 @@ exit $LASTEXITCODE
 
 
 def command(args: argparse.Namespace) -> int:
-    from .config import load_config
+    from .config import load_config, routing_dir
     from .install_paths import (
         capture_service_environment, capture_supervisor_environment,
         coordinator_config_identity, resolve_plan_supervisor_environment, temporary_environment,
     )
     from .installation_policy import windows_policy
+    from .windows_coordinator_owner import CoordinatorTokenContextError, require_routed_owner
 
     # A footprint switch defers supervisors until it commits: they start autonomous
     # sessions that undoing a failed switch could not stop. Nothing resident inherits it.
     deferred = os.environ.pop(DEFER_SUPERVISOR_ENV, None) == "1"
     root = _path_name(require_selected_source())
     policy = windows_policy(root, observe_supervisor=False, include_primary=True)
+    if policy["start_coordinator"]:
+        with temporary_environment(capture_service_environment(root)):
+            try:
+                require_routed_owner(routing_dir())
+            except CoordinatorTokenContextError as error:
+                print(f"agent-dispatch: {error}", file=sys.stderr)
+                if getattr(args, "json", False):
+                    print(json.dumps({"ok": False, "error": str(error)}))
+                return 3
     prepare_scheduled_launchers(root, create=policy["windows_scheduled_task"] == "enabled")
     if policy["windows_scheduled_task"] in {"enabled", "absent"}:
         policy = windows_policy(root, reconcile=True, observe_supervisor=False, include_primary=True)

@@ -633,8 +633,10 @@ def _cmd_cutover(
         )
         from .cutover_process import CoordinatorProcess, is_windows
 
-        process_class = cast(Callable[[Any], Any], CoordinatorProcess)
-        handle = process_class(launcher) if is_windows() else launcher
+        handle = (
+            CoordinatorProcess(launcher, require_same_token=source_replacement or reconcile_existing)
+            if is_windows() else launcher
+        )
         spawned[port] = handle
         return handle
 
@@ -698,17 +700,29 @@ def _cmd_cutover(
         if not admitted():
             return 3
         ordinary = not (source_replacement or reconcile_existing)
+        admitted_table = None
+        if not ordinary:
+            from .windows_coordinator_owner import CoordinatorTokenContextError, require_routed_owner
+
+            try:
+                admitted_table = require_routed_owner(captured_routing_dir)
+            except CoordinatorTokenContextError as error:
+                return refusal(str(error))
         if not getattr(args, "recover", False) and (error := _config.reconcile_route_error(captured_routing_dir, recover_empty=ordinary)):
             return refusal(error)
         if source_replacement or reconcile_existing:
             from .source_start import run_coordinator
 
-            options: dict[str, Any] = {}
+            options: dict[str, Any] = (
+                {} if admitted_table is None else {"expected_table": admitted_table}
+            )
             if reconcile_existing:
                 from .coordinator_observation import observe
                 from .source_start import require_selected_generation
 
                 expected_table = routing.read_table(captured_routing_dir, strict=True) or {}
+                if admitted_table is not None and expected_table != admitted_table:
+                    return refusal("coordinator route changed after Windows token admission")
                 observe(
                     cfg, captured_routing_dir, run_dir=_config.run_dir(), token=token,
                     environment=effective_env, timeout=args.health_timeout, require_behavior=False,

@@ -179,6 +179,34 @@ def test_launcher_exit_is_not_server_exit(monkeypatch):
     assert terminated == [(11, "101")]
 
 
+@pytest.mark.parametrize("authorized", [True, False])
+def test_source_candidate_needs_same_token_before_accepting_health(monkeypatch, authorized):
+    from agent_dispatch import cutover_process as identity, windows_coordinator_owner as owner
+
+    monkeypatch.setattr(owner, "is_windows", lambda: True)
+    monkeypatch.setattr(owner, "_same_process_token", lambda pid, birth: (
+        authorized and (pid, birth) == (11, "101")
+    ))
+    monkeypatch.setattr(identity, "process_start_time", {10: "100", 11: "101"}.get)
+    monkeypatch.setattr(identity, "verified_pair", lambda *_: {10: "100", 11: "101"})
+    handle = identity.CoordinatorProcess(SimpleNamespace(pid=10), require_same_token=True)
+
+    assert handle.accept_health({"slot": {"pid": 11}}) is authorized
+    assert handle.pid == (11 if authorized else 10)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows token API")
+def test_windows_owner_requires_live_exact_process_identity():
+    from agent_dispatch import cutover_process, windows_coordinator_owner as owner
+
+    pid = os.getpid()
+    birth = cutover_process.process_start_time(pid)
+    assert birth
+    owner.require_same_owner(pid, birth, successor=True)
+    with pytest.raises(owner.CoordinatorTokenContextError, match="process identity changed"):
+        owner.require_same_owner(pid, str(int(birth) + 1), successor=True)
+
+
 @pytest.mark.skipif(os.name != "nt", reason="native Windows process object")
 def test_retained_handle_does_not_make_exited_server_look_alive():
     import subprocess
