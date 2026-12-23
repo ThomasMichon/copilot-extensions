@@ -80,6 +80,7 @@ export async function activateBridgeExtension({
   // event vocabulary; keeping the whitelist here avoids buffering noise.
   const REPRESENT_TYPES = new Set([
     "user.message",
+    "assistant.turn_start",
     "assistant.message",
     "assistant.reasoning",
     "tool.execution_start",
@@ -87,6 +88,8 @@ export async function activateBridgeExtension({
     "assistant.usage",
     "session.usage_info",
     "assistant.turn_end",
+    "assistant.idle",
+    "session.idle",
     "permission.requested",
     ...QUESTION_TYPES,
     "session.compaction_start",
