@@ -23,6 +23,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from agent_procutil.daemon_instances import daemon_entrypoint
+
 from . import ipc, sockio
 
 log = logging.getLogger("agent-mcp.warm")
@@ -97,12 +99,19 @@ def _read_meta(socket_path: Path) -> dict[str, Any]:
         return {}
 
 
-def _ping_warm(socket_path: Path, *, timeout: float = 1.5) -> dict[str, Any] | None:
-    """Probe a warm host without resetting its idle timer."""
+def _probe_warm(socket_path: Path, *, timeout: float = 1.5) -> tuple[str, dict[str, Any] | None]:
+    """Classify a warm host handle as ``alive``, ``dead``, or ``inconclusive``.
+
+    Only confirmed connection-refused / absent-socket errors return ``dead``;
+    a timeout or transient read failure returns ``inconclusive`` so callers
+    never unlink a live host's endpoint under load.
+    """
     try:
         conn, token = sockio._connect(str(socket_path))
+    except (ConnectionRefusedError, FileNotFoundError, sockio.HostUnreachableError):
+        return "dead", None
     except OSError:
-        return None
+        return "inconclusive", None
     try:
         conn.settimeout(timeout)
         req: dict[str, Any] = {"op": "ping"}
@@ -112,12 +121,35 @@ def _ping_warm(socket_path: Path, *, timeout: float = 1.5) -> dict[str, Any] | N
         line = sockio._read_ack_line(conn)
         reply = json.loads(line) if line else None
         if isinstance(reply, dict) and reply.get("ok") is True:
-            return reply
-        return None
-    except (OSError, ValueError):
-        return None
+            return "alive", reply
+        return "inconclusive", None
+    except (TimeoutError, OSError, ValueError):
+        return "inconclusive", None
     finally:
         sockio._close(conn)
+
+
+def _ping_warm(socket_path: Path, *, timeout: float = 1.5) -> dict[str, Any] | None:
+    state, reply = _probe_warm(socket_path, timeout=timeout)
+    return reply if state == "alive" else None
+
+
+def _host_matches_generation(reply: dict[str, Any]) -> bool:
+    """Confirm a live scoped warm host matches the currently selected runtime slot."""
+    from . import incoming
+
+    if incoming.launch_generation() is None:
+        return True
+    layout = incoming.require_selected()
+    if layout is None:
+        return True
+    return (
+        reply.get("version") == layout[0]
+        and isinstance(reply.get("runtime_root"), str)
+        and Path(reply["runtime_root"]).resolve() == layout[2].resolve()
+        and reply.get("ready") is True
+        and not reply.get("draining")
+    )
 
 
 def _shutdown_warm(socket_path: Path, *, timeout: float = 2.0) -> bool:
@@ -149,6 +181,7 @@ def _spawn_warm_host(
     max_lifetime: float,
     owner_pid: int | None,
     home: Path,
+    host_cwd: Path | None = None,
 ) -> None:
     from agent_procutil import spawn_daemon, windowless_python, windowless_python_env
     from agent_procutil.daemon_instances import DaemonInstanceSpec
@@ -164,11 +197,13 @@ def _spawn_warm_host(
     ]
     if owner_pid and owner_pid > 0:
         cmd.extend(["--owner-pid", str(owner_pid)])
+    if host_cwd is not None:
+        cmd.extend(["--cwd", str(host_cwd)])
     env_overrides = sockio.daemon_env_overrides(home)
     env_overrides.update(windowless_python_env(python))
     spawn_daemon(
         cmd,
-        cwd=home,
+        cwd=host_cwd if host_cwd is not None and host_cwd.is_dir() else home,
         log_path=socket_path.parent / "warm.log",
         instance=DaemonInstanceSpec(
             "agent-mcp-warm", socket_path.parent, Path(__file__).resolve(),
@@ -179,6 +214,16 @@ def _spawn_warm_host(
     )
 
 
+def _effective_scope(scope: str, caller_cwd: Path | None) -> tuple[str, Path | None]:
+    """Bind installed-runtime scoped hosts to caller CWD for context equivalence."""
+    from . import incoming
+
+    if incoming.launch_generation() is None:
+        return scope, None
+    cwd = (caller_cwd or Path.cwd()).resolve()
+    return f"{scope}|cwd:{cwd}", cwd
+
+
 def ensure_warm_host(
     scope: str,
     *,
@@ -187,28 +232,52 @@ def ensure_warm_host(
     owner_pid: int | None = None,
     startup_timeout: float = _DEFAULT_ENSURE_TIMEOUT,
     home: Path | None = None,
+    caller_cwd: Path | None = None,
 ) -> Path | None:
-    """Return a live scoped warm socket, spawning and converging on demand."""
+    """Return a live, generation-matched scoped warm socket, spawning on demand."""
+    from . import incoming
+
+    if incoming.launch_generation() is not None:
+        incoming.require_selected()
     resolved_home = (home if home is not None else sockio.default_home_dir()).resolve()
     ttl = _default_ttl() if idle_timeout is None else idle_timeout
-    sock = warm_socket_path(scope, resolved_home)
+    effective_scope, host_cwd = _effective_scope(scope, caller_cwd)
+    sock = warm_socket_path(effective_scope, resolved_home)
     existing = sockio.serve_socket_if_available(str(sock))
     if existing is not None:
-        if _ping_warm(sock) is not None:
-            return sock
-        sockio.discard_stale_handle(str(sock))
+        state, reply = _probe_warm(sock)
+        if state == "alive" and reply is not None:
+            if _host_matches_generation(reply):
+                return sock
+            # Superseded installed runtime: retire the old scoped host before replacing.
+            _shutdown_warm(sock)
+            deadline_retire = time.monotonic() + 2.0
+            while time.monotonic() < deadline_retire:
+                if sockio.serve_socket_if_available(str(sock)) is None:
+                    break
+                time.sleep(0.05)
+            if sockio.serve_socket_if_available(str(sock)) is not None:
+                return None
+        elif state == "dead":
+            sockio.discard_stale_handle(str(sock))
+        else:
+            # Inconclusive probe (e.g., busy host timed out): preserve handle
+            # and let the caller fall back to a cold one-shot safely.
+            return None
     try:
         _spawn_warm_host(
             sock, scope, idle_timeout=ttl, max_lifetime=max_lifetime,
-            owner_pid=owner_pid, home=resolved_home,
+            owner_pid=owner_pid, home=resolved_home, host_cwd=host_cwd,
         )
     except (OSError, RuntimeError, ValueError) as exc:
         log.warning("warm host spawn failed for scope %r: %s", scope, exc)
         return None
     deadline = time.monotonic() + startup_timeout
     while time.monotonic() < deadline:
-        if sockio.serve_socket_if_available(str(sock)) is not None and _ping_warm(sock) is not None:
-            return sock
+        if sockio.serve_socket_if_available(str(sock)) is not None:
+            state, reply = _probe_warm(sock)
+            if state == "alive" and reply is not None and _host_matches_generation(reply):
+                return sock
         time.sleep(0.05)
     return None
 
@@ -265,6 +334,10 @@ def _install_owner_watchdog(
     return stop_event, close_probe
 
 
+@daemon_entrypoint(
+    "agent-mcp-warm", source=__file__, purpose="production",
+    runtime_root=lambda args: os.path.dirname(os.path.abspath(args.socket)),
+)
 def run_warm_host(args: argparse.Namespace) -> int:
     """Internal entrypoint for a scoped, idle-exiting warm host."""
     from . import __version__
@@ -274,7 +347,37 @@ def run_warm_host(args: argparse.Namespace) -> int:
     home_dir = sockio.default_home_dir().resolve()
     home_dir.mkdir(parents=True, exist_ok=True)
     os.environ["AGENT_MCP_HOME"] = str(home_dir)
-    os.chdir(home_dir)
+    target_cwd = Path(args.cwd).resolve() if getattr(args, "cwd", None) else home_dir
+    os.chdir(target_cwd if target_cwd.is_dir() else home_dir)
+
+    watch_stop: list[threading.Event] = []
+
+    def _on_ready() -> None:
+        # Runs only inside the winning host after acquiring its singleton lease
+        # and binding its socket, inside the active asyncio event loop.
+        _write_meta(sock, {
+            "scope": args.scope,
+            "pid": os.getpid(),
+            "owner_pid": args.owner_pid,
+            "idle_timeout": args.idle_timeout,
+            "max_lifetime": args.max_lifetime,
+            "started_at": time.time(),
+            "socket": str(sock),
+        })
+        if args.owner_pid and args.owner_pid > 0:
+            loop = asyncio.get_running_loop()
+            ev, _ = _install_owner_watchdog(
+                args.owner_pid, lambda: loop.call_soon_threadsafe(server.stop),
+            )
+            watch_stop.append(ev)
+
+    def _on_closed() -> None:
+        for ev in watch_stop:
+            ev.set()
+        with contextlib.suppress(OSError):
+            meta = _read_meta(sock)
+            if meta.get("pid") == os.getpid():
+                _meta_path(sock).unlink(missing_ok=True)
 
     server = Server(
         sock,
@@ -283,31 +386,17 @@ def run_warm_host(args: argparse.Namespace) -> int:
         publish_control=False,
         close_grace=5.0,
         max_lifetime=args.max_lifetime,
+        on_ready=_on_ready,
+        on_closed=_on_closed,
         version=__version__,
     )
-    _write_meta(sock, {
-        "scope": args.scope,
-        "pid": os.getpid(),
-        "owner_pid": args.owner_pid,
-        "idle_timeout": args.idle_timeout,
-        "max_lifetime": args.max_lifetime,
-        "started_at": time.time(),
-        "socket": str(sock),
-    })
-    watch_stop: threading.Event | None = None
-    if args.owner_pid and args.owner_pid > 0:
-        watch_stop, _ = _install_owner_watchdog(args.owner_pid, server.stop)
     try:
         asyncio.run(server.serve_forever())
     except KeyboardInterrupt:
         pass
     finally:
-        if watch_stop is not None:
-            watch_stop.set()
-        with contextlib.suppress(OSError):
-            meta = _read_meta(sock)
-            if meta.get("pid") == os.getpid():
-                _meta_path(sock).unlink(missing_ok=True)
+        for ev in watch_stop:
+            ev.set()
     return 0
 
 
@@ -330,7 +419,12 @@ def warm_requested(args: argparse.Namespace) -> bool:
 
 
 def resolve_socket_for_cli(args: argparse.Namespace) -> tuple[Path | None, bool]:
-    """Return ``(socket_path, skip_admission)`` for ``call`` / ``tools``."""
+    """Return ``(socket_path, skip_admission)`` for ``call`` / ``tools``.
+
+    When ``--warm`` / ``--warm-scope`` is requested and scoped host startup
+    fails, returns ``(None, False)`` (cold fallback) rather than routing an
+    isolated scope into the unscoped global ``serve`` daemon.
+    """
     if getattr(args, "no_serve", False):
         return None, False
     if warm_requested(args):
@@ -340,8 +434,7 @@ def resolve_socket_for_cli(args: argparse.Namespace) -> tuple[Path | None, bool]
             idle_timeout=getattr(args, "warm_ttl", None),
             owner_pid=getattr(args, "owner_pid", None),
         )
-        if sock is not None:
-            return sock, True
+        return (sock, True) if sock is not None else (None, False)
     global_sock = ipc.serve_socket_if_available()
     return (Path(global_sock), False) if global_sock is not None else (None, False)
 
@@ -357,7 +450,11 @@ def try_serve_call(
     """Invoke ``tool`` via a scoped warm host or running ``serve`` daemon."""
     from . import incoming
 
-    sock, skip_admission = resolve_socket_for_cli(args)
+    try:
+        sock, skip_admission = resolve_socket_for_cli(args)
+    except incoming.AdmissionRefused as exc:
+        print(f"agent-mcp call: {exc}", file=sys.stderr)
+        return 1
     if sock is None:
         return None
     ref = _abs_bridge_ref(bridge_ref)
@@ -380,11 +477,16 @@ def try_serve_call(
 
 def cmd_tools(args: argparse.Namespace) -> int:
     """List or describe visible upstream tools over a warm host or cold session."""
+    from . import incoming
     from .client import OneShotSession, UpstreamError, filter_tools
     from .config import ConfigError, load_config
 
     tools: list[dict[str, Any]] | None = None
-    sock, skip_admission = resolve_socket_for_cli(args)
+    try:
+        sock, skip_admission = resolve_socket_for_cli(args)
+    except incoming.AdmissionRefused as exc:
+        print(f"agent-mcp tools: {exc}", file=sys.stderr)
+        return 1
     if sock is not None:
         ref = _abs_bridge_ref(args.bridge)
         try:
@@ -393,12 +495,16 @@ def cmd_tools(args: argparse.Namespace) -> int:
             )
             if isinstance(resp, dict) and resp.get("ok") and isinstance(resp.get("tools"), list):
                 tools = resp["tools"]
+        except incoming.AdmissionRefused as exc:
+            print(f"agent-mcp tools: {exc}", file=sys.stderr)
+            return 1
         except OSError:
             tools = None
     if tools is None:
         try:
+            incoming.require_selected()
             cfg = load_config(args.bridge)
-        except ConfigError as exc:
+        except (ConfigError, incoming.AdmissionRefused) as exc:
             print(f"agent-mcp tools: {exc}", file=sys.stderr)
             return 1
 
@@ -408,7 +514,7 @@ def cmd_tools(args: argparse.Namespace) -> int:
 
         try:
             tools = asyncio.run(_cold_list())
-        except UpstreamError as exc:
+        except (UpstreamError, incoming.AdmissionRefused) as exc:
             print(f"agent-mcp tools: {exc}", file=sys.stderr)
             return 1
 
@@ -448,16 +554,17 @@ def _collect_warm_entries(scope_filter: str | None = None, *, home: Path | None 
         if scope_filter and scope != scope_filter:
             continue
         has_handle = sockio.serve_socket_if_available(str(sock)) is not None
-        ping = _ping_warm(sock) if has_handle else None
+        state, ping = _probe_warm(sock) if has_handle else ("dead", None)
         entries.append({
             "scope": scope,
-            "alive": ping is not None,
+            "alive": state == "alive",
+            "state": state,
             "pid": (ping or {}).get("pid") or meta.get("pid"),
             "sessions": (ping or {}).get("sessions", 0),
             "idle_timeout": meta.get("idle_timeout"),
             "owner_pid": meta.get("owner_pid"),
             "socket": str(sock),
-            "stale": (has_handle or _meta_path(sock).exists()) and ping is None,
+            "stale": (has_handle or _meta_path(sock).exists()) and state == "dead",
         })
     return entries
 
@@ -474,8 +581,8 @@ def cmd_warm(args: argparse.Namespace) -> int:
             print("No scoped warm MCP hosts found.")
         else:
             for e in entries:
-                state = "alive" if e["alive"] else "stale"
-                print(f"{e['scope']}\t{state}\tpid={e['pid']}\tsessions={e['sessions']}\t{e['socket']}")
+                label = "alive" if e["alive"] else ("stale" if e["stale"] else "unknown")
+                print(f"{e['scope']}\t{label}\tpid={e['pid']}\tsessions={e['sessions']}\t{e['socket']}")
         return 0
     if args.warm_action == "stop":
         scope_filter = None if args.all else resolve_warm_scope(args.scope)
@@ -484,11 +591,26 @@ def cmd_warm(args: argparse.Namespace) -> int:
         for e in entries:
             sock = Path(e["socket"])
             was_stopped = _shutdown_warm(sock) if e["alive"] else False
-            if not e["alive"] or was_stopped:
+            cleaned = False
+            if was_stopped:
+                # Let the shutting-down host remove its own handle cleanly.
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if sockio.serve_socket_if_available(str(sock)) is None:
+                        cleaned = True
+                        break
+                    time.sleep(0.05)
+                if not cleaned and _probe_warm(sock)[0] == "dead":
+                    sockio.discard_stale_handle(str(sock))
+                    with contextlib.suppress(OSError):
+                        _meta_path(sock).unlink(missing_ok=True)
+                    cleaned = True
+            elif e["stale"]:
                 sockio.discard_stale_handle(str(sock))
                 with contextlib.suppress(OSError):
                     _meta_path(sock).unlink(missing_ok=True)
-            stopped.append({"scope": e["scope"], "stopped": was_stopped, "cleaned": True})
+                cleaned = True
+            stopped.append({"scope": e["scope"], "stopped": was_stopped, "cleaned": cleaned})
         if args.json:
             print(json.dumps({"stopped": stopped}))
         elif not stopped:
@@ -552,4 +674,5 @@ def register_cli(sub: Any, p_call: argparse.ArgumentParser) -> None:
     p_wh.add_argument("--idle-timeout", type=float, default=_DEFAULT_WARM_TTL)
     p_wh.add_argument("--max-lifetime", type=float, default=_DEFAULT_MAX_LIFETIME)
     p_wh.add_argument("--owner-pid", type=int, default=None)
+    p_wh.add_argument("--cwd", default=None)
     p_wh.set_defaults(func=cmd_warm)

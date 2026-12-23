@@ -150,6 +150,8 @@ class Server:
                  publish_control: bool = True,
                  close_grace: float = 5.0,
                  max_lifetime: float = 0.0,
+                 on_ready: Any = None,
+                 on_closed: Any = None,
                  control_port: int | None = None,
                  control_token: str | None = None,
                  version: str | None = None) -> None:
@@ -160,6 +162,8 @@ class Server:
         self._publish_control = publish_control
         self._close_grace = close_grace
         self._max_lifetime = max_lifetime
+        self._on_ready = on_ready
+        self._on_closed = on_closed
         self._started_at = time.monotonic()
         self._stop = asyncio.Event()
         self._server: asyncio.AbstractServer | None = None
@@ -300,7 +304,7 @@ class Server:
         if self._token is not None and req.get("token") != self._token:
             return {"ok": False, "error": "unauthorized"}
         op = req.get("op")
-        if self._publish_control and not incoming.accepts(self, req):
+        if not incoming.accepts(self, req):
             return {"ok": False, "error": "serving generation changed; request not accepted"}
         if op == "ping":
             # Health probes must not reset the idle self-eviction clock.
@@ -581,7 +585,7 @@ class Server:
         runtime_root=lambda self: self.socket_path.parent,
     )
     async def serve_forever(self) -> None:
-        if self._publish_control and not source_serving.generation_selected(self):
+        if not source_serving.generation_selected(self):
             return
         # Take the single-instance lease before binding so a losing host never
         # touches the winner's socket handle. Standing down is a clean no-op exit.
@@ -619,13 +623,20 @@ class Server:
                     # Only listener admission/publication is serialized, not the
                     # resident lifetime, readiness callbacks or natural drain.
                     startup.close()
+                    if self._on_ready is not None:
+                        self._on_ready()
                     sweeper = asyncio.create_task(self._sweep_loop())
                     if self._publish_control:
                         late_lease = asyncio.create_task(self._late_lease_loop())
                     await self._stop.wait()
                 finally:
                     startup.close()
-                    await _join_cleanup(asyncio.create_task(self._close(sweeper, late_lease)))
+                    try:
+                        await _join_cleanup(asyncio.create_task(self._close(sweeper, late_lease)))
+                    finally:
+                        if self._on_closed is not None:
+                            with contextlib.suppress(Exception):
+                                self._on_closed()
         finally:
             self._release_lease()
 
@@ -642,34 +653,28 @@ class Server:
         connections = set(self._connections)
         for task in background | (connections - self._busy_connections):
             task.cancel()
-        tasks = list(background | connections)
+        tasks = background | connections
         if tasks:
-            gather = asyncio.gather(*tasks, return_exceptions=True)
-            try:
-                if self._close_grace > 0:
-                    await asyncio.wait_for(gather, timeout=self._close_grace)
-                else:
-                    await gather
-            except (TimeoutError, asyncio.TimeoutError):
-                log.warning("serve: %d busy connection(s) did not finish in %.1fs; cancelling",
-                            len(self._busy_connections), self._close_grace)
-                for task in tasks:
-                    if not task.done():
-                        task.cancel()
-                with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
-                    await asyncio.wait_for(
-                        asyncio.gather(*tasks, return_exceptions=True), timeout=1.0,
-                    )
-        with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
-            await asyncio.wait_for(server.wait_closed(), timeout=2.0)
+            timeout = self._close_grace if self._close_grace > 0 else None
+            _, pending = await asyncio.wait(tasks, timeout=timeout)
+            if pending:
+                log.warning("serve: %d task(s) did not finish in %.1fs; cancelling",
+                            len(pending), self._close_grace)
+                for task in pending:
+                    task.cancel()
+                await asyncio.wait(pending, timeout=1.0)
+        wc = asyncio.create_task(server.wait_closed())
+        await asyncio.wait({wc}, timeout=2.0)
+        if not wc.done():
+            wc.cancel()
         await self._stop_control_listener()
-        try:
-            if self._close_grace > 0:
-                await asyncio.wait_for(self.pool.close_all(), timeout=self._close_grace)
-            else:
-                await self.pool.close_all()
-        except (TimeoutError, asyncio.TimeoutError):
+        pc = asyncio.create_task(self.pool.close_all())
+        _, p_pending = await asyncio.wait(
+            {pc}, timeout=self._close_grace if self._close_grace > 0 else None,
+        )
+        if p_pending:
             log.warning("serve: warm pool close timed out after %.1fs", self._close_grace)
+            pc.cancel()
         self._cleanup_endpoint()
 
     async def _start_control_listener(self) -> None:

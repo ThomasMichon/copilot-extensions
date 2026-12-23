@@ -169,39 +169,49 @@ class WarmPool:
     async def _evict_locked(self, key: str, expected: _WarmEntry | None = None) -> None:
         """Evict the current entry while the per-key lock is held.
 
-        Both active-lease drain and upstream teardown are bounded so a hung
-        upstream can never wedge idle sweeping or daemon shutdown.
+        Uses deadline-based ``asyncio.wait`` rather than ``wait_for`` so a
+        shielded cleanup inside a target router cannot stall eviction past the
+        timeout, and explicitly reaps the owned transport before removing the
+        pool entry.
         """
         async with self._guard:
             entry = self._entries.get(key)
             if expected is not None and entry is not expected:
                 return
-        if entry is not None:
-            try:
-                if self._evict_timeout > 0:
-                    await asyncio.wait_for(entry.idle.wait(), timeout=self._evict_timeout)
-                else:
-                    await entry.idle.wait()
-            except (TimeoutError, asyncio.TimeoutError):
+        if entry is None:
+            return
+        if not entry.idle.is_set():
+            idle_task = asyncio.create_task(entry.idle.wait())
+            _, idle_pending = await asyncio.wait(
+                {idle_task}, timeout=self._evict_timeout if self._evict_timeout > 0 else None,
+            )
+            if idle_pending:
+                idle_task.cancel()
                 log.warning("warm session %s did not drain within %.1fs; forcing close",
                             key, self._evict_timeout)
-            try:
-                if self._close_timeout > 0:
-                    await asyncio.wait_for(
-                        entry.session.__aexit__(None, None, None),
-                        timeout=self._close_timeout,
-                    )
-                else:
-                    await entry.session.__aexit__(None, None, None)
-            except (TimeoutError, asyncio.TimeoutError):
-                log.warning("warm session %s close timed out after %.1fs; dropping entry",
-                            key, self._close_timeout)
-            except Exception as exc:
-                log.warning("warm session %s close failed (%s); dropping entry", key, exc)
-            async with self._guard:
-                if self._entries.get(key) is entry:
-                    self._entries.pop(key)
-            log.info("warm session closed: %s", key)
+        close_task = asyncio.create_task(entry.session.__aexit__(None, None, None))
+        c_done, c_pending = await asyncio.wait(
+            {close_task}, timeout=self._close_timeout if self._close_timeout > 0 else None,
+        )
+        if c_pending:
+            close_task.cancel()
+            log.warning("warm session %s close timed out after %.1fs; force-closing transport",
+                        key, self._close_timeout)
+            force_fn = getattr(entry.session, "force_close_transport", None)
+            if callable(force_fn):
+                ft = asyncio.create_task(force_fn())
+                await asyncio.wait({ft}, timeout=1.0)
+                if not ft.done():
+                    ft.cancel()
+        else:
+            for t in c_done:
+                exc = t.exception() if not t.cancelled() else None
+                if exc is not None:
+                    log.warning("warm session %s close failed (%s); dropping entry", key, exc)
+        async with self._guard:
+            if self._entries.get(key) is entry:
+                self._entries.pop(key)
+        log.info("warm session closed: %s", key)
 
     async def _evict(self, key: str) -> None:
         key_lock = await self._key_lock(key)

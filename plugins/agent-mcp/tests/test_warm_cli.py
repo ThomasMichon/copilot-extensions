@@ -309,3 +309,90 @@ def test_warm_reclaims_stale_handle_and_tools_missing_returns_nonzero(
     finally:
         cli.main(["warm", "stop", "--all", "--json"])
         capsys.readouterr()
+
+
+def test_scoped_warm_failure_does_not_fall_back_to_global_serve(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When scoped host startup fails, resolve_socket_for_cli must fall back cold."""
+    from agent_mcp import ipc as mcp_ipc
+
+    monkeypatch.setattr(warm_cli, "ensure_warm_host", lambda *a, **kw: None)
+    monkeypatch.setattr(mcp_ipc, "serve_socket_if_available", lambda: "/tmp/global.sock")
+    import argparse
+
+    args = argparse.Namespace(warm=True, warm_scope="isolated", warm_ttl=None, owner_pid=None, no_serve=False)
+    sock, skip = warm_cli.resolve_socket_for_cli(args)
+    assert sock is None and skip is False
+
+
+def test_inconclusive_probe_preserves_endpoint_handle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An inconclusive ping timeout must never unlink an advertised handle."""
+    home = tmp_path / "mcp-home"
+    home.mkdir()
+    sock = warm_cli.warm_socket_path("busy-scope", home)
+    sock.parent.mkdir(parents=True, exist_ok=True)
+    handle = sock if _HAS_AF_UNIX else _endpoint_path(sock)
+    handle.write_text(json.dumps({"port": 12345, "token": "t"}), encoding="utf-8")
+
+    monkeypatch.setattr(warm_cli, "_probe_warm", lambda *a, **kw: ("inconclusive", None))
+    result = warm_cli.ensure_warm_host("busy-scope", home=home)
+    assert result is None
+    assert handle.exists()
+
+
+async def test_warmpool_force_closes_transport_when_teardown_hangs() -> None:
+    """When __aexit__ hangs mid-pipeline, WarmPool invokes force_close_transport."""
+    pool = WarmPool(idle_timeout=0.05, evict_timeout=0.05, close_timeout=0.08)
+
+    class _HungWithForce:
+        cfg = parse_config({"server": {"type": "http", "url": "http://127.0.0.1:9"}, "auth": {"kind": "none"}})
+        forced = False
+
+        async def __aexit__(self, *_: Any) -> None:
+            await asyncio.sleep(60.0)
+
+        async def force_close_transport(self) -> None:
+            self.forced = True
+
+    from agent_mcp.warm_pool import _WarmEntry
+
+    sess = _HungWithForce()
+    pool._entries["k"] = _WarmEntry(sess)  # type: ignore[arg-type]
+    pool._key_locks["k"] = asyncio.Lock()
+    await asyncio.wait_for(pool.close_all(), timeout=1.5)
+    assert sess.forced is True
+    assert pool.size == 0
+
+
+def test_tools_cold_path_enforces_require_selected(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Cold `agent-mcp tools --no-serve` refuses a superseded installed slot."""
+    from agent_mcp import incoming
+
+    bridge = _write_bridge(tmp_path)
+
+    def _refuse() -> None:
+        raise incoming.AdmissionRefused("superseded slot")
+
+    monkeypatch.setattr(incoming, "require_selected", _refuse)
+    assert cli.main(["tools", "--no-serve", str(bridge)]) == 1
+    assert "superseded slot" in capsys.readouterr().err
+
+
+def test_effective_scope_binds_caller_cwd_for_installed_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_mcp import incoming
+
+    proj = tmp_path / "project-a"
+    proj.mkdir()
+    monkeypatch.setattr(incoming, "launch_generation", lambda: "0.7.0")
+    eff, host_cwd = warm_cli._effective_scope("session:1", proj)
+    assert host_cwd == proj.resolve()
+    assert str(proj.resolve()) in eff

@@ -199,10 +199,15 @@ async def request_via_socket(
     req = dict(request)
     application = req.get("op") in {"call", "list"}
     if application:
-        admission = (
-            None if skip_admission
-            else await asyncio.to_thread(incoming.ensure_current, socket_path)
-        )
+        if skip_admission:
+            layout = await asyncio.to_thread(incoming.require_selected)
+            admission = (
+                incoming.Admission(generation=layout[0], root=str(layout[2]))
+                if layout is not None
+                else None
+            )
+        else:
+            admission = await asyncio.to_thread(incoming.ensure_current, socket_path)
         req.update(await asyncio.to_thread(
             execution_context.request_fields, socket_path, str(req.get("bridge") or ""),
         ))
