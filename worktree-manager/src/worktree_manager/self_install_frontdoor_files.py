@@ -39,7 +39,7 @@ def _windows_profile_target(path: Path) -> tuple[Path, int] | None:
         target = Path(os.path.abspath(path))
         comparable = strip_extended_prefix(target)
         home = strip_extended_prefix(Path.home())
-        if comparable.is_relative_to(home):
+        if comparable.parts[:len(home.parts)] == home.parts:
             return target, len(comparable.relative_to(home).parts)
         depth = len(comparable.parts) - len(home.parts)
         if depth >= 0 and comparable.anchor.casefold() == home.anchor.casefold():

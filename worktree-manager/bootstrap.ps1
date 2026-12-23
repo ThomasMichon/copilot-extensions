@@ -851,6 +851,43 @@ $LocalBin = Join-Path $env:USERPROFILE '.local\bin'
 $Uv = Find-BootstrapUv
 if (-not $Uv) {
     Write-BootstrapProgress 'uv 0.8.0+ required - preparing it (user-local, no admin)...'
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+        $profileRoot = [IO.Path]::GetFullPath($env:USERPROFILE)
+        $localRoot = Join-Path $profileRoot '.local'
+        if (-not [IO.Directory]::Exists($profileRoot)) { throw 'Windows user profile directory is unavailable.' }
+        $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        foreach ($directory in @($profileRoot, $localRoot, $LocalBin)) {
+            if (-not [IO.Directory]::Exists($directory)) {
+                $security = [Security.AccessControl.DirectorySecurity]::new()
+                $security.SetOwner($user)
+                $security.SetAccessRuleProtection($true, $false)
+                foreach ($sid in @($user.Value, 'S-1-5-18', 'S-1-5-32-544')) {
+                    $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+                        [Security.Principal.SecurityIdentifier]::new($sid),
+                        [Security.AccessControl.FileSystemRights]::FullControl,
+                        [Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit',
+                        [Security.AccessControl.PropagationFlags]::None,
+                        [Security.AccessControl.AccessControlType]::Allow)
+                    $security.AddAccessRule($rule)
+                }
+                $info = [IO.DirectoryInfo]::new($directory)
+                if ($PSVersionTable.PSEdition -eq 'Core') {
+                    [IO.FileSystemAclExtensions]::Create($info, $security)
+                    $actual = [IO.FileSystemAclExtensions]::GetAccessControl($info)
+                } else {
+                    [void][IO.Directory]::CreateDirectory($directory, $security)
+                    $actual = $info.GetAccessControl()
+                }
+                if (-not $actual.AreAccessRulesProtected -or
+                    $actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $user.Value) {
+                    throw "Windows bootstrap could not confirm user-owned uv destination: $directory"
+                }
+            }
+            if (([IO.File]::GetAttributes($directory) -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Windows bootstrap refuses a reparse point in the uv destination: $directory"
+            }
+        }
+    }
     try { Invoke-RestMethod https://astral.sh/uv/install.ps1 | Invoke-Expression }
     catch { throw "uv install failed: $_" }
     # uv installs into ~\.local\bin; amend THIS session's PATH so we can continue

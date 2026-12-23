@@ -140,6 +140,7 @@ def test_windows_profile_alias_destination_preserves_output_spelling(
 
     profile = tmp_path / "long user profile"
     alias = tmp_path / "LONGUS~1"
+    case_sibling = tmp_path / "Long User Profile"
     external = tmp_path / "external"
     unreadable = tmp_path / "unreadable"
     profile.mkdir()
@@ -151,12 +152,17 @@ def test_windows_profile_alias_destination_preserves_output_spelling(
         ordinary = strip_extended_prefix(path)
         if ordinary == unreadable:
             raise PermissionError("test directory identity is unreadable")
-        return read_identity(profile if ordinary == alias else path, follow_symlinks=follow_symlinks)
+        if ordinary == alias:
+            path = profile
+        elif ordinary.parts == case_sibling.parts:
+            path = external
+        return read_identity(path, follow_symlinks=follow_symlinks)
 
     monkeypatch.setattr(type(profile), "stat", stat_alias)
     destination = alias / "new" / "provider.json"
     assert files._windows_profile_target(destination) == (destination, 2)
     assert not files.is_windows_profile_output(external / "provider.json")
+    assert not files.is_windows_profile_output(case_sibling / "provider.json")
     with pytest.raises(PermissionError, match="identity is unreadable"):
         files.is_windows_profile_output(unreadable / "provider.json")
 

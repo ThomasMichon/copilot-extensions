@@ -87,6 +87,9 @@ transaction restoration, without inheriting the elevated token's default
 owner or the parent DACL. This applies only to declared frontdoor outputs;
 existing directory permissions and machine-scope destinations are not
 rewritten. Existing ownership proof and real access failures still apply.
+When Windows bootstrap needs to acquire `uv`, it also prepares missing
+directories for the default user-profile bin path with that ownership
+policy before the vendor installer can create them.
 
 **Preparing the Manager footprint.**
 

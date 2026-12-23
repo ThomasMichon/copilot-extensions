@@ -336,6 +336,7 @@ def _run(
     handoff: bool = False,
     shadow_uv: str | None = None,
     uv_contract: str | None = "1",
+    fresh_uv_profile: bool = False,
     bootstrap_args: tuple[str, ...] = ("--version",),
 ) -> subprocess.CompletedProcess[str]:
     repo = _source_repo(tmp_path, long_path=long_path, uv_contract=uv_contract)
@@ -414,10 +415,28 @@ def _run(
         env["BOOTSTRAP_UV_VERSION_TRACE"] = str(tmp_path / "uv-versions")
         installer_mock = "function Invoke-RestMethod { throw 'Unexpected UV acquisition' }\n"
     if uv_version == "0.7.0":
-        _fake_tools(Path(env["USERPROFILE"]) / ".local" / "bin", uv_exit, python_exit)
+        profile = Path(env["USERPROFILE"])
+        destination = profile / ".local" / "bin"
+        seed = tmp_path / "downloaded-uv" if fresh_uv_profile else destination
+        _fake_tools(seed, uv_exit, python_exit)
+        if fresh_uv_profile:
+            profile.mkdir()
+        requirement = (
+            f"foreach ($path in @({_quote(destination.parent)}, {_quote(destination)})) {{\n"
+            "  $dir = [IO.DirectoryInfo]::new($path)\n"
+            "  $acl = if ($PSVersionTable.PSEdition -eq 'Core') "
+            "{ [IO.FileSystemAclExtensions]::GetAccessControl($dir) } else { $dir.GetAccessControl() }\n"
+            "  $user = [Security.Principal.WindowsIdentity]::GetCurrent().User\n"
+            "  if (-not $acl.AreAccessRulesProtected -or "
+            "$acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $user.Value) "
+            "{ throw 'uv destination was not protected for the profile user before acquisition' }\n"
+            "}\n"
+            f"Copy-Item -Path (Join-Path {_quote(seed)} '*') -Destination {_quote(destination)}\n"
+        ) if fresh_uv_profile else ""
         installer_mock = (
             "function Invoke-RestMethod { param([string]$Uri)\n"
             "if ($Uri -cne 'https://astral.sh/uv/install.ps1') { throw 'Unexpected download' }\n"
+            + requirement +
             f"[IO.File]::WriteAllText({_quote(tmp_path / 'uv-prepared')}, 'prepared')\n"
             "'$null = 0'\n}\n"
         )
@@ -596,6 +615,19 @@ def test_bootstrap_prepares_compatible_uv_before_managed_python(tmp_path: Path) 
     assert result.returncode == 0, result.stdout + result.stderr
     assert (tmp_path / "uv-prepared").read_text(encoding="utf-8") == "prepared"
     assert "uv 0.8.0+ required" in result.stderr
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows profile ACLs")
+@pytest.mark.parametrize("host_name", ("pwsh", "powershell"))
+def test_bootstrap_protects_missing_profile_directories_before_uv_acquisition(
+    tmp_path: Path, host_name: str,
+) -> None:
+    host = shutil.which(host_name)
+    if host is None:
+        pytest.skip(f"{host_name} unavailable")
+    result = _run(tmp_path, uv_exit=0, uv_version="0.7.0", fresh_uv_profile=True, host=host)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / "uv-prepared").read_text(encoding="utf-8") == "prepared"
 
 
 @pytest.mark.parametrize("host_name", ["pwsh", "powershell"])
