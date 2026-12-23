@@ -24,7 +24,11 @@ from agent_procutil import SyncProcessLaunchError, no_window_kwargs
 
 from . import control_plane_providers as providers, manager_launch_cli, output, update_events
 from .manager_launcher_ownership import _OWNED_STUBS as _OWNED_STUBS
-from .manager_launcher_ownership import owns_application_launcher, owns_launcher
+from .manager_launcher_ownership import (
+    owns_current_application_launcher,
+    owns_historical_application_launcher,
+    owns_launcher,
+)
 
 try:
     tomllib = import_module("tomllib")
@@ -120,11 +124,17 @@ def prepare_project_manager_release(command: tuple[str, ...], project: str) -> N
 
 
 def _write_adoption_evidence(adoption: Adoption, evidence: Path) -> None:
-    evidence.write_text(json.dumps({
+    document = {
         "schema": "copilot-extensions.manager-adoption", "version": 1,
         "root": str(adoption.root), "evidence": [[str(path), digest] for path, digest in adoption.evidence],
-        "registry": str(adoption.registry), "registrations": list(adoption.registrations),
-    }), encoding="utf-8")
+        "registry": str(adoption.registry), "registrations": list(
+            adoption.legacy_registrations if adoption.advisory_cards else adoption.registrations
+        ),
+    }
+    if adoption.advisory_cards:
+        document["advisory_cards"] = adoption.advisory_cards
+        document["effective_registrations"] = list(adoption.registrations)
+    evidence.write_text(json.dumps(document), encoding="utf-8")
 
 
 def _slot(root: Path, selection: bytes | None) -> Path | None:
@@ -152,9 +162,17 @@ class Adoption:
     minimum_version: tuple[int, int, int, int]
     repo: str = ""
     ref: str = ""
+    advisory_cards: str = ""
+    legacy_registrations: tuple[str, ...] = ()
 
     def verify(self) -> None:
-        if tuple(sorted(path.name for path in self.registry.glob("*.json"))) != self.registrations:
+        if self.advisory_cards:
+            selected, entries = _registration(self.registry, root=self.root)
+            if selected is None or selected.command != self.command or selected.provider != "worktree-manager":
+                raise RecoveryRefused("Manager provider selection changed during recovery")
+        else:
+            entries = tuple(sorted(self.registry.glob("*.json")))
+        if tuple(path.name for path in entries) != self.registrations:
             raise RecoveryRefused("Manager provider registrations changed during recovery")
         for path, digest in self.evidence:
             if _digest(path) != digest:
@@ -171,6 +189,7 @@ class Adoption:
         selected = Adoption(
             self.root, self.command, tuple(snapshots.items()),
             self.registry, self.registrations, self.minimum_version, repo, ref,
+            self.advisory_cards, self.legacy_registrations,
         )
         selected.verify()
         return selected
@@ -272,6 +291,7 @@ def _registration(
         _ordinary(directory, directory=True)
     manifests: dict[str, providers._ControlPlaneProviderManifest] = {}
     entries = tuple(sorted(directory.glob("*.json")))
+    advisory: set[Path] = set()
     app_layout = _application_layout_selected()
     root = root if root is not None else providers._registered_manager_root()
     card = directory / "worktree-manager.json"
@@ -318,9 +338,10 @@ def _registration(
             # The built-in card is only an advertisement. Do not execute or
             # derive update authority from its contents; prove the selected
             # installation and stable binstub separately in adopted_manager.
-            if "worktree-manager" in manifests:
+            if "worktree-manager" in manifests and not app_layout:
                 raise RecoveryRefused("Duplicate control-plane registration: worktree-manager")
-            manifests["worktree-manager"] = layout_manager(path)
+            manifests["worktree-manager"] = layout_manager(card)
+            advisory.add(path)
             continue
         try:
             manifest = providers._parse_control_plane_provider_manifest(
@@ -333,14 +354,15 @@ def _registration(
         manifests[manifest.provider] = manifest
     if app_layout and not manifests and _read(root / "current-version"):
         manifests["worktree-manager"] = layout_manager(card)
+    effective = tuple(path for path in entries if path not in advisory)
     selected = os.environ.get(manager_launch_cli._CONTROL_PLANE_PROVIDER_ENV, "").strip()
     if selected:
         if selected not in manifests:
             raise RecoveryRefused("Selected control-plane provider is not registered")
-        return manifests[selected], entries
+        return manifests[selected], effective
     if len(manifests) > 1:
         raise RecoveryRefused("Multiple control-plane providers are registered; select one explicitly")
-    return next(iter(manifests.values()), None), entries
+    return next(iter(manifests.values()), None), effective
 
 
 def adopted_manager() -> Adoption | None:
@@ -362,10 +384,8 @@ def adopted_manager() -> Adoption | None:
     primary = "worktree-manager.cmd" if os.name == "nt" else "worktree-manager"
     if stub.parent.resolve() != local_bin.resolve() or stub.name != primary:
         raise RecoveryRefused("Manager command is outside its registered local-bin ownership")
-    _ordinary(stub)
     paths = [
-        *(path for path in entries if not selected.layout_bound or path != Path(selected.source_path)),
-        stub, root / "current-version", root / "last-known-good", root / "config.toml",
+        *entries, stub, root / "current-version", root / "last-known-good", root / "config.toml",
     ]
     snapshots = {path: _read(path) for path in paths}
     slot = _slot(root, snapshots[root / "current-version"])
@@ -373,24 +393,30 @@ def adopted_manager() -> Adoption | None:
     if slot is not None:
         _source_bytes, package_evidence = _package(slot)
     stub_body = snapshots[stub]
+    if stub_body is None and (not selected.layout_bound or slot is None):
+        raise RecoveryRefused(f"Manager ownership path is missing: {stub}")
     if selected.layout_bound and stub_body is not None and not owns_launcher(primary, stub_body):
         if slot is None or slot / "application.json" not in dict(package_evidence):
             raise RecoveryRefused("Manager command has no attributable application or known launcher")
-        renderer = slot / "runtime_application_binstubs.py"
-        _ordinary(renderer)
-        with renderer.open("rb") as stream:
-            renderer_bytes = stream.read((128 << 10) + 1)
-        if len(renderer_bytes) > 128 << 10 or not owns_application_launcher(
-            primary, stub_body, root, renderer_bytes,
-        ):
-            raise RecoveryRefused("Manager command does not belong to the selected application")
-        package_evidence.append((renderer, hashlib.sha256(renderer_bytes).hexdigest()))
+        if not owns_current_application_launcher(primary, stub_body, root):
+            renderer = slot / "runtime_application_binstubs.py"
+            _ordinary(renderer)
+            with renderer.open("rb") as stream:
+                renderer_bytes = stream.read((128 << 10) + 1)
+            if len(renderer_bytes) > 128 << 10 or not owns_historical_application_launcher(
+                primary, stub_body, root, renderer_bytes,
+            ):
+                raise RecoveryRefused("Manager command does not belong to the selected application")
+            package_evidence.append((renderer, hashlib.sha256(renderer_bytes).hexdigest()))
     adoption = Adoption(
         root, command, (*(
             (path, hashlib.sha256(data).hexdigest() if data is not None else None)
             for path, data in snapshots.items()
         ), *package_evidence), directory,
         tuple(path.name for path in entries), selected.minimum_version,
+        advisory_cards=("application" if _application_layout_selected() else "canonical")
+        if selected.layout_bound else "",
+        legacy_registrations=tuple(sorted(path.name for path in directory.glob("*.json"))),
     )
     adoption.verify()
     return adoption
@@ -494,6 +520,8 @@ def _health_probe(
 
 
 def _healthy(adoption: Adoption, env: dict[str, str]) -> bool:
+    if dict(adoption.evidence).get(Path(adoption.command[0])) is None:
+        return False
     slot = _slot(adoption.root, _read(adoption.root / "current-version"))
     if slot is None:
         return False

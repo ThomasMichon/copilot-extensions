@@ -11,6 +11,27 @@ from types import SimpleNamespace
 from .runtime_identity import running_slot
 
 
+def _effective_registrations(registry: Path, advisory: str) -> list[str]:
+    result = []
+    for path in sorted(registry.glob("*.json")):
+        canonical = path.name == "worktree-manager.json"
+        if canonical or advisory == "application":
+            try:
+                if path.is_symlink() or path.resolve() != path.absolute():
+                    if canonical:
+                        continue
+                else:
+                    document = json.loads(path.read_bytes())
+                    provider = document.get("provider") if isinstance(document, dict) else None
+                    if provider == "worktree-manager" or canonical and provider is None:
+                        continue
+            except (OSError, RuntimeError, ValueError):
+                if canonical:
+                    continue
+        result.append(path.name)
+    return result
+
+
 def verify_adoption(path: Path, root: Path) -> None:
     evidence = json.loads(path.read_text(encoding="utf-8"))
     if (
@@ -23,7 +44,14 @@ def verify_adoption(path: Path, root: Path) -> None:
     registry = Path(evidence["registry"])
     if registry.is_symlink() or registry.resolve() != registry.absolute():
         raise RuntimeError("Manager provider registry became indirect")
-    if sorted(item.name for item in registry.glob("*.json")) != evidence["registrations"]:
+    advisory = evidence.get("advisory_cards")
+    if advisory in ("canonical", "application"):
+        observed_registrations = _effective_registrations(registry, advisory)
+        expected_registrations = evidence["effective_registrations"]
+    else:
+        observed_registrations = sorted(item.name for item in registry.glob("*.json"))
+        expected_registrations = evidence["registrations"]
+    if observed_registrations != expected_registrations:
         raise RuntimeError("Manager provider registrations changed before publication")
     for name, expected in evidence["evidence"]:
         item = Path(name)
@@ -54,7 +82,8 @@ def main(argv: list[str] | None = None) -> int:
 
     def cutover(target: Path) -> None:
         result = mux_daemon_cutover.activate_after_update(root=root, slot=target, version=target.name)
-        if result.get("action") in ("error", "refused") or result.get("result", {}).get("ok") is False:
+        detail = result.get("result")
+        if result.get("action") in ("error", "refused") or isinstance(detail, dict) and detail.get("ok") is False:
             raise RuntimeError(f"Adopted Manager cutover failed: {result}")
 
     payload = slot / "payload"

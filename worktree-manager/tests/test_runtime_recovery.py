@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 import sys
 from types import SimpleNamespace
 
@@ -13,7 +14,7 @@ from worktree_manager import runtime_recovery as recovery
 
 
 @pytest.fixture
-def adoption(tmp_path):
+def adoption(tmp_path: Path) -> SimpleNamespace:
     root = tmp_path / "root"
     root.mkdir()
     registry = tmp_path / "providers"
@@ -29,27 +30,44 @@ def adoption(tmp_path):
     return SimpleNamespace(root=root, registry=registry, marker=marker, path=path)
 
 
-def test_adoption_snapshot_detects_selector_change(adoption):
+def test_adoption_snapshot_detects_selector_change(adoption: SimpleNamespace) -> None:
     recovery.verify_adoption(adoption.path, adoption.root)
     adoption.marker.write_bytes(b"other\n")
     with pytest.raises(RuntimeError, match="adoption changed"):
         recovery.verify_adoption(adoption.path, adoption.root)
 
 
-def test_adoption_snapshot_detects_registry_change(adoption):
+def test_adoption_snapshot_detects_registry_change(adoption: SimpleNamespace) -> None:
     (adoption.registry / "new.json").write_text("{}")
     with pytest.raises(RuntimeError, match="registrations changed"):
         recovery.verify_adoption(adoption.path, adoption.root)
 
 
-def test_activation_refuses_another_interpreter(adoption, monkeypatch):
+def test_application_registry_snapshot_ignores_only_manager_advertisements(adoption: SimpleNamespace) -> None:
+    record = json.loads(adoption.path.read_text(encoding="utf-8"))
+    record.update(advisory_cards="application", effective_registrations=[])
+    adoption.path.write_text(json.dumps(record), encoding="utf-8")
+    (adoption.registry / "old-advertisement.json").write_text('{"provider":"worktree-manager"}', encoding="utf-8")
+    canonical = adoption.registry / "worktree-manager.json"
+    canonical.write_text('{"provider":"worktree-manager"}', encoding="utf-8")
+    recovery.verify_adoption(adoption.path, adoption.root)
+    canonical.write_text('{"provider":"alternate"}', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="registrations changed"):
+        recovery.verify_adoption(adoption.path, adoption.root)
+
+
+def test_activation_refuses_another_interpreter(
+    adoption: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(sys, "prefix", str(adoption.root / "foreign-interpreter"))
     with pytest.raises(RuntimeError, match="constructed Manager slot"):
         recovery.main(["--root", str(adoption.root), "--evidence", str(adoption.path)])
 
 
 @pytest.mark.parametrize("nested", [False, True])
-def test_activation_reuses_ready_slot_and_runs_transactional_cutover(adoption, monkeypatch, capsys, nested):
+def test_activation_reuses_ready_slot_and_runs_transactional_cutover(
+    adoption: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], nested: bool,
+) -> None:
     from worktree_manager import mux_daemon_cutover, self_install
 
     slot = adoption.root / "versions" / "1.2.3+repair.fixture"
@@ -57,19 +75,22 @@ def test_activation_reuses_ready_slot_and_runs_transactional_cutover(adoption, m
     monkeypatch.setattr(sys, "prefix", str(slot / ".venv" if nested else slot))
     monkeypatch.setattr(self_install, "payload_version", lambda payload: "1.2.3")
     monkeypatch.setattr(self_install, "needs_install", lambda version, root: True)
-    calls = []
-    monkeypatch.setattr(
-        mux_daemon_cutover, "activate_after_update",
-        lambda **kwargs: calls.append(kwargs) or {"action": "no-live-daemon"},
-    )
+    calls: list[dict[str, object]] = []
+    def activate(**kwargs: object) -> dict[str, str]:
+        calls.append(kwargs)
+        return {"action": "no-live-daemon"}
 
-    def complete(ready, payload, root, **kwargs):
+    monkeypatch.setattr(mux_daemon_cutover, "activate_after_update", activate)
+
+    def complete(ready: SimpleNamespace, payload: Path, root: Path, **kwargs: object) -> SimpleNamespace:
         assert ready.slot == slot and ready.reused
         assert payload == slot / "payload" and root == adoption.root
         assert kwargs["transactional_activation"] is True
         assert kwargs["previous"] == "0.6.35-dev1"
-        kwargs["before_publish"]()
-        kwargs["after_activate"](ready.slot)
+        before, after = kwargs["before_publish"], kwargs["after_activate"]
+        assert callable(before) and callable(after)
+        before()
+        after(ready.slot)
         return SimpleNamespace(action="installed", slot=str(slot), version="1.2.3")
 
     monkeypatch.setattr(self_install, "_complete_candidate", complete)

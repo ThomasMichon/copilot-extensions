@@ -95,7 +95,9 @@ Application installations also require the standard
 versionless profile binstub; legacy registrations retain custom command
 support and the existing minimum-version health check.
 Application update admission binds to the selected root rather than the
-card, including when discovery is unavailable. Automatic updates that follow
+card, including when discovery is unavailable. Multiple built-in
+advertisements for that application remain advisory; alternate provider
+changes still invalidate the update's selection. Automatic updates that follow
 the profile leave that root unpinned so the live update policy still applies.
 Bootstrap verifies the selected package and independently attributable bytes
 for every command it may replace. Explicitly selected alternate providers

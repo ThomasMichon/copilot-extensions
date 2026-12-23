@@ -192,6 +192,15 @@ def test_update_adoption_uses_owned_manager_inputs_instead_of_stale_card(
         replacement["provider_root"] = str(root)
         card.write_text(json.dumps(replacement), encoding="utf-8")
     selection.verify()
+    if stale in ("missing", "noncanonical"):
+        canonical = registry / "worktree-manager.json"
+        canonical.write_text(json.dumps(_card(home)), encoding="utf-8")
+        selection.verify()
+        alternate = _card(home)
+        alternate["provider"] = "alternate"
+        canonical.write_text(json.dumps(alternate), encoding="utf-8")
+        with pytest.raises(manager_recovery.RecoveryRefused):
+            selection.verify()
     monkeypatch.setenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", "alternate-manager")
     with pytest.raises(manager_recovery.RecoveryRefused, match="Selected control-plane provider"):
         manager_recovery.controller_selection()

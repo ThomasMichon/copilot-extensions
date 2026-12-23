@@ -51,13 +51,33 @@ def owns_launcher(name: str, body: bytes | None) -> bool:
     )
 
 
-def owns_application_launcher(name: str, body: bytes, root: Path, renderer: bytes) -> bool:
-    # Match the standalone bootstrap's trusted renderer set without importing a slot.
-    if hashlib.sha256(renderer).hexdigest() not in _OWNED_APPLICATION_RENDERERS:
-        return False
+def _rendered_launcher(name: str, root: Path, renderer: bytes) -> bytes | None:
     code: dict[str, Any] = {"__name__": "_manager_application_launcher_renderer"}
     exec(compile(renderer, "<verified Manager launcher renderer>", "exec"), code)
     expected: str | None = code["global_binstubs"](
         "worktree-manager", "WORKTREE_MANAGER_ROOT", ".worktree-manager", root=root,
     ).get(name)
-    return expected is not None and body == expected.encode("utf-8")
+    return expected.encode("utf-8") if expected is not None else None
+
+
+def _trusted_application_renderer() -> Path:
+    return (
+        Path(__file__).resolve().parent / "_runtime_assets" / "scripts" / "project-manager-release"
+        / "libs" / "installer-engine" / "runtime_application_binstubs.py"
+    )
+
+
+def owns_current_application_launcher(name: str, body: bytes, root: Path) -> bool:
+    try:
+        renderer = _trusted_application_renderer().read_bytes()
+    except FileNotFoundError:
+        return False
+    return body == _rendered_launcher(name, root, renderer)
+
+
+def owns_historical_application_launcher(name: str, body: bytes, root: Path, renderer: bytes) -> bool:
+    # Match the standalone bootstrap's frozen compatibility set without importing a slot.
+    return (
+        hashlib.sha256(renderer).hexdigest() in _OWNED_APPLICATION_RENDERERS
+        and body == _rendered_launcher(name, root, renderer)
+    )

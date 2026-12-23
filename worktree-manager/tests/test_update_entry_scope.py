@@ -219,7 +219,7 @@ def test_matching_card_cannot_authorize_replacement_of_unknown_launcher(
     assert path.read_bytes() == original
 
 
-@pytest.mark.parametrize("card_state", ["missing", "stale", "unreadable", "indirect"])
+@pytest.mark.parametrize("card_state", ["missing", "stale", "unreadable", "indirect", "aliases"])
 def test_owned_application_launcher_can_be_repaired_without_current_card(
     admission: _Admission, monkeypatch: pytest.MonkeyPatch, card_state: str,
 ) -> None:
@@ -236,7 +236,12 @@ def test_owned_application_launcher_can_be_repaired_without_current_card(
     }), encoding="utf-8")
     trusted = payload.parent / "libs" / "installer-engine" / "runtime_application_binstubs.py"
     installed = slot / trusted.name
-    installed.write_bytes(trusted.read_bytes())
+    staged = home / "bootstrap-payload"
+    renderer = staged / "scripts" / "runtime-input-provider" / "libs" / "installer-engine" / trusted.name
+    renderer.parent.mkdir(parents=True)
+    renderer.write_bytes(trusted.read_bytes() + b"\n# Build-local renderer revision.\n")
+    owner = api["validate_manager_ownership"].__globals__
+    monkeypatch.setitem(owner, "__file__", str(staged / "scripts" / "update_entry.py"))
     emit = runpy.run_path(str(trusted))["global_binstubs"]
     launchers = emit("worktree-manager", "WORKTREE_MANAGER_ROOT", ".worktree-manager", root=root)
     for name, text in launchers.items():
@@ -246,6 +251,11 @@ def test_owned_application_launcher_can_be_repaired_without_current_card(
     if card_state != "missing":
         card.parent.mkdir(parents=True)
         card.write_text("{stale or unreadable", encoding="utf-8")
+    if card_state == "aliases":
+        monkeypatch.delenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER")
+        advertised = '{"provider":"worktree-manager"}'
+        card.write_text(advertised, encoding="utf-8")
+        card.with_name("previous-advertisement.json").write_text(advertised, encoding="utf-8")
     if card_state in ("unreadable", "indirect"):
         read = Path.read_text
 
@@ -261,7 +271,7 @@ def test_owned_application_launcher_can_be_repaired_without_current_card(
             scope = api["validate_manager_ownership"].__globals__
             is_indirect = scope["_is_link_or_reparse_point"]
             monkeypatch.setitem(scope, "_is_link_or_reparse_point", lambda path: path == card or is_indirect(path))
-    assert api["validate_manager_ownership"](root, payload) == {
+    assert api["validate_manager_ownership"](root, staged) == {
         commands / name: body.encode("utf-8") for name, body in launchers.items()
     }
 
@@ -270,12 +280,14 @@ def test_owned_application_launcher_can_be_repaired_without_current_card(
         other = card.with_name("alternate.json")
         other.write_text('{"provider":"alternate"}', encoding="utf-8")
         with pytest.raises(RuntimeError, match="Selected Manager provider is not registered"):
-            api["validate_manager_ownership"](root, payload)
+            api["validate_manager_ownership"](root, staged)
         other.unlink()
 
     installed.write_text("raise AssertionError('unverified installed code ran')", encoding="utf-8")
+    primary = commands / ("worktree-manager.cmd" if os.name == "nt" else "worktree-manager")
+    primary.write_bytes(primary.read_bytes() + b"\nforeign command\n")
     with pytest.raises(RuntimeError, match="Foreign Manager command preserved"):
-        api["validate_manager_ownership"](root, payload)
+        api["validate_manager_ownership"](root, staged)
 
 
 def test_update_entry_never_executes_untrusted_sibling_ownership_helpers(
