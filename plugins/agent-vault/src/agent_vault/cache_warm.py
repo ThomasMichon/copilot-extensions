@@ -219,6 +219,7 @@ class CacheWarmQueue:
             return WarmState("disabled").describe()
         if kpdb is None:
             return WarmState("idle").describe()
+        unlocked_now = kpdb in self.service.cli.unlocked_vaults()
         with self._lock:
             selected_group = (
                 group if group is not None else self._default_groups.get((kpdb, selection))
@@ -231,7 +232,7 @@ class CacheWarmQueue:
                 has_other_group_work = any(
                     rec_kpdb == kpdb for rec_kpdb, _, _ in self._records
                 )
-                if has_other_group_work or self.service.cli.has_password(kpdb):
+                if has_other_group_work or unlocked_now:
                     return WarmState("idle", "context-unavailable").describe()
                 return WarmState("idle").describe()
             if request is not None and self._epochs.get(kpdb) is not request.token:

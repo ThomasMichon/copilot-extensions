@@ -93,7 +93,6 @@ def service_configuration_root(cwd: str | None = None) -> str:
     )
     from .repo_discovery import (
         eligible_discovered_repo,
-        has_multi_repo_opt_in,
         has_native_selection,
     )
 
@@ -126,11 +125,7 @@ def service_configuration_root(cwd: str | None = None) -> str:
                 discovered_report = None
             if discovered_report is not None:
                 context_from_owner(discovered_report)
-        elif not (
-            has_native_selection(machine)
-            or machine.get("enabled") is True
-            or ("enabled" not in machine and has_multi_repo_opt_in(cwd, global_data=machine, strict=True))
-        ):
+        elif not (has_native_selection(machine) or machine.get("enabled") is True):
             raise
     else:
         if report is not None:
@@ -156,9 +151,9 @@ def resident_startup_context(cwd: str | None = None) -> ResolvedVault:
 
     Returns the normal resolved context when a single repository or explicit
     machine selection applies. When the resident starts outside a repository on
-    a machine-enabled or multi-repo host without a default vault, returns a
-    neutral empty context so the daemon can serve explicitly scoped client
-    requests while unscoped credential calls continue to fail closed.
+    a machine-enabled host without a default vault, returns a neutral empty
+    context so the daemon can serve explicitly scoped client requests while
+    unscoped credential calls continue to fail closed.
     """
     from configuration_context import RepositoryContextRequired
 
@@ -170,19 +165,16 @@ def resident_startup_context(cwd: str | None = None) -> ResolvedVault:
         load_global_config,
         resolve_context,
     )
-    from .repo_discovery import has_multi_repo_opt_in
 
     try:
-        return resolve_context(cwd)
+        return resolve_context() if cwd is None else resolve_context(cwd)
     except RepositoryContextRequired:
         repo_path, _ = _discover_repo_config(cwd, strict=True)
         if repo_path is not None:
             raise
         machine = load_global_config(strict=True)
         _validate_config_data(machine, "global vault configuration", allow_native_only=True)
-        if machine.get("enabled") is True or (
-            "enabled" not in machine and has_multi_repo_opt_in(cwd, global_data=machine, strict=True)
-        ):
+        if machine.get("enabled") is True:
             return ResolvedVault(
                 vault_name=None,
                 kpdb=None,
@@ -191,6 +183,16 @@ def resident_startup_context(cwd: str | None = None) -> ResolvedVault:
                 sources=dict.fromkeys(("vault", "kpdb", "group", "port"), "default"),
             )
         raise
+
+
+def resident_startup_kpdb(resolver: Callable[..., str], cwd: str | None = None) -> str:
+    """Resolve the resident's initial default database without breaking resolver patches."""
+    from configuration_context import RepositoryContextRequired
+
+    try:
+        return resolver(required=False)
+    except RepositoryContextRequired:
+        return resident_startup_context(cwd).kpdb or ""
 
 
 def service_configuration_snapshot(cwd: str | None = None) -> dict[str, str]:
@@ -499,7 +501,7 @@ def runtime_enabled(cwd: str | None = None) -> bool:
     _validate_config_data(machine, "global vault configuration", allow_native_only=True)
     from configuration_context import RepositoryContextRequired
 
-    from .repo_discovery import eligible_discovered_repo, has_multi_repo_opt_in
+    from .repo_discovery import eligible_discovered_repo
 
     def _discovered_enabled() -> bool | None:
         if path is not None:
@@ -531,8 +533,6 @@ def runtime_enabled(cwd: str | None = None) -> bool:
             return discovered_flag
         if "enabled" in machine:
             return cast(bool, machine["enabled"])
-        if path is None and has_multi_repo_opt_in(cwd, global_data=machine, strict=True):
-            return True
         if "enabled" in repository:
             return cast(bool, repository["enabled"])
         raise
@@ -543,8 +543,6 @@ def runtime_enabled(cwd: str | None = None) -> bool:
         return discovered_flag
     if "enabled" in machine:
         return cast(bool, machine["enabled"])
-    if path is None and has_multi_repo_opt_in(cwd, global_data=machine, strict=True):
-        return True
     if "enabled" in repository:
         return cast(bool, repository["enabled"])
     return False

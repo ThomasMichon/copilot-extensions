@@ -508,11 +508,9 @@ def test_source_start_succeeds_from_non_repo_slot_with_machine_default_vault(
         monkeypatch.setattr(configuration_scope, "_SERVICE_CONFIGURATION_ROOT", None)
 
 
-@pytest.mark.parametrize("machine_enabled", (None, True))
 def test_source_start_succeeds_from_non_repo_slot_on_multi_repo_host_without_default_vault(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    machine_enabled: bool | None,
 ) -> None:
     from configuration_context import RepositoryContextRequired
     from agent_vault import config, configuration_scope, repo_discovery, service
@@ -537,14 +535,15 @@ def test_source_start_succeeds_from_non_repo_slot_on_multi_repo_host_without_def
     monkeypatch.setattr(source_start, "__file__", str(package))
     monkeypatch.setenv("AGENT_VAULT_HOME", str(root))
 
+    alpha_kpdb = tmp_path / "alpha.kdbx"
+    beta_kpdb = tmp_path / "beta.kdbx"
     native_doc: dict[str, object] = {
+        "enabled": True,
         "vaults": {
-            "alpha": {"kpdb": str(tmp_path / "alpha.kdbx")},
-            "beta": {"kpdb": str(tmp_path / "beta.kdbx")},
-        }
+            "alpha": {"kpdb": str(alpha_kpdb)},
+            "beta": {"kpdb": str(beta_kpdb)},
+        },
     }
-    if machine_enabled is not None:
-        native_doc["enabled"] = machine_enabled
     native = home / "config.json"
     native.write_text(json.dumps(native_doc), encoding="utf-8")
 
@@ -552,6 +551,7 @@ def test_source_start_succeeds_from_non_repo_slot_on_multi_repo_host_without_def
     monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.setenv("AGENT_VAULT_CONFIG", str(native))
     monkeypatch.setenv("COPILOT_EXTENSIONS_HOME", str(home / ".copilot-extensions"))
+    monkeypatch.setenv("AGENT_VAULT_CACHE", "0")
     for key in (
         "AGENT_VAULT",
         "KPDB",
@@ -571,12 +571,16 @@ def test_source_start_succeeds_from_non_repo_slot_on_multi_repo_host_without_def
 
     plat = repo_discovery.detect_platform()
     r1, r2 = tmp_path / "repos" / "r1", tmp_path / "repos" / "r2"
-    for repo, vault, grp in ((r1, "alpha", "GroupA"), (r2, "beta", "GroupB")):
-        repo.mkdir(parents=True)
-        (repo / ".agent-vault.json").write_text(
-            json.dumps({"enabled": True, "vault": vault, "group": grp}),
-            encoding="utf-8",
-        )
+    r1.mkdir(parents=True)
+    r2.mkdir(parents=True)
+    (r1 / ".agent-vault.json").write_text(
+        json.dumps({"enabled": True, "vault": "alpha", "group": "GroupA"}),
+        encoding="utf-8",
+    )
+    (r2 / ".agent-vault.json").write_text(
+        json.dumps({"enabled": True, "vault": "beta"}),
+        encoding="utf-8",
+    )
     _write_test_registry(
         home,
         {
@@ -596,15 +600,16 @@ def test_source_start_succeeds_from_non_repo_slot_on_multi_repo_host_without_def
     monkeypatch.setattr(configuration, "owner_report", reject_non_repo)
     monkeypatch.chdir(slot)
 
-    # 1. Activation and service_configuration_root succeed without guessing any repo.
+    # 1. Machine enabled=true activates and qualifies neutral slot root without guessing any repo.
     assert configuration.runtime_activation() is True
     snapshot = configuration.service_configuration_snapshot()
     assert Path(snapshot["root"]).samefile(slot)
     monkeypatch.setattr(service_generation, "ensure_selected", lambda *, timeout: True)
     assert cli.main(["__source-start"]) == 0
 
-    # 2. Resident startup gets a neutral context (no guessed vault/group), while credential
-    #    resolution (`resolve_context`) continues to fail closed with RepositoryContextRequired.
+    # 2. Neutral resident starts with _default_kpdb=None; unscoped credential resolution still
+    #    fails closed, while lifecycle actions (stop/handoff-export) and explicit repo-scoped
+    #    requests (including group=None from a group-less repo) succeed cleanly.
     config.bind_service_configuration(snapshot["root"])
     try:
         startup_ctx = configuration.resident_startup_context()
@@ -616,21 +621,46 @@ def test_source_start_succeeds_from_non_repo_slot_on_multi_repo_host_without_def
         assert vault_svc._default_kpdb is None
         with pytest.raises(RepositoryContextRequired):
             config.resolve_context(strict=True)
+        with pytest.raises(RepositoryContextRequired):
+            vault_svc.handle_request({"action": "get", "entry": "unscoped"})
+
         # Explicit repo-scoped context still resolves exact ownership.
         ctx_r1 = config.resolve_context(str(r1), strict=True)
         assert ctx_r1.vault_name == "alpha" and ctx_r1.group == "GroupA"
+        ctx_r2 = config.resolve_context(str(r2), strict=True)
+        assert ctx_r2.vault_name == "beta" and ctx_r2.group is None
+
+        # Group-less repository request (kpdb set, explicit group=None) succeeds on neutral daemon.
+        vault_svc.cli.set_password(str(beta_kpdb), "fixture-pw")
+        monkeypatch.setattr(vault_svc.cli, "get_entry", lambda _db, entry, _field: f"val:{entry}")
+        monkeypatch.setattr(vault_svc.cli, "has_entry", lambda _db, entry: entry == "top-secret")
+        get_resp = vault_svc.handle_request(
+            {"action": "get", "kpdb": str(beta_kpdb), "group": None, "entry": "top-secret"}
+        )
+        assert get_resp["ok"] is True and get_resp["value"] == "val:top-secret"
+        has_resp = vault_svc.handle_request(
+            {"action": "has", "kpdb": str(beta_kpdb), "group": None, "entry": "top-secret"}
+        )
+        assert has_resp == {"ok": True, "exists": True}
+
+        # Database-independent lifecycle actions work on neutral multi-repo resident.
+        export_resp = vault_svc.handle_request({"action": "handoff-export"}, transport="tcp")
+        assert export_resp["ok"] is False  # refused over TCP, never RepositoryContextRequired
+        stop_resp = vault_svc.handle_request({"action": "stop"})
+        assert stop_resp == {"ok": True}
+        assert vault_svc._shutdown is True
     finally:
         monkeypatch.setattr(configuration_scope, "_SERVICE_CONFIGURATION_ROOT", None)
 
-    # 3. Explicit machine enabled=false still overrides multi-repo opt-in.
+    # 3. Without machine enabled=true, ambiguous multi-repo stays fail-closed / inactive.
+    native.write_text(json.dumps({"vaults": native_doc["vaults"]}), encoding="utf-8")
+    assert configuration.runtime_activation() is False
+    with pytest.raises(RepositoryContextRequired):
+        configuration.service_configuration_root()
+
+    # 4. Explicit machine enabled=false overrides all repo opt-ins.
     native.write_text(json.dumps({**native_doc, "enabled": False}), encoding="utf-8")
     assert configuration.runtime_activation() is False
-
-    # 4. Malformed repo config still fails activation loudly (exit 3), never silently inactive.
-    native.write_text(json.dumps(native_doc), encoding="utf-8")
-    (r2 / ".agent-vault.json").write_text("{not-json", encoding="utf-8")
-    if machine_enabled is None:
-        assert cli.main(["__source-start"]) == 3
 
 
 def test_service_configuration_root_and_resident_startup_fail_closed_when_unconfigured_or_unowned(

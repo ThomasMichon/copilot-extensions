@@ -340,8 +340,8 @@ class VaultService:
         expire_passwords(self)
 
     def initialize(self) -> None:
-        from .configuration import resident_startup_context
-        kpdb = canonical_kpdb(resident_startup_context().kpdb or "")
+        from .configuration import resident_startup_kpdb
+        kpdb = canonical_kpdb(resident_startup_kpdb(resolve_kpdb) or "")
         self._default_kpdb = kpdb or None
         log.info("Initializing - KPDB=%s, CLI=%s", kpdb or "<unset>", self.cli._cli_path)
         if not kpdb:
@@ -638,10 +638,20 @@ class VaultService:
                 )
             return {**import_result, "key_attachment_import_owner": self._attachment_import_owner}
         self._check_password_ttl()
+        if action == "stop":
+            self._shutdown = True
+            return {"ok": True}
+        if action == "handoff-export":
+            from .cutover import handoff_export_response
+            return handoff_export_response(
+                self, transport=transport, receiver_versions=request.get("auth_state_versions"),
+            )
+        if action == "git-credential":
+            return git_credential_action({**request, "allow_prompt": bool(request.get("allow_prompt", False))})
         client = request.get("_client", "")
         kpdb: Any = request.get("kpdb") or (self._default_kpdb if action == "ping" else resolve_kpdb(required=False))
         kpdb = canonical_kpdb(kpdb) if isinstance(kpdb, str) and kpdb else kpdb
-        group = request.get("group")
+        group = "" if ("group" in request and request["group"] is None and action not in ("ping", "unlock")) else request.get("group")
         vault_name = request.get("vault", "") or ""
 
         reason_parts = [f"action={action}"]
@@ -694,16 +704,6 @@ class VaultService:
                 "cli": self.cli.status(kpdb or None),
                 "unlocked_vaults": self.cli.unlocked_vaults(),
             }
-
-        if action == "handoff-export":
-            # Drain-safe cutover (#743): hand the unlocked master secret to an
-            # incoming generation, but ONLY over the owner-gated local transport
-            # (AF_UNIX). The response carries the plaintext master
-            # password(s) -- never log it, never serve it over loopback TCP.
-            from .cutover import handoff_export_response
-            return handoff_export_response(
-                self, transport=transport, receiver_versions=request.get("auth_state_versions"),
-            )
 
         if action == "identity-key-setup":
             from .identity_key import IdentityKeyError, provision
@@ -925,7 +925,7 @@ class VaultService:
             if not entry:
                 return {"ok": False, "error": "No entry path provided"}
             force = bool(request.get("force", False))
-            effective_group = group or load_config().group
+            effective_group = (group or None) if group is not None else load_config().group
             if not force and not _within_group(entry, effective_group):
                 return {"ok": False, "error": (
                     f"Entry '{entry}' is outside the '{effective_group}' group "
@@ -950,7 +950,7 @@ class VaultService:
             if not dest_group:
                 return {"ok": False, "error": "No destination group provided"}
             force = bool(request.get("force", False))
-            effective_group = group or load_config().group
+            effective_group = (group or None) if group is not None else load_config().group
             if not force and not _within_group(entry, effective_group):
                 return {"ok": False, "error": (
                     f"Entry '{entry}' is outside the '{effective_group}' group "
@@ -973,14 +973,6 @@ class VaultService:
 
         if action in ("copy", "cp"):
             return service_copy.handle(self, kpdb, group, vault_name, reason, request, get_cache)
-        if action == "stop":
-            self._shutdown = True
-            return {"ok": True}
-
-        if action == "git-credential":
-            # Delegate an HTTPS git credential to the local GCM for allowlisted
-            # hosts. Independent of KeePassXC -- no vault unlock required.
-            return git_credential_action({**request, "allow_prompt": self._request_ctx.allow_prompt})
 
         if action in ("seal", "unseal", "kek-list"):
             # Envelope KEK ops. The KEK is DPAPI/file-backed (independent of the

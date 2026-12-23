@@ -614,8 +614,10 @@ def discover_enabled_repo_root(
     return found.path if found is not None else None
 
 
-def _can_discover_registered_fallback(cwd: str | None = None) -> bool:
-    """Whether ambient discovery may consult the machine registry without overriding an owner."""
+def fallback_discovered_repo(
+    cwd: str | None = None, *, strict: bool = True,
+) -> DiscoveredVaultRepo | None:
+    """Discover a unique opted-in anchor only when no explicit/caller owner exists."""
     from configuration_context import delivered_context
 
     from .configuration_scope import configuration_source as resident_configuration_source
@@ -623,24 +625,15 @@ def _can_discover_registered_fallback(cwd: str | None = None) -> bool:
     from .invocation import configuration_root as invocation_configuration_root
 
     if invocation_configuration_root() is not None:
-        return False
+        return None
     directory = Path(cwd or resident_configuration_source() or os.getcwd()).absolute()
     if delivered_context(repository_root=directory) is not None:
-        return False
+        return None
     for parent in (directory, *directory.parents):
         candidate = parent / _REPO_CONFIG_NAME
         if candidate.exists() or candidate.is_symlink():
-            return False
+            return None
     if configured_root(strict=False) is not None:
-        return False
-    return True
-
-
-def fallback_discovered_repo(
-    cwd: str | None = None, *, strict: bool = True,
-) -> DiscoveredVaultRepo | None:
-    """Discover a unique opted-in anchor only when no explicit/caller owner exists."""
-    if not _can_discover_registered_fallback(cwd):
         return None
     return discover_enabled_repo(strict=strict)
 
@@ -675,17 +668,3 @@ def eligible_discovered_repo(
     if has_native_selection(global_data):
         return None
     return fallback_discovered_repo(cwd, strict=strict)
-
-
-def has_multi_repo_opt_in(
-    cwd: str | None = None,
-    *,
-    global_data: Mapping[str, Any],
-    strict: bool = True,
-) -> bool:
-    """True when multiple registered repos opt in without an explicit owner or native selection."""
-    if has_native_selection(global_data):
-        return False
-    if not _can_discover_registered_fallback(cwd):
-        return False
-    return len(discover_enabled_repos(strict=strict)) > 1
