@@ -166,7 +166,7 @@ _prepare_vault_directory_macos() (
     fi
 )
 
-_install_self_stage_directory() {
+_vault_create_self_stage_directory() {
     local stage="$1" parent="${1%/*}"
     [[ "$parent" == "$HOME/.agent-vault/.install-stage" ]] || return 1
     _prepare_vault_directory "$HOME/.agent-vault" || return 1
@@ -174,10 +174,18 @@ _install_self_stage_directory() {
     mkdir -m 700 -- "$stage"
 }
 
+_install_self_stage_directory() {
+    if [[ "${OSTYPE:-}" == linux* ]]; then
+        local status=0
+        _vault_marketplace_command _vault_create_self_stage_directory "$1" || status=$?
+        [[ "$status" != 124 ]] || exit 124
+        return "$status"
+    fi
+    _vault_create_self_stage_directory "$1"
+}
+
 _vault_cleanup_stage_free_command() {
     trap '' HUP INT TERM
-    # Bash can report a killed job after wait restores its redirections.
-    exec 2>/dev/null
     if [[ -n "$guardian" ]]; then
         trap '' PIPE
         case "${1:-}" in
@@ -198,7 +206,7 @@ _vault_cleanup_stage_free_command() {
 _vault_interrupt_stage_free_command() {
     [[ "$pending" != 0 ]] || pending="$1"
     [[ "$launching" == 0 ]] || return 0
-    _vault_cleanup_stage_free_command
+    _vault_cleanup_stage_free_command 2>/dev/null
     exit "$pending"
 }
 
@@ -290,7 +298,9 @@ _vault_marketplace_command() {
     [[ "$pending" == 0 ]] || _vault_interrupt_stage_free_command "$pending"
     # Both records fit in an atomic pipe write; the first completion wins.
     IFS= TMOUT=0 read -r result <&24 || _vault_interrupt_stage_free_command 1
-    _vault_cleanup_stage_free_command "${result%%:*}"
+    # Also suppress job diagnostics that Bash emits after wait restores its own redirects.
+    _vault_cleanup_stage_free_command "${result%%:*}" 2>/dev/null
+    trap - HUP INT TERM PIPE
     case "$result" in
         command:*|timeout:*) return "${result#*:}" ;;
         *) return 1 ;;

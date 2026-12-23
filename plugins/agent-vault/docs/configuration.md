@@ -331,6 +331,9 @@ workers without signaling them; cancellation gives them time to exit and
 reap before the live group leader kills any remaining members. A separate
 guardian stays outside both process groups and reaps the leader even on
 escalation.
+On Linux, this watchdog also bounds the Python and ACL checks that admit a
+marketplace staging directory, before the separate staged-child watchdog can
+start.
 A non-positive deadline disables the timer, not cancellation. The watchdog
 does not use the calling shell's `TMOUT` as an installer deadline. On macOS,
 the standard non-inheriting `everyone deny delete` ACL is allowed on ancestors.

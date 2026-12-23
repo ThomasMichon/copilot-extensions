@@ -344,6 +344,30 @@ def test_stage_free_marketplace_command_bounds_the_uninstall_python_probe(
     assert not list(root.iterdir())
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux uses Python for pre-stage ACL admission")
+def test_staged_marketplace_uninstall_bounds_pre_stage_python_probe(
+    stamp_home: Path, packaged_installer: Path,
+) -> None:
+    root = stamp_home / ".agent-vault"
+    root.mkdir(mode=0o700)
+    state = root / "state"
+    state.write_text("keep", encoding="utf-8")
+    tools = stamp_home / "test-bin"
+    tools.mkdir(mode=0o700)
+    python = tools / "python3"
+    python.write_text('#!/bin/sh\nprintf started > "$HOME/python-probe"\nsleep 4\nexit 1\n', encoding="utf-8")
+    python.chmod(0o700)
+
+    result = _invoke(
+        stamp_home, packaged=packaged_installer, action="uninstall",
+        deadline_variable="AGENT_VAULT_INSTALL_DEADLINE_SEC",
+    )
+    assert result.returncode == 124, result.stdout + result.stderr
+    assert (stamp_home / "python-probe").read_text(encoding="utf-8") == "started"
+    assert list(root.iterdir()) == [state]
+    assert state.read_text(encoding="utf-8") == "keep"
+
+
 def _assert_exited(pid: int, *, reaped: bool = False) -> None:
     deadline = time.monotonic() + 3
     while True:
