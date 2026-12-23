@@ -723,3 +723,57 @@ async def test_warmpool_close_all_force_closes_opening_session_and_blocks_public
     with pytest.raises(Exception):
         await asyncio.wait_for(call_task, timeout=2.0)
     assert "slow" not in pool._entries
+
+
+async def test_routed_core_closes_opening_target_and_blocks_late_publication(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RoutedCore closes targets still inside __aenter__() and rejects late publication."""
+    from agent_mcp import client as mcp_client
+    from agent_mcp.routing import RoutedCore
+
+    cfg = parse_config({
+        "routing": {
+            "parameter": "org",
+            "catalog": "a",
+            "targets": {
+                "a": {"server": {"type": "http", "url": "http://127.0.0.1:9"}, "auth": {"kind": "none"}},
+            },
+        },
+    })
+    core = RoutedCore(cfg)
+    opening = asyncio.Event()
+    finish_open = asyncio.Event()
+
+    class _OpeningTarget:
+        def __init__(self, target_cfg: Any) -> None:
+            self.cfg = target_cfg
+            self.forced = False
+
+        async def __aenter__(self) -> _OpeningTarget:
+            opening.set()
+            await finish_open.wait()
+            return self
+
+        async def __aexit__(self, *_: Any) -> None:
+            pass
+
+        async def force_close_transport(self) -> None:
+            self.forced = True
+
+    created: list[_OpeningTarget] = []
+
+    def _make_target(target_cfg: Any) -> _OpeningTarget:
+        sess = _OpeningTarget(target_cfg)
+        created.append(sess)
+        return sess
+
+    monkeypatch.setattr(mcp_client, "OneShotSession", _make_target)
+    open_task = asyncio.create_task(core._session("a"))
+    await asyncio.wait_for(opening.wait(), timeout=2.0)
+    await asyncio.wait_for(core.force_close_transports(), timeout=1.5)
+    assert len(created) == 1 and created[0].forced is True
+    finish_open.set()
+    with pytest.raises(Exception):
+        await asyncio.wait_for(open_task, timeout=2.0)
+    assert not core._sessions and not core._opening_sessions

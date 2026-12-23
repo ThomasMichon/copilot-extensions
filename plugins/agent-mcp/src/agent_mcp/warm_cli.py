@@ -393,6 +393,7 @@ def run_warm_host(args: argparse.Namespace) -> int:
     os.chdir(target_cwd if target_cwd.is_dir() else home_dir)
 
     watch_stop: list[threading.Event] = []
+    exit_timers: list[threading.Timer] = []
 
     def _on_ready() -> None:
         # Runs only inside the winning host after acquiring its singleton lease
@@ -417,12 +418,17 @@ def run_warm_host(args: argparse.Namespace) -> int:
             watch_stop.append(ev)
 
     def _on_closed() -> None:
-        # Leave the owner-PID watchdog armed until asyncio.run() returns and
-        # executor shutdown completes; the outer finally below disarms it.
+        # Owned connections, pool sessions, transports, and endpoint handles are
+        # already closed here. Arm a short daemon exit backstop so a cancelled
+        # to_thread() HTTP worker cannot hang asyncio.run() executor shutdown.
         with contextlib.suppress(OSError):
             meta = _read_meta(sock)
             if meta.get("pid") == os.getpid():
                 _meta_path(sock).unlink(missing_ok=True)
+        timer = threading.Timer(5.0, lambda: os._exit(0))
+        timer.daemon = True
+        timer.start()
+        exit_timers.append(timer)
 
     server = Server(
         sock,
@@ -440,6 +446,8 @@ def run_warm_host(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        for timer in exit_timers:
+            timer.cancel()
         for ev in watch_stop:
             ev.set()
     return 0
