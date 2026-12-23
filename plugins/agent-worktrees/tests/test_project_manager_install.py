@@ -14,11 +14,12 @@ from unittest.mock import Mock, call
 import pytest
 
 
-@pytest.mark.parametrize("cutover_failed", [False, True])
+@pytest.mark.parametrize("outcome", ["published", "cutover-refused", "interrupted"])
 @pytest.mark.parametrize("packaged_verification", [False, True])
 def test_incoming_installer_publishes_verified_release_with_an_unreadable_card(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cutover_failed: bool, packaged_verification: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str, packaged_verification: bool,
 ) -> None:
+    cutover_failed = outcome == "cutover-refused"
     scripts = Path(__file__).resolve().parents[1] / "scripts"
     wrapper = tmp_path / "project_manager_update.py"
     shutil.copyfile(scripts / wrapper.name, wrapper)
@@ -74,6 +75,7 @@ def test_incoming_installer_publishes_verified_release_with_an_unreadable_card(
     }
     inputs = {"_wheel_inputs": object(), "_local_packages": ("verified",)}
     events: list[str] = []
+    waits: list[int] = []
 
     @contextmanager
     def prepared(
@@ -139,7 +141,15 @@ def test_incoming_installer_publishes_verified_release_with_an_unreadable_card(
                 assert cutover_failed and "Manager cutover failed" in str(failure)
                 error = str(failure)
         process = Mock(returncode=1 if error else 0)
-        process.communicate.return_value = ("", error)
+
+        def wait() -> tuple[str, str]:
+            assert events == ["admitted", "candidate-held", "incoming-publication"]
+            waits.append(len(waits))
+            if outcome == "interrupted" and len(waits) < 3:
+                raise KeyboardInterrupt
+            return "", error
+
+        process.communicate.side_effect = wait
         context = Mock()
         context.__enter__ = Mock(return_value=process)
         context.__exit__ = Mock(return_value=False)
@@ -153,12 +163,16 @@ def test_incoming_installer_publishes_verified_release_with_an_unreadable_card(
     if cutover_failed:
         with pytest.raises(RuntimeError, match="Incoming Manager did not publish"):
             install(root, evidence)
+    elif outcome == "interrupted":
+        with pytest.raises(KeyboardInterrupt):
+            install(root, evidence)
     else:
         install(root, evidence)
     owner.self_install.assert_not_called()
     owner._complete_candidate.assert_not_called()
     installer._activate_after_bootstrap_update.assert_not_called()
     incoming_installer._activate_after_bootstrap_update.assert_called_once_with(root, incoming, start_if_missing=True)
+    assert len(waits) == (3 if outcome == "interrupted" else 1)
     assert events == ["admitted", "candidate-held", "incoming-publication", "candidate-released", "released"]
 
 

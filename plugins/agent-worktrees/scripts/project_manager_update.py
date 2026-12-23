@@ -116,7 +116,13 @@ def install(root: Path, evidence: Path) -> None:
                 try:
                     stdout, stderr = process.communicate()
                 except BaseException:
-                    process.communicate()
+                    # The child may already be publishing. Repeated cancellation must not release its leases.
+                    while True:
+                        try:
+                            process.communicate()
+                            break
+                        except (KeyboardInterrupt, SystemExit):
+                            continue
                     raise
             if stdout:
                 print(stdout, end="", flush=True)
