@@ -3,6 +3,50 @@
 Parent: [Architecture](architecture.md). User-facing setup and commands:
 [agent-vault](../README.md).
 
+## Retained holder client selection (source only)
+
+`retained_holder_update.py` is a default-off client qualification seam for
+[#17013](https://github.com/ThomasMichon/copilot-extensions/issues/17013).
+No CLI, installer, scheduler, endpoint or resident uses it yet. The default
+does not inspect a holder, run a candidate read or publish a selection.
+
+The adapter supplies a snapshot of the installed client selection (immutable
+slot identity and monotonic revision) and the currently qualified native
+holder. The proof describes the authenticated process incarnation, installation,
+policy epoch, native serving context, current primary readability and advertised
+`agent-vault.retained-holder` versions; v1 is the only modeled reader version.
+This proof comes from the existing native owner and the actual running peer,
+not the candidate's output, package metadata, an arbitrary endpoint or a
+healthy ping alone. The helper does not implement native owner or cache
+protection checks, and does not define a wire frame or advertise v1 itself.
+
+Before publication, an adapter runs the completed candidate through its pinned
+cache-only consumer against that exact holder. It returns only a status for an
+approved eligible primary-cache read, bound to the exact candidate slot, holder
+proof and negotiated version. A test of localhost reachability, a replica hit,
+an unverified read, a prompt or a live lookup is not this evidence. The
+adapter must validate the actual consumer result, not accept a candidate's
+self-reported metadata. No value or unlock material crosses into the selector.
+
+The publication owner atomically compares the expected selection revision and
+holder evidence with current state and publishes only the client slot. The
+owner must keep cache reads independent of this selection lock. A changed
+selection (including a change away and back), holder or policy refuses
+publication; a lost publication result is explicitly unconfirmed, with no
+automatic retry or rollback. A rollback to a previously installed client
+must pass the same current check; it cannot roll back the cache or the holder.
+The test adapter demonstrates that contract in memory. Native compare and
+publication, immutable candidate construction, persistent recovery, platform
+probes and holder lifecycle remain integration work.
+
+Availability during a real full suite update is not established by this slice.
+Adopt provider-first: qualify a native holder, add compatible opt-in clients,
+then verify the installation and consumer update path before retiring legacy
+behavior. An old peer without proof cannot be selected in this path. Existing
+unconfigured readers and installers retain their current behavior. A later
+holder replacement has its own admission, continuity and retirement gate;
+this helper cannot start, stop, replace or respawn a process.
+
 ## Incoming-first serving
 
 `service_generation.py` owns endpoint and work custody;
