@@ -631,6 +631,13 @@ preference does not enforce it. Qualify both executing sides before activation
 and after rollback. This preference neither starts a service nor unlocks a vault;
 absent or explicit `local` preserves the previous CLI behavior.
 
+With selected-service maintenance, `cache-status` reports the resident's
+`serving_context` and current `cache_protection` (primary and machine replica)
+separately. An unreadable primary is not a cache miss, a replicated read is
+not proof that the primary is writable, and a refused write is not reported as
+an unlock failure. Local maintenance reports protection from the caller's own
+context; use `ping` to check the running resident.
+
 Database paths expand environment variables and `~`; relative repository paths
 use the declaring `.agent-vault.json` directory, global/named paths use the
 selected global file's directory. Extension paths retain their native extension

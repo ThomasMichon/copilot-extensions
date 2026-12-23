@@ -15,7 +15,7 @@ from typing import Any, cast
 
 import pytest
 
-from .test_vault_read_selection import PACKAGE, ROOT, peer as peer, production_functions
+from .test_vault_read_selection import OWNER_CHECK, PACKAGE, ROOT, peer as peer, production_functions
 
 identity = ModuleType(f"{PACKAGE}.identity_key")
 identity_tree = ast.parse((ROOT / "plugins/agent-vault/src/agent_vault/identity_key.py").read_bytes())
@@ -116,6 +116,7 @@ def key(peer: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespa
             state.endpoint = 19072
             return {
                 "ok": True, "accepting_work": True,
+                "serving_context": OWNER_CHECK,
                 "cache_warm_selection_versions": state.versions,
                 "cache_warm_read_selection_versions": state.read_versions,
                 "cache_warm_selection_actions": state.actions,

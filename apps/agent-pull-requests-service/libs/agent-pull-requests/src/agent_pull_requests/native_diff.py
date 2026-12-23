@@ -41,6 +41,13 @@ def add_parser(subparsers: Any, *, repo_type: Callable[[str], str], handler: Any
     from .worktree_author_parsers import add_binding_arguments
 
     add_binding_arguments(parser)
+    parser.add_argument(
+        "--format",
+        choices=("table", "json", "jsonl"),
+        default=None,
+        dest="out_format",
+        help="output format for standalone diff (table, json, or jsonl)",
+    )
     parser.add_argument("--json", action="store_true")
     parser.set_defaults(handler=handler)
 
@@ -83,9 +90,16 @@ def run(
     import os
     from .worktree_author import WORKTREES_COMMAND_ENV, resolve_project, resolve_worktrees_prefix
 
-    if getattr(args, "path", None):
-        msg = "--path filtering is a standalone diff option and is not supported with --worktrees-command"
-        if getattr(args, "json", False):
+    if getattr(args, "path", None) or getattr(args, "out_format", None) is not None:
+        bad = [
+            flag for flag, present in (
+                ("--path", bool(getattr(args, "path", None))),
+                ("--format", getattr(args, "out_format", None) is not None),
+            )
+            if present
+        ]
+        msg = f"{', '.join(bad)} is a standalone diff option and is not supported with --worktrees-command"
+        if getattr(args, "json", False) or getattr(args, "out_format", None) in {"json", "jsonl"}:
             print(json.dumps({"repo": args.repo, "number": args.number, "error": msg}))
         else:
             print(f"agent-pull-requests diff: {msg}", file=sys.stderr)

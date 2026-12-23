@@ -19,6 +19,7 @@ _SAFE_STATUS_FIELDS = (
     "memory",
     "cache_warm",
     "cache_maintenance",
+    "serving_context",
     "password_lifetime",
     "federated_relay",
     "unlocked_vaults",
@@ -34,6 +35,7 @@ def service_status_payload(
         "running": True,
         "status": status,
         "transport": transport,
+        "serving_context": {"state": "unverified"},
     }
     for field in _SAFE_STATUS_FIELDS:
         if field in response:
@@ -52,6 +54,9 @@ def format_service_status(
     warming = (
         f", cache warm={format_cache_warm(response['cache_warm'])}" if "cache_warm" in response else ""
     )
+    context = response.get("serving_context")
+    owner = context.get("context", "unverified") if isinstance(context, Mapping) else "unverified"
+    primary = context.get("primary_at_start", "unverified") if isinstance(context, Mapping) else "unverified"
     memory = response.get("memory")
     rss = memory.get("rss_bytes") if isinstance(memory, Mapping) else None
     resident = f", rss={rss / 1048576:.0f} MiB" if type(rss) is int else ""
@@ -59,5 +64,6 @@ def format_service_status(
         f"Vault service running - PID {response['pid']}, "
         f"{daemon_lifetime}, password lifetime={password_lifetime}, "
         f"{response['cached']} cached, "
-        f"status={status}, via {transport}{resident}{warming}"
+        f"status={status}, via {transport}{resident}{warming}, serving context={owner}, "
+        f"primary cache at start={primary}"
     )

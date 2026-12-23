@@ -29,11 +29,35 @@ param([ValidateSet('normal', 'read-only', 'ready')][string]$TraceMode = 'normal'
 $AwPy = $null
 $AwFenced = $null
 $_awDeferredTrace = [System.Collections.Generic.List[string]]::new()
+function _Aw-FollowSame([string]$left, [string]$right) {
+  try {
+    $a = [IO.Path]::GetFullPath($left).TrimEnd('\', '/')
+    $b = [IO.Path]::GetFullPath($right).TrimEnd('\', '/')
+  } catch { return $false }
+  $mode = [StringComparison]::OrdinalIgnoreCase
+  if ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows) { $mode = [StringComparison]::Ordinal }
+  return [string]::Equals($a, $b, $mode)
+}
+
+$_awHome = if ($env:USERPROFILE) {
+  $env:USERPROFILE
+} else {
+  $env:HOME
+}
+
 $_awExplicitRoot = [bool]$env:AGENT_RT_ROOT
 $_awr = if ($_awExplicitRoot) {
   $env:AGENT_RT_ROOT
+} elseif ($PSScriptRoot -and (Split-Path -Leaf $PSScriptRoot) -ceq 'bin' -and $_awHome) {
+  $_awSelfRoot = Split-Path -Parent $PSScriptRoot
+  $_awCandidateApp = [IO.Path]::Combine($_awHome, '.copilot-extensions', 'apps', 'agent-worktrees')
+  if (_Aw-FollowSame $_awSelfRoot $_awCandidateApp) {
+    $_awSelfRoot
+  } else {
+    Join-Path $_awHome '.agent-worktrees' # footprint-path: allow legacy-fallback
+  }
 } else {
-  Join-Path $env:USERPROFILE '.agent-worktrees'
+  Join-Path $_awHome '.agent-worktrees' # footprint-path: allow legacy-fallback
 }
 
 # footprint-follow: 1
@@ -47,15 +71,6 @@ $_awr = if ($_awExplicitRoot) {
 # copy until the selector is settled; if it is still up, nothing resolves
 # (callers no-op) rather than write a side the copy already read.
 # AGENT_RT_FOLLOW=0 opts out (the installer's slot probe).
-function _Aw-FollowSame([string]$left, [string]$right) {
-  try {
-    $a = [IO.Path]::GetFullPath($left).TrimEnd('\', '/')
-    $b = [IO.Path]::GetFullPath($right).TrimEnd('\', '/')
-  } catch { return $false }
-  $mode = [StringComparison]::OrdinalIgnoreCase
-  if ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows) { $mode = [StringComparison]::Ordinal }
-  return [string]::Equals($a, $b, $mode)
-}
 
 function _Aw-FollowSelector([string]$path) {
   if (-not [IO.File]::Exists($path)) { return 'legacy' }
@@ -115,11 +130,11 @@ function _Aw-FenceActive([string]$path) {
 }
 
 $_awFollowBlocked = $false
-if ($env:AGENT_RT_FOLLOW -ne '0' -and $env:USERPROFILE) {
-  $_awSuite = Join-Path $env:USERPROFILE '.copilot-extensions'
+if ($env:AGENT_RT_FOLLOW -ne '0' -and $_awHome) {
+  $_awSuite = Join-Path $_awHome '.copilot-extensions'
   $_awFollowDir = Join-Path $_awSuite 'footprint-migration'
-  $_awLegacyRoot = Join-Path $env:USERPROFILE '.agent-worktrees'
-  $_awAppRoot = Join-Path $_awSuite 'apps\agent-worktrees'
+  $_awLegacyRoot = Join-Path $_awHome '.agent-worktrees' # footprint-path: allow legacy-fallback
+  $_awAppRoot = [IO.Path]::Combine($_awSuite, 'apps', 'agent-worktrees')
   $_awIsLegacy = _Aw-FollowSame $_awr $_awLegacyRoot
   $_awIsApp = (-not $_awIsLegacy) -and (_Aw-FollowSame $_awr $_awAppRoot)
   if (($_awIsLegacy -or $_awIsApp) -and [IO.Directory]::Exists($_awFollowDir)) {

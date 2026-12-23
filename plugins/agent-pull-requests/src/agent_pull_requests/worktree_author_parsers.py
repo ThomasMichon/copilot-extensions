@@ -19,6 +19,8 @@ def reject_peer_binding_overrides(args: argparse.Namespace) -> int | None:
         )
         if getattr(args, attr, None) is not None
     ]
+    if getattr(args, "direct", False):
+        bad.append("--direct")
     if not bad:
         return None
     msg = (
@@ -70,6 +72,11 @@ def register_core_parsers(
     status.add_argument("--number", default=None, type=int, help="pull request number (default: active worktree PR)")
     status.add_argument("--all", action="store_true", help="list every tracked PR for the worktree")
     status.add_argument("--no-live", action="store_true", dest="no_live", help="skip live provider read")
+    status.add_argument(
+        "--direct",
+        action="store_true",
+        help="query the forge directly (bypass federated master cache) for full PR details, reviewer roster, and revision lineage",
+    )
     status.add_argument("--threads", action="store_true", help="include PR review threads")
     status.add_argument("--resolve-threads", action="store_true", dest="resolve_threads", help="resolve active threads")
     status.add_argument("--claimant-dir", default=None, help="absolute path to tracked claimant worktree")

@@ -58,13 +58,17 @@ the advertised primary endpoint.
 
 The Windows updater constructs and selects the incoming runtime, then invokes
 its selected-generation ensure operation. It does not stop the predecessor or
-depend on its IPC contract to start the new process. The scheduled launcher
-continues resolving the current slot; `IgnoreNew` task behavior cannot substitute
-for ensuring the selected generation independently.
+depend on its IPC contract to start the new process. A headless updater can
+request the limited interactive Vault task when it permits parallel launches,
+so its foreground predecessor does not suppress the successor invocation.
+The launcher still resolves the current slot, and the per-generation and
+credential-work leases prevent multiple serving owners. With a legacy
+serialized task, the headless request fails with the migration requirement
+instead of treating the predecessor as ready or starting in the wrong session.
 
 Disabled Windows task autostart does not suppress explicit incoming-generation
-management. The installer publishes the native launcher and ensures the selected
-service without enabling or starting the disabled task. Recognized legacy
+management from the cache-capable desktop. The installer publishes the native
+launcher without enabling or starting the disabled task. Recognized legacy
 service actions under the addressed installation are redirected to that stable
 launcher while task state and other preferences remain intact; unrelated/custom
 registrations are preserved. Installer `start` uses the selected generation owner

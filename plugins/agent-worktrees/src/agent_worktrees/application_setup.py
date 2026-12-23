@@ -41,7 +41,18 @@ def _app_command(app: app_footprint.Layout, slot: Path) -> None:
             tmp.unlink(missing_ok=True)
 
 
-def _deploy_runtime_resolvers(root: Path) -> bool:
+def _render_runtime_resolver(source: Path, *, app_default: bool) -> bytes:
+    content = source.read_bytes()
+    if not app_default or source.name != "resolve-runtime.sh":
+        return content
+    shebang = b"# shellcheck shell=sh\n"
+    marker = b'_aw_published_root="app"\n'
+    if content.startswith(shebang):
+        return shebang + marker + content[len(shebang):]
+    return marker + content
+
+
+def _deploy_runtime_resolvers(root: Path, *, app_default: bool = False) -> bool:
     sources = [
         installer.scripts_dir() / name
         for name in ("resolve-runtime.ps1", "resolve-runtime.sh")
@@ -56,7 +67,7 @@ def _deploy_runtime_resolvers(root: Path) -> bool:
     directory.mkdir(parents=True, exist_ok=True)
     for source in sources:
         destination = directory / source.name
-        content = source.read_bytes()
+        content = _render_runtime_resolver(source, app_default=app_default)
         if destination.is_file() and destination.read_bytes() == content:
             continue
         temporary = directory / f".{source.name}.{uuid4().hex}.tmp"
@@ -79,10 +90,10 @@ def setup_application() -> int:
         return installer.setup_application()
     with installer._binstub_lock("__registries__"):
         installer._projects_snapshot_for_mutation()
-        if (app := app_footprint.current()) is not None:
+        app = app_footprint.current()
+        if app is not None:
             import sys
             _app_command(app, Path(sys.prefix).parent)
-            return installer.setup_application()
-        if not _deploy_runtime_resolvers(root):
+        if not _deploy_runtime_resolvers(root, app_default=app is not None):
             return 1
         return installer.setup_application()

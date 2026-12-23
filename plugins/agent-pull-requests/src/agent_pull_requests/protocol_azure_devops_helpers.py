@@ -142,6 +142,90 @@ def extract_unmet_blocking_policies(items: list[Any]) -> list[dict[str, str]]:
     return unmet
 
 
+def normalize_ado_policy_evaluations(
+    items: list[Any], *, org_base: str, project: str,
+) -> tuple[str, list[dict[str, Any]]]:
+    """Normalize Azure DevOps branch-policy evaluations into ``(policy_state, check_rows)``."""
+    from urllib.parse import quote
+
+    rows: list[dict[str, Any]] = []
+    blocking_states: set[str] = set()
+    for ev in items:
+        if not isinstance(ev, dict):
+            continue
+        cfg = ev.get("configuration")
+        if not isinstance(cfg, dict):
+            continue
+        if not cfg.get("isEnabled", True) or cfg.get("isDeleted", False):
+            continue
+        ptype = cfg.get("type")
+        type_name = str(ptype.get("displayName") or "").strip() if isinstance(ptype, dict) else ""
+        raw_settings = cfg.get("settings")
+        settings: dict[str, Any] = raw_settings if isinstance(raw_settings, dict) else {}
+        settings_name = str(settings.get("displayName") or "").strip()
+        raw_ctx = ev.get("context")
+        ctx: dict[str, Any] = raw_ctx if isinstance(raw_ctx, dict) else {}
+        build_def_name = str(ctx.get("buildDefinitionName") or "").strip()
+        if settings_name:
+            name = (
+                f"{type_name}: {settings_name}"
+                if type_name and settings_name.casefold() != type_name.casefold()
+                else settings_name
+            )
+        elif build_def_name:
+            name = f"{type_name}: {build_def_name}" if type_name else build_def_name
+        else:
+            name = type_name or f"policy-{cfg.get('id', 'unknown')}"
+        ev_status = str(ev.get("status") or "").strip().lower() or "unknown"
+        is_blocking = bool(cfg.get("isBlocking", False))
+        raw_build_id = ctx.get("buildId")
+        build_id = raw_build_id if type(raw_build_id) is int and raw_build_id > 0 else None
+        build_url = (
+            f"{org_base}/{quote(project, safe='')}/_build/results?buildId={build_id}"
+            if build_id is not None and org_base and project
+            else ""
+        )
+        is_expired = bool(ctx.get("isExpired", False))
+        rows.append({
+            "name": name,
+            "status": ev_status,
+            "conclusion": ev_status,
+            "url": build_url,
+            "description": "expired" if is_expired else "",
+            "is_blocking": is_blocking,
+            "evaluation_id": str(ev.get("evaluationId") or ""),
+            "policy_type": type_name,
+            "build_id": build_id,
+            "kind": "ado_policy",
+        })
+        if is_blocking:
+            blocking_states.add(ev_status)
+
+    if not blocking_states:
+        policy_state = ""
+    elif blocking_states & {"rejected", "broken"}:
+        policy_state = "failure"
+    elif blocking_states <= {"approved", "notapplicable"}:
+        policy_state = "success"
+    else:
+        policy_state = "pending"
+    return policy_state, rows
+
+
+def combine_ado_checks_and_policy_state(status_state: str, policy_state: str) -> str:
+    """Combine PR status state and blocking branch-policy state using worst-case precedence."""
+    states = {s.strip().lower() for s in (status_state, policy_state) if s and s.strip()}
+    if not states:
+        return ""
+    if states & {"failure", "failed", "error"}:
+        return "failure"
+    if states & {"pending", "queued", "running"}:
+        return "pending"
+    if states <= {"success"}:
+        return "success"
+    return "pending"
+
+
 def fetch_policy_evaluations(
     driver: Any, repo: str, number: int, *, project_id: str,
     config: Any, token: Any,
@@ -162,7 +246,8 @@ def fetch_policy_evaluations(
             f"Azure DevOps PR #{number} omitted repository.project.id; cannot verify blocking branch policies"
         )
     project, _ = parse_repo_slug(repo)
-    url = policy_evaluations_url(driver._org_base(config), project, pid, number)
+    org_base = driver._org_base(config)
+    url = policy_evaluations_url(org_base, project, pid, number)
     status, data = driver._request("GET", url, token=tok)
     if status != 200 or not isinstance(data, dict) or not isinstance(data.get("value"), list):
         raise ProtocolError(
@@ -171,19 +256,26 @@ def fetch_policy_evaluations(
             http_status=status,
         )
     items = data["value"]
+    policy_state, evaluations = normalize_ado_policy_evaluations(
+        items, org_base=org_base, project=project,
+    )
     return {
         "supported": True,
         "blocking_unmet": extract_unmet_blocking_policies(items),
         "evaluated_count": len(items),
+        "policy_state": policy_state,
+        "evaluations": evaluations,
     }
 
 
 __all__ = [
     "ado_error_detail",
+    "combine_ado_checks_and_policy_state",
     "derive_ado_checks_state",
     "derive_ado_review_decision",
     "extract_unmet_blocking_policies",
     "fetch_policy_evaluations",
+    "normalize_ado_policy_evaluations",
     "normalize_branch_ref",
     "policy_evaluations_url",
     "votes_observation",

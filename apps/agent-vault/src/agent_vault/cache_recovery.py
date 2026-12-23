@@ -539,6 +539,10 @@ def status_command(args: object) -> int:
     print(f"cache: {state}")
     print(f"dir: {status['cache_dir']}")
     print(f"entries: {status['entry_count']} ({status['field_count']} field(s))")
+    protection = status["cache_protection"]
+    print(f"primary protected cache: {protection['primary']}")
+    if "replica" in protection:
+        print(f"machine replica: {protection['replica']}")
     if not status["readable"]:
         print("protected data: unreadable (originals retained; use cache-populate for live recovery)")
     if status["recovery"]:

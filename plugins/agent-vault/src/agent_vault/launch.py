@@ -180,6 +180,29 @@ def wait_for_ready(
     return False
 
 
+def start_systemd(
+    ping: Callable[[], dict[str, Any] | None],
+    ready: Callable[[dict[str, Any] | None], bool],
+) -> bool:
+    unit = os.environ.get(config.SYSTEMD_UNIT_ENV)
+    if not unit:
+        # An application-footprint start must not activate a legacy daemon.
+        root = config.home_dir()
+        if root.name == "agent-vault" and root.parent.name == "apps":
+            return False
+        unit = "agent-vault.service"  # marketplace-isolation: allow legacy-compatibility
+    try:
+        result = subprocess.run(
+            ["systemctl", "--user", "is-enabled", unit], capture_output=True, text=True, timeout=5,
+        )
+        if result.returncode != 0:
+            return False
+        subprocess.run(["systemctl", "--user", "start", unit], capture_output=True, timeout=10)
+        return wait_for_ready(ping, ready)
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return False
+
+
 def start_serialized(
     tcp_port: int, *,
     ping: Callable[[], dict[str, Any] | None],
@@ -211,7 +234,18 @@ def start_serialized(
                     return False
             # spawn_daemon already detaches; --foreground avoids POSIX self-daemonize,
             # --persistent disables the 10m inactivity timeout for managed starts.
-            process = spawn_service(["--tcp-port", str(tcp_port), "--foreground", "--persistent"])
+            args = ["--tcp-port", str(tcp_port), "--foreground", "--persistent"]
+            if request_interactive_owner():
+                if wait_for_ready(ping, ready):
+                    return True
+                from .serving_context import ServingContextError
+
+                raise ServingContextError(
+                    "interactive_task_not_ready",
+                    "The interactive AgentVault task was requested but no verified Vault became ready; "
+                    "check its logon principal and startup diagnostics",
+                )
+            process = spawn_service(args)
             identity = _process_identity(process)
             if identity is not None:
                 _write_pending_start(root, identity[0], identity[1], launched)
@@ -229,12 +263,25 @@ def start_serialized(
         return ready(ping())
 
 
+def request_interactive_owner() -> bool:
+    """Preflight a detached start, requesting the configured task on Windows if needed."""
+    from .serving_context import ServingContextError, use_interactive_task, verify
+
+    try:
+        verify()
+    except ServingContextError as error:
+        if use_interactive_task(error):
+            return True
+        raise
+    return False
+
+
 def service_root() -> Path:
     """Create the lexical runtime selection without hiding redirected custody."""
     root = Path(os.path.abspath(config.home_dir()))
     if root.resolve() != root:
         raise OSError("vault runtime root is redirected")
-    root.mkdir(parents=True, exist_ok=True)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
     return root
 
 

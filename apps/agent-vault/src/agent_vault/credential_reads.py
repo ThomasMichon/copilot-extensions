@@ -116,10 +116,7 @@ def read_credential(args: Any) -> CredentialRead:
                 running = cli.send_command(
                     {"action": "ping"}, timeout=5.0, strict_endpoint=True, require_endpoint=True,
                 )
-                ready = (
-                    isinstance(running, dict) and running.get("ok") is True
-                    and running.get("accepting_work", True) is True
-                )
+                ready = cli._ready_for_work(running)
             else:
                 ready = cli.ensure_service()
     except (AttributeError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError):

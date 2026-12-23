@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 
 from agent_procutil import no_window_kwargs
 
@@ -27,7 +27,7 @@ from .cli_status import (
 )
 from .config import IS_WINDOWS as IS_WINDOWS
 from .config import SOCKET_PATH, ResolvedVault
-from .command_transport import startup_ping
+from .command_transport import CommandRoute, has_read_sender, startup_ping
 from .credential_reads import cmd_get as cmd_get, legacy_cache_entry
 from .mutation_client import _ensure_unlocked_service as _ensure_unlocked_service, ordinary_mutation
 from .password_lifetime import register as register_password_policy
@@ -39,9 +39,6 @@ from .terminal_input import (
 from .transport_binding import MutationBinding
 from .vault_registry_cli import cmd_vault_add as cmd_vault_add, register as register_vault_registry
 from .winpipe import pipe_send
-
-if TYPE_CHECKING:
-    from .command_transport import CommandRoute
 
 _read_cache_manifest = read_cache_manifest
 
@@ -293,43 +290,31 @@ def send_command(
 
 def _startup_ping() -> dict[str, Any] | None:
     """Do not accept an unrelated legacy TCP listener as this installation."""
-    return startup_ping(send_command, rendezvous.EndpointUnavailable)
+    if not (IS_WSL or IS_WINDOWS) or has_read_sender():
+        return startup_ping(send_command, rendezvous.EndpointUnavailable)
+    route = CommandRoute()
+    response = startup_ping(partial(send_command, _route=route), rendezvous.EndpointUnavailable)
+    return route.qualify_health(response) if response is not None else None
 
 
 def _start_service_systemd() -> bool:
-    """Start the vault service via systemd user unit if available."""
-    unit = os.environ.get(config.SYSTEMD_UNIT_ENV)
-    if not unit:
-        # On the application footprint, never fall back to the legacy
-        # agent-vault.service unit — that would start the legacy daemon.
-        own_root = config.home_dir()
-        if own_root.name == "agent-vault" and own_root.parent.name == "apps":
-            return False
-        unit = "agent-vault.service"  # marketplace-isolation: allow legacy-compatibility
-    try:
-        result = subprocess.run(
-            ["systemctl", "--user", "is-enabled", unit],
-            capture_output=True, text=True, timeout=5,
-        )
-        if result.returncode != 0:
-            return False
-        subprocess.run(
-            ["systemctl", "--user", "start", unit],
-            capture_output=True, timeout=10,
-        )
-        for _ in range(20):
-            time.sleep(0.25)
-            resp = _startup_ping()
-            if _ready_for_work(resp):
-                return True
+    return launch.start_systemd(_startup_ping, _ready_for_work)
+
+
+def _unverified_windows_owner(response: dict[str, Any]) -> bool:
+    if not IS_WINDOWS and response.get("_host_owned_selection") is not True:
         return False
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return False
+    from .serving_context import unverified_provider
+    return unverified_provider(
+        response, is_windows=IS_WINDOWS, delegated_core=response.get("_delegated_core") is True,
+        host_owned_selection=response.get("_host_owned_selection") is True,
+    )
 
 
 def _ready_for_work(response: dict[str, Any] | None) -> bool:
-    return bool(
-        response and response.get("ok") and response.get("accepting_work", True) is True
+    return (isinstance(response, dict) and response.get("ok") is True
+        and response.get("accepting_work", True) is True
+        and not _unverified_windows_owner(response)
     )
 
 
@@ -352,13 +337,23 @@ def start_service(tcp_port: int | None = None) -> bool:
     if not _runtime_active():
         return False
     context = config.resolve_context()
+    if IS_WSL:
+        discovered = _discover_endpoint(context)
+        if discovered is not None and discovered.source == "windows":
+            return _ready_for_work(_startup_ping())
     bound_port = config.daemon_bind_port(context)
     if (
         tcp_port is None and not IS_WINDOWS and context.sources.get("port") == "default"
         and config.BIND_PORT_ENV not in os.environ and _start_service_systemd()
     ):
         return True
-    return launch.start_serialized(bound_port, ping=_startup_ping, ready=_ready_for_work)
+    from .serving_context import ServingContextError
+
+    try:
+        return launch.start_serialized(bound_port, ping=_startup_ping, ready=_ready_for_work)
+    except ServingContextError as error:
+        print(f"Vault launch refused ({error.code}): {error}", file=sys.stderr)
+        return False
 
 
 def ensure_service(tcp_port: int | None = None) -> bool:
@@ -658,11 +653,14 @@ def cmd_installer_readiness(args: Any) -> int:
         context = config.resolve_context(strict=True)
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         return emit(evaluate(None, None, [str(exc)]))
+    route = CommandRoute()
     try:
-        service = send_command({"action": "ping"}, strict_endpoint=True)
+        service = send_command(
+            {"action": "ping"}, strict_endpoint=True, _route=route if IS_WINDOWS or IS_WSL else None,
+        )
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         return emit(evaluate(context, None, service_errors=[str(exc)]))
-    return emit(evaluate(context, service))
+    return emit(evaluate(context, service, route=route))
 
 
 def cmd_start(args: Any) -> int:
@@ -674,6 +672,15 @@ def cmd_start(args: Any) -> int:
         status = _vault_status_label(resp["cli"])
         print(f"Already running - PID {resp['pid']}, status={status}")
         return 0
+    if resp and resp.get("ok") and _unverified_windows_owner(resp):
+        print(
+            "Error: the delegated Vault core has not verified its serving context."
+            if resp.get("_delegated_core") is True else
+            "Error: the existing Windows Vault has not verified its serving context; "
+            "use the managed interactive AgentVault cutover",
+            file=sys.stderr,
+        )
+        return 1
 
     if ensure_service():
         resp = _startup_ping()

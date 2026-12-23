@@ -49,13 +49,20 @@ class KeySession(ReadSession):
         self, request: dict[str, Any], timeout: float | None, *,
         strict_endpoint: bool, require_endpoint: bool,
     ) -> Reply:
+        from . import cli
+
         response = super().send(
             request, timeout, strict_endpoint=strict_endpoint, require_endpoint=require_endpoint,
         )
         if (
-            request.get("action") == "ping" and isinstance(response, dict)
+            request.get("action") == "ping" and response is not None
             and response.get("ok") is True and response.get("accepting_work", True) is True
         ):
+            if cli._unverified_windows_owner(response):
+                raise IdentityKeyError(
+                    "service_unavailable",
+                    "Selected Vault has not verified its serving context; no key operation attempted.",
+                )
             if self.route.sender is None:
                 raise IdentityKeyError(
                     "service_unavailable",

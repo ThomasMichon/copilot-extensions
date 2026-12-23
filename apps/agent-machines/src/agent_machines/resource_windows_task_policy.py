@@ -35,6 +35,7 @@ from .windows_task_policy import (
     default_policy_path,
     expected_principal_logon_type,
     find_mismatched_tasks,
+    is_vault_task,
     query_windows_task_logon_types,
     read_windows_task_policy,
     validate_logon_type,
@@ -157,11 +158,18 @@ class WindowsTaskPolicyResourceHandler(ResourceHandler):
                 details.append("scheduled-task audit unavailable")
             else:
                 mismatched = find_mismatched_tasks(observations, desired_logon)
-                if mismatched:
+                vault_drift = [obs.name for obs in mismatched if is_vault_task(obs.name)]
+                if vault_drift:
+                    details.append(
+                        "Vault task alignment pending (limited interactive principal required): "
+                        + ", ".join(vault_drift)
+                    )
+                general_drift = [obs for obs in mismatched if not is_vault_task(obs.name)]
+                if general_drift:
                     expected = expected_principal_logon_type(desired_logon)
                     summary = ", ".join(
                         f"{obs.name} ({obs.logon_type or 'unknown'} -> {expected})"
-                        for obs in mismatched
+                        for obs in general_drift
                     )
                     hint = (
                         "one-time elevated re-registration required for S4U transition"
@@ -169,7 +177,9 @@ class WindowsTaskPolicyResourceHandler(ResourceHandler):
                         else "re-registration required to align LogonType"
                     )
                     details.append(f"task alignment pending ({hint}): {summary}")
-                elif observations:
+                elif not mismatched and observations and any(is_vault_task(obs.name) for obs in observations):
+                    details.append(f"all {len(observations)} observed suite task(s) match their applicable principals")
+                elif not mismatched and observations:
                     details.append(
                         f"all {len(observations)} observed suite task(s) match "
                         f"{expected_principal_logon_type(desired_logon)}"
