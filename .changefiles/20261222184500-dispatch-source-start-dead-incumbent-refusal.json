@@ -1,5 +1,5 @@
 {
-  "comment": "Source startup now refuses a routing table that names a dead coordinator of another version with an explicit owner-led-recovery message, instead of probing the dead endpoint until the request times out.",
+  "comment": "Source startup recovers a confirmed dead or PID-reused coordinator route without contacting it, while retaining owner-led recovery for an unsettled previous cutover.",
   "changes": [
     {
       "plugin": "agent-dispatch",
