@@ -232,6 +232,78 @@ def test_refuse_retirement_when_install_lock_is_held(tmp_path: Path) -> None:
     assert not any(args[0] == "disable" for args in reg.calls)
 
 
+def test_refuse_dispatch_and_index_engine_producer_locks(tmp_path: Path) -> None:
+    dispatch = Registration(
+        tmp_path, "agent-dispatch", "agent-dispatch.service",
+        start=f"/usr/bin/env AGENT_DISPATCH_COMMAND_MODULE=agent_dispatch /bin/bash {(tmp_path / '.agent-dispatch').as_posix()}/bin/runtime-gate.sh serve",
+    )
+    assessment, = dispatch.inspect()
+    with units._hold_install_lock(dispatch.root, ".activate.lock") as state:
+        assert state == "ok"
+        blocked = dispatch.retire(assessment.fingerprint)
+    assert not blocked.retired and (blocked.disposition, blocked.reason) == ("refused-ambiguous", "active-install-lock")
+    assert not any(args[0] == "disable" for args in dispatch.calls)
+
+    # Also honor Dispatch's symlink-fallback .activate.lock.pid when owner PID is live (or non-symlink).
+    (dispatch.root / ".activate.lock.pid").write_text("4242", encoding="utf-8")
+    pid_blocked = dispatch.retire(assessment.fingerprint)
+    assert not pid_blocked.retired and (pid_blocked.disposition, pid_blocked.reason) == ("refused-ambiguous", "active-install-lock")
+    (dispatch.root / ".activate.lock.pid").unlink()
+
+    engine = Registration(tmp_path, "agent-index", "agent-index-engine.service", start="/bin/bash engine.sh")
+    engine_assessment, = engine.inspect()
+    with units._hold_install_lock(tmp_path / ".agent-index", ".install.lock") as state:
+        assert state == "ok"
+        engine_blocked = engine.retire(engine_assessment.fingerprint)
+    assert not engine_blocked.retired and (engine_blocked.disposition, engine_blocked.reason) == ("refused-ambiguous", "active-install-lock")
+    assert not any(args[0] == "disable" for args in engine.calls)
+
+
+def test_retire_inspects_only_target_unit_not_siblings(tmp_path: Path) -> None:
+    primary = Registration(
+        tmp_path, "agent-dispatch", "agent-dispatch.service",
+        start=f"/usr/bin/env AGENT_DISPATCH_COMMAND_MODULE=agent_dispatch /bin/bash {(tmp_path / '.agent-dispatch').as_posix()}/bin/runtime-gate.sh serve",
+    )
+    for sibling in ("agent-dispatch-supervisor.service", "agent-dispatch-supervisor-alpha.service"):
+        (primary.path.parent / sibling).write_text("[Service]\nWorkingDirectory=/tmp\nExecStart=/bin/true\n", encoding="utf-8")
+    shown: list[str] = []
+
+    def tracking_systemctl(args: Sequence[str]) -> tuple[int, str]:
+        if args[0] == "show":
+            shown.append(args[-1])
+        return primary.systemctl(args)
+
+    result = units.retire_excluded_runtime_unit(
+        "agent-dispatch", "agent-dispatch.service", home=tmp_path,
+        platform_name="linux", systemctl=tracking_systemctl, pid_alive=lambda _pid: False,
+    )
+    assert result.retired and shown == ["agent-dispatch.service", "agent-dispatch.service"]
+
+
+@pytest.mark.parametrize(("file", "content", "disposition", "reason"), [
+    ("running-version.json", '{"pid": 4242}', "preserved-serving", "live-runtime-process"),
+    ("owner.pid", "4242\n", "preserved-serving", "live-runtime-process"),
+    ("run/agent-vault-service.pid", "4242\n", "preserved-serving", "live-runtime-process"),
+    ("leases/retained.json", "", "preserved-serving", "active-runtime-leases"),
+    ("connection-owner.live.json", "{}", "preserved-serving", "active-connection-owner-state"),
+    ("sockets/socket-info", "", "preserved-serving", "active-transport-state"),
+    ("dev-claim.json", "{}", "preserved-active-root", "active-dev-claim"),
+    ("runtime-deployment.json", "{}", "refused-ambiguous", "managed-or-cell-ownership"),
+    ("running-version.json", "{}", "refused-ambiguous", "invalid-runtime-pid"),
+])
+def test_preserve_runtime_custody(tmp_path: Path, file: str, content: str, disposition: str, reason: str) -> None:
+    plugin = "agent-vault" if file == "run/agent-vault-service.pid" else _PLUGIN
+    unit = "agent-vault.service" if plugin == "agent-vault" else _UNIT
+    start = None
+    if plugin == "agent-vault":
+        root = (tmp_path / ".agent-vault").as_posix()
+        start = f"/bin/sh {root}/bin/vault-service.sh {root}/versions/1.2.3/bin/python {root} --foreground --persistent --handoff-stdin"
+    reg = Registration(tmp_path, plugin, unit, start=start)
+    marker = reg.put(file, content)
+    _assert_preserved(reg, disposition, reason)
+    assert marker.exists()
+
+
 @pytest.mark.parametrize("foreign_directory", [True, False])
 def test_preserve_same_name_user_unit(tmp_path: Path, foreign_directory: bool) -> None:
     reg = Registration(tmp_path)
@@ -263,23 +335,6 @@ def test_preserve_existing_executables(tmp_path: Path, target: str) -> None:
             reg.put(target, "1.2.3\n")
     reason = "unit-executable-present" if target == "direct" else "unit-runtime-slot-present"
     _assert_preserved(reg, "preserved-active-root", reason)
-
-
-@pytest.mark.parametrize(("file", "content", "disposition", "reason"), [
-    ("running-version.json", '{"pid": 4242}', "preserved-serving", "live-runtime-process"),
-    ("owner.pid", "4242\n", "preserved-serving", "live-runtime-process"),
-    ("leases/retained.json", "", "preserved-serving", "active-runtime-leases"),
-    ("connection-owner.live.json", "{}", "preserved-serving", "active-connection-owner-state"),
-    ("sockets/socket-info", "", "preserved-serving", "active-transport-state"),
-    ("dev-claim.json", "{}", "preserved-active-root", "active-dev-claim"),
-    ("runtime-deployment.json", "{}", "refused-ambiguous", "managed-or-cell-ownership"),
-    ("running-version.json", "{}", "refused-ambiguous", "invalid-runtime-pid"),
-])
-def test_preserve_runtime_custody(tmp_path: Path, file: str, content: str, disposition: str, reason: str) -> None:
-    reg = Registration(tmp_path)
-    marker = reg.put(file, content)
-    _assert_preserved(reg, disposition, reason)
-    assert marker.exists()
 
 
 @pytest.mark.parametrize(("key", "value", "reason"), [
@@ -370,20 +425,28 @@ def _patch_lifecycle(reg: Registration, monkeypatch: pytest.MonkeyPatch) -> Path
     def linux_inspect(
         name: str, *, home: Path, systemctl: Callable[[Sequence[str]], tuple[int, str]] | None = None,
         platform_name: str | None = None, pid_alive: Callable[[object], bool] | None = None,
+        unit: str | None = None,
     ) -> tuple[units.ExcludedUnitAssessment, ...]:
-        return inspect(name, home=home, platform_name=platform_name or "linux", systemctl=systemctl, pid_alive=pid_alive)
+        return inspect(
+            name, home=home, platform_name=platform_name or "linux",
+            systemctl=systemctl, pid_alive=pid_alive, unit=unit,
+        )
 
     monkeypatch.setattr(units, "inspect_excluded_runtime_units", linux_inspect)
     return payload
 
 
-@pytest.mark.parametrize("state", ["orphan", "user", "disabled"])
+@pytest.mark.parametrize("state", ["orphan", "user", "serving", "ambiguous", "disabled"])
 def test_reconcile_plan_and_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str) -> None:
     reg = Registration(tmp_path)
     _patch_lifecycle(reg, monkeypatch)
     if state == "user":
         reg.write_unit("/usr/bin/sleep infinity")
-    if state == "disabled":
+    elif state == "serving":
+        reg.properties.update(ActiveState="active", SubState="running", MainPID="4242")
+    elif state == "ambiguous":
+        reg.properties["DropInPaths"] = "/state/custom.conf"
+    elif state == "disabled":
         reg.properties.update(UnitFileState="disabled", ActiveState="inactive", SubState="dead")
     plan = reconcile.build_plan(tmp_path, machine="local", save=False)
     logs: list[str] = []
@@ -402,13 +465,21 @@ def test_reconcile_plan_and_apply(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         assert "[retired]" in "\n".join(logs)
     else:
         assert plan["action"] == "continue"
-        assert not reconcile.apply_plan(tmp_path, machine="local", log=logs.append)["executed"]
-        if state == "user":
+        summary = reconcile.apply_plan(tmp_path, machine="local", log=logs.append)
+        assert not summary["executed"]
+        if state in {"user", "serving"}:
+            expected = "preserved-user-owned" if state == "user" else "preserved-serving"
+            assert "diagnostics" not in plan and "diagnostics" not in summary
+            disposition, = plan["excluded_unit_dispositions"]
+            assert disposition["disposition"] == expected
+            assert summary["excluded_unit_dispositions"][0]["disposition"] == expected
+            assert expected in "\n".join(logs)
+        elif state == "ambiguous":
             diagnostic, = plan["diagnostics"]
-            assert diagnostic["reason"] == "preserved-user-owned"
-            assert "preserved-user-owned" in "\n".join(logs)
+            assert diagnostic["reason"] == "refused-ambiguous"
+            assert summary["diagnostics"][0]["reason"] == "refused-ambiguous"
         else:
-            assert "diagnostics" not in plan
+            assert "diagnostics" not in plan and "excluded_unit_dispositions" not in plan
         assert reg.path.exists()
 
 

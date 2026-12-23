@@ -368,8 +368,11 @@ def _runtime_custody(root: Path, pid_alive: Callable[[object], bool]) -> _Findin
         raise _Ambiguous("managed-or-cell-ownership", "The runtime has a separate installation owner.")
     if _existing_target(root / "dev-claim.json"):
         return "preserved-active-root", "active-dev-claim", "The runtime has a development claim."
-    for name in ("running-version.json", "bridge.pid", "vault.pid", "dispatch.pid", "owner.pid", "service.pid", "engine.pid"):
-        path = root / name
+    for name in (
+        "running-version.json", "bridge.pid", "vault.pid", "run/agent-vault-service.pid",
+        "dispatch.pid", "owner.pid", "service.pid", "engine.pid",
+    ):
+        path = root.joinpath(*name.split("/"))
         if not _existing_target(path):
             continue
         data, _ = _read_ordinary(path, "invalid-runtime-pid")
@@ -446,8 +449,53 @@ def _wrapper_effective_root(plugin: str, unit: str, root: Path, home: Path) -> P
     return candidate
 
 
+def _dynamic_unit_pattern(plugin: str) -> str | None:
+    return {
+        "agent-dispatch": r"agent-dispatch-supervisor-[A-Za-z0-9_.@-]+\.service",
+        "agent-vault": r"agent-vault-[A-Za-z0-9_.@-]+\.service",
+    }.get(plugin)
+
+
+def _known_unit_name(plugin: str, unit: str) -> bool:
+    if plugin not in _UNITS or not unit or "/" in unit or "\\" in unit or ".." in unit:
+        return False
+    if unit in _UNITS[plugin]:
+        return True
+    pattern = _dynamic_unit_pattern(plugin)
+    return pattern is not None and re.fullmatch(pattern, unit) is not None
+
+
+def _lock_targets(plugin: str, unit: str, home: Path) -> tuple[tuple[Path, str], ...]:
+    roots = _canonical_roots(plugin, unit, home)
+    targets: list[tuple[Path, str]] = [(root, ".install.lock") for root in roots]
+    if plugin == "agent-index" and unit == "agent-index-engine.service":
+        targets.extend((
+            (home / ".agent-index", ".install.lock"),
+            (home / ".copilot-extensions" / "apps" / "agent-index", ".install.lock"),
+        ))
+    elif plugin == "agent-dispatch":
+        targets.extend((root, ".activate.lock") for root in roots)
+    return tuple(dict.fromkeys(targets))
+
+
+def _dispatch_pid_lock_held(root: Path, pid_alive: Callable[[object], bool]) -> bool:
+    link = root / ".activate.lock.pid"
+    info = _lstat(link)
+    if info is None:
+        return False
+    if not stat.S_ISLNK(info.st_mode):
+        return True
+    try:
+        owner = os.readlink(link)
+    except OSError:
+        return True
+    if not re.fullmatch(r"[0-9]{1,10}", owner):
+        return True
+    return pid_alive(int(owner))
+
+
 @contextlib.contextmanager
-def _hold_install_lock(root: Path) -> Iterator[str]:
+def _hold_install_lock(root: Path, lock_name: str = ".install.lock") -> Iterator[str]:
     info = _lstat(root)
     if info is None:
         yield "ok"
@@ -455,7 +503,7 @@ def _hold_install_lock(root: Path) -> Iterator[str]:
     if _indirect(info) or not stat.S_ISDIR(info.st_mode):
         yield "indirect"
         return
-    lock_path = root / ".install.lock"
+    lock_path = root / lock_name
     lock_info = _lstat(lock_path)
     if lock_info is not None and (_indirect(lock_info) or not stat.S_ISREG(lock_info.st_mode)):
         yield "indirect"
@@ -585,24 +633,27 @@ def _inspect_unit(
 def inspect_excluded_runtime_units(
     plugin: str, *, home: Path, systemctl: _Systemctl | None = None,
     platform_name: str | None = None, pid_alive: Callable[[object], bool] | None = None,
+    unit: str | None = None,
 ) -> tuple[ExcludedUnitAssessment, ...]:
     platform_name = ("linux" if sys.platform.startswith("linux") else sys.platform) if platform_name is None else platform_name
     if platform_name != "linux" or plugin not in _UNITS:
         return ()
     directory = home / ".config" / "systemd" / "user"
-    names = _UNITS[plugin]
-    dynamic_pattern = {
-        "agent-dispatch": r"agent-dispatch-supervisor-[A-Za-z0-9_.@-]+\.service",
-        "agent-vault": r"agent-vault-[A-Za-z0-9_.@-]+\.service",
-    }.get(plugin)
-    if dynamic_pattern is not None:
-        try:
-            names += tuple(sorted(
-                path.name for path in directory.iterdir()
-                if re.fullmatch(dynamic_pattern, path.name) and path.name not in names
-            ))
-        except OSError:
-            pass
+    if unit is not None:
+        if not _known_unit_name(plugin, unit):
+            return ()
+        names: tuple[str, ...] = (unit,)
+    else:
+        names = _UNITS[plugin]
+        dynamic_pattern = _dynamic_unit_pattern(plugin)
+        if dynamic_pattern is not None:
+            try:
+                names += tuple(sorted(
+                    path.name for path in directory.iterdir()
+                    if re.fullmatch(dynamic_pattern, path.name) and path.name not in names
+                ))
+            except OSError:
+                pass
     paths = tuple(path for name in names if os.path.lexists(path := directory / name))
     if not paths:
         return ()
@@ -629,12 +680,11 @@ def retire_excluded_runtime_unit(
         from .reconcile import _pid_alive
 
         pid_alive = _pid_alive
-    if plugin not in _UNITS:
+    if not _known_unit_name(plugin, unit):
         return result("refused-ambiguous", "registration-not-found", "No enabled or restarting registration was verified.")
-    lock_roots = _canonical_roots(plugin, unit, home)
     with contextlib.ExitStack() as locks:
-        for candidate in lock_roots:
-            lock_state = locks.enter_context(_hold_install_lock(candidate))
+        for candidate, lock_name in _lock_targets(plugin, unit, home):
+            lock_state = locks.enter_context(_hold_install_lock(candidate, lock_name))
             if lock_state == "indirect":
                 return result(
                     "refused-ambiguous", "indirect-path",
@@ -645,9 +695,18 @@ def retire_excluded_runtime_unit(
                     "refused-ambiguous", "active-install-lock",
                     "Another installation or lifecycle operation holds this runtime lock.",
                 )
-        assessment = next((item for item in inspect_excluded_runtime_units(
-            plugin, home=home, systemctl=systemctl, platform_name=platform_name, pid_alive=pid_alive,
-        ) if item.unit == unit), None)
+        if plugin == "agent-dispatch" and any(
+            _dispatch_pid_lock_held(root, pid_alive) for root in _canonical_roots(plugin, unit, home)
+        ):
+            return result(
+                "refused-ambiguous", "active-install-lock",
+                "Another installation or lifecycle operation holds this runtime lock.",
+            )
+        inspected = inspect_excluded_runtime_units(
+            plugin, home=home, systemctl=systemctl, platform_name=platform_name,
+            pid_alive=pid_alive, unit=unit,
+        )
+        assessment = inspected[0] if inspected else None
         if assessment is None:
             return result("refused-ambiguous", "registration-not-found", "No enabled or restarting registration was verified.")
         if assessment.disposition != "retire-candidate":
@@ -735,9 +794,10 @@ def execute_excluded_runtime_retirements(
 
 def reconcile_excluded_units(
     name: str, scope: str, home: Path, unset_environment: Sequence[str],
-) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+) -> tuple[list[dict[str, object]], list[dict[str, object]], list[dict[str, object]]]:
     updates: list[dict[str, object]] = []
     diagnostics: list[dict[str, object]] = []
+    dispositions: list[dict[str, object]] = []
     for assessment in inspect_excluded_runtime_units(name, home=home):
         shared = {
             "service": name, "phase": "runtime-retirement", "detail_reason": assessment.reason,
@@ -752,9 +812,11 @@ def reconcile_excluded_units(
                          "--unit", assessment.unit, "--home", str(home)],
                 "unset_environment": list(unset_environment), "fingerprint": assessment.fingerprint,
             })
-        else:
+        elif assessment.disposition == "refused-ambiguous":
             diagnostics.append({**shared, "reason": assessment.disposition, "message": assessment.message})
-    return updates, diagnostics
+        else:
+            dispositions.append({**shared, "disposition": assessment.disposition, "message": assessment.message})
+    return updates, diagnostics, dispositions
 
 
 def apply_excluded_unit_retirement(

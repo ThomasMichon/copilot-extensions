@@ -1765,6 +1765,7 @@ def build_plan(
     gate_present = gate_manifest_present(repo_dir)
     updates: list[dict[str, Any]] = []
     diagnostics: list[dict[str, Any]] = []
+    dispositions: list[dict[str, Any]] = []
 
     for name in names:
         entry: dict[str, Any] = plugins_cache.setdefault(name, {})
@@ -1916,9 +1917,10 @@ def build_plan(
                         "unset_environment": list(_RUNTIME_ENV_UNSET),
                     })
         elif scope == "machine-gated":
-            retirement, preserved = reconcile_excluded_units(name, scope, _home(), _RUNTIME_ENV_UNSET)
+            retirement, blocked, preserved = reconcile_excluded_units(name, scope, _home(), _RUNTIME_ENV_UNSET)
             updates.extend(retirement)
-            diagnostics.extend(preserved)
+            diagnostics.extend(blocked)
+            dispositions.extend(preserved)
 
     if save:
         save_cache(cache)
@@ -1930,6 +1932,8 @@ def build_plan(
         result = {"action": "continue", "machine": machine}
     if diagnostics:
         result["diagnostics"] = diagnostics
+    if dispositions:
+        result["excluded_unit_dispositions"] = dispositions
     return result
 
 
@@ -1983,6 +1987,7 @@ def apply_plan(
     executed: list[dict[str, Any]] = []
     final_action = "continue"
     diagnostics: list[dict[str, Any]] = []
+    dispositions: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     completed_action = False
 
@@ -1993,6 +1998,9 @@ def apply_plan(
             include_payload_refresh=include_payload_refresh,
         )
         diagnostics = plan.get("diagnostics", [])
+        dispositions = plan.get("excluded_unit_dispositions", [])
+        for item in dispositions:
+            _log(f"provision: {item.get('service', '?')} [{item.get('disposition', '?')}] {item.get('message', '')}".rstrip())
         for diagnostic in diagnostics:
             _log(
                 "provision: "
@@ -2054,29 +2062,16 @@ def apply_plan(
                 )
             except Exception as exc:  # never raise from a background provision
                 _log(f"provision: step FAILED for {service}: {exc}")
-                executed.append({
-                    "service": service,
-                    "argv": argv,
-                    "ok": False,
-                    "error": str(exc),
-                })
+                executed.append({"service": service, "argv": argv, "ok": False, "error": str(exc)})
                 continue
             ok = rc == 0
             completed_action = completed_action or ok
             if ok and upd.get("phase") == "payload":
                 acquired.add(service)
-                skipped = [
-                    item for item in skipped
-                    if (item["service"], item["phase"]) != (service, upd.get("phase"))
-                ]
+                skipped = [i for i in skipped if (i["service"], i["phase"]) != (service, upd.get("phase"))]
             if not ok:
                 _log(f"provision: step for {service} exited {rc}")
-            executed.append({
-                "service": service,
-                "argv": argv,
-                "ok": ok,
-                "returncode": rc,
-            })
+            executed.append({"service": service, "argv": argv, "ok": ok, "returncode": rc})
 
     if diagnostics and completed_action:
         diagnostics = build_plan(
@@ -2085,6 +2080,8 @@ def apply_plan(
     summary = {"action": final_action, "passes": passes, "executed": executed}
     if diagnostics:
         summary["diagnostics"] = diagnostics
+    if dispositions:
+        summary["excluded_unit_dispositions"] = dispositions
     if skipped:
         summary["skipped"] = skipped
     return summary
