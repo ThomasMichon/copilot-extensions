@@ -98,17 +98,24 @@ def test_custom_legacy_manager_root_cannot_advertise_a_slot_launcher(
 
 
 @pytest.mark.parametrize("resident", [False, True])
+@pytest.mark.parametrize("operand", ["absolute", "relative-cwd", "relative-root"])
 def test_manager_command_rejects_a_fixed_operand_in_a_version_slot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resident: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resident: bool, operand: str,
 ) -> None:
     root = tmp_path / "manager"
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(providers, "_registered_manager_root", lambda: root)
     card = _card(root)
     prefix = card["resident_picker"]["command"] if resident else card["command"]
     prefix.extend(("--fixed-option", str(tmp_path / "ordinary-settings")))
     source_path = str(tmp_path / "manager.json")
     providers._parse_control_plane_provider_manifest(card, source_path=source_path)
-    prefix[-1] = str(root / "versions" / "1.0.0" / "manager-script")
+    slot_path = root / "versions" / "1.0.0" / "manager-script"
+    if operand == "relative-root":
+        slot_path = Path("redirect") / ".." / slot_path.relative_to(root)
+    elif operand == "relative-cwd":
+        slot_path = slot_path.relative_to(tmp_path)
+    prefix[-1] = str(slot_path)
     with pytest.raises(ValueError, match="version slot"):
         providers._parse_control_plane_provider_manifest(card, source_path=source_path)
 

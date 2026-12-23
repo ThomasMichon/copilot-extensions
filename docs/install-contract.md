@@ -87,6 +87,9 @@ the card after activation and warns if it cannot refresh it. The card
 is not leased, proved, or restored with the frontdoor transaction.
 Doctor reports a missing, stale, or foreign-owned card as a separate
 diagnostic without marking the installed core unavailable.
+Uninstall still requires a matching registration before withdrawing shared
+frontdoors: matching versionless launcher bytes alone do not identify which
+installation owns those commands.
 Worktrees derives the Manager installation root from its own selected
 layout (or an explicit root override) for slot lookup, resident Picker
 attachment, and mux status and discovery. Registration that pins a slot

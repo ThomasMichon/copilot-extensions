@@ -139,6 +139,8 @@ def _write_adoption_evidence(
     if adoption.advisory_cards:
         document["advisory_cards"] = adoption.advisory_cards
         document["effective_registrations"] = list(adoption.registrations)
+        if adoption.advisory_cards == "legacy-alias":
+            document["manager_command"] = list(adoption.command)
     evidence.write_text(json.dumps(document), encoding="utf-8")
 
 
@@ -284,6 +286,19 @@ def _source(root: Path, slot: Path | None) -> tuple[str, str, list[tuple[Path, s
     return repo, ref, evidence
 
 
+def _generated_legacy_card_matches(
+    canonical: providers._ControlPlaneProviderManifest, alias: providers._ControlPlaneProviderManifest,
+) -> bool:
+    root = Path(alias.provider_root)
+    return (
+        not canonical.layout_bound and not alias.layout_bound and root.is_absolute()
+        and len(alias.command) == 1 and canonical.command == alias.command
+        and Path(canonical.provider_root) == root
+        and canonical.resident_picker_command == (*alias.command, "--resident-picker")
+        and Path(canonical.resident_picker_session_root) == root
+    )
+
+
 def _registration(
     directory: Path, *, root: Path | None = None, advisory_cards: str = "",
 ) -> tuple[providers._ControlPlaneProviderManifest | None, tuple[Path, ...]]:
@@ -325,7 +340,9 @@ def _registration(
         if not isinstance(declared, str) or not declared.strip():
             declared = None
         layout_bound = (
-            path == card and (declared is None or declared == "worktree-manager" and bool(advisory_cards))
+            path == card and (
+                declared is None or declared == "worktree-manager" and advisory_cards in ("canonical", "application")
+            )
             or app_layout and declared == "worktree-manager"
         )
         if not layout_bound:
@@ -338,10 +355,17 @@ def _registration(
                     raise RecoveryRefused(f"Invalid control-plane registration: {path}") from error
                 layout_bound = True
             else:
-                if manifest.provider in manifests:
-                    raise RecoveryRefused(f"Duplicate control-plane registration: {manifest.provider}")
-                if manifest.provider == "worktree-manager" and cell_uses_layout:
-                    manifest = replace(manifest, provider_root=str(root))
+                incumbent = manifests.get(manifest.provider)
+                if incumbent is not None:
+                    prior_is_canonical = Path(incumbent.source_path) == card
+                    canonical, alias = (incumbent, manifest) if prior_is_canonical else (manifest, incumbent)
+                    if (
+                        manifest.provider != "worktree-manager" or prior_is_canonical == (path == card)
+                        or not _generated_legacy_card_matches(canonical, alias)
+                    ):
+                        raise RecoveryRefused(f"Duplicate control-plane registration: {manifest.provider}")
+                    advisory.add(card)
+                    manifest = alias
                 manifests[manifest.provider] = manifest
                 continue
         if layout_bound:
@@ -352,8 +376,16 @@ def _registration(
                 raise RecoveryRefused("Duplicate control-plane registration: worktree-manager")
             manifests["worktree-manager"] = layout_manager(card)
             advisory.add(path)
-    if (app_layout or advisory_cards) and not manifests and _read(root / "current-version"):
-        manifests["worktree-manager"] = layout_manager(card)
+    if not manifests and _read(root / "current-version"):
+        fallback = layout_manager(card)
+        launcher = Path(fallback.command[0])
+        if (
+            app_layout or advisory_cards in ("canonical", "application")
+            or owns_launcher(launcher.name, _read(launcher))
+        ):
+            manifests["worktree-manager"] = fallback
+    if cell_uses_layout and (manager := manifests.get("worktree-manager")) is not None:
+        manifests["worktree-manager"] = replace(manager, provider_root=str(root))
     effective = tuple(path for path in entries if path not in advisory)
     selected = os.environ.get(manager_launch_cli._CONTROL_PLANE_PROVIDER_ENV, "").strip()
     if selected:
@@ -395,6 +427,8 @@ def adopted_manager(*, advisory_cards: str = "") -> Adoption | None:
     stub_body = snapshots[stub]
     if stub_body is None and (not selected.layout_bound or slot is None):
         raise RecoveryRefused(f"Manager ownership path is missing: {stub}")
+    if providers._cell_manager_uses_layout() and not owns_launcher(primary, stub_body):
+        raise RecoveryRefused("Manager command is not a known launcher for the cell's legacy installation")
     if selected.layout_bound and stub_body is not None and not owns_launcher(primary, stub_body):
         if slot is None or slot / "application.json" not in dict(package_evidence):
             raise RecoveryRefused("Manager command has no attributable application or known launcher")
@@ -414,8 +448,11 @@ def adopted_manager(*, advisory_cards: str = "") -> Adoption | None:
             for path, data in snapshots.items()
         ), *package_evidence), directory,
         tuple(path.name for path in entries), selected.minimum_version,
-        advisory_cards=(advisory_cards or ("application" if providers._application_layout_selected() else "canonical"))
-        if selected.layout_bound else "",
+        advisory_cards=(
+            advisory_cards or ("application" if providers._application_layout_selected() else "canonical")
+        ) if selected.layout_bound else (
+            "legacy-alias" if Path(selected.source_path) != directory / "worktree-manager.json" else ""
+        ),
     )
     adoption.verify()
     return adoption
@@ -563,6 +600,10 @@ def _healthy(adoption: Adoption, env: dict[str, str]) -> bool:
 def _verified_repaired_manager(adoption: Adoption, env: dict[str, str]) -> Adoption | None:
     repaired = adopted_manager(advisory_cards=adoption.advisory_cards)
     if repaired is None or repaired.root != adoption.root or repaired.command != adoption.command:
+        return None
+    if adoption.advisory_cards == "legacy-alias" and (
+        repaired.advisory_cards != adoption.advisory_cards or repaired.registrations != adoption.registrations
+    ):
         return None
     repaired = replace(repaired, minimum_version=max(repaired.minimum_version, adoption.minimum_version))
     if not _healthy(repaired, env):

@@ -12,28 +12,46 @@ from types import SimpleNamespace
 from .runtime_identity import running_slot
 
 
-def _effective_registrations(registry: Path, advisory: str) -> list[str]:
+def _effective_registrations(
+    registry: Path, advisory: str, *, root: Path, manager_command: object,
+) -> list[str]:
     result = []
     canonical_manager_card = registry / "worktree-manager.json"
     for path in sorted(registry.glob("*.json")):
         canonical = path == canonical_manager_card
         if canonical or advisory == "application":
+            ignore_unknown_card = canonical and advisory != "legacy-alias"
             try:
                 if (
                     not stat.S_ISREG(path.lstat().st_mode)
                     or path.is_symlink() or path.resolve() != path.absolute()
                 ):
-                    if canonical:
+                    if ignore_unknown_card:
                         continue
                 else:
                     document = json.loads(path.read_bytes())
                     provider = document.get("provider") if isinstance(document, dict) else None
-                    if provider == "worktree-manager" or (
-                        canonical and (not isinstance(provider, str) or not provider.strip())
+                    if advisory == "legacy-alias":
+                        resident = document.get("resident_picker") if isinstance(document, dict) else None
+                        session = resident.get("session") if isinstance(resident, dict) else None
+                        if (
+                            provider == "worktree-manager" and isinstance(document, dict)
+                            and type(document.get("schema_version")) is int and document["schema_version"] == 1
+                            and isinstance(manager_command, list) and len(manager_command) == 1
+                            and document.get("command") == manager_command
+                            and isinstance(document.get("provider_root"), str) and Path(document["provider_root"]) == root
+                            and isinstance(resident, dict) and type(resident.get("version")) is int
+                            and resident["version"] == 1 and resident.get("command") == [*manager_command, "--resident-picker"]
+                            and isinstance(session, dict) and type(session.get("version")) is int and session["version"] == 1
+                            and isinstance(session.get("root"), str) and Path(session["root"]) == root
+                        ):
+                            continue
+                    elif provider == "worktree-manager" or (
+                        ignore_unknown_card and (not isinstance(provider, str) or not provider.strip())
                     ):
                         continue
             except (OSError, RuntimeError, ValueError):
-                if canonical:
+                if ignore_unknown_card:
                     continue
         result.append(path.name)
     return result
@@ -53,9 +71,11 @@ def verify_adoption(path: Path, root: Path) -> None:
         raise RuntimeError("Manager provider registry became indirect")
     advisory = evidence.get("advisory_cards")
     if evidence["version"] == 2:
-        if advisory not in ("canonical", "application"):
+        if advisory not in ("canonical", "application", "legacy-alias"):
             raise RuntimeError("Manager recovery has invalid advisory registration evidence")
-        observed_registrations = _effective_registrations(registry, advisory)
+        observed_registrations = _effective_registrations(
+            registry, advisory, root=root, manager_command=evidence.get("manager_command"),
+        )
         expected_registrations = evidence["effective_registrations"]
     else:
         observed_registrations = sorted(item.name for item in registry.glob("*.json"))

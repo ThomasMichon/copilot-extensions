@@ -141,7 +141,7 @@ def _manager_layout_root() -> Path:
     return _manager_application_root() or peer_root(_MANAGER, respect_env=False)
 
 
-def _version_slot_path(value: str, selected_root: Path) -> bool:
+def _version_slot_path(value: str, selected_root: Path, *, cwd: Path | None = None) -> bool:
     from .app_footprint import strip_extended_prefix
 
     path = strip_extended_prefix(Path(value))
@@ -152,7 +152,7 @@ def _version_slot_path(value: str, selected_root: Path) -> bool:
             return True
         if len(path.parts) == 1 and not any(separator in value for separator in ("/", "\\")):
             return False
-        path = path.absolute()
+        path = strip_extended_prefix(cwd) / path if cwd is not None else path.absolute()
     versions = strip_extended_prefix(selected_root) / "versions"
     normalized = Path(os.path.normpath(path))
     if normalized.is_relative_to(Path(os.path.normpath(versions))):
@@ -384,11 +384,12 @@ def _parse_control_plane_provider_manifest(
         declared_root = Path(provider_root)
         if declared_root.is_absolute():
             roots.append(declared_root)
-        operands = tuple(
-            part for part in (*command[1:], *resident_command[1:]) if Path(part).is_absolute()
-        )
+        operands = tuple(part for part in (*command[1:], *resident_command[1:]) if (
+            Path(part).is_absolute() or not part.startswith("-") and ("/" in part or "\\" in part)
+        ))
         if any(
             _version_slot_path(path, root)
+            or not Path(path).is_absolute() and _version_slot_path(path, root, cwd=root)
             for root in roots
             for path in (command[0], *resident_command[:1], *operands, provider_root, session_root)
         ):

@@ -111,6 +111,30 @@ def test_activation_refuses_another_interpreter(
         recovery.main(["--root", str(adoption.root), "--evidence", str(adoption.path)])
 
 
+def test_legacy_alias_publication_ignores_only_its_matching_generated_card(adoption: SimpleNamespace) -> None:
+    alias = adoption.registry / "registered-manager.json"
+    alias.write_bytes(b'{"provider":"worktree-manager"}')
+    record = json.loads(adoption.path.read_text(encoding="utf-8"))
+    command = [str(adoption.root / "manager")]
+    record["evidence"].append([str(alias), hashlib.sha256(alias.read_bytes()).hexdigest()])
+    record.update(version=2, advisory_cards="legacy-alias", manager_command=command,
+                  effective_registrations=[alias.name])
+    adoption.path.write_text(json.dumps(record), encoding="utf-8")
+    canonical = adoption.registry / "worktree-manager.json"
+    generated = {
+        "provider": "worktree-manager", "schema_version": 1, "provider_root": str(adoption.root),
+        "command": command, "resident_picker": {
+            "version": 1, "command": [*command, "--resident-picker"],
+            "session": {"version": 1, "root": str(adoption.root)},
+        },
+    }
+    canonical.write_text(json.dumps(generated), encoding="utf-8")
+    recovery.verify_adoption(adoption.path, adoption.root)
+    canonical.write_text(json.dumps({**generated, "provider": "alternate"}), encoding="utf-8")
+    with pytest.raises(RuntimeError, match="registrations changed"):
+        recovery.verify_adoption(adoption.path, adoption.root)
+
+
 @pytest.mark.parametrize("nested", [False, True])
 def test_activation_reuses_ready_slot_and_runs_transactional_cutover(
     adoption: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], nested: bool,

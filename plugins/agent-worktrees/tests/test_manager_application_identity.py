@@ -250,6 +250,15 @@ def test_cell_submission_and_recovery_share_the_legacy_root_on_an_application_pr
     assert selected.adoption.command == (str(adopted.stub),)
     selected.verify()
 
+    original_stub = adopted.stub.read_bytes()
+    renderer = Path(__file__).resolve().parents[3] / "libs/installer-engine/runtime_application_binstubs.py"
+    render = runpy.run_path(str(renderer))["global_binstubs"]
+    app_stub = render("worktree-manager", "WORKTREE_MANAGER_ROOT", ".worktree-manager", root=profile_root)
+    adopted.stub.write_bytes(app_stub[adopted.stub.name].encode("utf-8"))
+    with pytest.raises(recovery.RecoveryRefused, match="known launcher for the cell"):
+        recovery.controller_selection()
+    adopted.stub.write_bytes(original_stub)
+
     (adopted.providers / "alternate.json").write_text(
         json.dumps({**card, "provider": "alternate", "command": ["other"]}), encoding="utf-8-sig",
     )
@@ -257,6 +266,55 @@ def test_cell_submission_and_recovery_share_the_legacy_root_on_an_application_pr
         recovery.controller_selection()
     with pytest.raises(ValueError, match="Multiple control-plane providers"):
         update_driver_cli._request_context(controller=True, cwd=adopted.root)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+def test_cardless_legacy_adoption_requires_an_owned_launcher(
+    adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, explicit: bool,
+) -> None:
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(adopted.root))
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(control_plane_providers, "_application_layout_selected", lambda: False)
+    adopted.manifest.unlink()
+    if explicit:
+        monkeypatch.setenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", "worktree-manager")
+    selected = recovery.controller_selection()
+    assert selected.adoption is not None
+    assert selected.adoption.root == adopted.root
+    assert selected.adoption.command == (str(adopted.stub),)
+    selected.verify()
+    adopted.stub.write_bytes(b"foreign launcher")
+    if explicit:
+        with pytest.raises(recovery.RecoveryRefused, match="not registered"):
+            recovery.adopted_manager()
+    else:
+        assert recovery.adopted_manager() is None
+
+
+def test_regenerated_card_does_not_replace_the_legacy_alias_binding(
+    adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(control_plane_providers, "_application_layout_selected", lambda: False)
+    original = _record(adopted.manifest)
+    alias = adopted.manifest.with_name("registered-manager.json")
+    adopted.manifest.rename(alias)
+    selected = recovery.controller_selection()
+    assert selected.adoption is not None
+    assert selected.adoption.advisory_cards == "legacy-alias"
+    generated = {
+        **original, "resident_picker": {
+            "version": 1, "command": [str(adopted.stub), "--resident-picker"],
+            "session": {"version": 1, "root": str(adopted.root)},
+        },
+    }
+    _write(adopted.manifest, generated)
+    selected.verify()
+    assert alias in dict(selected.adoption.evidence)
+    assert adopted.manifest not in dict(selected.adoption.evidence)
+    _write(adopted.manifest, {**generated, "provider_root": str(adopted.root.parent / "other")})
+    with pytest.raises(recovery.RecoveryRefused, match="Duplicate control-plane registration"):
+        selected.verify()
 
 
 def test_unhealthy_application_is_not_repaired_with_a_raw_legacy_payload(
