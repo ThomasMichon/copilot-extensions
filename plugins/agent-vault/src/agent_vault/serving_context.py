@@ -171,6 +171,10 @@ def verified_windows_owner(response: Mapping[str, object]) -> bool:
     return _verified_owner(response, ("windows-interactive",))
 
 
+def verified_local_owner(response: Mapping[str, object], *, is_windows: bool) -> bool:
+    return _verified_owner(response, ("windows-interactive",) if is_windows else ("unix-user",))
+
+
 def unverified_provider(
     response: Mapping[str, object], *, is_windows: bool,
     host_owned_selection: bool = False, delegated_core: bool = False,

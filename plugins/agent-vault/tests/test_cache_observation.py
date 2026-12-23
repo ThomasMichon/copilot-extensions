@@ -7,6 +7,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import tempfile
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -233,9 +234,12 @@ def test_unreadable_artifact_retains_independent_metadata_but_not_qualification(
 
 
 @pytest.mark.parametrize("caller_database", [True, False])
-def test_parser_and_private_tcp_preserve_one_selection_and_skip_expiry(
+@pytest.mark.parametrize("native", [
+    False, pytest.param(True, marks=pytest.mark.skipif(os.name == "nt", reason="Unix socket")),
+])
+def test_parser_and_private_transport_preserve_one_selection_and_skip_expiry(
     observation_service: ServiceFixture, selected: Any, monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str], caller_database: bool,
+    capsys: pytest.CaptureFixture[str], caller_database: bool, native: bool,
 ) -> None:
     vault, persistent, kpdb, clock = observation_service
     repository, _caller, _registry = selected
@@ -246,10 +250,21 @@ def test_parser_and_private_tcp_preserve_one_selection_and_skip_expiry(
     forbid_effects(monkeypatch, vault, persistent)
     discoveries: list[bool] = []
 
-    async def exercise() -> None:
+    async def exercise(socket_path: str | None = None) -> None:
         connections = VaultConnections(vault, service.handle_client)
-        listener = await asyncio.start_server(connections.callback("tcp"), "127.0.0.1", 0)
-        host, port = listener.sockets[0].getsockname()[:2]
+        if socket_path is not None:
+            listener = await asyncio.start_unix_server(connections.callback("unix"), socket_path)
+            endpoint = Endpoint("unix", socket_path, source="fixture")
+            port = 0
+            monkeypatch.setattr(cli, "_send_tcp", lambda *_a, **_kw: pytest.fail("alternate route"))
+            monkeypatch.setattr(vault, "_serving_context", {
+                "state": "verified", "context": "unix-user", "primary_at_start": "readable",
+            })
+        else:
+            listener = await asyncio.start_server(connections.callback("tcp"), "127.0.0.1", 0)
+            host, port = listener.sockets[0].getsockname()[:2]
+            endpoint = Endpoint("tcp", f"{host}:{port}", source="fixture")
+            monkeypatch.setattr(cli, "_send_socket", lambda *_a, **_kw: pytest.fail("alternate route"))
         # Receiver recovery identity always comes from its own selected context.
         original_context = config.ResolvedVault(None, kpdb, "Allowed", port, {"port": "fixture"})
         monkeypatch.setattr(config, "resolve_context", lambda **_kw: original_context)
@@ -261,22 +276,32 @@ def test_parser_and_private_tcp_preserve_one_selection_and_skip_expiry(
             monkeypatch.setattr(cli, "send_command", without_database)
         def discover(*_args: Any, **_kw: Any) -> Endpoint:
             discoveries.append(True)
-            return Endpoint("tcp", f"{host}:{port}", source="fixture")
+            return endpoint
         monkeypatch.setattr(cli, "_discover_endpoint", discover)
-        monkeypatch.setattr(cli, "_send_socket", lambda *_a, **_kw: pytest.fail("alternate route"))
         try:
             code = await asyncio.to_thread(cli.main, [
                 "--configuration-root", str(repository), "cache-inspect", "--json",
+                *(["--require-primary-coverage"] if native else []),
             ])
             assert code == 0
             result = json.loads(capsys.readouterr().out)
-            assert result["contract"] == CONTRACT and result["snapshot"]["targets"][0]["state"] == "valid"
+            if native:
+                assert result == {
+                    "state": "confirmed", "receiver": vault._cache_observation_receiver, "covered": 1, "total": 1,
+                }
+            else:
+                assert result["contract"] == CONTRACT and result["snapshot"]["targets"][0]["state"] == "valid"
             assert discoveries == [True]
             assert files(persistent._root_dir) == before
         finally:
             await connections.close([listener], [], lambda: None)
             assert not connections.clients and not connections.workers and not connections.work
-    asyncio.run(exercise())
+    if native:
+        # The supervised pytest base can already exceed AF_UNIX's path limit.
+        with tempfile.TemporaryDirectory(prefix="vault-test-", dir="/tmp") as directory:
+            asyncio.run(exercise(str(Path(directory) / "v.sock")))
+    else:
+        asyncio.run(exercise())
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows protection")
