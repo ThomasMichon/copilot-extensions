@@ -1687,6 +1687,12 @@ export PYTHONUTF8=1
 _name="agent-machines"
 _root="$HOME/.$_name"
 _resolver="$_root/bin/resolve-runtime.sh"
+if [ -n "${AGENT_MACHINES_NO_SELFPROVISION:-}" ] && {
+    [ ! -f "$_resolver" ] || ! grep -Fq '# Trace contract: normal/read-only/ready-v1' "$_resolver"
+}; then
+    printf '[agent-machines] ready-only runtime resolver is unavailable.\n' >&2
+    exit 126
+fi
 _resolve() {
     AGENT_RT_PY=""
     if [ -f "$_resolver" ]; then
@@ -1706,6 +1712,10 @@ _resolve() {
 }
 _resolve
 [ -n "$AGENT_RT_PY" ] && exec "$AGENT_RT_PY" -m agent_machines "$@"
+if [ -n "${AGENT_MACHINES_NO_SELFPROVISION:-}" ]; then
+    printf '[agent-machines] runtime not provisioned (AGENT_MACHINES_NO_SELFPROVISION set).\n' >&2
+    exit 1
+fi
 _install="$(cat "$_root/payload-dir" 2>/dev/null)/scripts/init.sh"
 [ -f "$_install" ] || _install="$(ls "$HOME"/.copilot/installed-plugins/*/"$_name"/scripts/init.sh 2>/dev/null | head -n1)"
 if [ ! -f "$_install" ]; then

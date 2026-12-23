@@ -207,3 +207,22 @@ def test_explicit_reassignment_cannot_clear_a_different_local_hold(
     monkeypatch.setattr(legacy_inventory, "require_legacy_retired", forbidden)
     assert manager.main(arguments(root) + ["--after-disable", "--apply"]) == 1
     assert policy.load_policy(root) == held
+
+
+def test_legacy_publisher_front_is_usable_only_with_its_no_provision_guard(account: Path) -> None:
+    init = (
+        Path(__file__).resolve().parents[2] / "plugins/agent-machines/scripts/init.sh"
+    ).read_text(encoding="utf-8")
+    _, literal = init.split('cat > "$STUB_TMP" << \'STUBEOF\'\n', 1)
+    front, _ = literal.split("\nSTUBEOF\n", 1)
+    launcher = account / ".local" / "bin" / "agent-machines"
+    launcher.parent.mkdir(parents=True)
+    launcher.write_bytes(front.encode("utf-8"))
+    launcher.chmod(0o700)
+    assert scheduled.scheduled_inventory_command(account, ["unused"]) == [str(launcher)]
+    without_guard = front.replace(
+        'if [ -n "${AGENT_MACHINES_NO_SELFPROVISION:-}" ]; then', 'if [ -z "" ]; then',
+    )
+    launcher.write_bytes(without_guard.encode("utf-8"))
+    with pytest.raises(policy.PolicyError, match="no recognized ready-only front"):
+        scheduled.scheduled_inventory_command(account, ["unused"])

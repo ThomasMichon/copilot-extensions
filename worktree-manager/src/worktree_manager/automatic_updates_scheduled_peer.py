@@ -42,6 +42,37 @@ _READY_FRONT = re.compile(
     rb'    exit 1\n'
     rb'fi\n'
 )
+_LEGACY_READY_FRONT = re.compile(
+    rb'#!/usr/bin/env bash\n'
+    rb'(?:# [^\r\n]*\n)+'
+    rb'export PYTHONUTF8=1\n'
+    rb'_name="agent-machines"\n'
+    rb'_root="\$HOME/\.\$_name"\n'
+    rb'_resolver="\$_root/bin/resolve-runtime\.sh"\n'
+    rb'if \[ -n "\$\{AGENT_MACHINES_NO_SELFPROVISION:-\}" \] && \{\n'
+    rb'    \[ ! -f "\$_resolver" \] \|\| ! grep -Fq '
+    rb'\'# Trace contract: normal/read-only/ready-v1\' "\$_resolver"\n'
+    rb'\}; then\n'
+    rb'    printf \'\[agent-machines\] ready-only runtime resolver is unavailable\.\\n\' >&2\n'
+    rb'    exit 126\n'
+    rb'fi\n'
+    rb'_resolve\(\) \{\n'
+    rb'    AGENT_RT_PY=""\n'
+    rb'    if \[ -f "\$_resolver" \]; then\n'
+    rb'        AGENT_RT_ROOT="\$_root"\n'
+    rb'        \. "\$_resolver"\n'
+    rb'(?:        # [^\r\n]*\n)*'
+    rb'        unset AGENT_RT_ROOT\n'
+    rb'    fi\n'
+    rb'\}\n'
+    rb'_resolve\n'
+    rb'\[ -n "\$AGENT_RT_PY" \] && exec "\$AGENT_RT_PY" -m agent_machines "\$@"\n'
+    rb'if \[ -n "\$\{AGENT_MACHINES_NO_SELFPROVISION:-\}" \]; then\n'
+    rb'    printf \'\[agent-machines\] runtime not provisioned '
+    rb'\(AGENT_MACHINES_NO_SELFPROVISION set\)\.\\n\' >&2\n'
+    rb'    exit 1\n'
+    rb'fi\n'
+)
 
 
 def scheduled_inventory_command(home: Path, selected: list[str]) -> list[str]:
@@ -55,7 +86,7 @@ def scheduled_inventory_command(home: Path, selected: list[str]) -> list[str]:
             data = stream.read(_LAUNCHER_SIZE + 1)
         if len(data) > _LAUNCHER_SIZE:
             raise ValueError("launcher exceeds the read bound")
-        if _READY_FRONT.match(data):
+        if _READY_FRONT.match(data) or _LEGACY_READY_FRONT.match(data):
             return [str(launcher)]
         if _is_selected_application_front(home, Path(selected[0]), data):
             return [str(launcher)]
