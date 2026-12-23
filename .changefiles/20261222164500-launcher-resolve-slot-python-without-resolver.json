@@ -1,0 +1,9 @@
+{
+  "comment": "Resolve the runtime python from the current-version marker when an application-layout runtime ships no co-deployed resolve-runtime.ps1, so the Windows launcher no longer aborts with 'Venv not found'.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
