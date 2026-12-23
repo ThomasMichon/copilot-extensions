@@ -32,9 +32,16 @@ def creation_request(
         raise RuntimeCustodyError("Original allocation requires a new local project workspace")
     if not isinstance(key, str) or not key.strip() or len(key) > 1024:
         raise AcquisitionRefused("creation_key_invalid", "creation key must be non-empty and at most 1024 characters")
+    raw_no_pair = options.get("no_pair", False)
+    if type(raw_no_pair) is not bool:
+        raise RuntimeCustodyError("Original allocation requires a boolean no_pair flag")
+    normalized_options = {
+        name: value for name, value in options.items()
+        if not (name == "no_pair" and value is False)
+    }
     digest = hashlib.sha256(json.dumps([target.project, key]).encode()).hexdigest()
     request = CreationRequest.capture("workspace", digest, {
-        "target": json.loads(target.to_json()), "options": options, "prompt": prompt,
+        "target": json.loads(target.to_json()), "options": normalized_options, "prompt": prompt,
     })
     owner_ref = json.loads(request.facts_json)["options"].get("caller_owner_ref")
     if owner_ref is not None and (type(owner_ref) is not str or not owner_ref.strip()):
@@ -134,6 +141,8 @@ class CreationFrontend:
                 self.require_current()
 
             worktree = await allocate_workspace(
-                original_target, key, owner_ref, before_spawn=before_spawn,
+                original_target, key, owner_ref,
+                no_pair=bool(retained["options"].get("no_pair", False)),
+                before_spawn=before_spawn,
             )
             return journal.report_allocation(original, worktree)
