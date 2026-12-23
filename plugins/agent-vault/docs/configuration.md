@@ -331,9 +331,11 @@ lifeline, so either expiry or dispatcher loss triggers group cleanup. Normal
 completion reaps workers without signaling them; cancellation gives them time
 to exit before the live group leader kills any remaining members. A separate
 guardian outside the command group reaps its leader even on escalation.
-On Linux, this watchdog shares one pre-stage deadline across activation and
-the Python and ACL checks that admit the marketplace staging directory. A
-separate watchdog bounds the staged child.
+On Linux, this watchdog shares one pre-stage deadline across activation,
+payload identity validation, and the Python and ACL checks that admit the
+marketplace staging directory. An inactive configuration skips before
+requiring the payload manifest or installer engine. A separate watchdog
+bounds the staged child.
 A non-positive deadline disables the timer, not cancellation. The watchdog
 does not use the calling shell's `TMOUT` as an installer deadline. On macOS,
 the standard non-inheriting `everyone deny delete` ACL is allowed on ancestors.

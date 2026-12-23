@@ -476,9 +476,15 @@ def test_staged_marketplace_uninstall_bounds_pre_stage_python_probe(
     assert state.read_text(encoding="utf-8") == "keep"
 
 
-@pytest.mark.parametrize(("probe", "expected"), [("exit 2", 0), ("exit 3", 3), ("sleep 4; exit 3", 124)])
+@pytest.mark.parametrize(
+    ("probe", "blocked_manifest", "expected"),
+    [
+        ("exit 2", False, 0), ("exit 3", False, 3), ("sleep 4; exit 3", False, 124),
+        ("exit 0", False, 1), ("exit 0", True, 124),
+    ],
+)
 def test_linux_marketplace_activation_is_bounded_before_staging(
-    stamp_home: Path, packaged_installer: Path, probe: str, expected: int,
+    stamp_home: Path, packaged_installer: Path, probe: str, blocked_manifest: bool, expected: int,
 ) -> None:
     if not sys.platform.startswith("linux"):
         pytest.skip("Linux pre-stage admission")
@@ -494,6 +500,10 @@ def test_linux_marketplace_activation_is_bounded_before_staging(
         encoding="utf-8",
     )
     packaged_installer.with_name("installer-engine.sh").unlink()
+    manifest = packaged_installer.parent.parent / "plugin.json"
+    manifest.unlink()
+    if blocked_manifest:
+        os.mkfifo(manifest, mode=0o600)
 
     result = _invoke(
         stamp_home, packaged=packaged_installer, action="stamp",
@@ -505,6 +515,8 @@ def test_linux_marketplace_activation_is_bounded_before_staging(
     assert not (stamp_home / ".agent-vault").exists()
     if expected == 0:
         assert "[SKIP] activation result" in result.stdout
+    elif expected == 1:
+        assert "Vault staging requires the agent-vault plugin identity" in result.stderr
 
 
 def _assert_exited(pid: int, *, reaped: bool = False) -> None:

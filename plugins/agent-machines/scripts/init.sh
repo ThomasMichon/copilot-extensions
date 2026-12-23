@@ -557,7 +557,11 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
     __ss_payload="$(cd "$__ss_self_dir/.." && pwd)"
     case "$(printf '%s' "$__ss_payload" | tr '\\' '/')" in
         */.copilot/installed-plugins/*)
-            __ss_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$__ss_payload/plugin.json" 2>/dev/null | head -1)"
+            if declare -F _install_self_stage_plugin_name _install_self_stage_directory >/dev/null; then
+                __ss_name="$(_install_self_stage_plugin_name)"
+            else
+                __ss_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$__ss_payload/plugin.json" 2>/dev/null | head -1)"
+            fi
             if [[ -n "$__ss_name" ]]; then
                 case "${OSTYPE:-}:$PWD" in
                     msys*:*/.copilot/installed-plugins/*|cygwin*:*/.copilot/installed-plugins/*)

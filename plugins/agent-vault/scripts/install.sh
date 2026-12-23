@@ -199,33 +199,40 @@ _prepare_vault_directory_macos() (
     fi
 )
 
-_vault_create_self_stage_directory() {
-    local stage="$1" parent="${1%/*}"
-    [[ "$parent" == "$HOME/.agent-vault/.install-stage" ]] || return 1
-    _prepare_vault_directory "$HOME/.agent-vault" || return 1
-    _prepare_vault_directory "$parent" || return 1
-    mkdir -m 700 -- "$stage"
+_install_self_stage_plugin_name() {
+    printf '%s\n' agent-vault
 }
 
-_vault_prepare_linux_stage() {
+_vault_admit_self_stage_directory() {
+    local stage="$1" parent="${1%/*}" payload_name
+    [[ "$parent" == "$HOME/.agent-vault/.install-stage" ]] || return 1
     if [[ -n "$vault_activation_origin" ]]; then
         (cd "$vault_activation_origin" && _vault_check_activation "$activation_project") || return "$?"
+    fi
+    if ! payload_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$PLUGIN_DIR/plugin.json" | head -1)" ||
+       [[ "$payload_name" != agent-vault ]]; then
+        _fail 'Vault staging requires the agent-vault plugin identity'
+        return 1
+    fi
+    if [[ -n "$vault_activation_origin" ]]; then
         _vault_load_installer_engine || return 1
     fi
-    _vault_create_self_stage_directory "$1" || return 1
+    _prepare_vault_directory "$HOME/.agent-vault" || return 1
+    _prepare_vault_directory "$parent" || return 1
+    mkdir -m 700 -- "$stage" || return 1
 }
 
 _install_self_stage_directory() {
     if [[ "${OSTYPE:-}" == linux* ]]; then
         local status=0
-        _vault_marketplace_command _vault_prepare_linux_stage "$1" || status=$?
+        _vault_marketplace_command _vault_admit_self_stage_directory "$1" || status=$?
         case "$status" in
             2) exit 0 ;;
             3|124) exit "$status" ;;
         esac
         return "$status"
     fi
-    _vault_create_self_stage_directory "$1"
+    _vault_admit_self_stage_directory "$1"
 }
 
 _vault_report_stage_free_command() {
@@ -494,10 +501,6 @@ _vault_marketplace_command() {
 stage_free_marketplace=0
 if [[ -n "${COPILOT_PLUGIN_INSTALL_SMOKE:-}" ]] ||
    [[ "$ACTION" != status && "$ACTION" != stop && "$ACTION:$DRY_RUN" != uninstall:1 ]]; then
-    if [[ "$PLUGIN_DIR" == */.copilot/installed-plugins/* ]]; then
-        stage_payload_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$PLUGIN_DIR/plugin.json" | head -1)"
-        [[ "$stage_payload_name" == agent-vault ]] || { _fail 'Vault staging requires the agent-vault plugin identity'; exit 1; }
-    fi
 
 # === install-contract:v4 self-stage -- keep byte-identical across plugins ===
 # dotfiles #935: a plugin installer reads its own payload (src/, libs/,
@@ -526,7 +529,11 @@ if [[ -z "${COPILOT_PLUGIN_INSTALL_STAGED:-}" ||
     __ss_payload="$(cd "$__ss_self_dir/.." && pwd)"
     case "$(printf '%s' "$__ss_payload" | tr '\\' '/')" in
         */.copilot/installed-plugins/*)
-            __ss_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$__ss_payload/plugin.json" 2>/dev/null | head -1)"
+            if declare -F _install_self_stage_plugin_name _install_self_stage_directory >/dev/null; then
+                __ss_name="$(_install_self_stage_plugin_name)"
+            else
+                __ss_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$__ss_payload/plugin.json" 2>/dev/null | head -1)"
+            fi
             if [[ -n "$__ss_name" ]]; then
                 case "${OSTYPE:-}:$PWD" in
                     msys*:*/.copilot/installed-plugins/*|cygwin*:*/.copilot/installed-plugins/*)

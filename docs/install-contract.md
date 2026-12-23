@@ -2767,10 +2767,14 @@ Fix — the **`install-contract:v4 self-stage`** prologue (byte-identical, at ea
 installer entry): when running from the marketplace payload, copy the **whole**
 payload into a **unique per-invocation** dir `~/.<name>/.install-stage/<ts>-<pid>/`
 and **re-exec from there**. The singleton payload is then touched only for the fast
-copy, never the whole (possibly-wedged) install. Vault's Unix admission hook
-validates the staging ancestry and creates its invocation directory exclusively
-with mode `0700`; an existing invocation path aborts staging without copying
-or changing it. Other Unix installers retain their existing staging setup.
+copy, never the whole (possibly-wedged) install. A Unix wrapper with a custom
+stage admission hook can supply the fixed staging name using
+`_install_self_stage_plugin_name`. Its `_install_self_stage_directory` hook
+then verifies the payload manifest before any staging write. Vault uses this
+to check Linux activation before touching the manifest, then validates the
+staging ancestry and creates its invocation directory exclusively with mode
+`0700`. An existing invocation path aborts staging without copying or changing
+it. Other Unix installers still derive their staging name from the manifest.
 Vault's pre-stage and stage-free watchdogs use anonymous pipes, with no temp
 directory or FIFO files to create or remove. A relative alarm bounds the
 dispatcher's lifeline without consulting the wall clock. Closing the lifeline
