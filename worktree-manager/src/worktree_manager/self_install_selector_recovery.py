@@ -1,0 +1,108 @@
+"""Determine a Manager launcher's disposition from retained selector receipts."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+import hashlib
+from pathlib import Path
+import re
+from types import ModuleType
+from typing import Any, Literal
+import uuid
+
+SELECTORS = ("current-version", "last-known-good")
+Disposition = Literal["commit", "rollback", "resume"]
+
+
+def selector_disposition(
+    path: Path, root: Path | None, record: dict[str, Any], publication: ModuleType, *,
+    unpublished: bool, resume_cutover: Callable[[Path, str, dict[str, Any], ModuleType], bool],
+) -> Disposition:
+    selectors, generation = record.get("selectors"), record.get("generation")
+    if (
+        root is None or record.get("root") != str(root) or not isinstance(generation, str)
+        or not isinstance(selectors, dict) or set(selectors) != set(SELECTORS)
+        or "replacement" not in record
+    ):
+        raise ValueError(f"Manager frontdoor replacement has no attributable selector outcome: {path}")
+    replacement = publication.PhysicalState.parse(record["replacement"])
+    if publication.state_path(path) != (None if unpublished else replacement):
+        raise ValueError(f"Manager frontdoor replacement changed before recovery: {path}")
+    before = {name: publication.PhysicalState.parse(value) if value is not None else None
+              for name, value in selectors.items()}
+    current = {name: publication.state_path(root / name) for name in SELECTORS}
+    if current == before:
+        return "resume" if resume_cutover(root, generation, record, publication) else "rollback"
+    digest = hashlib.sha256((generation + "\n").encode()).hexdigest()
+    committed = all(state is not None and state != before[name] and state.digest == digest
+                    for name, state in current.items())
+    context = record.get("context")
+    if isinstance(context, str) and re.fullmatch(r"manager-selection-[a-zA-Z0-9_-]+", context):
+        workspace = root / ".installer-inputs" / context
+        try:
+            workspace.lstat()
+        except FileNotFoundError:
+            pass
+        else:
+            return _recover_selector_receipts(
+                root, workspace, before, current, digest, publication,
+                lambda: resume_cutover(root, generation, record, publication),
+            )
+    if "context" not in record and committed:
+        return "commit"
+    raise ValueError(f"Manager selector outcome is ambiguous; frontdoor rollback preserved: {path}")
+
+
+def _recover_selector_receipts(
+    root: Path, workspace: Path, before: dict[str, Any], current: dict[str, Any], digest: str,
+    publication: ModuleType, resume_cutover: Callable[[], bool],
+) -> Disposition:
+    bound, entries = publication.read_context(workspace / "context.json")
+    paths = {name: root / name for name in SELECTORS}
+    if bound != root or set(entries) != set(paths.values()):
+        raise ValueError("Manager selector recovery context changed")
+    for name, target in paths.items():
+        backup, state = entries[target]
+        original = before[name]
+        if (state is None) != (original is None) or (
+            original is not None and (backup != workspace / f"before.{SELECTORS.index(name)}"
+                                      or state.digest != original.digest or state.size != original.size)
+        ):
+            raise ValueError("Manager selector preimage differs from its rollback context")
+    receipts = sorted(path for path in workspace.glob("*.jsonl") if re.fullmatch(
+        r"(?:forward\.\d+|recovery\.\d+|frontdoor-recovery\.[0-9a-f]{32})\.jsonl", path.name,
+    ))
+    if not receipts or len(receipts) > 64:
+        raise ValueError("Manager selector outcome is ambiguous; retained receipt scope is unavailable")
+    forward: dict[Path, list[Any]] = {}
+    proofs = publication._proofs(
+        receipts, root, entries, [[str(path), digest] for path in paths.values()],
+        recovery_only=True, selector_proofs=forward,
+    )
+    for path in receipts:
+        if not path.name.startswith("forward."):
+            continue
+        records = publication._read_json(path, lines=True, recovery_only=True)
+        if records[-1].get("kind") == "finish" and records[-1].get("outcome") == "success":
+            written = publication.read_receipt(path, root, set(entries))
+            if all(current[name] is not None and current[name].digest == digest
+                   and current[name] in written.get(target, ()) for name, target in paths.items()):
+                return "commit"
+    baseline = {}
+    for name, target in paths.items():
+        old, live = before[name], current[name]
+        if live == old or (
+            live is not None and old is not None and live.digest == old.digest
+            and live in proofs.get(target, ()) and live not in forward.get(target, ())
+        ):
+            baseline[target] = live
+        elif live in forward.get(target, ()):
+            baseline[target] = old
+        else:
+            raise ValueError(f"Manager selector outcome is ambiguous; unattributed selector preserved: {target}")
+    if resume_cutover():
+        return "resume"
+    output = workspace / f"frontdoor-recovery.{uuid.uuid4().hex}.jsonl"
+    if publication._recover_uncontested_locked(root, entries, proofs, output, baseline, selector_proofs=forward):
+        raise ValueError("Manager selector outcome changed during recovery")
+    return "rollback"

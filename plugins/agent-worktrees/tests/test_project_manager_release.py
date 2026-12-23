@@ -10,7 +10,7 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkstemp
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -290,6 +290,9 @@ def _staging_publication() -> ModuleType:
     setattr(module, "state_path", lambda path, **_: path.read_bytes() if path.is_file() else None)
     setattr(module, "CopyPublication", SimpleNamespace(_bytes=lambda _path, snapshot: snapshot))
     setattr(module, "_publish_receipt", lambda source, target: source.rename(target))
+    setattr(module, "_temporary_file", lambda parent, prefix: mkstemp(dir=parent, prefix=prefix))
+    setattr(module, "_pairs", dict)
+    setattr(module, "replace_selector", lambda source, target: source.replace(target))
     return module
 
 
@@ -309,7 +312,7 @@ def test_restart_only_archives_positive_stage_settlement(tmp_path: Path, phase: 
     ) as prior:
         identity = process_start_time(prior.pid)
         assert prior.stdin is not None and identity
-        manager_release_custody.StageWorkspace(workspace, prior.pid, identity).mark(phase)
+        manager_release_custody.StageWorkspace(workspace, prior.pid, identity, publication).mark(phase)
         with pytest.raises(RuntimeError, match="staging is fenced"):
             with manager_release_custody.release_staging_workspace(tmp_path, nullcontext(), publication):
                 pytest.fail("the prior worker is still alive")
@@ -328,44 +331,64 @@ def test_restart_only_archives_positive_stage_settlement(tmp_path: Path, phase: 
         assert evidence.is_file()
 
 
-def test_exited_publisher_requires_installer_reconciliation_before_archiving(tmp_path: Path) -> None:
+@pytest.mark.parametrize("registered", [False, True])
+def test_interrupted_worker_archives_only_never_started_or_reconciled_attempts(tmp_path: Path, registered: bool) -> None:
     from agent_procutil import no_window_kwargs
     from zdd.diagnostics import process_start_time
 
-    workspace = tmp_path / "manager-project-release-stage"
-    workspace.mkdir()
+    inputs = tmp_path / ".installer-inputs"
+    workspace = inputs / "manager-project-release-stage"
+    workspace.mkdir(parents=True)
     evidence = workspace / "adoption.json"
     evidence.write_bytes(b"fixture publication evidence")
     publication = _staging_publication()
     with subprocess.Popen(
         [sys.executable, "-I", "-B", "-c", "import sys; sys.stdin.buffer.read(1)"],
         stdin=subprocess.PIPE, **no_window_kwargs(),
-    ) as worker:
+    ) as worker, subprocess.Popen(
+        [sys.executable, "-I", "-B", "-c", "import sys; sys.stdin.buffer.read(1)"],
+        stdin=subprocess.PIPE, **no_window_kwargs(),
+    ) as publisher:
         identity = process_start_time(worker.pid)
         assert worker.stdin is not None and identity
-        stage = manager_release_custody.StageWorkspace(workspace, worker.pid, identity)
-        stage.begin_publication("2.0.0", "b" * 64)
+        stage = manager_release_custody.StageWorkspace(workspace, worker.pid, identity, publication)
+        attempt = stage.begin_publication("2.0.0", "b" * 64)
         retry = Mock()
+        authorized = Mock()
         with pytest.raises(RuntimeError, match="staging is fenced"):
-            manager_release_custody.reconcile_previous_publication(tmp_path, publication, retry)
+            manager_release_custody.reconcile_previous_publication(inputs, publication, retry, authorized)
+        if registered:
+            (workspace / "publisher.json").write_text(json.dumps({
+                "schema": "worktree-manager.project-release-publisher", "root": str(tmp_path),
+                "generation": attempt.generation, "completion": attempt.completion, "attempt": attempt.token,
+                "pid": publisher.pid, "birth": process_start_time(publisher.pid),
+            }), encoding="utf-8")
         worker.stdin.write(b"x")
         worker.stdin.flush()
         assert worker.wait(timeout=10) == 0
-    with pytest.raises(RuntimeError, match="staging is fenced"):
-        manager_release_custody.reconcile_previous_publication(tmp_path, publication, retry)
+        if registered:
+            with pytest.raises(RuntimeError, match="staging is fenced"):
+                manager_release_custody.reconcile_previous_publication(inputs, publication, retry, authorized)
+        assert publisher.stdin is not None
+        publisher.stdin.write(b"x")
+        publisher.stdin.flush()
+        assert publisher.wait(timeout=10) == 0
     retry.assert_not_called()
-    stage.mark("publisher-exited")
     with pytest.raises(RuntimeError, match="staging is fenced"):
-        with manager_release_custody.release_staging_workspace(tmp_path, nullcontext(), publication):
+        with manager_release_custody.release_staging_workspace(inputs, nullcontext(), publication):
             pytest.fail("staging alone cannot release an unresolved publication")
-    retry.side_effect = manager_recovery.RecoveryPublicationUnconfirmed("no attributable journal")
-    with pytest.raises(manager_recovery.RecoveryPublicationUnconfirmed):
-        manager_release_custody.reconcile_previous_publication(tmp_path, publication, retry)
-    assert evidence.is_file()
-    retry.side_effect = None
-    manager_release_custody.reconcile_previous_publication(tmp_path, publication, retry)
-    retry.assert_called_with(manager_release_custody.PublicationAttempt("2.0.0", "b" * 64))
-    archive = list(tmp_path.glob("manager-project-release-stage-retired-*"))
+    if registered:
+        retry.side_effect = manager_recovery.RecoveryPublicationUnconfirmed("no attributable journal")
+        with pytest.raises(manager_recovery.RecoveryPublicationUnconfirmed):
+            manager_release_custody.reconcile_previous_publication(inputs, publication, retry, authorized)
+        assert evidence.is_file()
+        retry.side_effect = None
+    manager_release_custody.reconcile_previous_publication(inputs, publication, retry, authorized)
+    if registered:
+        retry.assert_called_with(attempt)
+    else:
+        retry.assert_not_called()
+    archive = list(inputs.glob("manager-project-release-stage-retired-*"))
     assert not workspace.exists() and len(archive) == 1
     assert (archive[0] / evidence.name).read_bytes() == b"fixture publication evidence"
 
@@ -420,14 +443,15 @@ def test_staging_is_cancellable_before_the_retained_publication_stage(
     monkeypatch.setattr(runtime, "retention_lease", lease, raising=False)
     monkeypatch.setattr(runtime, "is_complete", lambda *_: True, raising=False)
     monkeypatch.setattr(runtime, "slot_python", lambda *_: python, raising=False)
-    workspace = manager_release_custody.StageWorkspace(tmp_path, 42, "fixture")
+    workspace = manager_release_custody.StageWorkspace(tmp_path, 42, "fixture", _staging_publication())
 
     def apply(argv: list[str], **options: object) -> subprocess.CompletedProcess[str]:
         assert events == ["stage", "retained"] and evidence.is_file()
         assert options["timeout"] == 1800
+        assert workspace.attempt is not None
         assert argv == [
             str(_native(python)), "-I", "-S", "-B", "-X", "utf8", str(_native(launcher)),
-            str(_native(entry)), "--publish", str(root), str(evidence), slot.name, "--reused",
+            str(_native(entry)), "--publish", str(root), str(evidence), slot.name, workspace.attempt.token, "--reused",
         ]
         events.append("publish")
         status = 7 if outcome == "unconfirmed" else 0
@@ -437,15 +461,13 @@ def test_staging_is_cancellable_before_the_retained_publication_stage(
             stdout = json.dumps({
                 "schema": f"worktree-manager.project-release-{'rolled-back' if status == 79 else 'no-effect'}",
                 "root": str(tmp_path / "foreign" if outcome == "foreign-refusal" else root),
-                "generation": slot.name,
+                "generation": slot.name, "attempt": workspace.attempt.token,
             })
         completed = subprocess.CompletedProcess(argv, status, stdout, "")
-        no_effect, settled, exited = options["no_effect"], options["on_settled"], options["on_unconfirmed_exit"]
-        assert callable(no_effect) and callable(settled) and callable(exited)
+        no_effect, settled = options["no_effect"], options["on_settled"]
+        assert callable(no_effect) and callable(settled)
         if not status or no_effect(completed):
             settled()
-        else:
-            exited()
         return completed
 
     monkeypatch.setattr(owned_process, "run_caller_owned", stage)
@@ -464,7 +486,7 @@ def test_staging_is_cancellable_before_the_retained_publication_stage(
     elif outcome in ("unconfirmed", "foreign-refusal"):
         with pytest.raises(manager_recovery.RecoveryPublicationUnconfirmed):
             run()
-        assert workspace.phase == "publisher-exited"
+        assert workspace.phase == "publishing"
         assert events == ["stage", "retained", "publish", "released"]
     elif outcome in ("refused", "rolled-back"):
         reason = "rolled back" if outcome == "rolled-back" else "refused before activation"

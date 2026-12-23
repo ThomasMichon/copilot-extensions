@@ -1670,6 +1670,10 @@ Without that registration, only exact published launcher bytes, including the
 current generated CMD, PowerShell and POSIX launchers, are recognized. Edited or
 unrelated commands remain protected rather than adopted by filename. Package,
 ordinary-path and selected-provider checks remain.
+Without a project controller, the native Worktrees update entries route to the
+profile's selected layout or an explicit Manager root, not the card's root.
+Legacy publications distinguish roots in their launcher bytes even if a stale
+advisory card cannot be refreshed.
 Repair-child launches explicitly forward standard input, output and error to
 the existing caller handles while retaining hidden native children and their
 completion custody. Redirected diagnostics must reach the durable request log,

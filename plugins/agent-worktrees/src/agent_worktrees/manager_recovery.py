@@ -84,12 +84,13 @@ def _project_release_scripts() -> Path:
     return scripts
 
 
-def _publisher_invocation(root: Path, attempt: PublicationAttempt, entry: Path, runtime: ModuleType) -> list[str]:
+def _publisher_invocation(
+    root: Path, version: str, completion: str, entry: Path, runtime: ModuleType,
+) -> list[str]:
     from .runtime_candidate import _native
 
-    version = attempt.generation
     slot = _slot(root, version.encode())
-    if slot is None or not runtime.is_complete(root, version) or _digest(slot / ".install-complete.json") != attempt.completion:
+    if slot is None or not runtime.is_complete(root, version) or _digest(slot / ".install-complete.json") != completion:
         raise RecoveryRefused("Prepared Manager release changed before publication")
     python = runtime.slot_python(root, version)
     if python is None:
@@ -106,17 +107,19 @@ def _reconcile_prior_release(root: Path, project: str, inputs: Path, env: dict[s
     entry = _project_release_scripts() / "project_manager_update.py"
     _ordinary(inputs, directory=True)
 
-    def reconcile(attempt: PublicationAttempt) -> None:
+    def authorize() -> None:
         if not explicit_publication_retry(root, project, env):
             raise RecoveryRefused("Manager staging requires an explicit update to reconcile retained publication")
+
+    def reconcile(attempt: PublicationAttempt) -> None:
         with runtime.retention_lease(root, attempt.generation):
-            command = [*_publisher_invocation(root, attempt, entry, runtime),
-                       "--reconcile", str(root), attempt.generation, project]
+            command = [*_publisher_invocation(root, attempt.generation, attempt.completion, entry, runtime),
+                       "--reconcile", str(root), attempt.generation, project, attempt.token]
             result = _await_durable_publication(command, cwd=root, env=env, timeout=1800)
-        if not publication_receipt(result, root, attempt.generation, "reconciled", exit_code=0):
+        if not publication_receipt(result, root, attempt.generation, "reconciled", exit_code=0, token=attempt.token):
             raise RecoveryPublicationUnconfirmed("Manager publication recovery was not confirmed; staging remains fenced")
 
-    reconcile_previous_publication(inputs, publication, reconcile)
+    reconcile_previous_publication(inputs, publication, reconcile, authorize)
 
 
 def prepare_project_manager_release(command: tuple[str, ...], project: str) -> None:
@@ -227,27 +230,23 @@ def _stage_and_publish_release(
         raise RecoveryRefused("Manager release preparation returned a foreign slot")
     _ordinary(slot, directory=True)
     with runtime.retention_lease(root, slot.name):
-        attempt = PublicationAttempt(slot.name, receipt["completion"])
-        invocation = _publisher_invocation(root, attempt, entry, runtime)
+        if stage is None:
+            raise RecoveryRefused("Prepared Manager release has no durable staging owner")
+        # Verify the candidate before marking a workspace potentially effectful.
+        invocation = _publisher_invocation(root, slot.name, receipt["completion"], entry, runtime)
         adoption.verify()
-        command = [*invocation, "--publish", str(root), str(evidence), slot.name]
+        attempt = stage.begin_publication(slot.name, receipt["completion"])
+        command = [*invocation, "--publish", str(root), str(evidence), slot.name, attempt.token]
         if receipt["reused"]:
             command.append("--reused")
-        if stage is not None:
-            stage.begin_publication(attempt.generation, attempt.completion)
-
         def no_effect(result: subprocess.CompletedProcess[str]) -> bool:
             clean = _CLEAN_PUBLICATION_FAILURES.get(result.returncode)
-            return clean is not None and publication_receipt(result, root, slot.name, clean, exit_code=result.returncode)
-
-        def publish_settled() -> None:
-            if stage is not None:
-                stage.mark("settled")
+            return clean is not None and publication_receipt(
+                result, root, slot.name, clean, exit_code=result.returncode, token=attempt.token,
+            )
 
         published = _await_durable_publication(
-            command, cwd=cwd, env=environment, timeout=1800,
-            on_settled=publish_settled, no_effect=no_effect,
-            on_unconfirmed_exit=(lambda: stage.mark("publisher-exited")) if stage is not None else None,
+            command, cwd=cwd, env=environment, timeout=1800, on_settled=lambda: stage.mark("settled"), no_effect=no_effect,
         )
         if published.returncode:
             detail = update_events.bounded((published.stdout or "") + (published.stderr or ""), 1600, tail=True)
@@ -827,7 +826,7 @@ def _healthy(adoption: Adoption, env: dict[str, str]) -> bool:
     slot = _slot(adoption.root, _read(adoption.root / "current-version"))
     if slot is None:
         return False
-    if adoption.selected_application(slot) and stub_digest in _OWNED_STUBS.get(stub.name, ()):
+    if adoption.selected_application(slot) and owns_launcher(stub.name, _read(stub)):
         return False
     python = slot / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     bootstrap = slot / ".runtime-bootstrap" / "runtime_launcher.py"

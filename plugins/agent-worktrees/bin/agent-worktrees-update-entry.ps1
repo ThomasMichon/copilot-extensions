@@ -468,33 +468,35 @@ if ($env:AGENT_WORKTREES_CONTROL_PLANE_PROVIDER -and
     $env:AGENT_WORKTREES_CONTROL_PLANE_PROVIDER -cne 'worktree-manager') {
     throw 'Update bootstrap requires the selected Manager provider.'
 }
-$_updateRoot = if ($env:WORKTREE_MANAGER_ROOT) { $env:WORKTREE_MANAGER_ROOT } else { Join-Path $HOME '.worktree-manager' }
+$_updateHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+$_updateRoot = if ($env:WORKTREE_MANAGER_ROOT) { $env:WORKTREE_MANAGER_ROOT } else {
+    $_selector = Get-Item -LiteralPath (Join-Path $_updateHome '.copilot-extensions\install-footprint') -ErrorAction SilentlyContinue
+    if (-not $env:COPILOT_EXTENSIONS_CONTEXT -and $_selector -and -not $_selector.PSIsContainer -and
+        -not ($_selector.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $_selector.Length -le 8 -and
+        [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($_selector.FullName)) -cmatch '^new(?:\r?\n)?\z') {
+        Join-Path $_updateHome '.copilot-extensions\apps\worktree-manager'
+    } else { Join-Path $_updateHome '.worktree-manager' }
+}
 $_updateRegistry = if ($env:AGENT_WORKTREES_CONTROL_PLANE_PROVIDERS_DIR) {
     $env:AGENT_WORKTREES_CONTROL_PLANE_PROVIDERS_DIR
-} else { Join-Path $HOME '.agent-worktrees\control-plane-providers.d' }
+} else { Join-Path $_updateHome '.agent-worktrees\control-plane-providers.d' }
 $_updateRegistrations = @()
 if (Test-Path -LiteralPath $_updateRegistry) {
     $_updateRegistrations = @(Get-ChildItem -LiteralPath $_updateRegistry -Filter '*.json' -File)
 }
-$_registeredRoot = ''
+$_managerSeen = $false
 foreach ($_registration in $_updateRegistrations) {
     $_provider = [IO.File]::ReadAllText($_registration.FullName) | ConvertFrom-Json
     if ($_provider.provider -ceq 'worktree-manager') {
-        if ($_registeredRoot) { throw 'Duplicate Manager registration.' }
-        $_registeredRoot = $_provider.provider_root
-        if (-not ($_registeredRoot -is [string]) -or -not [IO.Path]::IsPathRooted($_registeredRoot)) {
-            throw 'Manager root is not absolute.'
-        }
+        if ($_managerSeen) { throw 'Duplicate Manager registration.' }
+        $_managerSeen = $true
+    } elseif ($_registration.Name -ieq 'worktree-manager.json') {
+        throw 'Another provider occupies the Manager registration.'
     } elseif (-not $env:AGENT_WORKTREES_CONTROL_PLANE_PROVIDER) {
         throw 'Select the Manager provider explicitly; provider preserved.'
     }
 }
-if ($_registeredRoot) {
-    if ($env:WORKTREE_MANAGER_ROOT -and $env:WORKTREE_MANAGER_ROOT -cne $_registeredRoot) {
-        throw 'Manager root disagrees with its registration.'
-    }
-    $_updateRoot = $_registeredRoot
-} elseif ($_updateRegistrations.Count -or $env:AGENT_WORKTREES_CONTROL_PLANE_PROVIDER) {
+if (-not $_managerSeen -and ($_updateRegistrations.Count -or $env:AGENT_WORKTREES_CONTROL_PLANE_PROVIDER)) {
     throw 'Selected Manager is not registered.'
 }
 # Bootstrap transport is independent of the runtime source read by bootstrap.

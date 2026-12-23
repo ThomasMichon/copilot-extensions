@@ -736,7 +736,7 @@ def archive_ready_publication(
         not isinstance(record, dict)
         or record.get("state") not in ("flipped", "draining", "committed", "publication-uncertain")
         or record.get("requires_writer_reconciliation", False) is not False
-        or record.get("predecessor_drain_requested", False) is not False
+        or record.get("predecessor_drain_requested", record.get("old") is not None) is not False
         or type(record.get("new_pid")) is not int or record["new_pid"] != endpoint.pid
         or type(record.get("new_port")) is not int or record["new_port"] != endpoint.port
         or record.get("new_process_start_time") != endpoint.process_start_time

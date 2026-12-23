@@ -16,15 +16,16 @@ from contextlib import AbstractContextManager, ExitStack
 from dataclasses import asdict
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 import uuid
+
+from .self_install_selector_recovery import Disposition, SELECTORS, selector_disposition
 
 if TYPE_CHECKING:
     from zdd.routing import Endpoint
 
 log = logging.getLogger(__name__)
 _ESCROW_SCHEMA = "worktree-manager.frontdoor-rollback-v1"
-_SELECTORS = ("current-version", "last-known-good")
 _ESCROW_LIMIT = 8192
 
 
@@ -90,6 +91,7 @@ def _write_journal(path: Path, record: dict[str, Any], publication: ModuleType, 
 
 def _reserve_backup(
     path: Path, original: Any, publication: ModuleType, root: Path | None, generation: str | None,
+    project_attempt: str | None = None,
 ) -> Path | None:
     backup = path.with_name(f".{path.name}.{uuid.uuid4().hex}.rollback") if original is not None else None
     links = path.lstat().st_nlink if original is not None else 0
@@ -99,6 +101,8 @@ def _reserve_backup(
     }
     if root is not None and generation is not None:
         record.update(root=str(root), generation=generation)
+    if project_attempt is not None:
+        record["project_attempt"] = project_attempt
     if links != 1:
         record.update(strategy="rename", links=links)
     _write_journal(path, record, publication)
@@ -178,10 +182,13 @@ def _load_journal(path: Path, publication: ModuleType) -> tuple[Any, dict[str, A
         raise ValueError(f"Invalid Manager frontdoor rollback record: {journal}") from error
     if (
         not isinstance(record, dict)
-        or set(record) - {"selectors", "generation", "root", "replacement", "context", "transaction",
+        or set(record) - {"selectors", "generation", "root", "replacement", "context", "transaction", "project_attempt",
                           "cutover_route", "strategy", "links"}
         != {"schema", "target", "backup", "original"}
         or record["schema"] != _ESCROW_SCHEMA
+        or "project_attempt" in record and (
+            not isinstance(record["project_attempt"], str) or re.fullmatch(r"[0-9a-f]{32}", record["project_attempt"]) is None
+        )
         or not isinstance(record["target"], str) or Path(record["target"]) != path
         or "transaction" in record and (
             not isinstance(record["transaction"], str)
@@ -204,6 +211,7 @@ def _load_journal(path: Path, publication: ModuleType) -> tuple[Any, dict[str, A
 def _retire_backup(
     path: Path, publication: ModuleType, *, root: Path | None, settled: bool,
     resume: Callable[[Path, dict[str, Any], bool], None] | None = None,
+    project_attempt: str | None = None, keep_journal: bool = False,
 ) -> None:
     journal = _journal(path)
     state, record = _load_journal(path, publication)
@@ -211,6 +219,8 @@ def _retire_backup(
         return
     if "root" in record and (root is None or record["root"] != str(root)):
         raise ValueError(f"Manager launcher journal belongs to another installation: {path}")
+    if record.get("project_attempt") != project_attempt:
+        raise ValueError(f"Manager launcher journal belongs to another publication attempt: {path}")
     if record["backup"] is None:
         live = publication.state_path(path)
         if not settled and live is None and _resume_unreplaced(path, root, record, publication, resume):
@@ -228,10 +238,14 @@ def _retire_backup(
                 path.unlink()
         if publication.state_path(journal, private=True, max_bytes=_ESCROW_LIMIT) != state:
             raise ValueError(f"Manager frontdoor rollback record changed: {journal}")
-        journal.unlink()
+        if not keep_journal:
+            journal.unlink()
         return
     if record.get("strategy") == "rename":
-        _retire_rename_backup(path, journal, state, record, publication, root=root, settled=settled, resume=resume)
+        _retire_rename_backup(
+            path, journal, state, record, publication, root=root,
+            settled=settled, resume=resume, keep_journal=keep_journal,
+        )
         return
     backup = path.with_name(record["backup"])
     original = publication.PhysicalState.parse(record["original"])
@@ -275,12 +289,13 @@ def _retire_backup(
             backup.unlink()
     if publication.state_path(journal, private=True, max_bytes=_ESCROW_LIMIT) != state:
         raise ValueError(f"Manager frontdoor rollback record changed: {journal}")
-    journal.unlink()
+    if not keep_journal:
+        journal.unlink()
 
 
 def _retire_rename_backup(
     path: Path, journal: Path, state: Any, record: dict[str, Any], publication: ModuleType, *,
-    root: Path | None, settled: bool, resume: Callable[[Path, dict[str, Any], bool], None] | None,
+    root: Path | None, settled: bool, resume: Callable[[Path, dict[str, Any], bool], None] | None, keep_journal: bool,
 ) -> None:
     backup = path.with_name(record["backup"])
     original = publication.PhysicalState.parse(record["original"])
@@ -313,7 +328,8 @@ def _retire_rename_backup(
             backup.unlink()
     if publication.state_path(journal, private=True, max_bytes=_ESCROW_LIMIT) != state:
         raise ValueError(f"Manager frontdoor rollback record changed: {journal}")
-    journal.unlink()
+    if not keep_journal:
+        journal.unlink()
 
 
 def _resume_unreplaced(
@@ -435,100 +451,12 @@ def _settle_unready_cutover(
         lease.release()
 
 
-_Disposition = Literal["commit", "rollback", "resume"]
-
-
 def _selector_disposition(
     path: Path, root: Path | None, record: dict[str, Any], publication: ModuleType, *, unpublished: bool = False,
-) -> _Disposition:
-    selectors, generation = record.get("selectors"), record.get("generation")
-    if (
-        root is None or record.get("root") != str(root) or not isinstance(generation, str)
-        or not isinstance(selectors, dict) or set(selectors) != set(_SELECTORS)
-        or "replacement" not in record
-    ):
-        raise ValueError(f"Manager frontdoor replacement has no attributable selector outcome: {path}")
-    replacement = publication.PhysicalState.parse(record["replacement"])
-    if publication.state_path(path) != (None if unpublished else replacement):
-        raise ValueError(f"Manager frontdoor replacement changed before recovery: {path}")
-    before = {name: publication.PhysicalState.parse(value) if value is not None else None
-              for name, value in selectors.items()}
-    current = {name: publication.state_path(root / name) for name in _SELECTORS}
-    if current == before:
-        return "resume" if _resume_cutover(root, generation, record, publication) else "rollback"
-    digest = hashlib.sha256((generation + "\n").encode()).hexdigest()
-    committed = all(state is not None and state != before[name] and state.digest == digest
-                    for name, state in current.items())
-    context = record.get("context")
-    if isinstance(context, str) and re.fullmatch(r"manager-selection-[a-zA-Z0-9_-]+", context):
-        workspace = root / ".installer-inputs" / context
-        try:
-            workspace.lstat()
-        except FileNotFoundError:
-            pass
-        else:
-            return _recover_selector_receipts(
-                root, workspace, before, current, digest, publication,
-                lambda: _resume_cutover(root, generation, record, publication),
-            )
-    if "context" not in record and committed:
-        return "commit"
-    raise ValueError(f"Manager selector outcome is ambiguous; frontdoor rollback preserved: {path}")
-
-
-def _recover_selector_receipts(
-    root: Path, workspace: Path, before: dict[str, Any], current: dict[str, Any], digest: str,
-    publication: ModuleType, resume_cutover: Callable[[], bool],
-) -> _Disposition:
-    bound, entries = publication.read_context(workspace / "context.json")
-    paths = {name: root / name for name in _SELECTORS}
-    if bound != root or set(entries) != set(paths.values()):
-        raise ValueError("Manager selector recovery context changed")
-    for name, target in paths.items():
-        backup, state = entries[target]
-        original = before[name]
-        if (state is None) != (original is None) or (
-            original is not None and (backup != workspace / f"before.{_SELECTORS.index(name)}"
-                                      or state.digest != original.digest or state.size != original.size)
-        ):
-            raise ValueError("Manager selector preimage differs from its rollback context")
-    receipts = sorted(path for path in workspace.glob("*.jsonl") if re.fullmatch(
-        r"(?:forward\.\d+|recovery\.\d+|frontdoor-recovery\.[0-9a-f]{32})\.jsonl", path.name,
-    ))
-    if not receipts or len(receipts) > 64:
-        raise ValueError("Manager selector outcome is ambiguous; retained receipt scope is unavailable")
-    forward: dict[Path, list[Any]] = {}
-    proofs = publication._proofs(
-        receipts, root, entries, [[str(path), digest] for path in paths.values()],
-        recovery_only=True, selector_proofs=forward,
+) -> Disposition:
+    return selector_disposition(
+        path, root, record, publication, unpublished=unpublished, resume_cutover=_resume_cutover,
     )
-    for path in receipts:
-        if not path.name.startswith("forward."):
-            continue
-        records = publication._read_json(path, lines=True, recovery_only=True)
-        if records[-1].get("kind") == "finish" and records[-1].get("outcome") == "success":
-            written = publication.read_receipt(path, root, set(entries))
-            if all(current[name] is not None and current[name].digest == digest
-                   and current[name] in written.get(target, ()) for name, target in paths.items()):
-                return "commit"
-    baseline = {}
-    for name, target in paths.items():
-        old, live = before[name], current[name]
-        if live == old or (
-            live is not None and old is not None and live.digest == old.digest
-            and live in proofs.get(target, ()) and live not in forward.get(target, ())
-        ):
-            baseline[target] = live
-        elif live in forward.get(target, ()):
-            baseline[target] = old
-        else:
-            raise ValueError(f"Manager selector outcome is ambiguous; unattributed selector preserved: {target}")
-    if resume_cutover():
-        return "resume"
-    output = workspace / f"frontdoor-recovery.{uuid.uuid4().hex}.jsonl"
-    if publication._recover_uncontested_locked(root, entries, proofs, output, baseline, selector_proofs=forward):
-        raise ValueError("Manager selector outcome changed during recovery")
-    return "rollback"
 
 
 def _transaction_binding(record: dict[str, Any]) -> str | None:
@@ -544,9 +472,14 @@ def _transaction_binding(record: dict[str, Any]) -> str | None:
 class FrontdoorTransaction:
     """Keep the original file identities until selection settles under target leases."""
 
-    def __init__(self, publication: ModuleType, root: Path | None = None, generation: str | None = None) -> None:
+    def __init__(
+        self, publication: ModuleType, root: Path | None = None, generation: str | None = None, *,
+        project_attempt: str | None = None,
+    ) -> None:
         self.publication = publication
         self.root, self.generation = root, generation
+        self.project_attempt = project_attempt
+        self.reconciled: set[Path] = set()
         self.selection_context: Path | None = None
         self.transaction_binding: str | None = None
         self.created: dict[Path, Any] = {}
@@ -573,11 +506,19 @@ class FrontdoorTransaction:
             if path in self.created:
                 continue
             try:
-                _retire_backup(path, self.publication, root=self.root, settled=False, resume=self._resume)
+                self._reconcile_target(path)
             except _UnreadyCutover as refused:
                 if cold_takeover is None or not cold_takeover(refused):
                     raise
-                _retire_backup(path, self.publication, root=self.root, settled=False, resume=self._resume)
+                self._reconcile_target(path)
+
+    def _reconcile_target(self, path: Path) -> None:
+        _retire_backup(
+            path, self.publication, root=self.root, settled=False, resume=self._resume,
+            project_attempt=self.project_attempt, keep_journal=self.project_attempt is not None,
+        )
+        if self.project_attempt is not None and path not in self.originals and os.path.lexists(_journal(path)):
+            self.reconciled.add(path)
 
     def _resume(self, path: Path, record: dict[str, Any], installed: bool) -> None:
         if self.generation is None:
@@ -627,7 +568,7 @@ class FrontdoorTransaction:
             self.selection_context.parent.name if self.selection_context is not None else None
         ):
             return
-        selectors = {name: self.publication.state_path(self.root / name) for name in _SELECTORS}
+        selectors = {name: self.publication.state_path(self.root / name) for name in SELECTORS}
         record.update(
             root=str(self.root), generation=self.generation,
             selectors={name: asdict(state) if state is not None else None for name, state in selectors.items()},
@@ -703,9 +644,11 @@ class FrontdoorTransaction:
             elif self.publication.state_path(path) is not None:
                 raise ValueError(f"Unexpected Manager frontdoor before publication: {path}")
             return
-        _retire_backup(path, self.publication, root=self.root, settled=False)
+        if path in self.reconciled:
+            raise ValueError(f"Manager cannot replace a settled journal before recording the attempt outcome: {path}")
+        _retire_backup(path, self.publication, root=self.root, settled=False, project_attempt=self.project_attempt)
         original = self._original(path)
-        backup = _reserve_backup(path, original, self.publication, self.root, self.generation)
+        backup = _reserve_backup(path, original, self.publication, self.root, self.generation, self.project_attempt)
         if backup is None:
             self.originals[path] = None
             return
@@ -751,22 +694,44 @@ class FrontdoorTransaction:
                     raise RuntimeError(f"Manager restored frontdoor changed: {path}")
 
     def discard(self) -> None:
-        for path in self.originals:
+        for path in dict.fromkeys((*self.originals, *self.reconciled)):
             try:
-                _retire_backup(path, self.publication, root=self.root, settled=True)
+                _retire_backup(
+                    path, self.publication, root=self.root, settled=True, project_attempt=self.project_attempt,
+                )
             except (OSError, ValueError) as error:
+                if self.project_attempt is not None:
+                    raise
                 log.warning("Could not release Manager frontdoor rollback file for %s: %s", path, error)
+
+    def settle(
+        self, record: Callable[[str], None], outcome: str,
+    ) -> None:
+        if os.name != "nt":
+            directories = {path.parent for path in (*self.originals, *self.reconciled)}
+            if self.root is not None:
+                directories.add(self.root)
+            for path in directories:
+                directory = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+        record(outcome)
 
 
 def publish_frontdoor(
     path: Path, body: str, publication: ModuleType, replace: Callable[[Path, Path], None],
     published: dict[Path, Any] | None, retain: Callable[[Path], None] | None,
     record_replacement: Callable[[Path, Any], None] | None = None,
+    *, historical: str | None = None,
 ) -> None:
     if published is not None and path in published:
         existing = published[path]
+        acceptable = {hashlib.sha256(text.encode("utf-8")).hexdigest()
+                      for text in (body, historical) if text is not None}
         if (publication.state_path(path) != existing
-                or existing.digest != hashlib.sha256(body.encode("utf-8")).hexdigest()):
+                or existing.digest not in acceptable):
             raise RuntimeError(f"Manager frontdoor changed before publication retry: {path}")
         if record_replacement is not None:
             record_replacement(path, existing)
@@ -801,6 +766,7 @@ def settle_frontdoors(
     frontdoors: FrontdoorTransaction, activate: Callable[[], None],
     finish: Callable[[], None], *, selected: Callable[[], bool], started: Callable[[], bool],
     after_activation: Callable[[Path], object] | None, slot: Path, on_rollback: Callable[[], None] | None = None,
+    record_settlement: Callable[[str], None] | None = None,
 ) -> None:
     committed = False
     try:
@@ -810,23 +776,34 @@ def settle_frontdoors(
             if selected():
                 committed = True
                 finish()
+                if record_settlement is not None:
+                    frontdoors.settle(record_settlement, "published")
+                    frontdoors.discard()
             raise
         if after_activation is not None and not selected():
             after_activation(slot)
         committed = True
         finish()
-    finally:
-        if committed:
+        if record_settlement is not None:
+            frontdoors.settle(record_settlement, "published")
             frontdoors.discard()
-        elif not (started() or frontdoors.selector_unsettled) and _rollback_frontdoors(frontdoors) and on_rollback:
+    finally:
+        if committed and record_settlement is None:
+            frontdoors.discard()
+        elif not committed and not (started() or frontdoors.selector_unsettled) and _rollback_frontdoors(
+            frontdoors, record_settlement,
+        ) and on_rollback:
             on_rollback()
 
 
-def _rollback_frontdoors(frontdoors: FrontdoorTransaction) -> bool:
+def _rollback_frontdoors(
+    frontdoors: FrontdoorTransaction, record_settlement: Callable[[str], None] | None = None,
+) -> bool:
     root = frontdoors.root
     if root is None or "cutover_route" not in frontdoors.cutover_route:
         frontdoors.recover()
-        frontdoors.discard()
+        if record_settlement is None:
+            frontdoors.discard()
         return False
     from zdd import breadcrumb, routing
     from . import mux_daemon_cutover
@@ -845,18 +822,26 @@ def _rollback_frontdoors(frontdoors: FrontdoorTransaction) -> bool:
         except (OSError, RuntimeError, ValueError):
             return False
         frontdoors.recover()
+        if record_settlement is not None:
+            frontdoors.settle(record_settlement, "rolled-back")
         frontdoors.discard()
         return not frontdoors.has_rollback(list(frontdoors.originals))
 
 
 def settle_pending_manager_publication(
     root: Path, incoming: str | None = None, *, authorize_cold_takeover: Callable[[], None] | None = None,
-    recover_generation: str | None = None,
+    recover_generation: str | None = None, project_attempt: str | None = None,
+    record_settlement: Callable[[str], None] | None = None, settlement_known: bool = False,
 ) -> tuple[str | None, str | None] | None:
     """Settle an attributable older Manager publication before admitting fresh inputs."""
     from . import self_install as owner
     from .self_install_recovery_targets import check_local_journal_bindings, launcher_names, local_pending_targets
 
+    if project_attempt is None:
+        if record_settlement is not None or settlement_known:
+            raise ValueError("Manager recovery settlement requires a bound publication attempt")
+    elif recover_generation is None or (not settlement_known and record_settlement is None):
+        raise ValueError("Manager project publication recovery requires an exact settlement owner")
     root = root.resolve()
     targets = [owner.local_bin() / name for name in launcher_names()]
     seed = targets if any(os.path.lexists(_journal(path)) for path in targets) else local_pending_targets(
@@ -871,13 +856,17 @@ def settle_pending_manager_publication(
     supported = {root, home / ".worktree-manager", home / ".copilot-extensions" / "apps" / "worktree-manager"}
     with publication.target_leases(root, seed):
         bound_root, records = _pending_installation(root, seed, supported, publication)
-    if not records:
-        return None
-    if recover_generation is not None and (
-        bound_root != root or any(record.get("generation") != recover_generation for record in records.values())
+    if not records or (
+        settlement_known and not any(record.get("project_attempt") == project_attempt for record in records.values())
     ):
-        raise ValueError("Manager recovery journals do not belong to the attempted generation")
-    pending = FrontdoorTransaction(publication, bound_root)
+        return None
+    if any(record.get("project_attempt") != project_attempt for record in records.values()) or (
+        recover_generation is not None and (
+            bound_root != root or any(record.get("generation") != recover_generation for record in records.values())
+        )
+    ):
+        raise ValueError("Manager recovery journals do not belong to the attempted generation or publication")
+    pending = FrontdoorTransaction(publication, bound_root, project_attempt=project_attempt)
     with runtime._publication_lease(bound_root):
         extra = local_pending_targets(bound_root, check_provider_registry_parents)
         with publication.target_leases(bound_root, [*targets, *extra]):
@@ -889,7 +878,16 @@ def settle_pending_manager_publication(
             ):
                 raise ValueError("Manager launcher journals changed before recovery custody")
             check_local_journal_bindings(bound_root, records, all_records, extra, _transaction_binding)
+            if project_attempt is not None and any(
+                record.get("project_attempt") != project_attempt or record.get("generation") != recover_generation
+                for record in all_records.values()
+            ):
+                raise ValueError("Manager recovery journals do not belong to the attempted publication")
             before = runtime.current_version(bound_root, _tolerate_slot_error=True)
+            if settlement_known:
+                pending.reconciled.update(all_records)
+                pending.discard()
+                return before, before
 
             def cold_takeover(refused: _UnreadyCutover) -> bool:
                 if authorize_cold_takeover is None or bound_root != root or refused.endpoint is None:
@@ -899,6 +897,10 @@ def settle_pending_manager_publication(
 
             pending.reconcile([*targets, *extra], cold_takeover=cold_takeover)
             previous = runtime.current_version(bound_root, _tolerate_slot_error=True)
+            if project_attempt is not None and not pending.resumed:
+                assert record_settlement is not None
+                pending.settle(record_settlement, "reconciled")
+                pending.discard()
     if pending.resumed and (bound_root != root or pending.generation != incoming):
         generation = pending.generation
         assert generation is not None
@@ -907,7 +909,7 @@ def settle_pending_manager_publication(
             payload = slot / "payload" if (slot / "payload").is_dir() else slot
             owner._complete_slot(
                 slot, payload, generation, bound_root, previous=previous, was_current=previous == generation,
-                reused=True, _resume_required=True,
+                reused=True, _resume_required=True, project_attempt=project_attempt, record_settlement=record_settlement,
             )
         previous = generation
     if recover_generation is not None and pending.has_rollback([*targets, *extra]):

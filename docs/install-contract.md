@@ -121,7 +121,9 @@ the recorded route, slot, launch arguments and native process identity under
 cutover custody, rechecks health immediately before termination, and requires
 confirmed exit before recovering selectors. For a healthy incoming daemon,
 the owner can archive an exact exited cutover's record and finish publication
-without restarting it. Stateful or unproven cutover records remain fenced.
+without restarting it. A record with a predecessor needs an explicit
+no-drain flag; legacy records without that flag retain their drain evidence.
+Stateful or unproven cutover records remain fenced.
 Unattended updates and ambiguous ownership or health do not authorize a stop.
 Rollback restores owned shared and root-local launchers from transaction
 journals without relying on the interrupted slot still being complete.
@@ -129,11 +131,13 @@ An unacknowledged route change preserves those journals for the next update.
 The transaction identity survives retries that open a fresh selector workspace.
 Older installers refuse journals with this new binding; use the updated
 installation owner to settle an in-flight publication before downgrading.
-Project release staging can be retried after the publisher proves clean
-rollback. If the publisher exited without proving the outcome, an explicit
-update may ask the installer to reconcile the attempted generation's
-journal. The old staging evidence is archived only after that succeeds;
-an unconfirmed publisher exit or missing journal leaves it fenced.
+The project publisher records its own PID and native birth before changing
+the installation. An explicit retry can archive a workspace that was never
+claimed, or reconcile the exited publisher's exact attempt. Commit and verified
+recovery record the outcome in the private workspace before retiring launcher
+journals. That receipt can finish a later retry after journal removal but
+before workspace archival. Unconfirmed exit or missing outcome evidence fences
+staging rather than authorizing another publication.
 
 **Preparing the Manager footprint.**
 
@@ -2753,12 +2757,13 @@ self-reexecution, disable bytecode writes to preserve that seal.
 Removal validates all present generations and integrations, then revalidates
 under canonical construction, exclusive retention and publication custody.
 Manager frontdoor publication uses that same publication authority. The
-publisher atomically replaces shared launchers even when their bytes are
-unchanged and records their physical identities in a private root-local
+publisher atomically replaces shared launchers and records their physical identities in a private root-local
 `.manager-frontdoors.json` outside the sealed slot. Current removal refuses
 present shared frontdoors without a valid matching proof; a legacy sealed
 installation must republish its own frontdoors with an updated installer
-before retrying removal. When no shared launcher remains, damaged or stale
+before retrying removal. Legacy shared launchers are byte-distinct across roots,
+so even an older uninstaller using a stale card and byte comparison refuses
+a different root's launchers. When no shared launcher remains, damaged or stale
 proof is preserved without blocking removal of verified slots. An owned
 discovery card is cleaned up separately under the writer's target lease after
 required removal; a changed or

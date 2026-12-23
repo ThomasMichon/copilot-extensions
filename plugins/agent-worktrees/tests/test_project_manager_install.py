@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
+import hashlib
 import json
 import inspect
 import os
@@ -226,7 +227,53 @@ def test_incoming_publication_refuses_a_slot_from_another_installation(
     owner._complete_candidate.assert_not_called()
 
 
-@pytest.mark.parametrize("case", ["manual", "automatic", "different-root", "unattributed"])
+def test_native_attempt_registers_before_effects_and_reopens_only_its_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import manager_release_custody
+    from zdd import process_exit
+    from zdd.diagnostics import process_start_time
+
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    runtime = runpy.run_path(str(scripts.parents[2] / "libs/versioned-runtime/versioned_runtime.py"))
+    publication = runtime["_runtime_component"]("versioned_runtime_publication")
+    open_attempt = runpy.run_path(str(scripts / "project_manager_attempt.py"))["open_attempt"]
+    root = tmp_path
+    slot = root / "versions/1.2.3"
+    slot.mkdir(parents=True)
+    completion = b"fixture install completion"
+    (slot / ".install-complete.json").write_bytes(completion)
+    workspace = root / ".installer-inputs/manager-project-release-stage"
+    workspace.mkdir(parents=True)
+    birth = process_start_time(os.getpid())
+    assert birth
+    stage = manager_release_custody.StageWorkspace(workspace, os.getpid(), birth, publication)
+    binding = stage.begin_publication(slot.name, hashlib.sha256(completion).hexdigest())
+    with open_attempt(root, slot, binding.token, publication, start=True) as started:
+        claimed = started.read("publisher.json")
+        assert claimed is not None and (claimed["pid"], claimed["birth"]) == (os.getpid(), birth)
+        assert claimed["attempt"] == binding.token and claimed["completion"] == binding.completion
+        assert started.settlement() is None
+        started.settle("published")
+    with pytest.raises(RuntimeError, match="publisher exit is not established"):
+        with open_attempt(root, slot, binding.token, publication, start=False):
+            pytest.fail("the publisher still lives")
+    monkeypatch.setattr(process_exit, "observe_original_exit", lambda pid, identity: (pid, identity) == (os.getpid(), birth))
+    with open_attempt(root, slot, binding.token, publication, start=False) as recovered:
+        assert recovered.settlement() == "published"
+    with pytest.raises(ValueError, match="already started"):
+        with open_attempt(root, slot, binding.token, publication, start=True):
+            pytest.fail("the same token cannot start a second publication")
+    other = stage.begin_publication(slot.name, binding.completion)
+    with pytest.raises(ValueError, match="custody has changed"):
+        with open_attempt(root, slot, binding.token, publication, start=True):
+            pytest.fail("a delayed publisher cannot claim a different workspace attempt")
+    with pytest.raises(RuntimeError, match="publisher exit is not established"):
+        with open_attempt(root, slot, other.token, publication, start=False):
+            pytest.fail("a previous attempt's receipt is not a settlement")
+
+
+@pytest.mark.parametrize("case", ["manual", "settled", "automatic", "different-root", "unattributed"])
 def test_reconciliation_receipt_requires_explicit_custody_and_installer_proof(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str,
 ) -> None:
@@ -242,25 +289,44 @@ def test_reconciliation_receipt_requires_explicit_custody_and_installer_proof(
     custody = SimpleNamespace(request_id="fixture", root=tmp_path, assert_owned=Mock())
     owner = Mock()
     owner._runtime_installer.return_value._installation_custody.return_value = nullcontext(custody)
-    settle = Mock(return_value=None if case == "unattributed" else ("1.0.0", "1.0.0"))
+    token = "b" * 32
+    outcome = "published" if case == "settled" else None
+
+    def store(value: str) -> None:
+        nonlocal outcome
+        outcome = value
+
+    def recover(*_args: object, **_kwargs: object) -> None:
+        if case == "manual":
+            store("reconciled")
+
+    settle = Mock(side_effect=recover)
     monkeypatch.setitem(sys.modules, "worktree_manager", Mock(
         self_install=owner, self_install_recovery=Mock(settle_pending_manager_publication=settle),
     ))
     monkeypatch.setitem(sys.modules, "worktree_manager.runtime_identity", Mock(running_slot=lambda: slot))
     monkeypatch.setattr(core, "status", Mock(return_value=SimpleNamespace(spec=spec, state="running")))
     reconcile = runpy.run_path(str(entry))["reconcile"]
-    if case == "manual":
-        reconcile(root, slot.name, "example")
+    open_attempt = Mock(return_value=nullcontext(SimpleNamespace(settlement=lambda: outcome, settle=store)))
+    monkeypatch.setitem(reconcile.__globals__, "_attempt", open_attempt)
+    if case in ("manual", "settled"):
+        reconcile(root, slot.name, "example", token)
         assert json.loads(capsys.readouterr().out) == {
             "schema": "worktree-manager.project-release-reconciled", "root": str(root), "generation": slot.name,
+            "attempt": token,
         }
     else:
         reason = "no attributable" if case == "unattributed" else "explicit root-bound"
         with pytest.raises(RuntimeError, match=reason):
-            reconcile(root, slot.name, "example")
+            reconcile(root, slot.name, "example", token)
         assert not capsys.readouterr().out
-    if case in ("manual", "unattributed"):
+    if case in ("manual", "settled", "unattributed"):
         custody.assert_owned.assert_called_once_with()
-        settle.assert_called_once_with(root, recover_generation=slot.name)
+        open_attempt.assert_called_once_with(root, slot.name, token, start=False)
+        settle.assert_called_once_with(
+            root, recover_generation=slot.name, project_attempt=token, record_settlement=store,
+            settlement_known=case == "settled",
+        )
     else:
+        open_attempt.assert_not_called()
         settle.assert_not_called()

@@ -8,11 +8,11 @@ import inspect
 import json
 import os
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import AbstractContextManager, ExitStack
 from pathlib import Path
 import sys
 from types import SimpleNamespace
-from typing import cast
+from typing import Any, cast
 
 
 def _adoption_verifier(tools: Path) -> Callable[[Path, Path], None]:
@@ -35,6 +35,8 @@ def publish(
     root: Path, evidence: Path, generation: str, *, reused: bool,
     on_refused: Callable[[Exception], None] | None = None,
     on_rollback: Callable[[Exception], None] | None = None,
+    project_attempt: str | None = None,
+    record_settlement: Callable[[str], None] | None = None,
 ) -> None:
     from worktree_manager import runtime_recovery, self_install
     from worktree_manager.runtime_identity import running_slot
@@ -62,6 +64,10 @@ def publish(
                 if custody is None:
                     raise RuntimeError("Manager release publication requires live installation custody")
                 custody.assert_owned()
+            complete = self_install._complete_candidate
+            parameters = inspect.signature(complete).parameters
+            if project_attempt is not None and not {"project_attempt", "record_settlement"} <= parameters.keys():
+                raise RuntimeError("Incoming Manager lacks attempt-bound publication; refusing activation")
         except (OSError, ValueError, RuntimeError) as error:
             if on_refused is not None:
                 on_refused(error)
@@ -76,16 +82,15 @@ def publish(
             nonlocal rolled_back
             rolled_back = True
 
-        complete = self_install._complete_candidate
-        rollback: dict[str, Callable[[], None]] = (
-            {"on_rollback": proof} if "on_rollback" in inspect.signature(complete).parameters else {}
-        )
+        options: dict[str, Any] = {"on_rollback": proof} if "on_rollback" in parameters else {}
+        if project_attempt is not None:
+            options.update(project_attempt=project_attempt, record_settlement=record_settlement)
         # Completion may already reconcile an earlier publication before its admission callback.
         try:
             result = complete(
                 SimpleNamespace(slot=slot, reused=reused), payload, root,
                 previous=self_install.current_version(root), was_current=not self_install.needs_install(version, root),
-                before_publish=before_publish, after_activate=activate, transactional_activation=True, **rollback,
+                before_publish=before_publish, after_activate=activate, transactional_activation=True, **options,
             )
         except Exception as error:
             if not rolled_back or on_rollback is None:
@@ -99,30 +104,58 @@ def publish(
         raise rolled_back_error
 
 
-def _publish_command(root: Path, evidence: Path, generation: str, *, reused: bool) -> None:
+def _attempt(root: Path, generation: str, token: str, *, start: bool) -> AbstractContextManager[Any]:
+    from worktree_manager import self_install
+    from worktree_manager.runtime_identity import running_slot
+
+    slot = running_slot()
+    if slot is None or slot.parent != root / "versions" or slot.name != generation:
+        raise ValueError("Manager publication must run from the attempted slot")
+    helper = Path(__file__).resolve().with_name("project_manager_attempt.py")
+    if helper.is_symlink() or helper.resolve() != helper:
+        raise ValueError("Manager publication attempt helper is indirect")
+    spec = importlib.util.spec_from_file_location("project_manager_attempt", helper)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("Manager publication attempt helper is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    publication = self_install._runtime_installer().runtime._runtime_component("versioned_runtime_publication")
+    return cast(AbstractContextManager[Any], module.open_attempt(root, slot, token, publication, start=start))
+
+
+def _publish_command(root: Path, evidence: Path, generation: str, *, reused: bool, token: str | None = None) -> None:
+    if token is not None and evidence != root / ".installer-inputs/manager-project-release-stage/adoption.json":
+        raise ValueError("Manager publication evidence is outside the attempted workspace")
+
     def report(error: Exception, outcome: str, exit_code: int) -> None:
         print(str(error), file=sys.stderr, flush=True)
         print(json.dumps({
             "schema": f"worktree-manager.project-release-{outcome}",
             "root": str(root), "generation": generation,
+            **({"attempt": token} if token is not None else {}),
         }), flush=True)
         raise SystemExit(exit_code) from error
 
-    publish(
-        root, evidence, generation, reused=reused,
-        on_refused=lambda error: report(error, "no-effect", 78),
-        on_rollback=lambda error: report(error, "rolled-back", 79),
-    )
+    with ExitStack() as owner:
+        attempt = owner.enter_context(_attempt(root, generation, token, start=True)) if token is not None else None
+
+        def refused(error: Exception) -> None:
+            if attempt is not None:
+                attempt.settle("no-effect")
+            report(error, "no-effect", 78)
+
+        publish(
+            root, evidence, generation, reused=reused, on_refused=refused,
+            on_rollback=lambda error: report(error, "rolled-back", 79),
+            project_attempt=token, record_settlement=attempt.settle if attempt is not None else None,
+        )
+        if attempt is not None and attempt.settlement() != "published":
+            raise RuntimeError("Manager publisher left no durable success receipt")
 
 
-def reconcile(root: Path, generation: str, project: str) -> None:
+def reconcile(root: Path, generation: str, project: str, token: str) -> None:
     from update_driver import core
     from worktree_manager import self_install, self_install_recovery
-    from worktree_manager.runtime_identity import running_slot
-
-    slot = running_slot()
-    if slot is None or slot.parent != root / "versions" or slot.name != generation:
-        raise ValueError("Manager recovery must run from the attempted publication slot")
     installer = self_install._runtime_installer()
     with installer._installation_custody() as custody:
         if custody is None:
@@ -136,11 +169,20 @@ def reconcile(root: Path, generation: str, project: str) -> None:
         ):
             raise RuntimeError("Manager publication recovery requires an explicit root-bound update")
         custody.assert_owned()
-        if self_install_recovery.settle_pending_manager_publication(root, recover_generation=generation) is None:
-            raise RuntimeError("Manager publisher left no attributable installation recovery journal")
+        with _attempt(root, generation, token, start=False) as attempt:
+            outcome = attempt.settlement()
+            if outcome != "no-effect":
+                self_install_recovery.settle_pending_manager_publication(
+                    root, recover_generation=generation, project_attempt=token, record_settlement=attempt.settle,
+                    settlement_known=outcome is not None,
+                )
+            if attempt.settlement() is None:
+                raise RuntimeError("Manager publisher left no attributable installation recovery journal")
     print(json.dumps({
         "schema": "worktree-manager.project-release-reconciled", "root": str(root), "generation": generation,
+        "attempt": token,
     }), flush=True)
+
 
 def _stage_receipt(root: Path, slot: Path | None, reused: bool = False) -> None:
     completion = hashlib.sha256((slot / ".install-complete.json").read_bytes()).hexdigest() if slot else None
@@ -195,12 +237,13 @@ def stage(root: Path, evidence: Path) -> None:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) in (5, 6) and sys.argv[1:2] == ["--publish"] and sys.argv[5:] in ([], ["--reused"]):
+    if len(sys.argv) in (6, 7) and sys.argv[1] == "--publish" and sys.argv[6:] in ([], ["--reused"]):
         _publish_command(
-            Path(sys.argv[2]).resolve(strict=True), Path(sys.argv[3]), sys.argv[4], reused=sys.argv[5:] == ["--reused"],
+            Path(sys.argv[2]).resolve(strict=True), Path(sys.argv[3]), sys.argv[4],
+            token=sys.argv[5], reused=sys.argv[6:] == ["--reused"],
         )
-    elif len(sys.argv) == 5 and sys.argv[1] == "--reconcile":
-        reconcile(Path(sys.argv[2]).resolve(strict=True), sys.argv[3], sys.argv[4])
+    elif len(sys.argv) == 6 and sys.argv[1] == "--reconcile":
+        reconcile(Path(sys.argv[2]).resolve(strict=True), sys.argv[3], sys.argv[4], sys.argv[5])
     elif len(sys.argv) == 4 and sys.argv[3] == "--stage-only":
         stage(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]))
     else:

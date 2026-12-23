@@ -62,7 +62,7 @@ def fixture_slot(root: Path, version: str = "1.2.3", *, python_source: bool = Fa
             module = slot / "Lib" / "site-packages" / "sample" / "__init__.py"
             module.parent.mkdir(parents=True)
             module.write_text("VALUE = 42\n", encoding="utf-8")
-        stubs = si._expected_binstub_contents()
+        stubs = si._expected_binstub_contents(root=root)
         provider = si._expected_control_plane_provider_manifest(root=root)
         removal.seal_inventory(slot, frontdoors=stubs, provider=provider)
         runtime.mark_complete(root, version, payload_hash="a" * 64)
@@ -539,15 +539,24 @@ def test_target_interpreter_refuses_before_lock_or_frontdoor_effects(
     assert tree_bytes(tmp_path) == before
 
 
-def test_byte_identical_republication_refuses_previous_root_with_stale_card(
+def test_legacy_republication_changes_bytes_even_if_the_previous_card_remains(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
     root = tmp_path / "manager"
-    fixture_slot(root)
+    slot = fixture_slot(root)
     card = si._control_plane_provider_manifest_path(root=root)
     stale = card.read_bytes()
-    commands = {p.name: (p.stat().st_ino, p.read_bytes())
-                for p in (si.local_bin() / name for name in si._expected_binstub_contents())}
+    old_inventory = json.loads((slot / removal.INVENTORY).read_bytes())
+
+    def historical_uninstall_admits() -> bool:
+        # Older uninstallers compare the registration and byte digests, not the physical proof.
+        return (
+            json.loads(card.read_bytes()) == old_inventory["provider"]
+            and all(hashlib.sha256((si.local_bin() / name).read_bytes()).hexdigest() == digest
+                   for name, digest in old_inventory["frontdoors"].items())
+        )
+
+    assert historical_uninstall_admits()
 
     def stale_registration(*args: object, **kwargs: object) -> Path:
         raise PermissionError("fixture cannot update provider registration")
@@ -556,10 +565,9 @@ def test_byte_identical_republication_refuses_previous_root_with_stale_card(
     other = tmp_path / "other-manager"
     fixture_slot(other)
     assert card.read_bytes() == stale
-    for name, (inode, content) in commands.items():
-        path = si.local_bin() / name
-        assert path.stat().st_ino != inode
-        assert path.read_bytes() == content
+    assert not historical_uninstall_admits()
+    assert all(hashlib.sha256((si.local_bin() / name).read_bytes()).hexdigest() != digest
+               for name, digest in old_inventory["frontdoors"].items())
     before = tree_bytes(tmp_path)
     assert removal.uninstall(root, apply=True, as_json=True) == 1
     result = json.loads(capsys.readouterr().out)
@@ -567,6 +575,79 @@ def test_byte_identical_republication_refuses_previous_root_with_stale_card(
     assert tree_bytes(tmp_path) == before
     assert removal.uninstall(other, apply=True, as_json=True) == 0
     assert card.read_bytes() == stale
+
+
+@pytest.mark.parametrize("receipt_written", [False, True])
+def test_project_settlement_survives_interruption_before_journal_discard(
+    tmp_path: Path, receipt_written: bool,
+) -> None:
+    from worktree_manager import self_install_recovery as recovery
+
+    root = tmp_path / "manager"
+    slot = fixture_slot(root)
+    token = "a" * 32
+    journals = [recovery._journal(si.local_bin() / name) for name in si._expected_binstub_contents(root=root)]
+    receipt = tmp_path / "settlement"
+
+    def store(outcome: str) -> None:
+        assert all(path.is_file() for path in journals)
+        assert all(json.loads(path.read_bytes())["project_attempt"] == token for path in journals)
+        receipt.write_text(outcome, encoding="utf-8")
+
+    def interrupted(outcome: str) -> None:
+        assert outcome == "published"
+        if receipt_written:
+            store(outcome)
+        raise RuntimeError("publisher interrupted before journal retirement")
+
+    with pytest.raises(RuntimeError, match="publisher interrupted"):
+        si._complete_slot(
+            slot, slot / "payload", slot.name, root, previous=slot.name, was_current=True, reused=True,
+            project_attempt=token, record_settlement=interrupted,
+        )
+    assert all(path.exists() for path in journals)
+    with pytest.raises(ValueError, match="attempted generation or publication"):
+        recovery.settle_pending_manager_publication(
+            root, recover_generation=slot.name, project_attempt="b" * 32, record_settlement=store,
+        )
+    assert recovery.settle_pending_manager_publication(
+        root, recover_generation=slot.name, project_attempt=token, record_settlement=store,
+        settlement_known=receipt_written,
+    ) == (slot.name, slot.name)
+    assert receipt.read_text() == ("published" if receipt_written else "reconciled")
+    assert not any(path.exists() for path in journals)
+    assert recovery.settle_pending_manager_publication(
+        root, recover_generation=slot.name, project_attempt=token, settlement_known=True,
+    ) is None
+
+
+@pytest.mark.parametrize("drain", [None, False, True])
+def test_ready_cutover_preserves_legacy_breadcrumb_with_unresolved_predecessor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drain: bool | None,
+) -> None:
+    from worktree_manager import mux_daemon_cutover, mux_footprint_handoff, mux_serving_observation
+    from zdd import breadcrumb, routing
+
+    new = routing.Endpoint("127.0.0.1", 46200, 501, "manager", 2, "new-birth")
+    old = {"bind": "127.0.0.1", "port": 46199, "pid": 500, "generation": 1}
+    directory = mux_daemon_cutover.routing_dir(tmp_path)
+    breadcrumb.write_breadcrumb(
+        directory, state="committed", old=old, new_pid=new.pid, new_port=new.port,
+        new_process_start_time=new.process_start_time, predecessor_drain_requested=drain,
+    )
+    saved = breadcrumb.breadcrumb_path(directory)
+    before = saved.read_bytes()
+    monkeypatch.setattr(breadcrumb, "owner_exited", lambda _record: True)
+    monkeypatch.setattr(mux_serving_observation, "probe_publication_health", lambda *_: "ready")
+    publication = runtime._runtime_component("versioned_runtime_publication")
+    assert mux_footprint_handoff.archive_ready_publication(
+        tmp_path, new, {"previous": old}, publication, still_owned=lambda: True, authorize=lambda: None,
+    ) is (drain is False)
+    if drain is False:
+        archive, = directory.glob("cutover.manager-settled-*.json")
+        assert not saved.exists() and archive.read_bytes() == before
+    else:
+        assert saved.read_bytes() == before
 
 
 @pytest.mark.parametrize("problem", ["missing", "root", "generation", "file", "malformed"])
@@ -694,7 +775,7 @@ def test_retry_recovers_a_backup_left_before_replacement(
 import os, sys
 from pathlib import Path
 sys.path[:0] = sys.argv[1:3]
-from self_install_recovery import FrontdoorTransaction
+from worktree_manager.self_install_recovery import FrontdoorTransaction
 import versioned_runtime
 root, target = map(Path, sys.argv[3:])
 publication = versioned_runtime._runtime_component("versioned_runtime_publication")
@@ -704,7 +785,7 @@ with publication.target_leases(root, [target]):
 """
     abandoned = run_owned([
         getattr(sys, "_base_executable", sys.executable), "-I", "-S", "-B", "-c", child,
-        str(SOURCE / "scripts"), str(SOURCE / "src" / "worktree_manager"), str(root), str(stub),
+        str(SOURCE / "scripts"), str(SOURCE / "src"), str(root), str(stub),
     ], timeout=15)
     assert abandoned.returncode == 17, abandoned.stdout + abandoned.stderr
     assert stub.lstat().st_nlink == 2
@@ -766,7 +847,7 @@ def test_retry_settles_interrupted_replacement_even_when_the_retry_fails(
 import hashlib, os, sys
 from pathlib import Path
 sys.path[:0] = sys.argv[1:3]
-from self_install_recovery import FrontdoorTransaction, publish_frontdoor
+from worktree_manager.self_install_recovery import FrontdoorTransaction, publish_frontdoor
 import versioned_runtime
 root, target = map(Path, sys.argv[3:5])
 generation = sys.argv[5]
@@ -812,7 +893,7 @@ with versioned_runtime._publication_lease(root), publication.target_leases(root,
 """
     abandoned = run_owned([
         getattr(sys, "_base_executable", sys.executable), "-I", "-S", "-B", "-c", child,
-        str(SOURCE / "scripts"), str(SOURCE / "src" / "worktree_manager"), str(root), str(stub),
+        str(SOURCE / "scripts"), str(SOURCE / "src"), str(root), str(stub),
         "2.0.0" if outcome.startswith("partial") else slot.name, outcome,
     ], timeout=15)
     assert abandoned.returncode == 17, abandoned.stdout + abandoned.stderr
@@ -889,11 +970,11 @@ def test_selector_receipts_outlive_dependent_launcher_journals(
     assert not journal.exists()
 
 
-@pytest.mark.parametrize("case", ["ready", "unready", "before-first", "different-generation"])
+@pytest.mark.parametrize("case", ["ready", "unready", "before-first", "different-generation", "historical"])
 def test_retry_resumes_an_acknowledged_incoming_manager_without_undoing_its_launcher(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
 ) -> None:
-    from worktree_manager import mux_daemon_cutover, mux_serving_observation, self_install_recovery
+    from worktree_manager import mux_daemon_cutover, mux_serving_observation, runtime_launchers, self_install_recovery
 
     root = tmp_path / "manager"
     newer = fixture_slot(root, "2.0.0") if case == "different-generation" else None
@@ -907,8 +988,9 @@ def test_retry_resumes_an_acknowledged_incoming_manager_without_undoing_its_laun
         transaction.before_cutover()
         mux_daemon_cutover.publish_route(46201, root=root, pid=os.getpid(), version=slot.name)
         if case != "before-first":
+            contents = runtime_launchers.legacy_binstubs(None if case == "historical" else root)
             self_install_recovery.publish_frontdoor(
-                stub, si._expected_binstub_contents()[stub.name], publication, replace, transaction.created,
+                stub, contents[stub.name], publication, replace, transaction.created,
                 transaction.retain, transaction.record_replacement,
             )
     replacement = stub.lstat()
@@ -939,7 +1021,7 @@ def test_retry_resumes_an_acknowledged_incoming_manager_without_undoing_its_laun
     else:
         with pytest.raises(ValueError, match="serving custody is unconfirmed"):
             resume()
-    if case in ("ready", "unready"):
+    if case in ("ready", "unready", "historical"):
         assert stub.lstat().st_ino == replacement.st_ino
     assert self_install_recovery._journal(stub).exists() == (case == "unready")
 
@@ -1079,7 +1161,7 @@ def test_explicit_repair_recovers_only_the_stranded_incoming_native_daemon(
                 transaction.retain(stub)
                 transaction.before_cutover()
                 endpoint = mux_daemon_cutover.publish_route(46201, root=root, pid=process.pid, version=prior.name)
-                contents = si._expected_binstub_contents()[stub.name] if with_breadcrumb else "abandoned incoming launcher"
+                contents = si._expected_binstub_contents(root=root)[stub.name] if with_breadcrumb else "abandoned incoming launcher"
                 self_install_recovery.publish_frontdoor(
                     stub, contents, publication, publication.replace_selector, transaction.created,
                     transaction.retain, transaction.record_replacement,

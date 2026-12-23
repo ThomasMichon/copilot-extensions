@@ -48,42 +48,48 @@ _WORKSPACE = "manager-project-release-stage"
 class PublicationAttempt:
     generation: str
     completion: str
+    token: str
 
 
 class StageWorkspace:
-    def __init__(self, path: Path, pid: int, birth: str) -> None:
-        self.path, self.pid, self.birth = path, pid, birth
+    def __init__(self, path: Path, pid: int, birth: str, publication: ModuleType) -> None:
+        self.path, self.pid, self.birth, self.publication = path, pid, birth, publication
         self.phase = "prepared"
         self.attempt: PublicationAttempt | None = None
 
-    def begin_publication(self, generation: str, completion: str) -> None:
-        self.attempt = PublicationAttempt(generation, completion)
+    def begin_publication(self, generation: str, completion: str) -> PublicationAttempt:
+        self.attempt = PublicationAttempt(generation, completion, uuid.uuid4().hex)
         self.mark("publishing")
+        return self.attempt
 
     def mark(self, phase: str) -> None:
-        temporary = self.path / f".phase-{uuid.uuid4().hex}.tmp"
-        self.phase = phase
+        fd, name = self.publication._temporary_file(self.path, ".phase-")
+        temporary = Path(name)
         try:
-            with os.fdopen(os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as file:
+            with os.fdopen(fd, "w", encoding="utf-8") as file:
                 data = {"schema": _SCHEMA, "phase": phase, "pid": self.pid, "birth": self.birth}
                 if self.attempt is not None:
-                    data.update(generation=self.attempt.generation, completion=self.attempt.completion)
+                    data.update(
+                        generation=self.attempt.generation, completion=self.attempt.completion, attempt=self.attempt.token,
+                    )
                 json.dump(data, file)
                 file.flush()
                 os.fsync(file.fileno())
-            temporary.replace(self.path / "custody.json")
+            self.publication.replace_selector(temporary, self.path / "custody.json")
             if os.name != "nt":
                 fd = os.open(self.path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
                 try:
                     os.fsync(fd)
                 finally:
                     os.close(fd)
+            self.phase = phase
         finally:
             temporary.unlink(missing_ok=True)
 
 
 def _archive_settled(
     workspace: Path, publication: ModuleType, reconcile: Callable[[PublicationAttempt], None] | None = None,
+    authorize: Callable[[], None] | None = None,
 ) -> None:
     from zdd.process_exit import observe_original_exit
 
@@ -98,11 +104,11 @@ def _archive_settled(
         state = publication.state_path(marker, private=True, max_bytes=4096)
         if state is None:
             raise refuse()
-        data = json.loads(publication.CopyPublication._bytes(marker, state))
+        data = json.loads(publication.CopyPublication._bytes(marker, state), object_pairs_hook=publication._pairs)
         if (
             not isinstance(data, dict) or set(data) not in (
                 {"schema", "phase", "pid", "birth"},
-                {"schema", "phase", "pid", "birth", "generation", "completion"},
+                {"schema", "phase", "pid", "birth", "generation", "completion", "attempt"},
             )
             or data["schema"] != _SCHEMA or not isinstance(data["phase"], str)
             or type(data["pid"]) is not int or data["pid"] <= 0
@@ -111,31 +117,58 @@ def _archive_settled(
             or publication.state_path(marker, private=True, max_bytes=4096) != state
         ):
             raise refuse()
+        def archive() -> None:
+            if publication.state_path(marker, private=True, max_bytes=4096) != state:
+                raise refuse()
+            publication._publish_receipt(workspace, workspace.with_name(f"{workspace.name}-retired-{uuid.uuid4().hex}"))
+
         if data["phase"] not in _SETTLED_PHASES:
-            generation, completion = data.get("generation"), data.get("completion")
+            generation, completion, token = data.get("generation"), data.get("completion"), data.get("attempt")
             if (
-                data["phase"] != "publisher-exited" or reconcile is None
+                data["phase"] != "publishing" or reconcile is None or authorize is None
                 or not isinstance(generation, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,255}", generation) is None
                 or generation.endswith(".") or not isinstance(completion, str)
                 or re.fullmatch(r"[0-9a-f]{64}", completion) is None
+                or not isinstance(token, str) or re.fullmatch(r"[0-9a-f]{32}", token) is None
             ):
                 raise refuse()
-            reconcile(PublicationAttempt(generation, completion))
-            if publication.state_path(marker, private=True, max_bytes=4096) != state:
-                raise refuse()
-        publication._publish_receipt(workspace, workspace.with_name(f"{workspace.name}-retired-{uuid.uuid4().hex}"))
+            authorize()
+            inputs = workspace.parent
+            with publication.target_leases(inputs, [inputs / "manager-project-release-publisher"]):
+                claim = workspace / "publisher.json"
+                registered = publication.state_path(claim, private=True, max_bytes=4096)
+                if registered is None:
+                    if os.path.lexists(workspace / "settlement.json"):
+                        raise refuse()
+                    # A child which has not registered can't act after the workspace moves.
+                    archive()
+                    return
+                process = json.loads(publication.CopyPublication._bytes(claim, registered), object_pairs_hook=publication._pairs)
+                if (
+                    not isinstance(process, dict) or process.get("schema") != "worktree-manager.project-release-publisher"
+                    or process.get("root") != str(inputs.parent)
+                    or (process.get("generation"), process.get("completion"), process.get("attempt"))
+                    != (generation, completion, token)
+                    or type(process.get("pid")) is not int or process["pid"] <= 0
+                    or not isinstance(process.get("birth"), str) or not process["birth"]
+                    or not observe_original_exit(process["pid"], process["birth"])
+                ):
+                    raise refuse()
+            reconcile(PublicationAttempt(generation, completion, token))
+        archive()
     except (OSError, ValueError, RecursionError) as error:
         raise refuse() from error
 
 
 def reconcile_previous_publication(
     inputs: Path, publication: ModuleType, reconcile: Callable[[PublicationAttempt], None],
+    authorize: Callable[[], None],
 ) -> None:
     workspace = inputs / _WORKSPACE
     if os.path.lexists(workspace):
         with publication.target_leases(inputs, [workspace]):
             if os.path.lexists(workspace):
-                _archive_settled(workspace, publication, reconcile)
+                _archive_settled(workspace, publication, reconcile, authorize)
 
 
 def has_retained_publication(inputs: Path) -> bool:
@@ -144,11 +177,13 @@ def has_retained_publication(inputs: Path) -> bool:
 
 def publication_receipt(
     result: subprocess.CompletedProcess[str], root: Path, generation: str, outcome: str, *, exit_code: int,
+    token: str,
 ) -> bool:
     lines = result.stdout.splitlines()
     try:
         return result.returncode == exit_code and bool(lines) and json.loads(lines[-1]) == {
             "schema": f"worktree-manager.project-release-{outcome}", "root": str(root), "generation": generation,
+            "attempt": token,
         }
     except (ValueError, RecursionError):
         return False
@@ -270,7 +305,7 @@ def release_staging_workspace(
             raise RuntimeError("Manager staging cannot establish its native owner")
         workspace.mkdir(mode=0o700)
         owner.callback(shutil.rmtree, workspace)
-        stage = StageWorkspace(workspace, pid, birth)
+        stage = StageWorkspace(workspace, pid, birth, publication)
         stage.mark("prepared")
         try:
             yield stage

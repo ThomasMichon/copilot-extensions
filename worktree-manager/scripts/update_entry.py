@@ -252,10 +252,13 @@ def owns_launcher(name: str, body: bytes | None) -> bool:
 
     Never executes any sibling helper file outside the digest-verified Manager payload.
     """
-    return (
-        body is not None
-        and hashlib.sha256(body).hexdigest() in _FALLBACK_OWNED_STUBS.get(name, frozenset())
+    if body is None:
+        return False
+    tag = rb"rem manager-installation: [0-9a-f]{64}\r\n" if name.endswith(".cmd") else (
+        rb"# manager-installation: [0-9a-f]{64}\n"
     )
+    stock = re.sub(rb"(?<=\n)" + tag + rb"\Z", b"", body)
+    return hashlib.sha256(stock).hexdigest() in _FALLBACK_OWNED_STUBS.get(name, frozenset())
 
 
 def _publication_api(engine: Path) -> tuple[dict[str, Any], ModuleType]:

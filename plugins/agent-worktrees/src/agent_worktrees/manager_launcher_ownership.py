@@ -47,10 +47,13 @@ _OWNED_APPLICATION_RENDERERS = frozenset({
 
 
 def owns_launcher(name: str, body: bytes | None) -> bool:
-    return (
-        body is not None
-        and hashlib.sha256(body).hexdigest() in _OWNED_STUBS.get(name, ())
+    if body is None:
+        return False
+    tag = rb"rem manager-installation: [0-9a-f]{64}\r\n" if name.endswith(".cmd") else (
+        rb"# manager-installation: [0-9a-f]{64}\n"
     )
+    stock = re.sub(rb"(?<=\n)" + tag + rb"\Z", b"", body)
+    return hashlib.sha256(stock).hexdigest() in _OWNED_STUBS.get(name, ())
 
 
 def _rendered_launcher(name: str, root: Path, renderer: bytes) -> bytes | None:

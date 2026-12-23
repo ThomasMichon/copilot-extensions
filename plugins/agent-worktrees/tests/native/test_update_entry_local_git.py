@@ -29,6 +29,7 @@ BOOTSTRAP_SH = b"""#!/bin/sh
 git -C "$NATIVE_BOOTSTRAP_GIT_REPO" rev-parse --is-bare-repository > "$NATIVE_BOOTSTRAP_GIT_PROOF" || exit $?
 printf '%s\\0' "$@" > "$NATIVE_BOOTSTRAP_ARGS"
 printf '%s' "$0" > "$NATIVE_BOOTSTRAP_PATH"
+printf '%s' "$WORKTREE_MANAGER_ROOT" > "$NATIVE_BOOTSTRAP_ROOT"
 exit 73
 """
 BOOTSTRAP_PS1 = b"""$ErrorActionPreference = 'Stop'
@@ -38,6 +39,7 @@ if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 $json = ConvertTo-Json -Compress -InputObject @($args)
 [IO.File]::WriteAllText($env:NATIVE_BOOTSTRAP_ARGS, $json)
 [IO.File]::WriteAllText($env:NATIVE_BOOTSTRAP_PATH, $PSCommandPath)
+[IO.File]::WriteAllText($env:NATIVE_BOOTSTRAP_ROOT, $env:WORKTREE_MANAGER_ROOT)
 exit 73
 """
 
@@ -181,6 +183,7 @@ def test_update_entry_native_local_git(
         "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG_PARAMETERS",
         "COPILOT_EXTENSIONS_CONTEXT", "COPILOT_EXTENSIONS_COMMAND_LIFECYCLE",
         "AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", "AGENT_WORKTREES_UPDATE_CONTEXT",
+        "WORKTREE_MANAGER_ROOT",
         "PYTHONHOME", "PYTHONPATH", "PYTHONEXECUTABLE", "VIRTUAL_ENV",
     ):
         env.pop(name, None)
@@ -204,21 +207,24 @@ def test_update_entry_native_local_git(
     registry = root / "empty-provider-registry"
     registry.mkdir()
     repo = _local_git_source(root, git, env)
-    manager = home / ".worktree-manager"
-    manager.mkdir()
+    suite = home / ".copilot-extensions"
+    suite.mkdir()
+    (suite / "install-footprint").write_text("new\n", encoding="ascii")
+    manager = root / "explicit Manager" if runtime == "failing" else suite / "apps/worktree-manager"
+    manager.mkdir(parents=True)
     (manager / "current-version").write_text("missing-selected-manager\n")
     (manager / "config.toml").write_text(
         f"[source]\nrepo = {json.dumps(repo.as_uri())}\nref = {json.dumps(REF)}\n",
     )
-    if front == "git-sh":
-        manifest = json.loads(
-            (REPO / "worktree-manager/references/control-plane-provider.json").read_text(
-                encoding="utf-8",
-            )
-        )
-        manifest["provider_root"] = str(manager)
-        manifest["command"] = [str(local_bin / "worktree-manager.cmd")]
-        (registry / "worktree-manager.json").write_text(json.dumps(manifest), encoding="utf-8")
+    manifest = json.loads(
+        (REPO / "worktree-manager/references/control-plane-provider.json").read_text(encoding="utf-8"),
+    )
+    manifest["provider_root"] = str(home / ".worktree-manager")
+    manifest["command"] = [str(local_bin / ("worktree-manager.cmd" if windows else "worktree-manager"))]
+    stale_card = registry / "worktree-manager.json"
+    stale_card.write_text(json.dumps(manifest), encoding="utf-8")
+    if runtime == "failing":
+        env["WORKTREE_MANAGER_ROOT"] = str(manager)
     for name in (
         "agent-worktrees", "agent-worktrees.cmd", "agent-worktrees.ps1",
         "agent-worktrees-update-entry.sh", "agent-worktrees-update-entry.ps1",
@@ -237,13 +243,14 @@ def test_update_entry_native_local_git(
     _poison_old_runtime(home, runtime == "failing")
     env.update({
         "HOME": str(home), "USERPROFILE": str(home),
-        "WORKTREE_MANAGER_ROOT": str(manager), "AGENT_SCRATCH_ROOT": str(scratch),
+        "AGENT_SCRATCH_ROOT": str(scratch),
         "WORKTREE_MANAGER_BOOTSTRAP_REPO": repo.as_uri(),
         "WORKTREE_MANAGER_BOOTSTRAP_REF": REF,
         "AGENT_WORKTREES_CONTROL_PLANE_PROVIDERS_DIR": str(registry),
         "AGENT_WORKTREES_NO_SELFPROVISION": "1",
         "NATIVE_BOOTSTRAP_ARGS": str(root / "fresh.args"),
         "NATIVE_BOOTSTRAP_PATH": str(root / "fresh.path"),
+        "NATIVE_BOOTSTRAP_ROOT": str(root / "fresh.root"),
         "NATIVE_BOOTSTRAP_GIT_REPO": str(repo),
         "NATIVE_BOOTSTRAP_GIT_PROOF": str(root / "fresh.git"),
         "NATIVE_OLD_INTERPRETER": str(root / "old-interpreter"),
@@ -254,8 +261,10 @@ def test_update_entry_native_local_git(
         "VIRTUAL_ENV": str(root / "missing-old-venv"),
         "GIT_TRACE": str(root / "real-git.trace"),
     })
-    flags = ["update", "--force", "--skip-modules", "module with spaces", "--no-anchor-sync"]
+    flags = ["update", "--no-project-controller", "--force", "--skip-modules", "module with spaces", "--no-anchor-sync"]
+    command: list[str] | str
     if windows:
+        flags.append("--supervised-debug")
         system = Path(os.environ["SystemRoot"]) / "System32"
         env["PATH"] = os.pathsep.join(map(str, (
             local_bin, Path(git).parent, Path(shell).parent, system,
@@ -294,11 +303,15 @@ def test_update_entry_native_local_git(
             ]
     else:
         for name in ("git", "bash", "dirname", "awk", "date", "mktemp", "rm", "rmdir"):
-            (local_bin / name).symlink_to(shutil.which(name))
+            executable = shutil.which(name)
+            assert executable is not None, f"Native bootstrap test requires {name}"
+            (local_bin / name).symlink_to(executable)
         env["PATH"] = str(local_bin)
         command = [shell, str(local_bin / "native-fixture"), *flags]
     result = _run(command, env=env, cwd=root)
     assert result.returncode == EXIT, result.stderr.decode(errors="replace")
+    assert Path((root / "fresh.root").read_text(encoding="utf-8")) == manager
+    assert json.loads(stale_card.read_text(encoding="utf-8")) == manifest
     assert (root / "fresh.git").read_text(encoding="utf-8").strip() == "true"
     if windows:
         args = json.loads((root / "fresh.args").read_text(encoding="utf-8"))
