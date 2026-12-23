@@ -147,7 +147,7 @@ def test_refine_config_from_master_adopts_spaced_ado_and_trusts_master_source(
     assert untouched.source == "inferred"
 
 
-def test_refine_config_from_master_survives_master_outage(
+def test_refine_config_from_master_survives_outage_only_for_concrete_bindings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     broken = _FakeMasterClient(
@@ -157,20 +157,39 @@ def test_refine_config_from_master_survives_master_outage(
         "agent_pull_requests.master_cli.resolve_client_for_args",
         lambda *_a, **_k: broken,
     )
-    base = ResolvedRepoConfig(
+    # Unbound (binding_concrete=False) target MUST fail closed rather than silently defaulting to public github.com:
+    unbound = ResolvedRepoConfig(
         repo="owner/repo",
         protocol="github",
         perspective="author",
         source="inferred",
         binding_concrete=False,
     )
+    with pytest.raises(MasterUnavailableError) as exc_info:
+        refine_config_from_master(
+            SimpleNamespace(protocol=None, api_base=None, master_config=None),
+            "owner/repo",
+            unbound,
+            state_root=tmp_path,
+        )
+    assert exc_info.value.code == "master_unreachable"
+
+    # Concrete local/explicit binding (binding_concrete=True) survives outage cleanly for direct fallback:
+    concrete = ResolvedRepoConfig(
+        repo="owner/repo",
+        protocol="github",
+        perspective="author",
+        api_base="",
+        source="inferred",
+        binding_concrete=True,
+    )
     out, _ = refine_config_from_master(
         SimpleNamespace(protocol=None, api_base=None, master_config=None),
         "owner/repo",
-        base,
+        concrete,
         state_root=tmp_path,
     )
-    assert out == base
+    assert out == concrete
 
 
 def test_resolve_driver_token_accepts_master_bound_ado_and_refuses_inferred(
@@ -833,7 +852,7 @@ def test_discovery_timeout_backoff_bounds_master_attempts_across_status_and_wait
                 protocol="github",
                 perspective="reviewer",
                 source="inferred",
-                binding_concrete=False,
+                binding_concrete=True,
             ),
         ),
     )

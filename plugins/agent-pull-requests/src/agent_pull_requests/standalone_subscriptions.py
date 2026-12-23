@@ -630,16 +630,29 @@ def refine_config_from_master(
         return config, None
     if client is None:
         return config, None
-    if _active_master_outage(client) is not None:
-        return config, client
+    def _handle_outage(exc: Any, *clients: Any) -> tuple[ResolvedRepoConfig, Any]:
+        if master_fallback_code(exc) is None:
+            raise exc
+        if exc.code in _MASTER_OUTAGE_BACKOFF_CODES:
+            for item in clients:
+                _record_master_outage(item, exc)
+        if not config.binding_concrete:
+            raise MasterUnavailableError(
+                exc.code,
+                f"{exc}; target {repo!r} has no concrete local binding — "
+                "pass explicit --protocol/--api-base or bind the repository locally",
+                retryable=getattr(exc, "retryable", False),
+                refresh_hint_sent=getattr(exc, "refresh_hint_sent", False),
+            ) from exc
+        return config, clients[-1]
+
+    existing_outage = _active_master_outage(client)
+    if existing_outage is not None:
+        return _handle_outage(existing_outage, client)
     try:
         scoped = client.for_repo(repo) if hasattr(client, "for_repo") else client
     except MasterUnavailableError as exc:
-        if master_fallback_code(exc) is None:
-            raise
-        if exc.code in _MASTER_OUTAGE_BACKOFF_CODES:
-            _record_master_outage(client, exc)
-        return config, client
+        return _handle_outage(exc, client)
     except (ValueError, OSError):
         return config, client
     explicit_proto = normalize_protocol(getattr(args, "protocol", None))
@@ -653,17 +666,13 @@ def refine_config_from_master(
     if config.binding_concrete and config.source != "inferred":
         return config, scoped
 
-    if _active_master_outage(scoped) is not None:
-        return config, scoped
+    scoped_outage = _active_master_outage(scoped)
+    if scoped_outage is not None:
+        return _handle_outage(scoped_outage, client, scoped)
     try:
         target = scoped.resolve_target(repo)
     except MasterUnavailableError as exc:
-        if master_fallback_code(exc) is None:
-            raise
-        if exc.code in _MASTER_OUTAGE_BACKOFF_CODES:
-            _record_master_outage(client, exc)
-            _record_master_outage(scoped, exc)
-        return config, scoped
+        return _handle_outage(exc, client, scoped)
     except (ValueError, OSError):
         return config, scoped
     if target is None:
@@ -676,12 +685,7 @@ def refine_config_from_master(
     try:
         binding = scoped._binding(target)
     except MasterUnavailableError as exc:
-        if master_fallback_code(exc) is None:
-            raise
-        if exc.code in _MASTER_OUTAGE_BACKOFF_CODES:
-            _record_master_outage(client, exc)
-            _record_master_outage(scoped, exc)
-        return config, scoped
+        return _handle_outage(exc, client, scoped)
     except (ValueError, OSError):
         return config, scoped
 
