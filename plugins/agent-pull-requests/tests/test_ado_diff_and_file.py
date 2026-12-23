@@ -208,8 +208,10 @@ def test_ado_diff_synthesis_lineage_renames_deletes_binary_oversize_and_path_fil
         assert "diff --git a/src/edit.py b/src/edit.py" in diff_text
         assert "-old\n+new\n" in diff_text
         assert "\\ No newline at end of file" in diff_text
-        assert "new file mode 100644" in diff_text and "+hello\n+world\n" in diff_text
-        assert "deleted file mode 100644" in diff_text and "-bye\n" in diff_text
+        assert "--- /dev/null\n+++ b/src/added.py" in diff_text and "+hello\n+world\n" in diff_text
+        assert "new file mode 100644" not in diff_text
+        assert "--- a/src/removed.py\n+++ /dev/null" in diff_text and "-bye\n" in diff_text
+        assert "deleted file mode 100644" not in diff_text
         assert "rename from src/old_name.py\nrename to src/new_name.py" in diff_text
         # Split sourceRename entry was deduplicated (no bogus deleted file mode for old_name.py).
         assert "diff --git a/src/old_name.py b/src/old_name.py" not in diff_text
@@ -639,4 +641,75 @@ def test_review_round1_fixes_merge_base_fail_closed_quoted_renames_attempt_cap_a
     assert "warning: incomplete diff" in captured.err
     assert "1 file(s) omitted" in captured.err
     assert "diff truncated" in captured.err
+
+
+def test_review_round2_fixes_lf_only_splitting_and_git_modes() -> None:
+    """Regression coverage for Copilot Round 2 review findings on PR #17134."""
+    from agent_pull_requests.protocol_azure_devops_diff import _synthesize_unified_diff
+    from agent_pull_requests.protocol_file_helpers import build_file_payload
+
+    # 1. File line slicing splits strictly on LF, ignoring Unicode U+2028 and bare CR.
+    raw = "alpha\u2028new\rbare\n".encode("utf-8")
+    f_all = build_file_payload(
+        repo="o/r", number=1, provider="github", path="a.txt", ref="head",
+        commit_sha="1" * 40, raw=raw,
+    )
+    assert f_all["total_lines"] == 1 and f_all["start_line"] == 1 and f_all["end_line"] == 1
+    f_line2 = build_file_payload(
+        repo="o/r", number=1, provider="github", path="a.txt", ref="head",
+        commit_sha="1" * 40, raw=raw, start_line=2, end_line=2,
+    )
+    assert f_line2["content"] == "" and f_line2["start_line"] is None and f_line2["end_line"] is None
+
+    # 2. Diff path filtering splits strictly on LF so embedded U+2028 + 'diff --git' never truncates a hunk.
+    tricky_diff = (
+        "diff --git a/real.txt b/real.txt\n"
+        "--- a/real.txt\n"
+        "+++ b/real.txt\n"
+        "@@ -1 +1,2 @@\n"
+        " keep\n"
+        "+one\u2028diff --git a/other.txt b/other.txt\n"
+        "diff --git a/other.txt b/other.txt\n"
+        "--- a/other.txt\n"
+        "+++ b/other.txt\n"
+        "@@ -1 +1 @@\n"
+        "-x\n"
+        "+y\n"
+    )
+    kept = filter_unified_diff_by_paths(tricky_diff, ("real.txt",))
+    assert "+one\u2028diff --git a/other.txt b/other.txt\n" in kept
+    assert "-x\n+y\n" not in kept
+
+    # 3. Synthesized ADO diff splits strictly on LF (correct @@ -1 +1 @@ and no spurious no-newline marker).
+    hunk, omit = _synthesize_unified_diff(
+        "u.txt", "u.txt", "alpha\u2028old\n".encode("utf-8"), "alpha\u2028new\n".encode("utf-8"),
+        is_add=False, is_delete=False, is_rename=False,
+    )
+    assert omit is None
+    assert "@@ -1 +1 @@\n" in hunk
+    assert "\\ No newline at end of file" not in hunk
+
+    # 4. Known Git modes are preserved (executable / symlink / mode-only edit); unknown mode-only edit reports omission.
+    exec_add, _ = _synthesize_unified_diff(
+        "run.sh", "run.sh", b"", b"#!/bin/sh\n",
+        is_add=True, is_delete=False, is_rename=False, head_mode="100755",
+    )
+    assert "new file mode 100755\n" in exec_add
+    sym_del, _ = _synthesize_unified_diff(
+        "link", "link", b"target", b"",
+        is_add=False, is_delete=True, is_rename=False, base_mode="120000",
+    )
+    assert "deleted file mode 120000\n" in sym_del
+    mode_only_known, mode_omit_known = _synthesize_unified_diff(
+        "run.sh", "run.sh", b"#!/bin/sh\n", b"#!/bin/sh\n",
+        is_add=False, is_delete=False, is_rename=False, base_mode="100644", head_mode="100755",
+    )
+    assert mode_omit_known is None
+    assert "old mode 100644\nnew mode 100755\n" in mode_only_known
+    mode_only_unknown, mode_omit_unknown = _synthesize_unified_diff(
+        "run.sh", "run.sh", b"#!/bin/sh\n", b"#!/bin/sh\n",
+        is_add=False, is_delete=False, is_rename=False,
+    )
+    assert mode_only_unknown == "" and mode_omit_unknown == "mode_or_metadata_only"
+
 

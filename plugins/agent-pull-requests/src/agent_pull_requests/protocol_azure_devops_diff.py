@@ -22,6 +22,7 @@ from .protocol_file_helpers import (
     is_binary_bytes,
     normalize_diff_path_filters,
     normalize_file_path,
+    split_lf_lines,
     validate_file_bounds,
     validate_file_ref,
 )
@@ -195,6 +196,16 @@ def _change_tokens(change_type: str) -> frozenset[str]:
     )
 
 
+def _normalize_git_mode(raw: Any) -> str:
+    if isinstance(raw, int):
+        text = oct(raw).removeprefix("0o")
+    elif isinstance(raw, str):
+        text = raw.strip()
+    else:
+        return ""
+    return text if len(text) == 6 and all(ch in "01234567" for ch in text) else ""
+
+
 def _synthesize_unified_diff(
     old_rel: str,
     new_rel: str,
@@ -204,6 +215,8 @@ def _synthesize_unified_diff(
     is_add: bool,
     is_delete: bool,
     is_rename: bool,
+    base_mode: str = "",
+    head_mode: str = "",
 ) -> tuple[str, str | None]:
     """Synthesize one git-formatted unified diff section, detecting binary content."""
     if is_binary_bytes(base_bytes) or is_binary_bytes(head_bytes):
@@ -212,21 +225,27 @@ def _synthesize_unified_diff(
         marker = f"diff --git a/{old_rel} b/{new_rel}\nBinary files {a_lbl} and {b_lbl} differ\n"
         return marker, "binary"
 
-    base_lines = base_bytes.decode("utf-8").splitlines(keepends=True)
-    head_lines = head_bytes.decode("utf-8").splitlines(keepends=True)
+    base_lines = split_lf_lines(base_bytes.decode("utf-8"))
+    head_lines = split_lf_lines(head_bytes.decode("utf-8"))
     fromfile = "/dev/null" if is_add else f"a/{old_rel}"
     tofile = "/dev/null" if is_delete else f"b/{new_rel}"
 
     header_parts = [f"diff --git a/{old_rel} b/{new_rel}\n"]
     if is_add:
-        header_parts.append("new file mode 100644\n")
+        if head_mode:
+            header_parts.append(f"new file mode {head_mode}\n")
     elif is_delete:
-        header_parts.append("deleted file mode 100644\n")
-    elif is_rename and old_rel != new_rel:
-        if base_lines == head_lines:
-            header_parts.append("similarity index 100%\n")
-        header_parts.append(f"rename from {old_rel}\n")
-        header_parts.append(f"rename to {new_rel}\n")
+        if base_mode:
+            header_parts.append(f"deleted file mode {base_mode}\n")
+    else:
+        if base_mode and head_mode and base_mode != head_mode:
+            header_parts.append(f"old mode {base_mode}\n")
+            header_parts.append(f"new mode {head_mode}\n")
+        if is_rename and old_rel != new_rel:
+            if base_lines == head_lines:
+                header_parts.append("similarity index 100%\n")
+            header_parts.append(f"rename from {old_rel}\n")
+            header_parts.append(f"rename to {new_rel}\n")
 
     raw_diff = list(
         difflib.unified_diff(
@@ -234,9 +253,12 @@ def _synthesize_unified_diff(
         )
     )
     if not raw_diff:
-        if is_add or is_delete or (is_rename and old_rel != new_rel):
+        if is_add or is_delete:
+            header_parts.append(f"--- {fromfile}\n+++ {tofile}\n")
             return "".join(header_parts), None
-        return "", None
+        if (is_rename and old_rel != new_rel) or (base_mode and head_mode and base_mode != head_mode):
+            return "".join(header_parts), None
+        return "", "mode_or_metadata_only"
 
     out_lines: list[str] = list(header_parts)
     for idx, line in enumerate(raw_diff):
@@ -298,6 +320,14 @@ def _collect_iteration_changes(
             }
             if raw_path and original_path and original_path != raw_path:
                 rec["original_path"] = original_path
+            head_mode = _normalize_git_mode(item_dict.get("mode") or entry.get("mode"))
+            base_mode = _normalize_git_mode(
+                item_dict.get("originalMode") or entry.get("originalMode")
+            )
+            if head_mode:
+                rec["mode"] = head_mode
+            if base_mode:
+                rec["original_mode"] = base_mode
             changed_files.append(rec)
         raw_next_skip = c_data.get("nextSkip")
         raw_next_top = c_data.get("nextTop")
@@ -443,6 +473,8 @@ def fetch_ado_diff(
         hunk, omit_reason = _synthesize_unified_diff(
             old_rel, new_rel, base_bytes, head_bytes,
             is_add=is_add, is_delete=is_delete, is_rename=is_rename,
+            base_mode=entry.get("original_mode", ""),
+            head_mode=entry.get("mode", ""),
         )
         if hunk:
             hunk_bytes = len(hunk.encode("utf-8"))

@@ -95,6 +95,17 @@ def is_binary_bytes(raw: bytes) -> bool:
     return False
 
 
+def split_lf_lines(text: str) -> list[str]:
+    """Split text strictly on LF (``\\n``) while preserving terminators to match Git."""
+    if not text:
+        return []
+    parts = text.split("\n")
+    lines = [part + "\n" for part in parts[:-1]]
+    if parts[-1]:
+        lines.append(parts[-1])
+    return lines
+
+
 def build_file_payload(
     *,
     repo: str,
@@ -126,7 +137,7 @@ def build_file_payload(
             "content": "",
         }
     text = raw.decode("utf-8")
-    lines = text.splitlines(keepends=True)
+    lines = split_lf_lines(text)
     total_lines = len(lines)
     if start_line is not None or end_line is not None:
         eff_start = start_line if start_line is not None else 1
@@ -293,7 +304,7 @@ def filter_unified_diff_by_paths(diff_text: str, paths: tuple[str, ...]) -> str:
     wanted = set(paths)
     sections: list[list[str]] = []
     current: list[str] | None = None
-    for line in diff_text.splitlines(keepends=True):
+    for line in split_lf_lines(diff_text):
         if line.startswith("diff --git "):
             if current is not None:
                 sections.append(current)
@@ -626,6 +637,7 @@ __all__ = [
     "is_binary_bytes",
     "normalize_diff_path_filters",
     "normalize_file_path",
+    "split_lf_lines",
     "validate_file_bounds",
     "validate_file_ref",
 ]
