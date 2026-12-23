@@ -7,30 +7,29 @@ import json
 import os
 import sys
 import time
+from types import ModuleType
+from typing import Any
 
 from . import sessions
 from . import output
 
 
-def _core():
+def _core() -> ModuleType:
     from . import __main__ as core
 
     return core
 
+def _read_hook_stdin() -> dict[str, Any] | None:
+    result: dict[str, Any] | None = _core()._read_hook_stdin()
+    return result
 
 
+def _run_session_lifecycle(payload: dict[str, Any], *, deadline: float) -> dict[str, Any]:
+    result: dict[str, Any] = _core()._run_session_lifecycle(payload, deadline=deadline)
+    return result
 
 
-
-def _read_hook_stdin(*args, **kwargs):
-    return _core()._read_hook_stdin(*args, **kwargs)
-
-
-def _run_session_lifecycle(*args, **kwargs):
-    return _core()._run_session_lifecycle(*args, **kwargs)
-
-
-def add_parsers(sub) -> None:
+def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     sp = sub.add_parser(
         "session-lifecycle",
         help="Run the combined Copilot session-start lifecycle hook",
@@ -56,6 +55,10 @@ def add_parsers(sub) -> None:
         help="Resolve one live session's authoritative mux/process binding",
     )
     sp.add_argument("--session-id", required=True, help="Exact Copilot session id")
+    sp.add_argument(
+        "--telemetry-origin", action="store_true",
+        help="Read the direct managed-session telemetry origin instead of mux details",
+    )
     sp.add_argument(
         "--json", action="store_true", help="Emit JSON (the default; accepted for consistency)"
     )
@@ -111,9 +114,15 @@ def cmd_session_binding(args: argparse.Namespace) -> int:
     ``found`` keeps its meaning (a live mux binding). ``terminal`` is the
     terminal identity recorded at session start for any session, mux or not.
     """
+    session_id = getattr(args, "session_id", None)
+    if getattr(args, "telemetry_origin", False):
+        from .telemetry_origin import origin_report
+
+        output._json_output(origin_report(session_id))
+        return 0
+
     from . import terminal_identity
 
-    session_id = getattr(args, "session_id", None)
     binding = sessions.mux_binding_for_session(session_id) if session_id else None
     try:
         terminal = terminal_identity.read_session_terminal(session_id)
