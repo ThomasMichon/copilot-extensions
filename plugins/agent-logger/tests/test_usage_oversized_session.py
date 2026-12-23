@@ -1230,5 +1230,129 @@ def test_transcript_only_push_skips_unchanged_v1_and_v2_evidence_decoding(
     assert shard_loads == 0
 
 
+def test_unredacted_sync_repairs_same_size_newer_tampered_dest_shard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 5028469072: same-size newer-mtime tampered destination shard must be repaired."""
+    import os as _os
+
+    monkeypatch.setattr(usage_ledger, "MAX_RECORDS", 2)
+    monkeypatch.setattr(usage_ledger, "MAX_SESSION_RECORDS", 2 * usage_ledger.MAX_SHARDS)
+    cfg = _cfg(tmp_path, essential=False)
+    cfg._data["sync"]["usage_capture"] = False
+    sid = "tampered-dest-shard"
+    session = _create_session(cfg.sync_source, sid, include_transcript_usage=False)
+    coverage = {"session-store": "captured", "transcript": "captured"}
+    records = [
+        {
+            "source": "session-store",
+            "session_id": sid,
+            "values": {
+                "created_at": f"2026-01-01T00:00:{i:02d}Z",
+                "model": "model-a",
+                "api_call_id": f"c-{i}",
+                "input_tokens": 10,
+                "output_tokens": 2,
+            },
+        }
+        for i in range(4)
+    ]
+    assert merge_session_evidence_pages(session, sid, [records], coverage=coverage)
+    assert engine.run_sync(cfg) == 0
+
+    published = tmp_path / "dest" / "synthetic" / "session-state" / sid
+    pub_manifest = json.loads((published / ARTIFACT).read_text(encoding="utf-8"))
+    shard_name = pub_manifest["shards"][0]["name"]
+    dst_shard = published / shard_name
+    orig_bytes = dst_shard.read_bytes()
+    tampered = orig_bytes.replace(b'"input_tokens": 10', b'"input_tokens": 99', 1)
+    assert len(tampered) == len(orig_bytes)
+    dst_shard.write_bytes(tampered)
+    st = dst_shard.stat()
+    _os.utime(dst_shard, ns=(st.st_atime_ns, st.st_mtime_ns + 10_000_000_000))
+
+    # Append transcript-only change and push; sync must detect the revision change and repair the shard.
+    with (session / "events.jsonl").open("a", encoding="utf-8") as fh:
+        fh.write(
+            json.dumps(
+                {"id": "ev-2", "type": "assistant.message", "timestamp": "2026-01-01T00:01:00Z"}
+            )
+            + "\n"
+        )
+    assert engine.run_sync(cfg) == 0
+    assert dst_shard.read_bytes() == orig_bytes
+    pub_ref = SessionRef(id=sid, kind="live", path=published, store=published.parent)
+    stats = analytics.analyze_session(pub_ref, machine="synthetic")
+    assert stats is not None
+    assert stats["usage"]["by_model"]["model-a"]["calls"] == 4
+    assert stats["usage"]["by_model"]["model-a"]["input_tokens_total"] == 40
+
+
+def test_redacted_same_size_same_mtime_post_rename_failure_retains_new_shards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 5028469006: post-rename fsync failure with same (size, mtime) keeps new shards."""
+    import os as _os
+    from agent_logger.sync.targets import filesystem as fs_mod
+
+    monkeypatch.setattr(usage_ledger, "MAX_RECORDS", 2)
+    monkeypatch.setattr(usage_ledger, "MAX_SESSION_RECORDS", 2 * usage_ledger.MAX_SHARDS)
+    data = _cfg(tmp_path, essential=True).as_dict()
+    data["sync"]["redact_secrets"] = True
+    data["sync"]["usage_capture"] = False
+    cfg = Config(data, tmp_path / "home")
+    sid = "same-size-mtime-post"
+    session = _create_session(cfg.sync_source, sid, include_transcript_usage=False)
+    (session / "workspace.yaml").write_text(f"id: {sid}\n", encoding="utf-8")
+    fake_secret = "ghp_" + "AbCdEf0123456789" * 2 + "XyZw"
+    coverage = {"session-store": "captured", "transcript": "captured"}
+
+    def _make(tag: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "source": "session-store",
+                "session_id": sid,
+                "values": {
+                    "created_at": f"2026-01-01T00:00:{i:02d}Z",
+                    "model": "model-a",
+                    "api_call_id": fake_secret if i == 0 else f"{tag}-{i:02d}",
+                    "input_tokens": 10,
+                    "output_tokens": 2,
+                },
+            }
+            for i in range(4)
+        ]
+
+    assert merge_session_evidence_pages(session, sid, [_make("aaa")], coverage=coverage)
+    assert engine.run_sync(cfg) == 0
+    published = tmp_path / "dest" / "synthetic" / "session-state" / sid
+    st_prior_src = (session / ARTIFACT).stat()
+
+    # Replace source with distinct same-size bundle B carrying the EXACT same source mtime_ns.
+    for child in list(session.iterdir()):
+        if is_usage_evidence_member(child.name):
+            child.unlink()
+    assert merge_session_evidence_pages(session, sid, [_make("bbb")], coverage=coverage)
+    assert (session / ARTIFACT).stat().st_size == st_prior_src.st_size
+    _os.utime(session / ARTIFACT, ns=(st_prior_src.st_atime_ns, st_prior_src.st_mtime_ns))
+
+    real_replace = fs_mod._durable_replace
+
+    def replace_then_fail_post_rename(src: Path, dst: Path) -> None:
+        real_replace(src, dst)
+        if dst.name == ARTIFACT:
+            raise OSError("simulated post-rename directory fsync failure")
+
+    monkeypatch.setattr(fs_mod, "_durable_replace", replace_then_fail_post_rename)
+    assert engine.run_sync(cfg) != 0
+
+    # Newly installed manifest and its shards must remain intact and readable!
+    pub_ref = SessionRef(id=sid, kind="live", path=published, store=published.parent)
+    stats = analytics.analyze_session(pub_ref, machine="synthetic")
+    assert stats is not None
+    assert stats["usage"]["by_model"]["model-a"]["calls"] == 4
+
+
+
 
 

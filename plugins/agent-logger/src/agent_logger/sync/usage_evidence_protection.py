@@ -315,6 +315,25 @@ def _atomic_write_verified_file(
         _fs._unlink_replace_target(temp)
 
 
+def _same_exact_revision(src: Path, dst: Path) -> bool:
+    """True when *src* and *dst* are ordinary regular files with identical size and mtime_ns."""
+    from agent_logger.sync.targets import filesystem as _fs
+
+    try:
+        s_info = _fs._lstat(src)
+        d_info = _fs._lstat(dst)
+    except OSError:
+        return False
+    if (
+        _fs.is_link_or_reparse(src, s_info.st_mode)
+        or not stat.S_ISREG(s_info.st_mode)
+        or _fs.is_link_or_reparse(dst, d_info.st_mode)
+        or not stat.S_ISREG(d_info.st_mode)
+    ):
+        return False
+    return s_info.st_size == d_info.st_size and s_info.st_mtime_ns == d_info.st_mtime_ns
+
+
 def _list_dest_shard_names(dst_session: Path) -> set[str]:
     from agent_logger.sync.targets import filesystem as _fs
 
@@ -370,7 +389,7 @@ def publish_unredacted_v2_evidence_bundle(
         fast_names = [e["name"] for e in raw_entries]
         if (
             all(
-                not _fs._needs_copy(src_session / name, dst_session / name)
+                _same_exact_revision(src_session / name, dst_session / name)
                 for name in fast_names
             )
             and _list_dest_shard_names(dst_session) == set(fast_names)

@@ -29,6 +29,7 @@ from agent_logger.sync.protected_archive_receipts import (
 from agent_logger.sync.usage_evidence_protection import (
     EvidenceBundleUnpublishedError,
     RedactedEvidenceFile,
+    _read_bounded_if_regular,
     is_v2_usage_evidence_manifest,
     redact_sharded_evidence_bundle,
     try_publish_unredacted_v2_member,
@@ -789,39 +790,38 @@ def _publish_protected(
                             hold(manifest_rel, entry)
                             continue
                         if bundle is not None:
-                            prior_dst_manifest = _regular_file_tuple(
-                                dst_session / _USAGE_EVIDENCE_ARTIFACT
+                            dst_manifest_path = dst_session / _USAGE_EVIDENCE_ARTIFACT
+                            prior_dst_manifest_bytes = _read_bounded_if_regular(
+                                dst_manifest_path, _USAGE_EVIDENCE_MAX_BYTES,
                             )
-                            newly_written_shards: list[Path] = []
+                            newly_created_shards: list[Path] = []
                             try:
                                 shard_results: list[
                                     tuple[RedactedEvidenceFile, tuple[int, int] | None, bool]
                                 ] = []
                                 for shard_item in bundle.shards:
                                     dst_shard = dst_session / shard_item.published_name
-                                    s_dest, s_replaced = _write_derived_bytes(
-                                        dst_shard,
-                                        shard_item,
-                                        compare_existing=True,
+                                    existed_before = os.path.lexists(
+                                        _fs._windows_extended_path(dst_shard)
                                     )
-                                    if s_replaced:
-                                        newly_written_shards.append(dst_shard)
+                                    s_dest, s_replaced = _write_derived_bytes(
+                                        dst_shard, shard_item, compare_existing=True,
+                                    )
+                                    if s_replaced and not existed_before:
+                                        newly_created_shards.append(dst_shard)
                                     shard_results.append((shard_item, s_dest, s_replaced))
                                 m_dest, m_replaced = _write_derived_bytes(
-                                    dst_session / bundle.manifest.published_name,
-                                    bundle.manifest,
-                                    compare_existing=True,
+                                    dst_manifest_path, bundle.manifest, compare_existing=True,
                                 )
                             except (OSError, ProtectedArchiveError) as exc:
-                                if (
-                                    _regular_file_tuple(dst_session / _USAGE_EVIDENCE_ARTIFACT)
-                                    == prior_dst_manifest
-                                ):
-                                    for created_shard in newly_written_shards:
+                                current_manifest_bytes = _read_bounded_if_regular(
+                                    dst_manifest_path, _USAGE_EVIDENCE_MAX_BYTES,
+                                )
+                                if current_manifest_bytes == prior_dst_manifest_bytes:
+                                    for created_shard in newly_created_shards:
                                         _fs._unlink_replace_target(created_shard)
                                 return PushResult(
-                                    ok=False,
-                                    detail=f"copy failed for {manifest_rel}: {exc}",
+                                    ok=False, detail=f"copy failed for {manifest_rel}: {exc}",
                                 )
                             keep_names = {s.published_name for s in bundle.shards}
                             _cleanup_stale_dest_shards(dst_session, keep_names)
