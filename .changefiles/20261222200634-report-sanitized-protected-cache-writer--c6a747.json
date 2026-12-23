@@ -1,0 +1,9 @@
+{
+  "comment": "Report sanitized protected-cache writer failure stages in selected-service maintenance.",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "patch"
+    }
+  ]
+}

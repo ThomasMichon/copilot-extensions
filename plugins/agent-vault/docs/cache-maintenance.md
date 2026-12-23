@@ -50,7 +50,8 @@ The existing full `ping` response adds `cache_maintenance`:
   "version": 1,
   "operations": ["populate", "verify"],
   "owner": "selected-service",
-  "returns_credentials": false
+  "returns_credentials": false,
+  "write_diagnostics": "stage-v1"
 }
 ```
 
@@ -61,6 +62,8 @@ enforcement. Consumers must select a supported running contract before sending
 the new action. Provider rollback to a resident without this declaration needs
 an explicit unsupported outcome, not a guessed invocation or effectful
 probe-and-replay. No provider retirement window is established by this addition.
+An older v1 provider may advertise maintenance without `write_diagnostics`;
+that provider supports the operations but cannot be assumed to report a stage.
 
 ## Request and result
 
@@ -104,6 +107,24 @@ enough: the value and generation must match a protected readback before
 `present: true` is returned. Neither success nor failure returns a credential.
 Missing values, locked state, unavailable protection and unverified writes have
 fixed, credential-free failures. Unknown effects are not permission to replay.
+
+For population, a failure may carry an additive v1 `write_stage`. The
+selected-service CLI reports only recognized stages, never the provider's raw
+error text, paths, or record details. Older providers can omit the field.
+
+| Stage | What could not be confirmed |
+|---|---|
+| `preparation` | The selected store, lock, or record was not ready for the write. |
+| `protection` | The primary data could not be prepared with its existing protection. |
+| `temporary-file` | The primary temporary file could not be staged completely. |
+| `replica` | The configured redundant copy step failed before primary replacement. |
+| `primary-replace` | The primary file replacement did not return success. |
+| `primary-sync` | The primary was replaced but its directory sync did not return success. |
+| `readback` | The post-write protected record could not be read or did not match the value and generation. |
+
+These are observed stages, not operating-system root causes or proof that
+no state changed. They do not authorize a retry, an alternate owner, or a
+change to protection. Verification alone does not report a writer stage.
 
 ## Custody and validation
 

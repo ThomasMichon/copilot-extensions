@@ -150,6 +150,45 @@ def test_qualified_extension_failure_never_replays_on_another_route(
     assert "fixture-private-reply-diagnostic" not in caplog.text
 
 
+@pytest.mark.parametrize(
+    ("code", "stage", "expected_stage"),
+    [
+        ("cache_write_failed", None, None),
+        ("cache_write_failed", "primary-replace", "primary-replace"),
+        ("cache_write_failed", "fixture-private-stage", None),
+        ("cache_unavailable", "readback", "readback"),
+    ],
+)
+def test_population_cli_keeps_only_allowlisted_writer_diagnostics(
+    selected: SelectedFixture, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], code: str, stage: str | None, expected_stage: str | None,
+) -> None:
+    repository = configure(selected, monkeypatch)
+    calls: list[str] = []
+
+    def send(request: dict[str, Any]) -> dict[str, Any]:
+        calls.append(request["action"])
+        if request["action"] == "ping":
+            return {"ok": True, "accepting_work": True, "cache_maintenance": cache_maintenance.describe()}
+        response: dict[str, Any] = {
+            "ok": False, "code": code, "error": "fixture-private-error",
+        }
+        if stage is not None:
+            response["write_stage"] = stage
+        return response
+
+    native_transport(monkeypatch, send)
+    assert cli.main(["--configuration-root", str(repository), "cache-populate"]) == 1
+    assert calls == ["ping", "cache-maintenance"]
+    stderr = capsys.readouterr().err
+    assert code in stderr and "verified 0/2 protected records" in stderr
+    assert "fixture-private-" not in stderr
+    if expected_stage is not None:
+        assert f"write_stage={expected_stage}" in stderr
+    else:
+        assert "write_stage=" not in stderr
+
+
 def test_malformed_extension_qualification_refuses_without_fallback(
     selected: SelectedFixture, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
