@@ -2,7 +2,7 @@
 """Select affected subsystems for .github/workflows/python-selection-native.yml.
 
 Reads changed paths from git (merge-base diff on pull_request) and emits boolean
-outputs for each subsystem so single-plugin PRs do not run all 14 subsystems.
+outputs for each subsystem so narrow PRs do not run the full native portfolio.
 Fails closed (all=true) on workflow_dispatch, shared-library changes, workflow
 edits, or unavailable diff history.
 """
@@ -19,6 +19,7 @@ from pathlib import Path
 
 SUBSYSTEMS: tuple[str, ...] = (
     "command_bootstrap",
+    "darwin_caller_owned",
     "index",
     "mcp",
     "codespaces",
@@ -53,6 +54,11 @@ _PLUGIN_PREFIX_MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
 # (checked before generic filename prefixes).
 _EXACT_PAYLOAD_TEST_MAP: dict[str, tuple[str, ...]] = {
     "libs/payload-invocation/tests/test_ssh_installer_registry.py": ("ssh", "bridge"),
+}
+
+# This test and its evidence assertion run only in the first macOS job.
+_EXACT_NATIVE_TEST_MAP: dict[str, tuple[str, ...]] = {
+    "libs/agent-procutil/tests/test_darwin_caller_owned.py": ("darwin_caller_owned",),
 }
 
 # Payload-invocation test filename prefixes -> affected subsystem(s).
@@ -140,7 +146,7 @@ def classify_paths(changed_paths: Sequence[str], *, trigger_paths: Sequence[str]
             for name in SUBSYSTEMS:
                 selected[name] = True
             return selected
-        matched: tuple[str, ...] | None = _EXACT_PAYLOAD_TEST_MAP.get(path)
+        matched = _EXACT_NATIVE_TEST_MAP.get(path) or _EXACT_PAYLOAD_TEST_MAP.get(path)
         if matched is None:
             for prefix, targets in _PLUGIN_PREFIX_MAP:
                 if path.startswith(prefix):
@@ -178,15 +184,16 @@ def changed_files_from_git(event: str, base: str, head: str, repo: Path) -> list
         if not merge_base:
             return None
         diff_output = subprocess.check_output(
-            ["git", "diff", "--name-only", merge_base, head],
+            ["git", "diff", "--no-renames", "--name-only", "-z", merge_base, head],
             cwd=repo,
-            text=True,
             stderr=subprocess.DEVNULL,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-    except (OSError, subprocess.SubprocessError):
+        if diff_output and not diff_output.endswith(b"\0"):
+            return None
+        return [path for path in diff_output.decode("utf-8").split("\0") if path]
+    except (OSError, subprocess.SubprocessError, UnicodeError):
         return None
-    return [line.strip() for line in diff_output.splitlines() if line.strip()]
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -3,4 +3,4 @@ description: 'Discover private knowledge bindings'
 alwaysApply: true
 ---
 
-Skill: `binding-knowledge` configures a harness's separate knowledge repository and state home.
+Prefer `binding-knowledge` to attach a separate knowledge repository. Resolve the state home before storing durable work; don't assume the source checkout owns it.

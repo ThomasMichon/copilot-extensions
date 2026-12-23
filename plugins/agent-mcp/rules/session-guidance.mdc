@@ -3,5 +3,5 @@ description: 'Find MCP bridges and CLI tool calls'
 alwaysApply: true
 ---
 
-PATH: `agent-mcp` inspects (`status`), bridges, calls and materializes MCP tools. Use the configured identity and scope.
-In the already-disclosed session folder, use `instructions/agent-mcp/session-guidance.instructions.md` if present; otherwise `.local/bin/agent-mcp` there or PATH.
+Prefer `agent-mcp` on PATH for configured MCP bridges: `status`, `diagnose <bridge>`, `call` or `materialize`. Keep the bound identity and scope.
+In the already-disclosed session folder use `instructions/agent-mcp/session-guidance.instructions.md` if present; fallback `.local/bin/agent-mcp` or PATH.

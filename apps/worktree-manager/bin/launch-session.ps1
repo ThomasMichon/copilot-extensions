@@ -623,12 +623,32 @@ if (Test-Path -LiteralPath $runtimeResolver -PathType Leaf) {
     . $runtimeResolver
 }
 
+function Resolve-SlotPython {
+    # Application-layout runtimes ship no co-deployed bin\resolve-runtime.ps1, so
+    # read the junction-free `current-version` marker (then `last-known-good`)
+    # directly -- the same order the resolver uses.
+    foreach ($marker in @('current-version', 'last-known-good')) {
+        $markerPath = Join-Path $RuntimeDir $marker
+        if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) { continue }
+        try { $version = ([IO.File]::ReadAllText($markerPath)).Trim() } catch { continue }
+        if ($version -notmatch '^[0-9][0-9A-Za-z._+-]*$') { continue }
+        $slot = Join-Path (Join-Path $RuntimeDir 'versions') $version
+        foreach ($relative in @('.venv\Scripts\python.exe', 'Scripts\python.exe')) {
+            $candidate = Join-Path $slot $relative
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+        }
+    }
+    return $null
+}
+
 function Resolve-RuntimePython {
     $AwPy = $null
-    if (-not (Test-Path -LiteralPath $runtimeResolver -PathType Leaf)) {
-        return $null
+    $AwFenced = $null
+    if (Test-Path -LiteralPath $runtimeResolver -PathType Leaf) {
+        . $runtimeResolver
     }
-    . $runtimeResolver
+    # A footprint-migration fence leaves $AwPy empty on purpose; never bypass it.
+    if (-not $AwPy -and -not $AwFenced) { $AwPy = Resolve-SlotPython }
     return $AwPy
 }
 
@@ -696,7 +716,7 @@ function Invoke-RuntimePreflight {
     return $false
 }
 
-$VenvPython = $AwPy
+$VenvPython = if ($AwPy) { $AwPy } else { Resolve-RuntimePython }
 
 if ($VenvPython -and (Test-Path -LiteralPath $VenvPython)) {
     Write-SetupLog "Venv resolved: $RuntimeDir"

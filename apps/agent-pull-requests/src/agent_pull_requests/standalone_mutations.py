@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +18,7 @@ from .cli_convergence import (
     convergence_enabled,
     sanitize_outbound_mentions,
 )
+from .create_attribution import append_source_comment, source_comments
 from .protocol_base import ProtocolError, normalize_review_event
 from .protocol_drivers import get_protocol_driver
 from .repo_config import ResolvedRepoConfig
@@ -71,15 +71,13 @@ from .standalone_worktree import (
     update_local_tracked_pr,
 )
 
-_SOURCE_MARKER_RE = re.compile(r"<!--\s*agent-worktrees:source\b[^>]*-->")
-
-
 def _preserve_source_marker(new_body: str, existing_body: str) -> str:
     """Preserve an existing ``agent-worktrees:source`` HTML marker when replacing PR body."""
-    if not existing_body:
-        return new_body
-    existing_markers = _SOURCE_MARKER_RE.findall(existing_body)
+    new_markers = source_comments(new_body)
+    existing_markers = source_comments(existing_body)
     if not existing_markers:
+        if new_markers:
+            raise ValueError("cannot introduce source attribution on a description edit")
         return new_body
     if len(existing_markers) > 1:
         raise ValueError(
@@ -87,7 +85,6 @@ def _preserve_source_marker(new_body: str, existing_body: str) -> str:
             "refusing to overwrite description"
         )
     marker = existing_markers[0]
-    new_markers = _SOURCE_MARKER_RE.findall(new_body)
     if len(new_markers) > 1:
         raise ValueError("replacement PR description contains multiple agent-worktrees:source markers")
     if len(new_markers) == 1:
@@ -97,8 +94,7 @@ def _preserve_source_marker(new_body: str, existing_body: str) -> str:
                 "omit the marker to preserve the original automatically"
             )
         return new_body
-    trimmed = new_body.rstrip()
-    return f"{trimmed}\n\n{marker}\n" if trimmed else f"{marker}\n"
+    return append_source_comment(new_body, marker)
 
 
 def _verify_expected_head(
@@ -161,7 +157,7 @@ def dispatch_standalone_verb(
     if cmd == "research":
         return run_research(args)
     if cmd == "author-capabilities":
-        return run_author_capabilities(args)
+        return run_author_capabilities(args, state_root=root)
     if cmd == "push":
         return run_push(args)
     if cmd == "update":
@@ -324,7 +320,7 @@ def run_update(
             raise ValueError("update requires at least one of --push, --title, --body, --body-file, or --reviewer")
 
         # Validate target PR, checkout remote binding, and metadata inputs BEFORE pushing.
-        repo, number, config = resolve_pr_target(args, verb="update")
+        repo, number, config = resolve_pr_target(args, verb="update", state_root=root)
         driver = get_protocol_driver(config.protocol)
         allow_mentions = bool(getattr(args, "allow_mentions", False))
         raw_title = getattr(args, "title", None)
@@ -448,7 +444,7 @@ def run_ready(
                 raise ValueError("--dry-run is disabled for ready")
             print(json.dumps(build_mutation_dry_run(args).to_dict(), indent=2, sort_keys=True))
             return 0
-        repo, number, config = resolve_pr_target(args, verb="ready")
+        repo, number, config = resolve_pr_target(args, verb="ready", state_root=root)
         driver = get_protocol_driver(config.protocol)
         result = driver.mark_ready(repo, number, config=config)
         result.setdefault("ok", True)
@@ -483,7 +479,7 @@ def run_nudge(
                 raise ValueError("--dry-run is disabled for nudge")
             print(json.dumps(build_mutation_dry_run(args).to_dict(), indent=2, sort_keys=True))
             return 0
-        repo, number, config = resolve_pr_target(args, verb="nudge")
+        repo, number, config = resolve_pr_target(args, verb="nudge", state_root=root)
         driver = get_protocol_driver(config.protocol)
         result = driver.request_review(repo, number, reviewer=config.reviewer, config=config)
         nudge_failed = result.get("supported") is False or result.get("requested") is False
@@ -529,7 +525,7 @@ def run_comment(
                 "refusing to discard retry identity on standalone comment"
             )
         body = _read_text_input(args, text_attr="body", file_attr="body_file", required=True)
-        repo, number, config = resolve_pr_target(args, verb="comment")
+        repo, number, config = resolve_pr_target(args, verb="comment", state_root=root)
         driver = get_protocol_driver(config.protocol)
         _verify_expected_head(driver, repo, number, getattr(args, "expected_head", None), config=config)
         result = driver.post_comment(repo, number, body, config=config)
@@ -573,7 +569,7 @@ def run_review(
             )
         event = normalize_review_event(str(raw_event))
         body = _read_text_input(args, text_attr="body", file_attr="body_file", required=False)
-        repo, number, config = resolve_pr_target(args, verb="review")
+        repo, number, config = resolve_pr_target(args, verb="review", state_root=root)
         driver = get_protocol_driver(config.protocol)
         observed_head = _verify_expected_head(
             driver, repo, number, getattr(args, "expected_head", None), config=config,
@@ -626,7 +622,7 @@ def run_thread_resolution(
                 f"guarded {args.command} (--expected-candidate/--expected-thread/--operation-id) "
                 "requires an explicit --worktrees-command"
             )
-        repo, number, config = resolve_pr_target(args, verb=str(args.command))
+        repo, number, config = resolve_pr_target(args, verb=str(args.command), state_root=root)
         driver = get_protocol_driver(config.protocol)
         result = driver.set_thread_resolved(
             repo, number, str(args.thread), resolved=resolved, config=config,
@@ -682,7 +678,7 @@ def run_close_or_abandon(
             raise ValueError(
                 f"{args.command} requires explicit --confirm to close the pull request without merging"
             )
-        repo, number, config = resolve_pr_target(args, verb=str(args.command))
+        repo, number, config = resolve_pr_target(args, verb=str(args.command), state_root=root)
         driver = get_protocol_driver(config.protocol)
         _verify_expected_head(driver, repo, number, getattr(args, "expected_head", None), config=config)
         if is_abandon:
