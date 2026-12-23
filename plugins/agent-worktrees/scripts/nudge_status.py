@@ -155,7 +155,7 @@ def _cached_repo_worktree_dirs(home: Path, repos_dir: Path) -> list[Path]:
     projects: list[str] = []
     try:
         for entry in repos_dir.iterdir():
-            if entry.is_dir() and (entry / "worktrees").is_dir():
+            if entry.is_dir():
                 projects.append(entry.name)
     except OSError:
         return []

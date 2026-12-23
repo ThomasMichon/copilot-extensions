@@ -237,6 +237,9 @@ def test_nudge_status_uses_app_and_repos_roots_on_cold_new_footprint(
     assert repos_scans == 0
 
     # 2. Non-standard checkout layout scans once, caches by mtime, and reuses the cache.
+    # Also seed an existing repo without a worktrees/ dir yet so we prove first-worktree
+    # creation is discovered without needing repos_dir mtime to change.
+    (home / ".copilot-extensions" / "repos" / "later-repo").mkdir(parents=True)
     checkout = tmp_path / "src" / "wt-cold-1"
     checkout.mkdir(parents=True)
     tracking = home / ".copilot-extensions" / "repos" / "demo" / "worktrees" / "wt-cold-1.yaml"
@@ -245,6 +248,18 @@ def test_nudge_status_uses_app_and_repos_roots_on_cold_new_footprint(
     assert nudge._find_tracking_yaml(str(checkout), home) == ("wt-cold-1", tracking)
     assert repos_scans == 1
     assert nudge._find_tracking_yaml(str(checkout), home) == ("wt-cold-1", tracking)
+    assert repos_scans == 1
+    # Existing repo gains its first worktrees/ dir after caching; still found with zero rescan.
+    later_checkout = tmp_path / "src" / "wt-later-1"
+    later_checkout.mkdir(parents=True)
+    later_tracking = (
+        home / ".copilot-extensions" / "repos" / "later-repo" / "worktrees" / "wt-later-1.yaml"
+    )
+    later_tracking.parent.mkdir(parents=True)
+    later_tracking.write_text(
+        "status: active\nstatus_note_at: '2026-12-22T00:00:00Z'\n", encoding="utf-8",
+    )
+    assert nudge._find_tracking_yaml(str(later_checkout), home) == ("wt-later-1", later_tracking)
     assert repos_scans == 1
     nudge.decide({"cwd": str(checkout)}, env={}, home=home)
     assert (_app(home) / "nudge-state" / "wt-cold-1.json").is_file()
