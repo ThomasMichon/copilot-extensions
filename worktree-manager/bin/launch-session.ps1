@@ -585,7 +585,11 @@ function Invoke-RecoveryLaunch {
 function Read-FootprintSelectorStrict {
     param([string]$Path)
     if (-not [IO.File]::Exists($Path)) { return 'legacy' }
-    try { $raw = [IO.File]::ReadAllText($Path) } catch { return '' }
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $item.Length -gt 64) { return '' }
+        $raw = [IO.File]::ReadAllText($Path)
+    } catch { return '' }
     foreach ($word in @('new', 'legacy')) {
         if ($raw -ceq $word -or $raw -ceq "$word`n" -or $raw -ceq "$word`r`n") { return $word }
     }

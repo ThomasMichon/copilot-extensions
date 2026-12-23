@@ -425,14 +425,20 @@ run_recovery() {
 # marker -> versions/<ver>/bin/python; fall back to the newest slot only -- the
 # `.venv` symlink is retired (#1106).
 _fallback_follow_selector() {
-    local suite="$1" fsel cr
-    if [[ ! -e "$suite/install-footprint" ]]; then
+    local suite="$1" fline="" fextra="" cr
+    if [[ ! -e "$suite/install-footprint" && ! -L "$suite/install-footprint" ]]; then
         printf legacy
         return 0
     fi
-    fsel="$(cat "$suite/install-footprint" 2>/dev/null)" || return 0
+    [[ -f "$suite/install-footprint" && ! -L "$suite/install-footprint" ]] || return 0
+    {
+        IFS= read -r fline || [[ -n "$fline" ]] || return 0
+        if IFS= read -r fextra || [[ -n "$fextra" ]]; then
+            return 0
+        fi
+    } < "$suite/install-footprint" 2>/dev/null || return 0
     cr="$(printf '\r')"
-    case "$fsel" in
+    case "$fline" in
         new|"new$cr") printf new ;;
         legacy|"legacy$cr") printf legacy ;;
     esac

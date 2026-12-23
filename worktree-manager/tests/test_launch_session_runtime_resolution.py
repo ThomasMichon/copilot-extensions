@@ -451,8 +451,8 @@ def test_launch_session_sh_fallback_rejects_truncated_marker_and_honors_migratio
     assert "footprint migration mig-sh is copying state" in fenced.stderr
     (mig_dir / "fence").unlink(missing_ok=True)
 
-    # 4. Unresolved rollback recovery marker + unreadable/corrupt selector blocks direct-slot fallback.
-    (suite / "install-footprint").write_text("corrupt\n", encoding="utf-8")
+    # 4. Unresolved rollback recovery marker + unreadable/corrupt or trailing-blank-line selector blocks fallback.
+    (suite / "install-footprint").write_text("new\n\n", encoding="utf-8")
     (mig_dir / "recovery").write_text("mig-rec\n", encoding="ascii")
     recovery = _run_sh_fallback()
     assert recovery.returncode != 0
