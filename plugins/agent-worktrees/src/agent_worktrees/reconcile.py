@@ -1747,9 +1747,10 @@ def build_plan(
     runtime operation. The launcher runs them in order and re-invokes for a
     second pass (so a freshly installed payload's runtime is picked up).
     """
-    now = time.time() if now is None else now
+    from .excluded_runtime_units import reconcile_excluded_units
     from .machine_identity import repository_config
 
+    now = time.time() if now is None else now
     config = repository_config(repo_dir)
     if machine is None:
         machine = cfg.detect_machine(
@@ -1764,6 +1765,7 @@ def build_plan(
     gate_present = gate_manifest_present(repo_dir)
     updates: list[dict[str, Any]] = []
     diagnostics: list[dict[str, Any]] = []
+    dispositions: list[dict[str, Any]] = []
 
     for name in names:
         entry: dict[str, Any] = plugins_cache.setdefault(name, {})
@@ -1810,7 +1812,6 @@ def build_plan(
                 })
                 entry["last_payload_update"] = now
 
-        # Runtime reconciliation (local, version-keyed, gated).
         scope = manifest_runtime_scope(pdir) or "none"
         if scope != "none" and runtime_allowed(
             scope, name, machine, gate, gate_present=gate_present, repo_dir=repo_dir,
@@ -1915,6 +1916,11 @@ def build_plan(
                         },
                         "unset_environment": list(_RUNTIME_ENV_UNSET),
                     })
+        elif scope == "machine-gated":
+            retirement, blocked, preserved = reconcile_excluded_units(name, scope, _home(), _RUNTIME_ENV_UNSET)
+            updates.extend(retirement)
+            diagnostics.extend(blocked)
+            dispositions.extend(preserved)
 
     if save:
         save_cache(cache)
@@ -1926,6 +1932,8 @@ def build_plan(
         result = {"action": "continue", "machine": machine}
     if diagnostics:
         result["diagnostics"] = diagnostics
+    if dispositions:
+        result["excluded_unit_dispositions"] = dispositions
     return result
 
 
@@ -1943,18 +1951,11 @@ def apply_plan(
 
     Native launchers submit ``launch-update reconcile`` and session hooks use
     ``reconcile-plugins --apply`` through the durable execution driver.
-    The second pass picks up a freshly
-    acquired payload's runtime without a second native command executor. The
-    ``provision-check`` sessionStart shim spawns ``reconcile-plugins --apply``
-    (which calls this) **detached**, so a slow first-run venv build never blocks
-    session start.
-
-    Best-effort: a step failure is logged and the loop continues; nothing here
-    raises for a bad step. A ``copilot ...`` step is skipped when ``copilot`` is
-    unavailable (mirrors the launcher, which cannot install a payload without
-    the CLI). The summary retains executed steps and terminal planning
-    diagnostics/skips; best-effort execution does not imply a successful result.
+    The second pass picks up runtimes for newly acquired payloads. The
+    ``provision-check`` hook runs this detached to avoid blocking session start.
+    Step failures and skips are recorded without stopping unrelated steps.
     """
+    from .excluded_runtime_units import apply_excluded_unit_retirement
     _log = log or (lambda _m: None)
 
     def _default_runner(argv: Sequence[str], update: dict[str, Any]) -> int:
@@ -1986,6 +1987,7 @@ def apply_plan(
     executed: list[dict[str, Any]] = []
     final_action = "continue"
     diagnostics: list[dict[str, Any]] = []
+    dispositions: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
     completed_action = False
 
@@ -1996,6 +1998,9 @@ def apply_plan(
             include_payload_refresh=include_payload_refresh,
         )
         diagnostics = plan.get("diagnostics", [])
+        dispositions = plan.get("excluded_unit_dispositions", [])
+        for item in dispositions:
+            _log(f"provision: {item.get('service', '?')} [{item.get('disposition', '?')}] {item.get('message', '')}".rstrip())
         for diagnostic in diagnostics:
             _log(
                 "provision: "
@@ -2034,6 +2039,11 @@ def apply_plan(
                 argv[0] = copilot
             _log(f"provision: {service} [{upd.get('reason', '?')}] -> {' '.join(argv)}")
             try:
+                if upd.get("phase") == "runtime-retirement" and runner is None:
+                    record, retired = apply_excluded_unit_retirement(upd, _home(), _log)
+                    executed.append(record)
+                    completed_action = completed_action or retired
+                    continue
                 execution_error = execution_diagnostic(upd)
                 if execution_error is not None:
                     _log(
@@ -2052,29 +2062,16 @@ def apply_plan(
                 )
             except Exception as exc:  # never raise from a background provision
                 _log(f"provision: step FAILED for {service}: {exc}")
-                executed.append({
-                    "service": service,
-                    "argv": argv,
-                    "ok": False,
-                    "error": str(exc),
-                })
+                executed.append({"service": service, "argv": argv, "ok": False, "error": str(exc)})
                 continue
             ok = rc == 0
             completed_action = completed_action or ok
             if ok and upd.get("phase") == "payload":
                 acquired.add(service)
-                skipped = [
-                    item for item in skipped
-                    if (item["service"], item["phase"]) != (service, upd.get("phase"))
-                ]
+                skipped = [i for i in skipped if (i["service"], i["phase"]) != (service, upd.get("phase"))]
             if not ok:
                 _log(f"provision: step for {service} exited {rc}")
-            executed.append({
-                "service": service,
-                "argv": argv,
-                "ok": ok,
-                "returncode": rc,
-            })
+            executed.append({"service": service, "argv": argv, "ok": ok, "returncode": rc})
 
     if diagnostics and completed_action:
         diagnostics = build_plan(
@@ -2083,6 +2080,8 @@ def apply_plan(
     summary = {"action": final_action, "passes": passes, "executed": executed}
     if diagnostics:
         summary["diagnostics"] = diagnostics
+    if dispositions:
+        summary["excluded_unit_dispositions"] = dispositions
     if skipped:
         summary["skipped"] = skipped
     return summary
