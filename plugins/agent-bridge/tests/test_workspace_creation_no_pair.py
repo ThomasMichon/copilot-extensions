@@ -161,28 +161,75 @@ async def test_start_request_rejects_no_pair_conflicts_across_core_v2_boundary(
 def test_client_gates_no_pair_on_protocol_v53(monkeypatch: pytest.MonkeyPatch) -> None:
     client = BridgeClient("http://127.0.0.1:1", token="tok")
     sent: list[tuple[str, str, dict[str, Any]]] = []
+    daemon_version = [52]
 
     def fake_request(
         method: str, path: str, body: dict[str, Any] | None = None, **_kw: Any,
     ) -> dict[str, Any]:
+        if method == "GET" and path == "/health":
+            return {"protocol_version": daemon_version[0], "min_protocol_version": 1, "capabilities": {}}
         sent.append((method, path, dict(body or {})))
         return {"session_id": "s-1", "creation": {"status": "complete"}}
 
     monkeypatch.setattr(client, "_request", fake_request)
 
-    # Older v52 daemon: fail closed with 426 before sending HTTP request.
-    monkeypatch.setattr(client, "daemon_protocol", lambda: (52, 1))
+    # Older v52 daemon: fail closed with 426 before sending POST.
     with pytest.raises(BridgeClientError) as refused:
         client.start_session(agent="local", creation_key="k-1", no_pair=True)
     assert refused.value.status == 426
     assert sent == []
 
     # v53 daemon: sends no_pair=True on /api/v1/sessions/workspace-creations.
-    monkeypatch.setattr(client, "daemon_protocol", lambda: (53, 1))
+    daemon_version[0] = 53
+    client._daemon_proto = None
     client.start_session(agent="local", creation_key="k-1", no_pair=True)
     assert len(sent) == 1
     assert sent[0][1] == "/api/v1/sessions/workspace-creations"
     assert sent[0][2]["no_pair"] is True
+
+
+def test_client_no_pair_rechecks_protocol_v53_after_503_draining_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import client_read_budget
+
+    endpoints = iter(["http://127.0.0.1:5300", "http://127.0.0.1:5200"])
+    client = BridgeClient(next(endpoints), token="tok")
+    client._connect_grace = 5.0
+    monkeypatch.setattr(client, "_reresolve", lambda: next(endpoints, None))
+    monkeypatch.setattr(client_read_budget, "pause", lambda _seconds: None)
+
+    posts: list[tuple[str, str, dict[str, Any]]] = []
+
+    def fake_request(
+        method: str, path: str, body: dict[str, Any] | None = None, **kwargs: Any,
+    ) -> dict[str, Any]:
+        endpoint = str(kwargs.get("_endpoint") or client._base)
+        if method == "GET" and path == "/health":
+            if endpoint.endswith(":5300"):
+                return {
+                    "protocol_version": 53,
+                    "min_protocol_version": 1,
+                    "capabilities": {"subtree_targeting": 1},
+                }
+            return {
+                "protocol_version": 52,
+                "min_protocol_version": 1,
+                "capabilities": {"subtree_targeting": 1},
+            }
+        posts.append((endpoint, path, dict(body or {})))
+        raise BridgeClientError(503, "daemon draining")
+
+    monkeypatch.setattr(client, "_request", fake_request)
+    with pytest.raises(BridgeClientError) as refused:
+        client.start_session(
+            agent="local", creation_key="k-retry", no_pair=True, subdir="apps/example",
+        )
+    assert refused.value.status == 426
+    assert len(posts) == 1
+    assert posts[0][0].endswith(":5300")
+    assert posts[0][2]["no_pair"] is True
+    assert posts[0][2]["subdir"] == "apps/example"
 
 
 def test_cli_validate_arguments_rejects_invalid_no_pair_combinations() -> None:

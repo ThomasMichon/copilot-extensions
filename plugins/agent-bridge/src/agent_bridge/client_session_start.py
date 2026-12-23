@@ -171,6 +171,7 @@ class SessionStartClientMixin(_Base):
                 if not is_remote_address(agent or ""):
                     raise ValueError("remote_session_id requires remote-acp target")
                 body["remote_session_id"] = remote_session_id
+        required_protocol: int | None = None
         if no_pair:
             from .protocol import KEYED_WORKSPACE_NO_PAIR_PROTOCOL_VERSION
 
@@ -188,6 +189,7 @@ class SessionStartClientMixin(_Base):
                     f"(requires HTTP protocol v{KEYED_WORKSPACE_NO_PAIR_PROTOCOL_VERSION})",
                 )
             body["no_pair"] = True
+            required_protocol = KEYED_WORKSPACE_NO_PAIR_PROTOCOL_VERSION
         if provider_instance:
             from .protocol import PROVIDER_CREATION_PROTOCOL_VERSION
 
@@ -285,11 +287,14 @@ class SessionStartClientMixin(_Base):
             body["anchor_break_glass"] = anchor_break_glass
             capabilities[PLACEMENT_CAPABILITY] = 1
         if capabilities:
-            from .client_protocol_floor import protocol_floored_request
             from .protocol import PLUGIN_READINESS_PROTOCOL_VERSION
 
+            required_protocol = max(required_protocol or 0, PLUGIN_READINESS_PROTOCOL_VERSION)
+        if required_protocol is not None:
+            from .client_protocol_floor import protocol_floored_request
+
             send = protocol_floored_request(
-                self, PLUGIN_READINESS_PROTOCOL_VERSION, capabilities=capabilities,
+                self, required_protocol, capabilities=capabilities or None,
             )
         return send(
             "POST",
