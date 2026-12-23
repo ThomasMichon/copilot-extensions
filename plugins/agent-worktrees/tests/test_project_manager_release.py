@@ -96,52 +96,73 @@ def test_prepare_project_manager_release(
     }[outcome]
 
 
-@pytest.mark.parametrize("outcome", ["v2", "stable-v1", "unsafe-v1"])
+@pytest.mark.parametrize("outcome", [
+    "v2", "stable-v1", "unsafe-v1", "canonical-v1", "invalid-canonical-v1", "packaged-v2",
+])
 def test_retained_reader_advisory_evidence_preserves_the_registry_binding(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str,
 ) -> None:
     root = tmp_path / "manager"
     registry = tmp_path / "registry"
     registry.mkdir()
-    command = (str(tmp_path / "manager-command"),)
+    use_canonical = outcome.endswith("canonical-v1")
+    primary = "worktree-manager.cmd" if os.name == "nt" else "worktree-manager"
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    command = (str(tmp_path / ".local" / "bin" / primary),)
     original = {
         "provider": "worktree-manager", "schema_version": 1,
         "provider_root": str(root), "command": list(command), "minimum_version": "0.1.0-dev21",
     }
     alias = registry / "registered-manager.json"
-    alias.write_text(json.dumps(original), encoding="utf-8")
-    if outcome == "unsafe-v1":
-        canonical = registry / "worktree-manager.json"
-        canonical.write_text(json.dumps({
+    canonical = registry / "worktree-manager.json"
+    if not use_canonical:
+        alias.write_text(json.dumps(original), encoding="utf-8")
+    if outcome in ("unsafe-v1", "packaged-v2") or use_canonical:
+        generated = {
             **original, "resident_picker": {
                 "version": 1, "command": [*command, "--resident-picker"],
                 "session": {"version": 1, "root": str(root)},
             },
-        }), encoding="utf-8")
+        }
+        if outcome == "invalid-canonical-v1":
+            del generated["minimum_version"]
+        canonical.write_text(json.dumps(generated), encoding="utf-8")
     adoption = manager_recovery.Adoption(
-        root, command, ((alias, hashlib.sha256(alias.read_bytes()).hexdigest()),),
-        registry, (alias.name,), (0, 1, 0, 21), advisory_cards="legacy-alias",
+        root, command, () if use_canonical else ((alias, hashlib.sha256(alias.read_bytes()).hexdigest()),),
+        registry, () if use_canonical else (alias.name,), (0, 1, 0, 21),
+        advisory_cards="canonical" if use_canonical else "legacy-alias",
     )
     monkeypatch.setattr(control_plane_providers, "_application_layout_selected", lambda: False)
     evidence = tmp_path / "adoption.json"
     python = tmp_path / "retained" / "python"
 
     def run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if outcome == "packaged-v2":
+            pytest.fail("the packaged verifier must not depend on the retained reader")
         assert argv[:4] == [str(python), "-I", "-B", "-c"]
         assert argv[-2:] == [str(evidence), str(root)]
         assert json.loads(evidence.read_bytes())["version"] == 2
         return subprocess.CompletedProcess(argv, 0 if outcome == "v2" else 1, "", "")
 
     monkeypatch.setattr(manager_recovery, "_run", run)
-    if outcome == "unsafe-v1":
+    if outcome == "packaged-v2":
+        verifier = tmp_path / "runtime_recovery.py"
+        verifier.touch()
+        manager_recovery._prepare_project_adoption_evidence(
+            adoption, evidence, python=python, env={}, verifier=verifier,
+        )
+        observed = json.loads(evidence.read_bytes())
+        assert observed["version"] == 2 and observed["effective_registrations"] == [alias.name]
+    elif outcome in ("unsafe-v1", "invalid-canonical-v1"):
         with pytest.raises(manager_recovery.RecoveryRefused, match="cannot verify advisory"):
             manager_recovery._prepare_project_adoption_evidence(adoption, evidence, python=python, env={})
     else:
         manager_recovery._prepare_project_adoption_evidence(adoption, evidence, python=python, env={})
         observed = json.loads(evidence.read_bytes())
         assert observed["version"] == (2 if outcome == "v2" else 1)
-        assert observed["registrations"] == [alias.name]
-        assert observed["evidence"] == [[str(alias), hashlib.sha256(alias.read_bytes()).hexdigest()]]
+        bound = canonical if use_canonical else alias
+        assert observed["registrations"] == [bound.name]
+        assert observed["evidence"] == [[str(bound), hashlib.sha256(bound.read_bytes()).hexdigest()]]
 
 
 @pytest.mark.parametrize("valid", [True, False], ids=["published-release", "invalid-release"])

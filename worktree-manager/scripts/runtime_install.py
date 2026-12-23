@@ -650,6 +650,16 @@ def _install_payload(
         )
 
 
+def _require_legacy_repair_target(root: Path) -> None:
+    from worktree_manager.runtime_identity import is_application_slot
+
+    previous = _selected_version(root)
+    if previous is not None:
+        previous_slot = runtime.version_dir(root, previous)
+        if is_application_slot(previous_slot) or (previous_slot / "application.json").exists():
+            raise RuntimeError("Manager application recovery requires prepared application inputs")
+
+
 def _install_selected_payload(
     args: argparse.Namespace, install_payload: Path, *, before_publish: Callable[[], None], reconcile: bool,
     wheel_inputs: WheelInstallInputs | WheelReuseInputs | None, local_packages: tuple[str, ...] | None,
@@ -662,13 +672,8 @@ def _install_selected_payload(
         evidence = json.loads(args.recover_adopted.read_text(encoding="utf-8"))
         if evidence.get("root") != str(args.root.resolve()):
             raise RuntimeError("Recovery adoption names another Manager root")
-        previous = _selected_version(args.root)
-        if application is None and previous is not None:
-            from worktree_manager.runtime_identity import is_application_slot
-
-            previous_slot = runtime.version_dir(args.root, previous)
-            if is_application_slot(previous_slot) or (previous_slot / "application.json").exists():
-                raise RuntimeError("Adopted Manager application recovery requires prepared application inputs")
+        if application is None:
+            _require_legacy_repair_target(args.root)
         from worktree_manager.self_install_payload import _copy_payload
 
         candidate_options: ApplicationOptions = {"application": application} if application is not None else {}
@@ -706,6 +711,15 @@ def _install_selected_payload(
             if process.returncode:
                 return process.returncode
     else:
+        raw_repair = application is None and getattr(args, "repair_update", False)
+        if raw_repair:
+            _require_legacy_repair_target(args.root)
+
+        def verify_before_publish() -> None:
+            if raw_repair:
+                _require_legacy_repair_target(args.root)
+            before_publish()
+
         source_options: dict[str, Any] = (
             {"_wheel_inputs": wheel_inputs, "_local_packages": local_packages}
             if wheel_inputs is not None else {}
@@ -723,7 +737,7 @@ def _install_selected_payload(
         stage_options: StageOptions = {"stage_only": True} if staged else {}
         result = self_install(
             install_payload, root=args.root, dry_run=False,
-            _before_publish=before_publish,
+            _before_publish=verify_before_publish,
             _after_activate=None if staged else lambda slot: _activate_after_bootstrap_update(args.root, slot),
             _transactional_activation=not staged,
             _reconcile_instances=reconcile,

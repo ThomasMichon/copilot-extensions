@@ -3,23 +3,41 @@
 from __future__ import annotations
 
 import importlib.util
+from collections.abc import Callable
 from pathlib import Path
 import sys
+from typing import cast
+
+
+def _adoption_verifier(tools: Path) -> Callable[[Path, Path], None]:
+    path = tools / "runtime_recovery.py"
+    if path.is_symlink() or path.resolve() != path.absolute():
+        raise ValueError("The installed project adoption verifier is indirect")
+    if not path.exists():
+        from worktree_manager.runtime_recovery import verify_adoption
+
+        return verify_adoption
+    spec = importlib.util.spec_from_file_location("project_adoption_verifier", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("The installed project adoption verifier is unavailable")
+    verifier = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(verifier)
+    return cast(Callable[[Path, Path], None], verifier.verify_adoption)
 
 
 def install(root: Path, evidence: Path) -> None:
     from worktree_manager import self_install, update_auth
     from worktree_manager.runtime_identity import running_slot
-    from worktree_manager.runtime_recovery import verify_adoption
 
     slot = running_slot()
     if slot is None or slot.parent != root / "versions" or self_install.current_version(root) != slot.name:
         raise ValueError("Manager selection changed before project update")
+    tools = Path(__file__).resolve().with_name("project-manager-release")
+    verify_adoption = _adoption_verifier(tools)
     verify_adoption(evidence, root)
     if self_install.manager_ref(root) != "main":
         raise ValueError("Manager release selection changed before project update")
     repo = self_install.manager_repo(root)
-    tools = Path(__file__).resolve().with_name("project-manager-release")
     spec = importlib.util.spec_from_file_location("project_release_inputs", tools / "runtime_source_release.py")
     if spec is None or spec.loader is None:
         raise RuntimeError("The installed project release reader is unavailable")

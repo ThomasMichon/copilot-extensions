@@ -9,9 +9,6 @@ import stat
 from pathlib import Path
 from types import SimpleNamespace
 
-from .runtime_identity import running_slot
-
-
 def _effective_registrations(
     registry: Path, advisory: str, *, root: Path, manager_command: object,
 ) -> list[str]:
@@ -100,6 +97,7 @@ def verify_adoption(path: Path, root: Path) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     from . import mux_daemon_cutover, self_install
+    from .runtime_identity import running_slot
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, required=True)

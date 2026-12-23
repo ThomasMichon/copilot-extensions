@@ -45,8 +45,9 @@ def test_adoption_snapshot_detects_registry_change(adoption: SimpleNamespace) ->
 
 
 @pytest.mark.parametrize("declaration", ["present", "missing", "nonregular"])
+@pytest.mark.parametrize("repair_update", [False, True])
 def test_raw_recovery_entry_refuses_a_selected_application_before_construction(
-    adoption: SimpleNamespace, declaration: str,
+    adoption: SimpleNamespace, declaration: str, repair_update: bool,
 ) -> None:
     scripts = Path(__file__).resolve().parents[1] / "scripts"
     entry = runpy.run_path(str(scripts / "runtime_install.py"))
@@ -61,7 +62,8 @@ def test_raw_recovery_entry_refuses_a_selected_application_before_construction(
         (slot / "bin").mkdir()
         for launcher in ("setup.sh", "setup.ps1"):
             (slot / "bin" / launcher).touch()
-    args = SimpleNamespace(root=adoption.root, recover_adopted=adoption.path)
+    args = SimpleNamespace(root=adoption.root, repair_update=repair_update,
+                           recover_adopted=None if repair_update else adoption.path)
     with pytest.raises(RuntimeError, match="requires prepared application inputs"):
         entry["_install_selected_payload"](
             args, adoption.root, before_publish=lambda: pytest.fail("raw recovery began publication"),

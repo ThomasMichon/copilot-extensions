@@ -334,6 +334,12 @@ def test_generated_legacy_card_can_disappear_during_adoption(
     assert selected.adoption is not None
     assert selected.adoption.advisory_cards == "canonical"
     assert adopted.manifest not in dict(selected.adoption.evidence)
+    original_stub = adopted.stub.read_bytes()
+    adopted.stub.write_bytes(b"foreign Manager launcher")
+    monkeypatch.setattr(recovery, "_healthy", lambda *_args: pytest.fail("unverified launcher reached health probe"))
+    with pytest.raises(recovery.RecoveryRefused, match="no attributable application or known launcher"):
+        recovery.recover()
+    adopted.stub.write_bytes(original_stub)
     adopted.manifest.unlink()
     selected.verify()
 

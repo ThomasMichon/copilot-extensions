@@ -117,7 +117,9 @@ def prepare_project_manager_release(command: tuple[str, ...], project: str) -> N
             **os.environ, **witness, "WORKTREE_MANAGER_ROOT": str(adoption.root),
             "WORKTREE_MANAGER_ENGINE_ARGV": json.dumps(manager_launch_cli._agent_worktrees_launch_command(None)),
         }
-        _prepare_project_adoption_evidence(adoption, evidence, python=python, env=environment)
+        _prepare_project_adoption_evidence(
+            adoption, evidence, python=python, env=environment, verifier=reader / "runtime_recovery.py",
+        )
         result = _run(
             [str(python), "-I", "-B", str(entry), str(adoption.root), str(evidence)],
             cwd=Path.cwd(), env=environment, timeout=1800, durable_effects=True,
@@ -128,10 +130,12 @@ def prepare_project_manager_release(command: tuple[str, ...], project: str) -> N
 
 
 def _prepare_project_adoption_evidence(
-    adoption: Adoption, evidence: Path, *, python: Path, env: dict[str, str],
+    adoption: Adoption, evidence: Path, *, python: Path, env: dict[str, str], verifier: Path | None = None,
 ) -> None:
     _write_adoption_evidence(adoption, evidence, advisory_supported=True)
     if not adoption.advisory_cards:
+        return
+    if verifier is not None and _read(verifier) is not None:
         return
     verify = (
         "import sys;from pathlib import Path;"
@@ -145,10 +149,36 @@ def _prepare_project_adoption_evidence(
     if probe.returncode == 0:
         return
     adoption.verify()
-    registrations = tuple(path.name for path in sorted(adoption.registry.glob("*.json")))
+    entries = tuple(sorted(adoption.registry.glob("*.json")))
+    registrations = tuple(path.name for path in entries)
     if adoption.advisory_cards == "legacy-alias" and registrations == adoption.registrations and len(registrations) == 1:
         _write_adoption_evidence(replace(adoption, advisory_cards=""), evidence, advisory_supported=False)
         return
+    if adoption.advisory_cards == "canonical" and entries == (adoption.registry / "worktree-manager.json",):
+        card = entries[0]
+        body = _read(card)
+        if body is not None:
+            try:
+                document = json.loads(body)
+                manifest = providers._parse_control_plane_provider_manifest(
+                    document, source_path=str(card), selected_root=adoption.root,
+                )
+            except (TypeError, ValueError, RecursionError):
+                pass
+            else:
+                if (
+                    manifest.provider == "worktree-manager"
+                    and type(document.get("schema_version")) is int
+                    and document.get("minimum_version") == providers._MANAGER_VERSION_FLOOR
+                    and _is_generated_legacy_card(manifest, adoption.root, adoption.command)
+                ):
+                    strict = replace(
+                        adoption, advisory_cards="", registrations=registrations,
+                        evidence=(*adoption.evidence, (card, hashlib.sha256(body).hexdigest())),
+                    )
+                    strict.verify()
+                    _write_adoption_evidence(strict, evidence, advisory_supported=False)
+                    return
     raise RecoveryRefused("Selected Manager reader cannot verify advisory registration evidence")
 
 
@@ -412,12 +442,9 @@ def _registration(
     registered_manager = manifests.get("worktree-manager")
     if registered_manager is not None and Path(registered_manager.source_path) == card:
         fallback = layout_manager(card)
-        launcher = Path(fallback.command[0])
         if (
             canonical_uses_published_schema
             and _is_generated_legacy_card(registered_manager, root, fallback.command)
-            and _read(root / "current-version")
-            and owns_launcher(launcher.name, _read(launcher))
         ):
             manifests["worktree-manager"] = fallback
             advisory.add(card)
