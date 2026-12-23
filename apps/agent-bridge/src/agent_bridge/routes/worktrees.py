@@ -497,7 +497,6 @@ class WorktreeDiscoveryCache:
         timed_out = False
         native_success = False
         cancelled = False
-        admitted = False
 
         async def _run(args: list[str], *, timeout: float | None = None) -> tuple[str | None, str]:
             nonlocal read_started, timed_out
@@ -623,33 +622,47 @@ class WorktreeDiscoveryCache:
             return observed
 
         async def _admit_and_execute() -> list[_WorktreeEntry]:
-            nonlocal admitted
+            nonlocal timed_out, cancelled
             if (order := _CRAWL_READ_ORDER.get()) is not None:
                 order[agent_name] = self._refresh.next_read_order()
             if not self._refresh.admit_source(agent_name, epoch=epoch):
                 raise DiscoveryReadError("source-circuit-open")
-            admitted = True
-            return await _execute()
+            with self._refresh.hold_source(agent_name):
+                try:
+                    return await _execute()
+                except (TimeoutError, asyncio.TimeoutError, subprocess.TimeoutExpired):
+                    timed_out = True
+                    raise
+                except asyncio.CancelledError:
+                    cancelled = True
+                    self._refresh.cancel_source_probe(agent_name, epoch=epoch)
+                    raise
+                finally:
+                    if not cancelled:
+                        self._refresh.complete_source(
+                            agent_name, epoch=epoch, timed_out=timed_out, native_success=native_success,
+                        )
 
+        current_at_entry = self._refresh.current(epoch)
         semaphore = _CRAWL_SEMAPHORE.get()
-        try:
+        while True:
             if semaphore is not None:
-                async with semaphore:
+                await semaphore.acquire()
+            try:
+                if self._refresh.closed or (current_at_entry and not self._refresh.current(epoch)):
+                    raise DiscoveryReadError("source-superseded")
+                holder = self._refresh.source_holder(agent_name)
+                if holder is None:
                     return await _admit_and_execute()
-            return await _admit_and_execute()
-        except (TimeoutError, asyncio.TimeoutError, subprocess.TimeoutExpired):
-            timed_out = True
-            raise
-        except asyncio.CancelledError:
-            cancelled = True
-            if admitted:
-                self._refresh.cancel_source_probe(agent_name, epoch=epoch)
-            raise
-        finally:
-            if admitted and not cancelled:
-                self._refresh.complete_source(
-                    agent_name, epoch=epoch, timed_out=timed_out, native_success=native_success,
-                )
+                if self._refresh.current(epoch) and self._refresh.source_suppressed(agent_name):
+                    raise DiscoveryReadError("source-circuit-open")
+            finally:
+                if semaphore is not None:
+                    semaphore.release()
+            # A queued crawl reserves neither the source nor a fan-out permit.
+            await asyncio.shield(holder)
+            if not self._refresh.current(epoch):
+                raise DiscoveryReadError("source-superseded")
 
     async def _loop(self, resolver: AgentResolver) -> None:
         first_pass = True
