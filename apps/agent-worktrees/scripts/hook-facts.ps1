@@ -399,6 +399,24 @@ function Get-FollowedWorktreesRuntime([string]$HomeRoot, [string]$Runtime) {
     return $Runtime
 }
 
+function Get-SelectedWorktreesRuntime([string]$HomeRoot) {
+    $legacy = [IO.Path]::Combine($HomeRoot, '.agent-worktrees') # footprint-path: allow legacy-default-root
+    if ($env:AGENT_RT_FOLLOW -eq '0') { return $legacy }
+    $selectorPath = [IO.Path]::Combine($HomeRoot, '.copilot-extensions', 'install-footprint')
+    if ([IO.File]::Exists($selectorPath)) {
+        try {
+            $item = Get-Item -LiteralPath $selectorPath -Force -ErrorAction Stop
+            if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $item.Length -le 64) {
+                $raw = [IO.File]::ReadAllText($selectorPath)
+                if ($raw -ceq 'new' -or $raw -ceq "new`n" -or $raw -ceq "new`r`n") {
+                    return [IO.Path]::Combine($HomeRoot, '.copilot-extensions', 'apps', 'agent-worktrees')
+                }
+            }
+        } catch {}
+    }
+    return $legacy
+}
+
 function Get-PostToolRuntimeRoot {
     if ($env:COPILOT_EXTENSIONS_CONTEXT) {
         $pointer = $env:COPILOT_EXTENSIONS_CONTEXT
@@ -422,7 +440,7 @@ function Get-PostToolRuntimeRoot {
         $registryHome = if ($env:AGENT_HOME -and $env:AGENT_HOME.Trim()) {
             $env:AGENT_HOME.Trim()
         } else { $env:USERPROFILE }
-        $runtime = Get-FollowedWorktreesRuntime $registryHome ([IO.Path]::Combine($registryHome, '.agent-worktrees'))
+        $runtime = Get-FollowedWorktreesRuntime $registryHome (Get-SelectedWorktreesRuntime $registryHome)
     }
     $null = Get-PreparedWorktreesPath $runtime
     return $runtime
@@ -650,7 +668,7 @@ function Invoke-PreparedPostToolReminders {
         $facts = $view['facts']
         $worktree = $binding['worktreeId']
         $stateRuntime = if ($env:COPILOT_EXTENSIONS_CONTEXT) { $runtime } else {
-            Get-FollowedWorktreesRuntime $env:USERPROFILE ([IO.Path]::Combine($env:USERPROFILE, '.agent-worktrees'))
+            Get-FollowedWorktreesRuntime $env:USERPROFILE (Get-SelectedWorktreesRuntime $env:USERPROFILE)
         }
         $stateHome = [IO.Path]::Combine($stateRuntime, 'nudge-state')
         $sidecar = [IO.Path]::Combine($stateHome, $worktree + '.json')

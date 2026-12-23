@@ -345,6 +345,7 @@ elseif (
         $simplePolicyLegacy = $false
     }
 }
+$script:newFootprint = $false
 if (
     (
         $resolutionStatus -ceq 'ready' -and
@@ -358,6 +359,19 @@ if (
             '[agent-worktrees] requested installation context is not active.'
         )
         Exit-WorktreesEntry 126
+    }
+    $_fpSel = Join-Path $env:USERPROFILE '.copilot-extensions\install-footprint'
+    if ($env:AGENT_RT_FOLLOW -ne '0' -and [IO.File]::Exists($_fpSel)) {
+        try {
+            $_fpItem = Get-Item -LiteralPath $_fpSel -Force -ErrorAction Stop
+            if (-not ($_fpItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $_fpItem.Length -le 64) {
+                $_fpRaw = [IO.File]::ReadAllText($_fpSel)
+                if ($_fpRaw -ceq 'new' -or $_fpRaw -ceq "new`n" -or $_fpRaw -ceq "new`r`n") {
+                    $runtimeRoot = Join-Path $env:USERPROFILE '.copilot-extensions\apps\agent-worktrees'
+                    $script:newFootprint = $true
+                }
+            }
+        } catch {}
     }
 }
 elseif (
@@ -622,7 +636,7 @@ print(json.dumps(arguments, ensure_ascii=True))
 }
 
 $python = Resolve-AgentWorktreesRuntime
-if (-not $python -and -not $env:AGENT_WORKTREES_NO_SELFPROVISION -and -not $passiveObservation -and -not $_awUpdateDiagnostic) {
+if (-not $python -and -not $script:newFootprint -and -not $env:AGENT_WORKTREES_NO_SELFPROVISION -and -not $passiveObservation -and -not $_awUpdateDiagnostic) {
     Assert-PluginRuntimePublication
 }
 # Commit to self-provisioning (and, in doing so, permit the boot-trace
@@ -632,7 +646,7 @@ if (-not $python -and -not $env:AGENT_WORKTREES_NO_SELFPROVISION -and -not $pass
 # strictly before `provision-start`'s own `New-Item`, are captured on a
 # genuine first-ever launch instead of silently dropped (Copilot review
 # follow-up, PR #3310).
-$script:willProvision = (-not $python) -and (-not $env:AGENT_WORKTREES_NO_SELFPROVISION) -and (-not $passiveObservation) -and (-not $_awUpdateDiagnostic)
+$script:willProvision = (-not $python) -and (-not $script:newFootprint) -and (-not $env:AGENT_WORKTREES_NO_SELFPROVISION) -and (-not $passiveObservation) -and (-not $_awUpdateDiagnostic)
 Write-BootTrace 'resolver-loaded'
 # Log the outer dispatcher template's own 'shim-start' phase here, now
 # that $runtimeRoot reflects whichever root (legacy or an active
@@ -662,6 +676,10 @@ if ($env:AGENT_WORKTREES_NO_SELFPROVISION) {
         '(AGENT_WORKTREES_NO_SELFPROVISION set).'
     )
     Exit-WorktreesEntry 1
+}
+if ($script:newFootprint) {
+    [Console]::Error.WriteLine('[agent-worktrees] application-footprint runtime is not provisioned; run worktree-manager update to install or repair it.')
+    Exit-WorktreesEntry 127
 }
 
 [Console]::Error.WriteLine(
