@@ -22,19 +22,29 @@ from agent_logger.analytics_aggregate import (
     aggregate_tools,
     slice_session_for_window,
 )
+from agent_logger.analytics_archive_io import (
+    select_archive_refs_wrapper_aware,
+    store_is_case_insensitive,
+)
 from agent_logger.analytics_pricing import (
     RateCard,
     parse_iso_timestamp,
     resolve_timezone,
 )
 from agent_logger.journal_chain import segment_number
-from agent_logger.source_roots import iter_archive_sources
+from agent_logger.source_roots import (
+    ArchiveSource,
+    _optional_directory,
+    _validate_session_entries,
+    iter_archive_sources,
+    validate_session_ref,
+)
 from agent_logger.sync.lock import sync_lock
 
 DAILY_MACHINE_SCHEMA = "agent-logger.daily-machine-analytics"
 DAILY_FLEET_SCHEMA = "agent-logger.daily-fleet-analytics"
 DAILY_SCHEMA_VERSION = 1
-CACHE_SCHEMA_VERSION = 2
+CACHE_SCHEMA_VERSION = 3
 
 _SAFE_SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _CONSUMED_LIVE_MEMBERS = (
@@ -82,21 +92,42 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
+_PAIR_CACHE_RELIABLE_CTIME = os.name != "nt"
+
+
 def _stat_token(path: Path) -> str:
     try:
         st = path.stat()
-        return f"{st.st_size}:{st.st_mtime_ns}"
+        return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}:{st.st_ctime_ns}"
     except OSError:
         return "absent"
 
 
-def _session_fingerprint(ref: sessions.SessionRef) -> str | None:
-    """Fingerprint every file consumed by ``analyze_session`` (including absent markers)."""
-    parts = [f"v{SESSION_ANALYTICS_VERSION}", ref.kind]
+def _session_fingerprint(
+    ref: sessions.SessionRef,
+    *,
+    source_layout: str | None = None,
+    venue_kind: str | None = None,
+    source_marker_token: str | None = None,
+) -> str | None:
+    """Fingerprint every file and provenance input consumed by ``analyze_session``."""
+    parts = [
+        f"v{SESSION_ANALYTICS_VERSION}",
+        ref.kind,
+        f"layout={source_layout or 'unknown'}",
+        f"venue={venue_kind or 'unknown'}",
+    ]
+    if source_marker_token is not None:
+        parts.append(f"marker={source_marker_token}")
     if ref.is_archive:
         arc_tok = _stat_token(ref.path)
         if arc_tok == "absent":
             return None
+        try:
+            codec_name = sessions.codec_for_archive(ref.path).name
+        except ValueError:
+            codec_name = "unknown"
+        parts.append(f"codec={codec_name}")
         parts.append(f"archive={arc_tok}")
         if ref.store is not None:
             for sidecar in _CONSUMED_ARCHIVE_SIDECARS:
@@ -196,6 +227,68 @@ def _rate_card_signature(rate_card: RateCard | None) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
 
 
+def _archive_pair_stamp(cand_refs: list[sessions.SessionRef]) -> str | None:
+    """Return a rewrite-detecting stamp for *cand_refs*, or ``None`` if unreliable.
+
+    POSIX ``st_ctime_ns`` advances on same-size in-place rewrites even when a
+    writer restores ``mtime``. Windows ``st_ctime_ns`` is creation time and
+    cannot detect in-place rewrites, so pair-agreement caching is disabled there.
+    """
+    if not _PAIR_CACHE_RELIABLE_CTIME:
+        return None
+    parts: list[str] = []
+    for ref in cand_refs:
+        tok = _stat_token(ref.path)
+        if tok == "absent":
+            return None
+        parts.append(f"{ref.path.name}={tok}")
+    return "|".join(parts)
+
+
+def _iter_source_sessions_analytics(
+    source: ArchiveSource,
+    *,
+    pair_cache: dict[str, str] | None = None,
+    pair_cache_dirty: list[bool] | None = None,
+) -> list[sessions.SessionRef]:
+    """Discover sessions for analytics with opt-in wrapper-aware archive matching."""
+    source.validate()
+    live_root = _optional_directory(source.path / "session-state")
+    archived_root = _optional_directory(source.path / "archived")
+    if live_root is not None:
+        _validate_session_entries(live_root, archived=False)
+    if archived_root is not None:
+        _validate_session_entries(archived_root, archived=True)
+
+    refs: list[sessions.SessionRef] = []
+    seen: set[str] = set()
+
+    if live_root is not None:
+        for ref in sessions.iter_session_refs(live_root):
+            source.validate()
+            validate_session_ref(ref)
+            seen.add(ref.id)
+            refs.append(ref)
+
+    if archived_root is not None:
+        refs.extend(
+            select_archive_refs_wrapper_aware(
+                archived_root,
+                seen,
+                source_key=source.key,
+                pair_stamp=_archive_pair_stamp,
+                live_case_insensitive=(
+                    store_is_case_insensitive(live_root) if live_root is not None else False
+                ),
+                validate_source=source.validate,
+                validate_ref_fn=validate_session_ref,
+                pair_cache=pair_cache,
+                pair_cache_dirty=pair_cache_dirty,
+            )
+        )
+    return refs
+
+
 def _discover_sources(
     *,
     corpus_root: Path | None,
@@ -203,9 +296,11 @@ def _discover_sources(
     machine: str | None,
     include_session_ids: set[str] | None,
     session_filter: Callable[[sessions.SessionRef], bool] | None = None,
-) -> tuple[list[tuple[str, list[sessions.SessionRef]]], list[str]]:
+    pair_cache: dict[str, str] | None = None,
+    pair_cache_dirty: list[bool] | None = None,
+) -> tuple[list[tuple[str, str, str | None, list[sessions.SessionRef]]], list[str]]:
     errors: list[str] = []
-    discovered: list[tuple[str, list[sessions.SessionRef]]] = []
+    discovered: list[tuple[str, str, str | None, list[sessions.SessionRef]]] = []
 
     def _filter_refs(refs: list[sessions.SessionRef]) -> list[sessions.SessionRef]:
         out_refs = refs if include_session_ids is None else [
@@ -219,17 +314,31 @@ def _discover_sources(
         root = corpus_root.expanduser().resolve()
 
         def _on_error(key: str, exc: OSError | ValueError) -> None:
+            if (
+                machine
+                and key != machine
+                and _slugify_machine(key) != machine
+                and not machine.startswith(f"{key}/")
+            ):
+                return
             errors.append(f"{key}: {exc}")
 
         for source in iter_archive_sources(root, on_error=_on_error):
             if machine and source.key != machine and _slugify_machine(source.key) != machine:
                 continue
             try:
-                refs = _filter_refs(list(source.iter_sessions()))
+                refs = _filter_refs(
+                    _iter_source_sessions_analytics(
+                        source,
+                        pair_cache=pair_cache,
+                        pair_cache_dirty=pair_cache_dirty,
+                    )
+                )
             except Exception as exc:
                 errors.append(f"{source.key}: {exc}")
                 continue
-            discovered.append((source.key, refs))
+            venue_kind = source.identity.venue_kind if source.identity is not None else None
+            discovered.append((source.key, source.layout, venue_kind, refs))
         return discovered, errors
 
     if state_root is not None:
@@ -241,15 +350,20 @@ def _discover_sources(
             else sroot
         )
         archived_dir = sroot / "archived" if (sroot / "archived").is_dir() else None
-        refs = _filter_refs(
-            list(
-                sessions.iter_session_refs(
-                    live_dir,
-                    *((archived_dir,) if archived_dir is not None else ()),
+        state_refs: list[sessions.SessionRef] = list(sessions.iter_session_refs(live_dir))
+        if archived_dir is not None:
+            state_refs.extend(
+                select_archive_refs_wrapper_aware(
+                    archived_dir,
+                    {r.id for r in state_refs},
+                    source_key=label,
+                    pair_stamp=_archive_pair_stamp,
+                    live_case_insensitive=store_is_case_insensitive(live_dir),
+                    pair_cache=pair_cache,
+                    pair_cache_dirty=pair_cache_dirty,
                 )
             )
-        )
-        discovered.append((label, refs))
+        discovered.append((label, "state-root", "machine", _filter_refs(state_refs)))
         return discovered, errors
 
     raise ValueError("either corpus_root or state_root must be provided")
@@ -284,6 +398,7 @@ def _price_session_for_index(
         "ended_at": doc.get("ended_at"),
         "start_day": doc.get("start_day"),
         "accounting_source": doc.get("accounting_source"),
+        "provenance": doc.get("provenance"),
         "limits": doc.get("limits"),
         "turns": doc.get("turns"),
         "usage": {"totals": totals, "by_model": by_model},
@@ -339,6 +454,12 @@ def compile_daily_analytics(
     lock_path = out / ".cache" / "publish.lock"
     cache_entries = _load_cache(cache_path, tz_name=effective_tz) if use_cache else {}
     updated_cache_entries: dict[str, dict[str, Any]] = {}
+    pair_cache: dict[str, str] = {
+        k: str(v["choice"])
+        for k, v in cache_entries.items()
+        if k.startswith("pair::") and isinstance(v, dict) and isinstance(v.get("choice"), str)
+    }
+    pair_cache_dirty: list[bool] = []
 
     sources, errors = _discover_sources(
         corpus_root=corpus_root,
@@ -346,8 +467,13 @@ def compile_daily_analytics(
         machine=machine,
         include_session_ids=include_session_ids,
         session_filter=session_filter,
+        pair_cache=pair_cache if use_cache else None,
+        pair_cache_dirty=pair_cache_dirty,
     )
-    scanned_machines = {source_key for source_key, _ in sources}
+    for pkey, pval in pair_cache.items():
+        if pair_cache_dirty:
+            updated_cache_entries[pkey] = {"choice": pval}
+    scanned_machines = {source_key for source_key, _, _, _ in sources}
     if machine and not errors:
         scanned_machines.add(machine)
 
@@ -358,7 +484,7 @@ def compile_daily_analytics(
     cache_misses = 0
     skipped_pre_since = 0
     changed_days: set[str] = set()
-    cache_dirty = False
+    cache_dirty = bool(pair_cache_dirty)
 
     since_cutoff_epoch: float | None = None
     if since:
@@ -366,10 +492,12 @@ def compile_daily_analytics(
         if sdt is not None:
             since_cutoff_epoch = (sdt - timedelta(days=2)).timestamp()
 
-    for source_key, refs in sources:
+    for source_key, source_layout, venue_kind, refs in sources:
         for ref in refs:
             cache_key = f"{source_key}::{ref.id}::{since or 'all'}"
-            fp = _session_fingerprint(ref)
+            fp = _session_fingerprint(
+                ref, source_layout=source_layout, venue_kind=venue_kind
+            )
             cached = cache_entries.get(cache_key) if fp and use_cache else None
             if (
                 isinstance(cached, dict)
@@ -389,6 +517,8 @@ def compile_daily_analytics(
                         rate_card=None,
                         tz_name=effective_tz,
                         since_cutoff_epoch=since_cutoff_epoch,
+                        source_layout=source_layout,
+                        venue_kind=venue_kind,
                     )
                     cache_misses += 1
                     cache_dirty = True

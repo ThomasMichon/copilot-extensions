@@ -6,8 +6,6 @@ import json
 import math
 import re
 from collections import defaultdict
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -17,7 +15,21 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import yaml
 
 from agent_logger import sessions
-from agent_logger.journal_chain import HEAD_SEGMENT, iter_history_lines, live_segment_opener
+from agent_logger.analytics_io import (
+    build_session_provenance as build_session_provenance,
+)
+from agent_logger.analytics_io import (
+    detect_archive_wrapper_prefix as detect_archive_wrapper_prefix,
+)
+from agent_logger.analytics_io import (
+    iter_events_lines as iter_events_lines,
+)
+from agent_logger.analytics_io import (
+    open_analytics_session as open_analytics_session,
+)
+from agent_logger.analytics_io import (
+    read_usage_evidence_fallback as read_usage_evidence_fallback,
+)
 
 RATE_CARD_SCHEMA = "agent-logger.rate-card"
 RATE_CARD_VERSION = 1
@@ -743,26 +755,6 @@ def extract_repo_name(
     return None
 
 
-def read_usage_evidence_fallback(ref: sessions.SessionRef) -> list[dict[str, Any]]:
-    raw = sessions.read_member(ref, "usage-evidence.json")
-    if not raw:
-        return []
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError:
-        return []
-    records = payload.get("records")
-    if not isinstance(records, list):
-        return []
-    by_source: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for rec in records:
-        if isinstance(rec, dict) and isinstance(rec.get("source"), str):
-            by_source[rec["source"]].append(rec)
-    if by_source.get("session-store"):
-        return by_source["session-store"]
-    return by_source.get("transcript", [])
-
-
 def path_to_ref(session_path: Path) -> sessions.SessionRef:
     resolved = session_path.expanduser().resolve()
     if resolved.is_dir():
@@ -773,33 +765,5 @@ def path_to_ref(session_path: Path) -> sessions.SessionRef:
             id=stem, kind="archive", path=resolved, store=resolved.parent
         )
     raise FileNotFoundError(f"not a live session directory or archive: {session_path}")
-
-
-def iter_events_lines(
-    ref: sessions.SessionRef, *, since_cutoff_epoch: float | None = None
-) -> Iterator[str]:
-    if ref.kind == "live" and since_cutoff_epoch is not None:
-        base_opener = live_segment_opener(ref.path)
-
-        @contextmanager
-        def _bounded_opener(name: str) -> Iterator[Iterable[str] | None]:
-            if name != HEAD_SEGMENT:
-                seg_path = ref.path / name
-                try:
-                    if seg_path.stat().st_mtime < since_cutoff_epoch:
-                        yield None
-                        return
-                except OSError:
-                    yield None
-                    return
-            with base_opener(name) as lines:
-                yield lines
-
-        yield from iter_history_lines(_bounded_opener)
-        return
-
-    with sessions.open_events_stream(ref) as stream:
-        if stream is not None:
-            yield from stream
 
 
