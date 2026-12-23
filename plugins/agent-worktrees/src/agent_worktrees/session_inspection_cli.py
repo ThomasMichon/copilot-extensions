@@ -7,30 +7,29 @@ import json
 import os
 import sys
 import time
+from types import ModuleType
+from typing import Any
 
 from . import sessions
 from . import output
 
 
-def _core():
+def _core() -> ModuleType:
     from . import __main__ as core
 
     return core
 
+def _read_hook_stdin() -> dict[str, Any] | None:
+    result: dict[str, Any] | None = _core()._read_hook_stdin()
+    return result
 
 
+def _run_session_lifecycle(payload: dict[str, Any], *, deadline: float) -> dict[str, Any]:
+    result: dict[str, Any] = _core()._run_session_lifecycle(payload, deadline=deadline)
+    return result
 
 
-
-def _read_hook_stdin(*args, **kwargs):
-    return _core()._read_hook_stdin(*args, **kwargs)
-
-
-def _run_session_lifecycle(*args, **kwargs):
-    return _core()._run_session_lifecycle(*args, **kwargs)
-
-
-def add_parsers(sub) -> None:
+def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     sp = sub.add_parser(
         "session-lifecycle",
         help="Run the combined Copilot session-start lifecycle hook",

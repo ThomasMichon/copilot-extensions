@@ -488,8 +488,8 @@ def _known_relation(relation: dict[str, Any]) -> dict[str, Any]:
             "ended_at",
         })
     known = {key: relation.get(key) for key in keys}
-    if role == "bound" and isinstance(known.get("lineage"), dict):
-        lineage = known["lineage"]
+    lineage = known.get("lineage")
+    if role == "bound" and isinstance(lineage, dict):
         known["lineage"] = {
             key: lineage.get(key)
             for key in ("predecessor", "successor", "handoff_ordinal")
@@ -1949,7 +1949,7 @@ def recovery_report(
                 entry = record.session_entry(session_id)
                 if entry is not None and entry.state == "handed-off":
                     item["successor_session_id"] = entry.successor
-                    terminal = {"status": "error", "terminal_session_id": None}
+                    terminal: dict[str, object] = {"status": "error", "terminal_session_id": None}
                     try:
                         from . import controller_lineage
 

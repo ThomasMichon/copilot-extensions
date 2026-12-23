@@ -9,7 +9,7 @@ SCHEMA = "agent-worktrees.telemetry-origin.v1"
 
 def origin_report(session_id: str | None) -> dict[str, object]:
     """Project a direct origin for an exact, owner-supplied session identity."""
-    unknown = {"schema": SCHEMA, "state": "unknown", "origin": None}
+    unknown: dict[str, object] = {"schema": SCHEMA, "state": "unknown", "origin": None}
     if not session_id:
         return unknown
 
