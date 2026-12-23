@@ -185,7 +185,9 @@ def test_complete_fleet_inventory_is_not_permission_to_adopt(
     assert item["inspection_complete"] and item["retirement_required"]
 
 
-@pytest.mark.parametrize("case", ["waiting", "foreign", "active", "bad-timer", "fleet", "wrong-root"])
+@pytest.mark.parametrize("case", [
+    "waiting", "foreign", "active", "bad-timer", "fleet", "wrong-root", "no-follow",
+])
 def test_external_handoff_verifies_loaded_units_without_changing_normal_admission(
     tmp_path: Path, reader: AsyncMock, monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str], case: str,
@@ -257,6 +259,8 @@ def test_external_handoff_verifies_loaded_units_without_changing_normal_admissio
             "HOME": str(tmp_path),
             "WORKTREE_MANAGER_ROOT": str(tmp_path / ("legacy" if case == "wrong-root" else "manager")),
         }
+        if case == "no-follow":
+            environment_binding["AGENT_RT_FOLLOW"] = "0"
         return tuple(units), environment_binding
 
     reader.side_effect = loaded
@@ -269,6 +273,8 @@ def test_external_handoff_verifies_loaded_units_without_changing_normal_admissio
     assert payload["adoption_ready"] is (case == "waiting")
     if case == "wrong-root":
         assert "conflicting WORKTREE_MANAGER_ROOT" in payload["legacy_artifacts"][1]["detail"]
+    if case == "no-follow":
+        assert "runtime override: AGENT_RT_FOLLOW" in payload["legacy_artifacts"][1]["detail"]
     assert tuple(path.read_bytes() for path in paths) == before
 
 

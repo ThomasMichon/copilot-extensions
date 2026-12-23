@@ -86,6 +86,12 @@ def installed_inventory(*, external_root: Path | None = None) -> dict[str, Any] 
     from .self_install import default_root
 
     environment = update_environment(external_root or default_root())
+    if external_root is not None:
+        for key in (
+            "AGENT_MACHINES_HOME", "AGENT_MACHINES_ROOT", "AGENT_RT_FOLLOW",
+            "BASH_ENV", "ENV", "PYTHONHOME", "PYTHONPATH",
+        ):
+            environment.pop(key, None)
     base = (
         agent_plugin_runtime.resolve_installed_plugin_command(
             "agent-machines", environment=environment, allow_shared_application=True,
@@ -108,7 +114,11 @@ def installed_inventory(*, external_root: Path | None = None) -> dict[str, Any] 
         from .automatic_updates_scheduled_peer import scheduled_inventory_command
 
         base = scheduled_inventory_command(Path.home(), base)
-        environment["AGENT_MACHINES_NO_SELFPROVISION"] = "1"
+        environment.update({
+            "AGENT_MACHINES_NO_SELFPROVISION": "1",
+            "COPILOT_EXTENSIONS_BOOT_TRACE_LOG_PATH": os.devnull,
+            "PYTHONDONTWRITEBYTECODE": "1",
+        })
     flags = ["--external-handoff"] if external_root is not None else []
     completed = subprocess.run(
         [*base, "fleet-update", "inventory", "--json", *flags],

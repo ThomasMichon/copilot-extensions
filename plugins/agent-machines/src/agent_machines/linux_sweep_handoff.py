@@ -22,10 +22,13 @@ if TYPE_CHECKING:
     from .linux_scheduler_preflight import LinuxSchedulerPresence
 
 
-_BINDING_VARIABLES = frozenset({
-    "HOME", "USERPROFILE", "WORKTREE_MANAGER_ROOT", "COPILOT_EXTENSIONS_CONTEXT",
-    "AGENT_MACHINES_HOME", "AGENT_MACHINES_ROOT",
+_RUNTIME_OVERRIDES = frozenset({
+    "AGENT_MACHINES_HOME", "AGENT_MACHINES_ROOT", "AGENT_RT_FOLLOW",
+    "BASH_ENV", "ENV", "PYTHONHOME", "PYTHONPATH",
 })
+_BINDING_VARIABLES = _RUNTIME_OVERRIDES | {
+    "HOME", "USERPROFILE", "WORKTREE_MANAGER_ROOT", "COPILOT_EXTENSIONS_CONTEXT",
+}
 
 
 async def _binding_environment(bus: MessageBus, owner: str) -> dict[str, str]:
@@ -90,8 +93,9 @@ def retained_self_sweep_body(observed: LinuxSchedulerPresence, home: Path) -> st
             raise RetirementRefused(f"self-sweep manager environment has a conflicting {key}")
     if inherited.get("COPILOT_EXTENSIONS_CONTEXT"):
         raise RetirementRefused("self-sweep manager environment selects a separate installation context")
-    if inherited.get("AGENT_MACHINES_HOME") or inherited.get("AGENT_MACHINES_ROOT"):
-        raise RetirementRefused("self-sweep manager environment overrides the scheduled runtime root")
+    for key in sorted(_RUNTIME_OVERRIDES):
+        if inherited.get(key):
+            raise RetirementRefused(f"self-sweep manager environment has a runtime override: {key}")
     if tuple(item.unit for item in units) != tuple(
         unit for unit in observed.manager.units if isinstance(unit, reader.LoadedUnit)
     ):
