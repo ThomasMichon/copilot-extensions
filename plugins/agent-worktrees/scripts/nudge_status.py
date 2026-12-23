@@ -191,12 +191,16 @@ def _find_tracking_yaml(cwd: str, home: Path) -> tuple[str, Path] | None:
     if _is_new_footprint(home):
         repos_dir = home / ".copilot-extensions" / "repos"
         if repos_dir.is_dir():
-            # O(1) fast path: standard `<project>.worktrees/<worktree_id>` layout
-            # needs a single stat with zero repository directory enumeration.
+            # Single nearest-ancestor-first walk: try the O(1) `<project>.worktrees/<id>`
+            # path at each depth before lazily consulting the mtime-cached repo roster,
+            # preserving nearest-worktree precedence even for nested checkouts.
+            wt_dirs: list[Path] | None = None
             for cand in ancestors:
                 name = cand.name
+                if not name:
+                    continue
                 parent_name = cand.parent.name
-                if name and parent_name.endswith(".worktrees"):
+                if parent_name.endswith(".worktrees"):
                     project = parent_name[: -len(".worktrees")]
                     if project:
                         direct = repos_dir / project / "worktrees" / f"{name}.yaml"
@@ -204,11 +208,8 @@ def _find_tracking_yaml(cwd: str, home: Path) -> tuple[str, Path] | None:
                             followed = _follow(home, direct, project=True)
                             if followed is not None and followed.is_file():
                                 return (name, followed)
-            wt_dirs = _cached_repo_worktree_dirs(home, repos_dir)
-            for cand in ancestors:
-                name = cand.name
-                if not name:
-                    continue
+                if wt_dirs is None:
+                    wt_dirs = _cached_repo_worktree_dirs(home, repos_dir)
                 for wdir in wt_dirs:
                     yml = wdir / f"{name}.yaml"
                     if yml.is_file():

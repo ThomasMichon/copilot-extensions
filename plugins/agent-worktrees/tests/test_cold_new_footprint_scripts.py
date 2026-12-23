@@ -261,6 +261,18 @@ def test_nudge_status_uses_app_and_repos_roots_on_cold_new_footprint(
     )
     assert nudge._find_tracking_yaml(str(later_checkout), home) == ("wt-later-1", later_tracking)
     assert repos_scans == 1
+    # Nested non-standard worktree inside a standard `<project>.worktrees/<outer>`
+    # must still resolve to the nearest (inner) worktree, not the outer one.
+    nested_inner = direct_checkout / "wt-nested-inner"
+    nested_inner.mkdir(parents=True)
+    nested_tracking = (
+        home / ".copilot-extensions" / "repos" / "later-repo" / "worktrees" / "wt-nested-inner.yaml"
+    )
+    nested_tracking.write_text(
+        "status: active\nstatus_note_at: '2026-12-22T00:00:00Z'\n", encoding="utf-8",
+    )
+    assert nudge._find_tracking_yaml(str(nested_inner), home) == ("wt-nested-inner", nested_tracking)
+    assert repos_scans == 1
     nudge.decide({"cwd": str(checkout)}, env={}, home=home)
     assert (_app(home) / "nudge-state" / "wt-cold-1.json").is_file()
     assert not (home / ".agent-worktrees").exists()
