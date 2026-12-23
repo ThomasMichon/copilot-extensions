@@ -297,8 +297,63 @@ def test_nudge_status_uses_app_and_repos_roots_on_cold_new_footprint(
     assert nudge._find_tracking_yaml(str(other_sub), home) == ("wt-direct-1", direct_tracking)
     # Only the resolved wt-direct-1.yaml is stat'd (no per-repo probes for a/b/c/x/y/z).
     assert repo_probes <= 4
-    # Session-bound published locator resolves in O(1) inside decide() with zero repo scans.
-    binding_dir = home / ".copilot" / "session-state" / "sess-cold-1" / "agent-worktrees"
+    # Transient enumeration error on a project's worktrees/ dir must NOT be cached as empty:
+    # once access recovers (even with unchanged directory mtime), the next lookup succeeds.
+    flaky_wt_dir = home / ".copilot-extensions" / "repos" / "flaky-repo" / "worktrees"
+    flaky_wt_dir.mkdir(parents=True)
+    flaky_tracking = flaky_wt_dir / "wt-flaky-1.yaml"
+    flaky_tracking.write_text(
+        "status: active\nstatus_note_at: '2026-12-22T00:00:00Z'\n", encoding="utf-8",
+    )
+    flaky_checkout = tmp_path / "src" / "wt-flaky-1"
+    flaky_checkout.mkdir(parents=True)
+    fail_flaky = True
+
+    def flaky_iterdir(self: Path) -> Any:
+        nonlocal repos_scans
+        if self == home / ".copilot-extensions" / "repos":
+            repos_scans += 1
+        if fail_flaky and self == flaky_wt_dir:
+            raise PermissionError("transient lock")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", flaky_iterdir)
+    assert nudge._find_tracking_yaml(str(flaky_checkout), home) is None
+    fail_flaky = False
+    assert nudge._find_tracking_yaml(str(flaky_checkout), home) == ("wt-flaky-1", flaky_tracking)
+
+    # Large index (>64 KiB if serialized as JSON) stays reusable in SQLite without rescanning.
+    big_wt_dir = home / ".copilot-extensions" / "repos" / "big-repo" / "worktrees"
+    big_wt_dir.mkdir(parents=True)
+    for i in range(400):
+        (big_wt_dir / f"wt-long-codename-record-entry-{i:04d}-abcdef0123456789.yaml").write_text(
+            "status: active\n", encoding="utf-8",
+        )
+    big_target = big_wt_dir / "wt-long-codename-record-entry-0399-abcdef0123456789.yaml"
+    big_sub = tmp_path / "src" / "wt-long-codename-record-entry-0399-abcdef0123456789" / "deep"
+    big_sub.mkdir(parents=True)
+    big_scans = 0
+
+    def counting_big_iterdir(self: Path) -> Any:
+        nonlocal big_scans
+        if self == big_wt_dir:
+            big_scans += 1
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", counting_big_iterdir)
+    assert nudge._find_tracking_yaml(str(big_sub), home) == (
+        "wt-long-codename-record-entry-0399-abcdef0123456789", big_target,
+    )
+    assert big_scans == 1
+    assert nudge._find_tracking_yaml(str(big_sub), home) == (
+        "wt-long-codename-record-entry-0399-abcdef0123456789", big_target,
+    )
+    assert big_scans == 1
+
+    # Session-bound published locator (`~/.copilot/session-state/<sessionId>/worktree-binding.json`)
+    # is shared across both nudge_status and bind_nudge in hook_client._fallback_post() with
+    # zero repos_dir scans or worktree-index lookups.
+    binding_dir = home / ".copilot" / "session-state" / "sess-cold-1"
     binding_dir.mkdir(parents=True)
     (binding_dir / "worktree-binding.json").write_text(
         json.dumps({
@@ -312,10 +367,33 @@ def test_nudge_status_uses_app_and_repos_roots_on_cold_new_footprint(
         }),
         encoding="utf-8",
     )
-    nudge.decide({"cwd": str(sub_dir), "sessionId": "sess-cold-1"}, env={}, home=home)
+    hook_client = _load_script("hook_client")
+    fallback_repo_scans = 0
+    fallback_repo_probes = 0
+
+    def zero_repo_iterdir(self: Path) -> Any:
+        nonlocal fallback_repo_scans
+        if str(self).startswith(str(home / ".copilot-extensions" / "repos")):
+            fallback_repo_scans += 1
+        return real_iterdir(self)
+
+    def counting_fallback_is_file(self: Path) -> bool:
+        nonlocal fallback_repo_probes
+        if str(self).startswith(str(home / ".copilot-extensions" / "repos")):
+            fallback_repo_probes += 1
+        return real_is_file(self)
+
+    monkeypatch.delenv("AGENT_WORKTREES_NUDGE", raising=False)
+    monkeypatch.delenv("AGENT_HOME", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(Path, "iterdir", zero_repo_iterdir)
+    monkeypatch.setattr(Path, "is_file", counting_fallback_is_file)
+    result = hook_client._fallback_post({"cwd": str(sub_dir), "sessionId": "sess-cold-1"}, home)
+    assert fallback_repo_scans == 0
+    # Bound lookup checks only the published YAML once and shares the result across both nudges.
+    assert fallback_repo_probes <= 2
+    assert "bind-session" in str(result.get("additionalContext") or "")
     assert (_app(home) / "nudge-state" / "wt-direct-1.json").is_file()
-    nudge.decide({"cwd": str(checkout)}, env={}, home=home)
-    assert (_app(home) / "nudge-state" / "wt-cold-1.json").is_file()
     assert not (home / ".agent-worktrees").exists()
 
 

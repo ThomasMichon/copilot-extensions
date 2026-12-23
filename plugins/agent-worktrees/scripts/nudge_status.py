@@ -65,6 +65,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -119,15 +120,15 @@ def _is_new_footprint(home: Path, env: Mapping[str, str] | None = None) -> bool:
         return False
 
 
-_REPOS_CACHE_MAX_BYTES = 65536
 _BINDING_MAX_BYTES = 16384
 _SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_INDEX_SCHEMA_VERSION = "1"
 
 
-def _repos_cache_path(home: Path) -> Path:
+def _repos_index_path(home: Path) -> Path:
     return (
         home / ".copilot-extensions" / "apps" / "agent-worktrees"
-        / "nudge-state" / ".repos-worktrees-cache.json"
+        / "nudge-state" / ".repos-worktrees-index.sqlite3"
     )
 
 
@@ -138,71 +139,8 @@ def _dir_mtime_ns(path: Path) -> int:
         return 0
 
 
-def _read_repos_index(cache_path: Path) -> tuple[int, dict[str, int], dict[str, list[str]]] | None:
-    try:
-        with cache_path.open("rb") as stream:
-            raw = stream.read(_REPOS_CACHE_MAX_BYTES + 1)
-        if len(raw) > _REPOS_CACHE_MAX_BYTES:
-            return None
-        doc = json.loads(raw.decode("utf-8"))
-        if not isinstance(doc, dict) or doc.get("version") != 2:
-            return None
-        repos_mtime_ns = doc.get("repos_mtime_ns")
-        raw_mtimes = doc.get("wt_mtimes")
-        raw_by_name = doc.get("by_name")
-        if (
-            not isinstance(repos_mtime_ns, int)
-            or not isinstance(raw_mtimes, dict)
-            or not isinstance(raw_by_name, dict)
-        ):
-            return None
-        wt_mtimes: dict[str, int] = {}
-        for proj, mtime in raw_mtimes.items():
-            if (
-                not isinstance(proj, str) or not proj or "/" in proj or "\\" in proj
-                or not isinstance(mtime, int)
-            ):
-                return None
-            wt_mtimes[proj] = mtime
-        by_name: dict[str, list[str]] = {}
-        for wt_id, projs in raw_by_name.items():
-            if (
-                not isinstance(wt_id, str) or not wt_id
-                or not isinstance(projs, list)
-                or not all(isinstance(p, str) and p in wt_mtimes for p in projs)
-            ):
-                return None
-            by_name[wt_id] = list(projs)
-        return (repos_mtime_ns, wt_mtimes, by_name)
-    except (OSError, ValueError, TypeError):
-        return None
-
-
-def _write_repos_index(
-    home: Path, cache_path: Path, repos_mtime_ns: int,
-    wt_mtimes: dict[str, int], by_name: dict[str, list[str]],
-) -> None:
-    # Persist only when the follow lease admits writes (never while fenced).
-    if _follow(home, home / ".copilot-extensions" / "apps" / "agent-worktrees") is None:
-        return
-    try:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cache_path.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_text(
-            json.dumps({
-                "version": 2,
-                "repos_mtime_ns": repos_mtime_ns,
-                "wt_mtimes": wt_mtimes,
-                "by_name": by_name,
-            }),
-            encoding="utf-8",
-        )
-        os.replace(tmp, cache_path)
-    except OSError:
-        pass
-
-
-def _scan_project_worktrees(wt_dir: Path) -> list[str]:
+def _scan_project_worktrees(wt_dir: Path) -> list[str] | None:
+    """Return worktree YAML stems in ``wt_dir``, or ``None`` on transient OSError."""
     names: list[str] = []
     try:
         for entry in wt_dir.iterdir():
@@ -211,62 +149,151 @@ def _scan_project_worktrees(wt_dir: Path) -> list[str]:
                 if stem:
                     names.append(stem)
     except OSError:
-        return []
+        return None
     return names
 
 
-def _load_repos_worktree_index(home: Path, repos_dir: Path) -> dict[str, list[str]]:
-    """Return an mtime-validated inverted index ``worktree_id -> [project, ...]``.
+def _open_repos_index(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=0.1)
+    conn.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS projects "
+        "(name TEXT PRIMARY KEY, wt_mtime_ns INTEGER NOT NULL)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS worktrees "
+        "(wt_id TEXT NOT NULL, project TEXT NOT NULL, PRIMARY KEY (wt_id, project))"
+    )
+    return conn
 
-    Incrementally refreshes only repositories whose ``worktrees/`` mtime changed,
-    and avoids per-repository ``is_file`` probes for intermediate subdirectories.
+
+def _query_repos_worktree_index(
+    home: Path, repos_dir: Path, names: list[str],
+) -> dict[str, list[str]]:
+    """Return ``wt_id -> [project, ...]`` for ``names`` via an mtime-validated SQLite index.
+
+    Scales past any fixed JSON size ceiling, refreshes only repositories whose
+    ``worktrees/`` mtime changed, and never caches failed scans as empty.
     """
     repos_mtime_ns = _dir_mtime_ns(repos_dir)
-    if repos_mtime_ns == 0:
+    if repos_mtime_ns == 0 or not names:
         return {}
-    cache_path = _repos_cache_path(home)
-    cached = _read_repos_index(cache_path)
-    dirty = False
-    if cached is not None and cached[0] == repos_mtime_ns:
-        _, wt_mtimes, by_name = cached
-        projects = sorted(wt_mtimes)
-    else:
-        dirty = True
-        wt_mtimes = {}
-        by_name = {}
-        projects = []
+    # Persist/open only when the follow lease admits writes (never while fenced).
+    if _follow(home, home / ".copilot-extensions" / "apps" / "agent-worktrees") is None:
+        return {}
+    db_path = _repos_index_path(home)
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = _open_repos_index(db_path)
+        meta = dict(conn.execute("SELECT k, v FROM meta").fetchall())
+        if (
+            meta.get("schema_version") == _INDEX_SCHEMA_VERSION
+            and meta.get("repos_mtime_ns") == str(repos_mtime_ns)
+        ):
+            wt_mtimes: dict[str, int] = {
+                str(name): int(mtime)
+                for name, mtime in conn.execute("SELECT name, wt_mtime_ns FROM projects").fetchall()
+            }
+            projects = sorted(wt_mtimes)
+            roster_changed = False
+        else:
+            roster_changed = True
+            wt_mtimes = {}
+            projects = []
+            try:
+                for entry in repos_dir.iterdir():
+                    if entry.is_dir():
+                        projects.append(entry.name)
+            except OSError:
+                return {}
+            projects.sort()
+            existing = {
+                str(name): int(mtime)
+                for name, mtime in conn.execute("SELECT name, wt_mtime_ns FROM projects").fetchall()
+            }
+            removed = set(existing) - set(projects)
+            with conn:
+                for proj in removed:
+                    conn.execute("DELETE FROM worktrees WHERE project = ?", (proj,))
+                    conn.execute("DELETE FROM projects WHERE name = ?", (proj,))
+                for proj in projects:
+                    wt_mtimes[proj] = existing.get(proj, -1)
+                    conn.execute(
+                        "INSERT OR IGNORE INTO projects (name, wt_mtime_ns) VALUES (?, ?)",
+                        (proj, wt_mtimes[proj]),
+                    )
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (k, v) VALUES ('schema_version', ?)",
+                    (_INDEX_SCHEMA_VERSION,),
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO meta (k, v) VALUES ('repos_mtime_ns', ?)",
+                    (str(repos_mtime_ns),),
+                )
+        changed: list[tuple[str, int]] = []
+        for proj in projects:
+            cur_mtime = _dir_mtime_ns(repos_dir / proj / "worktrees")
+            if wt_mtimes.get(proj, -1) != cur_mtime:
+                changed.append((proj, cur_mtime))
+        if changed or roster_changed:
+            with conn:
+                for proj, cur_mtime in changed:
+                    if cur_mtime == 0:
+                        conn.execute("DELETE FROM worktrees WHERE project = ?", (proj,))
+                        conn.execute(
+                            "INSERT OR REPLACE INTO projects (name, wt_mtime_ns) VALUES (?, 0)",
+                            (proj,),
+                        )
+                        continue
+                    stems = _scan_project_worktrees(repos_dir / proj / "worktrees")
+                    if stems is None:
+                        # Transient scan failure: keep project dirty (-1) so the next call retries.
+                        conn.execute(
+                            "INSERT OR REPLACE INTO projects (name, wt_mtime_ns) VALUES (?, -1)",
+                            (proj,),
+                        )
+                        continue
+                    conn.execute("DELETE FROM worktrees WHERE project = ?", (proj,))
+                    if stems:
+                        conn.executemany(
+                            "INSERT OR IGNORE INTO worktrees (wt_id, project) VALUES (?, ?)",
+                            [(stem, proj) for stem in stems],
+                        )
+                    conn.execute(
+                        "INSERT OR REPLACE INTO projects (name, wt_mtime_ns) VALUES (?, ?)",
+                        (proj, cur_mtime),
+                    )
+        unique_names = list(dict.fromkeys(names))
+        placeholders = ",".join("?" for _ in unique_names)
+        rows = conn.execute(
+            f"SELECT wt_id, project FROM worktrees WHERE wt_id IN ({placeholders}) ORDER BY project",
+            unique_names,
+        ).fetchall()
+        result: dict[str, list[str]] = {}
+        for wt_id, proj in rows:
+            result.setdefault(str(wt_id), []).append(str(proj))
+        return result
+    except (OSError, sqlite3.Error):
+        # Fallback without poisoning persistent state if SQLite is temporarily locked/corrupt.
+        result = {}
+        target_set = set(names)
         try:
             for entry in repos_dir.iterdir():
-                if entry.is_dir():
-                    projects.append(entry.name)
+                if not entry.is_dir():
+                    continue
+                stems = _scan_project_worktrees(entry / "worktrees")
+                if stems is None:
+                    continue
+                for stem in stems:
+                    if stem in target_set:
+                        result.setdefault(stem, []).append(entry.name)
         except OSError:
-            return {}
-        projects.sort()
-    changed_projects: list[str] = []
-    for proj in projects:
-        cur_mtime = _dir_mtime_ns(repos_dir / proj / "worktrees")
-        if wt_mtimes.get(proj) != cur_mtime:
-            wt_mtimes[proj] = cur_mtime
-            changed_projects.append(proj)
-    if changed_projects:
-        dirty = True
-        changed_set = set(changed_projects)
-        for wt_id in list(by_name):
-            kept = [p for p in by_name[wt_id] if p not in changed_set]
-            if kept:
-                by_name[wt_id] = kept
-            else:
-                del by_name[wt_id]
-        for proj in changed_projects:
-            if wt_mtimes[proj] == 0:
-                continue
-            for wt_id in _scan_project_worktrees(repos_dir / proj / "worktrees"):
-                projs = by_name.setdefault(wt_id, [])
-                if proj not in projs:
-                    projs.append(proj)
-    if dirty:
-        _write_repos_index(home, cache_path, repos_mtime_ns, wt_mtimes, by_name)
-    return by_name
+            pass
+        return result
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 def _session_bound_tracking_yaml(
@@ -276,10 +303,7 @@ def _session_bound_tracking_yaml(
     session_id = str(payload.get("sessionId") or "").strip()
     if not session_id or not _SAFE_SESSION_RE.match(session_id):
         return None
-    binding_path = (
-        home / ".copilot" / "session-state" / session_id
-        / "agent-worktrees" / "worktree-binding.json"
-    )
+    binding_path = home / ".copilot" / "session-state" / session_id / "worktree-binding.json"
     try:
         with binding_path.open("rb") as stream:
             raw = stream.read(_BINDING_MAX_BYTES + 1)
@@ -339,10 +363,11 @@ def _find_tracking_yaml(cwd: str, home: Path) -> tuple[str, Path] | None:
                         followed = _follow(home, direct, project=True)
                         if followed is not None and followed.is_file():
                             return (p.name, followed)
-            # In-memory nearest-ancestor walk against the mtime-validated worktree index:
-            # zero per-repo probes for intermediate subdirectories, immediate invalidation
-            # when any repo's worktrees/ directory changes.
-            by_name = _load_repos_worktree_index(home, repos_dir)
+            # Indexed nearest-ancestor lookup via the mtime-validated SQLite worktree index:
+            # zero per-repo is_file probes for intermediate subdirectories, immediate invalidation
+            # when any repo's worktrees/ directory changes, and no 64 KiB JSON size ceiling.
+            ancestor_names = [cand.name for cand in ancestors if cand.name]
+            by_name = _query_repos_worktree_index(home, repos_dir, ancestor_names)
             for cand in ancestors:
                 name = cand.name
                 if not name:
@@ -673,10 +698,13 @@ def decide(
         return None
     aw = followed
     found = (
-        _session_bound_tracking_yaml(payload, cwd, home)
-        or (tracking_lookup or _find_tracking_yaml)(cwd, state_home)
-        if tracking_record is _UNSET else cast(tuple[str, Path] | None, tracking_record)
-    )
+        tracking_lookup(cwd, state_home)
+        if tracking_lookup is not None
+        else (
+            _session_bound_tracking_yaml(payload, cwd, home)
+            or _find_tracking_yaml(cwd, state_home)
+        )
+    ) if tracking_record is _UNSET else cast(tuple[str, Path] | None, tracking_record)
     if not found:
         return None
     worktree_id, yaml_path = found

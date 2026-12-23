@@ -777,11 +777,17 @@ def _fallback_post(payload: Payload, home: Path) -> Payload:
     find_tracking = getattr(nudge, "_find_tracking_yaml", None)
     if callable(find_tracking):
         records: dict[str, tuple[str, Path]] = {}
+        session_bound = getattr(nudge, "_session_bound_tracking_yaml", None)
 
-        def tracking_lookup(cwd: str | None, home: Path) -> tuple[str, Path] | None:
+        def tracking_lookup(cwd: str | None, state_home: Path) -> tuple[str, Path] | None:
             key = cwd or os.getcwd()
             if key not in records:
-                found = find_tracking(cwd, home)
+                found = (
+                    session_bound(payload, key, home)
+                    if callable(session_bound) else None
+                )
+                if found is None:
+                    found = find_tracking(cwd, state_home)
                 # The legacy resolver also returns None for resolution failures.
                 if found is None:
                     return None
