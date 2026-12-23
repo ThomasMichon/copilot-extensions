@@ -99,6 +99,32 @@ def _read_meta(socket_path: Path) -> dict[str, Any]:
         return {}
 
 
+def _has_warm_handle(socket_path: Path) -> bool:
+    """True when an endpoint sidecar or AF_UNIX socket exists, ignoring AGENT_MCP_NO_SERVE."""
+    return sockio._read_endpoint(socket_path) is not None or sockio._is_socket_file(socket_path)
+
+
+def _reap_stale_under_lease(socket_path: Path) -> bool:
+    """Remove a dead host's handle and metadata while holding its per-scope lease."""
+    from single_instance_lease import AlreadyRunningError, SingleInstance
+
+    lease = SingleInstance(socket_path.parent, service="agent-mcp-warm", logger=log)
+    try:
+        lease.acquire()
+    except AlreadyRunningError:
+        return False
+    try:
+        if _has_warm_handle(socket_path) and _probe_warm(socket_path)[0] != "dead":
+            return False
+        sockio.discard_stale_handle(str(socket_path))
+        with contextlib.suppress(OSError):
+            _meta_path(socket_path).unlink(missing_ok=True)
+        return True
+    finally:
+        with contextlib.suppress(Exception):
+            lease.release()
+
+
 def _is_confirmed_dead_error(exc: BaseException) -> bool:
     """True only when a connect failure proves no listener exists on the handle."""
     cause = exc.__cause__ if isinstance(exc, sockio.HostUnreachableError) else exc
@@ -272,7 +298,9 @@ def ensure_warm_host(
             if sockio.serve_socket_if_available(str(sock)) is not None:
                 return None
         elif state == "dead":
-            sockio.discard_stale_handle(str(sock))
+            # Leave socket/sidecar replacement to the spawned lease winner so
+            # two racing callers can never unlink a freshly bound replacement.
+            pass
         else:
             # Inconclusive probe (e.g., busy host timed out): preserve handle
             # and let the caller fall back to a cold one-shot safely.
@@ -379,8 +407,11 @@ def run_warm_host(args: argparse.Namespace) -> int:
         })
         if args.owner_pid and args.owner_pid > 0:
             loop = asyncio.get_running_loop()
+            grace = server._close_grace + server.pool.close_budget() + 5.0
             ev, _ = _install_owner_watchdog(
-                args.owner_pid, lambda: loop.call_soon_threadsafe(server.stop),
+                args.owner_pid,
+                lambda: loop.call_soon_threadsafe(server.stop),
+                grace=grace,
             )
             watch_stop.append(ev)
 
@@ -568,11 +599,14 @@ def _collect_warm_entries(scope_filter: str | None = None, *, home: Path | None 
         if not child.is_dir():
             continue
         sock = child / "warm.sock"
+        has_handle = _has_warm_handle(sock)
+        has_meta = _meta_path(sock).exists()
+        if not has_handle and not has_meta:
+            continue
         meta = _read_meta(sock)
         scope = str(meta.get("scope") or child.name)
         if scope_filter and scope != scope_filter:
             continue
-        has_handle = sockio.serve_socket_if_available(str(sock)) is not None
         state, ping = _probe_warm(sock) if has_handle else ("dead", None)
         entries.append({
             "scope": scope,
@@ -583,7 +617,7 @@ def _collect_warm_entries(scope_filter: str | None = None, *, home: Path | None 
             "idle_timeout": meta.get("idle_timeout"),
             "owner_pid": meta.get("owner_pid"),
             "socket": str(sock),
-            "stale": (has_handle or _meta_path(sock).exists()) and state == "dead",
+            "stale": (has_handle or has_meta) and state == "dead",
         })
     return entries
 
@@ -615,20 +649,14 @@ def cmd_warm(args: argparse.Namespace) -> int:
                 # Let the shutting-down host remove its own handle cleanly.
                 deadline = time.monotonic() + 2.0
                 while time.monotonic() < deadline:
-                    if sockio.serve_socket_if_available(str(sock)) is None:
+                    if not _has_warm_handle(sock):
                         cleaned = True
                         break
                     time.sleep(0.05)
-                if not cleaned and _probe_warm(sock)[0] == "dead":
-                    sockio.discard_stale_handle(str(sock))
-                    with contextlib.suppress(OSError):
-                        _meta_path(sock).unlink(missing_ok=True)
-                    cleaned = True
+                if not cleaned:
+                    cleaned = _reap_stale_under_lease(sock)
             elif e["stale"]:
-                sockio.discard_stale_handle(str(sock))
-                with contextlib.suppress(OSError):
-                    _meta_path(sock).unlink(missing_ok=True)
-                cleaned = True
+                cleaned = _reap_stale_under_lease(sock)
             failed = not was_stopped and not cleaned
             stopped.append({
                 "scope": e["scope"],

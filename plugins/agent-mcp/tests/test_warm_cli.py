@@ -557,3 +557,43 @@ def test_warm_stop_reports_failure_and_returns_nonzero_on_inconclusive_host(
     assert rc == 1
     assert "failed to stop: stuck-scope" in out
     assert handle.exists()
+
+
+def test_warm_status_and_stop_ignore_no_serve_and_skip_empty_dirs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Management commands inspect real handles even with AGENT_MCP_NO_SERVE=1
+    and skip stopped scope dirs that only retain warm.log."""
+    home = tmp_path / "mcp-home"
+    home.mkdir()
+    monkeypatch.setenv("AGENT_MCP_HOME", str(home))
+    monkeypatch.setenv("AGENT_MCP_NO_SERVE", "1")
+
+    # Already-stopped scope directory with only warm.log is skipped cleanly.
+    empty_dir = warm_cli.warm_socket_path("already-stopped", home).parent
+    empty_dir.mkdir(parents=True, exist_ok=True)
+    (empty_dir / "warm.log").write_text("old log\n", encoding="utf-8")
+
+    assert cli.main(["warm", "stop", "--all", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"stopped": []}
+
+    # A handle present while AGENT_MCP_NO_SERVE=1 is still discovered and probed.
+    live_sock = warm_cli.warm_socket_path("live-scope", home)
+    live_sock.parent.mkdir(parents=True, exist_ok=True)
+    warm_cli._write_meta(live_sock, {"scope": "live-scope", "pid": 4242})
+    handle = live_sock if _HAS_AF_UNIX else _endpoint_path(live_sock)
+    handle.write_text(json.dumps({"port": 12345, "token": "t"}), encoding="utf-8")
+
+    probed: list[Path] = []
+
+    def _fake_probe(p: Path, **_kw: Any) -> tuple[str, dict[str, Any]]:
+        probed.append(p)
+        return "alive", {"ok": True, "pid": 4242, "sessions": 1}
+
+    monkeypatch.setattr(warm_cli, "_probe_warm", _fake_probe)
+    assert cli.main(["warm", "status", "--json"]) == 0
+    rows = json.loads(capsys.readouterr().out)["hosts"]
+    assert len(rows) == 1 and rows[0]["scope"] == "live-scope" and rows[0]["alive"] is True
+    assert probed == [live_sock]

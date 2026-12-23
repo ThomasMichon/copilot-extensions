@@ -905,7 +905,7 @@ class Server:
                     if not self._draining:
                         log.info("serve: ready replacement published; draining displaced owner")
                         self._draining = True
-                    if self._attached == 0:
+                    if self._attached == 0 and not self._busy_connections:
                         self._stop.set()
                         return
                 await self.pool.sweep_idle()
