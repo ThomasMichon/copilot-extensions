@@ -134,7 +134,9 @@ provenance, plus `--apply` to commit. This flag cannot clear any other explicit
 disable or replace a still-declared owner. Other Linux Manager enrollment
 controls remain unavailable.
 
-The selected Agent Machines runtime must support
+The selected Agent Machines runtime must correspond to the daily timer's
+launcher; a stale or unrecognized launcher refuses without trying
+first-use provisioning. The qualified runtime must support
 `fleet-update inventory --external-handoff --json` and return version-1
 inventory with `purpose: external-handoff` for the same policy root. An older
 installed peer or unknown evidence cannot authorize the declaration. Older

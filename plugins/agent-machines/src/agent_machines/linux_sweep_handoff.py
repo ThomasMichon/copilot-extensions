@@ -24,6 +24,7 @@ if TYPE_CHECKING:
 
 _BINDING_VARIABLES = frozenset({
     "HOME", "USERPROFILE", "WORKTREE_MANAGER_ROOT", "COPILOT_EXTENSIONS_CONTEXT",
+    "AGENT_MACHINES_HOME", "AGENT_MACHINES_ROOT",
 })
 
 
@@ -89,6 +90,8 @@ def retained_self_sweep_body(observed: LinuxSchedulerPresence, home: Path) -> st
             raise RetirementRefused(f"self-sweep manager environment has a conflicting {key}")
     if inherited.get("COPILOT_EXTENSIONS_CONTEXT"):
         raise RetirementRefused("self-sweep manager environment selects a separate installation context")
+    if inherited.get("AGENT_MACHINES_HOME") or inherited.get("AGENT_MACHINES_ROOT"):
+        raise RetirementRefused("self-sweep manager environment overrides the scheduled runtime root")
     if tuple(item.unit for item in units) != tuple(
         unit for unit in observed.manager.units if isinstance(unit, reader.LoadedUnit)
     ):

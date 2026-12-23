@@ -101,7 +101,14 @@ def installed_inventory(*, external_root: Path | None = None) -> dict[str, Any] 
             for root in roots for name in ("current-version", "deploy-manifest.json")
         ):
             raise PolicyError("Agent Machines installation exists but its inventory runtime is unavailable")
+        if external_root is not None and path_present(Path.home() / ".local" / "bin" / "agent-machines"):
+            raise PolicyError("scheduled Agent Machines launcher is present but its inventory runtime is unavailable")
         return None
+    if external_root is not None:
+        from .automatic_updates_scheduled_peer import scheduled_inventory_command
+
+        base = scheduled_inventory_command(Path.home(), base)
+        environment["AGENT_MACHINES_NO_SELFPROVISION"] = "1"
     flags = ["--external-handoff"] if external_root is not None else []
     completed = subprocess.run(
         [*base, "fleet-update", "inventory", "--json", *flags],
