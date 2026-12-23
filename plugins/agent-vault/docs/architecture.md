@@ -338,7 +338,8 @@ selected version slot at each start. The default task keeps its registered
 launcher when the install-footprint selector redirects the runtime.
 The Vault task does not inherit the machine's S4U preference. A headless
 `start` or selected-generation activation may ask the registered task to run;
-it first requires an enabled, limited interactive task whose only action runs
+it first requires an enabled, limited interactive task registered to the current
+Vault user's Windows SID and whose only action runs
 this installation's launcher. It waits for the selected, verified resident
 and never spawns a Vault in the headless logon as fallback. If there is no
 usable task or signed-in desktop, start from the user's interactive session

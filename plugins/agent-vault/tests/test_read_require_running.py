@@ -14,6 +14,10 @@ import pytest
 
 from agent_vault import cache, cli, config, extensions, rendezvous
 
+WINDOWS_OWNER = {
+    "state": "verified", "context": "windows-interactive", "primary_at_start": "readable",
+}
+
 
 @pytest.fixture
 def isolated_reads(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
@@ -64,6 +68,23 @@ def test_unavailable_or_draining_service_never_activates(
 
 
 @pytest.mark.parametrize("command", ["get", "batch-get"])
+def test_native_windows_require_running_refuses_an_unverified_owner(
+    isolated_reads: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], command: str,
+) -> None:
+    monkeypatch.setattr(cli, "IS_WINDOWS", True)
+
+    def send(request: dict[str, Any], **_options: object) -> dict[str, bool]:
+        assert request == {"action": "ping"}
+        return {"ok": True}
+
+    monkeypatch.setattr(cli, "send_command", send)
+    assert _read(monkeypatch, command, "--require-running") == 1
+    captured = capsys.readouterr()
+    assert "must already be running" in captured.out + captured.err
+
+
+@pytest.mark.parametrize("command", ["get", "batch-get"])
 @pytest.mark.parametrize("response", [{"ok": True, "value": "synthetic-value"}, None])
 def test_selected_service_read_or_loss_never_falls_back_to_activation(
     isolated_reads: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
@@ -75,7 +96,7 @@ def test_selected_service_read_or_loss_never_falls_back_to_activation(
         actions.append(request["action"])
         assert options["strict_endpoint"] is True
         if request["action"] == "ping":
-            return {"ok": True}
+            return {"ok": True, "serving_context": WINDOWS_OWNER}
         assert request == {
             "action": "get", "entry": "service", "field": "password", "refresh": True,
         }
@@ -112,7 +133,7 @@ def test_prompt_is_explicit_and_does_not_authorize_service_activation(
     def send(request: dict[str, Any], **options: object) -> dict[str, Any]:
         assert options["strict_endpoint"] is True
         if request["action"] == "ping":
-            return {"ok": True}
+            return {"ok": True, "serving_context": WINDOWS_OWNER}
         assert request["allow_prompt"] is True
         return {"ok": False, "error": "locked"}
 

@@ -15,13 +15,14 @@ from agent_vault import cache, config, launch, service, service_generation, serv
 
 TASK_ROOT = r"C:\Program Files\Vault"
 LAUNCHER = rf'-File "{TASK_ROOT}\service.ps1"'
+OWNER_SID = "S-1-5-21-1-2-3-1001"
 
 
-def _task_xml(actions: str, *, policy: str = "Parallel") -> bytes:
+def _task_xml(actions: str, *, policy: str = "Parallel", owner: str = OWNER_SID) -> bytes:
     return (
         '<Task xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">'
         "<Principals><Principal><LogonType>InteractiveToken</LogonType>"
-        "<RunLevel>LeastPrivilege</RunLevel></Principal></Principals>"
+        f"<UserId>{escape(owner)}</UserId><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>"
         f"<Settings><MultipleInstancesPolicy>{policy}</MultipleInstancesPolicy></Settings>"
         f"<Actions>{actions}</Actions></Task>"
     ).encode()
@@ -86,6 +87,7 @@ def test_headless_updater_requests_successor_while_predecessor_is_running(
     monkeypatch.delenv(config.TASK_NAME_ENV, raising=False)
     monkeypatch.setattr(serving_context, "_task_installation_root", lambda _task: PureWindowsPath(TASK_ROOT))
     monkeypatch.setattr(serving_context, "no_window_kwargs", lambda: {"creationflags": 0x08000000})
+    monkeypatch.setattr(serving_context, "_current_user_sid", lambda: OWNER_SID)
     health = {
         "ok": True, "pid": 2, "generation_protocol": service_generation.PROTOCOL,
         "accepting_work": True, "runtime_generation": service_generation.PROCESS_GENERATION,
@@ -181,6 +183,44 @@ def test_headless_start_never_runs_foreign_or_ambiguous_tasks(
         launch.request_interactive_owner()
 
 
+@pytest.mark.parametrize(("registered", "resolved", "accepted"), [
+    (r"EXAMPLE\Owner", OWNER_SID, True),
+    (r"EXAMPLE\Other", "S-1-5-21-1-2-3-1002", False),
+    (r"EXAMPLE\Unknown", None, False),
+    ("", None, False),
+])
+def test_headless_start_requires_the_current_vault_user(
+    monkeypatch: pytest.MonkeyPatch, registered: str, resolved: str | None, accepted: bool,
+) -> None:
+    monkeypatch.setattr(config, "IS_WINDOWS", True)
+    monkeypatch.setattr(serving_context, "_task_installation_root", lambda _task: PureWindowsPath(TASK_ROOT))
+    monkeypatch.setattr(serving_context, "_current_user_sid", lambda: OWNER_SID)
+    invocations: list[str] = []
+
+    def resolve(account: str) -> str:
+        assert account == registered
+        if resolved is None:
+            raise OSError("account not mapped")
+        return resolved
+
+    def run(argv: list[str], **_kwargs: object) -> SimpleNamespace:
+        invocations.append(argv[1])
+        return SimpleNamespace(
+            returncode=0, stdout=_task_xml(_exec("powershell.exe", LAUNCHER), owner=registered),
+        )
+
+    monkeypatch.setattr(serving_context, "_task_user_sid", resolve)
+    monkeypatch.setattr(subprocess, "run", run)
+    failure = serving_context.ServingContextError("context_mismatch", "not interactive")
+    if accepted:
+        assert serving_context.use_interactive_task(failure)
+        assert invocations == ["/Query", "/Run"]
+    else:
+        with pytest.raises(serving_context.ServingContextError, match="current Vault user's account"):
+            serving_context.use_interactive_task(failure)
+        assert invocations == ["/Query"]
+
+
 @pytest.mark.parametrize("stable_launcher", [True, False])
 def test_redirected_runtime_uses_its_default_task_at_the_stable_installation_root(
     monkeypatch: pytest.MonkeyPatch, stable_launcher: bool,
@@ -194,6 +234,7 @@ def test_redirected_runtime_uses_its_default_task_at_the_stable_installation_roo
     monkeypatch.setattr(config, "home_dir", lambda: Path(str(selected)))
     monkeypatch.setattr(serving_context, "_windows_interactive", lambda: False)
     monkeypatch.setattr(serving_context, "cache_enabled_state", lambda: True)
+    monkeypatch.setattr(serving_context, "_current_user_sid", lambda: OWNER_SID)
     registered_root = stable if stable_launcher else selected
     arguments = f'--headless powershell.exe -NoProfile -File "{registered_root / "service.ps1"}"'
     invocations: list[str] = []

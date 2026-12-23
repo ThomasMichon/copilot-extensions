@@ -233,6 +233,64 @@ def _owned_task_action(definition: ElementTree.Element, task: str) -> bool:
     return re.fullmatch(rf"\s*{options}-File\s+(?:{operand})\s*", arguments, re.I) is not None
 
 
+def _task_user_sid(account: str) -> str:
+    if re.fullmatch(r"S-\d+(?:-\d+)+", account, re.ASCII | re.I):
+        return account.upper()
+    if sys.platform != "win32":
+        raise OSError("Windows account lookup is not available")
+
+    import ctypes as ct
+    from ctypes import wintypes as wt
+
+    security = ct.WinDLL("advapi32", use_last_error=True)
+    kernel = ct.WinDLL("kernel32", use_last_error=True)
+    lookup = security.LookupAccountNameW
+    lookup.argtypes = [
+        wt.LPCWSTR, wt.LPCWSTR, wt.LPVOID, ct.POINTER(wt.DWORD),
+        wt.LPWSTR, ct.POINTER(wt.DWORD), ct.POINTER(wt.DWORD),
+    ]
+    lookup.restype = wt.BOOL
+    security.ConvertSidToStringSidW.argtypes = [wt.LPVOID, ct.POINTER(ct.c_void_p)]
+    security.ConvertSidToStringSidW.restype = wt.BOOL
+    kernel.LocalFree.argtypes = [ct.c_void_p]
+    kernel.LocalFree.restype = ct.c_void_p
+
+    sid_size, domain_size, kind = wt.DWORD(), wt.DWORD(), wt.DWORD()
+    lookup(None, account, None, ct.byref(sid_size), None, ct.byref(domain_size), ct.byref(kind))
+    if ct.get_last_error() != 122 or not 0 < sid_size.value <= 68 or domain_size.value > 32768:
+        raise OSError("Could not size the registered Vault task account")
+    sid = ct.create_string_buffer(sid_size.value)
+    domain = ct.create_unicode_buffer(domain_size.value)
+    if not lookup(
+        None, account, sid, ct.byref(sid_size), domain, ct.byref(domain_size), ct.byref(kind),
+    ):
+        raise ct.WinError(ct.get_last_error())
+    text = ct.c_void_p()
+    if not security.ConvertSidToStringSidW(sid, ct.byref(text)):
+        raise ct.WinError(ct.get_last_error())
+    try:
+        return ct.wstring_at(text)
+    finally:
+        kernel.LocalFree(text)
+
+
+def _current_user_sid() -> str:
+    from zdd.private_windows_native import native
+
+    return native().current_sid()
+
+
+def _owned_task_principal(principal: ElementTree.Element) -> bool:
+    users = principal.findall("{*}UserId")
+    if len(users) != 1 or not users[0].text or principal.find("{*}GroupId") is not None:
+        return False
+    try:
+        owner = _current_user_sid()
+        return bool(owner) and _task_user_sid(users[0].text) == owner
+    except (OSError, RuntimeError, ValueError):
+        return False
+
+
 def use_interactive_task(error: ServingContextError) -> bool:
     """Request the existing owner, never grant admission to the calling logon."""
     if not config.IS_WINDOWS or error.code != "context_mismatch":
@@ -269,6 +327,11 @@ def use_interactive_task(error: ServingContextError) -> bool:
         raise ServingContextError(
             error.code, f"{error}; the registered AgentVault task does not exclusively launch "
             "this installation's managed service.ps1",
+        )
+    if not _owned_task_principal(principal[0]):
+        raise ServingContextError(
+            error.code, f"{error}; the registered AgentVault task does not verify as the current "
+            "Vault user's account",
         )
     try:
         result = subprocess.run(

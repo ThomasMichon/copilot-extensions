@@ -245,6 +245,45 @@ def test_wsl_read_retains_the_attested_windows_endpoint(monkeypatch: pytest.Monk
     assert calls == [("ping", 19071), ("get", 19071)]
 
 
+@pytest.mark.parametrize("transport", ["pipe", "tcp"])
+def test_native_windows_read_session_drops_unverified_peer(
+    monkeypatch: pytest.MonkeyPatch, transport: str,
+) -> None:
+    from agent_vault import extensions
+    from agent_vault.command_transport import use_key_sender
+    from agent_vault.identity_key import IdentityKeyError
+    from agent_vault.key_client import KeySession
+
+    monkeypatch.setattr(cli, "IS_WINDOWS", True)
+    monkeypatch.setattr(cli, "IS_WSL", False)
+    registry = extensions.ExtensionRegistry()
+    registry._loaded = True
+    monkeypatch.setattr(extensions, "_REGISTRY", registry)
+    address = r"\\.\pipe\vault-fixture" if transport == "pipe" else "127.0.0.1:19071"
+    monkeypatch.setattr(cli, "_discover_endpoint", lambda *_a, **_kw: Endpoint(transport, address))
+    responses: list[dict[str, Any]] = [_startup_response(), *({"ok": True} for _ in range(3))]
+
+    def send(request: dict[str, Any], *_args: object) -> dict[str, Any]:
+        assert request["action"] == "ping"
+        return responses.pop(0)
+
+    monkeypatch.setattr(cli, "pipe_send", lambda _address, request, timeout: send(request, timeout))
+    monkeypatch.setattr(cli, "_send_tcp", send)
+    context = config.ResolvedVault(None, "fixture.kdbx", "", 19999, {"port": "default"})
+    session = ReadSession(context=context)
+    with session.activate():
+        assert cli._ready_for_work(cli.send_command({"action": "ping"}))
+        assert not cli._ready_for_work(cli.send_command({"action": "ping"}))
+        assert cli.send_command({"action": "get", "entry": "fixture"}) is None
+    key_session = KeySession("identity-key-setup")
+    key_session.context = context
+    with key_session.activate(), use_key_sender(key_session.send), pytest.raises(
+        IdentityKeyError, match="has not verified its serving context",
+    ):
+        cli.send_command({"action": "ping"}, timeout=5.0, strict_endpoint=True)
+    assert not responses
+
+
 def test_delayed_start_service_acquirer_rechecks_readiness_without_spawning(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

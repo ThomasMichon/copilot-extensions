@@ -105,8 +105,9 @@ class ReadSession:
             )
             if route.host_owned_selection and response is not None:
                 response = {**response, "_host_owned_selection": True}
-                if cli._unverified_windows_owner(response):
-                    return response
+            if response is not None and cli._unverified_windows_owner(response):
+                self.health, self.route = None, CommandRoute()
+                return response
             if (
                 isinstance(response, dict) and response.get("ok") is True
                 and response.get("accepting_work", True) is True
