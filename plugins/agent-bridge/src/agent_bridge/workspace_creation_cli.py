@@ -13,6 +13,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--min-daemon-protocol", type=int, default=None,
                         help="Require this protocol before each keyed creation request")
     parser.add_argument("--creation-key", help="opaque logical creation identity; exact local workspace/session retries retain the original result")
+    parser.add_argument("--no-pair", action="store_true",
+                        help="skip paired-knowledge worktree creation during keyed local workspace allocation")
     parser.add_argument("--provider-instance", action="store_true",
                         help="keyed native creation on an exact provider-exec instance, without a worktree")
     parser.add_argument("--worktree-writer-file", metavar="PATH",
@@ -59,6 +61,23 @@ def validate_arguments(args: argparse.Namespace) -> dict[str, Any] | None:
     if getattr(args, "creation_key", None) is not None and getattr(args, "cli", False):
         print("[FAIL] --creation-key is not supported by CLI-mode venue creation.", file=sys.stderr)
         sys.exit(2)
+    if getattr(args, "no_pair", False):
+        from .remote_acp_config import is_remote_address
+
+        target = getattr(args, "target", "")
+        if (
+            getattr(args, "creation_key", None) is None
+            or getattr(args, "cli", False)
+            or getattr(args, "provider_instance", False)
+            or getattr(args, "worktree_id", None)
+            or getattr(args, "target_dir", None) is not None
+            or getattr(args, "anchor", False)
+            or getattr(args, "worktree_writer_file", None) is not None
+            or getattr(args, "dispatch_origin_file", None) is not None
+            or is_remote_address(target) or "://" in target
+        ):
+            print("[FAIL] --no-pair requires keyed local workspace allocation.", file=sys.stderr)
+            sys.exit(2)
     path = getattr(args, "worktree_writer_file", None)
     if path is None:
         return None
@@ -100,7 +119,11 @@ def create(
 ) -> None:
     from . import __main__ as core
     from .client import BridgeClientError
-    from .protocol import PROVIDER_CREATION_PROTOCOL_VERSION, WORKSPACE_CREATION_PROTOCOL_VERSION
+    from .protocol import (
+        KEYED_WORKSPACE_NO_PAIR_PROTOCOL_VERSION,
+        PROVIDER_CREATION_PROTOCOL_VERSION,
+        WORKSPACE_CREATION_PROTOCOL_VERSION,
+    )
     from .session_start_cli import _prepare_sender_preference, _read_agent_inventory
     from .session_targeting_cli import (
         _companion_seed_prompt, _hold_protocol_floor, _resolve_prompt,
@@ -108,9 +131,17 @@ def create(
     )
 
     provider_instance = getattr(args, "provider_instance", False)
-    _hold_protocol_floor(
-        client, PROVIDER_CREATION_PROTOCOL_VERSION if provider_instance else WORKSPACE_CREATION_PROTOCOL_VERSION,
+    no_pair = bool(getattr(args, "no_pair", False))
+    required_protocol = (
+        PROVIDER_CREATION_PROTOCOL_VERSION
+        if provider_instance
+        else (
+            KEYED_WORKSPACE_NO_PAIR_PROTOCOL_VERSION
+            if no_pair
+            else WORKSPACE_CREATION_PROTOCOL_VERSION
+        )
     )
+    _hold_protocol_floor(client, required_protocol)
     if getattr(args, "min_daemon_protocol", None):
         _hold_protocol_floor(client, args.min_daemon_protocol)
     inventory = _read_agent_inventory(client)
@@ -127,6 +158,7 @@ def create(
         charter=getattr(args, "charter", None), model=getattr(args, "model", None),
         effort=getattr(args, "effort", None), force_new=True,
         creation_key=args.creation_key, creation_prompt=prompt,
+        no_pair=no_pair,
         provider_instance=provider_instance,
         request_timeout=core._startup_request_timeout(),
         **({"worktree_writer": worktree_writer} if worktree_writer is not None else {}),

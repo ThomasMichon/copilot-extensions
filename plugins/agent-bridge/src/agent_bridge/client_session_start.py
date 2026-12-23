@@ -104,6 +104,7 @@ class SessionStartClientMixin(_Base):
         request_timeout: float | None = None,
         creation_key: str | None = None,
         creation_prompt: str | None = None,
+        no_pair: bool = False,
         provider_instance: bool = False,
         remote_session_id: str | None = None,
         worktree_writer: dict[str, Any] | None = None,
@@ -170,6 +171,23 @@ class SessionStartClientMixin(_Base):
                 if not is_remote_address(agent or ""):
                     raise ValueError("remote_session_id requires remote-acp target")
                 body["remote_session_id"] = remote_session_id
+        if no_pair:
+            from .protocol import KEYED_WORKSPACE_NO_PAIR_PROTOCOL_VERSION
+
+            if (
+                creation_key is None or provider_instance or worktree_id
+                or target_dir is not None or remote_session_id is not None
+                or anchor_direct or worktree_writer is not None or dispatch_origin is not None
+                or is_remote_address(agent or "") or "://" in (agent or "")
+            ):
+                raise ValueError("no_pair requires keyed local workspace allocation")
+            if not self.daemon_supports(KEYED_WORKSPACE_NO_PAIR_PROTOCOL_VERSION):
+                raise BridgeClientError(
+                    426,
+                    f"daemon does not support no_pair keyed workspace creation "
+                    f"(requires HTTP protocol v{KEYED_WORKSPACE_NO_PAIR_PROTOCOL_VERSION})",
+                )
+            body["no_pair"] = True
         if provider_instance:
             from .protocol import PROVIDER_CREATION_PROTOCOL_VERSION
 
