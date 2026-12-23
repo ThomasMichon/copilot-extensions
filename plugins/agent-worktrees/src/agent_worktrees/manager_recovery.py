@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from dataclasses import dataclass, replace
 from contextlib import ExitStack
@@ -22,6 +23,7 @@ from pathlib import Path
 from types import ModuleType
 
 from agent_procutil import SyncProcessLaunchError, no_window_kwargs
+from agent_procutil.owned_process import OwnedCleanupError
 
 from . import control_plane_providers as providers, manager_launch_cli, output, update_events
 from .manager_launcher_ownership import _OWNED_STUBS as _OWNED_STUBS
@@ -124,16 +126,24 @@ def prepare_project_manager_release(command: tuple[str, ...], project: str) -> N
         _prepare_project_adoption_evidence(
             adoption, evidence, python=python, env=environment, verifier=reader / "runtime_recovery.py",
         )
-        if os.name != "nt":
-            _stage_and_publish_release(adoption, entry, evidence, python, environment, runtime)
+        _stage_and_publish_release(adoption, entry, evidence, python, environment, runtime)
+
+
+def _settle_failed_staging(error: OwnedCleanupError) -> None:
+    try:
+        output.warn("Manager staging cleanup is unconfirmed; the update worker retains custody until settlement")
+    except (OSError, KeyboardInterrupt, SystemExit):
+        pass
+    while True:
+        try:
+            error.retry_cleanup(deadline=time.monotonic() + 5)
             return
-        result = _run(
-            [str(python), "-I", "-B", str(entry), str(adoption.root), str(evidence)],
-            cwd=Path.cwd(), env=environment, timeout=1800, durable_effects=True,
-        )
-        if result.returncode:
-            detail = update_events.bounded((result.stdout or "") + (result.stderr or ""), 1600, tail=True)
-            raise RecoveryRefused(f"Manager release preparation failed (exit {result.returncode}): {detail}")
+        except (OSError, RuntimeError, subprocess.SubprocessError, KeyboardInterrupt, SystemExit):
+            # A failed retry cannot release the only native handles or the adoption evidence.
+            try:
+                time.sleep(1)
+            except (KeyboardInterrupt, SystemExit):
+                pass
 
 
 def _stage_and_publish_release(
@@ -141,14 +151,18 @@ def _stage_and_publish_release(
     runtime: ModuleType,
 ) -> None:
     from agent_procutil.owned_process import run_owned
+    from .runtime_candidate import _native
 
     root = adoption.root
-    cwd = Path.cwd()
+    cwd = Path(python.anchor) if os.name == "nt" else Path.cwd()
     try:
         result = run_owned(
-            [str(python), "-I", "-B", str(entry), str(root), str(evidence), "--stage-only"],
+            [str(_native(python)), "-I", "-B", str(_native(entry)), str(root), str(evidence), "--stage-only"],
             cwd=cwd, env=environment, timeout=1800, on_settled=lambda: None,
         )
+    except OwnedCleanupError as error:
+        _settle_failed_staging(error)
+        raise RecoveryRefused("Manager release preparation failed before publication; staging cleanup confirmed") from error
     except subprocess.TimeoutExpired as error:
         raise RecoveryTimeout("Manager release preparation timed out before publication") from error
     if result.returncode:
@@ -184,12 +198,12 @@ def _stage_and_publish_release(
         _ordinary(launcher)
         adoption.verify()
         command = [
-            str(selected_python), "-I", "-S", "-B", "-X", "utf8", str(launcher),
-            str(entry), "--publish", str(root), str(evidence), slot.name,
+            str(_native(selected_python)), "-I", "-S", "-B", "-X", "utf8", str(_native(launcher)),
+            str(_native(entry)), "--publish", str(root), str(evidence), slot.name,
         ]
         if receipt["reused"]:
             command.append("--reused")
-        published = _run(command, cwd=cwd, env=environment, timeout=1800, durable_effects=True)
+        published = _await_durable_publication(command, cwd=cwd, env=environment, timeout=1800)
         if published.returncode:
             detail = update_events.bounded((published.stdout or "") + (published.stderr or ""), 1600, tail=True)
             raise RecoveryPublicationUnconfirmed(
@@ -343,7 +357,10 @@ class Adoption:
     def verify(self) -> None:
         if self.advisory_cards:
             selected, entries = _registration(self.registry, root=self.root, advisory_cards=self.advisory_cards)
-            if selected is None or selected.command != self.command or selected.provider != "worktree-manager":
+            if (
+                selected is None or selected.command != self.command or selected.provider != "worktree-manager"
+                or Path(selected.provider_root) != self.root
+            ):
                 raise RecoveryRefused("Manager provider selection changed during recovery")
         else:
             entries = tuple(sorted(self.registry.glob("*.json")))
@@ -582,14 +599,16 @@ def _registration(
     return next(iter(manifests.values()), None), effective
 
 
-def adopted_manager(*, advisory_cards: str = "") -> Adoption | None:
+def adopted_manager(*, advisory_cards: str = "", expected_root: Path | None = None) -> Adoption | None:
     directory = providers._machine_control_plane_providers_dir()
-    selected, entries = _registration(directory, advisory_cards=advisory_cards)
+    selected, entries = _registration(directory, root=expected_root, advisory_cards=advisory_cards)
     if selected is None:
         return None
     if selected.provider != "worktree-manager":
         return None
     root = Path(selected.provider_root)
+    if expected_root is not None and root != expected_root:
+        return None
     if not root.is_absolute() or root == Path(root.anchor):
         raise RecoveryRefused("Manager provider has no attributable installation root")
     _ordinary(root, directory=True)
@@ -707,43 +726,46 @@ def _source_environment(
 def _await_durable_publication(
     arguments: list[str], *, cwd: Path, env: dict[str, str], timeout: float,
 ) -> subprocess.CompletedProcess[str]:
-    with subprocess.Popen(
-        arguments, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
-        **no_window_kwargs(),
+    # A descendant holding an output handle does not own publication. Wait for
+    # the publisher's process handle, not for EOF from its inherited handles.
+    with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr, subprocess.Popen(
+        arguments, cwd=cwd, env=env, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, **no_window_kwargs(),
     ) as process:
         try:
-            stdout, stderr = process.communicate(timeout=timeout)
-        except (subprocess.TimeoutExpired, KeyboardInterrupt, SystemExit) as interruption:
-            # Do not destroy adoption evidence or release custody while the publisher can still write.
-            if isinstance(interruption, subprocess.TimeoutExpired):
-                try:
-                    output.warn("Manager publication deadline passed; the update worker retains custody until settlement")
-                except OSError:
-                    pass
+            process.wait(timeout=timeout)
+        except (subprocess.TimeoutExpired, OSError, KeyboardInterrupt, SystemExit) as interruption:
+            try:
+                output.warn("Manager publication is still settling; the update worker retains custody")
+            except (OSError, KeyboardInterrupt, SystemExit):
+                pass
             while True:
                 try:
-                    stdout, stderr = process.communicate()
+                    process.wait()
                     break
                 except (KeyboardInterrupt, SystemExit):
                     continue
-                except OSError as error:
-                    raise RecoveryPublicationUnconfirmed(
-                        "Manager publication outcome is unknown after output collection failed; inspect before retrying",
-                    ) from error
+                except OSError:
+                    try:
+                        time.sleep(1)
+                    except (KeyboardInterrupt, SystemExit):
+                        pass
             if process.returncode != 0:
                 raise RecoveryPublicationUnconfirmed(
                     f"Manager publication outcome is unknown after interrupted wait (exit {process.returncode}); "
                     "inspect the installed state before retrying",
                 ) from interruption
-            if not isinstance(interruption, subprocess.TimeoutExpired):
+            if isinstance(interruption, (KeyboardInterrupt, SystemExit)):
                 raise
-        except OSError as error:
-            raise RecoveryPublicationUnconfirmed(
-                "Manager publication outcome is unknown after output collection failed; inspect before retrying",
-            ) from error
         assert process.returncode is not None
-        return subprocess.CompletedProcess(arguments, process.returncode, stdout, stderr)
+        output_text = []
+        for stream in (stdout, stderr):
+            try:
+                end = stream.seek(0, os.SEEK_END)
+                stream.seek(max(0, end - 65536))
+                output_text.append(stream.read(65536).decode("utf-8", errors="replace"))
+            except OSError:
+                output_text.append("")
+        return subprocess.CompletedProcess(arguments, process.returncode, *output_text)
 
 
 def _run(
@@ -827,8 +849,8 @@ def _healthy(adoption: Adoption, env: dict[str, str]) -> bool:
 
 
 def _verified_repaired_manager(adoption: Adoption, env: dict[str, str]) -> Adoption | None:
-    repaired = adopted_manager(advisory_cards=adoption.advisory_cards)
-    if repaired is None or repaired.root != adoption.root or repaired.command != adoption.command:
+    repaired = adopted_manager(advisory_cards=adoption.advisory_cards, expected_root=adoption.root)
+    if repaired is None or repaired.registry != adoption.registry or repaired.command != adoption.command:
         return None
     if adoption.advisory_cards == "legacy-alias" and (
         repaired.advisory_cards != adoption.advisory_cards or repaired.registrations != adoption.registrations

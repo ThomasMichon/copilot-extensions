@@ -2664,7 +2664,8 @@ and rollback custody, and runs completion/mux activation under the constructed
 Manager interpreter. It does not import application dependencies into the
 stdlib bootstrap interpreter or recursively run the full update flow. Adoption
 is reverified before publication; failed activation restores both selectors
-using canonical publication receipts.
+using canonical publication receipts. Post-repair health and registration
+checks stay bound to the admitted root, including a nondefault legacy root.
 
 The Worktree Manager consumes the same report through its existing engine JSON
 process seam before its own Git fetch. Its engine environment preserves an
@@ -2708,13 +2709,16 @@ existing install/update behavior remains available.
 
 When a project prepares a verified Manager release on behalf of an older
 installation, the prepared candidate publishes its own launchers and selectors
-using the project's adoption verifier. On POSIX, project release preparation
-has a cancellable deadline before it can publish. The Update Driver worker
-revalidates and retains the completed candidate, then owns its publication
-through settlement even if a foreground caller detaches. If the settled outcome
-cannot prove publication, the worker reports it as unknown rather than
-authorizing a retry. Prepared application repair checks
-every shared command it may replace, including secondary launchers.
+using the project's adoption verifier. Release preparation is cancellable on
+Windows and POSIX. If staging cleanup cannot be confirmed, the Update Driver
+worker holds the incumbent and adoption evidence while retrying native cleanup.
+After staging, the worker revalidates and retains the candidate and waits for
+the publisher itself, not for output handles inherited by its descendants. It
+does not cancel publication on inactivity or foreground detachment. Candidates
+without the adopted publication contract refuse before activation. If the
+settled outcome cannot prove publication, the worker reports it as unknown
+rather than authorizing a retry. Prepared application repair checks every
+shared command it may replace, including secondary launchers.
 
 Construction seals an attributable per-slot inventory before completion.
 The inventory is created privately even under a permissive POSIX umask.
