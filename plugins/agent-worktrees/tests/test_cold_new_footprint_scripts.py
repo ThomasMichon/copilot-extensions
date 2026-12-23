@@ -261,10 +261,14 @@ def test_nudge_status_uses_app_and_repos_roots_on_cold_new_footprint(
     )
     assert nudge._find_tracking_yaml(str(later_checkout), home) == ("wt-later-1", later_tracking)
     assert repos_scans == 1
-    # Nested non-standard worktree inside a standard `<project>.worktrees/<outer>`
-    # must still resolve to the nearest (inner) worktree, not the outer one.
+    # Nested non-standard worktree inside a standard `<project>.worktrees/<outer>`:
+    # first warm the cache BEFORE creating the inner YAML (so outer is returned),
+    # then create the inner YAML and verify the next lookup immediately invalidates
+    # and selects the nearer inner worktree with zero full-repos rescans.
     nested_inner = direct_checkout / "wt-nested-inner"
     nested_inner.mkdir(parents=True)
+    assert nudge._find_tracking_yaml(str(nested_inner), home) == ("wt-direct-1", direct_tracking)
+    assert repos_scans == 1
     nested_tracking = (
         home / ".copilot-extensions" / "repos" / "later-repo" / "worktrees" / "wt-nested-inner.yaml"
     )
@@ -273,11 +277,12 @@ def test_nudge_status_uses_app_and_repos_roots_on_cold_new_footprint(
     )
     assert nudge._find_tracking_yaml(str(nested_inner), home) == ("wt-nested-inner", nested_tracking)
     assert repos_scans == 1
-    # Subdirectory inside a checkout hits the cached cwd->yaml mapping in O(1) on
-    # repeated calls without probing every repository for intermediate dir names.
+    # Subdirectories below a standard worktree root hit the in-memory inverted index
+    # without probing every repository for intermediate directory names (a/b/c or x/y/z).
     sub_dir = direct_checkout / "a" / "b" / "c"
     sub_dir.mkdir(parents=True)
-    assert nudge._find_tracking_yaml(str(sub_dir), home) == ("wt-direct-1", direct_tracking)
+    other_sub = direct_checkout / "x" / "y" / "z"
+    other_sub.mkdir(parents=True)
     real_is_file = Path.is_file
     repo_probes = 0
 
@@ -289,8 +294,26 @@ def test_nudge_status_uses_app_and_repos_roots_on_cold_new_footprint(
 
     monkeypatch.setattr(Path, "is_file", counting_is_file)
     assert nudge._find_tracking_yaml(str(sub_dir), home) == ("wt-direct-1", direct_tracking)
-    # Only the cached target yaml is stat'd (no per-repo probes for a/b/c).
-    assert repo_probes <= 2
+    assert nudge._find_tracking_yaml(str(other_sub), home) == ("wt-direct-1", direct_tracking)
+    # Only the resolved wt-direct-1.yaml is stat'd (no per-repo probes for a/b/c/x/y/z).
+    assert repo_probes <= 4
+    # Session-bound published locator resolves in O(1) inside decide() with zero repo scans.
+    binding_dir = home / ".copilot" / "session-state" / "sess-cold-1" / "agent-worktrees"
+    binding_dir.mkdir(parents=True)
+    (binding_dir / "worktree-binding.json").write_text(
+        json.dumps({
+            "sessionId": "sess-cold-1",
+            "worktreeId": "wt-direct-1",
+            "hookFacts": {
+                "version": 1,
+                "projectRoot": str(home / ".copilot-extensions" / "repos" / "demo"),
+                "workspace": str(direct_checkout),
+            },
+        }),
+        encoding="utf-8",
+    )
+    nudge.decide({"cwd": str(sub_dir), "sessionId": "sess-cold-1"}, env={}, home=home)
+    assert (_app(home) / "nudge-state" / "wt-direct-1.json").is_file()
     nudge.decide({"cwd": str(checkout)}, env={}, home=home)
     assert (_app(home) / "nudge-state" / "wt-cold-1.json").is_file()
     assert not (home / ".agent-worktrees").exists()

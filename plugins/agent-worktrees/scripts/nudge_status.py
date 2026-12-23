@@ -119,8 +119,9 @@ def _is_new_footprint(home: Path, env: Mapping[str, str] | None = None) -> bool:
         return False
 
 
-_REPOS_CACHE_MAX_BYTES = 32768
-_REPOS_CACHE_MAX_CWDS = 64
+_REPOS_CACHE_MAX_BYTES = 65536
+_BINDING_MAX_BYTES = 16384
+_SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 
 
 def _repos_cache_path(home: Path) -> Path:
@@ -130,38 +131,69 @@ def _repos_cache_path(home: Path) -> Path:
     )
 
 
-def _read_repos_cache(cache_path: Path) -> dict[str, Any] | None:
+def _dir_mtime_ns(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _read_repos_index(cache_path: Path) -> tuple[int, dict[str, int], dict[str, list[str]]] | None:
     try:
         with cache_path.open("rb") as stream:
             raw = stream.read(_REPOS_CACHE_MAX_BYTES + 1)
         if len(raw) > _REPOS_CACHE_MAX_BYTES:
             return None
-        cached = json.loads(raw.decode("utf-8"))
-        if isinstance(cached, dict) and cached.get("version") == 1:
-            return cached
+        doc = json.loads(raw.decode("utf-8"))
+        if not isinstance(doc, dict) or doc.get("version") != 2:
+            return None
+        repos_mtime_ns = doc.get("repos_mtime_ns")
+        raw_mtimes = doc.get("wt_mtimes")
+        raw_by_name = doc.get("by_name")
+        if (
+            not isinstance(repos_mtime_ns, int)
+            or not isinstance(raw_mtimes, dict)
+            or not isinstance(raw_by_name, dict)
+        ):
+            return None
+        wt_mtimes: dict[str, int] = {}
+        for proj, mtime in raw_mtimes.items():
+            if (
+                not isinstance(proj, str) or not proj or "/" in proj or "\\" in proj
+                or not isinstance(mtime, int)
+            ):
+                return None
+            wt_mtimes[proj] = mtime
+        by_name: dict[str, list[str]] = {}
+        for wt_id, projs in raw_by_name.items():
+            if (
+                not isinstance(wt_id, str) or not wt_id
+                or not isinstance(projs, list)
+                or not all(isinstance(p, str) and p in wt_mtimes for p in projs)
+            ):
+                return None
+            by_name[wt_id] = list(projs)
+        return (repos_mtime_ns, wt_mtimes, by_name)
     except (OSError, ValueError, TypeError):
-        pass
-    return None
+        return None
 
 
-def _write_repos_cache(
-    home: Path, cache_path: Path, repos_mtime_ns: int, projects: list[str],
-    cwds: dict[str, list[str]],
+def _write_repos_index(
+    home: Path, cache_path: Path, repos_mtime_ns: int,
+    wt_mtimes: dict[str, int], by_name: dict[str, list[str]],
 ) -> None:
     # Persist only when the follow lease admits writes (never while fenced).
     if _follow(home, home / ".copilot-extensions" / "apps" / "agent-worktrees") is None:
         return
-    if len(cwds) > _REPOS_CACHE_MAX_CWDS:
-        cwds = dict(list(cwds.items())[-_REPOS_CACHE_MAX_CWDS:])
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = cache_path.with_suffix(f".{os.getpid()}.tmp")
         tmp.write_text(
             json.dumps({
-                "version": 1,
+                "version": 2,
                 "repos_mtime_ns": repos_mtime_ns,
-                "projects": projects,
-                "cwds": cwds,
+                "wt_mtimes": wt_mtimes,
+                "by_name": by_name,
             }),
             encoding="utf-8",
         )
@@ -170,41 +202,116 @@ def _write_repos_cache(
         pass
 
 
-def _load_repo_cache_state(
-    home: Path, repos_dir: Path,
-) -> tuple[int, list[str], dict[str, list[str]], bool]:
-    """Return ``(repos_mtime_ns, projects, cwds, dirty)`` for ``repos_dir``."""
+def _scan_project_worktrees(wt_dir: Path) -> list[str]:
+    names: list[str] = []
     try:
-        repos_mtime_ns = repos_dir.stat().st_mtime_ns
+        for entry in wt_dir.iterdir():
+            if entry.name.endswith(".yaml") and entry.is_file():
+                stem = entry.name[:-5]
+                if stem:
+                    names.append(stem)
     except OSError:
-        return (0, [], {}, False)
+        return []
+    return names
+
+
+def _load_repos_worktree_index(home: Path, repos_dir: Path) -> dict[str, list[str]]:
+    """Return an mtime-validated inverted index ``worktree_id -> [project, ...]``.
+
+    Incrementally refreshes only repositories whose ``worktrees/`` mtime changed,
+    and avoids per-repository ``is_file`` probes for intermediate subdirectories.
+    """
+    repos_mtime_ns = _dir_mtime_ns(repos_dir)
+    if repos_mtime_ns == 0:
+        return {}
     cache_path = _repos_cache_path(home)
-    cached = _read_repos_cache(cache_path)
-    cwds: dict[str, list[str]] = {}
-    if cached is not None:
-        raw_cwds = cached.get("cwds")
-        if isinstance(raw_cwds, dict):
-            cwds = {
-                k: v for k, v in raw_cwds.items()
-                if isinstance(k, str) and isinstance(v, list) and len(v) == 2
-                and all(isinstance(item, str) and item for item in v)
-            }
-        if (
-            cached.get("repos_mtime_ns") == repos_mtime_ns
-            and isinstance(cached.get("projects"), list)
-            and all(isinstance(p, str) and p and "/" not in p and "\\" not in p
-                    for p in cached["projects"])
-        ):
-            return (repos_mtime_ns, list(cached["projects"]), cwds, False)
-    projects: list[str] = []
+    cached = _read_repos_index(cache_path)
+    dirty = False
+    if cached is not None and cached[0] == repos_mtime_ns:
+        _, wt_mtimes, by_name = cached
+        projects = sorted(wt_mtimes)
+    else:
+        dirty = True
+        wt_mtimes = {}
+        by_name = {}
+        projects = []
+        try:
+            for entry in repos_dir.iterdir():
+                if entry.is_dir():
+                    projects.append(entry.name)
+        except OSError:
+            return {}
+        projects.sort()
+    changed_projects: list[str] = []
+    for proj in projects:
+        cur_mtime = _dir_mtime_ns(repos_dir / proj / "worktrees")
+        if wt_mtimes.get(proj) != cur_mtime:
+            wt_mtimes[proj] = cur_mtime
+            changed_projects.append(proj)
+    if changed_projects:
+        dirty = True
+        changed_set = set(changed_projects)
+        for wt_id in list(by_name):
+            kept = [p for p in by_name[wt_id] if p not in changed_set]
+            if kept:
+                by_name[wt_id] = kept
+            else:
+                del by_name[wt_id]
+        for proj in changed_projects:
+            if wt_mtimes[proj] == 0:
+                continue
+            for wt_id in _scan_project_worktrees(repos_dir / proj / "worktrees"):
+                projs = by_name.setdefault(wt_id, [])
+                if proj not in projs:
+                    projs.append(proj)
+    if dirty:
+        _write_repos_index(home, cache_path, repos_mtime_ns, wt_mtimes, by_name)
+    return by_name
+
+
+def _session_bound_tracking_yaml(
+    payload: Mapping[str, Any], cwd: str, home: Path,
+) -> tuple[str, Path] | None:
+    """Resolve tracking YAML in O(1) from the session's published worktree binding."""
+    session_id = str(payload.get("sessionId") or "").strip()
+    if not session_id or not _SAFE_SESSION_RE.match(session_id):
+        return None
+    binding_path = (
+        home / ".copilot" / "session-state" / session_id
+        / "agent-worktrees" / "worktree-binding.json"
+    )
     try:
-        for entry in repos_dir.iterdir():
-            if entry.is_dir():
-                projects.append(entry.name)
-    except OSError:
-        return (repos_mtime_ns, [], cwds, False)
-    projects.sort()
-    return (repos_mtime_ns, projects, cwds, True)
+        with binding_path.open("rb") as stream:
+            raw = stream.read(_BINDING_MAX_BYTES + 1)
+        if len(raw) > _BINDING_MAX_BYTES:
+            return None
+        binding = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(binding, dict) or binding.get("sessionId") != session_id:
+        return None
+    wt_id = binding.get("worktreeId")
+    locator = binding.get("hookFacts")
+    if (
+        not isinstance(wt_id, str) or not wt_id
+        or not isinstance(locator, dict) or locator.get("version") != 1
+    ):
+        return None
+    proj_root = locator.get("projectRoot")
+    workspace = locator.get("workspace")
+    if not isinstance(proj_root, str) or not proj_root or not isinstance(workspace, str) or not workspace:
+        return None
+    try:
+        p = Path(cwd).resolve()
+        ws = Path(workspace).resolve()
+        p.relative_to(ws)
+    except (OSError, ValueError):
+        return None
+    yml = Path(proj_root) / "worktrees" / f"{wt_id}.yaml"
+    if not yml.is_file():
+        return None
+    followed = _follow(home, yml, project=True)
+    return (wt_id, followed) if followed is not None and followed.is_file() else None
 
 
 def _find_tracking_yaml(cwd: str, home: Path) -> tuple[str, Path] | None:
@@ -223,54 +330,38 @@ def _find_tracking_yaml(cwd: str, home: Path) -> tuple[str, Path] | None:
     if _is_new_footprint(home):
         repos_dir = home / ".copilot-extensions" / "repos"
         if repos_dir.is_dir():
-            cache_path = _repos_cache_path(home)
-            cwd_key = str(p)
-            # O(1) warm hit: exact resolved cwd -> (worktree_id, yaml_path) avoids
-            # any repository-wide stat probes on repeated calls from subdirectories.
-            cached_doc = _read_repos_cache(cache_path)
-            if cached_doc is not None and isinstance(cached_doc.get("cwds"), dict):
-                hit = cached_doc["cwds"].get(cwd_key)
-                if isinstance(hit, list) and len(hit) == 2 and all(isinstance(x, str) and x for x in hit):
-                    hit_path = Path(hit[1])
-                    if hit_path.is_file():
-                        followed = _follow(home, hit_path, project=True)
+            # O(1) fast path when cwd itself is the root of `<project>.worktrees/<id>`.
+            if p.name and p.parent.name.endswith(".worktrees"):
+                direct_proj = p.parent.name[: -len(".worktrees")]
+                if direct_proj:
+                    direct = repos_dir / direct_proj / "worktrees" / f"{p.name}.yaml"
+                    if direct.is_file():
+                        followed = _follow(home, direct, project=True)
                         if followed is not None and followed.is_file():
-                            return (hit[0], followed)
-            # Single nearest-ancestor-first walk: try the O(1) `<project>.worktrees/<id>`
-            # path at each depth before lazily consulting the mtime-cached repo roster,
-            # preserving nearest-worktree precedence even for nested checkouts.
-            cache_state: tuple[int, list[str], dict[str, list[str]], bool] | None = None
+                            return (p.name, followed)
+            # In-memory nearest-ancestor walk against the mtime-validated worktree index:
+            # zero per-repo probes for intermediate subdirectories, immediate invalidation
+            # when any repo's worktrees/ directory changes.
+            by_name = _load_repos_worktree_index(home, repos_dir)
             for cand in ancestors:
                 name = cand.name
                 if not name:
                     continue
+                projs = by_name.get(name)
+                if not projs:
+                    continue
                 parent_name = cand.parent.name
+                ordered = list(projs)
                 if parent_name.endswith(".worktrees"):
-                    project = parent_name[: -len(".worktrees")]
-                    if project:
-                        direct = repos_dir / project / "worktrees" / f"{name}.yaml"
-                        if direct.is_file():
-                            followed = _follow(home, direct, project=True)
-                            if followed is not None and followed.is_file():
-                                if cache_state is not None:
-                                    mtime_ns, projs, cwds, _ = cache_state
-                                    cwds[cwd_key] = [name, str(direct)]
-                                    _write_repos_cache(home, cache_path, mtime_ns, projs, cwds)
-                                return (name, followed)
-                if cache_state is None:
-                    cache_state = _load_repo_cache_state(home, repos_dir)
-                mtime_ns, projs, cwds, dirty = cache_state
-                for proj in projs:
+                    preferred = parent_name[: -len(".worktrees")]
+                    if preferred in ordered:
+                        ordered.remove(preferred)
+                        ordered.insert(0, preferred)
+                for proj in ordered:
                     yml = repos_dir / proj / "worktrees" / f"{name}.yaml"
                     if yml.is_file():
                         followed = _follow(home, yml, project=True)
-                        if followed is not None and followed.is_file():
-                            cwds[cwd_key] = [name, str(yml)]
-                            _write_repos_cache(home, cache_path, mtime_ns, projs, cwds)
-                            return (name, followed)
-                        return None
-            if cache_state is not None and cache_state[3]:
-                _write_repos_cache(home, cache_path, cache_state[0], cache_state[1], cache_state[2])
+                        return (name, followed) if followed is not None and followed.is_file() else None
     # Only real project roots (a ``~/.<project>/worktrees/`` dir) are candidates
     # -- pre-filter so we never stat-probe unrelated home dotdirs (.cache, .ssh,
     # .config, ...) on every tool call.
@@ -582,7 +673,8 @@ def decide(
         return None
     aw = followed
     found = (
-        (tracking_lookup or _find_tracking_yaml)(cwd, state_home)
+        _session_bound_tracking_yaml(payload, cwd, home)
+        or (tracking_lookup or _find_tracking_yaml)(cwd, state_home)
         if tracking_record is _UNSET else cast(tuple[str, Path] | None, tracking_record)
     )
     if not found:
