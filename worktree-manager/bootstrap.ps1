@@ -851,7 +851,28 @@ $LocalBin = Join-Path $env:USERPROFILE '.local\bin'
 $Uv = Find-BootstrapUv
 if (-not $Uv) {
     Write-BootstrapProgress 'uv 0.8.0+ required - preparing it (user-local, no admin)...'
+    $UvInstallBin = $LocalBin
+    $useDefaultBin = $true
     if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+        $explicitUvDir = @($env:UV_INSTALL_DIR, $env:CARGO_DIST_FORCE_INSTALL_DIR, $env:UV_UNMANAGED_INSTALL) |
+            Where-Object { $_ } | Select-Object -First 1
+        if ($explicitUvDir) {
+            $useDefaultBin = $false
+            $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+            $UvInstallBin = if ($explicitUvDir.Replace('\\', '\') -eq $cargoHome) {
+                Join-Path $explicitUvDir 'bin'
+            } else { $explicitUvDir }
+        } elseif ($env:XDG_BIN_HOME) {
+            $useDefaultBin = $false
+            $UvInstallBin = $env:XDG_BIN_HOME
+        } elseif ($env:XDG_DATA_HOME) {
+            $useDefaultBin = $false
+            $UvInstallBin = [IO.Path]::GetFullPath((Join-Path $env:XDG_DATA_HOME '..\bin'))
+        }
+        $useDefaultBin = $useDefaultBin -or
+            [IO.Path]::GetFullPath($UvInstallBin) -ceq [IO.Path]::GetFullPath($LocalBin)
+    }
+    if ($useDefaultBin -and [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
         $profileRoot = [IO.Path]::GetFullPath($env:USERPROFILE)
         $localRoot = Join-Path $profileRoot '.local'
         if (-not [IO.Directory]::Exists($profileRoot)) { throw 'Windows user profile directory is unavailable.' }
@@ -890,9 +911,8 @@ if (-not $Uv) {
     }
     try { Invoke-RestMethod https://astral.sh/uv/install.ps1 | Invoke-Expression }
     catch { throw "uv install failed: $_" }
-    # uv installs into ~\.local\bin; amend THIS session's PATH so we can continue
-    # without a restart (the installer persists PATH for future shells).
-    $env:PATH = $LocalBin + [IO.Path]::PathSeparator + $env:PATH
+    # Continue with the chosen destination even if the vendor installer did not update PATH.
+    $env:PATH = $UvInstallBin + [IO.Path]::PathSeparator + $env:PATH
     $Uv = Find-BootstrapUv
     if (-not $Uv) { throw 'uv 0.8.0 or newer is required after prerequisite preparation.' }
 }

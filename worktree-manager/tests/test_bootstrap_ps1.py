@@ -337,6 +337,7 @@ def _run(
     shadow_uv: str | None = None,
     uv_contract: str | None = "1",
     fresh_uv_profile: bool = False,
+    custom_uv_install: str | None = None,
     bootstrap_args: tuple[str, ...] = ("--version",),
 ) -> subprocess.CompletedProcess[str]:
     repo = _source_repo(tmp_path, long_path=long_path, uv_contract=uv_contract)
@@ -417,7 +418,17 @@ def _run(
     if uv_version == "0.7.0":
         profile = Path(env["USERPROFILE"])
         destination = profile / ".local" / "bin"
-        seed = tmp_path / "downloaded-uv" if fresh_uv_profile else destination
+        for key in ("UV_INSTALL_DIR", "UV_UNMANAGED_INSTALL", "CARGO_DIST_FORCE_INSTALL_DIR",
+                    "XDG_BIN_HOME", "XDG_DATA_HOME"):
+            env.pop(key, None)
+        if custom_uv_install is not None:
+            profile.mkdir()
+            (profile / ".local").write_text("default path must not be used", encoding="utf-8")
+            destination = tmp_path / "custom-uv" / "bin"
+            env[custom_uv_install] = str(
+                destination.with_name("data") if custom_uv_install == "XDG_DATA_HOME" else destination
+            )
+        seed = tmp_path / "downloaded-uv" if fresh_uv_profile or custom_uv_install else destination
         _fake_tools(seed, uv_exit, python_exit)
         if fresh_uv_profile:
             profile.mkdir()
@@ -433,6 +444,11 @@ def _run(
             "}\n"
             f"Copy-Item -Path (Join-Path {_quote(seed)} '*') -Destination {_quote(destination)}\n"
         ) if fresh_uv_profile else ""
+        if custom_uv_install is not None:
+            requirement = (
+                f"[void][IO.Directory]::CreateDirectory({_quote(destination)})\n"
+                f"Copy-Item -Path (Join-Path {_quote(seed)} '*') -Destination {_quote(destination)}\n"
+            )
         installer_mock = (
             "function Invoke-RestMethod { param([string]$Uri)\n"
             "if ($Uri -cne 'https://astral.sh/uv/install.ps1') { throw 'Unexpected download' }\n"
@@ -619,7 +635,7 @@ def test_bootstrap_prepares_compatible_uv_before_managed_python(tmp_path: Path) 
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows profile ACLs")
 @pytest.mark.parametrize("host_name", ("pwsh", "powershell"))
-def test_bootstrap_protects_missing_profile_directories_before_uv_acquisition(
+def test_bootstrap_prepares_compatible_uv_with_private_profile_directories(
     tmp_path: Path, host_name: str,
 ) -> None:
     host = shutil.which(host_name)
@@ -628,6 +644,17 @@ def test_bootstrap_protects_missing_profile_directories_before_uv_acquisition(
     result = _run(tmp_path, uv_exit=0, uv_version="0.7.0", fresh_uv_profile=True, host=host)
     assert result.returncode == 0, result.stdout + result.stderr
     assert (tmp_path / "uv-prepared").read_text(encoding="utf-8") == "prepared"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows custom uv destination")
+@pytest.mark.parametrize("setting", ("UV_INSTALL_DIR", "UV_UNMANAGED_INSTALL", "XDG_BIN_HOME", "XDG_DATA_HOME"))
+def test_bootstrap_prepares_compatible_uv_at_custom_destination(
+    tmp_path: Path, setting: str,
+) -> None:
+    result = _run(tmp_path, uv_exit=0, uv_version="0.7.0", custom_uv_install=setting)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / "uv-prepared").read_text(encoding="utf-8") == "prepared"
+    assert (tmp_path / "profile" / ".local").read_text(encoding="utf-8") == "default path must not be used"
 
 
 @pytest.mark.parametrize("host_name", ["pwsh", "powershell"])
