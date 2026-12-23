@@ -189,6 +189,7 @@ def _cmd_control_readiness(args: argparse.Namespace) -> int:
     authority = client_authority(args)
     explicit_url = getattr(args, "url", None)
     explicit_token = getattr(args, "token", None)
+    discovery = {"token": explicit_token} if explicit_token else {}
     shared_flag = bool(getattr(args, "shared", False))
     use_shared_control = False
 
@@ -197,7 +198,7 @@ def _cmd_control_readiness(args: argparse.Namespace) -> int:
         data_token = explicit_token or _config.client_token()
         use_shared_control = shared_flag or authority == "central"
     elif authority == "local":
-        url = _config.client_url(local=True)
+        url = _config.client_url(local=True, **discovery)
         data_token = explicit_token or _config.client_token()
     elif authority == "central" or shared_flag:
         surl = _config.shared_url()
@@ -221,12 +222,12 @@ def _cmd_control_readiness(args: argparse.Namespace) -> int:
         data_token = explicit_token or _config.shared_token()
     else:
         surl = _config.shared_url()
-        if surl and not _config.primary_responsive(_live_local_coordinator):
+        if surl and not _config.primary_responsive(lambda: _live_local_coordinator(**discovery)):
             url = surl
             data_token = explicit_token or _config.shared_token()
             use_shared_control = True
         else:
-            url = _config.client_url()
+            url = _config.client_url(**discovery)
             data_token = explicit_token or _config.client_token()
 
     probe = resolve_control_source(args, shared=use_shared_control)
@@ -254,7 +255,7 @@ def _cmd_print_endpoint(args: argparse.Namespace) -> int:
     to discover the dynamic loopback port to port-forward to for SSH failover.
     Local-only: it reports *this* host's coordinator, never a failover target.
     """
-    print(_resolve_cli_module().client_url())
+    print(_resolve_cli_module().client_url(**({"token": args.token} if getattr(args, "token", None) else {})))
     return 0
 
 

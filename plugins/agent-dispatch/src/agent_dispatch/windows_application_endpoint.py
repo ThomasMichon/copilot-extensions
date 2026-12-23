@@ -104,11 +104,15 @@ def _also_claimed_by_legacy(legacy: Path, ep: routing.Endpoint) -> bool:
 def _restricted_health_matches(
     route: str, raw: dict[str, Any], ep: routing.Endpoint, *, token: str | None,
 ) -> bool:
+    from httpx import TransportError
+
     from .client_errors import DispatchError
     from .coordinator_observation import _local_health
 
     try:
         payload = _local_health(route, token=token, timeout=1.0)
+    except TransportError:
+        raise CoordinatorStarting(f"{route}: selected coordinator health is unavailable") from None
     except DispatchError:
         return False
     slot = payload.get("slot")
