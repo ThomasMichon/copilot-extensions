@@ -960,7 +960,8 @@ def test_peek_overlays_live_represented_stream_over_stale_or_shutdown_disk_trans
     _write_session(
         str(tmp_path / "session-state"),
         _ACP,
-        _events(shutdown="routine"),  # stale shutdown at 2026-08-14T00:02:00Z
+        # Stale shutdown without model_change so live assistant.usage must recover model.
+        [e for e in _events(shutdown="routine") if e.get("type") != "session.model_change"],
     )
     active_live = {
         "session_id": _ACP,
@@ -973,6 +974,8 @@ def test_peek_overlays_live_represented_stream_over_stale_or_shutdown_disk_trans
     store.ingest(_ACP, [
         {"type": "user.message", "id": "live-1", "timestamp": 1798024990.0,
          "data": {"content": "Earlier live prompt"}},
+        {"type": "assistant.usage", "id": "live-u1", "timestamp": 1798024991.0,
+         "data": {"model": "gemini-4-neon", "inputTokens": 100, "outputTokens": 20}},
         {"type": "assistant.message", "id": "live-2", "timestamp": 1798024992.0,
          "data": {"content": "Previous completed turn answer"}},
         {"type": "assistant.turn_end", "id": "live-3", "timestamp": 1798024993.0, "data": {}},
@@ -989,6 +992,7 @@ def test_peek_overlays_live_represented_stream_over_stale_or_shutdown_disk_trans
         requested_ref=_ACP,
         position=None,
     ).model_dump(mode="json")
+    assert live_result["state"]["usage_model"] == "gemini-4-neon"
 
     _set_client(
         monkeypatch,
@@ -1001,6 +1005,7 @@ def test_peek_overlays_live_represented_stream_over_stale_or_shutdown_disk_trans
     peek = json.loads(capsys.readouterr().out)
     snap = peek["snapshot"]
     assert snap["live_stream_merged"] is True
+    assert snap["model"] == "gemini-4-neon"
     assert snap["presence"]["state"] == "busy"
     assert snap["usage"]["premium_requests"] == 2  # disk usage retained
     texts = [m["text"] for m in snap["recent_messages"]]
@@ -1049,6 +1054,10 @@ def test_merge_live_snapshot_orders_chronologically_and_respects_unset_or_settle
         "Previous completed turn answer",
         "Current new prompt",
     ]
+    merged_one = ps.merge_live_represented_snapshot(
+        disk_snap, unset_payload, live_registration=unset_reg, recent_messages=1,
+    )
+    assert [m["text"] for m in merged_one["recent_messages"]] == ["Current new prompt"]
     # Unset turn_state with no active tool must NOT overwrite disk idle with busy.
     assert merged_unset["presence"]["state"] == "idle"
 
