@@ -597,3 +597,71 @@ def test_warm_status_and_stop_ignore_no_serve_and_skip_empty_dirs(
     rows = json.loads(capsys.readouterr().out)["hosts"]
     assert len(rows) == 1 and rows[0]["scope"] == "live-scope" and rows[0]["alive"] is True
     assert probed == [live_sock]
+
+
+async def test_warmpool_close_all_escalates_when_key_lock_is_held() -> None:
+    """close_all() must reach force_close_transport even if a stalled call holds key_lock."""
+    pool = WarmPool(idle_timeout=60.0, evict_timeout=0.08, close_timeout=0.08)
+
+    class _LockedSession:
+        cfg = parse_config({"server": {"type": "http", "url": "http://127.0.0.1:9"}, "auth": {"kind": "none"}})
+        forced = False
+
+        async def __aexit__(self, *_: Any) -> None:
+            await asyncio.sleep(60.0)
+
+        async def force_close_transport(self) -> None:
+            self.forced = True
+
+    from agent_mcp.warm_pool import _WarmEntry
+
+    sess = _LockedSession()
+    lock = await pool._key_lock("locked")
+    await lock.acquire()
+    pool._entries["locked"] = _WarmEntry(sess)  # type: ignore[arg-type]
+    try:
+        await asyncio.wait_for(pool.close_all(), timeout=1.5)
+        assert sess.forced is True
+        assert pool.size == 0
+    finally:
+        lock.release()
+
+
+async def test_control_drain_counts_in_flight_call_request(tmp_path: Path) -> None:
+    """Control-channel drain reports active data-plane calls in busy_sessions."""
+    sock = tmp_path / "serve.sock"
+    server = Server(
+        sock, idle_timeout=60.0, enable_lease=False, publish_control=False,
+        control_token="tok",
+    )
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    orig_dispatch = server._dispatch
+
+    async def _gated_dispatch(req: dict[str, Any]) -> dict[str, Any]:
+        if req.get("op") == "call":
+            entered.set()
+            await release.wait()
+            return {"ok": True, "content": "done", "structured": None, "isError": False}
+        return await orig_dispatch(req)
+
+    server._dispatch = _gated_dispatch  # type: ignore[method-assign]
+    task = asyncio.create_task(server.serve_forever())
+    await _wait_ready(sock)
+    try:
+        caller = asyncio.create_task(
+            request_via_socket(sock, {"op": "call", "bridge": "x", "tool": "t"}, skip_admission=True)
+        )
+        await asyncio.wait_for(entered.wait(), timeout=2.0)
+        busy_reply = server._control_dispatch({"op": "drain", "token": "tok"})
+        assert busy_reply["ok"] is True
+        assert busy_reply["busy_sessions"] >= 1
+        release.set()
+        call_resp = await asyncio.wait_for(caller, timeout=2.0)
+        assert call_resp and call_resp["ok"] is True
+        idle_reply = server._control_dispatch({"op": "drain", "token": "tok"})
+        assert idle_reply["busy_sessions"] == 0
+    finally:
+        release.set()
+        server.stop()
+        await asyncio.wait_for(task, timeout=2.0)

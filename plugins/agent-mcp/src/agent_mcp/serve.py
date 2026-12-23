@@ -201,6 +201,7 @@ class Server:
         self._connections: set[asyncio.Task[Any]] = set()
         self._busy_connections: set[asyncio.Task[Any]] = set()
         self._attached_connections: set[asyncio.Task[Any]] = set()
+        self._control_connections: set[asyncio.Task[Any]] = set()
         self._closing = False
         # A caller-supplied token (the cutover CLI injects one via
         # AGENT_MCP_CONTROL_TOKEN so it knows the token of a daemon it spawns
@@ -787,6 +788,7 @@ class Server:
         if owner is None:  # asyncio runs every connection callback as a task
             raise RuntimeError("connection handler must run as an asyncio task")
         self._connections.add(owner)
+        self._control_connections.add(owner)
         try:
             while not self._closing and not reader.at_eof():
                 line = await reader.readline()
@@ -808,6 +810,7 @@ class Server:
             pass
         finally:
             self._busy_connections.discard(owner)
+            self._control_connections.discard(owner)
             try:
                 await _join_cleanup(asyncio.create_task(aclose_writer(writer)))
             finally:
@@ -823,13 +826,10 @@ class Server:
             return control_ping_reply(self)
         if op == "drain":
             self._draining = True
-            # Only attached (long-lived multiplexer) sessions are "in-flight,
-            # non-resumable work" in this daemon's sense -- a warm WarmPool
-            # entry is just a cached one-shot connection with no undelivered
-            # state, safe to drop on retire (pool.close_all() at shutdown).
-            # ``busy_sessions`` is the exact key zdd.cutover's orchestrator
-            # reads for both its busy-oracle poll and its failure message.
-            return {"ok": True, "busy_sessions": self._attached,
+            # Include both attached sessions and accepted in-flight data calls so
+            # compatible cutover drains healthy requests before bounded shutdown.
+            busy_data = len(self._busy_connections - self._control_connections)
+            return {"ok": True, "busy_sessions": self._attached + busy_data,
                     "sessions": self.pool.size}
         if op == "undrain":
             self._draining = False

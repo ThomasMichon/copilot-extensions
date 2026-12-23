@@ -416,8 +416,8 @@ def run_warm_host(args: argparse.Namespace) -> int:
             watch_stop.append(ev)
 
     def _on_closed() -> None:
-        for ev in watch_stop:
-            ev.set()
+        # Leave the owner-PID watchdog armed until asyncio.run() returns and
+        # executor shutdown completes; the outer finally below disarms it.
         with contextlib.suppress(OSError):
             meta = _read_meta(sock)
             if meta.get("pid") == os.getpid():

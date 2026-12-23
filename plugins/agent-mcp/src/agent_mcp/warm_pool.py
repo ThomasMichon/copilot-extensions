@@ -230,6 +230,32 @@ class WarmPool:
             except Exception as exc:
                 log.warning("warm pool sweep failed for %s: %s", key, exc)
 
+    async def _close_key_bounded(self, key: str) -> None:
+        """Evict ``key`` during shutdown, escalating even if its key lock is held."""
+        key_lock = await self._key_lock(key)
+        acq = asyncio.create_task(key_lock.acquire())
+        _, pending = await asyncio.wait(
+            {acq}, timeout=self._evict_timeout if self._evict_timeout > 0 else None,
+        )
+        if not pending and not acq.cancelled() and acq.exception() is None:
+            try:
+                await self._evict_locked(key)
+            finally:
+                key_lock.release()
+            return
+        acq.cancel()
+        log.warning("warm session %s lock held past %.1fs during close_all; force-closing transport",
+                    key, self._evict_timeout)
+        async with self._guard:
+            entry = self._entries.pop(key, None)
+        if entry is not None:
+            force_fn = getattr(entry.session, "force_close_transport", None)
+            if callable(force_fn):
+                ft = asyncio.create_task(force_fn())
+                await asyncio.wait({ft}, timeout=1.0)
+                if not ft.done():
+                    ft.cancel()
+
     async def close_all(self) -> None:
         async with self._guard:
             self._closing = True
@@ -237,13 +263,16 @@ class WarmPool:
             # that have not yet registered an entry.
             keys = list(self._key_locks)
         if keys:
-            await asyncio.gather(*(self._evict(key) for key in keys), return_exceptions=True)
+            await asyncio.gather(
+                *(self._close_key_bounded(key) for key in keys),
+                return_exceptions=True,
+            )
 
     def close_budget(self) -> float:
-        """Total bounded time needed for ``close_all()`` including transport escalation."""
+        """Total bounded time needed for ``close_all()`` including lock wait and escalation."""
         drain = max(0.0, self._evict_timeout)
         close = max(0.0, self._close_timeout)
-        return drain + close + 2.0
+        return (2.0 * drain) + close + 2.0
 
     @property
     def size(self) -> int:
