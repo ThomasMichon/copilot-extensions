@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -85,7 +86,7 @@ def _retire_backup(path: Path, publication: ModuleType) -> None:
             # An interrupted publisher may not yet have replaced the live name.
             _check_link(path, original, links=2)
             _check_link(backup, original, links=2)
-        elif publication.state_path(backup) != original:
+        elif publication.state_path(backup, owned=False) != original:
             raise ValueError(f"Unattributed Manager frontdoor rollback file: {backup}")
         if publication.state_path(journal, private=True, max_bytes=_ESCROW_LIMIT) != state:
             raise ValueError(f"Manager frontdoor rollback record changed: {journal}")
@@ -102,6 +103,20 @@ class FrontdoorTransaction:
         self.publication = publication
         self.created: dict[Path, Any] = {}
         self.originals: dict[Path, tuple[Path, Any] | None] = {}
+        self.admitted: dict[Path, bytes | None] = {}
+
+    def admit_incumbents(self, evidence: dict[Path, bytes | None] | None) -> None:
+        self.admitted = dict(evidence or {})
+
+    def _original(self, path: Path) -> Any:
+        if path not in self.admitted:
+            return self.publication.state_path(path)
+        expected = self.admitted[path]
+        original = self.publication.state_path(path, owned=os.name != "nt" or expected is None)
+        identity = original.digest if original is not None else None
+        if identity != (hashlib.sha256(expected).hexdigest() if expected is not None else None):
+            raise ValueError(f"Manager verified incumbent changed before publication: {path}")
+        return original
 
     def retain(self, path: Path) -> None:
         if path in self.created:
@@ -117,7 +132,7 @@ class FrontdoorTransaction:
                 raise ValueError(f"Unexpected Manager frontdoor before publication: {path}")
             return
         _retire_backup(path, self.publication)
-        original = self.publication.state_path(path)
+        original = self._original(path)
         if original is None:
             self.originals[path] = None
             return
@@ -131,7 +146,7 @@ class FrontdoorTransaction:
         for path, created in self.created.items():
             saved = self.originals[path]
             if self.publication.state_path(path) != created or (
-                saved is not None and self.publication.state_path(saved[0]) != saved[1]
+                saved is not None and self.publication.state_path(saved[0], owned=False) != saved[1]
             ):
                 raise RuntimeError(f"Manager publication changed during recovery: {path}")
         for path in self.created:
@@ -140,7 +155,7 @@ class FrontdoorTransaction:
                 path.unlink()
             else:
                 self.publication.replace_selector(saved[0], path)
-                if self.publication.state_path(path) != saved[1]:
+                if self.publication.state_path(path, owned=False) != saved[1]:
                     raise RuntimeError(f"Manager restored frontdoor changed: {path}")
 
     def discard(self) -> None:

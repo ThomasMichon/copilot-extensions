@@ -867,7 +867,7 @@ class SelfInstallResult:
 
 def _complete_candidate(
     ready: Any, payload: Path, root: Path, *, previous: str | None,
-    was_current: bool, before_publish: Callable[[], None] | None = None,
+    was_current: bool, before_publish: Callable[[], dict[Path, bytes | None] | None] | None = None,
     after_activate: Callable[[Path], object] | None = None,
     transactional_activation: bool = False,
 ) -> SelfInstallResult:
@@ -881,7 +881,7 @@ def _complete_candidate(
 def _complete_slot(
     slot: Path, payload: Path, version: str | None, root: Path, *,
     previous: str | None, was_current: bool, reused: bool,
-    before_publish: Callable[[], None] | None = None,
+    before_publish: Callable[[], dict[Path, bytes | None] | None] | None = None,
     after_activate: Callable[[Path], object] | None = None, transactional_activation: bool = False,
 ) -> SelfInstallResult:
     application_slot = slot if (slot / "application.json").is_file() else None
@@ -901,7 +901,7 @@ def _complete_slot(
             leased = True
         if not started:
             if before_publish is not None:
-                before_publish()
+                frontdoors.admit_incumbents(before_publish())
             if transactional_activation and after_activate is not None:
                 for path in targets:
                     frontdoors.retain(path)
@@ -952,7 +952,7 @@ def self_install(
     dry_run: bool = True,
     stage_only: bool = False,
     _after_activate: Callable[[Path], object] | None = None,
-    _before_publish: Callable[[], None] | None = None,
+    _before_publish: Callable[[], dict[Path, bytes | None] | None] | None = None,
     _transactional_activation: bool = False, _reconcile_instances: bool = True,
     _wheel_inputs: Any = None, _local_packages: tuple[str, ...] | None = None,
     _validate_candidate: Callable[..., Any] | None = None,
@@ -1034,10 +1034,9 @@ def self_install(
                 if stage_only:
                     return cast(SelfInstallResult, installer.stage_application(r, slot, version, unchanged))
 
-                def before_publish() -> None:
+                def before_publish() -> dict[Path, bytes | None] | None:
                     unchanged()
-                    if _before_publish is not None:
-                        _before_publish()
+                    return _before_publish() if _before_publish is not None else None
 
                 return _complete_slot(
                     slot, slot, version, r, previous=previous,

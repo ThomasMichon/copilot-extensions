@@ -264,13 +264,14 @@ def _publication_api(engine: Path) -> tuple[dict[str, Any], ModuleType]:
     return api, primitive
 
 
-def _render_application_launchers(root: Path, body: bytes) -> dict[str, bytes]:
+def _render_application_launchers(root: Path, body: bytes, commands: tuple[str, ...]) -> dict[str, bytes]:
     code: dict[str, Any] = {"__name__": "_manager_application_launcher_renderer"}
     exec(compile(body, "<verified Manager launcher renderer>", "exec"), code)
     return {
         name: text.encode("utf-8")
+        for command in commands
         for name, text in code["global_binstubs"](
-            "worktree-manager", "WORKTREE_MANAGER_ROOT", ".worktree-manager", root=root,
+            command, "WORKTREE_MANAGER_ROOT", ".worktree-manager", root=root,
         ).items()
     }
 
@@ -299,7 +300,9 @@ def _historical_application_renderer(root: Path, slot: Path) -> bytes | None:
     return body if len(body) <= 128 << 10 and hashlib.sha256(body).hexdigest() in _OWNED_APPLICATION_RENDERERS else None
 
 
-def _application_launcher_bytes(root: Path, application_slot: Path | None) -> dict[str, set[bytes]]:
+def _application_launcher_bytes(
+    root: Path, application_slot: Path | None, commands: tuple[str, ...] = ("worktree-manager",),
+) -> dict[str, set[bytes]]:
     candidates: list[bytes] = []
     owner = Path(__file__).resolve().parent
     trusted = owner / "runtime-input-provider" / "libs" / "installer-engine" / "runtime_application_binstubs.py"
@@ -312,7 +315,7 @@ def _application_launcher_bytes(root: Path, application_slot: Path | None) -> di
             candidates.append(historical)
     result: dict[str, set[bytes]] = {}
     for body in candidates:
-        for name, rendered in _render_application_launchers(root, body).items():
+        for name, rendered in _render_application_launchers(root, body, commands).items():
             result.setdefault(name, set()).add(rendered)
     return result
 
@@ -351,8 +354,25 @@ def _generated_manager_card_binds(document: Any, root: Path, command: list[str])
     )
 
 
+def _prepared_commands(application: Path | None) -> tuple[str, ...]:
+    if application is None:
+        return ("worktree-manager",)
+    declaration = application / "application.json"
+    _ordinary_within(declaration, application)
+    data = json.loads(declaration.read_bytes())
+    names = data.get("commands") if isinstance(data, dict) and data.get("name") == "worktree-manager" else None
+    if (
+        not isinstance(names, list) or "worktree-manager" not in names
+        or any(not isinstance(name, str) or name not in ("worktree-manager", "worktree-manager-install") for name in names)
+        or len(set(names)) != len(names)
+    ):
+        raise RuntimeError("Prepared Manager application names unsupported shared commands")
+    return tuple(names)
+
+
 def validate_manager_ownership(
     root: Path, payload: Path, *, expected: dict[Path, bytes | None] | None = None,
+    prepared_application: Path | None = None,
 ) -> dict[Path, bytes | None]:
     """Admit only the Manager files this bootstrap is about to publish."""
     _ordinary(root)
@@ -382,7 +402,8 @@ def validate_manager_ownership(
             package_bound = True
             if application:
                 application_slot = slot
-    application_launchers = _application_launcher_bytes(root, application_slot)
+    prepared_commands = _prepared_commands(prepared_application)
+    application_launchers = _application_launcher_bytes(root, application_slot, prepared_commands)
     home = Path(os.environ.get("USERPROFILE") or Path.home())
     local_bin = home / ".local" / "bin"
     _ordinary(local_bin)
@@ -435,7 +456,7 @@ def validate_manager_ownership(
         if not manager_bound and path != canonical_manager_card:
             raise RuntimeError("Manager registration does not own the selected installation")
     commands: dict[Path, bytes | None] = {}
-    for name in ("worktree-manager", "worktree-manager.cmd", "worktree-manager.ps1", "worktree-manager.sh"):
+    for name in (command + suffix for command in prepared_commands for suffix in ("", ".cmd", ".ps1", ".sh")):
         path = local_bin / name
         _ordinary(path)
         if path.exists() and not path.is_file():

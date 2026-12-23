@@ -443,7 +443,7 @@ def _discover_control_plane_provider_manifests(
         incumbent = manifests.get(manifest.provider)
         if incumbent is None or manifest.provider == _MANAGER and (
             incumbent.binding_unavailable and not manifest.binding_unavailable
-            or incumbent.binding_unavailable == manifest.binding_unavailable
+            or manager_app and incumbent.binding_unavailable == manifest.binding_unavailable
             and path == canonical_manager_card
         ):
             manifests[manifest.provider] = manifest

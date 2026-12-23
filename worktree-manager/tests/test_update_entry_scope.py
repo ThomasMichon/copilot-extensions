@@ -61,6 +61,38 @@ def test_unreadable_historical_declaration_does_not_veto_current_renderer(
     assert api["_application_launcher_bytes"](root, slot) == api["_application_launcher_bytes"](root, None)
 
 
+def test_prepared_repair_admits_and_rechecks_its_secondary_launchers(
+    admission: _Admission, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api, home, commands, payload = admission
+    root = home / "application-manager"
+    application = home / "prepared-app"
+    application.mkdir()
+    (application / "application.json").write_text(json.dumps({
+        "name": "worktree-manager", "commands": ["worktree-manager", "worktree-manager-install"],
+    }), encoding="utf-8")
+    trusted = payload.parent / "libs" / "installer-engine" / "runtime_application_binstubs.py"
+    scripts = home / "bootstrap" / "scripts"
+    renderer = scripts / "runtime-input-provider" / "libs" / "installer-engine" / trusted.name
+    renderer.parent.mkdir(parents=True)
+    renderer.write_bytes(trusted.read_bytes())
+    validator = api["validate_manager_ownership"]
+    monkeypatch.setitem(validator.__globals__, "__file__", str(scripts / "update_entry.py"))
+    secondary = commands / "worktree-manager-install.sh"
+    secondary.write_bytes(b"foreign secondary launcher")
+    with pytest.raises(RuntimeError, match="Foreign Manager command preserved"):
+        validator(root, payload, prepared_application=application)
+    assert secondary.read_bytes() == b"foreign secondary launcher"
+    secondary.unlink()
+    expected = validator(root, payload, prepared_application=application)
+    assert expected[secondary] is None
+    emit = runpy.run_path(str(trusted))["global_binstubs"]
+    owned = emit("worktree-manager-install", "WORKTREE_MANAGER_ROOT", ".worktree-manager", root=root)
+    secondary.write_bytes(owned[secondary.name].encode("utf-8"))
+    with pytest.raises(RuntimeError, match="changed during construction"):
+        validator(root, payload, expected=expected, prepared_application=application)
+
+
 def test_unregistered_canonical_launcher_is_admitted_without_writes(
     admission: _Admission, canonical_launcher: tuple[str, bytes],
 ) -> None:

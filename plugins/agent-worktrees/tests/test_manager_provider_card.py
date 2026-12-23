@@ -36,6 +36,22 @@ def _card(home: Path) -> dict[str, Any]:
     }
 
 
+def test_regenerated_card_does_not_override_an_earlier_legacy_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(providers, "_application_layout_selected", lambda: False)
+    monkeypatch.setattr(providers, "_registered_manager_root", lambda: tmp_path / "manager")
+    canonical = _card(tmp_path)
+    registered = {**canonical, "minimum_version": "2.0.0", "command": [str(tmp_path / "legacy-wrapper")]}
+    registered.pop("resident_picker")
+    alias = tmp_path / "registered-manager.json"
+    alias.write_text(json.dumps(registered), encoding="utf-8")
+    (tmp_path / "worktree-manager.json").write_text(json.dumps(canonical), encoding="utf-8")
+    chosen = providers._discover_control_plane_provider_manifests(directory=tmp_path)["worktree-manager"]
+    assert chosen.source_path == str(alias)
+    assert chosen.command == tuple(registered["command"]) and chosen.minimum_version_text == "2.0.0"
+
+
 @pytest.mark.parametrize("field", ("root", "command", "resident-root"))
 def test_manager_card_rejects_version_slot_pins(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str,

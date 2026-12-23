@@ -165,7 +165,7 @@ def _strict_adoption_evidence(adoption: Adoption) -> Adoption | None:
             path == card and digest is not None for path, digest in evidence
         ):
             return None
-    elif adoption.advisory_cards == "canonical" and card.name == "worktree-manager.json":
+    elif adoption.advisory_cards == "canonical" and card == adoption.registry / "worktree-manager.json":
         adoption.verify()
         body = _read(card)
         if body is None:

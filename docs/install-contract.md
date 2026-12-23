@@ -2706,6 +2706,11 @@ emits new syntax against an older selected provider. Missing/invalid capability
 or unsupported legacy ownership gives explicit refusal without reconstruction;
 existing install/update behavior remains available.
 
+When a project prepares a verified Manager release on behalf of an older
+installation, the prepared candidate publishes its own launchers and selectors
+using the project's adoption verifier. Prepared application repair checks
+every shared command it may replace, including secondary launchers.
+
 Construction seals an attributable per-slot inventory before completion.
 The inventory is created privately even under a permissive POSIX umask.
 Manager-owned child interpreters, including daemon, configuration and demo

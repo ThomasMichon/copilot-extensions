@@ -713,6 +713,45 @@ with publication.target_leases(root, [target]):
     assert json.loads(capsys.readouterr().out)["status"] == "removed"
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Windows legacy launcher ownership transition")
+@pytest.mark.parametrize("matched", [False, True])
+def test_only_verified_legacy_incumbent_can_transfer_to_the_new_launcher_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], matched: bool,
+) -> None:
+    root = tmp_path / "manager"
+    slot = fixture_slot(root)
+    stub = si.local_bin() / si._primary_binstub_name()
+    publication = runtime._runtime_component("versioned_runtime_publication")
+    original = publication.state_path(stub)
+    assert original is not None
+    native_owner = publication._windows_owned
+
+    def owner(fd: int) -> bool:
+        return os.fstat(fd).st_ino != original.inode and bool(native_owner(fd))
+
+    monkeypatch.setattr(publication, "_windows_owned", owner)
+    evidence: dict[Path, bytes | None] = {stub: stub.read_bytes() if matched else b"stale verified bytes"}
+
+    def verify() -> dict[Path, bytes | None]:
+        return evidence
+
+    def republish() -> si.SelfInstallResult:
+        return si._complete_slot(
+            slot, slot / "payload", slot.name, root,
+            previous=slot.name, was_current=True, reused=True, before_publish=verify,
+        )
+
+    if not matched:
+        with pytest.raises(ValueError, match="verified incumbent changed"):
+            republish()
+        assert publication.state_path(stub, owned=False) == original
+        return
+    assert republish().action == "already-current"
+    assert publication.state_path(stub).inode != original.inode
+    assert removal.uninstall(root, apply=True, as_json=True) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "removed"
+
+
 def test_uncommitted_publication_restores_the_original_shared_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:

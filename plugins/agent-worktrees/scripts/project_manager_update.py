@@ -1,11 +1,15 @@
-"""Use the project's installed release reader with the registered Manager's installer."""
+"""Prepare with the project reader, then publish from the verified incoming Manager."""
 
 from __future__ import annotations
 
 import importlib.util
+import os
+import subprocess
 from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 from typing import cast
 
 
@@ -25,9 +29,40 @@ def _adoption_verifier(tools: Path) -> Callable[[Path, Path], None]:
     return cast(Callable[[Path, Path], None], verifier.verify_adoption)
 
 
+def publish(root: Path, evidence: Path, generation: str, *, reused: bool) -> None:
+    from worktree_manager import self_install
+    from worktree_manager.runtime_identity import running_slot
+
+    slot = running_slot()
+    if slot is None or slot.parent != root / "versions" or slot.name != generation:
+        raise ValueError("Manager publication must run from the verified incoming slot")
+    verify_adoption = _adoption_verifier(Path(__file__).resolve().with_name("project-manager-release"))
+    verify_adoption(evidence, root)
+    payload = slot / "payload"
+    version = self_install.payload_version(payload)
+    if version is None:
+        raise ValueError("Verified Manager release has no package version")
+    installer = self_install._runtime_installer()
+
+    def activate(selected: Path) -> None:
+        outcome = installer._activate_after_bootstrap_update(root, selected, start_if_missing=True)
+        if outcome.get("action") in ("error", "refused") or outcome.get("result", {}).get("ok") is False:
+            raise RuntimeError(f"Manager cutover failed: {outcome}")
+
+    result = self_install._complete_candidate(
+        SimpleNamespace(slot=slot, reused=reused), payload, root,
+        previous=self_install.current_version(root), was_current=not self_install.needs_install(version, root),
+        before_publish=lambda: verify_adoption(evidence, root),
+        after_activate=activate, transactional_activation=True,
+    )
+    if result.action not in {"installed", "already-current"}:
+        raise RuntimeError(result.reason or "Manager did not publish the verified release")
+
+
 def install(root: Path, evidence: Path) -> None:
     from worktree_manager import self_install, update_auth
     from worktree_manager.runtime_identity import running_slot
+    from worktree_manager.self_install_payload import _copy_payload
 
     slot = running_slot()
     if slot is None or slot.parent != root / "versions" or self_install.current_version(root) != slot.name:
@@ -52,21 +87,47 @@ def install(root: Path, evidence: Path) -> None:
         payload, options = admitted
         verify_adoption(evidence, root)
         installer = self_install._runtime_installer()
-
-        def activate(selected: Path) -> None:
-            outcome = installer._activate_after_bootstrap_update(root, selected, start_if_missing=True)
-            if outcome.get("action") in ("error", "refused") or outcome.get("result", {}).get("ok") is False:
-                raise RuntimeError(f"Manager cutover failed: {outcome}")
-
-        result = self_install.self_install(
-            payload_dir=payload, root=root, dry_run=False, **options,
-            _before_publish=lambda: verify_adoption(evidence, root),
-            _after_activate=activate,
-            _transactional_activation=True,
-        )
-        if result.action not in {"installed", "already-current"}:
-            raise RuntimeError(result.reason or "Manager did not install the verified release")
+        with ExitStack() as custody:
+            if os.name == "nt" and os.environ.get("COPILOT_EXTENSIONS_TEST_CONTAINED") != "1":
+                if custody.enter_context(installer._installation_custody()) is None:
+                    raise RuntimeError("Manager release construction requires live installation custody")
+            ready = custody.enter_context(installer.candidate(
+                payload, root, assemble=_copy_payload,
+                wheel_inputs=options["_wheel_inputs"], local_packages=options["_local_packages"],
+            ))
+            python = installer.runtime.slot_python(root, ready.slot.name)
+            if python is None:
+                raise RuntimeError("Verified Manager release has no interpreter")
+            verify_adoption(evidence, root)
+            native = installer.engine._native_retained_path
+            command = [
+                native(python), "-I", "-S", "-B", "-X", "utf8",
+                native(ready.slot / ".runtime-bootstrap" / "runtime_launcher.py"),
+                native(Path(__file__).resolve()), "--publish", str(root), str(evidence), ready.slot.name,
+            ]
+            if ready.reused:
+                command.append("--reused")
+            with subprocess.Popen(
+                command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", cwd=Path(python.anchor) if os.name == "nt" else root,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0,
+                **installer._installation_child_options(),
+            ) as process:
+                try:
+                    stdout, stderr = process.communicate()
+                except BaseException:
+                    process.communicate()
+                    raise
+            if stdout:
+                print(stdout, end="", flush=True)
+            if stderr:
+                print(stderr, end="", file=sys.stderr, flush=True)
+            if process.returncode:
+                raise RuntimeError(f"Incoming Manager did not publish the verified release (exit {process.returncode})")
 
 
 if __name__ == "__main__":
-    install(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]))
+    if sys.argv[1:2] == ["--publish"]:
+        publish(Path(sys.argv[2]).resolve(strict=True), Path(sys.argv[3]), sys.argv[4], reused=sys.argv[5:] == ["--reused"])
+    else:
+        install(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]))

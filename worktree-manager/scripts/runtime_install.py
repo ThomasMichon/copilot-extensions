@@ -607,18 +607,9 @@ def _install_payload(
     if args.repair_update:
         from update_entry import validate_manager_ownership
 
-        prior_commands = validate_manager_ownership(args.root, args.payload)
         _, prior_repair_engine = _admit_repair_engine_source(args.payload)
     if args.source_digest is not None and _source_digest(args.payload) != args.source_digest:
         raise RuntimeError("Manager installation source changed after driver admission")
-
-    def before_publish() -> None:
-        if args.source_digest is not None and _source_digest(args.payload) != args.source_digest:
-            raise RuntimeError("Manager installation source changed during construction")
-        if args.repair_update:
-            validate_manager_ownership(args.root, args.payload, expected=prior_commands)
-            _admit_repair_engine_source(args.payload, expected=prior_repair_engine)
-        _validate_update_request(args)
 
     with ExitStack() as source_custody:
         install_payload = args.payload
@@ -645,6 +636,20 @@ def _install_payload(
                 print(f"Manager source acquisition refused: {error}", file=sys.stderr)
                 return 1
             options.update(prepared_options)
+        command_options = {"prepared_application": options["application"]} if options["application"] is not None else {}
+        prior_commands = (
+            validate_manager_ownership(args.root, args.payload, **command_options) if args.repair_update else None
+        )
+
+        def before_publish() -> dict[Path, bytes | None] | None:
+            if args.source_digest is not None and _source_digest(args.payload) != args.source_digest:
+                raise RuntimeError("Manager installation source changed during construction")
+            _validate_update_request(args)
+            if args.repair_update:
+                _admit_repair_engine_source(args.payload, expected=prior_repair_engine)
+                return validate_manager_ownership(args.root, args.payload, expected=prior_commands, **command_options)
+            return None
+
         return _install_selected_payload(
             args, install_payload, before_publish=before_publish, reconcile=reconcile, **options,
         )
@@ -661,7 +666,8 @@ def _require_legacy_repair_target(root: Path) -> None:
 
 
 def _install_selected_payload(
-    args: argparse.Namespace, install_payload: Path, *, before_publish: Callable[[], None], reconcile: bool,
+    args: argparse.Namespace, install_payload: Path, *,
+    before_publish: Callable[[], dict[Path, bytes | None] | None], reconcile: bool,
     wheel_inputs: WheelInstallInputs | WheelReuseInputs | None, local_packages: tuple[str, ...] | None,
     application: Path | None, native_wheel_inputs: WheelInstallInputs | None,
 ) -> Path | int:
@@ -715,10 +721,10 @@ def _install_selected_payload(
         if raw_repair:
             _require_legacy_repair_target(args.root)
 
-        def verify_before_publish() -> None:
+        def verify_before_publish() -> dict[Path, bytes | None] | None:
             if raw_repair:
                 _require_legacy_repair_target(args.root)
-            before_publish()
+            return before_publish()
 
         source_options: dict[str, Any] = (
             {"_wheel_inputs": wheel_inputs, "_local_packages": local_packages}

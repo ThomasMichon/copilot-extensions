@@ -212,8 +212,11 @@ def test_pinned_v1_source_requires_the_one_unchanged_legacy_alias(
 
 
 @pytest.mark.parametrize("stale", [False, True])
+@pytest.mark.parametrize("mixed_case", [False, pytest.param(True, marks=pytest.mark.skipif(
+    os.name != "nt", reason="Native Windows case-insensitive registration",
+))])
 def test_pinned_v1_source_accepts_only_the_bound_canonical_card(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale: bool, mixed_case: bool,
 ) -> None:
     registry = tmp_path / "providers"
     registry.mkdir()
@@ -221,7 +224,7 @@ def test_pinned_v1_source_accepts_only_the_bound_canonical_card(
     primary = "worktree-manager.cmd" if os.name == "nt" else "worktree-manager"
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     command = (str(tmp_path / ".local" / "bin" / primary),)
-    card = registry / "worktree-manager.json"
+    card = registry / ("worktree-Manager.json" if mixed_case else "worktree-manager.json")
     target = tmp_path / "other" if stale else root
     card.write_text(json.dumps({
         "provider": "worktree-manager", "schema_version": 1,
@@ -255,6 +258,7 @@ def test_pinned_v1_source_accepts_only_the_bound_canonical_card(
         )
         assert probes == [True, False] and not strict.advisory_cards
         assert strict.evidence == ((card, hashlib.sha256(card.read_bytes()).hexdigest()),)
+        assert strict.registrations == (card.name,)
 
 
 @pytest.mark.parametrize("valid", [True, False], ids=["published-release", "invalid-release"])
