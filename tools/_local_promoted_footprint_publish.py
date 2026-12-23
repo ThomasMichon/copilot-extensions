@@ -65,7 +65,7 @@ class ConstantTargetTransaction:
     backup_staging: Path
     nonce: str
     deadline: float
-    prior_was_flat: bool
+    prior_backup_eligible: bool
     prior_commit: str | None
     had_prior_manifest: bool
     remove_stale_marketplace: bool
@@ -90,8 +90,7 @@ class ConstantTargetTransaction:
         saved_backup: Path | None = None
         if (
             save_backup
-            and self.prior_marker is None
-            and self.prior_was_flat
+            and self.prior_backup_eligible
             and self.had_prior_manifest
             and os.path.lexists(self.backup_staging / _fs.MANIFEST_NAME)
         ):
@@ -246,11 +245,22 @@ def begin_constant_target_mirror(
             prior_marker = stream.read(16385)
         if len(prior_marker) > 16384:
             raise _fs.LocalPromotionError(f"Interrupted promotion marker exceeds size budget: {marker}")
-    if verify_prior_marketplace and prior_marker is None and prior_was_flat and prior_manifest_bytes is not None:
+    prior_backup_eligible = prior_marker is None and prior_was_flat
+    if verify_prior_marketplace and prior_backup_eligible and prior_manifest_bytes is not None:
         try:
             _verify_existing_marketplace(target, json.loads(prior_manifest_bytes), deadline=deadline)
-        except (OSError, _fs.LocalPromotionError) as error:
-            raise _fs.LocalPromotionError(f"Existing marketplace cannot be backed up: {error}") from error
+        except (OSError, UnicodeError, _fs.LocalPromotionError):
+            prior_backup_eligible = False
+            # The old bytes can still be needed for transaction rollback, but copying them
+            # must not traverse links or read non-ordinary entries.
+            prior_marketplace = target / _OPTIONAL_MARKETPLACE_DIR
+            _fs.ordinary(prior_marketplace)
+            if prior_marketplace.is_dir():
+                _fs.ordinary_tree(prior_marketplace, deadline=deadline)
+            prior_receipt = target / _OPTIONAL_MARKETPLACE_RECEIPT
+            _fs.ordinary(prior_receipt)
+            if os.path.lexists(prior_receipt) and not prior_receipt.is_file():
+                raise _fs.LocalPromotionError(f"Invalid incumbent marketplace receipt: {prior_receipt}")
 
     _publish._ensure_windows_explicit_user_dir_acl(target)
     nonce = uuid.uuid4().hex[:12]
@@ -280,7 +290,7 @@ def begin_constant_target_mirror(
         backup_staging=backup_staging,
         nonce=nonce,
         deadline=deadline,
-        prior_was_flat=prior_was_flat,
+        prior_backup_eligible=prior_backup_eligible,
         prior_commit=prior_commit,
         had_prior_manifest=had_prior_manifest,
         remove_stale_marketplace=not has_marketplace,
@@ -395,7 +405,11 @@ def _verify_existing_marketplace(
     """Verify an existing marketplace, returning only unlisted Python bytecode paths."""
     import _local_promoted_marketplace as _marketplace
 
-    marketplace_dir = manifest.get("marketplace_dir")
+    preparation._remaining(deadline)
+    if manifest.get("marketplace_dir") is None:
+        _marketplace.verify_marketplace_absent(staged)
+        return ()
+
     source_commit = manifest.get("source_commit")
     source_tree = manifest.get("source_tree")
     composition_tree = manifest.get("composition_tree")
@@ -405,19 +419,13 @@ def _verify_existing_marketplace(
         or not isinstance(composition_tree, str)
     ):
         raise _fs.LocalPromotionError("Rollback backup manifest is missing source/composition provenance")
-    if marketplace_dir is None:
-        return _marketplace.verify_marketplace(
-            staged,
-            source_commit=source_commit,
-            source_tree=source_tree,
-            composition_tree=composition_tree,
-            expected_plugins=None,
-            deadline=deadline,
-        )
     market_root = staged / _marketplace.MARKETPLACE_DIR
-    manifest_files = [
-        rel for rel in _marketplace._MARKETPLACE_JSON_CANDIDATES if (market_root / rel).is_file()
-    ]
+    manifest_files = []
+    for rel in _marketplace._MARKETPLACE_JSON_CANDIDATES:
+        catalog = market_root / rel
+        _fs.ordinary(catalog)
+        if catalog.is_file():
+            manifest_files.append(rel)
     if not manifest_files:
         raise _fs.LocalPromotionError(f"Rollback backup marketplace is missing marketplace.json: {market_root}")
     expected = _marketplace._parse_marketplace_plugins(

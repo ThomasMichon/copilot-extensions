@@ -409,6 +409,13 @@ def _read_receipt(path: Path) -> dict[str, Any]:
     return parsed
 
 
+def verify_marketplace_absent(gen_root: Path) -> None:
+    if any(os.path.lexists(gen_root / name) for name in (MARKETPLACE_DIR, MARKETPLACE_MANIFEST_NAME)):
+        raise LocalPromotionError(
+            "Promoted generation unexpectedly contains marketplace artifacts for a commit without one"
+        )
+
+
 def verify_marketplace(
     gen_root: Path,
     *,
@@ -424,10 +431,7 @@ def verify_marketplace(
     market_root = gen_root / MARKETPLACE_DIR
     receipt_path = gen_root / MARKETPLACE_MANIFEST_NAME
     if expected_plugins is None:
-        if os.path.lexists(market_root) or os.path.lexists(receipt_path):
-            raise LocalPromotionError(
-                "Promoted generation unexpectedly contains marketplace artifacts for a commit without one"
-            )
+        verify_marketplace_absent(gen_root)
         return ()
 
     _fs.ordinary(market_root)

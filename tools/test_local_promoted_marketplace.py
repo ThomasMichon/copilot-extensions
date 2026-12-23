@@ -234,27 +234,28 @@ def test_existing_matches_detects_marketplace_tampering_and_reuses_without_compo
     skill_file = output / "marketplace" / "plugins" / "efforts" / "skills" / "planning-efforts" / "SKILL.md"
     original = skill_file.read_bytes()
     skill_file.write_bytes(b"# Tampered\n")
-    with pytest.raises(producer.LocalPromotionError, match="Existing marketplace cannot be backed up: .*digest mismatch"):
-        producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
-    assert skill_file.read_bytes() == b"# Tampered\n"
-    skill_file.write_bytes(original)
+    repaired = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert repaired["action"] == "promoted"
+    assert "previous_backup" not in repaired
+    assert skill_file.read_bytes() == original
 
     # 2. Injecting an extra file inside marketplace/ also invalidates reuse.
     rogue = output / "marketplace" / "plugins" / "efforts" / "rogue.txt"
     rogue.write_text("injected\n", encoding="utf-8")
-    with pytest.raises(producer.LocalPromotionError, match="Existing marketplace cannot be backed up: .*files on disk"):
-        producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
-    assert rogue.read_text(encoding="utf-8") == "injected\n"
-    rogue.unlink()
+    repaired = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert repaired["action"] == "promoted"
+    assert "previous_backup" not in repaired
+    assert not rogue.exists()
 
     # 3. On POSIX, stripping execute bits invalidates reuse even when the file bytes match.
     if os.name != "nt":
         script_path = output / "marketplace" / "plugins" / "demo-app" / "scripts" / "session-start.sh"
         assert stat.S_IMODE(script_path.stat().st_mode) & 0o111
         script_path.chmod(0o644)
-        with pytest.raises(producer.LocalPromotionError, match="Existing marketplace cannot be backed up: .*mode mismatch"):
-            producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
-        assert not stat.S_IMODE(script_path.stat().st_mode) & 0o111
+        repaired = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+        assert repaired["action"] == "promoted"
+        assert "previous_backup" not in repaired
+        assert stat.S_IMODE(script_path.stat().st_mode) & 0o111
 
 
 def test_restore_discards_only_unlisted_marketplace_bytecode(
