@@ -33,6 +33,10 @@ for /f "usebackq delims=" %%V in ("%~1\current-version") do (
         set "PY=%~1\versions\%%V\.venv\Scripts\python.exe"
         exit /b 0
     )
+    if exist "%~1\versions\%%V\Scripts\python.exe" (
+        set "PY=%~1\versions\%%V\Scripts\python.exe"
+        exit /b 0
+    )
     exit /b 0
 )
 exit /b 0

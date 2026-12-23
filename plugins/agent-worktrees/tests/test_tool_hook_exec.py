@@ -117,12 +117,17 @@ def test_incompatible_interpreter_delegates_before_consuming_stdin(tmp_path: Pat
 
 
 @pytest.mark.parametrize("event", ["preToolUse", "postToolUse"])
+@pytest.mark.parametrize("layout", ["new_venv", "legacy_direct"])
 def test_exec_discovers_installed_worktrees_venv_when_path_has_no_python(
-    tmp_path: Path, event: str,
+    tmp_path: Path, event: str, layout: str,
 ) -> None:
     slot = "1.0.0-test"
-    app_root = tmp_path / ".copilot-extensions" / "apps" / "agent-worktrees"
-    venv_root = app_root / "versions" / slot / ".venv"
+    if layout == "new_venv":
+        app_root = tmp_path / ".copilot-extensions" / "apps" / "agent-worktrees"
+        venv_root = app_root / "versions" / slot / ".venv"
+    else:
+        app_root = tmp_path / ".agent-worktrees"
+        venv_root = app_root / "versions" / slot
     venv_scripts = venv_root / "Scripts"
     venv_scripts.mkdir(parents=True)
     (app_root / "current-version").write_text(f"{slot}\n", encoding="utf-8")
@@ -133,7 +138,7 @@ def test_exec_discovers_installed_worktrees_venv_when_path_has_no_python(
         shutil.copyfile(pyvenv_cfg, venv_root / "pyvenv.cfg")
     for dll in exe_dir.glob("python*.dll"):
         shutil.copyfile(dll, venv_scripts / dll.name)
-    marker = "from-venv-fastpath"
+    marker = f"from-{layout}-fastpath"
     result, _ = _run(
         tmp_path, event, python=False,
         client=f"import sys\nsys.stdout.write({marker!r})\n",
