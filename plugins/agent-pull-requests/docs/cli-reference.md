@@ -54,20 +54,24 @@ agent-pull-requests [-p <project>] cursor   [--repo <owner/repo> --number <n>]
 agent-pull-requests [-p <project>] merge    [--repo <owner/repo> --number <n>] [--now] [--squash|--merge|--rebase] [--auto] [--delete-branch] [--key <k>] [--json]
 agent-pull-requests [-p <project>] ready    [--repo <owner/repo> --number <n>] [--json]
 agent-pull-requests [-p <project>] nudge    [--json]
-agent-pull-requests [-p <project>] complete [--dry-run] [--json]
+agent-pull-requests [-p <project>] complete --worktrees-command <path> [--dry-run] [--json]
 agent-pull-requests [-p <project>] diff     [--repo <owner/repo> --number <n>] [--json]
 agent-pull-requests [-p <project>] threads  [--repo <owner/repo> --number <n>] [--json]
 agent-pull-requests [-p <project>] comment  (--body <b> | --body-file <f>) [--repo <owner/repo> --number <n> --expected-head <sha> --operation-id <id>] [--json]
 agent-pull-requests [-p <project>] review   (--approve | --request-changes | --comment) [--body <b>] [--json]
 agent-pull-requests [-p <project>] abandon  --reason <r> [--confirm] [--json]
 agent-pull-requests [-p <project>] set      [--url <u>] [--number <n>] [--state <s>] [--branch <b>] [--json]
-agent-pull-requests [-p <project>] research [--repo <owner/repo>] [--json]
+agent-pull-requests [-p <project>] research --worktrees-command <path> [--repo <owner/repo>] [--json]
 agent-pull-requests [-p <project>] bar      [args...]
 agent-pull-requests [-p <project>] rounds   [args...]
 agent-pull-requests attribution parse (--text <t> | --body-file <f>) [--json]
 agent-pull-requests attribution sweep --repo <owner/repo> --worktrees-command <path> [--fleet] [--commands <f>] [--author <u>] [--owner-machine <m>] [--unattributed-only] [--match-patch-id] [--timeout <s>] [--overall-timeout <s>] [--max-output-bytes <n>] [--json]
 agent-pull-requests attribution decode <token-or-marker> --worktrees-command <path> [--json]
 ```
+
+For live provider research or local checkout reconciliation, pass the path
+to the trusted `agent-worktrees` launcher. Standalone `subscriptions
+resolve-config --json` shows local configuration, not live branch protection.
 
 ## Source attribution (`attribution`)
 

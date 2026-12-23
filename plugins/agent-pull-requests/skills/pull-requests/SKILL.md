@@ -34,8 +34,13 @@ description: >
 Invoke `agent-pull-requests` directly on `PATH` (`~/.local/bin`, with
 `.local/bin/agent-pull-requests` in the session folder available when `PATH`
 was not inherited). Worktrees remains the single owner of repository bindings,
-account resolution, worktree tracking, and PR claims; `agent-pull-requests`
-delegates through that peer automatically with internal-peer suppression.
+account resolution, worktree tracking, and PR claims. For live provider
+research and local worktree reconciliation, select the Worktrees peer
+explicitly. In the examples, `<path-to-agent-worktrees>` means the trusted
+launcher path (`command -v agent-worktrees` in Bash or
+`(Get-Command agent-worktrees.ps1).Source` in PowerShell). Standalone
+`agent-pull-requests subscriptions resolve-config --json` reports local
+configuration, **not** live branch protection or permission.
 
 ## Two Addressing Modes
 
@@ -55,15 +60,20 @@ the configured provider binding, attribution, tracking, or claim obligations.
 ## Core Author Workflow
 
 ```bash
-# 1. Inspect the target repo's configured flow profile first
+# 1. From the source worktree root, check the tracked branch and target policy
+agent-pull-requests --help     # also: agent-pull-requests <verb> --help
 agent-worktrees get pr-profile   # direct | pr-human-merge | pr-agent-merge | pr-self-merge
+agent-pull-requests research --worktrees-command <path-to-agent-worktrees> --json
 
 # 2. Open a PR from the current worktree (squashes, pushes head, opens & records PR)
 agent-pull-requests create --title "Concise PR title" --body-file <path> --json
 # (or: <repo> pull-requests create --title "..." --body-file <path> --json)
 
-# 3. Wait for review / CI transitions (run in background for long waits)
-agent-pull-requests wait --until any --timeout 0 --json
+# 3. Capture the baseline, then check for work already pending (see below)
+agent-pull-requests cursor
+agent-pull-requests status --threads --json
+# If waiting, run in a background shell that wakes this session on exit
+agent-pull-requests wait --since <cursor> --until any --timeout <seconds> --json
 
 # 4. Peek at live state or check status anytime (one-shot, non-blocking)
 agent-pull-requests status --json
@@ -78,9 +88,51 @@ agent-pull-requests merge --json        # pr-agent-merge: signals merge consent 
 agent-pull-requests merge --now --json  # pr-self-merge: direct merge once review + required CI pass
 
 # 7. Reconcile the worktree after merge, then finalize when the objective is done
-agent-pull-requests complete --json
+agent-pull-requests complete --worktrees-command <path-to-agent-worktrees> --json
 agent-worktrees finalize --json
 ```
+
+## Keep the next action covered
+
+**Do the work that is ready now.** Authors own the same PR through review,
+CI, real conflicts, replies, re-review, consent where applicable and verified
+merge. A push, approval or merge request is not landing. Respect holds and
+human gates. If closed unmerged, preserve the work and report the disposition;
+don't mark the change delivered.
+
+**Assigned reviewers** verify the candidate, post and confirm the verdict
+within their charter. Retain findings for replies and revisions. Never edit
+the author's branch, supply their consent or infer merge authority from review.
+A round-bound reviewer returns its result to the supervising owner as directed;
+that owner keeps follow-up coverage through landing or accepted transfer.
+Revisit changed evidence, not an identical verdict on a timer.
+
+1. Use the consuming repository's review window in seconds. For each PR,
+   use the same target, provider and perspective for `cursor`,
+   `status` and `wait`. Use the last handled event's **opaque cursor**. If
+   none exists, capture one **before** reading live state, then handle anything
+   already actionable. Don't take a new baseline after a push and assume
+   nothing happened in between. A terminal result needs no new watch.
+2. Confirm the wait is running with a completion notification or consume its
+   immediate result. Cover the next relevant events, including closure.
+   A status snapshot, subscriber ID alone or detached process without a
+   return route cannot wake you. Don't race an existing supervisor.
+3. On wake, reconcile the live head, threads, checks, holds and merge state
+   before acting. Re-arm after each nonterminal result, including a finite
+   timeout, within the owner's limits. On failed or uncertain registration,
+   reconcile before retrying; use bounded recovery or escalate with the PR,
+   cursor, owner and next action. Never silently drop coverage. Transfer
+   pending events and verify successor coverage before retiring owned watches.
+
+**Switching to a durable callback?** `watch subscribe` cannot take your
+saved cursor. Its first observation can absorb an intervening approval as
+the baseline. Keep the notifying cursor wait covering the gap until the
+same owner verifies the callback baseline and reconciles live state again.
+If baseline readiness cannot be established, stay with the cursor wait.
+Use an authorized, idempotent wake consumer, acknowledged delivery, a finite
+`--timeout` and explicit supported `--until` events. Defaults cover merge
+and closure, not feedback, and have no deadline. Reconcile duplicate events
+before acting; registration alone is not proof of delivery.
 
 ## Command Reference
 
@@ -104,7 +156,7 @@ agent-worktrees finalize --json
 | `review` | Submit a review verdict (`--approve` / `--request-changes` / `--comment`, `--body`) |
 | `abandon` | Two-step confirmed closure of a superseded PR (`--reason`, `--confirm`) or unpublished creation cancellation |
 | `set` | Record PR metadata (`--url`, `--number`, `--state`, `--branch`) on a worktree |
-| `research` | Read-only inspection of a repository's provider settings -> PR policy matrix |
+| `research` | Inspect live provider settings where supported; requires `--worktrees-command` |
 | `bar` / `rounds` | Evaluate merge-bar clauses or review-round convergence |
 | `associations` | Read tracked PRs and claimed cross-repo PR obligations for a worktree |
 | `attribution` | Parse, sweep, or decode source-attribution markers (`parse` / `sweep` / `decode`) |

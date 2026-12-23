@@ -3,4 +3,4 @@ description: 'Find SSH profiles and transports'
 alwaysApply: true
 ---
 
-PATH: `agent-ssh` manages aliases and profiles. For current local evidence use `agent-ssh session-snapshot --json` with `AGENT_SSH_NO_SELFPROVISION=1` scoped to the command. Not a connectivity probe. Unavailable is not an empty mesh.
+Prefer `agent-ssh` on PATH for mesh aliases and profiles. Read `agent-ssh session-snapshot --json` with `AGENT_SSH_NO_SELFPROVISION=1` scoped to the command. Local evidence is not connectivity; unavailable is not an empty mesh. Use `doctor` for diagnosis.
