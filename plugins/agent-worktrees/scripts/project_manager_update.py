@@ -11,7 +11,7 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack
 from pathlib import Path
 import sys
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any, cast
 
 
@@ -37,6 +37,7 @@ def publish(
     on_rollback: Callable[[Exception], None] | None = None,
     project_attempt: str | None = None,
     record_settlement: Callable[[str], None] | None = None,
+    begin_effects: Callable[[], None] | None = None,
 ) -> None:
     from worktree_manager import runtime_recovery, self_install
     from worktree_manager.runtime_identity import running_slot
@@ -66,7 +67,7 @@ def publish(
                 custody.assert_owned()
             complete = self_install._complete_candidate
             parameters = inspect.signature(complete).parameters
-            if project_attempt is not None and not {"project_attempt", "record_settlement"} <= parameters.keys():
+            if project_attempt is not None and not {"project_attempt", "record_settlement", "begin_effects"} <= parameters.keys():
                 raise RuntimeError("Incoming Manager lacks attempt-bound publication; refusing activation")
         except (OSError, ValueError, RuntimeError) as error:
             if on_refused is not None:
@@ -84,7 +85,7 @@ def publish(
 
         options: dict[str, Any] = {"on_rollback": proof} if "on_rollback" in parameters else {}
         if project_attempt is not None:
-            options.update(project_attempt=project_attempt, record_settlement=record_settlement)
+            options.update(project_attempt=project_attempt, record_settlement=record_settlement, begin_effects=begin_effects)
         # Completion may already reconcile an earlier publication before its admission callback.
         try:
             result = complete(
@@ -104,13 +105,7 @@ def publish(
         raise rolled_back_error
 
 
-def _attempt(root: Path, generation: str, token: str, *, start: bool) -> AbstractContextManager[Any]:
-    from worktree_manager import self_install
-    from worktree_manager.runtime_identity import running_slot
-
-    slot = running_slot()
-    if slot is None or slot.parent != root / "versions" or slot.name != generation:
-        raise ValueError("Manager publication must run from the attempted slot")
+def _attempt_protocol() -> ModuleType:
     helper = Path(__file__).resolve().with_name("project_manager_attempt.py")
     if helper.is_symlink() or helper.resolve() != helper:
         raise ValueError("Manager publication attempt helper is indirect")
@@ -119,8 +114,19 @@ def _attempt(root: Path, generation: str, token: str, *, start: bool) -> Abstrac
         raise RuntimeError("Manager publication attempt helper is unavailable")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    return module
+
+
+def _attempt(root: Path, generation: str, token: str, *, start: bool) -> AbstractContextManager[Any]:
+    from worktree_manager import self_install
+    from worktree_manager.runtime_identity import running_slot
+
+    slot = running_slot()
+    if slot is None or slot.parent != root / "versions" or slot.name != generation:
+        raise ValueError("Manager publication must run from the attempted slot")
     publication = self_install._runtime_installer().runtime._runtime_component("versioned_runtime_publication")
-    return cast(AbstractContextManager[Any], module.open_attempt(root, slot, token, publication, start=start))
+    protocol = _attempt_protocol()
+    return cast(AbstractContextManager[Any], protocol.open_attempt(root, slot, token, publication, start=start))
 
 
 def _publish_command(root: Path, evidence: Path, generation: str, *, reused: bool, token: str | None = None) -> None:
@@ -149,6 +155,7 @@ def _publish_command(root: Path, evidence: Path, generation: str, *, reused: boo
                 root, evidence, generation, reused=reused, on_refused=refused,
                 on_rollback=lambda error: report(error, "rolled-back", 79),
                 project_attempt=token, record_settlement=attempt.settle if attempt is not None else None,
+                begin_effects=attempt.begin_effects if attempt is not None else None,
             )
         except Exception as error:
             if attempt is not None and attempt.settlement() == "no-effect":
@@ -183,6 +190,9 @@ def reconcile(root: Path, generation: str, project: str, token: str) -> None:
         reassert()
         with _attempt(root, generation, token, start=False) as attempt:
             outcome = attempt.settlement()
+            if outcome is None and not attempt.effects_possible():
+                attempt.settle("no-effect")
+                outcome = "no-effect"
             if outcome != "no-effect":
                 self_install_recovery.settle_pending_manager_publication(
                     root, recover_generation=generation, project_attempt=token, record_settlement=attempt.settle,
@@ -248,6 +258,15 @@ def stage(root: Path, evidence: Path) -> None:
             _stage_receipt(root, ready.slot, ready.reused)
 
 
+def _stage_command(root: Path, evidence: Path) -> None:
+    from worktree_manager import self_install
+
+    publication = self_install._runtime_installer().runtime._runtime_component("versioned_runtime_publication")
+    token = os.environ.get("WORKTREE_MANAGER_STAGE_ATTEMPT", "")
+    with _attempt_protocol().open_staging(root, evidence, token, publication):
+        stage(root, evidence)
+
+
 if __name__ == "__main__":
     if len(sys.argv) in (6, 7) and sys.argv[1] == "--publish" and sys.argv[6:] in ([], ["--reused"]):
         _publish_command(
@@ -257,6 +276,6 @@ if __name__ == "__main__":
     elif len(sys.argv) == 6 and sys.argv[1] == "--reconcile":
         reconcile(Path(sys.argv[2]).resolve(strict=True), sys.argv[3], sys.argv[4], sys.argv[5])
     elif len(sys.argv) == 4 and sys.argv[3] == "--stage-only":
-        stage(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]))
+        _stage_command(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]))
     else:
         raise SystemExit("Expected --stage-only, --publish, or --reconcile with their Manager inputs")

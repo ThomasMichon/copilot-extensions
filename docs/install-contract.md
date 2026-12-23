@@ -132,8 +132,10 @@ The transaction identity survives retries that open a fresh selector workspace.
 Older installers refuse journals with this new binding; use the updated
 installation owner to settle an in-flight publication before downgrading.
 The project publisher records its own PID and native birth before changing
-the installation. An explicit retry can archive a workspace that was never
-claimed, or reconcile the exited publisher's exact attempt. Commit and verified
+the installation. A separate attempt-bound marker precedes installation
+effects. An explicit retry can archive unclaimed staging under the claim lease
+or settle an exited publisher that never crossed the effect boundary.
+Attempts that may have made changes still require journal-based recovery. Commit and verified
 recovery record the outcome in the private workspace before retiring launcher
 journals. That receipt can finish a later retry after journal removal but
 before workspace archival. Unconfirmed exit or missing outcome evidence fences
@@ -2757,13 +2759,16 @@ self-reexecution, disable bytecode writes to preserve that seal.
 Removal validates all present generations and integrations, then revalidates
 under canonical construction, exclusive retention and publication custody.
 Manager frontdoor publication uses that same publication authority. The
-publisher atomically replaces shared launchers and records their physical identities in a private root-local
+publisher atomically replaces shared launchers and records their physical
+identities in a private root-local
 `.manager-frontdoors.json` outside the sealed slot. Current removal refuses
 present shared frontdoors without a valid matching proof; a legacy sealed
 installation must republish its own frontdoors with an updated installer
 before retrying removal. Legacy shared launchers are byte-distinct across roots,
 so even an older uninstaller using a stale card and byte comparison refuses
-a different root's launchers. When no shared launcher remains, damaged or stale
+a different root's launchers. Current removal accepts a retained untagged
+inventory only if the physical publication proof matches and stripping the
+expected root tag reproduces the sealed digest. When no shared launcher remains, damaged or stale
 proof is preserved without blocking removal of verified slots. An owned
 discovery card is cleaned up separately under the writer's target lease after
 required removal; a changed or

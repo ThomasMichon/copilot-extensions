@@ -474,7 +474,7 @@ class FrontdoorTransaction:
 
     def __init__(
         self, publication: ModuleType, root: Path | None = None, generation: str | None = None, *,
-        project_attempt: str | None = None,
+        project_attempt: str | None = None, begin_effects: Callable[[], None] | None = None,
     ) -> None:
         self.publication = publication
         self.root, self.generation = root, generation
@@ -490,6 +490,13 @@ class FrontdoorTransaction:
         self.cutover_route: dict[str, Any] = {}
         self.selector_unsettled = False
         self.effects_possible = False
+        self.begin_effects = begin_effects
+
+    def mark_effects(self) -> None:
+        if not self.effects_possible:
+            if self.begin_effects is not None:
+                self.begin_effects()
+            self.effects_possible = True
 
     def admit_incumbents(self, evidence: dict[Path, bytes | None] | None) -> None:
         self.admitted = dict(evidence or {})
@@ -514,7 +521,8 @@ class FrontdoorTransaction:
                 self._reconcile_target(path)
 
     def _reconcile_target(self, path: Path) -> None:
-        self.effects_possible |= os.path.lexists(_journal(path))
+        if os.path.lexists(_journal(path)):
+            self.mark_effects()
         _retire_backup(
             path, self.publication, root=self.root, settled=False, resume=self._resume,
             project_attempt=self.project_attempt, keep_journal=self.project_attempt is not None,
@@ -648,7 +656,7 @@ class FrontdoorTransaction:
             return
         if path in self.reconciled:
             raise ValueError(f"Manager cannot replace a settled journal before recording the attempt outcome: {path}")
-        self.effects_possible = True
+        self.mark_effects()
         _retire_backup(path, self.publication, root=self.root, settled=False, project_attempt=self.project_attempt)
         original = self._original(path)
         backup = _reserve_backup(path, original, self.publication, self.root, self.generation, self.project_attempt)
@@ -841,6 +849,7 @@ def settle_pending_manager_publication(
     root: Path, incoming: str | None = None, *, authorize_cold_takeover: Callable[[], None] | None = None,
     recover_generation: str | None = None, project_attempt: str | None = None,
     record_settlement: Callable[[str], None] | None = None, settlement_known: bool = False,
+    before_reconcile: Callable[[], None] | None = None,
 ) -> tuple[str | None, str | None] | None:
     """Settle an attributable older Manager publication before admitting fresh inputs."""
     from . import self_install as owner
@@ -892,6 +901,8 @@ def settle_pending_manager_publication(
                 for record in all_records.values()
             ):
                 raise ValueError("Manager recovery journals do not belong to the attempted publication")
+            if before_reconcile is not None:
+                before_reconcile()
             before = runtime.current_version(bound_root, _tolerate_slot_error=True)
             if settlement_known:
                 pending.reconciled.update(all_records)

@@ -84,6 +84,6 @@
   "worktree-manager/scripts/versioned_runtime.py": 1963,
   "worktree-manager/src/worktree_manager/__main__.py": 1709,
   "worktree-manager/src/worktree_manager/production_picker/picker_tui/data_ssh.py": 2154,
-  "worktree-manager/src/worktree_manager/self_install.py": 1093,
+  "worktree-manager/src/worktree_manager/self_install.py": 1106,
   "worktree-manager/src/worktree_manager/terminal_fragment.py": 1256
 }

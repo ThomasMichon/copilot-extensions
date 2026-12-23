@@ -43,7 +43,9 @@ def private_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sys, "pycache_prefix", None)
 
 
-def fixture_slot(root: Path, version: str = "1.2.3", *, python_source: bool = False) -> Path:
+def fixture_slot(
+    root: Path, version: str = "1.2.3", *, python_source: bool = False, legacy_inventory: bool = False,
+) -> Path:
     """Seal real fixture files through the production construction inventory."""
     slot = root / "versions" / version
     with runtime.construction_lease(root, version):
@@ -62,7 +64,9 @@ def fixture_slot(root: Path, version: str = "1.2.3", *, python_source: bool = Fa
             module = slot / "Lib" / "site-packages" / "sample" / "__init__.py"
             module.parent.mkdir(parents=True)
             module.write_text("VALUE = 42\n", encoding="utf-8")
-        stubs = si._expected_binstub_contents(root=root)
+        from worktree_manager.runtime_launchers import legacy_binstubs
+
+        stubs = legacy_binstubs(None) if legacy_inventory else si._expected_binstub_contents(root=root)
         provider = si._expected_control_plane_provider_manifest(root=root)
         removal.seal_inventory(slot, frontdoors=stubs, provider=provider)
         runtime.mark_complete(root, version, payload_hash="a" * 64)
@@ -575,6 +579,22 @@ def test_legacy_republication_changes_bytes_even_if_the_previous_card_remains(
     assert tree_bytes(tmp_path) == before
     assert removal.uninstall(other, apply=True, as_json=True) == 0
     assert card.read_bytes() == stale
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_uninstall_accepts_root_tag_over_legacy_seal_but_not_changed_identity(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], changed: bool,
+) -> None:
+    root = tmp_path / "manager"
+    slot = fixture_slot(root, legacy_inventory=True)
+    if changed:
+        stub = si.local_bin() / si._primary_binstub_name()
+        replacement = stub.with_suffix(".replacement")
+        replacement.write_bytes(stub.read_bytes())
+        replacement.replace(stub)
+    assert removal.uninstall(root, apply=True, as_json=True) == int(changed)
+    assert json.loads(capsys.readouterr().out)["status"] == ("refused" if changed else "removed")
+    assert slot.exists() == changed
 
 
 @pytest.mark.parametrize("receipt_written", [False, True])

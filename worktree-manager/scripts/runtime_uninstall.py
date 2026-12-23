@@ -435,6 +435,18 @@ def _owned_provider_registration(
     return None
 
 
+def _sealed_frontdoor_digest(root: Path, path: Path, state: Any, digest: str | None, publication: ModuleType) -> bool:
+    if state.digest == digest:
+        return True
+    if path.name not in LEGACY_FRONTDOORS or state.size > FRONTDOOR_LIMIT:
+        return False
+    identity = hashlib.sha256(os.fsencode(os.path.normcase(os.path.abspath(root)))).hexdigest()
+    tag = (f"rem manager-installation: {identity}\r\n" if path.suffix == ".cmd"
+           else f"# manager-installation: {identity}\n").encode()
+    stock, separator, remainder = publication.CopyPublication._bytes(path, state).rpartition(b"\n" + tag)
+    return bool(separator) and not remainder and hashlib.sha256(stock + b"\n").hexdigest() == digest
+
+
 def _integration(root: Path, record: dict[str, Any]) -> tuple[dict[Path, Any], Any]:
     home = Path(os.environ.get("USERPROFILE") or Path.home())
     local_bin = _plain(home / ".local" / "bin")
@@ -451,7 +463,8 @@ def _integration(root: Path, record: dict[str, Any]) -> tuple[dict[Path, Any], A
     if selected and selected != "worktree-manager":
         raise ValueError("Another control-plane provider is selected")
     publication = runtime._runtime_component("versioned_runtime_publication")
-    shareable = _shared_frontdoor_names(root / "versions" / record["generation"])
+    slot = root / "versions" / record["generation"]
+    shareable = _shared_frontdoor_names(slot)
     if set(record["frontdoors"]) - shareable:
         raise ValueError("Inventory names an unknown frontdoor")
     try:
@@ -473,7 +486,12 @@ def _integration(root: Path, record: dict[str, Any]) -> tuple[dict[Path, Any], A
     for path, state in owned.items():
         if proof is None:
             raise ValueError("Missing Manager frontdoor publication proof; republish before removal")
-        if state != states.get(path.name) or state.digest != record["frontdoors"].get(path.name):
+        digest = record["frontdoors"].get(path.name)
+        if state != states.get(path.name) or (
+            state.digest != digest and (
+                (slot / "application.json").is_file() or not _sealed_frontdoor_digest(root, path, state, digest, publication)
+            )
+        ):
             raise ValueError(f"Changed or foreign Manager frontdoor preserved: {path}")
     return owned, proof
 

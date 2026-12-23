@@ -13,6 +13,8 @@ from typing import Any
 
 _LIMIT = 4096
 _OUTCOMES = frozenset({"published", "rolled-back", "no-effect", "reconciled"})
+_PUBLISHER = "worktree-manager.project-release-publisher"
+_EFFECTS = "worktree-manager.project-release-effects"
 
 
 class Attempt:
@@ -50,27 +52,47 @@ class Attempt:
             path.unlink(missing_ok=True)
 
     def bind_publisher(self, *, start: bool) -> None:
-        from zdd.diagnostics import process_start_time
         from zdd.process_exit import observe_original_exit
 
-        schema = "worktree-manager.project-release-publisher"
         process = self.read("publisher.json")
         if start:
             if process is not None or self.read("settlement.json") is not None:
                 raise ValueError("Manager publication attempt has already started")
-            pid = os.getpid()
-            birth = process_start_time(pid)
-            if not birth:
-                raise RuntimeError("Manager publication cannot establish its native owner")
-            self._write("publisher.json", {**self.binding, "schema": schema, "pid": pid, "birth": birth})
+            self.claim("publisher.json", _PUBLISHER, revision=2)
         elif (
-            process is None or process.get("schema") != schema
+            process is None or process.get("schema") != _PUBLISHER
             or any(process.get(key) != value for key, value in self.binding.items())
             or type(process.get("pid")) is not int or process["pid"] <= 0
             or not isinstance(process.get("birth"), str) or not process["birth"]
             or not observe_original_exit(process["pid"], process["birth"])
         ):
             raise RuntimeError("Manager publisher exit is not established")
+
+    def claim(self, name: str, schema: str, **fields: object) -> None:
+        from zdd.diagnostics import process_start_time
+
+        pid = os.getpid()
+        birth = process_start_time(pid)
+        if not birth:
+            raise RuntimeError("Manager attempt cannot establish its native owner")
+        self._write(name, {**self.binding, **fields, "schema": schema, "pid": pid, "birth": birth})
+
+    def effects_possible(self) -> bool:
+        record = self.read("effects.json")
+        if record is not None and record != {**self.binding, "schema": _EFFECTS}:
+            raise ValueError("Manager effect evidence belongs to another publication attempt")
+        publisher = self.read("publisher.json")
+        return record is not None or publisher is None or publisher.get("revision") != 2
+
+    def begin_effects(self) -> None:
+        publisher = self.read("publisher.json")
+        if (
+            publisher is None or publisher.get("schema") != _PUBLISHER or publisher.get("revision") != 2
+            or any(publisher.get(key) != value for key, value in self.binding.items())
+        ):
+            raise RuntimeError("Manager publication lost its native claim")
+        if not self.effects_possible():
+            self._write("effects.json", {**self.binding, "schema": _EFFECTS})
 
     def settlement(self) -> str | None:
         record = self.read("settlement.json")
@@ -118,3 +140,22 @@ def open_attempt(
             raise ValueError("Manager publication custody has changed")
         attempt.bind_publisher(start=start)
         yield attempt
+
+
+@contextmanager
+def open_staging(root: Path, evidence: Path, token: str, publication: ModuleType) -> Iterator[None]:
+    inputs = root / ".installer-inputs"
+    workspace = inputs / "manager-project-release-stage"
+    if re.fullmatch(r"[0-9a-f]{32}", token) is None or evidence != workspace / "adoption.json":
+        raise ValueError("Manager staging evidence is outside the attempted workspace")
+    with publication.target_leases(inputs, [inputs / "manager-project-release-stager"]):
+        attempt = Attempt(workspace, publication, {"root": str(root), "stage_token": token})
+        record = attempt.read("custody.json")
+        if (
+            record is None or record.get("schema") != "worktree-manager.project-release-custody"
+            or record.get("phase") != "staging" or record.get("stage_token") != token
+            or attempt.read("stager.json") is not None
+        ):
+            raise ValueError("Manager staging custody has changed")
+        attempt.claim("stager.json", "worktree-manager.project-release-stager")
+        yield

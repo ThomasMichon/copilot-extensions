@@ -331,6 +331,31 @@ def test_restart_only_archives_positive_stage_settlement(tmp_path: Path, phase: 
         assert evidence.is_file()
 
 
+@pytest.mark.parametrize("claimed", [False, True])
+def test_explicit_retry_archives_only_unclaimed_staging(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, claimed: bool) -> None:
+    from zdd import process_exit
+
+    workspace = tmp_path / "manager-project-release-stage"
+    workspace.mkdir()
+    publication = _staging_publication()
+    stage = manager_release_custody.StageWorkspace(workspace, 42, "original birth", publication)
+    token = stage.start_staging({})["WORKTREE_MANAGER_STAGE_ATTEMPT"]
+    monkeypatch.setattr(process_exit, "observe_original_exit", lambda pid, birth: (pid, birth) == (42, "original birth"))
+    if claimed:
+        (workspace / "stager.json").write_text(json.dumps({"stage_token": token}), encoding="utf-8")
+    authorize, reconcile = Mock(), Mock()
+    if claimed:
+        with pytest.raises(RuntimeError, match="staging is fenced"):
+            manager_release_custody.reconcile_previous_publication(tmp_path, publication, reconcile, authorize)
+        assert workspace.is_dir()
+    else:
+        manager_release_custody.reconcile_previous_publication(tmp_path, publication, reconcile, authorize)
+        archive, = tmp_path.glob("manager-project-release-stage-retired-*")
+        assert not workspace.exists() and (archive / "custody.json").is_file()
+    authorize.assert_called_once_with()
+    reconcile.assert_not_called()
+
+
 @pytest.mark.parametrize("registered", [False, True])
 def test_interrupted_worker_archives_only_never_started_or_reconciled_attempts(tmp_path: Path, registered: bool) -> None:
     from agent_procutil import no_window_kwargs

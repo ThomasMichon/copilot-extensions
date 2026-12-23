@@ -195,7 +195,7 @@ def _stage_and_publish_release(
             stage.mark("stage-settled")
     try:
         if stage is not None:
-            stage.mark("staging")
+            environment = stage.start_staging(environment)
         result = run_caller_owned(
             [str(_native(python)), "-I", "-B", str(_native(entry)), str(root), str(evidence), "--stage-only"],
             cwd=cwd, env=environment, timeout=1800, on_settled=stage_settled,

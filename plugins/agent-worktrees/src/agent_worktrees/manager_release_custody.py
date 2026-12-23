@@ -56,6 +56,12 @@ class StageWorkspace:
         self.path, self.pid, self.birth, self.publication = path, pid, birth, publication
         self.phase = "prepared"
         self.attempt: PublicationAttempt | None = None
+        self.stage_token: str | None = None
+
+    def start_staging(self, environment: dict[str, str]) -> dict[str, str]:
+        self.stage_token = uuid.uuid4().hex
+        self.mark("staging")
+        return {**environment, "WORKTREE_MANAGER_STAGE_ATTEMPT": self.stage_token}
 
     def begin_publication(self, generation: str, completion: str) -> PublicationAttempt:
         self.attempt = PublicationAttempt(generation, completion, uuid.uuid4().hex)
@@ -68,6 +74,8 @@ class StageWorkspace:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as file:
                 data = {"schema": _SCHEMA, "phase": phase, "pid": self.pid, "birth": self.birth}
+                if phase == "staging" and self.stage_token is not None:
+                    data["stage_token"] = self.stage_token
                 if self.attempt is not None:
                     data.update(
                         generation=self.attempt.generation, completion=self.attempt.completion, attempt=self.attempt.token,
@@ -108,6 +116,7 @@ def _archive_settled(
         if (
             not isinstance(data, dict) or set(data) not in (
                 {"schema", "phase", "pid", "birth"},
+                {"schema", "phase", "pid", "birth", "stage_token"},
                 {"schema", "phase", "pid", "birth", "generation", "completion", "attempt"},
             )
             or data["schema"] != _SCHEMA or not isinstance(data["phase"], str)
@@ -121,6 +130,18 @@ def _archive_settled(
             if publication.state_path(marker, private=True, max_bytes=4096) != state:
                 raise refuse()
             publication._publish_receipt(workspace, workspace.with_name(f"{workspace.name}-retired-{uuid.uuid4().hex}"))
+
+        if data["phase"] == "staging":
+            stage_token = data.get("stage_token")
+            if authorize is None or not isinstance(stage_token, str) or re.fullmatch(r"[0-9a-f]{32}", stage_token) is None:
+                raise refuse()
+            authorize()
+            inputs = workspace.parent
+            with publication.target_leases(inputs, [inputs / "manager-project-release-stager"]):
+                if any(os.path.lexists(workspace / name) for name in ("stager.json", "publisher.json", "settlement.json")):
+                    raise refuse()
+                archive()
+            return
 
         if data["phase"] not in _SETTLED_PHASES:
             generation, completion, token = data.get("generation"), data.get("completion"), data.get("attempt")
@@ -138,7 +159,7 @@ def _archive_settled(
                 claim = workspace / "publisher.json"
                 registered = publication.state_path(claim, private=True, max_bytes=4096)
                 if registered is None:
-                    if os.path.lexists(workspace / "settlement.json"):
+                    if any(os.path.lexists(workspace / name) for name in ("settlement.json", "effects.json")):
                         raise refuse()
                     # A child which has not registered can't act after the workspace moves.
                     archive()

@@ -833,12 +833,13 @@ def _complete_candidate(
     on_rollback: Callable[[], None] | None = None,
     project_attempt: str | None = None,
     record_settlement: Callable[[str], None] | None = None,
+    begin_effects: Callable[[], None] | None = None,
 ) -> SelfInstallResult:
     return _complete_slot(
         ready.slot, payload, payload_version(payload), root, previous=previous,
         was_current=was_current, reused=ready.reused, before_publish=before_publish,
         after_activate=after_activate, transactional_activation=transactional_activation, on_rollback=on_rollback,
-        project_attempt=project_attempt, record_settlement=record_settlement,
+        project_attempt=project_attempt, record_settlement=record_settlement, begin_effects=begin_effects,
     )
 
 
@@ -851,10 +852,21 @@ def _complete_slot(
     on_rollback: Callable[[], None] | None = None,
     project_attempt: str | None = None,
     record_settlement: Callable[[str], None] | None = None,
+    begin_effects: Callable[[], None] | None = None,
 ) -> SelfInstallResult:
     if (project_attempt is None) != (record_settlement is None):
         raise ValueError("Manager project publication requires attempt-bound settlement")
-    if not _resume_required and (settled := settle_pending_manager_publication(root, slot.name)) is not None:
+    prior_effects = False
+
+    def mark_prior_effects() -> None:
+        nonlocal prior_effects
+        if begin_effects is not None:
+            begin_effects()
+        prior_effects = True
+
+    if not _resume_required and (
+        settled := settle_pending_manager_publication(root, slot.name, before_reconcile=mark_prior_effects)
+    ) is not None:
         if settled[0] == previous:
             previous = settled[1]
     application_slot = slot if (slot / "application.json").is_file() else None
@@ -865,7 +877,8 @@ def _complete_slot(
                    _expected_frontdoor_contents(None, root=legacy_root))
     installer = _runtime_installer()
     publication = installer.runtime._runtime_component("versioned_runtime_publication")
-    frontdoors = FrontdoorTransaction(publication, root, slot.name, project_attempt=project_attempt)
+    frontdoors = FrontdoorTransaction(publication, root, slot.name, project_attempt=project_attempt, begin_effects=begin_effects)
+    frontdoors.effects_possible = prior_effects
     started = leased = selected = False
     interrupted: BaseException | None = None
 
@@ -890,7 +903,7 @@ def _complete_slot(
                     except installer.ActivationStarted as committed:
                         interrupted = committed.interruption
                 started = True
-        frontdoors.effects_possible = True
+        frontdoors.mark_effects()
         _deploy_binstubs(
             application_slot=application_slot, root=legacy_root, _published=frontdoors.created,
             _retain=frontdoors.retain, _record_replacement=frontdoors.record_replacement,

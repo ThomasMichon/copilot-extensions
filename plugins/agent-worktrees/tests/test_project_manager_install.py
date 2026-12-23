@@ -237,7 +237,8 @@ def test_native_attempt_registers_before_effects_and_reopens_only_its_receipt(
     scripts = Path(__file__).resolve().parents[1] / "scripts"
     runtime = runpy.run_path(str(scripts.parents[2] / "libs/versioned-runtime/versioned_runtime.py"))
     publication = runtime["_runtime_component"]("versioned_runtime_publication")
-    open_attempt = runpy.run_path(str(scripts / "project_manager_attempt.py"))["open_attempt"]
+    protocol = runpy.run_path(str(scripts / "project_manager_attempt.py"))
+    open_attempt = protocol["open_attempt"]
     root = tmp_path
     slot = root / "versions/1.2.3"
     slot.mkdir(parents=True)
@@ -248,12 +249,23 @@ def test_native_attempt_registers_before_effects_and_reopens_only_its_receipt(
     birth = process_start_time(os.getpid())
     assert birth
     stage = manager_release_custody.StageWorkspace(workspace, os.getpid(), birth, publication)
+    evidence = workspace / "adoption.json"
+    evidence.touch()
+    stage_token = stage.start_staging({})["WORKTREE_MANAGER_STAGE_ATTEMPT"]
+    with protocol["open_staging"](root, evidence, stage_token, publication):
+        assert json.loads((workspace / "stager.json").read_bytes())["stage_token"] == stage_token
+    with pytest.raises(ValueError, match="staging custody has changed"):
+        with protocol["open_staging"](root, evidence, stage_token, publication):
+            pytest.fail("the staging claim is single-use")
     binding = stage.begin_publication(slot.name, hashlib.sha256(completion).hexdigest())
     with open_attempt(root, slot, binding.token, publication, start=True) as started:
         claimed = started.read("publisher.json")
         assert claimed is not None and (claimed["pid"], claimed["birth"]) == (os.getpid(), birth)
         assert claimed["attempt"] == binding.token and claimed["completion"] == binding.completion
         assert started.settlement() is None
+        assert not started.effects_possible()
+        started.begin_effects()
+        assert started.effects_possible()
         started.settle("published")
     with pytest.raises(RuntimeError, match="publisher exit is not established"):
         with open_attempt(root, slot, binding.token, publication, start=False):
@@ -273,7 +285,9 @@ def test_native_attempt_registers_before_effects_and_reopens_only_its_receipt(
             pytest.fail("a previous attempt's receipt is not a settlement")
 
 
-@pytest.mark.parametrize("case", ["manual", "settled", "automatic", "automatic-after-admission", "different-root", "unattributed"])
+@pytest.mark.parametrize("case", [
+    "manual", "settled", "unstarted", "automatic", "automatic-after-admission", "different-root", "unattributed",
+])
 def test_reconciliation_receipt_requires_explicit_custody_and_installer_proof(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str,
 ) -> None:
@@ -318,9 +332,11 @@ def test_reconciliation_receipt_requires_explicit_custody_and_installer_proof(
     status = Mock(side_effect=(initial, current))
     monkeypatch.setattr(core, "status", status)
     reconcile = runpy.run_path(str(entry))["reconcile"]
-    open_attempt = Mock(return_value=nullcontext(SimpleNamespace(settlement=lambda: outcome, settle=store)))
+    open_attempt = Mock(return_value=nullcontext(SimpleNamespace(
+        settlement=lambda: outcome, settle=store, effects_possible=lambda: case != "unstarted",
+    )))
     monkeypatch.setitem(reconcile.__globals__, "_attempt", open_attempt)
-    if case in ("manual", "settled"):
+    if case in ("manual", "settled", "unstarted"):
         reconcile(root, slot.name, "example", token)
         assert json.loads(capsys.readouterr().out) == {
             "schema": "worktree-manager.project-release-reconciled", "root": str(root), "generation": slot.name,
@@ -331,13 +347,17 @@ def test_reconciliation_receipt_requires_explicit_custody_and_installer_proof(
         with pytest.raises(RuntimeError, match=reason):
             reconcile(root, slot.name, "example", token)
         assert not capsys.readouterr().out
-    if case in ("manual", "settled", "unattributed", "automatic-after-admission"):
+    if case in ("manual", "settled", "unattributed", "automatic-after-admission", "unstarted"):
         assert custody.assert_owned.call_count == (2 if case == "manual" else 1)
         open_attempt.assert_called_once_with(root, slot.name, token, start=False)
-        settle.assert_called_once_with(
-            root, recover_generation=slot.name, project_attempt=token, record_settlement=store,
-            settlement_known=case == "settled", authorize_cold_takeover=ANY,
-        )
+        if case == "unstarted":
+            settle.assert_not_called()
+            assert outcome == "no-effect"
+        else:
+            settle.assert_called_once_with(
+                root, recover_generation=slot.name, project_attempt=token, record_settlement=store,
+                settlement_known=case == "settled", authorize_cold_takeover=ANY,
+            )
     else:
         open_attempt.assert_not_called()
         settle.assert_not_called()
