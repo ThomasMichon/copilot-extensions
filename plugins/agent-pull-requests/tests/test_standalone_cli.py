@@ -211,6 +211,8 @@ def _isolate_env(
     state_root.mkdir(exist_ok=True)
     monkeypatch.setenv("AGENT_HOME", str(home))
     monkeypatch.setenv("AGENT_WORKTREES_HOME", str(home / ".agent-worktrees"))
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_DURABLE_HOME", raising=False)
     monkeypatch.delenv("AGENT_PULL_REQUESTS_PROJECT", raising=False)
     monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(state_root))
     monkeypatch.delenv("AGENT_PULL_REQUESTS_WORKTREES_COMMAND", raising=False)
@@ -1266,6 +1268,14 @@ def test_round10_roles_protected_push_wait_validation_mergeable_and_cursor_obs(
         encoding="utf-8",
     )
     monkeypatch.chdir(wt_dir)
+    real_run = subprocess.run
+
+    def _forbid_git_push(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, (list, tuple)) and "push" in [str(part) for part in cmd]:
+            pytest.fail(f"protected/role-gated push must never spawn git push: {cmd!r}")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _forbid_git_push)
     assert cli.main(["push", "--json"]) == 2
     assert "protected" in json.loads(capsys.readouterr().out)["error"].lower()
     assert cli.main(["push", "--head", "dev", "--json"]) == 2
@@ -1601,3 +1611,61 @@ def test_static_guard_standalone_modules_never_invoke_agent_worktrees_pr_command
     ):
         text = (src_dir / name).read_text(encoding="utf-8")
         assert not forbidden.search(text), f"{name} must not invoke agent-worktrees PR subcommands"
+
+
+def test_isolate_env_overrides_ambient_worktrees_root_and_preserves_gates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Ambient Worktrees/cell/durable-home env vars must not bypass fixture human-merge or protected-push gates."""
+    ambient_root = tmp_path / "ambient-sandbox"
+    ambient_wt = ambient_root / "agent-worktrees"
+    ambient_wt.mkdir(parents=True)
+    monkeypatch.setenv("AGENT_WORKTREES_HOME", str(ambient_wt))
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(ambient_root / "plugins" / "agent-pull-requests" / "install.json"))
+    monkeypatch.setenv("COPILOT_EXTENSIONS_DURABLE_HOME", str(ambient_root / "durable"))
+
+    driver = _FakeDriver("github")
+    _isolate_env(tmp_path, monkeypatch, {"github": driver})
+    home = tmp_path / "home"
+    (home / ".agent-worktrees").mkdir(parents=True, exist_ok=True)
+    (home / ".agent-worktrees" / "config.yaml").write_text(
+        yaml.safe_dump({
+            "default_branch": "main",
+            "protected_branches": ["main", "dev"],
+            "pr": {"enabled": True, "provider": "github"},
+        }),
+        encoding="utf-8",
+    )
+
+    assert cli.main(["merge", "--repo", "org/human-ambient", "--number", "1", "--now", "--json"]) == 2
+    assert "human" in json.loads(capsys.readouterr().out)["error"].lower()
+    assert not any(call[0] == "merge_pull" for call in driver.calls)
+
+    git_bin = shutil.which("git") or "git"
+    wt_dir = tmp_path / "ambient-prot-wt"
+    wt_dir.mkdir()
+    subprocess.run([git_bin, "init", "-b", "main"], cwd=wt_dir, check=True, capture_output=True)  # noqa: S603
+    subprocess.run([git_bin, "config", "user.name", "Test"], cwd=wt_dir, check=True, capture_output=True)  # noqa: S603
+    subprocess.run([git_bin, "config", "user.email", "t@example.test"], cwd=wt_dir, check=True, capture_output=True)  # noqa: S603
+    subprocess.run([git_bin, "remote", "add", "origin", "https://github.com/org/ambient-prot.git"], cwd=wt_dir, check=True, capture_output=True)  # noqa: S603
+    (wt_dir / "f.txt").write_text("x\n", encoding="utf-8")
+    subprocess.run([git_bin, "add", "f.txt"], cwd=wt_dir, check=True, capture_output=True)  # noqa: S603
+    subprocess.run([git_bin, "commit", "-m", "init"], cwd=wt_dir, check=True, capture_output=True)  # noqa: S603
+    monkeypatch.chdir(wt_dir)
+
+    real_run = subprocess.run
+
+    def _forbid_git_push(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(cmd, (list, tuple)) and "push" in [str(part) for part in cmd]:
+            pytest.fail(f"protected branch push must never spawn git push: {cmd!r}")
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", _forbid_git_push)
+    assert cli.main(["push", "--head", "dev", "--json"]) == 2
+    assert "protected" in json.loads(capsys.readouterr().out)["error"].lower()
+
+    import os
+
+    assert os.environ.get("AGENT_WORKTREES_HOME") == str(home / ".agent-worktrees")
+    assert "COPILOT_EXTENSIONS_CONTEXT" not in os.environ
+    assert "COPILOT_EXTENSIONS_DURABLE_HOME" not in os.environ
