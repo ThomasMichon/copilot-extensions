@@ -338,6 +338,8 @@ def _run(
     uv_contract: str | None = "1",
     fresh_uv_profile: bool = False,
     custom_uv_install: str | None = None,
+    default_uv_alias: str | None = None,
+    uv_path_separator: bool = False,
     bootstrap_args: tuple[str, ...] = ("--version",),
 ) -> subprocess.CompletedProcess[str]:
     repo = _source_repo(tmp_path, long_path=long_path, uv_contract=uv_contract)
@@ -421,10 +423,14 @@ def _run(
         for key in ("UV_INSTALL_DIR", "UV_UNMANAGED_INSTALL", "CARGO_DIST_FORCE_INSTALL_DIR",
                     "XDG_BIN_HOME", "XDG_DATA_HOME"):
             env.pop(key, None)
+        if default_uv_alias is not None:
+            env["UV_INSTALL_DIR"] = (
+                str(destination).upper() if default_uv_alias == "case" else str(destination) + "\\"
+            )
         if custom_uv_install is not None:
             profile.mkdir()
             (profile / ".local").write_text("default path must not be used", encoding="utf-8")
-            destination = tmp_path / "custom-uv" / "bin"
+            destination = tmp_path / ("custom;uv" if uv_path_separator else "custom-uv") / "bin"
             env[custom_uv_install] = str(
                 destination.with_name("data") if custom_uv_install == "XDG_DATA_HOME" else destination
             )
@@ -433,6 +439,8 @@ def _run(
         if fresh_uv_profile:
             profile.mkdir()
         requirement = (
+            f"if ([IO.Path]::GetFullPath($env:UV_INSTALL_DIR).TrimEnd([char[]]'\\/') -ine "
+            f"{_quote(destination)}) {{ throw 'vendor destination was not pinned to the prepared profile bin' }}\n"
             f"foreach ($path in @({_quote(destination.parent)}, {_quote(destination)})) {{\n"
             "  $dir = [IO.DirectoryInfo]::new($path)\n"
             "  $acl = if ($PSVersionTable.PSEdition -eq 'Core') "
@@ -655,6 +663,23 @@ def test_bootstrap_prepares_compatible_uv_at_custom_destination(
     assert result.returncode == 0, result.stdout + result.stderr
     assert (tmp_path / "uv-prepared").read_text(encoding="utf-8") == "prepared"
     assert (tmp_path / "profile" / ".local").read_text(encoding="utf-8") == "default path must not be used"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows default uv destination aliases")
+@pytest.mark.parametrize("spelling", ("case", "trailing-separator"))
+def test_bootstrap_prepares_compatible_uv_under_default_alias(tmp_path: Path, spelling: str) -> None:
+    result = _run(tmp_path, uv_exit=0, uv_version="0.7.0", fresh_uv_profile=True, default_uv_alias=spelling)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / "uv-prepared").read_text(encoding="utf-8") == "prepared"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows PATH separator")
+def test_bootstrap_prepares_compatible_uv_refuses_unrepresentable_path(tmp_path: Path) -> None:
+    result = _run(tmp_path, uv_exit=0, uv_version="0.7.0", custom_uv_install="UV_INSTALL_DIR",
+                  uv_path_separator=True)
+    assert result.returncode != 0
+    assert "cannot be represented safely on PATH" in result.stderr
+    assert not (tmp_path / "uv-prepared").exists()
 
 
 @pytest.mark.parametrize("host_name", ["pwsh", "powershell"])

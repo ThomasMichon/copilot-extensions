@@ -89,8 +89,9 @@ existing directory permissions and machine-scope destinations are not
 rewritten. Existing ownership proof and real access failures still apply.
 When Windows bootstrap needs to acquire `uv` at its default user-profile
 bin path, it prepares missing directories with that ownership policy
-before the vendor installer can create them. Custom install locations do
-not require or modify the default bin path.
+and pins that destination for the vendor installer. Custom install locations
+do not require or modify the default bin path. Bootstrap refuses destinations
+that cannot be represented on Windows PATH before running the installer.
 
 **Preparing the Manager footprint.**
 
