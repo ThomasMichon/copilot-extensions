@@ -708,7 +708,10 @@ def _cmd_cutover(
                 admitted_table = require_routed_owner(captured_routing_dir)
             except CoordinatorTokenContextError as token_error:
                 return refusal(str(token_error))
-        if not getattr(args, "recover", False) and (error := _config.reconcile_route_error(captured_routing_dir, recover_empty=ordinary)):
+        if not getattr(args, "recover", False) and (error := _config.reconcile_route_error(
+            captured_routing_dir, recover_empty=ordinary,
+            source_recovery_table=admitted_table if source_replacement else None,
+        )):
             return refusal(error)
         if source_replacement or reconcile_existing:
             from .source_start import run_coordinator

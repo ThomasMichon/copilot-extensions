@@ -127,7 +127,7 @@ def _restricted_health_matches(
 
 def selected_url(
     root: Path, run: Path, *, recover_empty: bool = False, client_observation: bool = False,
-    token: str | None = None,
+    token: str | None = None, source_recovery_table: dict[str, Any] | None = None,
 ) -> str | None:
     """None means no incumbent evidence. An unresolved incumbent blocks ordinary startup."""
     route = "selected application active.json"
@@ -162,9 +162,14 @@ def selected_url(
             route = f"http://{routing.format_authority(host, ep.port)}"
             listener = _listener_pid(host, ep.port)
             state = _route_owner_state(ep)
-            if listener is not None and listener != ep.pid:
+            stale_source_owner = (
+                not client_observation and source_recovery_table is not None
+                and source_recovery_table == table
+                and state in {"dead", "reused"}
+            )
+            if listener is not None and listener != ep.pid and not stale_source_owner:
                 raise OwnerUnresolved("selected listener belongs to another process or generation")
-            if listener == ep.pid:
+            if listener == ep.pid and not stale_source_owner:
                 restricted = (
                     client_observation and state == "unknown"
                     and restricted_listener_birth(ep.pid) == ep.process_start_time

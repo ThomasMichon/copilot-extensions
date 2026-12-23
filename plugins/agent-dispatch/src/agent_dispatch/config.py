@@ -494,13 +494,17 @@ def _windows_application_discovery() -> bool:
     )
 
 
-def reconcile_route_error(root: Path, *, recover_empty: bool = False) -> str | None:
+def reconcile_route_error(
+    root: Path, *, recover_empty: bool = False, source_recovery_table: dict[str, object] | None = None,
+) -> str | None:
     if _windows_application_discovery():
         import sys
         from .windows_application_endpoint import OwnerUnresolved, selected_url
 
         try:
-            route = selected_url(root, run_dir(), recover_empty=recover_empty)
+            route = selected_url(
+                root, run_dir(), recover_empty=recover_empty, source_recovery_table=source_recovery_table,
+            )
         except (OwnerUnresolved, CoordinatorStarting) as error:
             return str(error)
         print(f"agent-dispatch: coordinator reconciliation: {route or 'no live selected application route'}",
