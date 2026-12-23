@@ -94,16 +94,20 @@ def _receipt_predates_reused_pid(receipt: rendezvous.Endpoint, stale: routing.En
 
     if (
         receipt.transport != "tcp" or receipt.pid != stale.pid or stale.pid is None
-        or receipt.tcp_host_port != (stale.client_host, stale.port) or receipt.started_at is None
+        or receipt.started_at is None
     ):
         return False
     try:
+        host, port = receipt.tcp_host_port
+        if port != stale.port or host.strip("[]") not in {stale.bind.strip("[]"), stale.client_host.strip("[]")}:
+            return False
         birth = process_start_time(stale.pid)
         if birth is None or birth == stale.process_start_time or not birth.isdecimal():
             return False
         created = datetime(1601, 1, 1, tzinfo=timezone.utc) + timedelta(microseconds=int(birth) // 10)
         written = datetime.fromisoformat(receipt.started_at)
-        return written.tzinfo is not None and written < created
+        # Rendezvous timestamps have whole-second precision.
+        return written.tzinfo is not None and written + timedelta(seconds=1) <= created
     except (OSError, OverflowError, TypeError, ValueError):
         return False
 

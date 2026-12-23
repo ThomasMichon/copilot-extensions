@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -11,20 +12,23 @@ from agent_dispatch import config as dispatch_config, source_start
 from agent_dispatch.coordinator_cli import _cmd_cutover
 
 
-@pytest.mark.parametrize(("state", "listener", "receipt_at", "accepted"), [
-    ("dead", 43, None, True),
-    ("reused", 42, "2026-01-01T00:00:00+00:00", True),
-    ("reused", 42, "2040-01-01T00:00:00+00:00", False),
-    ("unknown", 43, None, False),
+@pytest.mark.parametrize(("state", "listener", "bind", "receipt_at", "accepted"), [
+    ("dead", 43, "127.0.0.1", None, True),
+    ("reused", 42, "127.0.0.1", "2025-12-31T23:59:59+00:00", True),
+    ("reused", 42, "0.0.0.0", "2025-12-31T23:59:59+00:00", True),
+    ("reused", 42, "::", "2025-12-31T23:59:59+00:00", True),
+    ("reused", 42, "127.0.0.1", "2026-01-01T00:00:00+00:00", False),
+    ("reused", 42, "127.0.0.1", "2040-01-01T00:00:00+00:00", False),
+    ("unknown", 43, "127.0.0.1", None, False),
 ])
 def test_source_replacement_only_admits_an_occupied_stale_route(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str, listener: int,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str, listener: int, bind: str,
     receipt_at: str | None, accepted: bool,
 ) -> None:
     from agent_dispatch import rendezvous, windows_application_endpoint as discovery, windows_coordinator_owner
     from zdd import diagnostics, routing
 
-    active = routing.Endpoint("127.0.0.1", 9847, 42, "fixture", 7, "100")
+    active = routing.Endpoint(bind, 9847, 42, "fixture", 7, "100")
     table = {"active": active.to_dict()}
     monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path))
     monkeypatch.setenv("AGENT_DISPATCH_ROUTING_DIR", str(tmp_path))
@@ -42,10 +46,15 @@ def test_source_replacement_only_admits_an_occupied_stale_route(
         path.parent.mkdir(parents=True)
         path.write_text("fixture", encoding="utf-8")
         monkeypatch.setattr(rendezvous, "read_endpoint", lambda _: rendezvous.Endpoint(
-            "tcp", "127.0.0.1:9847", pid=42, started_at=receipt_at,
+            "tcp", routing.format_authority(bind, 9847), pid=42, started_at=receipt_at,
         ))
         monkeypatch.setattr(rendezvous, "pid_alive", lambda _: True)
-        monkeypatch.setattr(diagnostics, "process_start_time", lambda _: "135379296000000000")
+        elapsed = (
+            datetime.fromisoformat("2026-01-01T00:00:00.750000+00:00")
+            - datetime.fromisoformat("1601-01-01T00:00:00+00:00")
+        )
+        ticks = ((elapsed.days * 86400 + elapsed.seconds) * 1_000_000 + elapsed.microseconds) * 10
+        monkeypatch.setattr(diagnostics, "process_start_time", lambda _: str(ticks))
     assert "another process or generation" in (dispatch_config.reconcile_route_error(tmp_path) or "")
     entered: list[object] = []
 
