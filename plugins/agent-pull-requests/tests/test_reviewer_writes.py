@@ -515,6 +515,8 @@ def test_cli_validation_errors_and_peer_mode_refusals(
         ["comment", "--worktrees-command", str(fake_aw), "--repo", "o/r", "--number", "1", "--body", "hi", "--path", "a.py", "--line", "1", "--json"],
         ["comment", "--worktrees-command", str(fake_aw), "--repo", "o/r", "--number", "1", "--body", "hi", "--thread", "7", "--json"],
         ["review", "--worktrees-command", str(fake_aw), "--repo", "o/r", "--number", "1", "--approve", "--comments-file", str(comments_file), "--json"],
+        ["review", "--worktrees-command", str(fake_aw), "--repo", "o/r", "--number", "1", "--approve-with-suggestions", "--dry-run", "--json"],
+        ["review", "--worktrees-command", str(fake_aw), "--repo", "o/r", "--number", "1", "--reject", "--json"],
         ["resolve-thread", "--worktrees-command", str(fake_aw), "--repo", "o/r", "--number", "1", "--thread", "7", "--status", "closed", "--json"],
     ):
         rc = cli.main(argv)
@@ -522,14 +524,20 @@ def test_cli_validation_errors_and_peer_mode_refusals(
         payload = json.loads(capsys.readouterr().out)
         assert "standalone overrides" in payload["error"]
 
-    # 2. Mutual exclusivity and incomplete inline anchor fail closed with exit 2.
+    # 2. Blank --thread, mutual exclusivity, and incomplete inline anchor fail closed with exit 2.
+    assert cli.main(["comment", "--repo", "o/r", "--number", "1", "--body", "x", "--thread", "", "--dry-run", "--json"]) == 2
+    assert "--thread must not be empty" in json.loads(capsys.readouterr().out)["error"]
+
+    assert cli.main(["comment", "--repo", "o/r", "--number", "1", "--body", "x", "--thread", "   ", "--dry-run", "--json"]) == 2
+    assert "--thread must not be empty" in json.loads(capsys.readouterr().out)["error"]
+
     assert cli.main(["comment", "--repo", "o/r", "--number", "1", "--body", "x", "--thread", "7", "--path", "a.py", "--line", "1", "--dry-run", "--json"]) == 2
     assert "cannot be combined" in json.loads(capsys.readouterr().out)["error"]
 
     assert cli.main(["comment", "--repo", "o/r", "--number", "1", "--body", "x", "--path", "a.py", "--dry-run", "--json"]) == 2
     assert "require both --path and --line" in json.loads(capsys.readouterr().out)["error"]
 
-    # 3. GitHub rejects ADO-only review vote cleanly with exit 2 on dry-run and live.
+    # 3. GitHub rejects ADO-only review vote AND CHANGES_REQUESTED without summary body on dry-run.
     rc = cli.main([
         "review", "--repo", "o/r", "--number", "1", "--protocol", "github",
         "--approve-with-suggestions", "--dry-run", "--json",
@@ -538,12 +546,103 @@ def test_cli_validation_errors_and_peer_mode_refusals(
     err = json.loads(capsys.readouterr().out)
     assert err["dry_run"] is True and "Azure DevOps native vote" in err["error"]
 
+    nonempty_comments = tmp_path / "one.json"
+    nonempty_comments.write_text(json.dumps([{"path": "a.py", "line": 1, "body": "inline only"}]), encoding="utf-8")
+    rc = cli.main([
+        "review", "--repo", "o/r", "--number", "1", "--protocol", "github",
+        "--request-changes", "--comments-file", str(nonempty_comments), "--dry-run", "--json",
+    ])
+    assert rc == 2
+    err = json.loads(capsys.readouterr().out)
+    assert err["dry_run"] is True and "requires a non-empty summary" in err["error"]
+
     # 4. Missing target fails closed on standalone comment --dry-run (outside any git checkout).
     monkeypatch.chdir(tmp_path)
     rc = cli.main(["comment", "--body", "hi", "--dry-run", "--json"])
     assert rc == 2
     err = json.loads(capsys.readouterr().out)
     assert err["ok"] is False and err["dry_run"] is True
+
+
+def test_github_and_gitea_review_dry_run_emit_provider_wire_events(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _isolate_cli(tmp_path, monkeypatch)
+    from agent_pull_requests import protocol_gitea, protocol_github
+
+    def gh_handler(_method: str, path: str, _raw: bytes, _headers: dict[str, str]) -> tuple[int, Any]:
+        if path.endswith("/graphql"):
+            return 200, {
+                "data": {
+                    "repository": {
+                        "pullRequest": {
+                            "id": "PR_1", "number": 9, "title": "Demo", "body": "", "url": "https://github.com/octo/demo/pull/9",
+                            "state": "OPEN", "isDraft": False, "isCrossRepository": False,
+                            "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "reviewDecision": "",
+                            "headRefName": "feat", "baseRefName": "main",
+                            "headRefOid": HEAD_SHA, "baseRefOid": "c" * 40,
+                            "updatedAt": "2026-12-22T00:00:00Z",
+                            "headRepository": {"nameWithOwner": "octo/demo"},
+                            "author": {"login": "alice"},
+                            "labels": {"nodes": []},
+                            "reviewRequests": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []},
+                            "latestReviews": {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": []},
+                        }
+                    }
+                }
+            }
+        return 404, {}
+
+    def gt_handler(_method: str, path: str, _raw: bytes, _headers: dict[str, str]) -> tuple[int, Any]:
+        if "/pulls/4/reviews" in path:
+            return 200, []
+        if "/pulls/4" in path:
+            return 200, {
+                "number": 4, "title": "Gitea PR", "body": "", "state": "open", "draft": False,
+                "mergeable": True, "html_url": "https://gitea.example.test/org/app/pulls/4",
+                "head": {"ref": "feat", "sha": HEAD_SHA},
+                "base": {"ref": "main", "sha": "c" * 40},
+                "updated_at": "2026-12-22T00:00:00Z",
+            }
+        return 404, {}
+
+    gh_srv = _LoopbackServer(gh_handler)
+    gt_srv = _LoopbackServer(gt_handler)
+    monkeypatch.setattr(protocol_github, "resolve_driver_token", lambda _cfg: ResolvedToken(value="gh-t", auth_kind="bearer"))
+    monkeypatch.setattr(protocol_gitea, "resolve_driver_token", lambda _cfg: ResolvedToken(value="gt-t", auth_kind="token"))
+    try:
+        for flag, expected_canonical, expected_wire in (
+            ("--approve", "APPROVED", "APPROVE"),
+            ("--request-changes", "CHANGES_REQUESTED", "REQUEST_CHANGES"),
+            ("--comment", "COMMENTED", "COMMENT"),
+        ):
+            rc = cli.main([
+                "review", "--repo", "octo/demo", "--number", "9", "--protocol", "github",
+                "--api-base", gh_srv.base_url, flag, "--body", "summary", "--dry-run", "--json",
+            ])
+            assert rc == 0
+            step = json.loads(capsys.readouterr().out)["steps"][0]
+            assert step["event"] == expected_canonical
+            assert step["planned_payload"]["event"] == expected_wire
+
+        for flag, expected_canonical, expected_wire in (
+            ("--approve", "APPROVED", "APPROVED"),
+            ("--request-changes", "CHANGES_REQUESTED", "REQUEST_CHANGES"),
+            ("--comment", "COMMENTED", "COMMENT"),
+        ):
+            rc = cli.main([
+                "review", "--repo", "org/app", "--number", "4", "--protocol", "gitea",
+                "--api-base", gt_srv.base_url, flag, "--body", "summary", "--dry-run", "--json",
+            ])
+            assert rc == 0
+            step = json.loads(capsys.readouterr().out)["steps"][0]
+            assert step["event"] == expected_canonical
+            assert step["planned_payload"]["event"] == expected_wire
+    finally:
+        gh_srv.close()
+        gt_srv.close()
 
 
 def test_ado_shadow_only_blocks_thread_reply_and_hyphenated_votes_before_auth(

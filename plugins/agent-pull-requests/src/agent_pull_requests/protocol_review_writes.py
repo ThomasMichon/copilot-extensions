@@ -181,13 +181,15 @@ def validate_comment_target(
 ) -> tuple[str, dict[str, Any] | None, str | None]:
     """Classify a ``comment`` invocation as ``top_level``, ``reply``, or ``inline``."""
     has_inline = any(val is not None for val in (path, line, end_line, side))
-    has_thread = thread_id is not None and str(thread_id).strip() != ""
-    if has_thread and has_inline:
-        raise ValueError(
-            "--thread cannot be combined with --path, --line, --end-line, or --side"
-        )
-    if has_thread:
-        return "reply", None, str(thread_id).strip()
+    if thread_id is not None:
+        tid = str(thread_id).strip()
+        if not tid:
+            raise ValueError("--thread must not be empty")
+        if has_inline:
+            raise ValueError(
+                "--thread cannot be combined with --path, --line, --end-line, or --side"
+            )
+        return "reply", None, tid
     if has_inline:
         if path is None or line is None:
             raise ValueError(

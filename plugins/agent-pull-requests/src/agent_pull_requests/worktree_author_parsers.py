@@ -33,6 +33,21 @@ def reject_peer_binding_overrides(args: argparse.Namespace) -> int | None:
         ):
             if getattr(args, attr, None) is not None:
                 bad.append(flag)
+    if cmd == "review":
+        raw_event = getattr(args, "event", None)
+        if isinstance(raw_event, str):
+            norm_event = raw_event.strip().lower().replace("-", "_")
+            if norm_event in {
+                "approve_with_suggestions",
+                "approved_with_suggestions",
+                "wait_for_author",
+                "waiting_for_author",
+                "reject",
+                "rejected",
+                "reset_vote",
+                "no_vote",
+            }:
+                bad.append(f"--event {raw_event}")
     if cmd == "resolve-thread" and getattr(args, "status", None) is not None:
         bad.append("--status")
     if not bad:

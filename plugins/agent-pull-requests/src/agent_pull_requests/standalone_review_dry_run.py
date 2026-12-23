@@ -31,6 +31,19 @@ from .repo_config import ResolvedRepoConfig
 from .standalone_dry_run import _resolve_driver_token_once, emit_dry_run_error
 
 
+_GITHUB_WIRE_REVIEW_EVENT = {
+    "APPROVED": "APPROVE",
+    "CHANGES_REQUESTED": "REQUEST_CHANGES",
+    "COMMENTED": "COMMENT",
+}
+
+_GITEA_WIRE_REVIEW_EVENT = {
+    "APPROVED": "APPROVED",
+    "CHANGES_REQUESTED": "REQUEST_CHANGES",
+    "COMMENTED": "COMMENT",
+}
+
+
 def _extract_head_sha(pr_status: dict[str, Any]) -> str:
     for key in ("headRefOid", "head_sha", "source_sha"):
         val = pr_status.get(key)
@@ -260,6 +273,11 @@ def execute_review_dry_run(
         reject_disallowed_mention(str(item.get("body") or ""), what="review comment")
     if canonical_event == "COMMENTED" and not body.strip() and not comments:
         raise ValueError("COMMENTED review requires a non-empty --body/--body-file or --comments-file")
+    if config.protocol == "github" and canonical_event == "CHANGES_REQUESTED" and not body.strip():
+        raise ValueError(
+            "GitHub CHANGES_REQUESTED review requires a non-empty summary --body or --body-file "
+            "(inline comments alone do not satisfy GitHub's REQUEST_CHANGES contract)"
+        )
 
     if config.protocol == "azure-devops":
         inline_planned = [
@@ -280,7 +298,7 @@ def execute_review_dry_run(
         gh_comments = [build_github_review_comment(c, str(c["body"])) for c in comments]
         planned_payload = {
             "endpoint": f"POST /repos/{repo}/pulls/{number}/reviews",
-            "event": canonical_event,
+            "event": _GITHUB_WIRE_REVIEW_EVENT[canonical_event],
             "body": body,
             "comments": gh_comments,
         }
@@ -288,7 +306,7 @@ def execute_review_dry_run(
         gitea_comments = [build_gitea_review_comment(c, str(c["body"])) for c in comments]
         planned_payload = {
             "endpoint": f"POST /repos/{repo}/pulls/{number}/reviews",
-            "event": canonical_event,
+            "event": _GITEA_WIRE_REVIEW_EVENT[canonical_event],
             "body": body,
             "comments": gitea_comments,
         }
