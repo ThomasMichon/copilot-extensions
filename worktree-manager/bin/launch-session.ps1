@@ -582,6 +582,27 @@ function Invoke-RecoveryLaunch {
 # point (a junction is blocked under RedirectionGuard / WinError 448, dotfiles
 # #637, and prone to drift; a marker file never is). Fallback: the newest
 # installed slot only -- the `.venv` link is retired (#1106).
+function Read-FootprintSelectorStrict {
+    param([string]$Path)
+    if (-not [IO.File]::Exists($Path)) { return 'legacy' }
+    try { $raw = [IO.File]::ReadAllText($Path) } catch { return '' }
+    foreach ($word in @('new', 'legacy')) {
+        if ($raw -ceq $word -or $raw -ceq "$word`n" -or $raw -ceq "$word`r`n") { return $word }
+    }
+    return ''
+}
+
+$_awIsNonWin = ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows)
+$script:AgentHome = if ($env:AGENT_HOME -and (
+    ($_awIsNonWin -and $env:AGENT_HOME.StartsWith('/')) -or
+    (-not $_awIsNonWin -and $env:AGENT_HOME -match '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))')
+)) {
+    $env:AGENT_HOME
+} elseif ($env:USERPROFILE) {
+    $env:USERPROFILE
+} else {
+    $env:HOME
+}
 if ($env:COPILOT_EXTENSIONS_CONTEXT) {
     $RuntimeDir = $env:AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT
     try {
@@ -605,52 +626,199 @@ if ($env:COPILOT_EXTENSIONS_CONTEXT) {
     # already honors (see below); defaulting here too keeps this pre-check
     # (which locates resolve-runtime.ps1 itself) consistent with it, rather
     # than hardcoding the legacy path regardless of an active override.
-    $agentHome = if ($env:AGENT_HOME -and $env:AGENT_HOME -match '^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))') { $env:AGENT_HOME } else { $env:USERPROFILE }
     $RuntimeDir = if ($env:AGENT_RT_ROOT) {
         $env:AGENT_RT_ROOT
     } else {
-        $_fpSel = Join-Path (Join-Path $agentHome '.copilot-extensions') 'install-footprint'
-        if ((Test-Path -LiteralPath $_fpSel -PathType Leaf) -and ([IO.File]::ReadAllText($_fpSel).Trim().ToLowerInvariant() -eq 'new')) {
-            Join-Path $agentHome '.copilot-extensions\apps\agent-worktrees'
+        $_fpSel = Join-Path (Join-Path $script:AgentHome '.copilot-extensions') 'install-footprint'
+        if ((Read-FootprintSelectorStrict $_fpSel) -ceq 'new') {
+            Join-Path $script:AgentHome '.copilot-extensions\apps\agent-worktrees'
         } else {
-            Join-Path $agentHome '.agent-worktrees' # footprint-path: allow legacy-fallback
+            Join-Path $script:AgentHome '.agent-worktrees' # footprint-path: allow legacy-fallback
         }
     }
 }
-$AwPy = $null
-$runtimeResolver = Join-Path $RuntimeDir 'bin\resolve-runtime.ps1'
-if (Test-Path -LiteralPath $runtimeResolver -PathType Leaf) {
-    . $runtimeResolver
+function Read-RuntimeSelector {
+    param([string]$SelectorPath)
+    if (-not [IO.File]::Exists($SelectorPath)) { return '' }
+    $stream = $null
+    $reader = $null
+    try {
+        $share = [IO.FileShare]([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+        $stream = [IO.File]::Open($SelectorPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+        $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8, $true)
+        return $reader.ReadToEnd().Trim()
+    } catch {
+        return ''
+    } finally {
+        if ($reader) { $reader.Dispose() } elseif ($stream) { $stream.Dispose() }
+    }
+}
+
+function Test-SameRuntimePath {
+    param([string]$Left, [string]$Right)
+    try {
+        $a = [IO.Path]::GetFullPath($Left).TrimEnd('\', '/')
+        $b = [IO.Path]::GetFullPath($Right).TrimEnd('\', '/')
+    } catch { return $false }
+    $mode = [StringComparison]::OrdinalIgnoreCase
+    if ($PSVersionTable.PSVersion.Major -ge 6 -and -not $IsWindows) { $mode = [StringComparison]::Ordinal }
+    return [string]::Equals($a, $b, $mode)
+}
+
+function Get-ActiveMigrationFenceId {
+    param([string]$Path)
+    $parts = $null
+    for ($i = 0; $i -lt 50 -and $null -eq $parts; $i++) {
+        try {
+            $parts = [IO.File]::ReadAllText($Path).Split([char[]]" `t`r`n", [StringSplitOptions]::RemoveEmptyEntries)
+        } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+            return ''
+        } catch {
+            Start-Sleep -Milliseconds 10
+        }
+    }
+    if ($null -eq $parts) { return '?' }
+    if ($parts.Count -ne 3 -or $parts[0] -cnotmatch '^\d+$' -or $parts[1] -cnotmatch '^\d+$') { return '' }
+    if ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge [long]$parts[1]) { return '' }
+    if ($env:COPILOT_FOOTPRINT_FENCE_OWNER -ceq $parts[2]) { return '' }
+    if (-not (Get-Process -Id ([int]$parts[0]) -ErrorAction SilentlyContinue)) { return '' }
+    return $parts[2]
+}
+
+function Resolve-FallbackRuntimeRoot {
+    param([string]$RootDir)
+    $profileHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $env:HOME }
+    if ($env:AGENT_RT_FOLLOW -eq '0' -or -not $profileHome) { return $RootDir }
+    $suite = Join-Path $profileHome '.copilot-extensions'
+    $followDir = Join-Path $suite 'footprint-migration'
+    $legacyRoot = Join-Path $profileHome '.agent-worktrees' # footprint-path: allow legacy-fallback
+    $appRoot = [IO.Path]::Combine($suite, 'apps', 'agent-worktrees')
+    $isLegacy = Test-SameRuntimePath $RootDir $legacyRoot
+    $isApp = (-not $isLegacy) -and (Test-SameRuntimePath $RootDir $appRoot)
+    if (-not ($isLegacy -or $isApp) -or -not [IO.Directory]::Exists($followDir)) {
+        return $RootDir
+    }
+    $fencePath = Join-Path $followDir 'fence'
+    $fenceId = Get-ActiveMigrationFenceId $fencePath
+    if ($fenceId) {
+        $started = '-'
+        try {
+            if ($PSVersionTable.PSVersion.Major -lt 6 -or $IsWindows) {
+                $started = [string][Diagnostics.Process]::GetCurrentProcess().StartTime.ToFileTimeUtc()
+            }
+        } catch {}
+        $waiter = Join-Path $followDir "fence-waiters\$PID"
+        try {
+            [IO.Directory]::CreateDirectory((Split-Path -Parent $waiter)) | Out-Null
+            [IO.File]::WriteAllText($waiter, "$fenceId $started`n")
+        } catch {}
+        $fenceWait = 60
+        if ($env:AGENT_RT_FENCE_WAIT -cmatch '^\d{1,2}$' -and [int]$env:AGENT_RT_FENCE_WAIT -lt 60) {
+            $fenceWait = [int]$env:AGENT_RT_FENCE_WAIT
+        }
+        $deadline = [DateTime]::UtcNow.AddSeconds($fenceWait)
+        try {
+            while ($fenceId -and [DateTime]::UtcNow -lt $deadline) {
+                Start-Sleep -Milliseconds 250
+                $fenceId = Get-ActiveMigrationFenceId $fencePath
+            }
+        } finally {
+            try { [IO.File]::Delete($waiter) } catch {}
+        }
+        if ($fenceId) {
+            [Console]::Error.WriteLine("footprint migration $fenceId is copying state; retry shortly")
+            return $null
+        }
+    }
+    $selected = Read-FootprintSelectorStrict (Join-Path $suite 'install-footprint')
+    $recoveryPath = Join-Path $followDir 'recovery'
+    if (-not $selected -and [IO.File]::Exists($recoveryPath)) {
+        $recoveryId = '?'
+        try { $recoveryId = ([IO.File]::ReadAllText($recoveryPath)).Trim() } catch {}
+        if (-not $recoveryId) { $recoveryId = '?' }
+        [Console]::Error.WriteLine("footprint migration $recoveryId left the install-footprint selector unreadable; repair it before retrying")
+        return $null
+    }
+    if ($selected) {
+        try {
+            $record = [IO.File]::ReadAllText((Join-Path $followDir 'selected.json')) | ConvertFrom-Json -ErrorAction Stop
+            if ($record -is [pscustomobject] -and [string]$record.schema -ceq 'copilot-extensions.footprint-follow') {
+                if ($selected -ceq 'new' -and $isLegacy) { return $appRoot }
+                if ($selected -ceq 'legacy' -and $isApp) { return $legacyRoot }
+            }
+        } catch {}
+    }
+    return $RootDir
+}
+
+function Test-RuntimeSlotComplete {
+    param([string]$SlotDir, [string]$Version)
+    if (-not $Version -or $Version -cnotmatch '^[0-9][0-9A-Za-z._+-]*$') { return $false }
+    $slotItem = Get-Item -LiteralPath $SlotDir -Force -ErrorAction SilentlyContinue
+    if (-not $slotItem -or -not $slotItem.PSIsContainer -or ($slotItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        return $false
+    }
+    $nested = Get-Item -LiteralPath (Join-Path $SlotDir '.venv') -Force -ErrorAction SilentlyContinue
+    if ($nested -and ($nested.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        return $false
+    }
+    try {
+        $raw = [IO.File]::ReadAllText((Join-Path $SlotDir '.install-complete.json'))
+        if ($raw -cnotmatch '^\{"version": "[^"\\]+", "completed_at": "[^"\\]+", "pid": (0|[1-9][0-9]*)(, "payload_hash": "[^"\\]+")?\}$') {
+            return $false
+        }
+        $marker = $raw | ConvertFrom-Json -ErrorAction Stop
+        return ($marker -is [pscustomobject]) -and ([string]$marker.version -ceq $Version)
+    } catch {
+        return $false
+    }
 }
 
 function Resolve-SlotPython {
-    # Application-layout runtimes ship no co-deployed bin\resolve-runtime.ps1, so
-    # read the junction-free `current-version` marker (then `last-known-good`)
-    # directly -- the same order the resolver uses.
-    foreach ($marker in @('current-version', 'last-known-good')) {
-        $markerPath = Join-Path $RuntimeDir $marker
-        if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) { continue }
-        try { $version = ([IO.File]::ReadAllText($markerPath)).Trim() } catch { continue }
-        if ($version -notmatch '^[0-9][0-9A-Za-z._+-]*$') { continue }
-        $slot = Join-Path (Join-Path $RuntimeDir 'versions') $version
-        foreach ($relative in @('.venv\Scripts\python.exe', 'Scripts\python.exe')) {
-            $candidate = Join-Path $slot $relative
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+    param([string]$RootDir = $RuntimeDir)
+    $effectiveRoot = Resolve-FallbackRuntimeRoot $RootDir
+    if (-not $effectiveRoot) { return $null }
+    foreach ($selectorName in @('current-version', 'last-known-good')) {
+        $ver = Read-RuntimeSelector (Join-Path $effectiveRoot $selectorName)
+        if (-not $ver) { continue }
+        $slot = Join-Path (Join-Path $effectiveRoot 'versions') $ver
+        if (-not (Test-RuntimeSlotComplete $slot $ver)) { continue }
+        foreach ($envDir in @((Join-Path $slot '.venv'), $slot)) {
+            foreach ($sub in @('Scripts\python.exe', 'bin\python')) {
+                $candidate = Join-Path $envDir $sub
+                if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+            }
         }
     }
     return $null
 }
 
+$runtimeResolver = Join-Path $RuntimeDir 'bin\resolve-runtime.ps1'
+
 function Resolve-RuntimePython {
     $AwPy = $null
+    $AgentRtPy = $null
     $AwFenced = $null
     if (Test-Path -LiteralPath $runtimeResolver -PathType Leaf) {
-        . $runtimeResolver
+        $priorRtRoot = $env:AGENT_RT_ROOT
+        $env:AGENT_RT_ROOT = $RuntimeDir
+        try {
+            . $runtimeResolver
+        } finally {
+            if ($null -eq $priorRtRoot) {
+                Remove-Item Env:AGENT_RT_ROOT -ErrorAction SilentlyContinue
+            } else {
+                $env:AGENT_RT_ROOT = $priorRtRoot
+            }
+        }
+        if ($AwPy) { return $AwPy }
+        if ($AgentRtPy) { return $AgentRtPy }
+        return $null
     }
-    # A footprint-migration fence leaves $AwPy empty on purpose; never bypass it.
-    if (-not $AwPy -and -not $AwFenced) { $AwPy = Resolve-SlotPython }
-    return $AwPy
+    return (Resolve-SlotPython $RuntimeDir)
 }
+
+$AwPy = Resolve-RuntimePython
 
 function Invoke-RuntimePreflight {
     # Runs a best-effort `agent_worktrees` preflight subcommand (knowledge
@@ -716,7 +884,7 @@ function Invoke-RuntimePreflight {
     return $false
 }
 
-$VenvPython = if ($AwPy) { $AwPy } else { Resolve-RuntimePython }
+$VenvPython = $AwPy
 
 if ($VenvPython -and (Test-Path -LiteralPath $VenvPython)) {
     Write-SetupLog "Venv resolved: $RuntimeDir"
