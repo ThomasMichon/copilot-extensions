@@ -238,6 +238,47 @@ def test_unattributed_listener_never_opens_reverse_and_is_retired(
     asyncio.run(exercise())
 
 
+def test_steady_state_loop_checks_attribution_without_repeating_banner_probes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    selected = fixture(tmp_path, monkeypatch)
+    attributed_calls = 0
+    drop_listener = False
+
+    def attributed() -> bool:
+        nonlocal attributed_calls
+        attributed_calls += 1
+        return not drop_listener
+
+    selected.listener.attributed = Mock(side_effect=attributed)
+
+    async def exercise() -> None:
+        nonlocal drop_listener
+        stop = asyncio.Event()
+        running = asyncio.create_task(selected.owner.run(stop))
+        try:
+            await reached(lambda: selected.owner.started.is_set() and attributed_calls >= 3)
+            # Startup proved the banner once; steady-state loop must not re-probe banners,
+            # so a transient banner drop (e.g. PerSourcePenalties) does not kill the receiver.
+            assert selected.listener.ready.call_count == 1
+            selected.listener.ready.return_value = False
+            before = attributed_calls
+            await reached(lambda: attributed_calls >= before + 2)
+            assert not running.done()
+            assert selected.listener.ready.call_count == 1
+            # Actual socket/process attribution loss still retires the receiver.
+            drop_listener = True
+            with pytest.raises(RuntimeError, match="lost its attributed listener"):
+                await asyncio.wait_for(running, 3)
+        finally:
+            stop.set()
+            if not running.done():
+                await running
+        selected.listener.close.assert_called_once()
+
+    asyncio.run(exercise())
+
+
 def test_stop_during_native_spawn_joins_custody_before_retirement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
