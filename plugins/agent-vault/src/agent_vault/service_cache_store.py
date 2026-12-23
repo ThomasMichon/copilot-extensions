@@ -13,6 +13,7 @@ from typing import Any
 from . import config, service_cache_epochs
 from .cache import PersistentCache, cache_enabled, cache_enabled_state
 from .cache_dpapi import CacheProtectionError
+from .cache_write import CacheWriteReport, CacheWriteStage
 from .credential_fields import canonical_field
 from .identity_context import identity_cache_digest
 
@@ -186,7 +187,10 @@ class ServiceCacheStore:
         self, entry: str, field: str, value: str, generation: int, *, operation: int | None = None,
         canonical: bool = False,
         expected_revocation: tuple[str, ...] | None = None,
+        report: CacheWriteReport | None = None,
     ) -> int | None:
+        if report is not None:
+            report.stage = CacheWriteStage.PREPARATION
         if not cache_enabled():
             return None
         try:
@@ -249,7 +253,12 @@ class ServiceCacheStore:
                     "epochs": epochs,
                 }
                 store["service_generation"] = generation
-                return generation if self.persistent._write_store_unlocked(store) else None
+                saved = (
+                    self.persistent._write_store_unlocked(store)
+                    if report is None
+                    else self.persistent._write_store_unlocked(store, report=report)
+                )
+                return generation if saved else None
         except RevocationChanged:
             raise
         except (OSError, RuntimeError, ValueError, ImportError):

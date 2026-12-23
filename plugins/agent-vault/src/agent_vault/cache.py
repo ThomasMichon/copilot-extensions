@@ -30,6 +30,7 @@ _TRUTHY = {"1", "true", "yes", "on"}
 Store = dict[str, Any]
 if TYPE_CHECKING:
     from .cache_dpapi import DpapiCacheCipher
+    from .cache_write import CacheWriteReport
     from .protected_crypto import Fernet
 
 
@@ -378,56 +379,12 @@ class PersistentCache:
         finally:
             self._replacement_mutex.release()
 
-    def _write_store_unlocked(self, store: Store) -> bool:
-        from .cache_machine import MachineReadStore, write_copy
+    def _write_store_unlocked(
+        self, store: Store, *, report: CacheWriteReport | None = None,
+    ) -> bool:
+        from .cache_write import write_unlocked
 
-        if isinstance(store, MachineReadStore):
-            return False
-        f = self._get_fernet()
-        if f is None:
-            return False
-        self._base_dir.mkdir(parents=True, exist_ok=True)
-
-        import tempfile
-
-        try:
-            plaintext = json.dumps(store, separators=(",", ":")).encode()
-            ciphertext = f.encrypt(plaintext)
-            from . import kek
-            from .cache_dpapi import DpapiCacheCipher
-
-            if not isinstance(f, DpapiCacheCipher) and _path_exists(self._key_file):
-                blob = self._read_input(self._key_file)
-                if not kek.is_wrapped(blob):
-                    with contextlib.suppress(OSError, RuntimeError, ValueError):
-                        self._write_key(blob.strip())
-
-            fd, tmp_path = tempfile.mkstemp(
-                dir=str(self._base_dir), prefix=".cache-", suffix=".tmp"
-            )
-            try:
-                os.write(fd, ciphertext)
-                os.fsync(fd)
-                os.close(fd)
-                if not IS_WINDOWS:
-                    os.chmod(tmp_path, 0o600)
-                write_copy(self, store, ciphertext)
-                os.replace(tmp_path, str(self._cache_file))
-                if not IS_WINDOWS:
-                    directory_fd = os.open(self._base_dir, os.O_RDONLY)
-                    try:
-                        os.fsync(directory_fd)
-                    finally:
-                        os.close(directory_fd)
-            except Exception:
-                with contextlib.suppress(OSError):
-                    os.close(fd)
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp_path)
-                raise
-            return True
-        except Exception:
-            return False
+        return write_unlocked(self, store, report)
 
     def _write_store(self, store: Store) -> bool:
         try:

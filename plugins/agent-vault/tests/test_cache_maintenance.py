@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NoReturn
 
 import pytest
 
-from agent_vault import cache, cache_maintenance, config, service, service_cache
+from agent_vault import cache, cache_machine, cache_maintenance, config, service, service_cache
 from agent_vault.service_cache_store import ServiceCacheStore
 from agent_vault.service_connections import VaultConnections
 
@@ -159,7 +161,7 @@ def test_population_cannot_unlock_or_report_an_unverified_write(
     cached_service: ServiceFixture, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     vault, persistent, kpdb, clock = cached_service
-    monkeypatch.setattr(persistent, "_write_store_unlocked", lambda _store: False)
+    monkeypatch.setattr(persistent, "_write_store_unlocked", lambda _store, **_kw: False)
     assert maintain(vault, operation="populate")["code"] == "cache_write_failed"
     clock[0] += 10
     monkeypatch.setattr(
@@ -169,6 +171,90 @@ def test_population_cannot_unlock_or_report_an_unverified_write(
     assert result["code"] == "needs_unlock" and result["needs_unlock"]
     assert not vault.cli.has_password(kpdb)
     assert vault._request_ctx.require_existing_unlock is False
+
+
+@pytest.mark.parametrize(
+    ("failure", "stage"),
+    [
+        ("protection", "protection"),
+        ("temporary-file", "temporary-file"),
+        ("short-write", "temporary-file"),
+        ("replica", "replica"),
+        ("primary-replace", "primary-replace"),
+    ],
+)
+def test_population_reports_writer_stage_and_retains_the_primary(
+    cached_service: ServiceFixture, monkeypatch: pytest.MonkeyPatch, failure: str, stage: str,
+) -> None:
+    vault, persistent, _kpdb, _clock = cached_service
+    assert maintain(vault, operation="populate")["present"]
+    before = persistent._cache_file.read_bytes()
+
+    def denied(*_args: object, **_kwargs: object) -> NoReturn:
+        raise PermissionError("fixture-private-writer-detail")
+
+    with monkeypatch.context() as patch:
+        if failure == "protection":
+            patch.setattr(persistent._fernet, "encrypt", denied)
+        elif failure == "temporary-file":
+            patch.setattr(tempfile, "mkstemp", denied)
+        elif failure == "short-write":
+            patch.setattr(os, "write", lambda _fd, data: len(data) - 1)
+        elif failure == "replica":
+            patch.setattr(cache_machine, "enabled", lambda _cache: True)
+            patch.setattr(cache_machine, "_security", denied)
+        else:
+            original = os.replace
+
+            def refuse_primary(source: str, target: str) -> None:
+                if Path(target) == persistent._cache_file:
+                    denied()
+                original(source, target)
+
+            patch.setattr(os, "replace", refuse_primary)
+        result = maintain(vault, operation="populate", entry="new-entry")
+        assert result == {
+            "ok": False, "code": "cache_write_failed",
+            "error": "selected service could not verify its protected cache write",
+            "write_stage": stage,
+        }
+        assert persistent._cache_file.read_bytes() == before
+        assert not list(persistent._base_dir.glob(".cache-*.tmp"))
+        assert maintain(vault)["present"]
+        missing = maintain(vault, entry="new-entry")
+        assert missing["ok"] and not missing["present"] and "write_stage" not in missing
+    assert maintain(vault, operation="populate", entry="new-entry")["present"]
+
+
+@pytest.mark.parametrize(
+    ("unreadable", "code"), [(False, "cache_write_failed"), (True, "cache_unavailable")],
+)
+def test_successful_write_still_requires_exact_protected_readback(
+    cached_service: ServiceFixture, monkeypatch: pytest.MonkeyPatch, unreadable: bool, code: str,
+) -> None:
+    vault, persistent, kpdb, _clock = cached_service
+    record = ServiceCacheStore.record
+
+    def wrong_generation(
+        store: ServiceCacheStore, entry: str, field: str, *,
+        max_age_seconds: int | None = None, canonical: bool = False,
+    ) -> dict[str, Any] | None:
+        result = record(
+            store, entry, field, max_age_seconds=max_age_seconds, canonical=canonical,
+        )
+        if canonical or result is None:
+            return result
+        if unreadable:
+            raise OSError("fixture-private-readback-detail")
+        return {**result, "generation": result["generation"] + 1}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ServiceCacheStore, "record", wrong_generation)
+        result = maintain(vault, operation="populate")
+        assert not result["ok"] and result["code"] == code and result["write_stage"] == "readback"
+        assert "fixture-private-" not in json.dumps(result)
+    assert record(ServiceCacheStore(persistent, kpdb, "Allowed"), "entry") is not None
+    assert maintain(vault)["present"]
 
 
 def test_unsettled_service_revocation_blocks_maintenance_of_a_retained_record(
