@@ -304,10 +304,11 @@ def load_sharded_evidence_manifest(
             if not isinstance(rec, dict):
                 raise UsageEvidenceError("accounting observation is not an object")
             key = rec.get("key")
-            if isinstance(key, str):
-                if key in seen_keys:
-                    raise UsageEvidenceError("duplicate accounting record across shards")
-                seen_keys.add(key)
+            if not isinstance(key, str) or not _SHA256_RE.fullmatch(key):
+                raise UsageEvidenceError("accounting observation key is invalid")
+            if key in seen_keys:
+                raise UsageEvidenceError("duplicate accounting record across shards")
+            seen_keys.add(key)
             records.append(rec)
         shard_names.append(name)
     if len(records) != record_count:
@@ -315,18 +316,18 @@ def load_sharded_evidence_manifest(
     return records, coverage, shard_names
 
 
-def load_session_evidence_from_reader(
+def _load_session_evidence_with_version(
     expected_session_id: str | None,
     read_member: Callable[[str, int], bytes | None],
     *,
     accepted_session_ids: frozenset[str] | None = None,
     case_insensitive_session_id: bool = False,
     require_coverage: bool = True,
-) -> tuple[list[dict[str, Any]], dict[str, str], bytes | None]:
-    """Read and validate v1 or v2 sharded usage evidence via *read_member*."""
+) -> tuple[list[dict[str, Any]], dict[str, str], bytes | None, int | None]:
+    """Read and validate v1 or v2 sharded usage evidence and return its schema version."""
     prior = read_member(ARTIFACT, MAX_BYTES)
     if prior is None:
-        return [], {}, None
+        return [], {}, None, None
     if len(prior) > MAX_BYTES:
         raise UsageEvidenceError("accounting artifact byte limit exceeded")
     try:
@@ -353,7 +354,7 @@ def load_session_evidence_from_reader(
             if require_coverage or "coverage" in saved
             else {}
         )
-        return saved["records"], coverage, prior
+        return saved["records"], coverage, prior, 1
     if type(version) is int and version == 2:
         records, coverage, _ = load_sharded_evidence_manifest(
             saved,
@@ -362,8 +363,27 @@ def load_session_evidence_from_reader(
             accepted_session_ids=accepted_session_ids,
             case_insensitive_session_id=case_insensitive_session_id,
         )
-        return records, coverage, prior
+        return records, coverage, prior, 2
     raise UsageEvidenceError("accounting artifact schema is invalid")
+
+
+def load_session_evidence_from_reader(
+    expected_session_id: str | None,
+    read_member: Callable[[str, int], bytes | None],
+    *,
+    accepted_session_ids: frozenset[str] | None = None,
+    case_insensitive_session_id: bool = False,
+    require_coverage: bool = True,
+) -> tuple[list[dict[str, Any]], dict[str, str], bytes | None]:
+    """Read and validate v1 or v2 sharded usage evidence via *read_member*."""
+    records, coverage, prior, _ = _load_session_evidence_with_version(
+        expected_session_id,
+        read_member,
+        accepted_session_ids=accepted_session_ids,
+        case_insensitive_session_id=case_insensitive_session_id,
+        require_coverage=require_coverage,
+    )
+    return records, coverage, prior
 
 
 def _encode_bounded_json(payload: dict[str, Any], *, max_bytes: int = MAX_BYTES) -> bytes | None:
@@ -522,7 +542,7 @@ def merge_session_evidence_pages(
         with sync_lock(evidence_lock_path(session), timeout=0, wait=False) as acquired:
             if not acquired:
                 raise UsageEvidenceError("accounting evidence writer is busy")
-            old, _old_coverage, prior = load_session_evidence_from_reader(
+            old, _old_coverage, prior, prior_version = _load_session_evidence_with_version(
                 session_id,
                 lambda name, limit: _read_protected_member(directory, name, limit),
             )
@@ -575,8 +595,10 @@ def merge_session_evidence_pages(
                 )
 
             referenced_shards = {name for name, _ in shards_to_write}
+            needs_shard_cleanup = bool(referenced_shards) or prior_version == 2
             if manifest_bytes == prior:
-                _cleanup_unreferenced_shards(directory, referenced_shards)
+                if needs_shard_cleanup:
+                    _cleanup_unreferenced_shards(directory, referenced_shards)
                 return False
             newly_published: list[str] = []
             temporary_manifest = f"usage-evidence.json.{short_unique_id()}.tmp"
@@ -617,7 +639,8 @@ def merge_session_evidence_pages(
                                 directory.unlink(shard_name)
                             except OSError:
                                 pass
-            _cleanup_unreferenced_shards(directory, referenced_shards)
+            if needs_shard_cleanup:
+                _cleanup_unreferenced_shards(directory, referenced_shards)
             return True
 
 

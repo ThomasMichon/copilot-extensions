@@ -85,12 +85,8 @@ from agent_logger.corpus_audit_fs import (
 from agent_logger.corpus_audit_fs import (
     is_inuse_lock as _is_inuse_lock,
 )
-from agent_logger.corpus_audit_fs import (
-    parse_sidecar_filename as _parse_sidecar_filename,
-)
-from agent_logger.corpus_audit_fs import (
-    raw_file_hashes as _raw_file_hashes,
-)
+from agent_logger.corpus_audit_fs import parse_sidecar_filename as _parse_sidecar_filename
+from agent_logger.corpus_audit_fs import raw_file_hashes as _raw_file_hashes
 from agent_logger.corpus_audit_fs import (
     read_present_sidecars_bounded as _read_present_sidecars_bounded,
 )
@@ -618,14 +614,9 @@ def _retire_identical_live_overlap_apply(
         return "skipped_conflict", {"reason": "archive_set_disagrees_or_unreadable"}
 
     # Verify every reader-preferred sidecar (including usage-evidence.json and
-    # canonical evidence shards) matches the verified archive, keeping the exact
-    # SHA-256 from that read.
-    arc_shard_members = tuple(
-        m for m in arc_digests if usage_evidence_shard_number(m) is not None
-    )
-    sc_paths = _sidecar_paths_for_id(
-        real_archived, session_id, store_index=store_index, extra_members=arc_shard_members
-    )
+    # canonical shards) matches the verified archive, keeping the read SHA-256.
+    arc_shard_members = tuple(m for m in arc_digests if usage_evidence_shard_number(m) is not None)
+    sc_paths = _sidecar_paths_for_id(real_archived, session_id, store_index=store_index, extra_members=arc_shard_members)
     sidecars_ok, sc_mismatches, sc_before_stamps, sc_before_hashes = (
         _sidecars_agree_with_archive(
             real_archived, session_id, arc_digests, sidecar_paths=sc_paths
@@ -694,9 +685,7 @@ def _retire_identical_live_overlap_apply(
     current_arcs = _archive_set_for_id(
         real_archived, session_id, store_index=store_index
     )
-    current_sc_paths = _sidecar_paths_for_id(
-        real_archived, session_id, store_index=store_index, extra_members=arc_shard_members
-    )
+    current_sc_paths = _sidecar_paths_for_id(real_archived, session_id, store_index=store_index, extra_members=arc_shard_members)
     arcs_unchanged = current_arcs == arc_paths and all(
         _file_stamp(p) == st for p, st in arc_before_stamps.items()
     )

@@ -1661,6 +1661,130 @@ def test_sharded_v2_rollout_gate_default_off_upgrade_and_rollback(
     assert stats["usage"]["by_model"]["model-a"]["calls"] == 20_060
 
 
+@pytest.mark.parametrize("bad_key", [None, 12345, "", "not-a-sha256"])
+def test_sharded_reader_rejects_missing_or_non_canonical_observation_key(
+    tmp_path: Path, bad_key: Any,
+) -> None:
+    """Checksummed shards containing keyless or non-canonical keys must fail closed."""
+    sid = "keyless-shard"
+    session = _create_session(tmp_path, sid, include_transcript_usage=False)
+    rec: dict[str, Any] = {
+        "source": "session-store",
+        "values": {
+            "created_at": "2026-01-01T00:00:00Z",
+            "model": "model-a",
+            "api_call_id": "call-dup",
+            "input_tokens": 50,
+            "output_tokens": 10,
+        },
+        "multiplicity": 1,
+    }
+    if bad_key is not None:
+        rec["key"] = bad_key
+    shard_payload = {
+        "schema": SHARD_SCHEMA,
+        "version": 1,
+        "session_id": sid,
+        "shard_index": 1,
+        "shard_count": 1,
+        "records": [rec],
+    }
+    shard_bytes = (json.dumps(shard_payload, sort_keys=True) + "\n").encode("utf-8")
+    shard_sha = hashlib.sha256(shard_bytes).hexdigest()
+    shard_name = usage_ledger.usage_evidence_shard_name(1, shard_sha)
+    (session / shard_name).write_bytes(shard_bytes)
+    manifest = {
+        "schema": SCHEMA,
+        "version": 2,
+        "session_id": sid,
+        "coverage": {"session-store": "captured", "transcript": "captured"},
+        "record_count": 1,
+        "shards": [
+            {
+                "name": shard_name,
+                "record_count": 1,
+                "sha256": shard_sha,
+                "bytes": len(shard_bytes),
+            }
+        ],
+    }
+    (session / ARTIFACT).write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(UsageEvidenceError, match="key is invalid"):
+        load_session_evidence_from_reader(
+            sid,
+            lambda name, _limit: (session / name).read_bytes()
+            if (session / name).is_file()
+            else None,
+        )
+
+
+def test_ordinary_v1_capture_does_not_scan_session_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ordinary v1-only initial and unchanged captures must not enumerate the session dir."""
+    import os as _os
+
+    sid = "v1-no-scan"
+    session = _create_session(tmp_path, sid, include_transcript_usage=False)
+    _create_distinct_store(tmp_path, sid, 5)
+    real_session = session.resolve()
+    real_scandir = _os.scandir
+    session_scans = 0
+
+    def _counting_scandir(path: Any = ".") -> Any:
+        nonlocal session_scans
+        if isinstance(path, int):
+            session_scans += 1
+        elif isinstance(path, (str, _os.PathLike)) and Path(path).resolve() == real_session:
+            session_scans += 1
+        return real_scandir(path)
+
+    monkeypatch.setattr(_os, "scandir", _counting_scandir)
+    first = capture_usage(tmp_path, None, allow_sharded=False)
+    assert first.complete and first.updated == 1
+    assert session_scans == 0
+
+    second = capture_usage(tmp_path, None, allow_sharded=False)
+    assert second.complete and second.updated == 0
+    assert session_scans == 0
+
+    # Format transition v2 -> v1 still enumerates and cleans up obsolete shards.
+    sid2 = "v2-to-v1"
+    session2 = _create_session(tmp_path, sid2, include_transcript_usage=False)
+    real_session = session2.resolve()
+    monkeypatch.setattr(usage_ledger, "MAX_RECORDS", 2)
+    monkeypatch.setattr(usage_ledger, "MAX_SESSION_RECORDS", 2 * usage_ledger.MAX_SHARDS)
+    coverage = {"session-store": "captured", "transcript": "captured"}
+    recs = [
+        {
+            "source": "session-store",
+            "session_id": sid2,
+            "values": {
+                "created_at": f"2026-01-01T00:00:{i:02d}Z",
+                "model": "model-a",
+                "api_call_id": f"k-{i}",
+                "input_tokens": 5,
+            },
+        }
+        for i in range(4)
+    ]
+    assert merge_session_evidence_pages(
+        session2, sid2, [recs], coverage=coverage, allow_sharded=True,
+    )
+    shard_files = [p for p in session2.iterdir() if usage_evidence_shard_number(p.name) is not None]
+    assert len(shard_files) >= 2
+
+    monkeypatch.setattr(usage_ledger, "MAX_RECORDS", 20_000)
+    session_scans = 0
+    assert merge_session_evidence_pages(
+        session2, sid2, [recs], coverage=coverage, allow_sharded=False,
+    )
+    assert session_scans == 1
+    assert json.loads((session2 / ARTIFACT).read_text(encoding="utf-8"))["version"] == 1
+    assert [p for p in session2.iterdir() if usage_evidence_shard_number(p.name) is not None] == []
+
+
+
 
 
 
