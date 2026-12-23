@@ -52,17 +52,17 @@ def _resolve(tmp_path: Path, root: Path) -> str:
         encoding="utf-8", timeout=30, **no_window_kwargs(),
     )
     assert result.returncode == 0, result.stderr
-    return next(line[7:] for line in result.stdout.splitlines() if line.startswith("RESULT:"))
+    return str(next(line[7:] for line in result.stdout.splitlines() if line.startswith("RESULT:")))
 
 
-def test_application_slot_resolves_without_resolver(tmp_path):
+def test_application_slot_resolves_without_resolver(tmp_path: Path) -> None:
     root = tmp_path / "runtime"
     python = _slot_python(root, "1.2.3-dev1", ".venv/Scripts/python.exe")
     (root / "current-version").write_text("1.2.3-dev1\n", encoding="utf-8")
     assert _resolve(tmp_path, root) == str(python)
 
 
-def test_last_known_good_used_when_current_slot_is_incomplete(tmp_path):
+def test_last_known_good_used_when_current_slot_is_incomplete(tmp_path: Path) -> None:
     root = tmp_path / "runtime"
     python = _slot_python(root, "1.0.0", "Scripts/python.exe")
     (root / "current-version").write_text("9.9.9", encoding="utf-8")
@@ -70,7 +70,7 @@ def test_last_known_good_used_when_current_slot_is_incomplete(tmp_path):
     assert _resolve(tmp_path, root) == str(python)
 
 
-def test_invalid_marker_and_fenced_resolver_do_not_resolve(tmp_path):
+def test_invalid_marker_and_fenced_resolver_do_not_resolve(tmp_path: Path) -> None:
     root = tmp_path / "runtime"
     _slot_python(root, "1.2.3", ".venv/Scripts/python.exe")
     (root / "current-version").write_text("..\\evil", encoding="utf-8")
