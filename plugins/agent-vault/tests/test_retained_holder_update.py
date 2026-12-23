@@ -22,6 +22,7 @@ from agent_vault.retained_holder_update import (
 from agent_vault.service_cache_store import ServiceCacheStore
 
 FIXTURE_VALUE = "synthetic-field"
+FIXTURE_HOLDER = HolderProof("resident", "fixture", 7, CONTRACT, frozenset({1, 2}), True, True)
 
 
 class FixtureCipher:
@@ -34,8 +35,7 @@ class FixtureCipher:
 
 class FixtureOwner:
     def __init__(self, store: ServiceCacheStore) -> None:
-        proof = HolderProof("resident", "fixture", 7, CONTRACT, frozenset({1, 2}), True, True)
-        self.selected = Selection("incumbent", 1, proof)
+        self.selected = Selection("incumbent", 1, FIXTURE_HOLDER)
         self.store = store
         self.lock = Lock()
         self.publishes = 0
@@ -151,19 +151,19 @@ def test_incumbent_reads_continue_while_candidate_is_pending(
 
 
 @pytest.mark.parametrize(
-    "change",
+    "holder",
     [
-        {"context_verified": False},
-        {"primary_readable": False},
-        {"contract": "unqualified"},
-        {"versions": frozenset({2})},
+        pytest.param(replace(FIXTURE_HOLDER, context_verified=False), id="context"),
+        pytest.param(replace(FIXTURE_HOLDER, primary_readable=False), id="primary"),
+        pytest.param(replace(FIXTURE_HOLDER, contract="unqualified"), id="contract"),
+        pytest.param(replace(FIXTURE_HOLDER, versions=frozenset({2})), id="version"),
     ],
 )
 def test_unqualified_holder_never_admits_candidate(
     owner: FixtureOwner,
-    change: dict[str, object],
+    holder: HolderProof,
 ) -> None:
-    owner.selected = replace(owner.selected, holder=replace(owner.selected.holder, **change))
+    owner.selected = replace(owner.selected, holder=holder)
     expected = owner.current()
     assert owner.publish(expected, owner.probe) is UpdateOutcome.HOLDER_UNQUALIFIED
     assert owner.current() == expected
