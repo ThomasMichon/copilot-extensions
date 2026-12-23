@@ -17,6 +17,7 @@ from . import rendezvous
 from .config import CoordinatorStarting
 from .install_paths import install_dir, legacy_install_dir
 from .source_start import _path_name, _route_owner_state
+from .windows_listener_birth import restricted_listener_birth
 
 
 class OwnerUnresolved(ConnectionError):
@@ -100,7 +101,30 @@ def _also_claimed_by_legacy(legacy: Path, ep: routing.Endpoint) -> bool:
                 and receipt.tcp_host_port[1] == ep.port)
 
 
-def selected_url(root: Path, run: Path, *, recover_empty: bool = False) -> str | None:
+def _restricted_health_matches(
+    route: str, raw: dict[str, Any], ep: routing.Endpoint, *, token: str | None,
+) -> bool:
+    from .client_errors import DispatchError
+    from .coordinator_observation import _local_health
+
+    try:
+        payload = _local_health(route, token=token, timeout=1.0)
+    except DispatchError:
+        return False
+    slot = payload.get("slot")
+    return (
+        payload.get("status") == "ok" and payload.get("version") == ep.version
+        and isinstance(slot, dict) and slot.get("role") == "active"
+        and type(slot.get("pid")) is int and slot["pid"] == ep.pid
+        and slot.get("process_start_time") == ep.process_start_time
+        and slot.get("active") == raw
+    )
+
+
+def selected_url(
+    root: Path, run: Path, *, recover_empty: bool = False, client_observation: bool = False,
+    token: str | None = None,
+) -> str | None:
     """None means no incumbent evidence. An unresolved incumbent blocks ordinary startup."""
     route = "selected application active.json"
     try:
@@ -133,15 +157,31 @@ def selected_url(root: Path, run: Path, *, recover_empty: bool = False) -> str |
                 host = str(ipaddress.ip_address(addr))
             route = f"http://{routing.format_authority(host, ep.port)}"
             listener = _listener_pid(host, ep.port)
-            if listener is not None and (_route_owner_state(ep) != "matching" or listener != ep.pid):
+            state = _route_owner_state(ep)
+            if listener is not None and listener != ep.pid:
                 raise OwnerUnresolved("selected listener belongs to another process or generation")
             if listener == ep.pid:
+                restricted = (
+                    client_observation and state == "unknown"
+                    and restricted_listener_birth(ep.pid) == ep.process_start_time
+                )
+                if state != "matching" and not restricted:
+                    raise OwnerUnresolved("selected listener belongs to another process or generation")
                 if legacy is not None and _also_claimed_by_legacy(legacy, ep):
                     raise OwnerUnresolved("both installations claim the same coordinator")
-                if routing.read_table(root, strict=True) == table and _route_owner_state(ep) == "matching":
+                if restricted:
+                    if not _restricted_health_matches(route, raw, ep, token=token):
+                        raise OwnerUnresolved("restricted coordinator health did not confirm the selected owner")
+                    unchanged = (
+                        _listener_pid(host, ep.port) == ep.pid
+                        and restricted_listener_birth(ep.pid) == ep.process_start_time
+                    )
+                else:
+                    unchanged = _route_owner_state(ep) == "matching"
+                if routing.read_table(root, strict=True) == table and unchanged:
                     return route
                 raise OwnerUnresolved("selected coordinator changed during discovery")
-            if _route_owner_state(ep) == "matching":
+            if state == "matching":
                 raise CoordinatorStarting(f"{route}: selected coordinator has not started listening")
         if legacy is not None and _possible_incumbent(legacy, legacy / "run", routing.read_table(legacy, strict=True)):
             raise OwnerUnresolved("legacy coordinator evidence does not own the selected application")

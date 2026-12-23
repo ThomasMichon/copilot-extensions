@@ -1,5 +1,5 @@
 {
-  "comment": "Require same-token Windows Dispatch cutover and repair the retained agent-containers startup declaration without rewriting a completed slot.",
+  "comment": "Require same-token Windows Dispatch cutover, identify restricted coordinator listeners for clients, and repair the retained agent-containers startup declaration without rewriting a completed slot.",
   "changes": [
     {
       "plugin": "agent-bridge",

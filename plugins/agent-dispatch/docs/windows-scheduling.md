@@ -190,6 +190,14 @@ adding work to task submission and coordinator request handling. A denied
 control handle adds at most one query-only observation, which can disprove a
 stale identity but cannot authorize control of a live matching one.
 
+Client discovery is separate from process control. If Windows denies a process
+query for the selected listener, clients can still use the route when native
+listener and kernel birth evidence match, the coordinator's own health response
+confirms the selected active slot through the configured client authentication
+path, and a final read confirms the route did not change. The normal same-token
+client path does not add a health round trip. This additional read-only path does
+not admit startup, cutover, or retirement.
+
 A classic lane observes selected-version/profile supersession at a cycle
 boundary and leaves its loop without stopping its workers. An ordinary ensure
 waits for its own completed cycle. The installer and Source startup wait up to

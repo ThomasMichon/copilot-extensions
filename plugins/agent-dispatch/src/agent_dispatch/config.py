@@ -544,7 +544,7 @@ def has_live_local_coordinator(*, token: str | None = None) -> bool:
     if _windows_application_discovery():
         from .windows_application_endpoint import selected_url
 
-        url = selected_url(routing_dir(), run_dir())
+        url = selected_url(routing_dir(), run_dir(), client_observation=True, token=token or client_token())
         if url is None:
             return False
         if not _health_responsive(url, token=token):
@@ -581,7 +581,7 @@ def client_url(*, local: bool = False) -> str:
     if _windows_application_discovery():
         from .windows_application_endpoint import OwnerUnresolved, selected_url
 
-        url = selected_url(routing_dir(), run_dir())
+        url = selected_url(routing_dir(), run_dir(), client_observation=True, token=client_token())
         if url is None:
             raise OwnerUnresolved(
                 "selected application active.json has no live coordinator; verify the Windows startup registration"
