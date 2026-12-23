@@ -201,19 +201,23 @@ def test_qualified_extension_failure_never_replays_on_another_route(
 
 
 @pytest.mark.parametrize(
-    ("code", "stage", "expected_stage"),
+    ("code", "stage", "reason", "expected_stage", "expected_reason"),
     [
-        ("cache_write_failed", None, None),
-        ("cache_write_failed", "primary-replace", "primary-replace"),
-        ("cache_write_failed", "fixture-private-stage", None),
-        ("cache_unavailable", "readback", "readback"),
-        ("cache_primary_unreadable", "readback", "readback"),
-        ("cache_replica_unavailable", "readback", "readback"),
+        ("cache_write_failed", None, None, None, None),
+        ("cache_write_failed", "primary-replace", None, "primary-replace", None),
+        ("cache_write_failed", "fixture-private-stage", None, None, None),
+        ("cache_write_failed", "replica", "replica-acl-mismatch", "replica", "replica-acl-mismatch"),
+        ("cache_write_failed", "replica", "replica-unreadable", "replica", "replica-unreadable"),
+        ("cache_write_failed", "replica", "fixture-private-reason", "replica", None),
+        ("cache_unavailable", "readback", None, "readback", None),
+        ("cache_primary_unreadable", "readback", None, "readback", None),
+        ("cache_replica_unavailable", "readback", None, "readback", None),
     ],
 )
 def test_population_cli_keeps_only_allowlisted_writer_diagnostics(
     selected: SelectedFixture, monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str], code: str, stage: str | None, expected_stage: str | None,
+    capsys: pytest.CaptureFixture[str], code: str, stage: str | None, reason: str | None,
+    expected_stage: str | None, expected_reason: str | None,
 ) -> None:
     repository = configure(selected, monkeypatch)
     calls: list[str] = []
@@ -221,12 +225,14 @@ def test_population_cli_keeps_only_allowlisted_writer_diagnostics(
     def send(request: dict[str, Any]) -> dict[str, Any]:
         calls.append(request["action"])
         if request["action"] == "ping":
-            return {"ok": True, "accepting_work": True, "cache_maintenance": cache_maintenance.describe()}
+            return qualified_ping()
         response: dict[str, Any] = {
             "ok": False, "code": code, "error": "fixture-private-error",
         }
         if stage is not None:
             response["write_stage"] = stage
+        if reason is not None:
+            response["write_reason"] = reason
         return response
 
     native_transport(monkeypatch, send)
@@ -239,6 +245,10 @@ def test_population_cli_keeps_only_allowlisted_writer_diagnostics(
         assert f"write_stage={expected_stage}" in stderr
     else:
         assert "write_stage=" not in stderr
+    if expected_reason is not None:
+        assert f"write_reason={expected_reason}" in stderr
+    else:
+        assert "write_reason=" not in stderr
 
 
 def test_malformed_extension_qualification_refuses_without_fallback(

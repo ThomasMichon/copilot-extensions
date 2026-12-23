@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import contextlib
 import json
 import os
@@ -14,6 +15,7 @@ import pytest
 from agent_vault import cache, cache_machine, cache_machine_cli, cli, config, credential_reads, kek
 from agent_vault.cache_dpapi import MAGIC, CacheDecryptionUnavailable, CacheProtectionError
 from agent_vault.central_read_backup import COLLECTION, ProtectedBackup
+from agent_vault.ssh_key_files import SecurityDescriptorError, SecurityDescriptorUnavailableError
 
 
 class PrivateFiles:
@@ -398,3 +400,75 @@ def test_legacy_key_migration_refreshes_the_matching_machine_copy(protected: Sim
     assert protected.primary.read_bytes() == primary
     protected.state.user_unavailable = True
     assert protected.open().get("Allowed/token", readonly=True) == "fixture-value"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Native Windows machine-fallback SDDL semantics")
+def test_native_machine_fallback_accepts_reordered_pai_sddl(
+    protected: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes
+    from ctypes import wintypes as w
+    from agent_vault.ssh_key_files import WindowsSecurity
+
+    windows = WindowsSecurity()
+    monkeypatch.setattr(cache_machine, "_security", lambda: windows)
+    prepare(protected)
+
+    set_security = windows.security.SetFileSecurityW
+    set_security.argtypes, set_security.restype = [w.LPCWSTR, w.DWORD, w.LPVOID], w.BOOL
+    for target, directory in ((protected.machine.parent, True), (protected.machine, False)):
+        flags = "OICI" if directory else ""
+        sddl = f"O:{windows.sid}D:PAI(A;{flags};FA;;;SY)(A;{flags};FA;;;{windows.sid})"
+        descriptor = w.LPVOID()
+        windows.checked(windows.security.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl, 1, ctypes.byref(descriptor), None,
+        ))
+        try:
+            windows.checked(set_security(str(target), 0x80000004, descriptor))
+        finally:
+            windows.kernel.LocalFree(descriptor)
+
+    assert protected.open().put("Allowed/token", "password", "updated-value")
+    protected.state.user_unavailable = True
+    assert protected.open().get("Allowed/token", readonly=True) == "updated-value"
+
+
+@pytest.mark.parametrize(("exc_factory", "expected_reason"), [
+    (
+        lambda: SecurityDescriptorError("fixture-private-sddl"),
+        "write_reason=replica-acl-mismatch",
+    ),
+    (
+        lambda: SecurityDescriptorUnavailableError("fixture-private-os-err"),
+        "write_reason=replica-unreadable",
+    ),
+])
+def test_local_cache_populate_surfaces_replica_failure_reason(
+    protected: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    exc_factory: Callable[[], Exception], expected_reason: str,
+) -> None:
+    prepare(protected)
+    monkeypatch.setattr(
+        protected.security, "require",
+        lambda *_a, **_kw: (_ for _ in ()).throw(exc_factory()),
+    )
+    persistent = protected.open()
+    monkeypatch.setattr(cache, "get_cache", lambda: persistent)
+    monkeypatch.setattr(cli, "ensure_service", lambda: True)
+    monkeypatch.setattr(
+        cli, "command_plan",
+        lambda _args: SimpleNamespace(entries=[("token", "password")], service_owned=False),
+    )
+    monkeypatch.setattr(persistent, "prepare", lambda: {"state": "ready"})
+    monkeypatch.setattr(config, "resolve_context", lambda **_kw: SimpleNamespace(group="Allowed"))
+    monkeypatch.setattr(
+        cli, "send_command",
+        lambda *_a, **_kw: {"ok": True, "value": "live-value", "generation": 5},
+    )
+    args = SimpleNamespace(entry=["token"], manifest=None, machine=None, prompt=False, verify=False)
+    assert cli.cmd_cache_populate(args) == 1
+    stderr = capsys.readouterr().err
+    assert "write_stage=replica" in stderr
+    assert expected_reason in stderr
+    assert "fixture-private-" not in stderr
