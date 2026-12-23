@@ -332,7 +332,8 @@ completion reaps workers without signaling them; cancellation gives them
 time to exit and reap before the live group leader kills any remaining
 members. A separate guardian stays
 outside both process groups and reaps the leader even on escalation.
-A non-positive deadline disables the timer, not cancellation. On macOS,
+A non-positive deadline disables the timer, not cancellation. The watchdog
+does not use the calling shell's `TMOUT` as an installer deadline. On macOS,
 the standard non-inheriting `everyone deny delete` ACL is allowed on ancestors.
 The final Vault home, staging and rendezvous directories must be readable,
 writable and searchable by their owner. The installer leaves existing

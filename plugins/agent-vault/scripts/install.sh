@@ -245,7 +245,7 @@ _vault_own_stage_free_group() {
         timer=$!
     fi
     exec 2>/dev/null 23>&-
-    IFS= read -r outcome <&22 || true
+    IFS= TMOUT=0 read -r outcome <&22 || true
     if [[ -n "$timer" ]]; then
         [[ "$outcome" == expired ]] || printf 'cancel\n' >&27
         wait "$timer" || true
@@ -299,7 +299,7 @@ _vault_marketplace_command() {
     launching=0
     [[ "$pending" == 0 ]] || _vault_interrupt_stage_free_command "$pending"
     # Both records fit in an atomic pipe write; the first completion wins.
-    IFS= read -r result <&24 || _vault_interrupt_stage_free_command 1
+    IFS= TMOUT=0 read -r result <&24 || _vault_interrupt_stage_free_command 1
     _vault_cleanup_stage_free_command "${result%%:*}"
     case "$result" in
         command:*|timeout:*) return "${result#*:}" ;;

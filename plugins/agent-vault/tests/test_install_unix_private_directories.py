@@ -324,6 +324,26 @@ def test_stage_free_marketplace_command_retains_deadline(
     assert stat.S_IMODE(root.stat().st_mode) == 0o775
 
 
+def test_stage_free_marketplace_command_bounds_the_uninstall_python_probe(
+    stamp_home: Path, packaged_installer: Path,
+) -> None:
+    root = stamp_home / ".agent-vault"
+    root.mkdir()
+    tools = stamp_home / "test-bin"
+    tools.mkdir(mode=0o700)
+    python = tools / "python3"
+    python.write_text('#!/bin/sh\nprintf started > "$HOME/python-probe"\nexec sleep 30\n', encoding="utf-8")
+    python.chmod(0o700)
+
+    result = _invoke(
+        stamp_home, "--dry-run", packaged=packaged_installer, action="uninstall",
+        deadline_variable="AGENT_VAULT_INSTALL_DEADLINE_SEC",
+    )
+    assert result.returncode == 124, result.stdout + result.stderr
+    assert (stamp_home / "python-probe").read_text(encoding="utf-8") == "started"
+    assert not list(root.iterdir())
+
+
 def _assert_exited(pid: int, *, reaped: bool = False) -> None:
     deadline = time.monotonic() + 3
     while True:
@@ -384,7 +404,7 @@ def test_stage_free_marketplace_command_channel_failure_does_not_wait_on_stderr(
 
 @pytest.mark.parametrize("scenario", [
     "normal-completion", "timeout", "setup-timeout", "ignored-usr1-timeout", "near-deadline-timeout", "forced-timeout",
-    "descendant-timeout", "hangup", "hangup-no-timer", "launch-guardian", "launch-timer",
+    "descendant-timeout", "inherited-tmout-timeout", "hangup", "hangup-no-timer", "launch-guardian", "launch-timer",
 ])
 def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     stamp_home: Path, packaged_installer: Path, scenario: str,
@@ -434,6 +454,8 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         "XDG_CONFIG_HOME": str(stamp_home / ".config"),
         "AGENT_VAULT_INSTALL_DEADLINE_SEC": "0" if without_timer else ("2" if timed_out else "30"),
     }
+    if scenario == "inherited-tmout-timeout":
+        env["TMOUT"] = "1"
     during_launch = scenario.startswith("launch-")
     debug = stamp_home / "installer-debug.sh"
     debug.write_text(
