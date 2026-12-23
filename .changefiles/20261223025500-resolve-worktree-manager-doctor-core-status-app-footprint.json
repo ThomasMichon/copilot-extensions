@@ -1,0 +1,9 @@
+{
+  "comment": "Resolve worktree-manager doctor core status from a directly selected application footprint without a migration receipt.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "dev"
+    }
+  ]
+}

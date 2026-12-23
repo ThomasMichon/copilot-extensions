@@ -40,10 +40,11 @@ plugins. It is the one piece that must work *before* the plugins do.
   root, run `python3 tools/runtime_smoke_test.py` (locally or with
   `--ssh <alias>`) to verify CLI aliases, services, Picker TUI, and launch plans.
 
-Terminal snapshots and the title-cache watcher use the selected
-`agent-worktrees` status monitor. A direct application install does not need
-a legacy migration map. If its selected slot is missing or invalid, terminal
-reads report unavailable rather than consulting the old footprint.
+Terminal snapshots, the title-cache watcher, and `worktree-manager doctor`
+core-install checks use the selected `agent-worktrees` runtime. A direct
+application install does not need legacy runtime files or a migration map. If
+its selected slot is missing, damaged, or unowned, terminal reads report
+unavailable and `doctor` fails closed rather than consulting the old footprint.
 
 ## Bare entry and first-run diagnostics
 
