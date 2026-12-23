@@ -2506,6 +2506,11 @@ that read-only report; it does not update payloads, install runtimes, write
 telemetry, or change saved credentials. `--json` returns the sanitized report.
 Sources and account mappings come from effective user/repository settings and
 the repository registry, not an updater-specific credential configuration.
+When credential fill fails, the report distinguishes helper selection and
+timeouts from provider denial or an account mismatch. For a Vault helper it
+can also report whether the caller could reach the selected owner and what
+that owner reported about its protected cache at startup. These details use
+fixed labels rather than helper commands, child errors, or credentials.
 User `settings.local.json` overrides `settings.json` before repository overrides;
 an exact registered repository keeps its own account override, not a sibling's.
 Repository-account matching retains the remote host and port across HTTPS, SSH
