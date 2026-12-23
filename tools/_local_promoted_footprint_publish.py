@@ -259,8 +259,12 @@ def begin_constant_target_mirror(
                 _fs.ordinary_tree(prior_marketplace, deadline=deadline)
             prior_receipt = target / _OPTIONAL_MARKETPLACE_RECEIPT
             _fs.ordinary(prior_receipt)
-            if os.path.lexists(prior_receipt) and not prior_receipt.is_file():
-                raise _fs.LocalPromotionError(f"Invalid incumbent marketplace receipt: {prior_receipt}")
+            if os.path.lexists(prior_receipt):
+                receipt_mode = prior_receipt.lstat().st_mode
+                if not has_marketplace and stat.S_ISDIR(receipt_mode):
+                    _fs.ordinary_tree(prior_receipt, deadline=deadline)
+                elif not stat.S_ISREG(receipt_mode):
+                    raise _fs.LocalPromotionError(f"Invalid incumbent marketplace receipt: {prior_receipt}")
 
     _publish._ensure_windows_explicit_user_dir_acl(target)
     nonce = uuid.uuid4().hex[:12]

@@ -519,9 +519,9 @@ def test_promote_local_repairs_missing_marketplace_file_without_an_existing_back
     assert plugin.read_bytes() == original
 
 
-@pytest.mark.parametrize("unexpected_artifact", (False, True))
+@pytest.mark.parametrize("unexpected_artifact", (None, "file", "directory"))
 def test_promote_legacy_flat_footprint_without_marketplace_provenance(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unexpected_artifact: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unexpected_artifact: str | None,
 ) -> None:
     repo, _main_commit, dev_commit = _make_repo(tmp_path)
     _install_fake_pipeline(monkeypatch)
@@ -533,8 +533,11 @@ def test_promote_legacy_flat_footprint_without_marketplace_provenance(
     del manifest["composition_tree"]
     selector.write_text(json.dumps(manifest), encoding="utf-8")
     rogue_receipt = output / "marketplace-manifest.json"
-    if unexpected_artifact:
+    if unexpected_artifact == "file":
         rogue_receipt.write_text("{}", encoding="utf-8")
+    elif unexpected_artifact == "directory":
+        rogue_receipt.mkdir()
+        (rogue_receipt / "unexpected.json").write_text("{}", encoding="utf-8")
 
     promoted = producer.promote_local(
         repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv", force=True,
