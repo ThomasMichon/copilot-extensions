@@ -621,6 +621,32 @@ def test_project_settlement_survives_interruption_before_journal_discard(
     ) is None
 
 
+@pytest.mark.parametrize("failure", ["adoption", "selector"])
+def test_project_installer_proves_no_effect_on_prepublication_refusal(tmp_path: Path, failure: str) -> None:
+    root = tmp_path / "manager"
+    incoming = fixture_slot(root, "2.0.0")
+    incumbent = fixture_slot(root)
+    launchers = [si.local_bin() / name for name in si._expected_binstub_contents(root=root)]
+    before = {path: path.read_bytes() for path in launchers}
+    outcomes: list[str] = []
+
+    def verify() -> dict[Path, bytes | None]:
+        if failure == "adoption":
+            raise RuntimeError("Manager adoption changed")
+        return dict(before)
+
+    with pytest.raises(RuntimeError, match="Manager adoption changed|Manager selection changed"):
+        si._complete_slot(
+            incoming, incoming / "payload", incoming.name, root,
+            previous=incumbent.name if failure == "adoption" else "unexpected",
+            was_current=False, reused=True, before_publish=verify, project_attempt="c" * 32,
+            record_settlement=outcomes.append,
+        )
+    assert outcomes == ["no-effect"] and si.current_version(root) == incumbent.name
+    assert {path: path.read_bytes() for path in launchers} == before
+    assert not list(si.local_bin().glob("*.manager-rollback.json"))
+
+
 @pytest.mark.parametrize("drain", [None, False, True])
 def test_ready_cutover_preserves_legacy_breadcrumb_with_unresolved_predecessor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drain: bool | None,

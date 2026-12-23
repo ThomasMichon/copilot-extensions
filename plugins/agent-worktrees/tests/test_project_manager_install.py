@@ -11,7 +11,7 @@ import runpy
 import shutil
 import sys
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import ANY, Mock, call
 
 import pytest
 
@@ -273,7 +273,7 @@ def test_native_attempt_registers_before_effects_and_reopens_only_its_receipt(
             pytest.fail("a previous attempt's receipt is not a settlement")
 
 
-@pytest.mark.parametrize("case", ["manual", "settled", "automatic", "different-root", "unattributed"])
+@pytest.mark.parametrize("case", ["manual", "settled", "automatic", "automatic-after-admission", "different-root", "unattributed"])
 def test_reconciliation_receipt_requires_explicit_custody_and_installer_proof(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str,
 ) -> None:
@@ -287,6 +287,7 @@ def test_reconciliation_receipt_requires_explicit_custody_and_installer_proof(
         context=(("WORKTREE_MANAGER_ROOT", str(tmp_path if case == "different-root" else root)),),
     )
     custody = SimpleNamespace(request_id="fixture", root=tmp_path, assert_owned=Mock())
+    validator = Mock()
     owner = Mock()
     owner._runtime_installer.return_value._installation_custody.return_value = nullcontext(custody)
     token = "b" * 32
@@ -296,8 +297,11 @@ def test_reconciliation_receipt_requires_explicit_custody_and_installer_proof(
         nonlocal outcome
         outcome = value
 
-    def recover(*_args: object, **_kwargs: object) -> None:
-        if case == "manual":
+    def recover(*_args: object, **kwargs: object) -> None:
+        if case in ("manual", "automatic-after-admission"):
+            authorize = kwargs["authorize_cold_takeover"]
+            assert callable(authorize)
+            authorize()
             store("reconciled")
 
     settle = Mock(side_effect=recover)
@@ -305,7 +309,14 @@ def test_reconciliation_receipt_requires_explicit_custody_and_installer_proof(
         self_install=owner, self_install_recovery=Mock(settle_pending_manager_publication=settle),
     ))
     monkeypatch.setitem(sys.modules, "worktree_manager.runtime_identity", Mock(running_slot=lambda: slot))
-    monkeypatch.setattr(core, "status", Mock(return_value=SimpleNamespace(spec=spec, state="running")))
+    monkeypatch.setitem(sys.modules, "update_entry", Mock(validate_manager_provider=validator))
+    changed = core.RequestSpec(
+        "engine", ("--auto",), project="example", repair=True, context=(("WORKTREE_MANAGER_ROOT", str(root)),),
+    )
+    initial = SimpleNamespace(spec=spec, state="running")
+    current = SimpleNamespace(spec=changed, state="running") if case == "automatic-after-admission" else initial
+    status = Mock(side_effect=(initial, current))
+    monkeypatch.setattr(core, "status", status)
     reconcile = runpy.run_path(str(entry))["reconcile"]
     open_attempt = Mock(return_value=nullcontext(SimpleNamespace(settlement=lambda: outcome, settle=store)))
     monkeypatch.setitem(reconcile.__globals__, "_attempt", open_attempt)
@@ -320,13 +331,17 @@ def test_reconciliation_receipt_requires_explicit_custody_and_installer_proof(
         with pytest.raises(RuntimeError, match=reason):
             reconcile(root, slot.name, "example", token)
         assert not capsys.readouterr().out
-    if case in ("manual", "settled", "unattributed"):
-        custody.assert_owned.assert_called_once_with()
+    if case in ("manual", "settled", "unattributed", "automatic-after-admission"):
+        assert custody.assert_owned.call_count == (2 if case == "manual" else 1)
         open_attempt.assert_called_once_with(root, slot.name, token, start=False)
         settle.assert_called_once_with(
             root, recover_generation=slot.name, project_attempt=token, record_settlement=store,
-            settlement_known=case == "settled",
+            settlement_known=case == "settled", authorize_cold_takeover=ANY,
         )
     else:
         open_attempt.assert_not_called()
         settle.assert_not_called()
+    if case == "manual":
+        validator.assert_called_once_with(root)
+    else:
+        validator.assert_not_called()

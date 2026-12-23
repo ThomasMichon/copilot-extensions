@@ -489,6 +489,7 @@ class FrontdoorTransaction:
         self.resumed = False
         self.cutover_route: dict[str, Any] = {}
         self.selector_unsettled = False
+        self.effects_possible = False
 
     def admit_incumbents(self, evidence: dict[Path, bytes | None] | None) -> None:
         self.admitted = dict(evidence or {})
@@ -513,6 +514,7 @@ class FrontdoorTransaction:
                 self._reconcile_target(path)
 
     def _reconcile_target(self, path: Path) -> None:
+        self.effects_possible |= os.path.lexists(_journal(path))
         _retire_backup(
             path, self.publication, root=self.root, settled=False, resume=self._resume,
             project_attempt=self.project_attempt, keep_journal=self.project_attempt is not None,
@@ -646,6 +648,7 @@ class FrontdoorTransaction:
             return
         if path in self.reconciled:
             raise ValueError(f"Manager cannot replace a settled journal before recording the attempt outcome: {path}")
+        self.effects_possible = True
         _retire_backup(path, self.publication, root=self.root, settled=False, project_attempt=self.project_attempt)
         original = self._original(path)
         backup = _reserve_backup(path, original, self.publication, self.root, self.generation, self.project_attempt)
@@ -787,6 +790,12 @@ def settle_frontdoors(
         if record_settlement is not None:
             frontdoors.settle(record_settlement, "published")
             frontdoors.discard()
+    except Exception:
+        if record_settlement is not None and not (
+            committed or started() or frontdoors.effects_possible or frontdoors.selector_unsettled
+        ):
+            record_settlement("no-effect")
+        raise
     finally:
         if committed and record_settlement is None:
             frontdoors.discard()

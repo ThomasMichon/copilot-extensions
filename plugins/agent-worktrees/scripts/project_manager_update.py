@@ -144,11 +144,16 @@ def _publish_command(root: Path, evidence: Path, generation: str, *, reused: boo
                 attempt.settle("no-effect")
             report(error, "no-effect", 78)
 
-        publish(
-            root, evidence, generation, reused=reused, on_refused=refused,
-            on_rollback=lambda error: report(error, "rolled-back", 79),
-            project_attempt=token, record_settlement=attempt.settle if attempt is not None else None,
-        )
+        try:
+            publish(
+                root, evidence, generation, reused=reused, on_refused=refused,
+                on_rollback=lambda error: report(error, "rolled-back", 79),
+                project_attempt=token, record_settlement=attempt.settle if attempt is not None else None,
+            )
+        except Exception as error:
+            if attempt is not None and attempt.settlement() == "no-effect":
+                report(error, "no-effect", 78)
+            raise
         if attempt is not None and attempt.settlement() != "published":
             raise RuntimeError("Manager publisher left no durable success receipt")
 
@@ -160,21 +165,28 @@ def reconcile(root: Path, generation: str, project: str, token: str) -> None:
     with installer._installation_custody() as custody:
         if custody is None:
             raise RuntimeError("Manager publication recovery requires live installation custody")
-        request = core.status(custody.request_id, root=custody.root)
-        spec = request.spec
-        if (
-            request.state != "running" or spec.backend not in {"engine", "manager"} or not spec.repair
-            or spec.project != project or dict(spec.context).get("WORKTREE_MANAGER_ROOT") != str(root)
-            or any(arg.split("=", 1)[0] in {"--auto", "--automatic-trigger", "--unattended"} for arg in spec.argv)
-        ):
-            raise RuntimeError("Manager publication recovery requires an explicit root-bound update")
-        custody.assert_owned()
+        def reassert() -> None:
+            request = core.status(custody.request_id, root=custody.root)
+            spec = request.spec
+            if (
+                request.state != "running" or spec.backend not in {"engine", "manager"} or not spec.repair
+                or spec.project != project or dict(spec.context).get("WORKTREE_MANAGER_ROOT") != str(root)
+                or any(arg.split("=", 1)[0] in {"--auto", "--automatic-trigger", "--unattended"} for arg in spec.argv)
+            ):
+                raise RuntimeError("Manager publication recovery requires an explicit root-bound update")
+            custody.assert_owned()
+
+        def authorize_cold_takeover() -> None:
+            reassert()
+            importlib.import_module("update_entry").validate_manager_provider(root)
+
+        reassert()
         with _attempt(root, generation, token, start=False) as attempt:
             outcome = attempt.settlement()
             if outcome != "no-effect":
                 self_install_recovery.settle_pending_manager_publication(
                     root, recover_generation=generation, project_attempt=token, record_settlement=attempt.settle,
-                    settlement_known=outcome is not None,
+                    settlement_known=outcome is not None, authorize_cold_takeover=authorize_cold_takeover,
                 )
             if attempt.settlement() is None:
                 raise RuntimeError("Manager publisher left no attributable installation recovery journal")

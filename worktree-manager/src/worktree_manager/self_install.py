@@ -890,6 +890,7 @@ def _complete_slot(
                     except installer.ActivationStarted as committed:
                         interrupted = committed.interruption
                 started = True
+        frontdoors.effects_possible = True
         _deploy_binstubs(
             application_slot=application_slot, root=legacy_root, _published=frontdoors.created,
             _retain=frontdoors.retain, _record_replacement=frontdoors.record_replacement,
@@ -914,17 +915,20 @@ def _complete_slot(
             with publication.target_leases(root, targets):
                 frontdoors.reconcile(targets)
 
-    if before_publish is not None and not frontdoors.has_rollback(targets):
-        before_publish()
+    def activate() -> None:
+        if before_publish is not None and not frontdoors.has_rollback(targets):
+            before_publish()
+        installer.activate(
+            root, slot.name, expected=previous, before_publish=publish_frontdoors,
+            after_publish=mark_selected, forward_only=lambda: started or frontdoors.resumed,
+            reconcile_selection=reconcile_selection, bind_selection=frontdoors.bind_selection,
+            selection_owner=publication_custody, release_selection=lambda: not frontdoors.has_rollback(targets),
+            on_unsettled=frontdoors.mark_selector_unsettled,
+        )
+
     with ExitStack() as publication_custody:
         settle_frontdoors(
-            frontdoors, lambda: installer.activate(
-                root, slot.name, expected=previous, before_publish=publish_frontdoors,
-                after_publish=mark_selected, forward_only=lambda: started or frontdoors.resumed,
-                reconcile_selection=reconcile_selection, bind_selection=frontdoors.bind_selection,
-                selection_owner=publication_custody, release_selection=lambda: not frontdoors.has_rollback(targets),
-                on_unsettled=frontdoors.mark_selector_unsettled,
-            ),
+            frontdoors, activate,
             finish_publication, selected=lambda: selected, started=lambda: started or frontdoors.resumed,
             after_activation=after_activate if not transactional_activation else None, slot=slot,
             on_rollback=on_rollback,
