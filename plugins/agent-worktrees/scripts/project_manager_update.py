@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import hashlib
+import inspect
 import json
 import os
 from collections.abc import Callable
@@ -33,10 +34,13 @@ def _adoption_verifier(tools: Path) -> Callable[[Path, Path], None]:
 def publish(
     root: Path, evidence: Path, generation: str, *, reused: bool,
     on_refused: Callable[[Exception], None] | None = None,
+    on_rollback: Callable[[Exception], None] | None = None,
 ) -> None:
     from worktree_manager import runtime_recovery, self_install
     from worktree_manager.runtime_identity import running_slot
 
+    rolled_back = False
+    rolled_back_error: Exception | None = None
     with ExitStack() as owner:
         try:
             slot = running_slot()
@@ -68,28 +72,75 @@ def publish(
             if outcome.get("action") in ("error", "refused") or outcome.get("result", {}).get("ok") is False:
                 raise RuntimeError(f"Manager cutover failed: {outcome}")
 
-        # Completion may already reconcile an earlier publication before its admission callback.
-        result = self_install._complete_candidate(
-            SimpleNamespace(slot=slot, reused=reused), payload, root,
-            previous=self_install.current_version(root), was_current=not self_install.needs_install(version, root),
-            before_publish=before_publish,
-            after_activate=activate, transactional_activation=True,
+        def proof() -> None:
+            nonlocal rolled_back
+            rolled_back = True
+
+        complete = self_install._complete_candidate
+        rollback: dict[str, Callable[[], None]] = (
+            {"on_rollback": proof} if "on_rollback" in inspect.signature(complete).parameters else {}
         )
-    if result.action not in {"installed", "already-current"}:
-        raise RuntimeError(result.reason or "Manager did not publish the verified release")
+        # Completion may already reconcile an earlier publication before its admission callback.
+        try:
+            result = complete(
+                SimpleNamespace(slot=slot, reused=reused), payload, root,
+                previous=self_install.current_version(root), was_current=not self_install.needs_install(version, root),
+                before_publish=before_publish, after_activate=activate, transactional_activation=True, **rollback,
+            )
+        except Exception as error:
+            if not rolled_back or on_rollback is None:
+                raise
+            rolled_back_error = error
+        else:
+            if result.action not in {"installed", "already-current"}:
+                raise RuntimeError(result.reason or "Manager did not publish the verified release")
+    if rolled_back_error is not None and on_rollback is not None:
+        on_rollback(rolled_back_error)
+        raise rolled_back_error
 
 
 def _publish_command(root: Path, evidence: Path, generation: str, *, reused: bool) -> None:
-    def refused(error: Exception) -> None:
+    def report(error: Exception, outcome: str, exit_code: int) -> None:
         print(str(error), file=sys.stderr, flush=True)
         print(json.dumps({
-            "schema": "worktree-manager.project-release-no-effect",
+            "schema": f"worktree-manager.project-release-{outcome}",
             "root": str(root), "generation": generation,
         }), flush=True)
-        raise SystemExit(78) from error
+        raise SystemExit(exit_code) from error
 
-    publish(root, evidence, generation, reused=reused, on_refused=refused)
+    publish(
+        root, evidence, generation, reused=reused,
+        on_refused=lambda error: report(error, "no-effect", 78),
+        on_rollback=lambda error: report(error, "rolled-back", 79),
+    )
 
+
+def reconcile(root: Path, generation: str, project: str) -> None:
+    from update_driver import core
+    from worktree_manager import self_install, self_install_recovery
+    from worktree_manager.runtime_identity import running_slot
+
+    slot = running_slot()
+    if slot is None or slot.parent != root / "versions" or slot.name != generation:
+        raise ValueError("Manager recovery must run from the attempted publication slot")
+    installer = self_install._runtime_installer()
+    with installer._installation_custody() as custody:
+        if custody is None:
+            raise RuntimeError("Manager publication recovery requires live installation custody")
+        request = core.status(custody.request_id, root=custody.root)
+        spec = request.spec
+        if (
+            request.state != "running" or spec.backend not in {"engine", "manager"} or not spec.repair
+            or spec.project != project or dict(spec.context).get("WORKTREE_MANAGER_ROOT") != str(root)
+            or any(arg.split("=", 1)[0] in {"--auto", "--automatic-trigger", "--unattended"} for arg in spec.argv)
+        ):
+            raise RuntimeError("Manager publication recovery requires an explicit root-bound update")
+        custody.assert_owned()
+        if self_install_recovery.settle_pending_manager_publication(root, recover_generation=generation) is None:
+            raise RuntimeError("Manager publisher left no attributable installation recovery journal")
+    print(json.dumps({
+        "schema": "worktree-manager.project-release-reconciled", "root": str(root), "generation": generation,
+    }), flush=True)
 
 def _stage_receipt(root: Path, slot: Path | None, reused: bool = False) -> None:
     completion = hashlib.sha256((slot / ".install-complete.json").read_bytes()).hexdigest() if slot else None
@@ -148,7 +199,9 @@ if __name__ == "__main__":
         _publish_command(
             Path(sys.argv[2]).resolve(strict=True), Path(sys.argv[3]), sys.argv[4], reused=sys.argv[5:] == ["--reused"],
         )
+    elif len(sys.argv) == 5 and sys.argv[1] == "--reconcile":
+        reconcile(Path(sys.argv[2]).resolve(strict=True), sys.argv[3], sys.argv[4])
     elif len(sys.argv) == 4 and sys.argv[3] == "--stage-only":
         stage(Path(sys.argv[1]).resolve(strict=True), Path(sys.argv[2]))
     else:
-        raise SystemExit("Expected ROOT EVIDENCE --stage-only or --publish ROOT EVIDENCE SLOT [--reused]")
+        raise SystemExit("Expected --stage-only, --publish, or --reconcile with their Manager inputs")

@@ -159,41 +159,58 @@ def test_completion_failure_after_attachment_never_falls_back(
     assert entry.open_session(handoff, ["selected-engine"], {}) == 1
 
 
-def test_application_bootstrap_attests_the_root_used_to_verify_the_launcher(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("application", [True, False])
+def test_bootstrap_distinguishes_application_and_legacy_card_bindings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, application: bool,
 ) -> None:
-    selected, stale = str(tmp_path / "selected"), str(tmp_path / "stale")
-    manifest = providers._ControlPlaneProviderManifest(
-        provider="worktree-manager", command=("application-binstub",), minimum_version=(0, 1, 0, 0),
-        minimum_version_text="0.1.0", layout_bound=True, provider_root=selected,
-        resident_picker_command=("application-binstub", "--resident-picker"), resident_picker_session_root=stale,
-    )
+    from test_manager_provider_card import write_application_binstub
+
+    selected, stale = tmp_path / "selected", str(tmp_path / "stale")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("WORKTREE_MANAGER_ROOT", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(providers, "_application_layout_selected", lambda: application)
+    monkeypatch.setattr(providers, "_manager_layout_root", lambda: selected)
+    stub = providers._application_binstub_path()
+    if application:
+        write_application_binstub(stub, selected, monkeypatch)
+    registry = tmp_path / "providers"
+    registry.mkdir()
+    (registry / "worktree-manager.json").write_text(json.dumps({
+        "schema_version": 1, "provider": "worktree-manager", "command": [str(stub)],
+        "minimum_version": "0.1.0-dev21", "provider_root": stale,
+        "resident_picker": {
+            "version": 1, "command": [str(stub), "--resident-picker"],
+            "session": {"version": 1, "root": stale},
+        },
+    }), encoding="utf-8")
     monkeypatch.setattr(cfg, "project_dir", lambda _project: tmp_path)
     monkeypatch.setattr(cfg, "load_config", lambda *args, **kwargs: SimpleNamespace(
         default_repo=SimpleNamespace(anchor=str(tmp_path)), headless=False,
         machine="fixture-host", configured_machine="fixture-host",
     ))
     monkeypatch.setattr(picker_bootstrap_runtime, "require_current_execution_space", lambda _config: None)
-    monkeypatch.setattr(providers, "_discover_control_plane_provider_manifests",
-                        lambda **_kwargs: {"worktree-manager": manifest})
-    monkeypatch.setattr(providers, "_registered_manager_root",
-                        lambda: pytest.fail("the monitor must use its verified binding"))
-    result = picker_bootstrap_runtime.build({"contract_version": 1, "project": "sample", "cwd": str(tmp_path)})
-    assert result["manager_application_root"] == selected
-    assert result["manager_session"] == {"version": 1, "root": selected}
+    result = picker_bootstrap_runtime.build({
+        "contract_version": 1, "project": "sample", "cwd": str(tmp_path), "providers_dir": str(registry),
+    })
+    assert result["provider"] == "worktree-manager"
+    assert result.get("manager_application_root") == (str(selected) if application else None)
+    assert result["manager_session"] == {"version": 1, "root": str(selected)}
 
 
-@pytest.mark.parametrize("binding", ["legacy", "matched", "mismatched", "missing"])
+@pytest.mark.parametrize("binding", ["legacy", "matched", "mismatched", "missing", "alternate"])
 def test_fast_entry_launches_only_the_manager_verified_by_the_monitor(
     session: _Session, monkeypatch: pytest.MonkeyPatch, binding: str,
 ) -> None:
     handoff, _, directory, requests, commands, released = session
     app_stub = directory / "worktree-manager.cmd"
     selected_root = directory / "selected"
-    manager = "selected-manager" if binding == "legacy" else str(app_stub)
+    manager = "selected-manager" if binding in ("legacy", "alternate") else str(app_stub)
     handoff = {
         **handoff, "manager_command": [manager, "--resident-picker"],
         "bootstrap": {"project": "sample"}, "runtime_root": str(directory),
+        "provider": "alternate" if binding == "alternate" else "worktree-manager",
     }
     if binding in ("matched", "mismatched"):
         verified = selected_root if binding == "matched" else directory / "monitor-default"
@@ -222,7 +239,7 @@ def test_fast_entry_launches_only_the_manager_verified_by_the_monitor(
         return command, environment
 
     def spawn(command: list[str], *, env: dict[str, str]) -> tuple[SimpleNamespace, SimpleNamespace]:
-        assert binding in ("legacy", "matched"), "the unverified fast path started a Manager"
+        assert binding in ("legacy", "matched", "alternate"), "the unverified fast path started a Manager"
         assert command == [manager, "--resident-picker", "--project", "sample"]
         assert env["WORKTREE_MANAGER_ROOT"] == str(selected_root)
         assert json.loads(env[picker_fast_entry.BOOTSTRAP_ENV]) == handoff
@@ -234,32 +251,38 @@ def test_fast_entry_launches_only_the_manager_verified_by_the_monitor(
 
     monkeypatch.setattr(terminal_launch, "select_receiver", select)
     monkeypatch.setattr(agent_procutil, "spawn_sync_in_kill_on_close_job", spawn)
-    admitted = binding in ("legacy", "matched")
+    admitted = binding in ("legacy", "matched", "alternate")
     assert picker_fast_entry.dispatch(["--project", "sample"]) == (19 if admitted else None)
     assert closed == ([True] if admitted else [])
     assert not requests and not commands and not released
     assert not (directory / "attached").exists()
 
 
-@pytest.mark.parametrize("qualified", [False, True])
+@pytest.mark.parametrize("contract", ["version-pinned", "old-wire", "qualified", "alternate", "wrong-provider"])
 def test_fast_entry_requires_the_monitor_to_verify_versionless_manager_binding(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qualified: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contract: str,
 ) -> None:
     (tmp_path / "status-monitor-control.token").write_text("fixture", encoding="utf-8")
     monkeypatch.setattr(routing, "read_active_endpoint",
                         lambda *_args, **_kwargs: SimpleNamespace(client_host="127.0.0.1", port=1))
-    command = tmp_path / "worktree-manager" if qualified else tmp_path / "versions" / "old" / "worktree-manager"
+    command = tmp_path / "worktree-manager" if contract != "version-pinned" else tmp_path / "versions" / "old" / "worktree-manager"
     result: dict[str, object] = {
         "ok": True, "contract_version": 1, "runtime_root": str(tmp_path),
         "bootstrap": {"version": 1, "project": "sample", "headless": False},
         "manager_command": [str(command), "--resident-picker"],
     }
-    if qualified:
+    monkeypatch.delenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", raising=False)
+    if contract != "version-pinned":
         result["versionless_manager_binding"] = True
+    if contract != "old-wire":
+        result["provider"] = "alternate" if contract in ("alternate", "wrong-provider") else "worktree-manager"
+    if contract in ("alternate", "wrong-provider"):
+        monkeypatch.setenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER",
+                           "alternate" if contract == "alternate" else "worktree-manager")
     response = (json.dumps({"version": 1, "result": result}) + "\n").encode()
     wire = SimpleNamespace(sendall=lambda _: None, settimeout=lambda _: None, recv=lambda _: response)
     monkeypatch.setattr("socket.create_connection", lambda *_args, **_kwargs: nullcontext(wire))
-    assert picker_fast_entry._request(tmp_path, "sample") == (result if qualified else None)
+    assert picker_fast_entry._request(tmp_path, "sample") == (result if contract in ("qualified", "alternate") else None)
 
 
 @pytest.mark.parametrize("key", [

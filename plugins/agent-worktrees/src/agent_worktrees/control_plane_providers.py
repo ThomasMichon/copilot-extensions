@@ -47,6 +47,7 @@ class _ControlPlaneProviderManifest:
     resident_picker_session_root: str = ""
     layout_bound: bool = False
     binding_unavailable: bool = False
+    application_bound: bool = False
 
 
 def _parse_comparable_version(text: str) -> tuple[int, int, int, int] | None:
@@ -258,7 +259,7 @@ def _bind_manager_application_card(manifest: _ControlPlaneProviderManifest) -> _
     resident = (*command, "--resident-picker") if manifest.resident_picker_command else ()
     return replace(
         manifest, command=command, resident_picker_command=resident,
-        provider_root=str(root), layout_bound=True,
+        provider_root=str(root), layout_bound=True, application_bound=True,
     )
 
 

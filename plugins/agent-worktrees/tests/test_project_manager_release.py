@@ -280,7 +280,7 @@ def test_prepare_project_manager_release(
         "current-reader": [], "adoption-changed": ["lease", "release"],
         "prepared": ["lease", "launch", "release"], "child-refused": ["lease", "launch", "release"],
         "cleanup": ["lease", "launch", "retry", "retry", "release"],
-        "permanent-cleanup": ["lease", "launch", "lease", "release", "release"],
+        "permanent-cleanup": ["lease", "launch", "release"],
     }[outcome]
 
 
@@ -328,8 +328,50 @@ def test_restart_only_archives_positive_stage_settlement(tmp_path: Path, phase: 
         assert evidence.is_file()
 
 
+def test_exited_publisher_requires_installer_reconciliation_before_archiving(tmp_path: Path) -> None:
+    from agent_procutil import no_window_kwargs
+    from zdd.diagnostics import process_start_time
+
+    workspace = tmp_path / "manager-project-release-stage"
+    workspace.mkdir()
+    evidence = workspace / "adoption.json"
+    evidence.write_bytes(b"fixture publication evidence")
+    publication = _staging_publication()
+    with subprocess.Popen(
+        [sys.executable, "-I", "-B", "-c", "import sys; sys.stdin.buffer.read(1)"],
+        stdin=subprocess.PIPE, **no_window_kwargs(),
+    ) as worker:
+        identity = process_start_time(worker.pid)
+        assert worker.stdin is not None and identity
+        stage = manager_release_custody.StageWorkspace(workspace, worker.pid, identity)
+        stage.begin_publication("2.0.0", "b" * 64)
+        retry = Mock()
+        with pytest.raises(RuntimeError, match="staging is fenced"):
+            manager_release_custody.reconcile_previous_publication(tmp_path, publication, retry)
+        worker.stdin.write(b"x")
+        worker.stdin.flush()
+        assert worker.wait(timeout=10) == 0
+    with pytest.raises(RuntimeError, match="staging is fenced"):
+        manager_release_custody.reconcile_previous_publication(tmp_path, publication, retry)
+    retry.assert_not_called()
+    stage.mark("publisher-exited")
+    with pytest.raises(RuntimeError, match="staging is fenced"):
+        with manager_release_custody.release_staging_workspace(tmp_path, nullcontext(), publication):
+            pytest.fail("staging alone cannot release an unresolved publication")
+    retry.side_effect = manager_recovery.RecoveryPublicationUnconfirmed("no attributable journal")
+    with pytest.raises(manager_recovery.RecoveryPublicationUnconfirmed):
+        manager_release_custody.reconcile_previous_publication(tmp_path, publication, retry)
+    assert evidence.is_file()
+    retry.side_effect = None
+    manager_release_custody.reconcile_previous_publication(tmp_path, publication, retry)
+    retry.assert_called_with(manager_release_custody.PublicationAttempt("2.0.0", "b" * 64))
+    archive = list(tmp_path.glob("manager-project-release-stage-retired-*"))
+    assert not workspace.exists() and len(archive) == 1
+    assert (archive[0] / evidence.name).read_bytes() == b"fixture publication evidence"
+
+
 @pytest.mark.parametrize("outcome", [
-    "published", "prep-timeout", "changed", "unconfirmed", "refused", "foreign-refusal",
+    "published", "prep-timeout", "changed", "unconfirmed", "refused", "foreign-refusal", "rolled-back",
 ])
 def test_staging_is_cancellable_before_the_retained_publication_stage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str,
@@ -351,6 +393,7 @@ def test_staging_is_cancellable_before_the_retained_publication_stage(
         "completion": hashlib.sha256(complete.read_bytes()).hexdigest(), "reused": True,
     })
     entry = tmp_path / "project_manager_update.py"
+    entry.touch()
     adoption = manager_recovery.Adoption(root, (), (), tmp_path / "providers", (), (0, 0, 0, 0))
     events: list[str] = []
 
@@ -389,18 +432,20 @@ def test_staging_is_cancellable_before_the_retained_publication_stage(
         events.append("publish")
         status = 7 if outcome == "unconfirmed" else 0
         stdout = ""
-        if outcome.endswith("refusal") or outcome == "refused":
-            status = 78
+        if outcome in ("refused", "foreign-refusal", "rolled-back"):
+            status = 79 if outcome == "rolled-back" else 78
             stdout = json.dumps({
-                "schema": "worktree-manager.project-release-no-effect",
-                "root": str(root if outcome == "refused" else tmp_path / "foreign"),
+                "schema": f"worktree-manager.project-release-{'rolled-back' if status == 79 else 'no-effect'}",
+                "root": str(tmp_path / "foreign" if outcome == "foreign-refusal" else root),
                 "generation": slot.name,
             })
         completed = subprocess.CompletedProcess(argv, status, stdout, "")
-        no_effect, settled = options["no_effect"], options["on_settled"]
-        assert callable(no_effect) and callable(settled)
+        no_effect, settled, exited = options["no_effect"], options["on_settled"], options["on_unconfirmed_exit"]
+        assert callable(no_effect) and callable(settled) and callable(exited)
         if not status or no_effect(completed):
             settled()
+        else:
+            exited()
         return completed
 
     monkeypatch.setattr(owned_process, "run_caller_owned", stage)
@@ -419,10 +464,11 @@ def test_staging_is_cancellable_before_the_retained_publication_stage(
     elif outcome in ("unconfirmed", "foreign-refusal"):
         with pytest.raises(manager_recovery.RecoveryPublicationUnconfirmed):
             run()
-        assert workspace.phase == "publishing"
+        assert workspace.phase == "publisher-exited"
         assert events == ["stage", "retained", "publish", "released"]
-    elif outcome == "refused":
-        with pytest.raises(manager_recovery.RecoveryRefused, match="refused before activation"):
+    elif outcome in ("refused", "rolled-back"):
+        reason = "rolled back" if outcome == "rolled-back" else "refused before activation"
+        with pytest.raises(manager_recovery.RecoveryRefused, match=reason):
             run()
         assert workspace.phase == "settled"
         assert events == ["stage", "retained", "publish", "released"]

@@ -383,7 +383,7 @@ def _resume_cutover(root: Path, generation: str, record: dict[str, Any], publica
 def _settle_unready_cutover(
     root: Path, refused: _UnreadyCutover, publication: ModuleType, authorize: Callable[[], None],
 ) -> bool:
-    from zdd import routing
+    from zdd import breadcrumb, routing
     from . import mux_daemon_cutover, mux_footprint_handoff, mux_serving_observation
 
     endpoint = refused.endpoint
@@ -394,21 +394,26 @@ def _settle_unready_cutover(
     except OSError:
         return False
     try:
+        directory = mux_daemon_cutover.routing_dir(root)
+        pending = breadcrumb.breadcrumb_path(directory)
+
         def still_owned() -> bool:
             return (
-                routing.read_table(mux_daemon_cutover.routing_dir(root), strict=True) == refused.table
+                routing.read_table(directory, strict=True) == refused.table
                 and _route_state(root, publication) == refused.state
             )
 
         if not still_owned():
             return False
-        try:
-            if mux_serving_observation.observe(root) == {"state": "ready", "generation": endpoint.version}:
-                return still_owned()
-        except mux_serving_observation.ServingObservationError:
-            pass
+        health = mux_serving_observation.probe_publication_health(root, refused.table)
+        if health == "ready":
+            if os.path.lexists(pending):
+                raise ValueError("Manager is serving; retained cutover custody requires reconciliation")
+            return still_owned()
+        if health != "unresponsive" or os.path.lexists(pending):
+            return False
         return mux_footprint_handoff.stop_unready_publication_daemon(
-            root, endpoint, still_owned=still_owned, authorize=authorize,
+            root, endpoint, still_owned=lambda: not os.path.lexists(pending) and still_owned(), authorize=authorize,
         )
     finally:
         lease.release()
@@ -761,7 +766,7 @@ def publish_frontdoor(
 def settle_frontdoors(
     frontdoors: FrontdoorTransaction, activate: Callable[[], None],
     finish: Callable[[], None], *, selected: Callable[[], bool], started: Callable[[], bool],
-    after_activation: Callable[[Path], object] | None, slot: Path,
+    after_activation: Callable[[Path], object] | None, slot: Path, on_rollback: Callable[[], None] | None = None,
 ) -> None:
     committed = False
     try:
@@ -777,14 +782,36 @@ def settle_frontdoors(
         committed = True
         finish()
     finally:
-        if not (committed or started() or frontdoors.selector_unsettled):
+        rolled_back = not (committed or started() or frontdoors.selector_unsettled)
+        if rolled_back:
             frontdoors.recover()
-        if committed or not (started() or frontdoors.selector_unsettled):
+        if committed or rolled_back:
             frontdoors.discard()
+        if rolled_back and on_rollback is not None and _rollback_proved(frontdoors):
+            on_rollback()
+
+
+def _rollback_proved(frontdoors: FrontdoorTransaction) -> bool:
+    from zdd import breadcrumb
+    from .mux_daemon_cutover import routing_dir
+
+    root = frontdoors.root
+    if root is None or "cutover_route" not in frontdoors.cutover_route:
+        return False
+    try:
+        current = _route_state(root, frontdoors.publication)
+        return (
+            (asdict(current) if current is not None else None) == frontdoors.cutover_route["cutover_route"]
+            and not os.path.lexists(breadcrumb.breadcrumb_path(routing_dir(root)))
+            and not frontdoors.has_rollback(list(frontdoors.originals))
+        )
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
 def settle_pending_manager_publication(
     root: Path, incoming: str | None = None, *, authorize_cold_takeover: Callable[[], None] | None = None,
+    recover_generation: str | None = None,
 ) -> tuple[str | None, str | None] | None:
     """Settle an attributable older Manager publication before admitting fresh inputs."""
     from . import self_install as owner
@@ -806,6 +833,10 @@ def settle_pending_manager_publication(
         bound_root, records = _pending_installation(root, targets, supported, publication)
     if not records:
         return None
+    if recover_generation is not None and (
+        bound_root != root or any(record.get("generation") != recover_generation for record in records.values())
+    ):
+        raise ValueError("Manager recovery journals do not belong to the attempted generation")
     pending = FrontdoorTransaction(publication, bound_root)
     with runtime._publication_lease(bound_root):
         extra: set[Path] = set()
@@ -846,6 +877,8 @@ def settle_pending_manager_publication(
                 reused=True, _resume_required=True,
             )
         previous = generation
+    if recover_generation is not None and pending.has_rollback([*targets, *sorted(extra)]):
+        raise ValueError("Manager recovery left frontdoor custody unsettled")
     return (before, previous) if bound_root == root else None
 
 

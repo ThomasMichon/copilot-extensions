@@ -63,6 +63,12 @@ def _request(root: Path, project: str) -> dict[str, Any] | None:
         or Path(result["runtime_root"]).resolve() != root.resolve()
     ):
         return None
+    provider = result.get("provider")
+    if (
+        not isinstance(provider, str) or not provider
+        or payload["provider"] and provider != payload["provider"]
+    ):
+        return None
     bootstrap, command = result.get("bootstrap"), result.get("manager_command")
     if (
         not isinstance(bootstrap, dict) or type(bootstrap.get("version")) is not int
@@ -90,21 +96,24 @@ def dispatch(argv: list[str]) -> int | None:
         result = _request(root, argv[1])
         if result is None:
             return None
-        from . import control_plane_providers as providers
-
         application_root = result.get("manager_application_root")
-        application_layout = providers._application_layout_selected()
         selected_root = None
-        if application_root is not None or application_layout:
-            if (
-                not isinstance(application_root, str) or not Path(application_root).is_absolute()
-                or not application_layout
-                or Path(result["manager_command"][0]) != providers._application_binstub_path()
-            ):
-                return None
-            selected_root = providers._registered_manager_root()
-            if Path(application_root) != selected_root:
-                return None
+        if result.get("provider") == "worktree-manager":
+            from . import control_plane_providers as providers
+
+            application_layout = providers._application_layout_selected()
+            if application_root is not None or application_layout:
+                if (
+                    not isinstance(application_root, str) or not Path(application_root).is_absolute()
+                    or not application_layout
+                    or Path(result["manager_command"][0]) != providers._application_binstub_path()
+                ):
+                    return None
+                selected_root = providers._registered_manager_root()
+                if Path(application_root) != selected_root:
+                    return None
+        elif application_root is not None:
+            return None
     except (AttributeError, OSError, TypeError, ValueError):
         return None
     from .cli_relearn import guard_agent_interactive_launch

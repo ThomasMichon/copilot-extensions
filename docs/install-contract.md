@@ -119,7 +119,13 @@ An explicit bootstrap repair with live Update Driver custody can settle an
 unresponsive incoming mux daemon from an interrupted publication. It checks
 the recorded route, slot, launch arguments and native process identity under
 cutover custody, and requires confirmed exit before recovering selectors.
-Unattended updates and ambiguous ownership do not authorize a stop.
+A healthy owner with a retained cutover record is preserved. Unattended
+updates and ambiguous ownership or health do not authorize a stop.
+Project release staging can be retried after the publisher proves clean
+rollback. If the publisher exited without proving the outcome, an explicit
+update may ask the installer to reconcile the attempted generation's
+journal. The old staging evidence is archived only after that succeeds;
+an unconfirmed publisher exit or missing journal leaves it fenced.
 
 **Preparing the Manager footprint.**
 

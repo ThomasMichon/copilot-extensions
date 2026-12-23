@@ -859,11 +859,12 @@ def _complete_candidate(
     was_current: bool, before_publish: Callable[[], dict[Path, bytes | None] | None] | None = None,
     after_activate: Callable[[Path], object] | None = None,
     transactional_activation: bool = False,
+    on_rollback: Callable[[], None] | None = None,
 ) -> SelfInstallResult:
     return _complete_slot(
         ready.slot, payload, payload_version(payload), root, previous=previous,
         was_current=was_current, reused=ready.reused, before_publish=before_publish,
-        after_activate=after_activate, transactional_activation=transactional_activation,
+        after_activate=after_activate, transactional_activation=transactional_activation, on_rollback=on_rollback,
     )
 
 
@@ -873,6 +874,7 @@ def _complete_slot(
     before_publish: Callable[[], dict[Path, bytes | None] | None] | None = None,
     after_activate: Callable[[Path], object] | None = None, transactional_activation: bool = False,
     _resume_required: bool = False,
+    on_rollback: Callable[[], None] | None = None,
 ) -> SelfInstallResult:
     if not _resume_required and (settled := settle_pending_manager_publication(root, slot.name)) is not None:
         if settled[0] == previous:
@@ -944,6 +946,7 @@ def _complete_slot(
             ),
             finish_publication, selected=lambda: selected, started=lambda: started or frontdoors.resumed,
             after_activation=after_activate if not transactional_activation else None, slot=slot,
+            on_rollback=on_rollback,
         )
     if interrupted is not None:
         raise interrupted

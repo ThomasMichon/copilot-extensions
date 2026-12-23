@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -12,6 +13,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -39,19 +41,34 @@ class RecoveryPublicationUnconfirmed(RecoveryRefused):
 _retained: dict[Path, tuple[ExitStack, BaseException]] = {}
 _SETTLED_PHASES = frozenset({"prepared", "stage-settled", "settled"})
 _SCHEMA = "worktree-manager.project-release-custody"
+_WORKSPACE = "manager-project-release-stage"
+
+
+@dataclass(frozen=True)
+class PublicationAttempt:
+    generation: str
+    completion: str
 
 
 class StageWorkspace:
     def __init__(self, path: Path, pid: int, birth: str) -> None:
         self.path, self.pid, self.birth = path, pid, birth
         self.phase = "prepared"
+        self.attempt: PublicationAttempt | None = None
+
+    def begin_publication(self, generation: str, completion: str) -> None:
+        self.attempt = PublicationAttempt(generation, completion)
+        self.mark("publishing")
 
     def mark(self, phase: str) -> None:
         temporary = self.path / f".phase-{uuid.uuid4().hex}.tmp"
         self.phase = phase
         try:
             with os.fdopen(os.open(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as file:
-                json.dump({"schema": _SCHEMA, "phase": phase, "pid": self.pid, "birth": self.birth}, file)
+                data = {"schema": _SCHEMA, "phase": phase, "pid": self.pid, "birth": self.birth}
+                if self.attempt is not None:
+                    data.update(generation=self.attempt.generation, completion=self.attempt.completion)
+                json.dump(data, file)
                 file.flush()
                 os.fsync(file.fileno())
             temporary.replace(self.path / "custody.json")
@@ -65,7 +82,9 @@ class StageWorkspace:
             temporary.unlink(missing_ok=True)
 
 
-def _archive_settled(workspace: Path, publication: ModuleType) -> None:
+def _archive_settled(
+    workspace: Path, publication: ModuleType, reconcile: Callable[[PublicationAttempt], None] | None = None,
+) -> None:
     from zdd.process_exit import observe_original_exit
 
     def refuse() -> RuntimeError:
@@ -81,17 +100,74 @@ def _archive_settled(workspace: Path, publication: ModuleType) -> None:
             raise refuse()
         data = json.loads(publication.CopyPublication._bytes(marker, state))
         if (
-            not isinstance(data, dict) or set(data) != {"schema", "phase", "pid", "birth"}
+            not isinstance(data, dict) or set(data) not in (
+                {"schema", "phase", "pid", "birth"},
+                {"schema", "phase", "pid", "birth", "generation", "completion"},
+            )
             or data["schema"] != _SCHEMA or not isinstance(data["phase"], str)
-            or data["phase"] not in _SETTLED_PHASES or type(data["pid"]) is not int or data["pid"] <= 0
+            or type(data["pid"]) is not int or data["pid"] <= 0
             or not isinstance(data["birth"], str) or not data["birth"]
             or not observe_original_exit(data["pid"], data["birth"])
             or publication.state_path(marker, private=True, max_bytes=4096) != state
         ):
             raise refuse()
+        if data["phase"] not in _SETTLED_PHASES:
+            generation, completion = data.get("generation"), data.get("completion")
+            if (
+                data["phase"] != "publisher-exited" or reconcile is None
+                or not isinstance(generation, str) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,255}", generation) is None
+                or generation.endswith(".") or not isinstance(completion, str)
+                or re.fullmatch(r"[0-9a-f]{64}", completion) is None
+            ):
+                raise refuse()
+            reconcile(PublicationAttempt(generation, completion))
+            if publication.state_path(marker, private=True, max_bytes=4096) != state:
+                raise refuse()
         publication._publish_receipt(workspace, workspace.with_name(f"{workspace.name}-retired-{uuid.uuid4().hex}"))
     except (OSError, ValueError, RecursionError) as error:
         raise refuse() from error
+
+
+def reconcile_previous_publication(
+    inputs: Path, publication: ModuleType, reconcile: Callable[[PublicationAttempt], None],
+) -> None:
+    workspace = inputs / _WORKSPACE
+    if os.path.lexists(workspace):
+        with publication.target_leases(inputs, [workspace]):
+            if os.path.lexists(workspace):
+                _archive_settled(workspace, publication, reconcile)
+
+
+def has_retained_publication(inputs: Path) -> bool:
+    return os.path.lexists(inputs / _WORKSPACE)
+
+
+def publication_receipt(
+    result: subprocess.CompletedProcess[str], root: Path, generation: str, outcome: str, *, exit_code: int,
+) -> bool:
+    lines = result.stdout.splitlines()
+    try:
+        return result.returncode == exit_code and bool(lines) and json.loads(lines[-1]) == {
+            "schema": f"worktree-manager.project-release-{outcome}", "root": str(root), "generation": generation,
+        }
+    except (ValueError, RecursionError):
+        return False
+
+
+def explicit_publication_retry(root: Path, project: str, env: dict[str, str]) -> bool:
+    from update_driver import borrowed_custody, core
+
+    custody = borrowed_custody(root=core.default_root(), environ=dict(env))
+    if custody is None:
+        return False
+    with custody:
+        request = core.status(custody.request_id, root=custody.root)
+        spec = request.spec
+        return (
+            request.state == "running" and spec.backend in {"engine", "manager"} and spec.repair
+            and spec.project == project and dict(spec.context).get("WORKTREE_MANAGER_ROOT") == str(root)
+            and not any(arg.split("=", 1)[0] in {"--auto", "--automatic-trigger", "--unattended"} for arg in spec.argv)
+        )
 
 
 def settle_failed_staging(error: OwnedCleanupError) -> None:
@@ -115,6 +191,7 @@ def settle_failed_staging(error: OwnedCleanupError) -> None:
 def await_durable_publication(
     arguments: list[str], *, cwd: Path, env: dict[str, str], timeout: float,
     on_settled: Callable[[], None] | None = None,
+    on_unconfirmed_exit: Callable[[], None] | None = None,
     no_effect: Callable[[subprocess.CompletedProcess[str]], bool] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     # A descendant holding an output handle does not own publication.
@@ -164,6 +241,8 @@ def await_durable_publication(
         confirmed = result.returncode == 0 or (no_effect is not None and no_effect(result))
         if confirmed and on_settled is not None:
             on_settled()
+        if not confirmed and on_unconfirmed_exit is not None:
+            on_unconfirmed_exit()
         if not confirmed and interruption is not None:
             raise RecoveryPublicationUnconfirmed(
                 f"Manager publication outcome is unknown after interrupted wait (exit {result.returncode}); "
@@ -180,7 +259,7 @@ def release_staging_workspace(
 ) -> Iterator[StageWorkspace]:
     from zdd.diagnostics import process_start_time
 
-    workspace = inputs / "manager-project-release-stage"
+    workspace = inputs / _WORKSPACE
     with publication.target_leases(inputs, [workspace]), ExitStack() as owner:
         owner.enter_context(retention)
         if workspace.exists() or workspace.is_symlink():

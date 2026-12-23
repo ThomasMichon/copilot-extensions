@@ -699,11 +699,10 @@ def stop_unready_publication_daemon(
             return observe_original_exit(pid, birth)
         argv = _command_line(pid, timeout=3.0)
         if not (
-            len(argv) == 14 and argv[1:6] == ["-I", "-S", "-B", "-X", "utf8"]
-            and Path(argv[6]) == launcher and argv[7:] == [
-                "-m", "worktree_manager", "mux-daemon", "run",
-                f"--root={root}", f"--listen-port={endpoint.port}", "--passive",
-            ]
+            argv[1:6] == ["-I", "-S", "-B", "-X", "utf8"] and len(argv) >= 12
+            and Path(argv[6]) == launcher
+            and argv[7:12] == ["-m", "worktree_manager", "mux-daemon", "run", f"--root={root}"]
+            and argv[12:] in ([], [f"--listen-port={endpoint.port}", "--passive"])
         ):
             return observe_original_exit(pid, birth)
         authorize()

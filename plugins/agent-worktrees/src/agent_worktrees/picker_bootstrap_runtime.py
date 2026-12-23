@@ -91,20 +91,20 @@ def build(payload: dict[str, Any]) -> dict[str, Any]:
     manifests = providers._discover_control_plane_provider_manifests(
         **({"directory": Path(directory)} if directory is not None else {}),
     )
-    manifest = manifests.get(selected) if selected else (
-        next(iter(manifests.values())) if len(manifests) == 1 else None
-    )
+    if not selected and len(manifests) == 1:
+        selected = next(iter(manifests))
+    manifest = manifests.get(selected)
     if manifest is None or not manifest.resident_picker_command:
         raise ValueError("selected provider does not advertise resident Picker bootstrap")
     result = {
         "bootstrap": bootstrap, "manager_command": list(manifest.resident_picker_command),
-        "versionless_manager_binding": True,
+        "versionless_manager_binding": True, "provider": selected,
     }
-    if getattr(manifest, "layout_bound", False):
+    if getattr(manifest, "application_bound", False):
         result["manager_application_root"] = manifest.provider_root
     session_root = getattr(manifest, "resident_picker_session_root", "")
     if session_root:
-        if manifest.provider == "worktree-manager":
+        if selected == "worktree-manager":
             if manifest.layout_bound:
                 session_root = manifest.provider_root
             elif Path(session_root) != providers._registered_manager_root().absolute():

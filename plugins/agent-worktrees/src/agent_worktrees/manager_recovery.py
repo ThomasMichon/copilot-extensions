@@ -26,9 +26,11 @@ from agent_procutil.owned_process import OwnedCleanupError
 
 from . import control_plane_providers as providers, manager_launch_cli, output, update_events
 from .manager_release_custody import (
-    RecoveryPublicationUnconfirmed as RecoveryPublicationUnconfirmed,
+    PublicationAttempt, RecoveryPublicationUnconfirmed as RecoveryPublicationUnconfirmed,
     RecoveryRefused as RecoveryRefused, StageWorkspace,
-    await_durable_publication as _await_durable_publication, release_staging_workspace, settle_failed_staging,
+    await_durable_publication as _await_durable_publication, explicit_publication_retry,
+    has_retained_publication, publication_receipt, reconcile_previous_publication, release_staging_workspace,
+    settle_failed_staging,
 )
 from .manager_launcher_ownership import _OWNED_STUBS as _OWNED_STUBS
 from .manager_launcher_ownership import (
@@ -47,7 +49,7 @@ class RecoveryTimeout(RecoveryRefused):
     """An owned child timed out after verified process-tree cleanup."""
 
 
-_PUBLICATION_REFUSED = 78
+_CLEAN_PUBLICATION_FAILURES = {78: "no-effect", 79: "rolled-back"}
 
 
 def _ordinary(path: Path, *, directory: bool = False) -> None:
@@ -75,6 +77,48 @@ def _digest(path: Path) -> str | None:
     return hashlib.sha256(value).hexdigest() if value is not None else None
 
 
+def _project_release_scripts() -> Path:
+    scripts = Path(__file__).resolve().parent / "_runtime_assets/scripts"
+    if not scripts.is_relative_to(Path(sys.prefix).resolve()):
+        raise RecoveryRefused("Project release preparation requires the installed Worktrees package")
+    return scripts
+
+
+def _publisher_invocation(root: Path, attempt: PublicationAttempt, entry: Path, runtime: ModuleType) -> list[str]:
+    from .runtime_candidate import _native
+
+    version = attempt.generation
+    slot = _slot(root, version.encode())
+    if slot is None or not runtime.is_complete(root, version) or _digest(slot / ".install-complete.json") != attempt.completion:
+        raise RecoveryRefused("Prepared Manager release changed before publication")
+    python = runtime.slot_python(root, version)
+    if python is None:
+        raise RecoveryRefused("Prepared Manager release has no interpreter")
+    launcher = slot / ".runtime-bootstrap" / "runtime_launcher.py"
+    for path in (python, launcher, entry):
+        _ordinary(path)
+    return [str(_native(python)), "-I", "-S", "-B", "-X", "utf8", str(_native(launcher)), str(_native(entry))]
+
+
+def _reconcile_prior_release(root: Path, project: str, inputs: Path, env: dict[str, str]) -> None:
+    runtime = _runtime_api()
+    publication = runtime._runtime_component("versioned_runtime_publication")
+    entry = _project_release_scripts() / "project_manager_update.py"
+    _ordinary(inputs, directory=True)
+
+    def reconcile(attempt: PublicationAttempt) -> None:
+        if not explicit_publication_retry(root, project, env):
+            raise RecoveryRefused("Manager staging requires an explicit update to reconcile retained publication")
+        with runtime.retention_lease(root, attempt.generation):
+            command = [*_publisher_invocation(root, attempt, entry, runtime),
+                       "--reconcile", str(root), attempt.generation, project]
+            result = _await_durable_publication(command, cwd=root, env=env, timeout=1800)
+        if not publication_receipt(result, root, attempt.generation, "reconciled", exit_code=0):
+            raise RecoveryPublicationUnconfirmed("Manager publication recovery was not confirmed; staging remains fenced")
+
+    reconcile_previous_publication(inputs, publication, reconcile)
+
+
 def prepare_project_manager_release(command: tuple[str, ...], project: str) -> None:
     """Prepare Main before handing the suite update to a retained, incompatible reader."""
     from update_driver import participant_environment
@@ -85,6 +129,14 @@ def prepare_project_manager_release(command: tuple[str, ...], project: str) -> N
     adoption = adopted_manager()
     if adoption is None or tuple(command) != adoption.command:
         return
+    inputs = adoption.root / ".installer-inputs"
+    if has_retained_publication(inputs):
+        _reconcile_prior_release(adoption.root, project, inputs, {
+            **os.environ, **witness, "WORKTREE_MANAGER_ROOT": str(adoption.root),
+        })
+        adoption = adopted_manager(expected_root=adoption.root)
+        if adoption is None or tuple(command) != adoption.command:
+            raise RecoveryRefused("Selected Manager changed during publication recovery")
     slot = _slot(adoption.root, _read(adoption.root / "current-version"))
     if slot is None or (slot / "application.json").exists():
         return
@@ -92,9 +144,7 @@ def prepare_project_manager_release(command: tuple[str, ...], project: str) -> N
     incumbent = _read(slot / "payload/scripts/runtime-input-provider" / helper)
     if incumbent is None:
         return
-    scripts = Path(__file__).resolve().parent / "_runtime_assets/scripts"
-    if not scripts.is_relative_to(Path(sys.prefix).resolve()):
-        raise RecoveryRefused("Project release preparation requires the installed Worktrees package")
+    scripts = _project_release_scripts()
     reader = scripts / "project-manager-release"
     trusted = _read(reader / helper)
     if trusted is None:
@@ -110,7 +160,6 @@ def prepare_project_manager_release(command: tuple[str, ...], project: str) -> N
     runtime = _runtime_api()
     entry = scripts / "project_manager_update.py"
     _ordinary(entry)
-    inputs = adoption.root / ".installer-inputs"
     inputs.mkdir(exist_ok=True)
     _ordinary(inputs, directory=True)
     publication = runtime._runtime_component("versioned_runtime_publication")
@@ -178,36 +227,18 @@ def _stage_and_publish_release(
         raise RecoveryRefused("Manager release preparation returned a foreign slot")
     _ordinary(slot, directory=True)
     with runtime.retention_lease(root, slot.name):
-        if not runtime.is_complete(root, slot.name) or _digest(slot / ".install-complete.json") != receipt["completion"]:
-            raise RecoveryRefused("Prepared Manager release changed before publication")
-        selected_python = runtime.slot_python(root, slot.name)
-        if selected_python is None:
-            raise RecoveryRefused("Prepared Manager release has no interpreter")
-        _ordinary(selected_python)
-        launcher = slot / ".runtime-bootstrap" / "runtime_launcher.py"
-        _ordinary(launcher)
+        attempt = PublicationAttempt(slot.name, receipt["completion"])
+        invocation = _publisher_invocation(root, attempt, entry, runtime)
         adoption.verify()
-        command = [
-            str(_native(selected_python)), "-I", "-S", "-B", "-X", "utf8", str(_native(launcher)),
-            str(_native(entry)), "--publish", str(root), str(evidence), slot.name,
-        ]
+        command = [*invocation, "--publish", str(root), str(evidence), slot.name]
         if receipt["reused"]:
             command.append("--reused")
         if stage is not None:
-            stage.mark("publishing")
-        refused = {
-            "schema": "worktree-manager.project-release-no-effect",
-            "root": str(root), "generation": slot.name,
-        }
+            stage.begin_publication(attempt.generation, attempt.completion)
 
         def no_effect(result: subprocess.CompletedProcess[str]) -> bool:
-            if result.returncode != _PUBLICATION_REFUSED:
-                return False
-            lines = result.stdout.splitlines()
-            try:
-                return bool(lines) and json.loads(lines[-1]) == refused
-            except (ValueError, RecursionError):
-                return False
+            clean = _CLEAN_PUBLICATION_FAILURES.get(result.returncode)
+            return clean is not None and publication_receipt(result, root, slot.name, clean, exit_code=result.returncode)
 
         def publish_settled() -> None:
             if stage is not None:
@@ -216,10 +247,13 @@ def _stage_and_publish_release(
         published = _await_durable_publication(
             command, cwd=cwd, env=environment, timeout=1800,
             on_settled=publish_settled, no_effect=no_effect,
+            on_unconfirmed_exit=(lambda: stage.mark("publisher-exited")) if stage is not None else None,
         )
         if published.returncode:
             detail = update_events.bounded((published.stdout or "") + (published.stderr or ""), 1600, tail=True)
             if no_effect(published):
+                if published.returncode == 79:
+                    raise RecoveryRefused(f"Manager release publication rolled back: {detail}")
                 raise RecoveryRefused(f"Manager release publication refused before activation: {detail}")
             raise RecoveryPublicationUnconfirmed(
                 f"Manager release publication could not be confirmed (exit {published.returncode}): {detail}",

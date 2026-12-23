@@ -1002,6 +1002,12 @@ def test_retry_cold_starts_after_the_exact_persisted_route_owner_exits(
         process.stdin.flush()
         assert process.wait(timeout=10) == 0
     assert process_exit.observe_original_exit(endpoint.pid, endpoint.process_start_time)
+    if with_shutdown_record:
+        with pytest.raises(ValueError, match="do not belong to the attempted generation"):
+            self_install_recovery.settle_pending_manager_publication(root, recover_generation=next_slot.name)
+        assert self_install_recovery.settle_pending_manager_publication(
+            root, recover_generation=prior.name,
+        ) == (prior.name, prior.name)
     starts: list[Path] = []
 
     def cold_start(slot: Path) -> None:
@@ -1017,13 +1023,13 @@ def test_retry_cold_starts_after_the_exact_persisted_route_owner_exits(
     assert not self_install_recovery._journal(stub).exists()
 
 
-@pytest.mark.parametrize("case", ["owned", "foreign-command", "changed-route"])
+@pytest.mark.parametrize("case", ["owned", "cold", "healthy-retained", "foreign-command", "changed-route", "rejected"])
 def test_explicit_repair_recovers_only_the_stranded_incoming_native_daemon(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str,
 ) -> None:
-    from worktree_manager import (
-        mux_daemon_cutover, mux_footprint_handoff, mux_serving_observation, self_install_recovery,
-    )
+    from worktree_manager import mux_daemon_cutover, mux_footprint_handoff, self_install_recovery
+    from work_coalescing_singleton.client import DaemonUnavailable
+    from zdd import breadcrumb
 
     root = tmp_path / "manager"
     prior = fixture_slot(root)
@@ -1037,13 +1043,27 @@ def test_explicit_repair_recovers_only_the_stranded_incoming_native_daemon(
     journal = self_install_recovery._journal(stub)
     reasserted: list[bool] = []
 
-    def unready(_: Path) -> dict[str, Any]:
-        raise mux_serving_observation.ServingObservationError("no response")
+    mux_daemon_cutover.control_token_path(root).write_text("fixture-control", encoding="utf-8")
+    health_reads: list[bool] = []
 
-    monkeypatch.setattr(mux_serving_observation, "observe", unready)
+    class Client:
+        def __init__(self, _address: str, **_options: object) -> None:
+            pass
+
+        def health(self) -> dict[str, object]:
+            health_reads.append(True)
+            if case == "healthy-retained":
+                return {"status": "ready", "active": True, "runtime_generation": prior.name,
+                        "pid": endpoint.pid, "process_start_time": endpoint.process_start_time}
+            if case == "rejected":
+                raise DaemonUnavailable("the peer rejected the request")
+            raise DaemonUnavailable("no response") from ConnectionRefusedError()
+
+    monkeypatch.setattr(mux_daemon_cutover, "ControlClient", Client)
     with subprocess.Popen(
         [getattr(sys, "_base_executable", sys.executable), "-I", "-S", "-B", "-X", "utf8", str(launched),
-         "-m", "worktree_manager", "mux-daemon", "run", f"--root={root}", "--listen-port=46201", "--passive"],
+         "-m", "worktree_manager", "mux-daemon", "run", f"--root={root}",
+         *([] if case == "cold" else ["--listen-port=46201", "--passive"])],
         stdin=subprocess.PIPE, **no_window_kwargs(),
     ) as process:
         try:
@@ -1051,10 +1071,15 @@ def test_explicit_repair_recovers_only_the_stranded_incoming_native_daemon(
                 transaction = self_install_recovery.FrontdoorTransaction(publication, root, prior.name)
                 transaction.retain(stub)
                 transaction.before_cutover()
-                mux_daemon_cutover.publish_route(46201, root=root, pid=process.pid, version=prior.name)
+                endpoint = mux_daemon_cutover.publish_route(46201, root=root, pid=process.pid, version=prior.name)
                 self_install_recovery.publish_frontdoor(
                     stub, "abandoned incoming launcher", publication, publication.replace_selector, transaction.created,
                     transaction.retain, transaction.record_replacement,
+                )
+            if case == "healthy-retained":
+                breadcrumb.write_breadcrumb(
+                    mux_daemon_cutover.routing_dir(root), state="committed", new_port=endpoint.port,
+                    new_pid=endpoint.pid, new_process_start_time=endpoint.process_start_time,
                 )
             uncertain = journal.read_bytes()
             with pytest.raises(ValueError, match="serving custody is unconfirmed"):
@@ -1068,7 +1093,7 @@ def test_explicit_repair_recovers_only_the_stranded_incoming_native_daemon(
                 if case == "changed-route":
                     mux_daemon_cutover.publish_route(46202, root=root, pid=process.pid, version=prior.name)
 
-            if case == "owned":
+            if case in ("owned", "cold"):
                 assert self_install_recovery.settle_pending_manager_publication(
                     root, authorize_cold_takeover=authorize,
                 ) == (prior.name, prior.name)
@@ -1079,15 +1104,49 @@ def test_explicit_repair_recovers_only_the_stranded_incoming_native_daemon(
                 monkeypatch.setattr(
                     mux_footprint_handoff, "_terminate", lambda *_a, **_kw: pytest.fail("unproven process was stopped"),
                 )
-                with pytest.raises(ValueError, match="serving custody is unconfirmed"):
+                message = "Manager is serving" if case == "healthy-retained" else "serving custody is unconfirmed"
+                with pytest.raises(ValueError, match=message):
                     self_install_recovery.settle_pending_manager_publication(root, authorize_cold_takeover=authorize)
                 assert reasserted == ([True] if case == "changed-route" else [])
                 assert process.poll() is None and journal.read_bytes() == uncertain
+                if case == "healthy-retained":
+                    assert health_reads and breadcrumb.breadcrumb_path(mux_daemon_cutover.routing_dir(root)).is_file()
         finally:
             if process.stdin is not None and process.poll() is None:
                 process.stdin.write(b"x")
                 process.stdin.flush()
                 process.wait(timeout=5)
+
+
+@pytest.mark.parametrize("changed_route", [False, True])
+def test_refused_cutover_reports_rollback_only_if_the_original_route_is_preserved(
+    tmp_path: Path, changed_route: bool,
+) -> None:
+    from worktree_manager import mux_daemon_cutover, self_install_recovery
+
+    root = tmp_path / "manager"
+    slot = fixture_slot(root)
+    stub = si.local_bin() / si._primary_binstub_name()
+    before = stub.lstat()
+    proofs: list[bool] = []
+
+    def refused(_slot: Path) -> None:
+        if changed_route:
+            mux_daemon_cutover.publish_route(46201, root=root, pid=os.getpid(), version=slot.name)
+        raise RuntimeError("cutover refused")
+
+    def proved() -> None:
+        assert not self_install_recovery._journal(stub).exists()
+        assert stub.lstat().st_ino == before.st_ino
+        assert (root / "current-version").read_text(encoding="utf-8").strip() == slot.name
+        proofs.append(True)
+
+    with pytest.raises(RuntimeError, match="cutover refused"):
+        si._complete_slot(
+            slot, slot / "payload", slot.name, root, previous=slot.name, was_current=True,
+            reused=True, after_activate=refused, transactional_activation=True, on_rollback=proved,
+        )
+    assert proofs == ([] if changed_route else [True])
 
 
 @pytest.mark.parametrize("attributable", [True, False])

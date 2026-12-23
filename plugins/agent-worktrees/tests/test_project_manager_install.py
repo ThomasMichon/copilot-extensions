@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 import json
+import inspect
 import os
 from pathlib import Path
 import runpy
@@ -14,13 +15,15 @@ from unittest.mock import Mock, call
 import pytest
 
 
-@pytest.mark.parametrize("outcome", ["published", "cutover-refused", "older-publisher", "staged", "custody-lost"])
+@pytest.mark.parametrize("outcome", [
+    "published", "cutover-refused", "rolled-back", "older-publisher", "staged", "custody-lost",
+])
 @pytest.mark.parametrize("packaged_verification", [False, True])
 def test_incoming_installer_publishes_verified_release_with_an_unreadable_card(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
     outcome: str, packaged_verification: bool,
 ) -> None:
-    cutover_failed = outcome == "cutover-refused"
+    cutover_failed = outcome in ("cutover-refused", "rolled-back")
     scripts = Path(__file__).resolve().parents[1] / "scripts"
     wrapper = tmp_path / "project_manager_update.py"
     shutil.copyfile(scripts / wrapper.name, wrapper)
@@ -131,17 +134,27 @@ def test_incoming_installer_publishes_verified_release_with_an_unreadable_card(
         finally:
             events.append("candidate-released")
 
-    def complete(ready: object, payload: Path, selected: Path, **options: object) -> Mock:
+    def complete(
+        ready: object, payload: Path, selected: Path, *, on_rollback: Callable[[], None] | None = None,
+        **options: object,
+    ) -> Mock:
         assert payload == incoming / "payload" and selected == root and options["transactional_activation"] is True
         before, activate = options["before_publish"], options["after_activate"]
         assert callable(before) and callable(activate)
         custody.assert_owned.assert_called_once_with()
         assert before() == checked_commands
-        activate(incoming)
+        try:
+            activate(incoming)
+        except RuntimeError:
+            if outcome == "rolled-back":
+                assert on_rollback is not None
+                on_rollback()
+            raise
         return Mock(action="installed")
 
     installer.candidate.side_effect = candidate
     incoming_owner._complete_candidate.side_effect = complete
+    incoming_owner._complete_candidate.__signature__ = inspect.signature(complete)
     entry = runpy.run_path(str(wrapper))
     entry["stage"](root, evidence)
     receipt = json.loads(capsys.readouterr().out)
@@ -180,10 +193,19 @@ def test_incoming_installer_publishes_verified_release_with_an_unreadable_card(
         }
         incoming_owner._complete_candidate.assert_not_called()
         return
-    if cutover_failed:
+    if outcome == "rolled-back":
+        with pytest.raises(SystemExit) as refused:
+            entry["_publish_command"](root, evidence, incoming.name, reused=True)
+        assert refused.value.code == 79
+        report = capsys.readouterr()
+        assert "Manager cutover failed" in report.err
+        assert json.loads(report.out) == {
+            "schema": "worktree-manager.project-release-rolled-back", "root": str(root), "generation": incoming.name,
+        }
+    elif cutover_failed:
         with pytest.raises(RuntimeError, match="Manager cutover failed"):
             entry["_publish_command"](root, evidence, incoming.name, reused=True)
-        assert "project-release-no-effect" not in capsys.readouterr().out
+        assert "project-release-" not in capsys.readouterr().out
     else:
         publish(root, evidence, incoming.name, reused=True)
     incoming_installer._activate_after_bootstrap_update.assert_called_once_with(root, incoming, start_if_missing=True)
@@ -202,3 +224,43 @@ def test_incoming_publication_refuses_a_slot_from_another_installation(
             tmp_path / "manager", tmp_path / "evidence.json", actual.name, reused=False,
         )
     owner._complete_candidate.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["manual", "automatic", "different-root", "unattributed"])
+def test_reconciliation_receipt_requires_explicit_custody_and_installer_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str,
+) -> None:
+    from update_driver import core
+
+    entry = Path(__file__).resolve().parents[1] / "scripts" / "project_manager_update.py"
+    root = tmp_path / "manager"
+    slot = root / "versions" / "1.2.3"
+    spec = core.RequestSpec(
+        "engine", ("--auto",) if case == "automatic" else (), project="example", repair=True,
+        context=(("WORKTREE_MANAGER_ROOT", str(tmp_path if case == "different-root" else root)),),
+    )
+    custody = SimpleNamespace(request_id="fixture", root=tmp_path, assert_owned=Mock())
+    owner = Mock()
+    owner._runtime_installer.return_value._installation_custody.return_value = nullcontext(custody)
+    settle = Mock(return_value=None if case == "unattributed" else ("1.0.0", "1.0.0"))
+    monkeypatch.setitem(sys.modules, "worktree_manager", Mock(
+        self_install=owner, self_install_recovery=Mock(settle_pending_manager_publication=settle),
+    ))
+    monkeypatch.setitem(sys.modules, "worktree_manager.runtime_identity", Mock(running_slot=lambda: slot))
+    monkeypatch.setattr(core, "status", Mock(return_value=SimpleNamespace(spec=spec, state="running")))
+    reconcile = runpy.run_path(str(entry))["reconcile"]
+    if case == "manual":
+        reconcile(root, slot.name, "example")
+        assert json.loads(capsys.readouterr().out) == {
+            "schema": "worktree-manager.project-release-reconciled", "root": str(root), "generation": slot.name,
+        }
+    else:
+        reason = "no attributable" if case == "unattributed" else "explicit root-bound"
+        with pytest.raises(RuntimeError, match=reason):
+            reconcile(root, slot.name, "example")
+        assert not capsys.readouterr().out
+    if case in ("manual", "unattributed"):
+        custody.assert_owned.assert_called_once_with()
+        settle.assert_called_once_with(root, recover_generation=slot.name)
+    else:
+        settle.assert_not_called()
