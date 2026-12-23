@@ -1,24 +1,24 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 import yaml
-from machine_transport import LocalExecutionContext
 
 from agent_worktrees import __main__ as cli
 from agent_worktrees import (
-    app_footprint, project_state, record_reporting, registry_paths, repos, session_projection,
-    sessions, tracking, tracking_controller_relations,
+    app_footprint, config, config_authority, execution_spaces, project_state, registry_paths,
+    repos, session_projection, sessions, tracking, tracking_controller_relations,
 )
 
 
 @pytest.mark.parametrize(
     "evidence",
     [
-        "direct", "same_repo_anchor", "remote_anchor", "own_parent_session", "missing",
-        "stale", "ambiguous", "rebuilt", "restored", "delegated", "unregistered",
+        "direct", "same_repo_anchor", "remote_anchor", "invalid_machine", "own_parent_session",
+        "missing", "stale", "ambiguous", "rebuilt", "restored", "delegated", "unregistered",
         "re_registered", "legacy", "legacy_owner", "legacy_parent", "missing_repo",
         "missing_branch", "invalid_origin", "unknown_controller", "inaccessible",
         "invalid_session_state", "duplicate_session",
@@ -38,10 +38,9 @@ def test_session_binding_telemetry_origin(
     registry.write_text(f"repos:\n  example:\n    remote: {remote}\n", encoding="utf-8")
     monkeypatch.setattr(repos, "_repos_yaml_path", lambda: registry)
     monkeypatch.setattr(app_footprint, "current", lambda: None)
-    monkeypatch.setattr(
-        record_reporting, "current_context",
-        lambda project: LocalExecutionContext("test", "test", "windows", "test"),
-    )
+    base_config = config.load_project_config("example")
+    monkeypatch.setattr(execution_spaces, "_hostname", lambda: "reported-host")
+    monkeypatch.setattr(execution_spaces, "registry_for_config", lambda config: {})
     monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(tmp_path / "context.json"))
     monkeypatch.setattr(registry_paths, "registry_root", lambda legacy_root=None: tmp_path)
     monkeypatch.setattr(
@@ -50,6 +49,13 @@ def test_session_binding_telemetry_origin(
     )
     project_tracking = project_state.ensure_project_state("example") / "worktrees"
     project_tracking.mkdir()
+
+    def authority_config(name: str, *, path: Path) -> config.Config:
+        assert name == "example" and path == project_tracking.parent / "config.yaml"
+        binding = " " if evidence == "invalid_machine" else "configured"
+        return replace(base_config, configured_machine=binding)
+
+    monkeypatch.setattr(config_authority, "load_project_authority_config", authority_config)
 
     path = project_tracking / "wt-a.yaml"
     session = {"session_id": "session-a", "started_at": "2026-01-01T00:00:00"}
@@ -77,8 +83,8 @@ def test_session_binding_telemetry_origin(
         data["parent_session"] = "another-session"
     elif evidence == "delegated":
         data["caller_worktree"] = "parent-wt"
-    elif evidence in {"same_repo_anchor", "remote_anchor"}:
-        machine = "test" if evidence == "same_repo_anchor" else "another-host"
+    elif evidence in {"same_repo_anchor", "remote_anchor", "invalid_machine"}:
+        machine = "reported-host" if evidence == "remote_anchor" else "configured"
         owner_ref = f"{machine}/example/@anchor"
         data["owner_ref"] = owner_ref
         relations, revision = tracking_controller_relations._derive_initial_controller_relations(

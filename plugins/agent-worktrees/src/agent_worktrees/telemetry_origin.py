@@ -8,7 +8,8 @@ from pathlib import Path
 import yaml
 
 from . import (
-    app_footprint, project_state, record_reporting, session_projection, tracking, tracking_claims,
+    app_footprint, config_authority, execution_spaces, project_state, session_projection,
+    tracking, tracking_claims,
 )
 
 SCHEMA = "agent-worktrees.telemetry-origin.v1"
@@ -52,7 +53,7 @@ def _read_record(
         return None
 
 
-def _has_delegation(record: tracking.WorktreeRecord) -> bool:
+def _has_delegation(record: tracking.WorktreeRecord, state_root: Path) -> bool:
     if record.parent_session and record.session_entry(record.parent_session) is None:
         return True
     if not record.owner_ref:
@@ -60,7 +61,10 @@ def _has_delegation(record: tracking.WorktreeRecord) -> bool:
     ref = tracking_claims.parse_claim_ref(record.owner_ref)
     if not (ref and ref.is_anchor and ref.project == record.repo and not ref.session):
         return True
-    local = record_reporting.current_context(record.repo)
+    config = config_authority.load_project_authority_config(
+        record.repo, path=state_root / "config.yaml",
+    )
+    local = execution_spaces.current_execution_context(config)
     if ref.machine != local.execution_machine:
         return True
     return any(
@@ -105,7 +109,7 @@ def _direct_origin(session_id: str) -> dict[str, str] | None:
         or record.caller_worktree
         or record.dispatch_attempt is not None
         or record.dispatch_attempt_opaque
-        or _has_delegation(record)
+        or _has_delegation(record, root)
     ):
         return None
     entry = record.session_entry(session_id)
@@ -124,7 +128,7 @@ def origin_report(session_id: str | None) -> dict[str, object]:
     """Project a direct origin for an exact, owner-supplied session identity."""
     try:
         origin = _direct_origin(session_id) if session_id else None
-    except (OSError, TypeError, ValueError, yaml.YAMLError):
+    except (execution_spaces.ExecutionSpaceError, OSError, TypeError, ValueError, yaml.YAMLError):
         origin = None
     return {
         "schema": SCHEMA,
