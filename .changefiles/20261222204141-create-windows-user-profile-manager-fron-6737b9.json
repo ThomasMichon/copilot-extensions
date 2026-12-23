@@ -1,0 +1,9 @@
+{
+  "comment": "Create Windows user-profile Manager frontdoors with stable user ownership",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

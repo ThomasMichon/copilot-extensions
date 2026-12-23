@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -51,6 +52,52 @@ def test_full_publication_covers_all_commands_and_neutral_setup(
     assert not install._binstubs_are_stale(application_slot=slot)
     (global_bin / "worktree-manager-install.cmd").write_bytes(b"edited")
     assert install._binstubs_are_stale(application_slot=slot)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows profile ACLs")
+def test_windows_profile_frontdoors_do_not_inherit_the_default_descriptor(
+    application: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    from agent_procutil import _daemon_instance_owner as owner
+
+    slot, global_bin = application
+    profile = global_bin.parent
+    monkeypatch.setenv("USERPROFILE", str(profile))
+    registry = profile / "registry" / "providers"
+    monkeypatch.setenv(install.CONTROL_PLANE_PROVIDERS_DIR_ENV, str(registry))
+    monkeypatch.setattr(install, "_expected_control_plane_provider_manifest", lambda *a, **k: {
+        "provider": "example",
+    })
+
+    install._deploy_binstubs()
+    install._deploy_binstubs(application_slot=slot)
+    provider = install._write_control_plane_provider_manifest(root=slot.parent.parent)
+    assert json.loads(provider.read_text(encoding="utf-8")) == {"provider": "example"}
+
+    security = c.WinDLL("advapi32", use_last_error=True)
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    security.GetNamedSecurityInfoW.argtypes = [
+        w.LPWSTR, c.c_int, w.DWORD, w.LPVOID, w.LPVOID, w.LPVOID, w.LPVOID, c.POINTER(w.LPVOID),
+    ]
+    security.GetNamedSecurityInfoW.restype = w.DWORD
+    security.GetSecurityDescriptorControl.argtypes = [w.LPVOID, c.POINTER(w.USHORT), c.POINTER(w.DWORD)]
+    security.GetSecurityDescriptorControl.restype = w.BOOL
+    kernel.LocalFree.argtypes = [w.LPVOID]
+    kernel.LocalFree.restype = w.LPVOID
+    user = owner._current_sids(os.getpid())[0]
+    app_bin = slot.parent.parent / "bin"
+    for path in (global_bin, app_bin, registry.parent, registry, provider, *install._expected_frontdoor_contents(slot)):
+        assert owner._path_owner_sid(path) == user
+        descriptor, control, revision = w.LPVOID(), w.USHORT(), w.DWORD()
+        assert security.GetNamedSecurityInfoW(str(path), 1, 4, None, None, None, None, c.byref(descriptor)) == 0
+        try:
+            assert security.GetSecurityDescriptorControl(descriptor, c.byref(control), c.byref(revision))
+            assert control.value & 0x1000, f"{path} inherited its DACL"
+        finally:
+            kernel.LocalFree(descriptor)
 
 
 def test_selected_older_launcher_api_is_a_replacement_gap_not_a_status_error(

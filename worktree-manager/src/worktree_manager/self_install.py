@@ -26,7 +26,6 @@ import shutil
 import subprocess
 import sys
 import time
-import uuid
 from contextlib import ExitStack
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -39,6 +38,11 @@ import worktree_manager
 from .runtime_identity import (
     running_payload_dir as running_payload_dir,
     runtime_scripts as _runtime_resource_scripts,
+)
+from .self_install_frontdoor_files import (
+    ensure_output_directory,
+    is_windows_profile_output,
+    staged_output,
 )
 from .self_install_runtime import (
     load_runtime_installer as _load_runtime_installer,
@@ -270,23 +274,14 @@ def _write_control_plane_provider_manifest(
     payload_dir: Path | None = None, *, root: Path | None = None
 ) -> Path:
     path = _control_plane_provider_manifest_path(payload_dir, root=root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # A unique per-writer temp name -- a concurrent repair (two
-    # worktree-manager instances independently detecting and fixing the
-    # same stale manifest) must not race on one shared ``.tmp`` file, where
-    # the loser's os.replace() would raise FileNotFoundError after the
-    # winner already moved it.
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
-    tmp.write_text(
-        json.dumps(
-            _expected_control_plane_provider_manifest(payload_dir, root=root),
-            indent=2,
-            sort_keys=True,
-        )
-        + "\n",
-        encoding="utf-8",
+    ensure_output_directory(path.parent)
+    body = json.dumps(
+        _expected_control_plane_provider_manifest(payload_dir, root=root),
+        indent=2,
+        sort_keys=True,
     )
-    _replace_with_retry(tmp, path)
+    with staged_output(path, (body + "\n").replace("\n", os.linesep).encode("utf-8")) as temporary:
+        _replace_with_retry(temporary, path)
     return path
 
 
@@ -559,7 +554,8 @@ def _deploy_binstubs(
     *, application_slot: Path | None = None, _published: dict[Path, Any] | None = None,
 ) -> list[Path]:
     lb = local_bin()
-    lb.mkdir(parents=True, exist_ok=True)
+    ensure_output_directory(lb)
+    directories = {lb}
     written: list[Path] = []
     contents = _expected_frontdoor_contents(application_slot)
     if application_slot is not None:
@@ -568,29 +564,25 @@ def _deploy_binstubs(
                 raise RuntimeError(f"Foreign Manager command preserved: {path}")
     # Explicit installation owns these named outputs, not their historical byte template.
     for p, body in contents.items():
-        p.parent.mkdir(parents=True, exist_ok=True)
-        if application_slot is None:
+        if p.parent not in directories:
+            ensure_output_directory(p.parent)
+            directories.add(p.parent)
+        if application_slot is None and not is_windows_profile_output(p):
             p.write_text(body, encoding="utf-8", newline="")
             if os.name != "nt":
                 p.chmod(0o755)
         else:
-            publication = _runtime_installer().runtime._runtime_component("versioned_runtime_publication")
-            temporary = p.with_name(f".{p.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
-            try:
-                with temporary.open("xb") as stream:
-                    stream.write(body.encode("utf-8"))
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                if os.name != "nt":
-                    temporary.chmod(0o755)
-                created = publication.state_path(temporary)
+            with staged_output(p, body.encode("utf-8"), executable=True) as temporary:
+                publication = (
+                    _runtime_installer().runtime._runtime_component("versioned_runtime_publication")
+                    if application_slot is not None else None
+                )
+                created = publication.state_path(temporary) if publication is not None else None
                 _replace_with_retry(temporary, p)
-                if _published is not None:
+                if publication is not None and _published is not None:
                     _published[p] = created
-                if publication.state_path(p) != created:
+                if publication is not None and publication.state_path(p) != created:
                     raise RuntimeError(f"Manager command changed during publication: {p}")
-            finally:
-                temporary.unlink(missing_ok=True)
         if p.parent == lb:
             written.append(p)
     return written
@@ -855,6 +847,9 @@ def _complete_slot(
         ),
                    _control_plane_provider_manifest_path(payload, root=root)]
         if not leased:
+            for parent in sorted({path.parent for path in targets}):
+                if is_windows_profile_output(parent):
+                    ensure_output_directory(parent)
             publication_custody.enter_context(publication.target_leases(root, targets))
             leased = True
         if application_slot is not None and not baseline:

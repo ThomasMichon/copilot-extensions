@@ -80,6 +80,13 @@ records the read-only default, new app-root selection and failure boundaries.
 This initial consumer is not complete promotion/Manager-reference adoption;
 the receiving effort retains those pending gates.
 
+On Windows, Manager frontdoor publication creates new user-profile command
+and provider directories and stages their files with the token user as
+owner and a protected DACL, not the elevated token's default owner or
+inherited descriptor. This applies only to declared frontdoor outputs;
+existing directory permissions and machine-scope destinations are not
+rewritten. Existing ownership proof and real access failures still apply.
+
 **Preparing the Manager footprint.**
 
 The repository tooling entry `tools/application_footprint.py` prepares the
