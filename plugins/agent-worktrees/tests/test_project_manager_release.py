@@ -331,8 +331,8 @@ def test_restart_only_archives_positive_stage_settlement(tmp_path: Path, phase: 
         assert evidence.is_file()
 
 
-@pytest.mark.parametrize("claimed", [False, True])
-def test_explicit_retry_archives_only_unclaimed_staging(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, claimed: bool) -> None:
+@pytest.mark.parametrize("phase", ["unclaimed", "before-start", "started", "settled", "live", "foreign", "legacy"])
+def test_explicit_retry_archives_only_proven_settled_staging(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str) -> None:
     from zdd import process_exit
 
     workspace = tmp_path / "manager-project-release-stage"
@@ -340,11 +340,26 @@ def test_explicit_retry_archives_only_unclaimed_staging(tmp_path: Path, monkeypa
     publication = _staging_publication()
     stage = manager_release_custody.StageWorkspace(workspace, 42, "original birth", publication)
     token = stage.start_staging({})["WORKTREE_MANAGER_STAGE_ATTEMPT"]
-    monkeypatch.setattr(process_exit, "observe_original_exit", lambda pid, birth: (pid, birth) == (42, "original birth"))
-    if claimed:
-        (workspace / "stager.json").write_text(json.dumps({"stage_token": token}), encoding="utf-8")
+    monkeypatch.setattr(process_exit, "observe_original_exit", lambda pid, birth: (pid, birth) in (
+        [(42, "original birth")] + ([] if phase == "live" else [(43, "stager birth")])
+    ))
+    binding = {"root": str(tmp_path.parent), "stage_token": token}
+    if phase != "unclaimed":
+        (workspace / "stager.json").write_text(json.dumps({
+            **binding, "stage_token": "unrelated" if phase == "foreign" else token,
+            "schema": "worktree-manager.project-release-stager", "pid": 43, "birth": "stager birth",
+            "revision": 1 if phase == "legacy" else 2,
+        }), encoding="utf-8")
+    if phase in ("started", "settled", "live", "foreign"):
+        (workspace / "staging-started.json").write_text(json.dumps({
+            **binding, "schema": "worktree-manager.project-release-staging-started",
+        }), encoding="utf-8")
+    if phase in ("settled", "live", "foreign"):
+        (workspace / "staging-settled.json").write_text(json.dumps({
+            **binding, "schema": "worktree-manager.project-release-staging-settled",
+        }), encoding="utf-8")
     authorize, reconcile = Mock(), Mock()
-    if claimed:
+    if phase not in ("unclaimed", "before-start", "settled"):
         with pytest.raises(RuntimeError, match="staging is fenced"):
             manager_release_custody.reconcile_previous_publication(tmp_path, publication, reconcile, authorize)
         assert workspace.is_dir()
@@ -354,6 +369,40 @@ def test_explicit_retry_archives_only_unclaimed_staging(tmp_path: Path, monkeypa
         assert not workspace.exists() and (archive / "custody.json").is_file()
     authorize.assert_called_once_with()
     reconcile.assert_not_called()
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_bound_project_update_settles_retained_attempt_before_probing_missing_launcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, allowed: bool,
+) -> None:
+    root = tmp_path / "manager"
+    inputs = root / ".installer-inputs"
+    (inputs / "manager-project-release-stage").mkdir(parents=True)
+    launcher = tmp_path / "worktree-manager"
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(root))
+    monkeypatch.setattr(update_driver, "participant_environment", lambda: {"TEST_CUSTODY": "fixture"})
+    monkeypatch.setattr(manager_release_custody, "explicit_publication_retry", Mock(return_value=allowed))
+    monkeypatch.setattr(manager_recovery, "_registration", Mock(
+        return_value=(SimpleNamespace(provider="worktree-manager", provider_root=str(root)), ()),
+    ))
+
+    def restore(*_args: object) -> None:
+        assert not launcher.exists()
+        launcher.touch()
+
+    recover = Mock(side_effect=restore)
+    monkeypatch.setattr(manager_recovery, "_reconcile_prior_release", recover)
+    monkeypatch.setattr(config, "active_project", lambda: "example")
+    monkeypatch.setattr(update_cli, "_usable_worktree_manager", lambda: str(launcher) if launcher.exists() else None)
+    handoff = Mock(return_value=23)
+    monkeypatch.setattr(update_cli, "_exec_worktree_manager", handoff)
+    assert update_cli.manager_handoff(argparse.Namespace()) == (23 if allowed else None)
+    if allowed:
+        recover.assert_called_once()
+        assert handoff.call_args.args[:2] == (str(launcher), "example")
+    else:
+        recover.assert_not_called()
+        handoff.assert_not_called()
 
 
 @pytest.mark.parametrize("registered", [False, True])

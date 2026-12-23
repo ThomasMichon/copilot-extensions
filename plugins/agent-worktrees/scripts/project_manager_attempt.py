@@ -157,5 +157,7 @@ def open_staging(root: Path, evidence: Path, token: str, publication: ModuleType
             or attempt.read("stager.json") is not None
         ):
             raise ValueError("Manager staging custody has changed")
-        attempt.claim("stager.json", "worktree-manager.project-release-stager")
+        attempt.claim("stager.json", "worktree-manager.project-release-stager", revision=2)
+        attempt._write("staging-started.json", {**attempt.binding, "schema": "worktree-manager.project-release-staging-started"})
         yield
+        attempt._write("staging-settled.json", {**attempt.binding, "schema": "worktree-manager.project-release-staging-settled"})

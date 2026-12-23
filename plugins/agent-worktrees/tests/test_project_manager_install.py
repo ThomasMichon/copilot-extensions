@@ -254,6 +254,8 @@ def test_native_attempt_registers_before_effects_and_reopens_only_its_receipt(
     stage_token = stage.start_staging({})["WORKTREE_MANAGER_STAGE_ATTEMPT"]
     with protocol["open_staging"](root, evidence, stage_token, publication):
         assert json.loads((workspace / "stager.json").read_bytes())["stage_token"] == stage_token
+        assert not (workspace / "staging-settled.json").exists()
+    assert json.loads((workspace / "staging-settled.json").read_bytes())["stage_token"] == stage_token
     with pytest.raises(ValueError, match="staging custody has changed"):
         with protocol["open_staging"](root, evidence, stage_token, publication):
             pytest.fail("the staging claim is single-use")
@@ -359,7 +361,6 @@ def test_reconciliation_receipt_requires_explicit_custody_and_installer_proof(
     else:
         open_attempt.assert_not_called()
         settle.assert_not_called()
-    if case == "manual":
-        validator.assert_called_once_with(root)
-    else:
-        validator.assert_not_called()
+    assert validator.call_args_list == [call(root)] * (
+        2 if case == "manual" else 0 if case in ("automatic", "different-root") else 1
+    )

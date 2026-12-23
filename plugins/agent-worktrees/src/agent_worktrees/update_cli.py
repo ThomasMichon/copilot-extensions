@@ -234,6 +234,13 @@ def manager_handoff(args: argparse.Namespace) -> int | None:
     if getattr(args, "target", None) is not None or getattr(args, "phase", None):
         return None
     if not getattr(args, "no_manager", False):
+        from .manager_release_custody import reconcile_project_manager_release
+
+        try:
+            reconcile_project_manager_release(cfg.active_project())
+        except (OSError, RuntimeError, ValueError) as error:
+            output.err(str(error))
+            return 1
         mgr = _usable_worktree_manager()
         if mgr:
             update_context_env = getattr(

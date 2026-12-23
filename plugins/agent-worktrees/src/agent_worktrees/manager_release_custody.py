@@ -138,7 +138,9 @@ def _archive_settled(
             authorize()
             inputs = workspace.parent
             with publication.target_leases(inputs, [inputs / "manager-project-release-stager"]):
-                if any(os.path.lexists(workspace / name) for name in ("stager.json", "publisher.json", "settlement.json")):
+                if any(os.path.lexists(workspace / name) for name in ("publisher.json", "settlement.json", "effects.json")):
+                    raise refuse()
+                if not _staging_settled(workspace, stage_token, publication, observe_original_exit):
                     raise refuse()
                 archive()
             return
@@ -179,6 +181,59 @@ def _archive_settled(
         archive()
     except (OSError, ValueError, RecursionError) as error:
         raise refuse() from error
+
+
+def _staging_settled(
+    workspace: Path, token: str, publication: ModuleType, exited: Callable[[int, str], bool],
+) -> bool:
+    def read(name: str) -> object:
+        path = workspace / name
+        state = publication.state_path(path, private=True, max_bytes=4096)
+        return None if state is None else json.loads(
+            publication.CopyPublication._bytes(path, state), object_pairs_hook=publication._pairs,
+        )
+
+    claim = read("stager.json")
+    started = read("staging-started.json")
+    settled = read("staging-settled.json")
+    if claim is None:
+        return started is None and settled is None
+    binding = {"root": str(workspace.parent.parent), "stage_token": token}
+    if (
+        not isinstance(claim, dict) or claim.get("schema") != "worktree-manager.project-release-stager"
+        or any(claim.get(key) != value for key, value in binding.items())
+        or type(pid := claim.get("pid")) is not int or pid <= 0
+        or not isinstance(birth := claim.get("birth"), str) or not birth or not exited(pid, birth)
+    ):
+        return False
+    if started is None:
+        return claim.get("revision") == 2 and settled is None
+    return (
+        started == {**binding, "schema": "worktree-manager.project-release-staging-started"}
+        and settled == {**binding, "schema": "worktree-manager.project-release-staging-settled"}
+    )
+
+
+def reconcile_project_manager_release(project: str | None) -> None:
+    """Settle an explicitly bound interrupted project update before probing its launcher."""
+    from update_driver import participant_environment
+    from . import control_plane_providers as providers, manager_recovery
+
+    configured = os.environ.get("WORKTREE_MANAGER_ROOT")
+    witness = participant_environment()
+    if not project or not configured or not witness:
+        return
+    root = Path(configured)
+    inputs = root / ".installer-inputs"
+    environment = {**os.environ, **witness}
+    if not root.is_absolute() or not has_retained_publication(inputs) or not explicit_publication_retry(root, project, environment):
+        return
+    selected, _ = manager_recovery._registration(
+        providers._machine_control_plane_providers_dir(), root=root, advisory_cards="canonical",
+    )
+    if selected is None or selected.provider != "worktree-manager" or Path(selected.provider_root) != root:
+        raise RecoveryRefused("Manager recovery does not match the selected installation")
+    manager_recovery._reconcile_prior_release(root, project, inputs, environment)
 
 
 def reconcile_previous_publication(

@@ -678,6 +678,37 @@ def test_project_installer_proves_no_effect_on_prepublication_refusal(
     assert not list(si.local_bin().glob("*.manager-rollback.json"))
 
 
+def test_project_effect_marker_failure_preserves_the_reserved_recovery_preimage(tmp_path: Path) -> None:
+    from worktree_manager import self_install_recovery as recovery
+
+    root = tmp_path / "manager"
+    incoming = fixture_slot(root, "2.0.0")
+    incumbent = fixture_slot(root)
+    token = "e" * 32
+    outcomes: list[str] = []
+    primary = si.local_bin() / next(iter(si._expected_binstub_contents(root=root)))
+    journal = recovery._journal(primary)
+    original = primary.read_bytes()
+
+    def fail_marker() -> None:
+        assert json.loads(journal.read_bytes())["project_attempt"] == token
+        assert primary.read_bytes() == original
+        raise OSError("effect marker unavailable")
+
+    with pytest.raises(OSError, match="effect marker unavailable"):
+        si._complete_slot(
+            incoming, incoming / "payload", incoming.name, root,
+            previous=incumbent.name, was_current=False, reused=True, project_attempt=token,
+            record_settlement=outcomes.append, begin_effects=fail_marker,
+            transactional_activation=True, after_activate=lambda _: pytest.fail("startup preceded the effect marker"),
+        )
+    assert outcomes == [] and journal.is_file() and si.current_version(root) == incumbent.name
+    assert recovery.settle_pending_manager_publication(
+        root, recover_generation=incoming.name, project_attempt=token, record_settlement=outcomes.append,
+    ) == (incumbent.name, incumbent.name)
+    assert outcomes == ["reconciled"] and not journal.exists()
+
+
 @pytest.mark.parametrize("drain", [None, False, True])
 def test_ready_cutover_preserves_legacy_breadcrumb_with_unresolved_predecessor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drain: bool | None,
@@ -809,11 +840,13 @@ def test_uninstall_carries_only_exact_previously_published_omitted_commands(
 ) -> None:
     root = tmp_path / "manager-app"
     previous = _application_slot(root, "1.2.3", ["worktree-manager", "worktree-manager-install"])
-    si._complete_slot(previous, previous, previous.name, root, previous=None, was_current=False, reused=False)
-    omitted = {path for path in si.local_bin().iterdir() if path.name in removal.OPTIONAL_FRONTDOORS}
-    assert omitted
+    old_frontdoors = si._complete_slot(previous, previous, previous.name, root, previous=None, was_current=False, reused=False)
     slot = _application_slot(root, "2.0.0", ["worktree-manager"])
-    si._complete_slot(slot, slot, slot.name, root, previous=previous.name, was_current=False, reused=False)
+    new_frontdoors = si._complete_slot(slot, slot, slot.name, root, previous=previous.name, was_current=False, reused=False)
+    omitted = {Path(path) for path in set(old_frontdoors.binstubs) - set(new_frontdoors.binstubs)}
+    assert omitted
+    if os.name == "nt":
+        assert "worktree-manager-install.sh" in {path.name for path in omitted}
     ownership = json.loads((root / removal.FRONTDOOR_PROOF).read_bytes())
     assert set(ownership["omitted"]) == {path.name for path in omitted}
     changed = sorted(omitted)[0]

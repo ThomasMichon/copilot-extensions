@@ -183,17 +183,17 @@ def reconcile(root: Path, generation: str, project: str, token: str) -> None:
                 raise RuntimeError("Manager publication recovery requires an explicit root-bound update")
             custody.assert_owned()
 
-        def authorize_cold_takeover() -> None:
+        def verify_target() -> None:
             reassert()
             importlib.import_module("update_entry").validate_manager_provider(root)
 
-        reassert()
+        verify_target()
         with _attempt(root, generation, token, start=False) as attempt:
             outcome = attempt.settlement()
             if outcome != "no-effect":
                 recovered = self_install_recovery.settle_pending_manager_publication(
                     root, recover_generation=generation, project_attempt=token, record_settlement=attempt.settle,
-                    settlement_known=outcome is not None, authorize_cold_takeover=authorize_cold_takeover,
+                    settlement_known=outcome is not None, authorize_cold_takeover=verify_target,
                 )
                 if recovered is None and outcome is None and not attempt.effects_possible():
                     attempt.settle("no-effect")

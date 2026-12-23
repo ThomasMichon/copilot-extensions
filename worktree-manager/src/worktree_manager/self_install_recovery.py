@@ -661,11 +661,10 @@ class FrontdoorTransaction:
         _retire_backup(path, self.publication, root=self.root, settled=False, project_attempt=self.project_attempt)
         original = self._original(path)
         backup = _reserve_backup(path, original, self.publication, self.root, self.generation, self.project_attempt)
+        self.originals[path] = (backup, original) if backup is not None else None
         self.mark_effects()
         if backup is None:
-            self.originals[path] = None
             return
-        self.originals[path] = (backup, original)
         state, record = _load_journal(path, self.publication)
         if record.get("strategy") != "rename":
             try:

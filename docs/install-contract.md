@@ -134,7 +134,11 @@ installation owner to settle an in-flight publication before downgrading.
 The project publisher records its own PID and native birth before changing
 the installation. A separate attempt-bound marker precedes installation
 effects. An explicit retry can archive unclaimed staging under the claim lease
-or settle an exited publisher that never crossed the effect boundary.
+or staging claimed by an exited child with a durable construction-settlement
+record. It rechecks a root-bound publication before probing the shared launcher
+and can settle an exited publisher that never crossed the effect boundary.
+Writing a rollback preimage does not authorize any frontdoor or daemon change;
+the effect marker must follow that preimage but precede the change.
 Attempts that may have made changes still require journal-based recovery. Commit and verified
 recovery record the outcome in the private workspace before retiring launcher
 journals. That receipt can finish a later retry after journal removal but
