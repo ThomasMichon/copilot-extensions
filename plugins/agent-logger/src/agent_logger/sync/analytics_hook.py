@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tarfile
 import zipfile
@@ -17,12 +18,35 @@ from agent_logger.analytics_pricing import load_rate_card
 from agent_logger.sync.origin import resolve_repo_opt_in
 from agent_logger.sync.timing import timed_call
 
-_POLICY_META_CACHE_VERSION = 1
-_POLICY_META_CACHE_FILENAME = ".policy-meta-cache.json"
+_POLICY_META_CACHE_VERSION = 2
+_POLICY_META_CACHE_FILENAME = "analytics-policy-cache.json"
+_POLICY_CACHE_RELIABLE_CTIME = os.name != "nt"
+_POLICY_WS_FIELDS: tuple[str, ...] = ("git_root", "cwd", "repository")
+_POLICY_ORIGIN_FIELDS: tuple[str, ...] = ("source_repo", "repo")
 
 
-def _policy_meta_stamp(ref: sessions.SessionRef) -> str:
-    """Identity stamp covering the archive/live source and both selector sidecars."""
+def _extract_policy_selectors(
+    ws: dict[str, Any], origin: dict[str, Any]
+) -> dict[str, str]:
+    """Keep ONLY the minimal repository selector fields needed to recheck policy."""
+    out: dict[str, str] = {}
+    for k in _POLICY_WS_FIELDS:
+        if (v := ws.get(k)) and str(v).strip():
+            out[k] = str(v).strip()
+    for k in _POLICY_ORIGIN_FIELDS:
+        if (v := origin.get(k)) and str(v).strip():
+            out[k] = str(v).strip()
+    return out
+
+
+def _policy_meta_stamp(ref: sessions.SessionRef) -> str | None:
+    """Identity stamp covering the archive/live source and both selector sidecars.
+
+    Returns ``None`` on Windows where ``st_ctime_ns`` is creation time and
+    cannot detect same-size in-place edits that preserve ``mtime``.
+    """
+    if not _POLICY_CACHE_RELIABLE_CTIME:
+        return None
     if ref.kind == "live":
         return "|".join((
             f"ws={_stat_token(ref.path / 'workspace.yaml')}",
@@ -42,7 +66,7 @@ def _load_policy_meta_cache(cache_path: Path) -> dict[str, dict[str, Any]]:
         return {}
     try:
         data = json.loads(cache_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, RecursionError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         return {}
     if not isinstance(data, dict) or data.get("version") != _POLICY_META_CACHE_VERSION:
         return {}
@@ -99,19 +123,19 @@ def _hub_ref_admitted(
         return True
 
     cache_key = str(ref.path)
-    stamp = _policy_meta_stamp(ref) if meta_cache is not None else ""
-    cached = meta_cache.get(cache_key) if meta_cache is not None else None
+    stamp = _policy_meta_stamp(ref) if meta_cache is not None else None
+    cached = meta_cache.get(cache_key) if (meta_cache is not None and stamp is not None) else None
     if (
         isinstance(cached, dict)
         and cached.get("stamp") == stamp
-        and isinstance(cached.get("workspace"), dict)
-        and isinstance(cached.get("origin"), dict)
+        and isinstance(cached.get("selectors"), dict)
     ):
-        ws = cached["workspace"]
-        origin = cached["origin"]
+        selectors: dict[str, str] = {
+            str(k): str(v) for k, v in cached["selectors"].items() if v and str(v).strip()
+        }
     else:
         try:
-            ws, origin = read_workspace_and_origin_compat(ref)
+            ws, origin = read_workspace_and_origin_compat(ref, strict_origin=True)
         except (
             OSError,
             ValueError,
@@ -127,20 +151,15 @@ def _hub_ref_admitted(
                 errors.append(msg)
             print(msg, file=sys.stderr)
             return False
-        if meta_cache is not None:
-            meta_cache[cache_key] = {"stamp": stamp, "workspace": ws, "origin": origin}
+        selectors = _extract_policy_selectors(ws, origin)
+        if meta_cache is not None and stamp is not None:
+            meta_cache[cache_key] = {"stamp": stamp, "selectors": selectors}
             if meta_cache_dirty is not None:
                 meta_cache_dirty.append(True)
     candidates = [
-        str(v).strip()
-        for v in (
-            ws.get("git_root"),
-            ws.get("cwd"),
-            ws.get("repository"),
-            origin.get("source_repo"),
-            origin.get("repo"),
-        )
-        if v and str(v).strip()
+        selectors[k]
+        for k in (*_POLICY_WS_FIELDS, *_POLICY_ORIGIN_FIELDS)
+        if k in selectors
     ]
     if not candidates:
         if require_opt_in:
@@ -155,7 +174,7 @@ def _hub_ref_admitted(
     if allowlist and not any(a in tokens for a in allowlist):
         return False
     if require_opt_in:
-        root_str = ws.get("git_root") or ws.get("cwd") or ""
+        root_str = selectors.get("git_root") or selectors.get("cwd") or ""
         if not root_str or not resolve_repo_opt_in(Path(root_str)):
             return False
     return True
@@ -221,9 +240,12 @@ def run_post_push_analytics(
         if corpus_root is not None:
             # Re-verify hub live sessions and archives against the current sync
             # policy so narrowed allowlists or new denylists exclude stale items,
-            # while reusing validated metadata for unchanged archives on warm hits.
-            meta_cache_path = out_dir / _POLICY_META_CACHE_FILENAME
-            meta_cache = _load_policy_meta_cache(meta_cache_path)
+            # while keeping the selector cache in private local state (never in
+            # the content-free analytics export directory).
+            meta_cache_path = cfg.home / _POLICY_META_CACHE_FILENAME
+            meta_cache = (
+                _load_policy_meta_cache(meta_cache_path) if _POLICY_CACHE_RELIABLE_CTIME else {}
+            )
             meta_cache_dirty: list[bool] = []
             summary = timed_call(
                 "daily-analytics",
@@ -236,11 +258,11 @@ def run_post_push_analytics(
                 session_filter=lambda ref: _hub_ref_admitted(
                     ref,
                     cfg,
-                    meta_cache=meta_cache,
+                    meta_cache=meta_cache if _POLICY_CACHE_RELIABLE_CTIME else None,
                     meta_cache_dirty=meta_cache_dirty,
                 ),
             )
-            if meta_cache_dirty:
+            if meta_cache_dirty and _POLICY_CACHE_RELIABLE_CTIME:
                 _save_policy_meta_cache(meta_cache_path, meta_cache)
         else:
             # Raw-source fallback (e.g. SSH/ingest): restrict strictly to

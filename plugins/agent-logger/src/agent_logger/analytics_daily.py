@@ -358,6 +358,7 @@ def _discover_sources(
                     {r.id for r in state_refs},
                     source_key=label,
                     pair_stamp=_archive_pair_stamp,
+                    live_case_insensitive=store_is_case_insensitive(live_dir),
                     pair_cache=pair_cache,
                     pair_cache_dirty=pair_cache_dirty,
                 )

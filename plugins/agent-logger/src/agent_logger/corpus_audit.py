@@ -10,6 +10,7 @@ and bounded-memory streaming in :mod:`agent_logger.analytics_io`.
 from __future__ import annotations
 
 import math
+import os
 import stat
 import tarfile
 import time
@@ -27,6 +28,7 @@ from agent_logger.analytics_archive_io import (
 )
 from agent_logger.chronicle.source import _has_active_replacement
 from agent_logger.corpus_audit_fs import (
+    _MAX_TREE_FILES,
     FileStamp,
 )
 from agent_logger.corpus_audit_fs import (
@@ -208,8 +210,8 @@ def _audit_source(
     arc_ci = store_is_case_insensitive(archived_root) if archived_root is not None else False
     cross_ci = live_ci and arc_ci
 
-    def _live_key(raw_id: str) -> str:
-        return raw_id.casefold() if live_ci else raw_id
+    def _cross_key(raw_id: str) -> str:
+        return raw_id.casefold() if cross_ci else raw_id
 
     def _arc_key(raw_id: str) -> str:
         return raw_id.casefold() if arc_ci else raw_id
@@ -239,7 +241,7 @@ def _audit_source(
             if events_file.exists() or events_file.is_symlink():
                 if not is_plain_segment(events_file):
                     raise SourceLayoutError(f"linked or non-regular journal head: {events_file}")
-                live_sessions[_live_key(name)] = entry
+                live_sessions[_cross_key(name)] = entry
                 stats["live_sessions"] += 1
                 chain = inspect_journal_chain(live_segment_opener(entry))
                 if _record_journal_finding(
@@ -253,20 +255,28 @@ def _audit_source(
                     stats["broken_journal_chains"] += 1
             else:
                 rotated_segs: list[tuple[int, str]] = []
-                for child in entry.iterdir():
-                    seg_num = segment_number(child.name)
-                    if seg_num is None:
-                        continue
-                    cinfo = child.lstat()
-                    if is_link_or_reparse(child, cinfo.st_mode) or not stat.S_ISREG(
-                        cinfo.st_mode
-                    ):
-                        raise SourceLayoutError(
-                            f"linked or non-regular rotated journal segment: {child}"
-                        )
-                    rotated_segs.append((seg_num, child.name))
-                if rotated_segs:
-                    live_sessions[_live_key(name)] = entry
+                dir_budget_exceeded = False
+                scanned = 0
+                with os.scandir(entry) as it:
+                    for dirent in it:
+                        scanned += 1
+                        if scanned > _MAX_TREE_FILES:
+                            dir_budget_exceeded = True
+                            break
+                        seg_num = segment_number(dirent.name)
+                        if seg_num is None:
+                            continue
+                        child = entry / dirent.name
+                        cinfo = dirent.stat(follow_symlinks=False)
+                        if is_link_or_reparse(child, cinfo.st_mode) or not stat.S_ISREG(
+                            cinfo.st_mode
+                        ):
+                            raise SourceLayoutError(
+                                f"linked or non-regular rotated journal segment: {child}"
+                            )
+                        rotated_segs.append((seg_num, dirent.name))
+                if rotated_segs or dir_budget_exceeded:
+                    live_sessions[_cross_key(name)] = entry
                     stats["live_sessions"] += 1
                     stats["broken_journal_chains"] += 1
                     findings.append({
@@ -281,7 +291,8 @@ def _audit_source(
                             "missing_head": sessions.EVENTS_MEMBER,
                             "missing_predecessor": None,
                             "invalid_predecessor": None,
-                            "limit_exceeded": False,
+                            "limit_exceeded": dir_budget_exceeded,
+                            "unverified_entry_budget_exceeded": dir_budget_exceeded,
                         },
                     })
                 elif _file_stamp(entry / "usage-evidence.json") is not None:
@@ -409,6 +420,43 @@ def _audit_source(
                     continue
 
                 if sessions.EVENTS_MEMBER not in digests:
+                    prefix_cand = f"{arc_sid}/"
+                    all_wrapped = bool(digests) and all(
+                        k.startswith(prefix_cand) and len(k) > len(prefix_cand) for k in digests
+                    )
+                    logical_names = (
+                        [k[len(prefix_cand) :] for k in digests]
+                        if all_wrapped
+                        else list(digests)
+                    )
+                    rot_present = sorted(
+                        (
+                            (n, nm)
+                            for nm in logical_names
+                            if "/" not in nm and (n := segment_number(nm)) is not None
+                        ),
+                        key=lambda pair: pair[0],
+                    )
+                    if rot_present:
+                        read_errors += 1
+                        stats["broken_journal_chains"] += 1
+                        findings.append({
+                            "kind": "broken_journal_chain",
+                            "source_key": source.key,
+                            "session_id": sid,
+                            "path": str(arc_path),
+                            "action": None,
+                            "details": {
+                                "storage_kind": "archive",
+                                "wrapped": all_wrapped,
+                                "present_segments": [nm for _, nm in rot_present],
+                                "missing_head": sessions.EVENTS_MEMBER,
+                                "missing_predecessor": None,
+                                "invalid_predecessor": None,
+                                "limit_exceeded": False,
+                            },
+                        })
+                        continue
                     raise ValueError(f"session archive lacks {sessions.EVENTS_MEMBER}")
                 logical_digests_map[arc_path] = digests
 
@@ -424,6 +472,7 @@ def _audit_source(
             except (
                 OSError,
                 ValueError,
+                RecursionError,
                 NotImplementedError,
                 tarfile.TarError,
                 zipfile.BadZipFile,
@@ -539,7 +588,7 @@ def _audit_source(
                     },
                 })
 
-        live_match_key = group_key if cross_ci else sid
+        live_match_key = _cross_key(sid)
         if live_match_key in live_sessions and arc_paths and archived_root is not None:
             stats["overlaps"] += 1
             live_dir = live_sessions[live_match_key]

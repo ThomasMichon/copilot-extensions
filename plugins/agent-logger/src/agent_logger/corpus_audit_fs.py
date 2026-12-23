@@ -197,6 +197,12 @@ def compare_live_to_archive(
     return extra_in_live, extra_in_archive, mismatched, len(comparable_live)
 
 
+_READER_PREFERRED_SIDECARS: tuple[str, ...] = (
+    *sessions.SIDECAR_MEMBERS,
+    "usage-evidence.json",
+)
+
+
 def sidecars_agree_with_archive(
     archived_root: Path,
     session_id: str,
@@ -206,12 +212,14 @@ def sidecars_agree_with_archive(
 ) -> tuple[bool, list[str], dict[Path, FileStamp]]:
     """Verify every existing reader-preferred archive sidecar matches the archive bytes.
 
-    Checks archive-member presence and exact byte size before reading so stale
-    oversized sidecars outside the codec budgets are never hashed to EOF.
+    Includes ``usage-evidence.json`` alongside ``sessions.SIDECAR_MEMBERS``
+    because analytics prefers adjacent ``<id>.usage-evidence.json`` over an
+    embedded archive member. Checks archive-member presence and exact byte size
+    before reading so stale oversized sidecars are never hashed to EOF.
     """
     mismatches: list[str] = []
     sidecar_stamps: dict[Path, FileStamp] = {}
-    for member in sessions.SIDECAR_MEMBERS:
+    for member in _READER_PREFERRED_SIDECARS:
         sc_path = (
             sidecar_paths[member]
             if sidecar_paths is not None and member in sidecar_paths

@@ -95,14 +95,20 @@ def _adjacent_usage_evidence(ref: sessions.SessionRef) -> Path | None:
     return cand
 
 
-def _parse_origin_bytes(raw: bytes | None) -> dict[str, Any]:
+def _parse_origin_bytes(raw: bytes | None, *, strict: bool = False) -> dict[str, Any]:
     if not raw:
         return {}
     try:
         parsed = json.loads(raw.decode("utf-8", errors="replace"))
     except (json.JSONDecodeError, RecursionError):
+        if strict:
+            raise
         return {}
-    return parsed if isinstance(parsed, dict) else {}
+    if not isinstance(parsed, dict):
+        if strict:
+            raise ValueError("origin.json must be a JSON object")
+        return {}
+    return parsed
 
 
 def _parse_usage_evidence_bytes(raw: bytes | None) -> list[dict[str, Any]]:
@@ -128,13 +134,23 @@ def _parse_usage_evidence_bytes(raw: bytes | None) -> list[dict[str, Any]]:
 
 def _read_sidecars_presence(
     ref: sessions.SessionRef,
+    *,
+    strict_origin: bool = False,
 ) -> tuple[dict[str, str], bool, dict[str, Any], bool]:
     """Return ``(workspace, has_ws_sidecar, origin, has_org_sidecar)`` without decompression."""
     if ref.kind == "live":
+        org_path = ref.path / "origin.json"
+        if strict_origin and org_path.is_file():
+            origin_live = _parse_origin_bytes(
+                _read_file_bounded(org_path, _MAX_META_SIDECAR_BYTES, "origin.json"),
+                strict=True,
+            )
+        else:
+            origin_live = dict(sessions.read_origin(ref))
         return (
             sessions.read_workspace(ref),
             True,
-            dict(sessions.read_origin(ref)),
+            origin_live,
             True,
         )
     ws_sc = ref._sidecar("workspace.yaml")
@@ -151,7 +167,10 @@ def _read_sidecars_presence(
     org_sc = ref._sidecar("origin.json")
     has_org = org_sc is not None and org_sc.is_file()
     origin = (
-        _parse_origin_bytes(_read_file_bounded(org_sc, _MAX_META_SIDECAR_BYTES, "origin.json"))
+        _parse_origin_bytes(
+            _read_file_bounded(org_sc, _MAX_META_SIDECAR_BYTES, "origin.json"),
+            strict=strict_origin,
+        )
         if has_org and org_sc is not None
         else {}
     )
@@ -272,9 +291,13 @@ def read_member_compat(
 
 def read_workspace_and_origin_compat(
     ref: sessions.SessionRef,
+    *,
+    strict_origin: bool = False,
 ) -> tuple[dict[str, str], dict[str, Any]]:
     """Bounded, wrapper-aware ``(workspace, origin)`` lookup for policy and analytics."""
-    workspace, has_ws, origin, has_org = _read_sidecars_presence(ref)
+    workspace, has_ws, origin, has_org = _read_sidecars_presence(
+        ref, strict_origin=strict_origin
+    )
     if ref.kind == "live" or (has_ws and has_org):
         return workspace, origin
     codec = sessions.codec_for_archive(ref.path)
@@ -295,7 +318,7 @@ def read_workspace_and_origin_compat(
                     zf, members, f"{wrap}origin.json", max_bytes=_MAX_META_SIDECAR_BYTES
                 )
                 if org_raw is not None:
-                    origin = _parse_origin_bytes(org_raw)
+                    origin = _parse_origin_bytes(org_raw, strict=strict_origin)
         return workspace, origin
     if isinstance(codec, TarGzCodec):
         wanted = frozenset(
@@ -309,7 +332,7 @@ def read_workspace_and_origin_compat(
                 tar_meta["workspace.yaml"].decode("utf-8", errors="replace")
             )
         if not has_org and "origin.json" in tar_meta:
-            origin = _parse_origin_bytes(tar_meta["origin.json"])
+            origin = _parse_origin_bytes(tar_meta["origin.json"], strict=strict_origin)
         return workspace, origin
     if not has_ws:
         ws_raw = read_member_compat(ref, "workspace.yaml", max_bytes=_MAX_META_SIDECAR_BYTES)
@@ -318,7 +341,7 @@ def read_workspace_and_origin_compat(
     if not has_org:
         org_raw = read_member_compat(ref, "origin.json", max_bytes=_MAX_META_SIDECAR_BYTES)
         if org_raw is not None:
-            origin = _parse_origin_bytes(org_raw)
+            origin = _parse_origin_bytes(org_raw, strict=strict_origin)
     return workspace, origin
 
 

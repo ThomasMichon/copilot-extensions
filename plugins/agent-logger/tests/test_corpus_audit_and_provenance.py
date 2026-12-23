@@ -1782,11 +1782,21 @@ def test_round14_missing_head_adjacent_ue_ws_day_bounded_body_warm_policy_and_au
     assert doc_body["limits"]["journal_capped"] is True
     assert doc_body["usage"]["totals"]["total_tokens"] == 4500
 
-    # 6. Warm policy metadata cache avoids re-decompressing unchanged TARs missing sidecars
-    #    AND still enforces updated denylist rules + catches RecursionError on origin.json!
+    # 6. Warm policy metadata cache (on POSIX) avoids re-decompressing unchanged TARs missing
+    #    sidecars, persists ONLY minimal selector fields (never free-text summary), skips reuse
+    #    on Windows, tolerates invalid UTF-8 caches, and fails closed on origin RecursionError!
+    from agent_logger.sync import analytics_hook
+
     warm_arc = tmp_path / "warm_arc"
-    s_wm = _make_live_session(tmp_path / "_wm", "sess-warm", _sample_events("sess-warm"))
-    (s_wm / "workspace.yaml").write_text("id: sess-warm\nrepository: acme/warm-repo\n")
+    s_wm = _make_live_session(
+        tmp_path / "_wm",
+        "sess-warm",
+        _sample_events("sess-warm"),
+        workspace_summary="private-secret-summary",
+    )
+    (s_wm / "workspace.yaml").write_text(
+        "id: sess-warm\nrepository: acme/warm-repo\nsummary: private-secret-summary\n"
+    )
     sessions.archive_session(s_wm, warm_arc, codec="targz")
     (warm_arc / "sess-warm.workspace.yaml").unlink()
     wm_ref = sessions.SessionRef(
@@ -1802,13 +1812,34 @@ def test_round14_missing_head_adjacent_ue_ws_day_bounded_body_warm_policy_and_au
         sync_repo_allowlist=[], sync_repo_denylist=["warm-repo"],
         sync_repo_allowlist_fail_closed=False, sync_require_repo_opt_in=False,
     )
+    monkeypatch.setattr(analytics_hook, "_POLICY_CACHE_RELIABLE_CTIME", True)
     assert _hub_ref_admitted(wm_ref, cfg_allow, meta_cache=mcache) is True
     assert tar_pass_count == 1
+    assert "private-secret-summary" not in json.dumps(mcache)
     assert _hub_ref_admitted(wm_ref, cfg_deny, meta_cache=mcache) is False
-    assert tar_pass_count == 1  # ZERO extra TAR decompressions on warm cache hit!
+    assert tar_pass_count == 1  # ZERO extra TAR decompressions on warm POSIX cache hit!
+    # Unreliable ctime (Windows) skips policy cache reuse
+    monkeypatch.setattr(analytics_hook, "_POLICY_CACHE_RELIABLE_CTIME", False)
+    assert _hub_ref_admitted(wm_ref, cfg_allow, meta_cache=mcache) is True
+    assert tar_pass_count == 2
+    # Invalid UTF-8 policy cache file degrades to cache miss
+    bad_utf8_cache = tmp_path / "bad-utf8-cache.json"
+    bad_utf8_cache.write_bytes(b"\xff\xfe\xfd")
+    assert analytics_hook._load_policy_meta_cache(bad_utf8_cache) == {}
+    # Deeply nested origin.json fails closed in policy (even when workspace matches allowlist!)
+    rec_arc = tmp_path / "rec_arc"
+    s_rec = _make_live_session(tmp_path / "_rec", "sess-rec", _sample_events("sess-rec"))
+    (s_rec / "workspace.yaml").write_text("id: sess-rec\nrepository: acme/warm-repo\n")
+    sessions.archive_session(s_rec, rec_arc, codec="targz")
+    (rec_arc / "sess-rec.origin.json").write_text(("[" * 2500) + ("]" * 2500), encoding="utf-8")
+    rec_ref = sessions.SessionRef(
+        id="sess-rec", kind="archive", path=rec_arc / "sess-rec.tar.gz", store=rec_arc
+    )
+    assert _hub_ref_admitted(rec_ref, cfg_allow) is False
 
-    # 7. Audit: rotated-only live dir overlapping healthy archive reports BOTH broken chain
-    #    AND live_archive_overlap_divergent; uppercase sidecar suffix matched on CI store!
+    # 7. Audit: rotated-only live dir & rotated-only wrapped/canonical archives emit
+    #    broken_journal_chain with missing_head; adjacent usage-evidence mismatch blocks
+    #    live retirement; mixed live/archived case rules still match exact-spelling overlaps!
     r14_corpus = tmp_path / "r14_corpus"
     r14_ss = r14_corpus / "host-r14" / "session-state"
     r14_arc = r14_corpus / "host-r14" / "archived"
@@ -1820,9 +1851,41 @@ def test_round14_missing_head_adjacent_ue_ws_day_bounded_body_warm_policy_and_au
     lh = r14_ss / "sess-r14"
     lh.mkdir(parents=True)
     (lh / "events.1.jsonl").write_text('{"type":"session.start"}\n', encoding="utf-8")
+    # Rotated-only wrapped archive (no events.jsonl)
+    _make_wrapped_zip(
+        r14_arc / "sess-rot-only-w.zip",
+        "sess-rot-only-w",
+        {"events.1.jsonl": b'{"type":"session.start"}\n'},
+    )
+    # Identical live/archive overlap with divergent adjacent <id>.usage-evidence.json
+    s_ue_ov = _make_live_session(r14_ss, "Session-UE", _sample_events("Session-UE"), age_hours=72)
+    sessions.archive_session(s_ue_ov, r14_arc, codec="targz")
+    _set_tree_age(s_ue_ov, age_hours=72)
+    _set_tree_age(r14_arc / "Session-UE.tar.gz", age_hours=72)
+    _set_tree_age(r14_arc / "Session-UE.workspace.yaml", age_hours=72)
+    (r14_arc / "Session-UE.usage-evidence.json").write_text('{"records": []}', encoding="utf-8")
+    _set_tree_age(r14_arc / "Session-UE.usage-evidence.json", age_hours=72)
+
     monkeypatch.setattr("agent_logger.corpus_audit.store_is_case_insensitive", lambda _p: True)
     r14_audit = audit_corpus(r14_corpus, source_filter="host-r14", writers_quiesced=True)
     by_r14 = {(f["kind"], f["session_id"]): f for f in r14_audit["findings"]}
     assert ("broken_journal_chain", "sess-r14") in by_r14
     assert ("live_archive_overlap_divergent", "sess-r14") in by_r14
     assert ("missing_archive_sidecar", "sess-r14") not in by_r14
+    assert ("broken_journal_chain", "sess-rot-only-w") in by_r14
+    assert by_r14[("broken_journal_chain", "sess-rot-only-w")]["details"]["missing_head"] == (
+        "events.jsonl"
+    )
+    assert ("live_archive_overlap_divergent", "Session-UE") in by_r14
+    assert (
+        by_r14[("live_archive_overlap_divergent", "Session-UE")]["details"]["mismatched_sidecars"]
+        == ["usage-evidence.json"]
+    )
+    # Mixed case configuration (live CI=True, archived CI=False) still detects exact overlap!
+    monkeypatch.setattr(
+        "agent_logger.corpus_audit.store_is_case_insensitive",
+        lambda p: p.name == "session-state",
+    )
+    r14_mixed = audit_corpus(r14_corpus, source_filter="host-r14", writers_quiesced=True)
+    by_mix = {(f["kind"], f["session_id"]): f for f in r14_mixed["findings"]}
+    assert ("live_archive_overlap_divergent", "Session-UE") in by_mix
