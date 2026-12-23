@@ -968,9 +968,12 @@ def test_missing_incumbent_backup_preserves_an_uncommitted_launcher_journal(tmp_
     assert journal.read_bytes() == before and stub.read_bytes() == b"uncommitted"
 
 
-def test_retry_cold_starts_after_the_exact_persisted_route_owner_exits(tmp_path: Path) -> None:
+@pytest.mark.parametrize("with_shutdown_record", [False, True])
+def test_retry_cold_starts_after_the_exact_persisted_route_owner_exits(
+    tmp_path: Path, with_shutdown_record: bool,
+) -> None:
     from worktree_manager import mux_daemon_cutover, self_install_recovery
-    from zdd import process_exit
+    from zdd import process_exit, routing
 
     root = tmp_path / "manager"
     next_slot = fixture_slot(root, "2.0.0")
@@ -993,6 +996,8 @@ def test_retry_cold_starts_after_the_exact_persisted_route_owner_exits(tmp_path:
                 transaction.created, transaction.retain, transaction.record_replacement,
             )
         assert process.stdin is not None and endpoint.pid is not None and endpoint.process_start_time
+        if with_shutdown_record:
+            assert routing.clear_if_owner(mux_daemon_cutover.routing_dir(root), endpoint.pid)
         process.stdin.write(b"x")
         process.stdin.flush()
         assert process.wait(timeout=10) == 0
@@ -1054,6 +1059,43 @@ def test_application_install_settles_only_an_attributed_prior_root_journal(
             retry()
         assert journal.read_bytes() == interrupted
         assert stub.read_bytes() == b"interrupted prior root launcher"
+
+
+def test_cross_footprint_retry_after_interrupted_cutover_intent_updates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager import self_install_recovery
+
+    home = tmp_path / "home"
+    old_root = home / ".worktree-manager"
+    root = home / ".copilot-extensions" / "apps" / "worktree-manager"
+    incoming = fixture_slot(root, "2.0.0")
+    prior = fixture_slot(old_root)
+    local_bin = si.local_bin()
+    targets = [local_bin / si._primary_binstub_name(), local_bin / "worktree-manager-install"]
+    publication = runtime._runtime_component("versioned_runtime_publication")
+    transaction = self_install_recovery.FrontdoorTransaction(publication, old_root, prior.name)
+    write = self_install_recovery._write_journal
+
+    def interrupt_second(path: Path, record: dict[str, Any], owner: Any, before: Any = None) -> None:
+        if path == targets[1] and "cutover_route" in record:
+            raise RuntimeError("fixture interrupted between cutover writes")
+        write(path, record, owner, before)
+
+    with runtime._publication_lease(old_root), publication.target_leases(old_root, targets):
+        for path in targets:
+            transaction.retain(path)
+        with monkeypatch.context() as crash:
+            crash.setattr(self_install_recovery, "_write_journal", interrupt_second)
+            with pytest.raises(RuntimeError, match="between cutover writes"):
+                transaction.before_cutover()
+    journals = [self_install_recovery._journal(path) for path in targets]
+    assert all(json.loads(path.read_bytes())["root"] == str(old_root) for path in journals)
+    assert si._complete_slot(
+        incoming, incoming / "payload", incoming.name, root, previous=incoming.name,
+        was_current=True, reused=True,
+    ).action == "already-current"
+    assert all(not path.exists() for path in journals)
 
 
 def test_cross_footprint_recovery_restores_the_prior_apps_root_local_setup(tmp_path: Path) -> None:
@@ -1355,7 +1397,7 @@ def test_advisory_card_writer_and_removal_hold_the_same_target_lease(
                 yield key
             return
         assert directory == card.parent
-        assert options.get("timeout") == 0.1 if slot.exists() else "timeout" not in options
+        assert options.get("timeout") == 0.1
         with lease(directory, group, **options) as key:
             locked = True
             try:
@@ -1382,6 +1424,32 @@ def test_advisory_card_writer_and_removal_hold_the_same_target_lease(
     assert removal.uninstall(root, apply=True, as_json=True) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "removed"
     assert events == ["publish", "remove"]
+
+
+def test_uninstall_preserves_card_when_the_advisory_lease_is_busy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    root = tmp_path / "manager"
+    slot = fixture_slot(root)
+    card = si._control_plane_provider_manifest_path(root=root)
+    publication = runtime._runtime_component("versioned_runtime_publication")
+    leases = publication.lease_component()
+    acquire = leases._kernel_lease
+    card_group = publication.group(root, publication.absolute(card))
+
+    def busy(directory: Path, group: str, **options: Any) -> Any:
+        if group == card_group:
+            assert options["timeout"] == 0.1 and not slot.exists()
+            raise TimeoutError("fixture advisory lease is busy")
+        return acquire(directory, group, **options)
+
+    monkeypatch.setattr(leases, "_kernel_lease", busy)
+    original = card.read_bytes()
+    assert removal.uninstall(root, apply=True, as_json=True) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "removed"
+    assert not slot.exists() and card.read_bytes() == original
+    assert "could not clean up provider registration" in caplog.text
 
 
 @pytest.mark.parametrize("selected", [

@@ -621,7 +621,10 @@ def _remove_provider_registration(
 ) -> None:
     path, expected = registration
     try:
-        with publication.target_leases(root, [path]):
+        canonical = publication.absolute(path)
+        with publication.lease_component()._kernel_lease(
+            canonical.parent, publication.group(root, canonical), kind="publication", shared=False, timeout=0.1,
+        ):
             if publication.state_path(path, max_bytes=FRONTDOOR_LIMIT) != expected:
                 raise ValueError("provider card identity changed")
             path.unlink()

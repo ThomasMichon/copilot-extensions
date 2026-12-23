@@ -409,7 +409,7 @@ def validate_manager_ownership(
     _ordinary(root)
     marker = root / "current-version"
     _ordinary(marker)
-    slot = _manager_incumbent_slot(root, marker)
+    slot, named_slot = _manager_incumbent_slots(root, marker)
     application_slot: Path | None = None
     package_bound = False
     application = False
@@ -428,6 +428,18 @@ def validate_manager_ownership(
                 application_slot = slot
     prepared_commands = _prepared_commands(prepared_application)
     application_launchers = _application_launcher_bytes(root, application_slot, prepared_commands)
+    if named_slot is not None and named_slot != slot:
+        try:
+            historical = (
+                _historical_application_renderer(root, named_slot)
+                if manager_slot_package(named_slot) == "uv-application-copilot-extensions-worktree-manager"
+                else None
+            )
+        except (OSError, ValueError, RuntimeError, RecursionError):
+            historical = None
+        if historical is not None:
+            for name, rendered in _render_application_launchers(root, historical, prepared_commands).items():
+                application_launchers.setdefault(name, set()).add(rendered)
     home = Path(os.environ.get("USERPROFILE") or Path.home())
     local_bin = home / ".local" / "bin"
     _ordinary(local_bin)
@@ -504,17 +516,20 @@ def validate_manager_ownership(
     return commands
 
 
-def _manager_incumbent_slot(root: Path, marker: Path) -> Path | None:
+def _manager_incumbent_slots(root: Path, marker: Path) -> tuple[Path | None, Path | None]:
     if not root.is_dir():
-        return None
+        return None, None
     from versioned_runtime import resolve_python
 
     versions = root / "versions"
-    if python := resolve_python(root):
-        return versions / python.relative_to(versions).parts[0]
+    python = resolve_python(root)
+    effective = versions / python.relative_to(versions).parts[0] if python is not None else None
     if not marker.exists():
-        return None
+        return effective, None
     version = marker.read_text(encoding="utf-8").strip()
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", version) or version.endswith("."):
-        raise RuntimeError("Manager selection is not an ordinary slot name")
-    return versions / version
+        if effective is None:
+            raise RuntimeError("Manager selection is not an ordinary slot name")
+        return effective, None
+    named = versions / version
+    return effective or named, named

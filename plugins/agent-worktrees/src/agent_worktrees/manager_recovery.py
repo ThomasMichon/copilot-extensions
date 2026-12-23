@@ -26,7 +26,7 @@ from agent_procutil import SyncProcessLaunchError, no_window_kwargs
 from agent_procutil.owned_process import OwnedCleanupError
 
 from . import control_plane_providers as providers, manager_launch_cli, output, update_events
-from .manager_release_custody import StagingCleanupUnconfirmed, release_staging_workspace
+from .manager_release_custody import StageWorkspace, release_staging_workspace, settle_failed_staging
 from .manager_launcher_ownership import _OWNED_STUBS as _OWNED_STUBS
 from .manager_launcher_ownership import (
     owns_current_application_launcher,
@@ -115,9 +115,10 @@ def prepare_project_manager_release(command: tuple[str, ...], project: str) -> N
     inputs = adoption.root / ".installer-inputs"
     inputs.mkdir(exist_ok=True)
     _ordinary(inputs, directory=True)
-    with release_staging_workspace(inputs, runtime.retention_lease(adoption.root, slot.name)) as held:
+    publication = runtime._runtime_component("versioned_runtime_publication")
+    with release_staging_workspace(inputs, runtime.retention_lease(adoption.root, slot.name), publication) as stage:
         adoption.verify()
-        evidence = Path(held) / "adoption.json"
+        evidence = stage.path / "adoption.json"
         python = slot / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         _ordinary(python)
         environment = {
@@ -127,44 +128,32 @@ def prepare_project_manager_release(command: tuple[str, ...], project: str) -> N
         _prepare_project_adoption_evidence(
             adoption, evidence, python=python, env=environment, verifier=reader / "runtime_recovery.py",
         )
-        _stage_and_publish_release(adoption, entry, evidence, python, environment, runtime)
-
-
-def _settle_failed_staging(error: OwnedCleanupError) -> None:
-    try:
-        output.warn("Manager staging cleanup is unconfirmed; the update worker retains custody until settlement")
-    except (OSError, KeyboardInterrupt, SystemExit):
-        pass
-    while error.retry_available:
-        try:
-            error.retry_cleanup(deadline=time.monotonic() + 5)
-            return
-        except (OSError, RuntimeError, subprocess.SubprocessError, KeyboardInterrupt, SystemExit):
-            # A failed retry cannot release the only native handles or the adoption evidence.
-            try:
-                time.sleep(1)
-            except (KeyboardInterrupt, SystemExit):
-                pass
-    raise StagingCleanupUnconfirmed(error) from error
+        _stage_and_publish_release(adoption, entry, evidence, python, environment, runtime, stage=stage)
 
 
 def _stage_and_publish_release(
     adoption: Adoption, entry: Path, evidence: Path, python: Path, environment: dict[str, str],
-    runtime: ModuleType,
+    runtime: ModuleType, *, stage: StageWorkspace | None = None,
 ) -> None:
     from agent_procutil.owned_process import run_caller_owned
     from .runtime_candidate import _native
 
     root = adoption.root
     cwd = Path(python.anchor) if os.name == "nt" else Path.cwd()
+    def stage_settled() -> None:
+        if stage is not None:
+            stage.mark("stage-settled")
     try:
+        if stage is not None:
+            stage.mark("staging")
         result = run_caller_owned(
             [str(_native(python)), "-I", "-B", str(_native(entry)), str(root), str(evidence), "--stage-only"],
-            cwd=cwd, env=environment, timeout=1800, on_settled=lambda: None,
+            cwd=cwd, env=environment, timeout=1800, on_settled=stage_settled,
             max_stdout_bytes=1 << 20, max_stderr_bytes=1 << 20,
         )
     except OwnedCleanupError as error:
-        _settle_failed_staging(error)
+        settle_failed_staging(error)
+        stage_settled()
         raise RecoveryRefused("Manager release preparation failed before publication; staging cleanup confirmed") from error
     except subprocess.TimeoutExpired as error:
         raise RecoveryTimeout("Manager release preparation timed out before publication") from error
@@ -206,12 +195,16 @@ def _stage_and_publish_release(
         ]
         if receipt["reused"]:
             command.append("--reused")
+        if stage is not None:
+            stage.mark("publishing")
         published = _await_durable_publication(command, cwd=cwd, env=environment, timeout=1800)
         if published.returncode:
             detail = update_events.bounded((published.stdout or "") + (published.stderr or ""), 1600, tail=True)
             raise RecoveryPublicationUnconfirmed(
                 f"Manager release publication could not be confirmed (exit {published.returncode}): {detail}",
             )
+        if stage is not None:
+            stage.mark("settled")
 
 
 def _prepare_project_adoption_evidence(

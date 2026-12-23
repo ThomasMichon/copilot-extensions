@@ -273,6 +273,22 @@ def test_cell_submission_and_recovery_share_the_legacy_root_on_an_application_pr
         update_driver_cli._request_context(controller=True, cwd=adopted.root)
 
 
+def test_application_layout_preserves_an_explicit_separate_manager_under_apps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    apps = tmp_path / ".copilot-extensions" / "apps"
+    default = apps / "worktree-manager"
+    separate = apps / "worktree-manager-canary"
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(control_plane_providers, "_manager_application_root", lambda: default)
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(separate))
+    assert control_plane_providers._registered_manager_root() == separate
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(tmp_path / ".worktree-manager"))
+    assert control_plane_providers._registered_manager_root() == default
+
+
 @pytest.mark.parametrize("explicit", [False, True])
 def test_cardless_legacy_adoption_requires_an_owned_launcher(
     adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, explicit: bool,

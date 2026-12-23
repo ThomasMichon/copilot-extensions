@@ -113,7 +113,7 @@ def test_prepared_repair_admits_and_rechecks_its_secondary_launchers(
         validator(root, payload, expected=expected, prepared_application=application)
 
 
-@pytest.mark.parametrize("selection", [None, "invalid../version", "deleted-slot"])
+@pytest.mark.parametrize("selection", [None, "invalid../version", "deleted-slot", "broken-interpreter"])
 def test_prepared_repair_accepts_the_fallback_apps_own_historical_renderer(
     admission: _Admission, monkeypatch: pytest.MonkeyPatch, selection: str | None,
 ) -> None:
@@ -147,6 +147,17 @@ def test_prepared_repair_accepts_the_fallback_apps_own_historical_renderer(
     historical = f"def global_binstubs(*args, **kwargs): return {{{name!r}: 'historical manager launcher'}}\n".encode()
     current = historical.replace(b"historical manager launcher", b"incoming manager launcher")
     (slot / "runtime_application_binstubs.py").write_bytes(historical)
+    expected_body = b"historical manager launcher"
+    hashes = {hashlib.sha256(historical).hexdigest()}
+    if selection == "broken-interpreter":
+        named = root / "versions" / selection
+        named.mkdir()
+        for file in ("application.json", "pyproject.toml"):
+            (named / file).write_bytes((slot / file).read_bytes())
+        expected_body = b"marker manager launcher"
+        named_renderer = historical.replace(b"historical manager launcher", expected_body)
+        (named / "runtime_application_binstubs.py").write_bytes(named_renderer)
+        hashes.add(hashlib.sha256(named_renderer).hexdigest())
     scripts = home / "bootstrap" / "scripts"
     renderer = scripts / "runtime-input-provider/libs/installer-engine/runtime_application_binstubs.py"
     renderer.parent.mkdir(parents=True)
@@ -154,10 +165,10 @@ def test_prepared_repair_accepts_the_fallback_apps_own_historical_renderer(
     validator = api["validate_manager_ownership"]
     monkeypatch.setitem(validator.__globals__, "__file__", str(scripts / "update_entry.py"))
     monkeypatch.setitem(
-        validator.__globals__, "_OWNED_APPLICATION_RENDERERS", {hashlib.sha256(historical).hexdigest()},
+        validator.__globals__, "_OWNED_APPLICATION_RENDERERS", hashes,
     )
     launcher = commands / name
-    launcher.write_bytes(b"historical manager launcher")
+    launcher.write_bytes(expected_body)
     bound = validator(root, payload, prepared_application=prepared)
     assert bound[launcher] == launcher.read_bytes()
     if selection is None:

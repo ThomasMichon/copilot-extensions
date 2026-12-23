@@ -2,17 +2,7 @@
 
 from dataclasses import dataclass
 import math
-import subprocess
 import time
-
-
-class OutputLimitExceeded(subprocess.SubprocessError):
-    """An owned stream exceeded its byte budget; captured content is not disclosed."""
-
-    def __init__(self, stream: str, limit: int) -> None:
-        self.stream = stream
-        self.limit = limit
-        super().__init__(f"native child {stream} exceeded its {limit}-byte limit")
 
 
 @dataclass(frozen=True)

@@ -2714,6 +2714,8 @@ Windows and POSIX. If staging cleanup cannot be confirmed, the Update Driver
 worker holds the incumbent and adoption evidence while retrying native cleanup.
 If native cleanup cannot be retried safely, staging reports the refusal and
 leaves a workspace fence and its evidence for the cleanup owner.
+A later worker archives prior evidence only after the recorded owner exits
+and a durable phase proves staging never started or already settled.
 After staging, the worker revalidates and retains the candidate and waits for
 the publisher itself, not for output handles inherited by its descendants. It
 does not cancel publication on inactivity or foreground detachment. Candidates

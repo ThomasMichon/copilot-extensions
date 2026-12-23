@@ -84,13 +84,17 @@ def _write_journal(path: Path, record: dict[str, Any], publication: ModuleType, 
         stage.unlink(missing_ok=True)
 
 
-def _reserve_backup(path: Path, original: Any, publication: ModuleType) -> Path | None:
+def _reserve_backup(
+    path: Path, original: Any, publication: ModuleType, root: Path | None, generation: str | None,
+) -> Path | None:
     backup = path.with_name(f".{path.name}.{uuid.uuid4().hex}.rollback") if original is not None else None
     links = path.lstat().st_nlink if original is not None else 0
     record: dict[str, Any] = {
         "schema": _ESCROW_SCHEMA, "target": str(path), "backup": backup.name if backup is not None else None,
         "original": asdict(original) if original is not None else None,
     }
+    if root is not None and generation is not None:
+        record.update(root=str(root), generation=generation)
     if links != 1:
         record.update(strategy="rename", links=links)
     _write_journal(path, record, publication)
@@ -344,14 +348,16 @@ def _resume_cutover(root: Path, generation: str, record: dict[str, Any], publica
     current = _route_state(root, publication)
     table = routing.read_table(routing_dir(root), strict=True) or {}
     active = table.get("active")
-    if isinstance(active, dict) and active.get("version") == generation:
-        endpoint = routing.Endpoint.from_dict(active)
-        try:
-            ready = mux_serving_observation.observe(root) == {"state": "ready", "generation": generation}
-        except mux_serving_observation.ServingObservationError:
-            ready = False
-        if ready and _route_state(root, publication) == current:
-            return True
+    candidate = table.get("previous") if active is None else active
+    if isinstance(candidate, dict) and candidate.get("version") == generation:
+        endpoint = routing.Endpoint.from_dict(candidate)
+        if active is not None:
+            try:
+                ready = mux_serving_observation.observe(root) == {"state": "ready", "generation": generation}
+            except mux_serving_observation.ServingObservationError:
+                ready = False
+            if ready and _route_state(root, publication) == current:
+                return True
         if (
             endpoint is not None and endpoint.bind == "127.0.0.1"
             and endpoint.pid is not None and endpoint.pid > 0 and endpoint.process_start_time
@@ -609,7 +615,7 @@ class FrontdoorTransaction:
             return
         _retire_backup(path, self.publication, root=self.root, settled=False)
         original = self._original(path)
-        backup = _reserve_backup(path, original, self.publication)
+        backup = _reserve_backup(path, original, self.publication, self.root, self.generation)
         if backup is None:
             self.originals[path] = None
             return

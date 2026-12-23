@@ -20,7 +20,7 @@ from agent_procutil import (
     no_window_kwargs,
     spawn_sync_in_kill_on_close_job,
 )
-from agent_procutil.owned_budget import OwnedExecutionBudget, OutputLimitExceeded as OutputLimitExceeded
+from agent_procutil.owned_budget import OwnedExecutionBudget
 from agent_procutil._windows_owned_output import communicate as _communicate_windows
 from agent_procutil.cleanup_diagnostics import (
     CleanupDiagnostics, _CleanupSettlement, recorded_job_settlement, recorded_native_error,
@@ -52,6 +52,15 @@ class UnreapedChild(Protocol):
 
     @property
     def returncode(self) -> int | None: ...
+
+
+class OutputLimitExceeded(subprocess.SubprocessError):
+    """An owned stream exceeded its byte budget; captured content is not disclosed."""
+
+    def __init__(self, stream: str, limit: int) -> None:
+        self.stream = stream
+        self.limit = limit
+        super().__init__(f"native child {stream} exceeded its {limit}-byte limit")
 
 
 class OwnedCleanupError(subprocess.SubprocessError):
@@ -100,14 +109,6 @@ class OwnedCleanupError(subprocess.SubprocessError):
     def _retain_on_settled(self, callback: Callable[[], None] | None) -> None:
         if callback is not None and not any(existing is callback for existing in self._on_settled):
             self._on_settled.append(callback)
-
-    @property
-    def retry_available(self) -> bool:
-        """Whether the retained objects have a safe native settlement operation."""
-        return (
-            self._cleanup_retry is not None and self.cleanup_resources == self._retry_resources
-            and self._settlement_error is None
-        )
 
     def retry_cleanup(self, *, deadline: float) -> None:
         """Settle retained native objects, never infer cleanup from their absence."""

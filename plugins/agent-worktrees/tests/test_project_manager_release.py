@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
@@ -18,7 +18,7 @@ import pytest
 import update_driver
 from agent_procutil import owned_process
 
-from agent_worktrees import config, control_plane_providers, manager_launch_cli, manager_recovery, update_cli
+from agent_worktrees import config, control_plane_providers, manager_launch_cli, manager_recovery, manager_release_custody, update_cli
 from agent_worktrees.runtime_candidate import _native
 
 
@@ -183,7 +183,10 @@ def test_prepare_project_manager_release(
         finally:
             events.append("release")
 
-    monkeypatch.setattr(manager_recovery, "_runtime_api", lambda: SimpleNamespace(retention_lease=lease))
+    publication = _staging_publication()
+    monkeypatch.setattr(manager_recovery, "_runtime_api", lambda: SimpleNamespace(
+        retention_lease=lease, _runtime_component=lambda _: publication,
+    ))
 
     def stage(argv: list[str], *, env: dict[str, str], **_options: object) -> subprocess.CompletedProcess[str]:
         assert events == ["lease"]
@@ -205,6 +208,9 @@ def test_prepare_project_manager_release(
                     raise TimeoutError("native cleanup remains unconfirmed")
 
             raise owned_process.OwnedCleanupError(None, cleanup_retry=cleanup)
+        notify = _options["on_settled"]
+        assert callable(notify)
+        notify()
         return subprocess.CompletedProcess(
             argv, 3 if outcome == "child-refused" else 0, json.dumps({
                 "schema": "worktree-manager.project-release-stage", "root": str(root),
@@ -219,8 +225,7 @@ def test_prepare_project_manager_release(
         lambda *_args, **_kwargs: pytest.fail("staging did not admit any publication"),
     )
     if outcome == "permanent-cleanup":
-        from agent_worktrees import manager_release_custody as custody
-
+        custody = manager_release_custody
         staging = root / ".installer-inputs" / "manager-project-release-stage"
         try:
             with pytest.raises(custody.StagingCleanupUnconfirmed) as refusal:
@@ -253,6 +258,50 @@ def test_prepare_project_manager_release(
         "cleanup": ["lease", "launch", "retry", "retry", "release"],
         "permanent-cleanup": ["lease", "launch", "lease", "release", "release"],
     }[outcome]
+
+
+def _staging_publication() -> ModuleType:
+    module = ModuleType("test_stage_publication")
+    setattr(module, "target_leases", lambda *_: nullcontext())
+    setattr(module, "state_path", lambda path, **_: path.read_bytes() if path.is_file() else None)
+    setattr(module, "CopyPublication", SimpleNamespace(_bytes=lambda _path, snapshot: snapshot))
+    setattr(module, "_publish_receipt", lambda source, target: source.rename(target))
+    return module
+
+
+@pytest.mark.parametrize("phase", ["prepared", "stage-settled", "staging", "publishing"])
+def test_restart_only_archives_positive_stage_settlement(tmp_path: Path, phase: str) -> None:
+    from agent_procutil import no_window_kwargs
+    from zdd.diagnostics import process_start_time
+
+    workspace = tmp_path / "manager-project-release-stage"
+    workspace.mkdir()
+    evidence = workspace / "adoption.json"
+    evidence.write_text("fixture retained evidence", encoding="utf-8")
+    publication = _staging_publication()
+    with subprocess.Popen(
+        [sys.executable, "-I", "-B", "-c", "import sys; sys.stdin.buffer.read(1)"],
+        stdin=subprocess.PIPE, **no_window_kwargs(),
+    ) as prior:
+        identity = process_start_time(prior.pid)
+        assert prior.stdin is not None and identity
+        manager_release_custody.StageWorkspace(workspace, prior.pid, identity).mark(phase)
+        with pytest.raises(RuntimeError, match="staging is fenced"):
+            with manager_release_custody.release_staging_workspace(tmp_path, nullcontext(), publication):
+                pytest.fail("the prior worker is still alive")
+        prior.stdin.write(b"x")
+        prior.stdin.flush()
+        assert prior.wait(timeout=10) == 0
+    if phase in ("prepared", "stage-settled"):
+        with manager_release_custody.release_staging_workspace(tmp_path, nullcontext(), publication) as stage:
+            assert stage.path == workspace and not evidence.exists()
+            archived = list(tmp_path.glob("manager-project-release-stage-retired-*"))
+            assert len(archived) == 1 and (archived[0] / evidence.name).read_text() == "fixture retained evidence"
+    else:
+        with pytest.raises(RuntimeError, match="staging is fenced"):
+            with manager_release_custody.release_staging_workspace(tmp_path, nullcontext(), publication):
+                pytest.fail("the old child or publisher has no settlement proof")
+        assert evidence.is_file()
 
 
 @pytest.mark.parametrize("outcome", ["published", "prep-timeout", "changed", "unconfirmed"])
