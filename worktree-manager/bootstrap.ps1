@@ -868,10 +868,19 @@ if (-not $Uv) {
             $UvInstallBin = $env:XDG_BIN_HOME
         } elseif ($env:XDG_DATA_HOME) {
             $useDefaultBin = $false
-            $UvInstallBin = [IO.Path]::GetFullPath((Join-Path $env:XDG_DATA_HOME '..\bin'))
+            $UvInstallBin = Join-Path $env:XDG_DATA_HOME '..\bin'
         }
         $pinDefaultUvBin = $useDefaultBin
-        $UvInstallBin = [IO.Path]::GetFullPath($UvInstallBin)
+        $provider = $null
+        $drive = $null
+        $UvInstallBin = [IO.Path]::GetFullPath(
+            $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
+                $UvInstallBin, [ref]$provider, [ref]$drive
+            )
+        )
+        if ($provider.Name -cne 'FileSystem') {
+            throw 'Windows uv installation directory must use the filesystem provider.'
+        }
         $defaultBin = [IO.Path]::GetFullPath($LocalBin).TrimEnd([char[]]'\/')
         $useDefaultBin = [string]::Equals(
             $UvInstallBin.TrimEnd([char[]]'\/'), $defaultBin, [StringComparison]::OrdinalIgnoreCase
@@ -918,13 +927,21 @@ if (-not $Uv) {
         }
     }
     $priorUvInstallDir = $env:UV_INSTALL_DIR
+    $priorCargoHome = $env:CARGO_HOME
+    $clearCargoHome = $pinDefaultUvBin -and $priorCargoHome -and
+        $priorCargoHome -eq $UvInstallBin
     try {
         # Pin the path we prepared; the vendor's $HOME may differ from USERPROFILE.
         if ($pinDefaultUvBin) { $env:UV_INSTALL_DIR = $UvInstallBin }
+        # A forced destination equal to CARGO_HOME changes uv's install layout.
+        if ($clearCargoHome) { $env:CARGO_HOME = $null }
         Invoke-RestMethod https://astral.sh/uv/install.ps1 | Invoke-Expression
     }
     catch { throw "uv install failed: $_" }
-    finally { if ($pinDefaultUvBin) { $env:UV_INSTALL_DIR = $priorUvInstallDir } }
+    finally {
+        if ($clearCargoHome) { $env:CARGO_HOME = $priorCargoHome }
+        if ($pinDefaultUvBin) { $env:UV_INSTALL_DIR = $priorUvInstallDir }
+    }
     # Continue with the chosen destination even if the vendor installer did not update PATH.
     $env:PATH = $UvInstallBin + [IO.Path]::PathSeparator + $env:PATH
     $Uv = Find-BootstrapUv
