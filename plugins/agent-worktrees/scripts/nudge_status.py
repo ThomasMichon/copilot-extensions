@@ -119,60 +119,92 @@ def _is_new_footprint(home: Path, env: Mapping[str, str] | None = None) -> bool:
         return False
 
 
-_REPOS_CACHE_MAX_BYTES = 16384
+_REPOS_CACHE_MAX_BYTES = 32768
+_REPOS_CACHE_MAX_CWDS = 64
 
 
-def _cached_repo_worktree_dirs(home: Path, repos_dir: Path) -> list[Path]:
-    """Return ``repos/<project>/worktrees`` dirs using an mtime-invalidated cache.
-
-    Avoids rescanning every repository directory on repeated post-tool fallback
-    invocations when ``.copilot-extensions/repos`` has not changed.
-    """
-    try:
-        repos_mtime_ns = repos_dir.stat().st_mtime_ns
-    except OSError:
-        return []
-    cache_path = (
+def _repos_cache_path(home: Path) -> Path:
+    return (
         home / ".copilot-extensions" / "apps" / "agent-worktrees"
         / "nudge-state" / ".repos-worktrees-cache.json"
     )
+
+
+def _read_repos_cache(cache_path: Path) -> dict[str, Any] | None:
     try:
         with cache_path.open("rb") as stream:
             raw = stream.read(_REPOS_CACHE_MAX_BYTES + 1)
-        if len(raw) <= _REPOS_CACHE_MAX_BYTES:
-            cached = json.loads(raw.decode("utf-8"))
-            if (
-                isinstance(cached, dict)
-                and cached.get("version") == 1
-                and cached.get("repos_mtime_ns") == repos_mtime_ns
-                and isinstance(cached.get("projects"), list)
-                and all(isinstance(p, str) and p and "/" not in p and "\\" not in p
-                        for p in cached["projects"])
-            ):
-                return [repos_dir / proj / "worktrees" for proj in cached["projects"]]
+        if len(raw) > _REPOS_CACHE_MAX_BYTES:
+            return None
+        cached = json.loads(raw.decode("utf-8"))
+        if isinstance(cached, dict) and cached.get("version") == 1:
+            return cached
     except (OSError, ValueError, TypeError):
         pass
+    return None
+
+
+def _write_repos_cache(
+    home: Path, cache_path: Path, repos_mtime_ns: int, projects: list[str],
+    cwds: dict[str, list[str]],
+) -> None:
+    # Persist only when the follow lease admits writes (never while fenced).
+    if _follow(home, home / ".copilot-extensions" / "apps" / "agent-worktrees") is None:
+        return
+    if len(cwds) > _REPOS_CACHE_MAX_CWDS:
+        cwds = dict(list(cwds.items())[-_REPOS_CACHE_MAX_CWDS:])
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_path.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(
+            json.dumps({
+                "version": 1,
+                "repos_mtime_ns": repos_mtime_ns,
+                "projects": projects,
+                "cwds": cwds,
+            }),
+            encoding="utf-8",
+        )
+        os.replace(tmp, cache_path)
+    except OSError:
+        pass
+
+
+def _load_repo_cache_state(
+    home: Path, repos_dir: Path,
+) -> tuple[int, list[str], dict[str, list[str]], bool]:
+    """Return ``(repos_mtime_ns, projects, cwds, dirty)`` for ``repos_dir``."""
+    try:
+        repos_mtime_ns = repos_dir.stat().st_mtime_ns
+    except OSError:
+        return (0, [], {}, False)
+    cache_path = _repos_cache_path(home)
+    cached = _read_repos_cache(cache_path)
+    cwds: dict[str, list[str]] = {}
+    if cached is not None:
+        raw_cwds = cached.get("cwds")
+        if isinstance(raw_cwds, dict):
+            cwds = {
+                k: v for k, v in raw_cwds.items()
+                if isinstance(k, str) and isinstance(v, list) and len(v) == 2
+                and all(isinstance(item, str) and item for item in v)
+            }
+        if (
+            cached.get("repos_mtime_ns") == repos_mtime_ns
+            and isinstance(cached.get("projects"), list)
+            and all(isinstance(p, str) and p and "/" not in p and "\\" not in p
+                    for p in cached["projects"])
+        ):
+            return (repos_mtime_ns, list(cached["projects"]), cwds, False)
     projects: list[str] = []
     try:
         for entry in repos_dir.iterdir():
             if entry.is_dir():
                 projects.append(entry.name)
     except OSError:
-        return []
+        return (repos_mtime_ns, [], cwds, False)
     projects.sort()
-    # Persist only when the follow lease admits writes (never while fenced).
-    if _follow(home, home / ".copilot-extensions" / "apps" / "agent-worktrees") is not None:
-        try:
-            cache_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = cache_path.with_suffix(f".{os.getpid()}.tmp")
-            tmp.write_text(
-                json.dumps({"version": 1, "repos_mtime_ns": repos_mtime_ns, "projects": projects}),
-                encoding="utf-8",
-            )
-            os.replace(tmp, cache_path)
-        except OSError:
-            pass
-    return [repos_dir / proj / "worktrees" for proj in projects]
+    return (repos_mtime_ns, projects, cwds, True)
 
 
 def _find_tracking_yaml(cwd: str, home: Path) -> tuple[str, Path] | None:
@@ -191,10 +223,23 @@ def _find_tracking_yaml(cwd: str, home: Path) -> tuple[str, Path] | None:
     if _is_new_footprint(home):
         repos_dir = home / ".copilot-extensions" / "repos"
         if repos_dir.is_dir():
+            cache_path = _repos_cache_path(home)
+            cwd_key = str(p)
+            # O(1) warm hit: exact resolved cwd -> (worktree_id, yaml_path) avoids
+            # any repository-wide stat probes on repeated calls from subdirectories.
+            cached_doc = _read_repos_cache(cache_path)
+            if cached_doc is not None and isinstance(cached_doc.get("cwds"), dict):
+                hit = cached_doc["cwds"].get(cwd_key)
+                if isinstance(hit, list) and len(hit) == 2 and all(isinstance(x, str) and x for x in hit):
+                    hit_path = Path(hit[1])
+                    if hit_path.is_file():
+                        followed = _follow(home, hit_path, project=True)
+                        if followed is not None and followed.is_file():
+                            return (hit[0], followed)
             # Single nearest-ancestor-first walk: try the O(1) `<project>.worktrees/<id>`
             # path at each depth before lazily consulting the mtime-cached repo roster,
             # preserving nearest-worktree precedence even for nested checkouts.
-            wt_dirs: list[Path] | None = None
+            cache_state: tuple[int, list[str], dict[str, list[str]], bool] | None = None
             for cand in ancestors:
                 name = cand.name
                 if not name:
@@ -207,14 +252,25 @@ def _find_tracking_yaml(cwd: str, home: Path) -> tuple[str, Path] | None:
                         if direct.is_file():
                             followed = _follow(home, direct, project=True)
                             if followed is not None and followed.is_file():
+                                if cache_state is not None:
+                                    mtime_ns, projs, cwds, _ = cache_state
+                                    cwds[cwd_key] = [name, str(direct)]
+                                    _write_repos_cache(home, cache_path, mtime_ns, projs, cwds)
                                 return (name, followed)
-                if wt_dirs is None:
-                    wt_dirs = _cached_repo_worktree_dirs(home, repos_dir)
-                for wdir in wt_dirs:
-                    yml = wdir / f"{name}.yaml"
+                if cache_state is None:
+                    cache_state = _load_repo_cache_state(home, repos_dir)
+                mtime_ns, projs, cwds, dirty = cache_state
+                for proj in projs:
+                    yml = repos_dir / proj / "worktrees" / f"{name}.yaml"
                     if yml.is_file():
                         followed = _follow(home, yml, project=True)
-                        return (name, followed) if followed is not None and followed.is_file() else None
+                        if followed is not None and followed.is_file():
+                            cwds[cwd_key] = [name, str(yml)]
+                            _write_repos_cache(home, cache_path, mtime_ns, projs, cwds)
+                            return (name, followed)
+                        return None
+            if cache_state is not None and cache_state[3]:
+                _write_repos_cache(home, cache_path, cache_state[0], cache_state[1], cache_state[2])
     # Only real project roots (a ``~/.<project>/worktrees/`` dir) are candidates
     # -- pre-filter so we never stat-probe unrelated home dotdirs (.cache, .ssh,
     # .config, ...) on every tool call.
