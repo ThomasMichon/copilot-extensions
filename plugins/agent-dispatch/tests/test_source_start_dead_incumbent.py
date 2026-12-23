@@ -65,3 +65,32 @@ def test_stale_incumbent_of_another_version_uses_only_guarded_route_recovery(
     table = routing.read_table(tmp_path)
     assert table is not None and table.get("active") is None
     assert table["previous"] == endpoint.to_dict()
+
+
+def test_real_startup_does_not_readopt_a_withdrawn_reused_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_dispatch import client, source_start
+    from agent_dispatch.config import Config
+    from zdd import routing
+
+    endpoint = routing.publish_active(
+        tmp_path, bind="127.0.0.1", port=43121, pid=os.getpid(), version="0.0.2-other",
+    )
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    monkeypatch.setattr(source_start, "_route_owner_state", lambda _: "reused")
+    monkeypatch.setattr(routing, "_pid_alive", lambda _: True)
+    monkeypatch.setattr(routing, "_listening", lambda _host, port: port == endpoint.port)
+    monkeypatch.setattr(client, "DispatchClient", lambda *a, **k: pytest.fail("unexpected probe"))
+
+    def candidate_port() -> int:
+        raise RuntimeError("reached candidate selection without opening a socket")
+
+    with pytest.raises(RuntimeError, match="reached candidate selection"):
+        source_start.run_coordinator(
+            Config(db_path=str(tmp_path / "tasks.db")), tmp_path, token=None,
+            spawn_passive=lambda _: pytest.fail("unexpected launch"), pick_free_port=candidate_port,
+        )
+    table = routing.read_table(tmp_path)
+    assert table is not None and table.get("active") is None
+    assert table["previous"] == endpoint.to_dict()

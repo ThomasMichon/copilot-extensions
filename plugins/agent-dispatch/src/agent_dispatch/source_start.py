@@ -231,6 +231,7 @@ def run_coordinator(
     behavior = behavior_identity(cfg) if not start_if_missing else None
     handles: dict[int, Any] = {}
 
+    withdrew_stale = False
     if old is not None and (owner_state := _route_owner_state(old)) in {"dead", "reused"}:
         if not start_if_missing:
             raise RuntimeError("coordinator inactive state is unconfirmed")
@@ -256,6 +257,7 @@ def run_coordinator(
             lock_deadline=time.monotonic() + 5.0,
         )
         old, raw = None, None
+        withdrew_stale = True
 
     if old is None and not start_if_missing:
         if (
@@ -476,6 +478,7 @@ def run_coordinator(
         version=__version__, spawn_passive=spawn, health_check=probe,
         make_client=make_client,
         pick_free_port=pick_free_port, refuse_old=guard, expected_old=old,
+        preserve_raw_active=withdrew_stale,
         routing_mod=LeaseCoordinatedRouting(routing, verify_selected),
         self_retirement=True, activate_successor=activate,
         serving_health_check=lambda host, port: probe(host, port, active=True),
