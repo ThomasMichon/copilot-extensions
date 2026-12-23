@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
+import psutil  # type: ignore[import-untyped]
 import pytest
 
 INSTALLER = Path(__file__).resolve().parents[1] / "scripts" / "install.sh"
@@ -326,10 +327,10 @@ def test_stage_free_marketplace_command_retains_deadline(
 def _assert_exited(pid: int) -> None:
     deadline = time.monotonic() + 3
     while True:
-        status = subprocess.run(
-            ["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=2,
-        )
-        if status.returncode == 1 or status.stdout.lstrip().startswith("Z"):
+        try:
+            if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+                return
+        except psutil.NoSuchProcess:
             return
         assert time.monotonic() < deadline, f"fixture process {pid} is still running"
         time.sleep(0.05)
