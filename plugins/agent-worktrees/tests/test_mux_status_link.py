@@ -177,6 +177,16 @@ def test_discovery_distinguishes_optional_absence_from_unavailable_manager(
     }
 
 
+def test_missing_card_does_not_authorize_standalone_discovery_for_an_installed_manager(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(tmp_path))
+    (tmp_path / "current-version").write_text("1.0.0\n", encoding="utf-8")
+    assert mux_status_link.push_discovery_via_daemon(_connected_payload(tmp_path)) == {
+        "applied": False, "reason": "selected-manager-registration-unavailable",
+    }
+
+
 def test_discovery_uses_existing_authenticated_endpoint(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

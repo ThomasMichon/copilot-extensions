@@ -783,6 +783,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stage", dest="stage_only", action="store_true")
     parser.add_argument("--recover-adopted", type=Path)
     parser.add_argument("--describe-recovery", action="store_true")
+    parser.add_argument("--advisory-evidence", action="store_true")
     parser.add_argument("--repair-update", action="store_true")
     parser.add_argument("--recover-for-repair", action="store_true")
     parser.add_argument("--uninstall", action="store_true")
@@ -800,6 +801,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--describe-source-inputs", action="store_true")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
+    if args.advisory_evidence and not args.describe_recovery:
+        parser.error("--advisory-evidence requires --describe-recovery")
     from runtime_install_inputs import (
         admit_bootstrap_uv, admit_native_wheels, describe_source_inputs, installation_command,
     )
@@ -861,10 +864,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         parser.error("--json requires --recover-for-repair")
     if args.describe_recovery:
-        print(json.dumps({
+        descriptor = {
             "schema": "copilot-extensions.manager-recovery-entry", "version": 1,
             "provider": "worktree-manager",
-        }))
+        }
+        if args.advisory_evidence:
+            descriptor["advisory_evidence"] = 1
+        print(json.dumps(descriptor))
         return 0
     command = installation_command(args, parser)
     os.environ.pop("__PYVENV_LAUNCHER__", None)

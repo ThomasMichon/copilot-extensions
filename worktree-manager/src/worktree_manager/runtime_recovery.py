@@ -41,7 +41,7 @@ def verify_adoption(path: Path, root: Path) -> None:
     if (
         not isinstance(evidence, dict)
         or evidence.get("schema") != "copilot-extensions.manager-adoption"
-        or type(evidence.get("version")) is not int or evidence["version"] != 1
+        or type(evidence.get("version")) is not int or evidence["version"] not in (1, 2)
         or evidence.get("root") != str(root)
     ):
         raise RuntimeError("Recovery adoption does not identify this Manager root")
@@ -49,7 +49,9 @@ def verify_adoption(path: Path, root: Path) -> None:
     if registry.is_symlink() or registry.resolve() != registry.absolute():
         raise RuntimeError("Manager provider registry became indirect")
     advisory = evidence.get("advisory_cards")
-    if advisory in ("canonical", "application"):
+    if evidence["version"] == 2:
+        if advisory not in ("canonical", "application"):
+            raise RuntimeError("Manager recovery has invalid advisory registration evidence")
         observed_registrations = _effective_registrations(registry, advisory)
         expected_registrations = evidence["effective_registrations"]
     else:

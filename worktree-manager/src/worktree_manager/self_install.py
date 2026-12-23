@@ -293,6 +293,19 @@ def _check_provider_registry_parents(path: Path) -> None:
             raise OSError(f"Manager provider registry parent is indirect or not a directory: {parent}")
 
 
+def _require_manager_card_destination(path: Path) -> None:
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            return
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError, RecursionError):
+        return
+    provider = document.get("provider") if isinstance(document, dict) else None
+    if isinstance(provider, str) and provider.strip() and provider != "worktree-manager":
+        raise ValueError(f"Provider registration belongs to another provider: {path}")
+
+
 def _write_control_plane_provider_manifest(
     payload_dir: Path | None = None, *, root: Path | None = None
 ) -> Path:
@@ -302,6 +315,7 @@ def _write_control_plane_provider_manifest(
     _check_provider_registry_parents(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     _check_provider_registry_parents(path)
+    _require_manager_card_destination(path)
     # A unique per-writer temp name -- a concurrent repair (two
     # worktree-manager instances independently detecting and fixing the
     # same stale manifest) must not race on one shared ``.tmp`` file, where
@@ -319,6 +333,7 @@ def _write_control_plane_provider_manifest(
     try:
         with stream:
             stream.write(body + "\n")
+        _require_manager_card_destination(path)
         _replace_with_retry(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)

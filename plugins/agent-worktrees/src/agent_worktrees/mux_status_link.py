@@ -179,6 +179,14 @@ def push_discovery_via_daemon(payload: dict[str, Any]) -> dict[str, Any] | None:
         manifest is None and _manager_endpoint(root) is None
         and not lock_path(root).exists() and not control_token_path(root).exists()
     ):
+        try:
+            (root / "current-version").lstat()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return {"applied": False, "reason": "selected-manager-identity-unavailable"}
+        else:
+            return {"applied": False, "reason": "selected-manager-registration-unavailable"}
         return None
     if manifest is not None and not _endpoint_available(root):
         if not (

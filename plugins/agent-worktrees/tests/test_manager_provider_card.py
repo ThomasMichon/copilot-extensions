@@ -276,6 +276,13 @@ def test_update_adoption_uses_owned_manager_inputs_instead_of_stale_card(
     assert selection.adoption.root == root
     assert selection.adoption.command == (str(primary),)
     assert card not in dict(selection.adoption.evidence)
+    if stale == "missing":
+        evidence = home / "adoption.json"
+        with pytest.raises(manager_recovery.RecoveryRefused, match="cannot verify advisory"):
+            manager_recovery._write_adoption_evidence(selection.adoption, evidence, advisory_supported=False)
+        assert not evidence.exists()
+        manager_recovery._write_adoption_evidence(selection.adoption, evidence, advisory_supported=True)
+        assert json.loads(evidence.read_bytes())["version"] == 2
     if stale in ("malformed", "nested"):
         card.write_text("{concurrent metadata repair", encoding="utf-8")
     elif stale not in ("missing", "nonregular"):

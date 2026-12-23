@@ -111,7 +111,7 @@ def prepare_project_manager_release(command: tuple[str, ...], project: str) -> N
     with runtime.retention_lease(adoption.root, slot.name), tempfile.TemporaryDirectory(dir=inputs) as held:
         adoption.verify()
         evidence = Path(held) / "adoption.json"
-        _write_adoption_evidence(adoption, evidence)
+        _write_adoption_evidence(adoption, evidence, advisory_supported=False)
         python = slot / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
         _ordinary(python)
         result = _run(
@@ -126,13 +126,15 @@ def prepare_project_manager_release(command: tuple[str, ...], project: str) -> N
             raise RecoveryRefused(f"Manager release preparation failed (exit {result.returncode}): {detail}")
 
 
-def _write_adoption_evidence(adoption: Adoption, evidence: Path) -> None:
+def _write_adoption_evidence(
+    adoption: Adoption, evidence: Path, *, advisory_supported: bool,
+) -> None:
+    if adoption.advisory_cards and not advisory_supported:
+        raise RecoveryRefused("Selected Manager reader cannot verify advisory registration evidence")
     document = {
-        "schema": "copilot-extensions.manager-adoption", "version": 1,
+        "schema": "copilot-extensions.manager-adoption", "version": 2 if adoption.advisory_cards else 1,
         "root": str(adoption.root), "evidence": [[str(path), digest] for path, digest in adoption.evidence],
-        "registry": str(adoption.registry), "registrations": list(
-            adoption.legacy_registrations if adoption.advisory_cards else adoption.registrations
-        ),
+        "registry": str(adoption.registry), "registrations": list(adoption.registrations),
     }
     if adoption.advisory_cards:
         document["advisory_cards"] = adoption.advisory_cards
@@ -166,7 +168,6 @@ class Adoption:
     repo: str = ""
     ref: str = ""
     advisory_cards: str = ""
-    legacy_registrations: tuple[str, ...] = ()
 
     def verify(self) -> None:
         if self.advisory_cards:
@@ -192,7 +193,7 @@ class Adoption:
         selected = Adoption(
             self.root, self.command, tuple(snapshots.items()),
             self.registry, self.registrations, self.minimum_version, repo, ref,
-            self.advisory_cards, self.legacy_registrations,
+            self.advisory_cards,
         )
         selected.verify()
         return selected
@@ -413,7 +414,6 @@ def adopted_manager() -> Adoption | None:
         tuple(path.name for path in entries), selected.minimum_version,
         advisory_cards=("application" if providers._application_layout_selected() else "canonical")
         if selected.layout_bound else "",
-        legacy_registrations=tuple(sorted(path.name for path in directory.glob("*.json"))),
     )
     adoption.verify()
     return adoption
@@ -654,21 +654,31 @@ def _repair(adoption: Adoption, env: dict[str, str]) -> dict[str, str]:
         ):
             raise RecoveryRefused("Selected Manager source does not satisfy its registered package/version contract")
         python = getattr(sys, "_base_executable", sys.executable)
+        advisory = ("--advisory-evidence",) if adoption.advisory_cards else ()
         protocol = _run([
             str(python), "-I", "-S", "-B", "-X", "utf8", str(entry), "--describe-recovery",
+            *advisory,
         ], cwd=snapshot, env=env, timeout=30)
         try:
             descriptor = json.loads(protocol.stdout)
         except ValueError as error:
             raise RecoveryRefused("Selected Manager source has no canonical recovery protocol") from error
-        if protocol.returncode or not isinstance(descriptor, dict) or type(descriptor.get("version")) is not int or descriptor != {
+        expected_protocol = {
             "schema": "copilot-extensions.manager-recovery-entry", "version": 1,
             "provider": "worktree-manager",
-        }:
+        }
+        if advisory:
+            expected_protocol["advisory_evidence"] = 1
+        if (
+            protocol.returncode or not isinstance(descriptor, dict)
+            or type(descriptor.get("version")) is not int
+            or advisory and type(descriptor.get("advisory_evidence")) is not int
+            or descriptor != expected_protocol
+        ):
             raise RecoveryRefused("Selected Manager source has an incompatible recovery protocol")
         adoption.verify()
         evidence = snapshot / "adoption.json"
-        _write_adoption_evidence(adoption, evidence)
+        _write_adoption_evidence(adoption, evidence, advisory_supported=bool(advisory))
         result = _run([
             str(python), "-I", "-S", "-B", "-X", "utf8", str(entry),
             "--root", str(adoption.root), "--payload", str(payload),
