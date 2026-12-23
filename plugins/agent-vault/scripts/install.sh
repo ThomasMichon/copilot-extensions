@@ -77,7 +77,7 @@ esac
 . "$SCRIPT_DIR/../../../libs/installer-engine/installer-engine.sh"
 
 _prepare_vault_directory() (
-    local path="$1" private="${2:-0}" component expected attributes owner mode
+    local path="$1" component expected attributes owner mode listing permissions
     local -a components
     if [[ "$UID" != "$EUID" || "$path" != /* || "$path" == *$'\n'* || "$path/" == */../* ]]; then
         _fail "Vault directory requires the serving user and an unredirected path: $path"
@@ -104,14 +104,24 @@ _prepare_vault_directory() (
             _fail "Vault directory path has an untrusted owner or mode: $expected"
             return 1
         fi
+        case "${OSTYPE:-}" in
+            darwin*) listing="$(LC_ALL=C /bin/ls -lde .)" || return 1 ;;
+            *)       listing="$(LC_ALL=C /bin/ls -ld .)" || return 1 ;;
+        esac
+        # BSD lists ACL entries on separate lines; GNU marks extended/default ACLs with '+'.
+        read -r permissions _ <<< "$listing"
+        if [[ "$listing" == *$'\n'* || "$permissions" == *[+?] ]]; then
+            _fail "Vault directory path has unverifiable access control entries: $expected"
+            return 1
+        fi
         # A trusted sticky ancestor protects its trusted child entries (e.g. /tmp).
         if (( (8#$mode & 8#022) != 0 && (8#$mode & 8#1000) == 0 )); then
             _fail "Vault directory path is group- or world-writable; inspect and recover it explicitly: $expected"
             return 1
         fi
     done
-    if [[ "$PWD" == / || "$owner" != "$EUID" ]] ||
-       (( (8#$mode & 8#022) != 0 || (private == 1 && (8#$mode & 8#077) != 0) )); then
+    if [[ "$PWD" == / || "$owner" != "$EUID" || ! -r . || ! -w . || ! -x . ]] ||
+       (( (8#$mode & 8#722) != 8#700 )); then
         _fail "Vault directory requires safe serving-user ownership and permissions; inspect and recover it explicitly: $path"
         return 1
     fi
@@ -121,7 +131,18 @@ if [[ "$PLUGIN_DIR" == */.copilot/installed-plugins/* ]]; then
     stage_payload_name="$(sed -n 's/.*"name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$PLUGIN_DIR/plugin.json" | head -1)"
     [[ "$stage_payload_name" == agent-vault ]] || { _fail 'Vault staging requires the agent-vault plugin identity'; exit 1; }
     _prepare_vault_directory "$HOME/.agent-vault" || exit 1
-    _prepare_vault_directory "$HOME/.agent-vault/.install-stage" 1 || exit 1
+    _prepare_vault_directory "$HOME/.agent-vault/.install-stage" || exit 1
+    if [[ -n "$INSTALL_DIR" && "$INSTALL_DIR" != /* ]]; then
+        set -- "$@" --install-dir "$PWD/$INSTALL_DIR"
+    fi
+    # Create a private invocation for either a new or a protected legacy stage parent.
+    export _VAULT_SELF_STAGE_UMASK="$(umask)"
+    umask 077
+elif [[ "${COPILOT_PLUGIN_INSTALL_STAGED:-}" == 1 &&
+        "$PLUGIN_DIR" == "$HOME/.agent-vault/.install-stage/"* &&
+        "${_VAULT_SELF_STAGE_UMASK:-}" =~ ^[0-7]{3,4}$ ]]; then
+    umask "$_VAULT_SELF_STAGE_UMASK"
+    unset _VAULT_SELF_STAGE_UMASK
 fi
 
 # === install-contract:v4 self-stage -- keep byte-identical across plugins ===
@@ -1129,7 +1150,7 @@ EOF
 }
 
 _prepare_service_installation() {
-    case "$ACTION" in install|update) ;; *) return 0 ;; esac
+    case "$ACTION" in install|update|provision) ;; *) return 0 ;; esac
     [[ "$NO_SERVICE" -ne 1 ]] || return 0
     if ! command -v systemctl >/dev/null 2>&1; then
         _fail "systemd is unavailable; service-enabled setup requires its native manager (--no-service remains client only)"

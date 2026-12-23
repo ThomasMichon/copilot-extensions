@@ -6,6 +6,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -126,16 +127,48 @@ def test_stamp_refuses_writable_custom_parent(stamp_home: Path) -> None:
     assert not (stamp_home / ".local").exists()
 
 
-def test_packaged_installer_stages_inside_private_vault_root(
-    stamp_home: Path, packaged_installer: Path,
+@pytest.mark.parametrize("legacy", [False, True])
+def test_packaged_installer_uses_a_private_stage_without_changing_parent(
+    stamp_home: Path, packaged_installer: Path, legacy: bool,
 ) -> None:
     root = stamp_home / ".agent-vault"
+    stage = root / ".install-stage"
+    if legacy:
+        root.mkdir(mode=0o700)
+        stage.mkdir()
+        stage.chmod(0o755)
+        (stage / "retained").write_text("unchanged", encoding="utf-8")
     result = _invoke(stamp_home, packaged=packaged_installer)
     assert result.returncode == 0, result.stdout + result.stderr
     assert stat.S_IMODE(root.stat().st_mode) == 0o700
-    stage = root / ".install-stage"
-    assert stat.S_IMODE(stage.stat().st_mode) == 0o700
+    assert stat.S_IMODE(stage.stat().st_mode) == (0o755 if legacy else 0o700)
     smoke = json.loads((root / "smoke.json").read_text(encoding="utf-8"))
     assert smoke["staged"] is True
     assert smoke["staged_from"] == str(packaged_installer.parent.parent)
-    assert Path(smoke["ran_from"]).is_relative_to(stage)
+    invocation = Path(smoke["ran_from"]).parents[1]
+    assert invocation.parent == stage
+    assert stat.S_IMODE(invocation.stat().st_mode) == 0o700
+    if legacy:
+        assert (stage / "retained").read_text(encoding="utf-8") == "unchanged"
+
+
+def test_packaged_installer_refuses_a_stage_with_extended_access_controls(
+    stamp_home: Path, packaged_installer: Path,
+) -> None:
+    stage = stamp_home / ".agent-vault" / ".install-stage"
+    stage.parent.mkdir(mode=0o700)
+    stage.mkdir(mode=0o700)
+    if sys.platform == "darwin":
+        args = ["chmod", "+a", "everyone deny writeextattr", str(stage)]
+    else:
+        setfacl = shutil.which("setfacl")
+        if setfacl is None:
+            pytest.skip("setfacl unavailable")
+        args = [setfacl, "-m", "d:u::rwx,d:g::---,d:o::---", str(stage)]
+    configured = subprocess.run(args, capture_output=True, text=True, timeout=10)
+    assert configured.returncode == 0, configured.stderr
+
+    result = _invoke(stamp_home, packaged=packaged_installer)
+    assert result.returncode != 0
+    assert "unverifiable access control entries" in result.stderr
+    assert not list(stage.iterdir())

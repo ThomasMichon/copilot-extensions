@@ -417,7 +417,11 @@ def test_posix_generation_probe_uses_the_selected_isolated_runtime(
         prefix = source[:source.index("# === install-contract:v4 smoke seam")]
         prefix = prefix.replace('. "$SCRIPT_DIR/../../../libs/installer-engine/installer-engine.sh"', ":")
         script = scripts / "install.sh"
-        script.write_text(prefix + suffix, encoding="utf-8")
+        script.write_text(
+            prefix + '[[ "$(umask)" =~ ^0*2$ ]] || exit 91\n'
+            + f'[[ "$INSTALL_DIR" == {shlex.quote(str(project / "relative-vault"))} ]] || exit 92\n'
+            + suffix, encoding="utf-8",
+        )
     else:
         script.write_text(suffix, encoding="utf-8")
     environment = {key: value for key, value in os.environ.items() if not key.startswith("PYTHON")}
@@ -432,8 +436,11 @@ def test_posix_generation_probe_uses_the_selected_isolated_runtime(
         environment.update({
             "HOME": str(home), "AGENT_VAULT_CONFIG": "native.json", "FIXTURE_PYTHON": str(python),
         })
+    command = [bash, str(script), "start"]
+    if staged:
+        command = [bash, "-c", 'umask 002; exec "$@"', "_", *command, "--install-dir", "relative-vault"]
     result = subprocess.run(
-        [bash, str(script), "start"], cwd=project, env=environment,
+        command, cwd=project, env=environment,
         capture_output=True, text=True, timeout=10,
     )
     assert result.returncode == expected, result.stdout + result.stderr

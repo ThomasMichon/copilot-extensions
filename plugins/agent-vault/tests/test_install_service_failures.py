@@ -42,11 +42,12 @@ def _invoke(
         pytest.skip("native Bash unavailable")
     root = tmp_path / "runtime"
     root.mkdir(mode=0o700)
-    if scenario in ("unsafe-rendezvous", "no-service"):
+    if scenario in ("unsafe-rendezvous", "read-only-rendezvous", "no-service"):
         run = root / "run"
         run.mkdir()
-        run.chmod(0o775)
+        run.chmod(0o500 if scenario == "read-only-rendezvous" else 0o775)
         (root / "current-version").write_text("incumbent\n", encoding="utf-8")
+    entrypoint = "do_install" if action == "do_provision" else action
     blocker = tmp_path / "blocker"
     blocker.write_text("not a directory", encoding="utf-8")
     units = blocker / "units" if scenario == "mkdir" else tmp_path / "units"
@@ -165,7 +166,7 @@ manager_failed=0
 _active_vault_python() {{ printf '%s\\n' "$LINK_PYTHON"; }}
 _ensure_runtime() {{
     if [[ "$SCENARIO" == askpass-* ]]; then _write_askpass || return 1; else printf '%s\\n' 'runtime-ready'; fi
-    if [[ "$SCENARIO" == unsafe-rendezvous ]]; then printf '%s\\n' incoming > "$INSTALL_DIR/current-version"; fi
+    if [[ "$SCENARIO" == *-rendezvous ]]; then printf '%s\\n' incoming > "$INSTALL_DIR/current-version"; fi
 }}
 _downgrade_guard() {{ :; }}
 _fail() {{ printf 'FAIL: %s\\n' "$1" >&2; }}
@@ -198,9 +199,9 @@ if [[ "$SCENARIO" == handoff-isolation ]]; then
     _vault_selected_generation() {{ [[ "$*" == "$LINK_PYTHON ready" ]]; }}
 fi
 if [[ "$SCENARIO" == retry-* ]]; then
-    if _prepare_service_installation && {action}; then printf '%s\\n' 'initial failure was ignored' >&2; exit 31; fi
+    if _prepare_service_installation && {entrypoint}; then printf '%s\\n' 'initial failure was ignored' >&2; exit 31; fi
 fi
-if _prepare_service_installation && {action}; then exit 0; else exit 19; fi
+if _prepare_service_installation && {entrypoint}; then exit 0; else exit 19; fi
 """
     env = os.environ.copy()
     env["HOME"] = str(tmp_path / "home")
@@ -221,14 +222,22 @@ if _prepare_service_installation && {action}; then exit 0; else exit 19; fi
     return result, target, commands
 
 
-@pytest.mark.parametrize("action", ["do_install", "do_update", "do_start"])
-def test_unsafe_rendezvous_preserves_incumbent(tmp_path: Path, action: str) -> None:
-    result, target, commands = _invoke(tmp_path, action, "unsafe-rendezvous")
+@pytest.mark.parametrize("action", ["do_install", "do_update", "do_provision", "do_start"])
+@pytest.mark.parametrize(("scenario", "mode"), [("unsafe-rendezvous", 0o775), ("read-only-rendezvous", 0o500)])
+def test_unsafe_rendezvous_preserves_incumbent(tmp_path: Path, action: str, scenario: str, mode: int) -> None:
+    result, target, commands = _invoke(tmp_path, action, scenario)
     assert result.returncode == 19, result.stdout + result.stderr
     assert "inspect and recover it explicitly" in result.stderr
     assert not commands
     assert target.read_bytes() == b"previous healthy unit"
     assert (tmp_path / "runtime/current-version").read_text() == "incumbent\n"
+    assert stat.S_IMODE((tmp_path / "runtime/run").stat().st_mode) == mode
+
+
+def test_client_only_provision_does_not_prepare_rendezvous(tmp_path: Path) -> None:
+    result, _, commands = _invoke(tmp_path, "do_provision", "no-service")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not commands
     assert stat.S_IMODE((tmp_path / "runtime/run").stat().st_mode) == 0o775
 
 
