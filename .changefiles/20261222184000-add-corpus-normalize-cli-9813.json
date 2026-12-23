@@ -1,0 +1,9 @@
+{
+  "comment": "Add opt-in settled-source agent-logger corpus normalize CLI with durable journaling, pre-hash verification, sidecar flushing, and abandoned-retirement audit detection (#17008)",
+  "changes": [
+    {
+      "plugin": "agent-logger",
+      "type": "patch"
+    }
+  ]
+}

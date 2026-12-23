@@ -29,7 +29,10 @@ from agent_logger.analytics_archive_io import (
 from agent_logger.chronicle.source import _has_active_replacement
 from agent_logger.corpus_audit_fs import (
     _MAX_TREE_FILES,
+    READER_PREFERRED_SIDECARS,
     FileStamp,
+    find_abandoned_retirement_dirs,
+    serialize_stamps,
 )
 from agent_logger.corpus_audit_fs import (
     compare_live_to_archive as _compare_live_to_archive,
@@ -39,6 +42,9 @@ from agent_logger.corpus_audit_fs import (
 )
 from agent_logger.corpus_audit_fs import (
     optional_real_store as _optional_real_store,
+)
+from agent_logger.corpus_audit_fs import (
+    parse_sidecar_filename as _parse_sidecar_filename,
 )
 from agent_logger.corpus_audit_fs import (
     sidecars_agree_with_archive as _sidecars_agree_with_archive,
@@ -76,10 +82,7 @@ EXTRACTABLE_SIDECARS: tuple[str, ...] = sessions.SIDECAR_MEMBERS
 
 #: Sidecar filenames recognized during orphan detection (includes
 #: ``usage-evidence.json`` so orphaned accounting evidence is reported).
-RECOGNIZED_SIDECARS: tuple[str, ...] = (
-    *sessions.SIDECAR_MEMBERS,
-    "usage-evidence.json",
-)
+RECOGNIZED_SIDECARS: tuple[str, ...] = READER_PREFERRED_SIDECARS
 
 #: Known non-session lock/temp directories sometimes present inside
 #: ``session-state/`` (reported read-only; never auto-pruned because active
@@ -104,18 +107,6 @@ def validate_min_settle_hours(hours: float) -> int:
             f"min_settle_hours must be finite and in [0, {MAX_MIN_SETTLE_HOURS:g}]: {hours!r}"
         )
     return round(hours * 3600.0 * 1_000_000_000)
-
-
-def _parse_sidecar_filename(
-    name: str, *, case_insensitive: bool = False
-) -> tuple[str, str] | None:
-    folded = name.casefold() if case_insensitive else name
-    for member in RECOGNIZED_SIDECARS:
-        suffix = f".{member}"
-        target = suffix.casefold() if case_insensitive else suffix
-        if folded.endswith(target) and len(name) > len(suffix):
-            return name[: -len(suffix)], member
-    return None
 
 
 def _record_journal_finding(
@@ -153,6 +144,7 @@ def _audit_source(
     min_settle_ns: int,
     ignore_stale_locks: bool,
     writers_quiesced: bool,
+    include_stamps: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], list[str]]:
     source.validate()
     findings: list[dict[str, Any]] = []
@@ -205,6 +197,7 @@ def _audit_source(
             "action": None,
             "details": {"active_replacement": has_active_replacement},
         })
+    findings.extend(find_abandoned_retirement_dirs(source.path, source.key))
 
     live_ci = store_is_case_insensitive(live_root) if live_root is not None else False
     arc_ci = store_is_case_insensitive(archived_root) if archived_root is not None else False
@@ -544,7 +537,7 @@ def _audit_source(
         # Gate actionable wrapped repacks on all_logical_agree so conflicting
         # same-ID archive sets are reported read-only instead of planned.
         for arc_path, codec_name, mem_count, can_repack, repack_reason in wrapped_candidates:
-            findings.append({
+            wrap_finding: dict[str, Any] = {
                 "kind": "wrapped_archive",
                 "source_key": source.key,
                 "session_id": sid,
@@ -559,7 +552,12 @@ def _audit_source(
                     "member_count": mem_count,
                     "blocked_by_conflict": not all_logical_agree,
                 },
-            })
+            }
+            if include_stamps and all_logical_agree:
+                wrap_finding["audit_stamps"] = {
+                    "archives": serialize_stamps(arc_stamps_map),
+                }
+            findings.append(wrap_finding)
 
         if len(arc_paths) > 1:
             divergent = len(ordered_logical) > 1 and any(
@@ -615,7 +613,7 @@ def _audit_source(
                         else "archive_set_disagrees_or_unreadable"
                     )
                     repair_action = None
-                findings.append({
+                sc_finding: dict[str, Any] = {
                     "kind": "missing_archive_sidecar",
                     "source_key": source.key,
                     "session_id": sid,
@@ -628,7 +626,12 @@ def _audit_source(
                         "verified_archive_count": len(ordered_logical),
                         "blocked_by_conflict": not all_logical_agree,
                     },
-                })
+                }
+                if include_stamps and repair_action is not None:
+                    sc_finding["audit_stamps"] = {
+                        "archives": serialize_stamps(arc_stamps_map),
+                    }
+                findings.append(sc_finding)
 
         live_match_key = next(
             (
@@ -772,7 +775,7 @@ def _audit_source(
                         if not sidecars_settled
                         else ("writers_not_quiesced" if not writers_quiesced else None)
                     )
-                    findings.append({
+                    retire_finding: dict[str, Any] = {
                         "kind": "live_archive_overlap_identical",
                         "source_key": source.key,
                         "session_id": sid,
@@ -786,7 +789,14 @@ def _audit_source(
                             "live_file_count": live_file_count,
                             "lock_files": locks,
                         },
-                    })
+                    }
+                    if include_stamps:
+                        retire_finding["audit_stamps"] = {
+                            "live": serialize_stamps(stamps),
+                            "archives": serialize_stamps(arc_stamps_map),
+                            "sidecars": serialize_stamps(sc_stamps),
+                        }
+                    findings.append(retire_finding)
             else:
                 findings.append({
                     "kind": "live_archive_overlap_divergent",
@@ -846,6 +856,7 @@ def audit_corpus(
     ignore_stale_locks: bool = False,
     writers_quiesced: bool = False,
     now_epoch: float | None = None,
+    include_stamps: bool = False,
 ) -> dict[str, Any]:
     """Perform a strictly read-only audit of a multi-source session corpus."""
     min_settle_ns = validate_min_settle_hours(min_settle_hours)
@@ -904,6 +915,7 @@ def audit_corpus(
                 min_settle_ns=min_settle_ns,
                 ignore_stale_locks=ignore_stale_locks,
                 writers_quiesced=writers_quiesced,
+                include_stamps=include_stamps,
             )
         except (OSError, ValueError) as exc:
             _on_error(source.key, exc)

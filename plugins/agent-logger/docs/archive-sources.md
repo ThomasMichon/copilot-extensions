@@ -118,7 +118,7 @@ Removing one archive representation retains the ID's shared selector sidecars
 while any other registered representation remains, even if that sibling is
 unreadable. Removing the last representation also removes its sidecars.
 
-## Corpus audit
+## Corpus audit and settled-source normalization
 
 `agent-logger corpus audit --root <corpus>` performs a strictly read-only
 inspection across all discovered sources and reports historical corpus
@@ -129,10 +129,51 @@ reader-preferred sidecar mismatches), same-store format overlaps, broken
 rotated `events.<n>.jsonl` journal chains, evidence-only live directories
 (`usage-evidence.json` without `events.jsonl`), stub/staging remnants,
 housekeeping lock directories inside `session-state/`, leftover
-`.session-sync-replacement` directories, and legacy `.codespaces` namespaces.
-Readiness fields (`settled`, `settle_reason`, `action`) classify whether
-sources meet `--min-settle-hours` (default `24`), lock, and
-`--writers-quiesced` prerequisites without mutating storage.
+`.session-sync-replacement` directories, abandoned `.corpus-retire-*`
+retirement directories, and legacy `.codespaces` namespaces.
+
+`agent-logger corpus normalize --root <corpus>` defaults to dry-run planning
+and requires explicit `--apply` to mutate storage. Every destructive or
+in-place operation enforces:
+
+- **Pre-opened durable audit journal:** The dedicated append-only JSONL journal
+  (`<root>/.corpus-normalize-journal.jsonl`, or `--journal` outside managed
+  session stores) is validated, opened, and directory-synced before any
+  mutation. Each operation records durable `"intent"` (including the exact
+  `.corpus-retire-<nonce>` destination path before retiring a live directory)
+  and `"outcome"` afterward; if a crash leaves a `.corpus-retire-*` directory
+  behind, `corpus audit` reports it as `abandoned_retirement_dir` for recovery.
+- **Writer coordination & settled-source verification:** Mutations acquire the
+  source's `.session-sync-rescue.lock`, refuse sources with pending
+  `.session-sync-replacement` recovery, require explicit `--writers-quiesced`,
+  require every live file, surviving archive, and reader-preferred sidecar to
+  be older than `--min-settle-hours` (default `24`, finite non-negative), and
+  (for live retirement) require no `inuse.*.lock` files unless
+  `--ignore-stale-locks` is passed.
+- **All-archive & sidecar agreement:** Archive sets, file stamps, and (on
+  Windows) pre-read raw SHA-256 digests are captured before member verification;
+  shared sidecar repair and live retirement require every registered archive for
+  the session ID to be readable, canonical, and byte-identical, and live
+  retirement additionally requires adjacent reader-preferred sidecars
+  (`workspace.yaml`, `origin.json`, `review-annotations.json`, and
+  `usage-evidence.json`) to agree with the verified archive and flushes both
+  archives and verified sidecars before final re-verification and rename.
+  Sidecars publish exclusively without overwriting concurrent sync files.
+  Wrapped repacks build inside a private staging directory, preserve original
+  permissions/DACLs, inspect both source and staged destination for POSIX ACLs,
+  and `fsync` before replace; platforms without ACL inspection (such as macOS,
+  where Python lacks `os.listxattr`) report archive/sidecar writes as
+  unsupported in both dry-run and apply rather than risking ACL loss.
+- **Audit-to-apply & pre/post snapshot race guard:** Audit-time file stamps
+  (including POSIX `ctime` and Windows pre/post content verification) are
+  carried into apply (with same-run self-modifications scoped to exact archive
+  paths and `(archived_dir, session_id)` pairs) and re-checked under the source
+  lock and immediately before retiring or replacing any source.
+- **Evidence, orphan, lock, conflict, and worktree-state preservation:**
+  Divergent overlaps, orphan sidecars (both selector and evidence), and
+  housekeeping/lock directories inside `session-state/` are reported read-only
+  without auto-deletion, and typed `worktree-state` collections are refused via
+  `ordinary_publication` and `require_disposable_tree`.
 
 ZIP descriptor mutation checks include size, mtime, and ctime. POSIX ctime
 detects same-size in-place rewrites even if the writer restores mtime; Windows
