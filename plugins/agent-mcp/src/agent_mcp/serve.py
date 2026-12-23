@@ -147,6 +147,9 @@ class Server:
                  enable_lease: bool = True,
                  lease_service: str = "agent-mcp-serve",
                  passive: bool = False,
+                 publish_control: bool = True,
+                 close_grace: float = 5.0,
+                 max_lifetime: float = 0.0,
                  control_port: int | None = None,
                  control_token: str | None = None,
                  version: str | None = None) -> None:
@@ -154,6 +157,10 @@ class Server:
         self.pool = pool or WarmPool(idle_timeout=idle_timeout)
         self._frame_limit = ipc_frame_limit()
         self._idle_timeout = idle_timeout
+        self._publish_control = publish_control
+        self._close_grace = close_grace
+        self._max_lifetime = max_lifetime
+        self._started_at = time.monotonic()
         self._stop = asyncio.Event()
         self._server: asyncio.AbstractServer | None = None
         # Per-daemon auth token, minted only for the loopback-TCP transport
@@ -293,10 +300,10 @@ class Server:
         if self._token is not None and req.get("token") != self._token:
             return {"ok": False, "error": "unauthorized"}
         op = req.get("op")
-        if not incoming.accepts(self, req):
+        if self._publish_control and not incoming.accepts(self, req):
             return {"ok": False, "error": "serving generation changed; request not accepted"}
-        self._touch()  # any op is host activity; reset the idle self-evict clock
         if op == "ping":
+            # Health probes must not reset the idle self-eviction clock.
             return {
                 **incoming.ping_reply(self), "configuration_context": CONTEXT_VERSION,
                 "caller_path": True,
@@ -304,6 +311,7 @@ class Server:
             }
         if op == "shutdown":
             return {"ok": True}
+        self._touch()  # real work resets the idle self-evict clock
         if op in ("call", "list"):
             bridge = req.get("bridge")
             if not bridge:
@@ -573,7 +581,7 @@ class Server:
         runtime_root=lambda self: self.socket_path.parent,
     )
     async def serve_forever(self) -> None:
-        if not source_serving.generation_selected(self):
+        if self._publish_control and not source_serving.generation_selected(self):
             return
         # Take the single-instance lease before binding so a losing host never
         # touches the winner's socket handle. Standing down is a clean no-op exit.
@@ -581,7 +589,9 @@ class Server:
             return
         try:
             with contextlib.ExitStack() as startup:
-                if not startup.enter_context(source_serving.startup_transaction(self)):
+                if self._publish_control and not startup.enter_context(
+                    source_serving.startup_transaction(self)
+                ):
                     return
                 self.socket_path.parent.mkdir(parents=True, exist_ok=True)
                 if _HAS_AF_UNIX:
@@ -604,12 +614,14 @@ class Server:
                              self.socket_path)
                 sweeper = late_lease = None
                 try:
-                    await self._start_control_listener()
+                    if self._publish_control:
+                        await self._start_control_listener()
                     # Only listener admission/publication is serialized, not the
                     # resident lifetime, readiness callbacks or natural drain.
                     startup.close()
                     sweeper = asyncio.create_task(self._sweep_loop())
-                    late_lease = asyncio.create_task(self._late_lease_loop())
+                    if self._publish_control:
+                        late_lease = asyncio.create_task(self._late_lease_loop())
                     await self._stop.wait()
                 finally:
                     startup.close()
@@ -630,10 +642,34 @@ class Server:
         connections = set(self._connections)
         for task in background | (connections - self._busy_connections):
             task.cancel()
-        await asyncio.gather(*background, *connections, return_exceptions=True)
-        await server.wait_closed()
+        tasks = list(background | connections)
+        if tasks:
+            gather = asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                if self._close_grace > 0:
+                    await asyncio.wait_for(gather, timeout=self._close_grace)
+                else:
+                    await gather
+            except (TimeoutError, asyncio.TimeoutError):
+                log.warning("serve: %d busy connection(s) did not finish in %.1fs; cancelling",
+                            len(self._busy_connections), self._close_grace)
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
+                    await asyncio.wait_for(
+                        asyncio.gather(*tasks, return_exceptions=True), timeout=1.0,
+                    )
+        with contextlib.suppress(TimeoutError, asyncio.TimeoutError):
+            await asyncio.wait_for(server.wait_closed(), timeout=2.0)
         await self._stop_control_listener()
-        await self.pool.close_all()
+        try:
+            if self._close_grace > 0:
+                await asyncio.wait_for(self.pool.close_all(), timeout=self._close_grace)
+            else:
+                await self.pool.close_all()
+        except (TimeoutError, asyncio.TimeoutError):
+            log.warning("serve: warm pool close timed out after %.1fs", self._close_grace)
         self._cleanup_endpoint()
 
     async def _start_control_listener(self) -> None:
@@ -838,15 +874,16 @@ class Server:
         return source_serving.ready_replacement(self)
 
     async def _sweep_loop(self) -> None:
-        # Check at least twice per idle window (capped at the 30s default) so a
-        # small idle_timeout evicts promptly and a large one stays cheap.
+        # Check at least twice per idle or max-lifetime window (capped at 30s)
+        # so small bounds evict promptly and large ones stay cheap.
+        bounds = [v for v in (self._idle_timeout, self._max_lifetime) if v > 0]
         interval = _SWEEP_INTERVAL
-        if self._idle_timeout > 0:
-            interval = max(0.05, min(_SWEEP_INTERVAL, self._idle_timeout / 2))
+        if bounds:
+            interval = max(0.05, min(_SWEEP_INTERVAL, min(bounds) / 2))
         try:
             while True:
                 await asyncio.sleep(interval)
-                if await source_serving.inspect_replacement(self):
+                if self._publish_control and await source_serving.inspect_replacement(self):
                     log.info("serve: ready replacement published; draining displaced owner")
                     self._draining = True
                     self._stop.set()
@@ -857,18 +894,22 @@ class Server:
             pass
 
     def _maybe_idle_evict(self) -> None:
-        """Self-evict when nothing has used the host for ``idle_timeout``.
-
-        The host is losable: once no multiplexer session is attached, no warm
-        ``call`` session remains, and no op has arrived for the idle window, it
-        stops itself and releases its RAM. A fresh forwarder simply re-spawns one.
-        A non-positive ``idle_timeout`` disables self-eviction (run forever).
-        """
+        """Self-evict when idle for ``idle_timeout`` or past ``max_lifetime``."""
+        now = time.monotonic()
+        if (
+            self._max_lifetime > 0
+            and self._attached == 0
+            and not self._busy_connections
+            and now - self._started_at >= self._max_lifetime
+        ):
+            log.info("serve: reached max lifetime %.0fs; evicting host", self._max_lifetime)
+            self._stop.set()
+            return
         if self._idle_timeout <= 0:
             return
         if self._attached > 0 or self.pool.size > 0:
             return
-        if time.monotonic() - self._last_active > self._idle_timeout:
+        if now - self._last_active > self._idle_timeout:
             log.info("serve: idle for %.0fs with no attached sessions; "
                      "evicting host", self._idle_timeout)
             self._stop.set()

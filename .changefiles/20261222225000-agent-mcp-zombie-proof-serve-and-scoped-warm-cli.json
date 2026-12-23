@@ -1,0 +1,9 @@
+{
+  "comment": "Harden agent-mcp serve teardown against hung upstreams and add scoped on-demand CLI warm reuse (call --warm, tools, warm status/stop)",
+  "changes": [
+    {
+      "plugin": "agent-mcp",
+      "type": "minor"
+    }
+  ]
+}

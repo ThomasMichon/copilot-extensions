@@ -8,7 +8,6 @@ local IPC and re-exports it for backward compatibility.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import time
 from typing import Any
@@ -21,6 +20,8 @@ from .config import BridgeConfig
 log = logging.getLogger("agent-mcp.serve")
 
 _DEFAULT_IDLE_TIMEOUT = 300.0  # evict a warm session unused this long
+_DEFAULT_EVICT_TIMEOUT = 5.0  # max wait for an active lease to drain on evict
+_DEFAULT_CLOSE_TIMEOUT = 5.0  # max wait for upstream __aexit__ before dropping
 
 
 class _WarmEntry:
@@ -42,13 +43,17 @@ class WarmPool:
 
     Single-server calls are serialized. Routed calls lease a live entry while
     the routing core isolates per-target execution; distinct targets can overlap.
-    Config replacement and eviction wait for active leases to drain.
+    Config replacement and eviction wait boundedly for active leases to drain.
     """
 
-    def __init__(self, *, idle_timeout: float = _DEFAULT_IDLE_TIMEOUT) -> None:
+    def __init__(self, *, idle_timeout: float = _DEFAULT_IDLE_TIMEOUT,
+                 evict_timeout: float = _DEFAULT_EVICT_TIMEOUT,
+                 close_timeout: float = _DEFAULT_CLOSE_TIMEOUT) -> None:
         self._entries: dict[str, _WarmEntry] = {}
         self._key_locks: dict[str, asyncio.Lock] = {}
         self._idle_timeout = idle_timeout
+        self._evict_timeout = evict_timeout
+        self._close_timeout = close_timeout
         self._guard = asyncio.Lock()  # guards the open/evict of the entry map
         self._opening = 0
         self._closing = False
@@ -162,15 +167,37 @@ class WarmPool:
                 raise
 
     async def _evict_locked(self, key: str, expected: _WarmEntry | None = None) -> None:
-        """Evict the current entry while the per-key lock is held."""
+        """Evict the current entry while the per-key lock is held.
+
+        Both active-lease drain and upstream teardown are bounded so a hung
+        upstream can never wedge idle sweeping or daemon shutdown.
+        """
         async with self._guard:
             entry = self._entries.get(key)
             if expected is not None and entry is not expected:
                 return
         if entry is not None:
-            await entry.idle.wait()
-            with contextlib.suppress(Exception):
-                await entry.session.__aexit__(None, None, None)
+            try:
+                if self._evict_timeout > 0:
+                    await asyncio.wait_for(entry.idle.wait(), timeout=self._evict_timeout)
+                else:
+                    await entry.idle.wait()
+            except (TimeoutError, asyncio.TimeoutError):
+                log.warning("warm session %s did not drain within %.1fs; forcing close",
+                            key, self._evict_timeout)
+            try:
+                if self._close_timeout > 0:
+                    await asyncio.wait_for(
+                        entry.session.__aexit__(None, None, None),
+                        timeout=self._close_timeout,
+                    )
+                else:
+                    await entry.session.__aexit__(None, None, None)
+            except (TimeoutError, asyncio.TimeoutError):
+                log.warning("warm session %s close timed out after %.1fs; dropping entry",
+                            key, self._close_timeout)
+            except Exception as exc:
+                log.warning("warm session %s close failed (%s); dropping entry", key, exc)
             async with self._guard:
                 if self._entries.get(key) is entry:
                     self._entries.pop(key)
@@ -188,7 +215,10 @@ class WarmPool:
             if not e.active and now - e.last_used > self._idle_timeout
         ]
         for key in stale:
-            await self._evict(key)
+            try:
+                await self._evict(key)
+            except Exception as exc:
+                log.warning("warm pool sweep failed for %s: %s", key, exc)
 
     async def close_all(self) -> None:
         async with self._guard:
@@ -196,8 +226,8 @@ class WarmPool:
             # Keys precede upstream startup, so their locks also drain opens
             # that have not yet registered an entry.
             keys = list(self._key_locks)
-        for key in keys:
-            await self._evict(key)
+        if keys:
+            await asyncio.gather(*(self._evict(key) for key in keys), return_exceptions=True)
 
     @property
     def size(self) -> int:
