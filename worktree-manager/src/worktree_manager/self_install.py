@@ -276,7 +276,7 @@ def _control_plane_provider_manifest_is_stale(
                 return True
         elif path.stat().st_uid != os.getuid():
             return True
-        current = json.loads(path.read_text(encoding="utf-8"))
+        current = json.loads(path.read_bytes())
         expected = _expected_control_plane_provider_manifest(payload_dir, root=root)
         return json.dumps(current, sort_keys=True) != json.dumps(expected, sort_keys=True)
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
@@ -298,7 +298,7 @@ def _require_manager_card_destination(path: Path) -> None:
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
             raise OSError(f"Manager provider registration is indirect or not a regular file: {path}")
-        document = json.loads(path.read_text(encoding="utf-8"))
+        document = json.loads(path.read_bytes())
     except (FileNotFoundError, ValueError, RecursionError):
         return
     provider = document.get("provider") if isinstance(document, dict) else None

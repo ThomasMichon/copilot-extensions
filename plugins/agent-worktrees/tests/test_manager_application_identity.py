@@ -230,6 +230,35 @@ def test_legacy_recovery_keeps_canonical_card_advisory_after_refresh(
         selected.verify()
 
 
+def test_cell_submission_and_recovery_share_the_legacy_root_on_an_application_profile(
+    adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import update_driver_cli
+
+    home = Path(adopted.root).parent
+    profile_root = home / ".copilot-extensions" / "apps" / "worktree-manager"
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+    monkeypatch.setattr(control_plane_providers, "_manager_application_root", lambda: profile_root)
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(adopted.root / "cell-receipt.json"))
+    monkeypatch.delenv("WORKTREE_MANAGER_ROOT", raising=False)
+    card = _record(adopted.manifest)
+    _write(adopted.manifest, {**card, "provider_root": str(profile_root)})
+    request = dict(update_driver_cli._request_context(controller=True, cwd=adopted.root))
+    selected = recovery.controller_selection()
+    assert selected.adoption is not None
+    assert selected.adoption.root == Path(request["WORKTREE_MANAGER_ROOT"]) == adopted.root
+    assert selected.adoption.command == (str(adopted.stub),)
+    selected.verify()
+
+    (adopted.providers / "alternate.json").write_text(
+        json.dumps({**card, "provider": "alternate", "command": ["other"]}), encoding="utf-8-sig",
+    )
+    with pytest.raises(recovery.RecoveryRefused, match="Multiple control-plane providers"):
+        recovery.controller_selection()
+    with pytest.raises(ValueError, match="Multiple control-plane providers"):
+        update_driver_cli._request_context(controller=True, cwd=adopted.root)
+
+
 def test_unhealthy_application_is_not_repaired_with_a_raw_legacy_payload(
     application: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

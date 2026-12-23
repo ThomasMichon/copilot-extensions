@@ -295,6 +295,7 @@ def _registration(
     entries = tuple(sorted(directory.glob("*.json")))
     advisory: set[Path] = set()
     app_layout = providers._application_layout_selected()
+    cell_uses_layout = providers._cell_manager_uses_layout()
     root = root if root is not None else providers._registered_manager_root()
     card = directory / "worktree-manager.json"
 
@@ -339,6 +340,8 @@ def _registration(
             else:
                 if manifest.provider in manifests:
                     raise RecoveryRefused(f"Duplicate control-plane registration: {manifest.provider}")
+                if manifest.provider == "worktree-manager" and cell_uses_layout:
+                    manifest = replace(manifest, provider_root=str(root))
                 manifests[manifest.provider] = manifest
                 continue
         if layout_bound:

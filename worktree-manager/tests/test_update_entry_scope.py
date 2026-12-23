@@ -79,6 +79,17 @@ def test_stale_manager_card_does_not_veto_independently_owned_bootstrap_launcher
         api["validate_manager_ownership"](root, payload)
 
 
+def test_bom_does_not_hide_an_alternate_provider_from_bootstrap(admission: _Admission) -> None:
+    api, home, _commands, payload = admission
+    card = home / ".agent-worktrees/control-plane-providers.d/worktree-manager.json"
+    card.parent.mkdir(parents=True)
+    body = '{"provider":"alternate"}'.encode("utf-8-sig")
+    card.write_bytes(body)
+    with pytest.raises(RuntimeError, match="cannot replace another control-plane provider"):
+        api["validate_manager_ownership"](home / ".worktree-manager", payload)
+    assert card.read_bytes() == body
+
+
 @pytest.mark.parametrize("change", ["append", "prepend", "replace", "truncate"])
 def test_unregistered_edited_canonical_launcher_is_preserved(
     admission: _Admission, canonical_launcher: tuple[str, bytes], change: str,
@@ -264,16 +275,16 @@ def test_owned_application_launcher_can_be_repaired_without_current_card(
         card.write_text(advertised, encoding="utf-8")
         card.with_name("previous-advertisement.json").write_text(advertised, encoding="utf-8")
     if card_state in ("unreadable", "indirect", "nonregular"):
-        read = Path.read_text
+        read = Path.read_bytes
 
-        def read_text(path: Path, *args: Any, **kwargs: Any) -> str:
+        def read_bytes(path: Path) -> bytes:
             if path == card:
                 if card_state != "unreadable":
                     pytest.fail("non-ordinary discovery card contents must not be read")
                 raise PermissionError("test discovery card is unreadable")
-            return read(path, *args, **kwargs)
+            return read(path)
 
-        monkeypatch.setattr(Path, "read_text", read_text)
+        monkeypatch.setattr(Path, "read_bytes", read_bytes)
         if card_state == "indirect":
             scope = api["validate_manager_ownership"].__globals__
             is_indirect = scope["_is_link_or_reparse_point"]

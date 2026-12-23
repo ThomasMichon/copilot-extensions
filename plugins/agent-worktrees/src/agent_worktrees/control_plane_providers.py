@@ -103,6 +103,10 @@ def _application_layout_selected() -> bool:
     return not os.environ.get("COPILOT_EXTENSIONS_CONTEXT") and _profile_manager_application_selected()
 
 
+def _cell_manager_uses_layout() -> bool:
+    return bool(os.environ.get("COPILOT_EXTENSIONS_CONTEXT")) and _profile_manager_application_selected()
+
+
 def _manager_root_override(root: Path | None) -> Path | None:
     if root is None or not _application_layout_selected():
         return root
@@ -414,7 +418,7 @@ def _discover_control_plane_provider_manifests(
             if not path.is_file():
                 continue
             manifest = _parse_control_plane_provider_manifest(
-                json.loads(path.read_text(encoding="utf-8")),
+                json.loads(path.read_bytes()),
                 source_path=str(path),
             )
         except _LeakedTestTmpPathManifestError as exc:

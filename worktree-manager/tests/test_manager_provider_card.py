@@ -132,11 +132,12 @@ def test_doctor_warns_about_stale_card_without_changing_core_readiness(
     assert card.read_text(encoding="utf-8") == "{}"
 
 
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
 def test_refresh_preserves_an_alternate_provider_at_the_canonical_name(
-    application: tuple[Path, Path, Path], caplog: pytest.LogCaptureFixture,
+    application: tuple[Path, Path, Path], caplog: pytest.LogCaptureFixture, encoding: str,
 ) -> None:
     slot, _, card = application
-    body = b'{"schema_version":1,"provider":"alternate","command":["alternate"],"minimum_version":"1.0.0"}'
+    body = '{"schema_version":1,"provider":"alternate","command":["alternate"],"minimum_version":"1.0.0"}'.encode(encoding)
     card.write_bytes(body)
     install._reconcile_control_plane_provider_manifest(slot, slot.parent.parent)
     assert card.read_bytes() == body

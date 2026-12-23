@@ -169,10 +169,10 @@ def _request_context(
             if provider is not None and provider.provider != "worktree-manager":
                 raise ValueError("Project update requires the selected Manager provider")
             layout_bound = provider is not None and getattr(provider, "layout_bound", False)
-            cell_over_application = cell and control_plane_providers._profile_manager_application_selected()
             registered = (
                 Path(provider.provider_root)
-                if provider and provider.provider_root and not layout_bound and not cell_over_application else None
+                if provider and provider.provider_root and not layout_bound
+                and not control_plane_providers._cell_manager_uses_layout() else None
             )
             if registered is not None and not registered.is_absolute():
                 raise ValueError("Registered Manager root must be absolute")
@@ -181,7 +181,7 @@ def _request_context(
             if root is None and registered is None:
                 profile_home = Path.home()
                 if cell:
-                    root = profile_home / ".worktree-manager"
+                    root = control_plane_providers._manager_layout_root()
                 elif not automatic and provider is not None and layout_bound:
                     root = Path(provider.provider_root)
                 elif not automatic:
