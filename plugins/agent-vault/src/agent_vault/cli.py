@@ -290,35 +290,31 @@ def send_command(
 
 def _startup_ping() -> dict[str, Any] | None:
     """Do not accept an unrelated legacy TCP listener as this installation."""
-    if not IS_WSL or has_read_sender():
+    if not (IS_WSL or IS_WINDOWS) or has_read_sender():
         return startup_ping(send_command, rendezvous.EndpointUnavailable)
     route = CommandRoute()
     response = startup_ping(partial(send_command, _route=route), rendezvous.EndpointUnavailable)
-    if response is None:
-        return None
-    return {**response, "_host_owned_selection": route.host_owned_selection}
+    return route.qualify_health(response) if response is not None else None
 
 
 def _start_service_systemd() -> bool:
     return launch.start_systemd(_startup_ping, _ready_for_work)
 
 
-def _unverified_windows_owner(
-    response: dict[str, Any], *, host_owned_selection: bool = False,
-) -> bool:
-    if not (IS_WINDOWS or host_owned_selection or response.get("_host_owned_selection") is True):
+def _unverified_windows_owner(response: dict[str, Any]) -> bool:
+    if not IS_WINDOWS and response.get("_host_owned_selection") is not True:
         return False
-    from .serving_context import verified_windows_owner
+    from .serving_context import unverified_provider
+    return unverified_provider(
+        response, is_windows=IS_WINDOWS, delegated_core=response.get("_delegated_core") is True,
+        host_owned_selection=response.get("_host_owned_selection") is True,
+    )
 
-    return not verified_windows_owner(response)
 
-
-def _ready_for_work(
-    response: dict[str, Any] | None, *, host_owned_selection: bool = False,
-) -> bool:
+def _ready_for_work(response: dict[str, Any] | None) -> bool:
     return (isinstance(response, dict) and response.get("ok") is True
         and response.get("accepting_work", True) is True
-        and not _unverified_windows_owner(response, host_owned_selection=host_owned_selection)
+        and not _unverified_windows_owner(response)
     )
 
 
@@ -659,13 +655,12 @@ def cmd_installer_readiness(args: Any) -> int:
         return emit(evaluate(None, None, [str(exc)]))
     route = CommandRoute()
     try:
-        if IS_WSL:
-            service = send_command({"action": "ping"}, strict_endpoint=True, _route=route)
-        else:
-            service = send_command({"action": "ping"}, strict_endpoint=True)
+        service = send_command(
+            {"action": "ping"}, strict_endpoint=True, _route=route if IS_WINDOWS or IS_WSL else None,
+        )
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
         return emit(evaluate(context, None, service_errors=[str(exc)]))
-    return emit(evaluate(context, service, host_owned_selection=route.host_owned_selection))
+    return emit(evaluate(context, service, route=route))
 
 
 def cmd_start(args: Any) -> int:
@@ -679,6 +674,8 @@ def cmd_start(args: Any) -> int:
         return 0
     if resp and resp.get("ok") and _unverified_windows_owner(resp):
         print(
+            "Error: the delegated Vault core has not verified its serving context."
+            if resp.get("_delegated_core") is True else
             "Error: the existing Windows Vault has not verified its serving context; "
             "use the managed interactive AgentVault cutover",
             file=sys.stderr,

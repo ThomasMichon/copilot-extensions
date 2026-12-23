@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import sys
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .config import IS_WINDOWS, ResolvedVault
+
+if TYPE_CHECKING:
+    from .command_transport import CommandRoute
 
 MODULE_ID = "agent-vault/runtime"
 
@@ -28,7 +31,7 @@ def evaluate(
     config_errors: Sequence[str] = (),
     service_errors: Sequence[str] = (),
     *,
-    host_owned_selection: bool = False,
+    route: CommandRoute | None = None,
 ) -> dict[str, Any]:
     """Map strict config and the existing ping response without unlocking."""
     if config_errors or context is None:
@@ -59,15 +62,20 @@ def evaluate(
             "not admitting credential work during replacement. Runtime "
             "installation and service readiness are separate outcomes.",
         )
-    if IS_WINDOWS or host_owned_selection:
-        from .serving_context import verified_windows_owner
+    from .serving_context import unverified_provider
 
-        if not verified_windows_owner(service):
-            return _result(
-                "failed",
-                "The Windows Vault is reachable but has not verified its interactive serving "
-                "context and protected-cache access. Use the managed interactive task cutover.",
-            )
+    delegated_core = route is not None and route.delegated_core
+    if unverified_provider(
+        service, is_windows=IS_WINDOWS, delegated_core=delegated_core,
+        host_owned_selection=route is not None and route.host_owned_selection,
+    ):
+        return _result(
+            "failed",
+            "The delegated Vault core has not verified its serving context and protected-cache access."
+            if delegated_core else
+            "The Windows Vault is reachable but has not verified its interactive serving "
+            "context and protected-cache access. Use the managed interactive task cutover.",
+        )
     backend = service.get("cli")
     if backend == "not_found":
         return _result(

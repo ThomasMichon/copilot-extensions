@@ -158,13 +158,28 @@ def verify() -> dict[str, str]:
     return {"state": "verified", "context": context, "primary_at_start": primary}
 
 
-def verified_windows_owner(response: Mapping[str, object]) -> bool:
+def _verified_owner(response: Mapping[str, object], contexts: tuple[str, ...]) -> bool:
     check = response.get("serving_context")
     return (
         isinstance(check, dict) and check.get("state") == "verified"
-        and check.get("context") == "windows-interactive"
+        and check.get("context") in contexts
         and check.get("primary_at_start") in ("readable", "empty", "disabled")
     )
+
+
+def verified_windows_owner(response: Mapping[str, object]) -> bool:
+    return _verified_owner(response, ("windows-interactive",))
+
+
+def unverified_provider(
+    response: Mapping[str, object], *, is_windows: bool,
+    host_owned_selection: bool = False, delegated_core: bool = False,
+) -> bool:
+    if host_owned_selection or (is_windows and not delegated_core):
+        return not verified_windows_owner(response)
+    if is_windows:
+        return not _verified_owner(response, ("windows-interactive", "unix-user"))
+    return False
 
 
 def _task_executable(command: str) -> str:

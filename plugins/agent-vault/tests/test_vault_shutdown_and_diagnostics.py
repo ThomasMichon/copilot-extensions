@@ -166,6 +166,7 @@ def test_ensure_selected_emits_diagnostic_reason_on_failure(
     monkeypatch.setattr(service_generation, "selected_generation", lambda: "9.9.9-other")
     monkeypatch.setattr(service_generation, "read_endpoint", lambda _root: endpoint)
     monkeypatch.setattr(service_generation, "endpoint_health", lambda _ep: health)
+    monkeypatch.setattr("agent_vault.launch.request_interactive_owner", lambda: False)
     monkeypatch.setattr("agent_vault.launch.spawn_service", lambda _args: None)
     monkeypatch.setattr(time, "sleep", lambda _s: None)
 

@@ -40,8 +40,10 @@ and present counts, missing references and `state: "inspected"`. With no targets
 it reports `state: "no-targets"`, not protected-cache readiness. These counts
 refer to the selected service, not caller-side storage.
 
-Windows clients require the resident's `serving_context` proof before
-maintenance. Status asks the selected resident for a fresh `cache_protection`
+Windows clients require the selected resident's `serving_context` proof before
+maintenance. A Windows-owned local or WSL route requires `windows-interactive`;
+the built-in delegated core can also prove `unix-user` ownership. Status asks
+the selected resident for a fresh `cache_protection`
 check (primary and optional machine replica), even with no configured targets.
 It reports a failed protection check separately from missing entries. A busy
 or unreachable service is not proof of cache health. Older providers may

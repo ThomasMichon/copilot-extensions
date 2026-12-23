@@ -103,8 +103,8 @@ class ReadSession:
                 request, timeout, strict_endpoint=strict_endpoint, require_endpoint=require_endpoint,
                 _context=self.context, _route=route,
             )
-            if route.host_owned_selection and response is not None:
-                response = {**response, "_host_owned_selection": True}
+            if response is not None:
+                response = route.qualify_health(response)
             if response is not None and cli._unverified_windows_owner(response):
                 self.health, self.route = None, CommandRoute()
                 return response

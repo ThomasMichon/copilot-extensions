@@ -40,6 +40,7 @@ import math
 from pathlib import Path
 from typing import Any
 
+from .command_transport import BoundCoreConnector
 from .config import home_dir
 from .coredelegation import default_accept, delegate
 from .extensions import ClientTransport, ExtensionRegistry, TransportContext
@@ -139,7 +140,7 @@ def bind_core_transport(_ctx: TransportContext) -> ClientTransport | None:
             token=token, override=endpoint, runtime_dir=directory, probe=None, tag=False,
         )
 
-    return send
+    return BoundCoreConnector(send)
 
 
 def register(registry: ExtensionRegistry) -> None:

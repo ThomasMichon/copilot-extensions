@@ -69,6 +69,7 @@ def _write_failure(response: object) -> str | None:
 
 def command(args: Any, entries: list[tuple[str, str]], operation: str) -> int:
     from . import cli, config
+    from .serving_context import unverified_provider
 
     if operation == "populate" and (
         getattr(args, "prompt", False) or getattr(args, "verify", False)
@@ -88,11 +89,11 @@ def command(args: Any, entries: list[tuple[str, str]], operation: str) -> int:
         )
         serving = provider.get("serving_context") if provider else None
         protection = provider.get("cache_protection") if provider else None
-        if (config.IS_WINDOWS or route.host_owned_selection) and provider and provider.get("ok"):
-            from .serving_context import verified_windows_owner
-
-            if not verified_windows_owner(provider):
-                return _failure(FAILURE_MESSAGES["context_mismatch"])
+        if provider and provider.get("ok") and unverified_provider(
+            provider, is_windows=config.IS_WINDOWS, delegated_core=route.delegated_core,
+            host_owned_selection=route.host_owned_selection,
+        ):
+            return _failure(FAILURE_MESSAGES["context_mismatch"])
         if not _supported(provider, request_operation):
             return _failure(
                 "selected running service does not advertise the required cache-maintenance contract",

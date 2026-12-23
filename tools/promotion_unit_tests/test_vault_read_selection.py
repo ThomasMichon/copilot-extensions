@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from contextlib import nullcontext
+from functools import partial
 import importlib
 from pathlib import Path
 import sys
@@ -64,7 +65,10 @@ def peer(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     cli = ModuleType(f"{PACKAGE}.cli")
     cache = ModuleType(f"{PACKAGE}.cache")
     serving_context = ModuleType(f"{PACKAGE}.serving_context")
-    production_functions("serving_context", {"verified_windows_owner"}, serving_context.__dict__)
+    production_functions(
+        "serving_context", {"_verified_owner", "verified_windows_owner", "unverified_provider"},
+        serving_context.__dict__,
+    )
     persistent = SimpleNamespace(
         enabled=False, get=lambda *_a, **_kw: None,
         put=lambda *args, **_kw: state.writes.append(args) or True,
@@ -131,6 +135,8 @@ def peer(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
             sleep=lambda _delay: setattr(state, "ready", True),
         ),
         start_service=lambda *_a: pytest.fail("unexpected activation"),
+        CommandRoute=transport.CommandRoute, partial=partial,
+        has_read_sender=transport.has_read_sender,
         startup_ping=transport.startup_ping,
         rendezvous=SimpleNamespace(EndpointUnavailable=EndpointUnavailable),
     )

@@ -68,7 +68,12 @@ def peer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
         action = request["action"]
         if action == "ping":
             state.port = 19072
-            return {"ok": True, "accepting_work": True, **state.capabilities}
+            response = {"ok": True, "accepting_work": True, **state.capabilities}
+            if state.mode != "unverified":
+                response["serving_context"] = {
+                    "state": "verified", "context": "windows-interactive", "primary_at_start": "readable",
+                }
+            return response
         if state.mode == "lost":
             return None
         if state.mode == "invalid":
@@ -187,7 +192,7 @@ def test_key_capability_skew_keeps_legacy_payload_or_reports_unconfirmed_without
 
 
 @pytest.mark.parametrize("operation", ["identity-key-setup", "ssh-key-prepare", "ssh-key-read"])
-@pytest.mark.parametrize("failure", ["lost", "invalid", "host", "unbound"])
+@pytest.mark.parametrize("failure", ["lost", "invalid", "host", "unbound", "unverified"])
 def test_key_unknown_outcome_and_unsafe_recipient_never_retry_or_publish_local_outputs(
     peer: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str], operation: str, failure: str,
@@ -205,7 +210,7 @@ def test_key_unknown_outcome_and_unsafe_recipient_never_retry_or_publish_local_o
     assert json.loads(output.out)["error"] == "service_unavailable"
     assert KEY not in output.out + output.err and peer.record not in output.out + output.err
     actions = [request["action"] for _, request, *_rest in peer.requests]
-    assert actions == (["ping"] if failure in ("host", "unbound") else ["ping", operation])
+    assert actions == (["ping"] if failure in ("host", "unbound", "unverified") else ["ping", operation])
 
 
 def test_identity_fresh_post_effect_context_check_precedes_cache_mutation(

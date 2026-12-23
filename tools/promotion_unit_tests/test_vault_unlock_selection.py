@@ -83,6 +83,7 @@ def test_core_retained_sender_pins_resolved_endpoint_token_and_timeout() -> None
         "resolve": discover, "connect_probe": delegate_namespace["connect_probe"],
         "default_accept": delegate_namespace["default_accept"],
         "EndpointUnavailable": EndpointUnavailable, "delegate": delegate_namespace["delegate"],
+        "BoundCoreConnector": transport.BoundCoreConnector,
     }
     exec(compile(ast.Module(body=body, type_ignores=[]), str(source), "exec"), namespace)
     sender = namespace["bind_core_transport"](SimpleNamespace())
