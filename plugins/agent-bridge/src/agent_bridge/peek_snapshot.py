@@ -137,7 +137,17 @@ def main():
         elif t == "session.resume":
             resumed = ts
         elif t == "session.model_change":
-            model = d.get("modelId") or d.get("model") or d.get("id") or d.get("name") or model
+            model = (
+                d.get("modelId") or d.get("newModel") or d.get("model")
+                or d.get("id") or d.get("name") or model
+            )
+        elif t == "session.usage_record":
+            usage_rec = d.get("usage")
+            if isinstance(usage_rec, dict) and usage_rec.get("model"):
+                model = usage_rec.get("model") or model
+        elif t == "assistant.usage":
+            if d.get("model"):
+                model = d.get("model") or model
         elif t == "session.shutdown":
             last_shutdown = {"at": ts, "type": d.get("shutdownType")}
         elif t == "session.usage_checkpoint":
@@ -146,15 +156,7 @@ def main():
                 if isinstance(mcs, list) and mcs and isinstance(mcs[0], dict):
                     model = mcs[0].get("modelId") or model
         elif t in ("user.message", "assistant.message"):
-            txt = d.get("text")
-            if txt is None:
-                c = d.get("content")
-                if isinstance(c, str):
-                    txt = c
-                elif isinstance(c, list):
-                    parts = [p.get("text", "") for p in c if isinstance(p, dict)]
-                    txt = "".join(parts)
-            txt = (txt or "").strip()
+            txt = _msg_text(d)
             if txt:
                 role = "user" if t == "user.message" else "assistant"
                 recent.append({"role": role, "at": ts,
@@ -164,6 +166,11 @@ def main():
             kind = d.get("kind") or d.get("status") or ""
             if title or kind:
                 tools.append({"title": str(title)[:120], "kind": str(kind)[:40]})
+
+    if not model:
+        model = model_of(ef, size)
+    if len(recent) < n_recent:
+        recent = recent_messages_of(ef, size, n_recent, msg_chars)
 
     turns = types.get("user.message", 0)
     clean = bool(last_shutdown and last_shutdown.get("type") == "routine")
@@ -257,7 +264,60 @@ def scan_back(ef, size):
     return out, False
 
 USAGE = ("session.usage_checkpoint", "session.shutdown")
+MODEL_EVENTS = ("session.model_change", "session.usage_record", "assistant.usage", "session.usage_checkpoint")
+MSG_EVENTS = ("user.message", "assistant.message")
 TOKENS = ("input", "output", "cache_read", "cache_write")
+
+
+def _msg_text(d):
+    if not isinstance(d, dict):
+        return ""
+    txt = d.get("text")
+    if txt is None:
+        c = d.get("content")
+        if isinstance(c, str):
+            txt = c
+        elif isinstance(c, list):
+            parts = [p.get("text", "") for p in c if isinstance(p, dict)]
+            txt = "".join(parts)
+    return (txt or "").strip()
+
+
+def model_of(ef, size):
+    for e in _events_back(ef, size, MODEL_EVENTS):
+        t = e.get("type")
+        d = e.get("data") if isinstance(e.get("data"), dict) else {}
+        if t == "session.model_change":
+            m = d.get("modelId") or d.get("newModel") or d.get("model") or d.get("id") or d.get("name")
+            if m:
+                return m
+        elif t == "session.usage_record":
+            u = d.get("usage")
+            if isinstance(u, dict) and u.get("model"):
+                return u.get("model")
+        elif t == "assistant.usage" and d.get("model"):
+            return d.get("model")
+        elif t == "session.usage_checkpoint":
+            mcs = d.get("modelCacheState")
+            if isinstance(mcs, list) and mcs and isinstance(mcs[0], dict) and mcs[0].get("modelId"):
+                return mcs[0].get("modelId")
+    return None
+
+
+def recent_messages_of(ef, size, n_recent, msg_chars):
+    found = []
+    cap = min(size, 8 << 20)
+    for e in _events_back(ef, size, MSG_EVENTS, cap=cap):
+        txt = _msg_text(e.get("data"))
+        if not txt:
+            continue
+        role = "user" if e.get("type") == "user.message" else "assistant"
+        found.append({"role": role, "at": e.get("timestamp"),
+                      "text": txt[:msg_chars] + ("..." if len(txt) > msg_chars else "")})
+        if len(found) >= n_recent:
+            break
+    found.reverse()
+    return found
 
 def _num(value):
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
@@ -503,6 +563,199 @@ def snapshot_local(
     except Exception as exc:  # pragma: no cover - defensive
         return {"ok": False, "reason": f"local driver failed: {exc}"}
     return parse_peek_result(proc.stdout)
+
+
+def _epoch_to_iso(value: Any) -> str | None:
+    from datetime import datetime, timezone
+
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return datetime.fromtimestamp(float(value), tz=timezone.utc).isoformat().replace("+00:00", "Z")
+    return None
+
+
+def _clip_msg(text: str, msg_chars: int) -> str:
+    cleaned = text.strip()
+    return cleaned[:msg_chars] + ("..." if len(cleaned) > msg_chars else "")
+
+
+def _norm_msg(text: str) -> str:
+    return " ".join(text.split())[:120]
+
+
+def merge_live_represented_snapshot(
+    snap: dict[str, Any] | None,
+    result_payload: dict[str, Any],
+    *,
+    live_registration: dict[str, Any] | None = None,
+    recent_messages: int = DEFAULT_RECENT_MESSAGES,
+    message_chars: int = DEFAULT_MESSAGE_CHARS,
+) -> dict[str, Any]:
+    """Overlay fresher live ``driver-core`` represented stream data onto a peek snapshot.
+
+    When an active headed session's on-disk ``events.jsonl`` lags behind the live
+    represented event stream (or is unreadable/absent yet), this merges newer
+    messages, tool calls, model, activity timestamp, and live presence without
+    discarding transcript-only metadata such as cumulative usage checkpoints.
+    """
+    base: dict[str, Any] = dict(snap) if isinstance(snap, dict) else {}
+    raw_state = result_payload.get("state")
+    state: dict[str, Any] = raw_state if isinstance(raw_state, dict) else {}
+    raw_inc = result_payload.get("incremental")
+    incremental: dict[str, Any] = raw_inc if isinstance(raw_inc, dict) else {}
+    raw_items = incremental.get("items")
+    items: list[Any] = raw_items if isinstance(raw_items, list) else []
+
+    live_msgs: list[dict[str, Any]] = []
+    live_tools: list[dict[str, Any]] = []
+    newest_ts: str | None = _epoch_to_iso((live_registration or {}).get("last_activity_at"))
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        kind = item.get("kind")
+        ts = _epoch_to_iso(item.get("timestamp"))
+        if ts and (newest_ts is None or ts > newest_ts):
+            newest_ts = ts
+        summary = item.get("summary")
+        if not isinstance(summary, str) or not summary.strip():
+            continue
+        if kind in ("user_message", "agent_message"):
+            role = "user" if kind == "user_message" else "assistant"
+            live_msgs.append({"role": role, "at": ts, "text": _clip_msg(summary, message_chars)})
+        elif kind == "tool_call":
+            live_tools.append({
+                "title": summary.strip()[:120],
+                "kind": str(item.get("status") or "")[:40],
+            })
+
+    raw_latest = result_payload.get("latest_result")
+    latest_result: dict[str, Any] = raw_latest if isinstance(raw_latest, dict) else {}
+    raw_latest_val = latest_result.get("value")
+    latest_val: dict[str, Any] = raw_latest_val if isinstance(raw_latest_val, dict) else {}
+    latest_text = latest_val.get("text")
+    if isinstance(latest_text, str) and latest_text.strip():
+        latest_at = _epoch_to_iso(latest_val.get("completed_at") or latest_val.get("started_at"))
+        if latest_at and (newest_ts is None or latest_at > newest_ts):
+            newest_ts = latest_at
+        clipped = _clip_msg(latest_text, message_chars)
+        if not live_msgs or live_msgs[-1]["role"] != "assistant" or _norm_msg(live_msgs[-1]["text"]) != _norm_msg(clipped):
+            live_msgs.append({"role": "assistant", "at": latest_at, "text": clipped})
+
+    raw_active = state.get("active_work")
+    active_work: dict[str, Any] = raw_active if isinstance(raw_active, dict) else {}
+    raw_active_val = active_work.get("value")
+    active_val: dict[str, Any] = raw_active_val if isinstance(raw_active_val, dict) else {}
+    raw_tool = active_val.get("tool")
+    active_tool: dict[str, Any] | None = raw_tool if isinstance(raw_tool, dict) else None
+    if active_tool:
+        title = str(active_tool.get("title") or active_tool.get("kind") or "tool")[:120]
+        kind_val = str(active_tool.get("kind") or "running")[:40]
+        if not live_tools or live_tools[-1].get("title") != title:
+            live_tools.append({"title": title, "kind": kind_val})
+
+    if not base.get("ok"):
+        if not (live_msgs or live_tools or state):
+            return base
+        base = {
+            "ok": True,
+            "size_bytes": 0,
+            "turns": sum(1 for m in live_msgs if m["role"] == "user"),
+            "model": state.get("usage_model"),
+            "lifecycle": {},
+            "usage": {"reported": False, "reason": "live represented stream only"},
+            "recent_messages": [],
+            "recent_tool_calls": [],
+            "last_activity_at": newest_ts,
+        }
+
+    disk_msgs = list(base.get("recent_messages") or [])
+    disk_last_ts = base.get("last_activity_at") if isinstance(base.get("last_activity_at"), str) else None
+    seen_tail = {(m.get("role"), _norm_msg(str(m.get("text") or ""))) for m in disk_msgs[-recent_messages:]}
+    added_msgs = 0
+    for msg in live_msgs:
+        key = (msg["role"], _norm_msg(msg["text"]))
+        msg_ts = msg.get("at")
+        is_newer = bool(isinstance(msg_ts, str) and (disk_last_ts is None or msg_ts > disk_last_ts))
+        if key in seen_tail and not is_newer:
+            continue
+        if disk_msgs and (disk_msgs[-1].get("role"), _norm_msg(str(disk_msgs[-1].get("text") or ""))) == key:
+            continue
+        disk_msgs.append(msg)
+        seen_tail.add(key)
+        added_msgs += 1
+    if added_msgs:
+        base["recent_messages"] = disk_msgs[-recent_messages:]
+        if (base.get("turns") or 0) == 0:
+            base["turns"] = sum(1 for m in base["recent_messages"] if m.get("role") == "user")
+
+    if live_tools:
+        disk_tools = list(base.get("recent_tool_calls") or [])
+        for tool in live_tools:
+            if not disk_tools or disk_tools[-1].get("title") != tool.get("title"):
+                disk_tools.append(tool)
+        base["recent_tool_calls"] = disk_tools[-recent_messages:]
+
+    if newest_ts and (not isinstance(base.get("last_activity_at"), str) or newest_ts > base["last_activity_at"]):
+        base["last_activity_at"] = newest_ts
+
+    if not base.get("model") and state.get("usage_model"):
+        base["model"] = state.get("usage_model")
+
+    raw_att = state.get("attention")
+    attention: dict[str, Any] = raw_att if isinstance(raw_att, dict) else {}
+    att_val = attention.get("value")
+    at_rest = state.get("at_rest")
+    turn_state = (live_registration or {}).get("turn_state")
+    live_presence: dict[str, Any] | None = None
+    if att_val in ("permission_required", "input_required"):
+        live_presence = {
+            "state": "awaiting_input",
+            "confidence": "live",
+            "reason": (
+                "a permission request is unanswered (live stream)"
+                if att_val == "permission_required"
+                else "an ask_user request is unanswered (live stream)"
+            ),
+            "last_event": att_val,
+            "last_event_at": newest_ts,
+            "mode": None,
+            "pending_permissions": 1 if att_val == "permission_required" else 0,
+        }
+    elif at_rest is False or turn_state == "running":
+        live_presence = {
+            "state": "busy",
+            "confidence": "live",
+            "reason": "mid-turn (live stream)",
+            "last_event": "live_turn_running",
+            "last_event_at": newest_ts,
+            "mode": None,
+            "pending_permissions": 0,
+        }
+    elif at_rest is True:
+        live_presence = {
+            "state": "idle",
+            "confidence": "live",
+            "reason": "the turn ended (live stream)",
+            "last_event": "live_turn_idle",
+            "last_event_at": newest_ts,
+            "mode": None,
+            "pending_permissions": 0,
+        }
+
+    disk_presence = base.get("presence") if isinstance(base.get("presence"), dict) else None
+    disk_state = disk_presence.get("state") if disk_presence else None
+    if live_presence is not None and (
+        disk_state in (None, "absent", "unknown")
+        or (live_presence["state"] in ("busy", "awaiting_input") and disk_state != live_presence["state"])
+    ):
+        if disk_presence and disk_presence.get("mode"):
+            live_presence["mode"] = disk_presence["mode"]
+        base["presence"] = live_presence
+
+    base["live_stream_merged"] = True
+    return base
 
 
 def reuse_verdict(snap: dict[str, Any], *, stale_after_seconds: float = 6 * 3600) -> tuple[str, str]:

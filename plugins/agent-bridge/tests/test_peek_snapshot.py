@@ -890,3 +890,155 @@ def test_worktree_selector_prefers_current_owner_over_ended_bridge_session(
         _run_cli("presence", "wt-mixed", "--json")
     assert exc.value.code == 1
     assert "peek worktree lookup error" in capsys.readouterr().err
+
+
+def test_peek_prefers_active_live_status_and_canonical_transcript_over_ended_bridge_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """An active headed live registration must never render as ``[ended]`` even when
+    a historical/escrow bridge session row with status ``ended`` exists for the same
+    target or pre-rollover predecessor ID."""
+    monkeypatch.setenv("COPILOT_HOME", str(tmp_path))
+    old_id = "22222222-2222-2222-2222-222222222222"
+    new_id = "33333333-3333-3333-3333-333333333333"
+    _write_session(
+        str(tmp_path / "session-state"),
+        old_id,
+        [_ev("session.start", 0), _ev("user.message", 1, content="stale old prompt"),
+         _ev("session.shutdown", 2, shutdownType="routine")],
+    )
+    _write_session(
+        str(tmp_path / "session-state"),
+        new_id,
+        [
+            _ev("session.start", 10),
+            _ev("session.usage_record", 11, usage={"model": "gemini-4-neon"}),
+            _ev("user.message", 12, content="live post-rollover work"),
+            _ev("assistant.message", 13, content="Running live step 16"),
+            _ev("assistant.turn_start", 14, turnId="16"),
+        ],
+    )
+    ended_bridge = {
+        "session_id": old_id,
+        "acp_session_id": old_id,
+        "agent_name": "worktree-headed",
+        "status": "ended",
+    }
+    active_live = {
+        "session_id": new_id,
+        "worktree_id": "wt-live",
+        "status": "live",
+        "turn_state": "running",
+    }
+    _set_client(
+        monkeypatch,
+        get_session=lambda sid: ended_bridge if sid == old_id else {},
+        get_live_session=lambda sid: active_live if sid in (old_id, new_id) else {},
+        list_live_sessions=lambda: [active_live],
+    )
+
+    _run_cli("peek", old_id)
+    out = capsys.readouterr().out
+    assert "[live]" in out
+    assert "[ended]" not in out
+    assert "gemini-4-neon" in out
+    assert "Running live step 16" in out
+    assert "stale old prompt" not in out
+
+
+def test_peek_overlays_live_represented_stream_over_stale_or_shutdown_disk_transcript(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """When on-disk events.jsonl lags behind the live driver-core pushed stream,
+    peek merges newer live messages, tools, model, and busy presence."""
+    monkeypatch.setenv("COPILOT_HOME", str(tmp_path))
+    _write_session(
+        str(tmp_path / "session-state"),
+        _ACP,
+        _events(shutdown="routine"),  # stale shutdown at 2026-08-14T00:02:00Z
+    )
+    active_live = {
+        "session_id": _ACP,
+        "worktree_id": "wt-stream",
+        "status": "live",
+        "turn_state": "running",
+        "last_activity_at": 1798025000.0,
+    }
+    live_result = {
+        "state": {
+            "session_status": "live",
+            "at_rest": False,
+            "usage_model": "gemini-4-neon",
+            "attention": {"availability": "partial", "value": None},
+            "active_work": {
+                "availability": "available",
+                "value": {"tool": {"title": "powershell", "kind": "powershell"}},
+            },
+        },
+        "latest_result": {
+            "availability": "partial",
+            "value": {
+                "text": "Fresh live assistant update from driver-core",
+                "started_at": "2026-12-23T11:23:18Z",
+                "completed_at": None,
+            },
+        },
+        "incremental": {
+            "items": [
+                {
+                    "event_id": 10,
+                    "kind": "user_message",
+                    "summary": "Live steer message",
+                    "timestamp": 1798024995.0,
+                },
+                {
+                    "event_id": 11,
+                    "kind": "agent_message",
+                    "summary": "Fresh live assistant update from driver-core",
+                    "timestamp": 1798024998.0,
+                },
+            ]
+        },
+    }
+    _set_client(
+        monkeypatch,
+        get_live_session=lambda sid: active_live if sid == _ACP else {},
+        list_live_sessions=lambda: [active_live],
+        get_live_result_snapshot=lambda sid, **_kw: live_result if sid == _ACP else {},
+    )
+
+    _run_cli("peek", _ACP, "--json")
+    peek = json.loads(capsys.readouterr().out)
+    snap = peek["snapshot"]
+    assert snap["live_stream_merged"] is True
+    assert snap["presence"]["state"] == "busy"
+    assert snap["usage"]["premium_requests"] == 2  # disk usage retained
+    texts = [m["text"] for m in snap["recent_messages"]]
+    assert "Live steer message" in texts
+    assert "Fresh live assistant update from driver-core" in texts
+    assert any(t["title"] == "powershell" for t in snap["recent_tool_calls"])
+
+
+def test_snapshot_local_recovers_model_and_messages_past_hook_and_tool_flood(
+    tmp_path: Path,
+) -> None:
+    """When heavy hook/tool traffic pushes model_change and user/assistant messages
+    out of the last tail_lines, snapshot_local still surfaces model and recent messages."""
+    root = str(tmp_path)
+    events: list[dict[str, Any]] = [
+        _ev("session.start", 0),
+        _ev("session.model_change", 1, newModel="claude-opus-5.6"),
+        _ev("user.message", 2, content="Investigate the regression"),
+        _ev("assistant.message", 3, content="Running deep trace"),
+        *[_ev("hook.start", 4 + (i % 50)) for i in range(60)],
+        *[_ev("hook.end", 4 + (i % 50)) for i in range(60)],
+        _ev("session.usage_record", 55, usage={"model": "gemini-4-neon"}),
+        _ev("assistant.turn_start", 56, turnId="17"),
+    ]
+    _write_session(root, _ACP, events)
+    snap = ps.snapshot_local(_ACP, session_state_root=root, tail_lines=20, recent_messages=4)
+    assert snap["ok"] is True
+    assert snap["model"] == "gemini-4-neon"
+    texts = [m["text"] for m in snap["recent_messages"]]
+    assert texts == ["Investigate the regression", "Running deep trace"]
+
