@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -16,7 +17,10 @@ _HARNESS = (
     "$ast = [Management.Automation.Language.Parser]::ParseFile("
     "$env:FIXTURE_LAUNCHER, [ref]$tokens, [ref]$errors)\n"
     "if ($errors.Count) { throw 'launcher parse failed' }\n"
-    "foreach ($name in 'Resolve-SlotPython', 'Resolve-RuntimePython') {\n"
+    "$script:AgentHome = $env:USERPROFILE\n"
+    "foreach ($name in 'Read-FootprintSelectorStrict', 'Read-RuntimeSelector', "
+    "'Test-SameRuntimePath', 'Get-ActiveMigrationFenceId', 'Resolve-FallbackRuntimeRoot', "
+    "'Test-RuntimeSlotComplete', 'Resolve-SlotPython', 'Resolve-RuntimePython') {\n"
     "  $function = $ast.Find({ param($node) "
     "$node -is [Management.Automation.Language.FunctionDefinitionAst] "
     "-and $node.Name -eq $name }, $true)\n"
@@ -28,10 +32,20 @@ _HARNESS = (
 )
 
 
-def _slot_python(root: Path, version: str, relative: str) -> Path:
-    python = root / "versions" / version / relative
+def _slot_python(root: Path, version: str, relative: str, *, complete: bool = True) -> Path:
+    slot = root / "versions" / version
+    python = slot / relative
     python.parent.mkdir(parents=True)
     python.write_text("", encoding="utf-8")
+    if complete:
+        (slot / ".install-complete.json").write_text(
+            json.dumps({
+                "version": version,
+                "completed_at": "2026-12-22T00:00:00Z",
+                "pid": 1,
+            }),
+            encoding="utf-8",
+        )
     return python
 
 
@@ -81,4 +95,11 @@ def test_invalid_marker_and_fenced_resolver_do_not_resolve(tmp_path: Path) -> No
     (root / "bin" / "resolve-runtime.ps1").write_text(
         "$AwPy = $null\n$AwFenced = 'migration'\n", encoding="utf-8",
     )
+    assert _resolve(tmp_path, root) == ""
+
+
+def test_incomplete_slot_without_marker_does_not_resolve(tmp_path: Path) -> None:
+    root = tmp_path / "runtime"
+    _slot_python(root, "1.2.3-dev1", ".venv/Scripts/python.exe", complete=False)
+    (root / "current-version").write_text("1.2.3-dev1\n", encoding="utf-8")
     assert _resolve(tmp_path, root) == ""

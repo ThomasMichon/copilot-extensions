@@ -100,7 +100,9 @@ def test_picker_fast_entry_uses_monitor_namespace(
     assert requests == ([] if layout == "not-enabled" else [(expected, "sample")])
 
 
-def test_setup_uses_only_app_scoped_commands_and_receipts(copied_slot: tuple[Path, Path, Path]) -> None:
+def test_setup_uses_only_app_scoped_commands_and_receipts(
+    copied_slot: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_worktrees import application_setup, installer
 
     suite, slot, selector = copied_slot
@@ -108,12 +110,18 @@ def test_setup_uses_only_app_scoped_commands_and_receipts(copied_slot: tuple[Pat
     root = slot.parent.parent
     shutil.copyfile(REPO / "libs/installer-engine/runtime_application_binstubs.py",
                     slot / "runtime_application_binstubs.py")
+    scripts = REPO / "plugins/agent-worktrees/scripts"
+    monkeypatch.setattr(installer, "scripts_dir", lambda: scripts)
     (suite / "registry").mkdir()
     (suite / "registry/projects.yaml").write_text('{"projects":{}}', encoding="utf-8")
     assert application_setup.setup_application() == 0
     assert installer.local_bin() == root / "bin"
     assert installer._command_arbitration_dir() == root / "state/binstub-receipts"
     assert (root / "bin/agent-worktrees.sh").is_file()
+    assert (root / "bin/resolve-runtime.ps1").read_bytes() == (scripts / "resolve-runtime.ps1").read_bytes()
+    published_sh = (root / "bin/resolve-runtime.sh").read_bytes()
+    assert b'_aw_published_root="app"\n' in published_sh
+    assert published_sh.replace(b'_aw_published_root="app"\n', b"", 1) == (scripts / "resolve-runtime.sh").read_bytes()
     assert not (selector.parent.parent / ".agent-worktrees").exists()
     assert not (selector.parent.parent / ".local/bin").exists()
 
