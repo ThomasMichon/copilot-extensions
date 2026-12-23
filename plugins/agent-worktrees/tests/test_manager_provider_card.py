@@ -74,6 +74,34 @@ def test_manager_card_rejects_a_link_into_a_version_slot(
         providers._parse_control_plane_provider_manifest(card, source_path=str(tmp_path / "card.json"))
 
 
+def test_custom_legacy_manager_root_cannot_advertise_a_slot_launcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    selected = tmp_path / "default-manager"
+    monkeypatch.setattr(providers, "_registered_manager_root", lambda: selected)
+    card = _card(tmp_path / "custom-installation")
+    card["command"] = [str(Path(card["provider_root"]) / "versions" / "1.0.0" / "worktree-manager")]
+    card.pop("resident_picker")
+    with pytest.raises(ValueError, match="version slot"):
+        providers._parse_control_plane_provider_manifest(card, source_path=str(tmp_path / "manager.json"))
+
+
+def test_legacy_recovery_refuses_a_slot_pin_under_an_alternate_card_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "manager"
+    registry = tmp_path / "providers"
+    registry.mkdir()
+    card = _card(tmp_path)
+    card["provider_root"] = str(root / "versions" / "1.0.0")
+    (registry / "old-advertisement.json").write_text(json.dumps(card), encoding="utf-8")
+    monkeypatch.setenv(providers._CONTROL_PLANE_PROVIDERS_DIR_ENV, str(registry))
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(root))
+    monkeypatch.setattr(providers, "_application_layout_selected", lambda: False)
+    with pytest.raises(ValueError, match="Invalid control-plane registration"):
+        update_driver_cli._request_context(controller=True, cwd=tmp_path)
+
+
 def test_manager_card_allows_a_versions_named_ancestor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -339,7 +339,7 @@ def _registration(
             continue
         try:
             manifest = providers._parse_control_plane_provider_manifest(
-                document, source_path=str(path), launch_validation=False,
+                document, source_path=str(path), selected_root=root,
             )
         except (TypeError, ValueError) as error:
             raise RecoveryRefused(f"Invalid control-plane registration: {path}") from error

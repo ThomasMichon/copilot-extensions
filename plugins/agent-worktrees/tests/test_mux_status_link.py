@@ -57,9 +57,9 @@ def _connected_payload(path: Path) -> dict[str, Any]:
                 mux_bin="psmux", attached_clients=1)
 
 
-@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("binding", ["unset", "explicit", "legacy-default", "app-default"])
 def test_stale_app_card_cannot_route_status_or_discovery(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, explicit: bool,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, binding: str,
 ) -> None:
     stale, _ = _selected_provider(monkeypatch, tmp_path)
     layout = tmp_path / "layout-manager"
@@ -70,12 +70,20 @@ def test_stale_app_card_cannot_route_status_or_discovery(
     card = json.loads(card_path.read_text(encoding="utf-8"))
     card["command"] = [str(tmp_path / ".local" / "bin" / name)]
     card_path.write_text(json.dumps(card), encoding="utf-8")
-    if explicit:
+    if binding == "explicit":
         root = tmp_path / "explicit-manager"
         monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(root))
     else:
         root = layout
-        monkeypatch.delenv("WORKTREE_MANAGER_ROOT")
+        if binding == "legacy-default":
+            stale = tmp_path / ".worktree-manager"
+        elif binding == "app-default":
+            stale = tmp_path / ".copilot-extensions" / "apps" / "old-manager"
+        if binding == "unset":
+            monkeypatch.delenv("WORKTREE_MANAGER_ROOT")
+        else:
+            stale.mkdir(parents=True)
+            monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(stale))
     root.mkdir()
     for candidate, port in [(stale, 10001), (root, 10002)]:
         mux_status_link.lock_path(candidate).write_text(json.dumps({

@@ -148,6 +148,10 @@ def _request_context(
         if controller:
             from . import control_plane_providers, manager_launch_cli, manager_recovery
 
+            if not context.get("COPILOT_EXTENSIONS_CONTEXT") and root is not None:
+                root = control_plane_providers._manager_root_override(root)
+                if root is None:
+                    context.pop("WORKTREE_MANAGER_ROOT", None)
             registry = control_plane_providers._machine_control_plane_providers_dir()
             if not registry.is_absolute():
                 registry = directory / registry

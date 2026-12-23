@@ -92,14 +92,26 @@ def _application_layout_selected() -> bool:
     return _manager_application_root() is not None or install_footprint() == "new"
 
 
+def _manager_root_override(root: Path | None) -> Path | None:
+    if root is None or not _application_layout_selected():
+        return root
+    for profile in (os.environ.get("USERPROFILE"), os.environ.get("HOME"), str(Path.home())):
+        if not profile:
+            continue
+        home = Path(profile)
+        apps = home / ".copilot-extensions" / "apps"
+        if root == home / ".worktree-manager" or apps in root.parents:
+            return None
+    return root
+
+
 def _registered_manager_root() -> Path:
     """Resolve the installation independently of the discovery card."""
     from agent_procutil.footprint import peer_root
 
     configured = os.environ.get("WORKTREE_MANAGER_ROOT", "").strip()
-    if configured:
-        return Path(configured).expanduser()
-    return _manager_application_root() or peer_root(_MANAGER, respect_env=False)
+    override = _manager_root_override(Path(configured).expanduser() if configured else None)
+    return override or _manager_application_root() or peer_root(_MANAGER, respect_env=False)
 
 
 def _version_slot_path(value: str, selected_root: Path) -> bool:
@@ -212,6 +224,7 @@ def _leaked_pytest_tmp_path_segment(source_path: str, *values: str) -> str | Non
 
 def _parse_control_plane_provider_manifest(
     payload: object, *, source_path: str, launch_validation: bool = True,
+    selected_root: Path | None = None,
 ) -> _ControlPlaneProviderManifest:
     if not isinstance(payload, dict):
         raise ValueError("manifest root must be a JSON object")
@@ -270,9 +283,13 @@ def _parse_control_plane_provider_manifest(
         )
     if provider == _MANAGER:
         if launch_validation:
-            selected_root = _registered_manager_root()
+            roots = [selected_root if selected_root is not None else _registered_manager_root()]
+            declared_root = Path(provider_root)
+            if declared_root.is_absolute():
+                roots.append(declared_root)
             if any(
-                _version_slot_path(path, selected_root)
+                _version_slot_path(path, root)
+                for root in roots
                 for path in (command[0], *resident_command[:1], provider_root, session_root)
             ):
                 raise ValueError("Manager registration must not point into a version slot")
