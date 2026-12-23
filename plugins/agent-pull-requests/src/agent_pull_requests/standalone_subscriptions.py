@@ -526,6 +526,34 @@ def read_cached_snapshot(
     return None
 
 
+MASTER_FALLBACK_ERROR_CODES = frozenset({
+    "master_unreachable",
+    "master_timeout",
+    "master_http_error",
+    "master_inventory_incomplete",
+    "master_inventory_stale",
+    "master_pr_not_found",
+    "master_pr_stale",
+    "master_pr_observation_error",
+    "master_pr_facts_unavailable",
+    "master_credential_unavailable",
+    "master_target_unconfigured",
+})
+
+
+def master_fallback_code(exc: BaseException) -> str | None:
+    """Return error code when a federated-master failure permits direct forge fallback.
+
+    Security and integrity errors (identity mismatch, refused redirect, invalid or
+    oversize response) remain fail-closed and return ``None``.
+    """
+    from .master_federation import MasterUnavailableError
+
+    if isinstance(exc, MasterUnavailableError) and exc.code in MASTER_FALLBACK_ERROR_CODES:
+        return exc.code
+    return None
+
+
 def refine_config_from_master(
     args: Any, repo: str, config: ResolvedRepoConfig, *, state_root: Path,
 ) -> tuple[ResolvedRepoConfig, Any]:
@@ -539,7 +567,11 @@ def refine_config_from_master(
 
     try:
         client = resolve_client_for_args(args, state_root=state_root)
-    except (MasterUnavailableError, ValueError, OSError):
+    except MasterUnavailableError as exc:
+        if master_fallback_code(exc) is None:
+            raise
+        return config, None
+    except (ValueError, OSError):
         return config, None
     if client is None:
         return config, None
@@ -557,7 +589,11 @@ def refine_config_from_master(
 
     try:
         target = scoped.resolve_target(repo)
-    except (MasterUnavailableError, ValueError, OSError):
+    except MasterUnavailableError as exc:
+        if master_fallback_code(exc) is None:
+            raise
+        return config, scoped
+    except (ValueError, OSError):
         return config, scoped
     if target is None:
         return config, scoped
@@ -568,8 +604,20 @@ def refine_config_from_master(
         scoped.supports_dynamic_subscriptions()
     try:
         binding = scoped._binding(target)
-    except (MasterUnavailableError, ValueError, OSError):
+    except MasterUnavailableError as exc:
+        if master_fallback_code(exc) is None:
+            raise
         return config, scoped
+    except (ValueError, OSError):
+        return config, scoped
+
+    if hasattr(binding, "repo"):
+        bound_repo = str(getattr(binding, "repo", "") or "").strip()
+        if not bound_repo or bound_repo.casefold() != repo.casefold():
+            raise MasterUnavailableError(
+                "master_identity_mismatch",
+                f"expected {repo!r}, got {bound_repo!r}",
+            )
 
     proto = normalize_protocol(binding.provider)
     if proto is None:
@@ -578,18 +626,26 @@ def refine_config_from_master(
     if proto == "github" and norm_ep in {"https://github.com", "https://api.github.com"}:
         norm_ep = ""
 
-    # If the caller supplied explicit --protocol / --api-base on an inferred repo,
-    # promote source="master" only when the covering master binding matches those selectors.
-    if explicit_proto is not None and explicit_proto != proto:
+    # Treat both explicit CLI flags and already-concrete inferred bindings (such as a
+    # checkout remote or an ADO org/Project/repo slug) as constraints before promoting.
+    config_api = _normalize_api_base(config.api_base) if config.api_base else ""
+    if config.protocol == "github" and config_api in {"https://github.com", "https://api.github.com"}:
+        config_api = ""
+    constrained_proto = explicit_proto or (config.protocol if config.binding_concrete else None)
+    constrained_api = explicit_api or (config_api if config.binding_concrete else "")
+
+    if constrained_proto is not None and constrained_proto != proto:
         return config, scoped
-    if explicit_api:
+    if constrained_api:
         if proto == "github" and not norm_ep:
-            if explicit_api not in {"https://github.com", "https://api.github.com"}:
+            if constrained_api not in {"https://github.com", "https://api.github.com"}:
                 return config, scoped
-        elif not norm_ep or (explicit_api != norm_ep and not endpoint_matches(proto, norm_ep, explicit_api)):
+        elif not norm_ep or (
+            constrained_api != norm_ep and not endpoint_matches(proto, norm_ep, constrained_api)
+        ):
             return config, scoped
 
-    effective_api = explicit_api or norm_ep
+    effective_api = constrained_api or norm_ep
     changed = proto != config.protocol or effective_api != _normalize_api_base(config.api_base)
     return replace(
         config,

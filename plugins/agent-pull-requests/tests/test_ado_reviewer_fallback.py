@@ -460,3 +460,213 @@ def test_subscriptions_resolve_config_adopts_master_binding(
     assert payload["protocol"] == "azure-devops"
     assert payload["api_base"] == "https://exampleorg.visualstudio.com"
     assert payload["source"] == "master"
+
+
+def test_refine_config_from_master_respects_concrete_inferred_provider_and_org(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A concrete source='inferred' binding (checkout remote or 3-part ADO slug) must not be overridden."""
+    client = _FakeMasterClient(
+        provider="azure-devops",
+        endpoint="https://exampleorg.visualstudio.com",
+        repo="My Project/my-repo",
+    )
+    monkeypatch.setattr(
+        "agent_pull_requests.master_cli.resolve_client_for_args",
+        lambda *_a, **_k: client,
+    )
+    # No CLI --protocol/--api-base flags, but config is already concrete from a 3-part slug on otherorg:
+    concrete_other_org = ResolvedRepoConfig(
+        repo="My Project/my-repo",
+        protocol="azure-devops",
+        perspective="author",
+        api_base="https://dev.azure.com/otherorg",
+        source="inferred",
+        binding_concrete=True,
+    )
+    kept, _ = refine_config_from_master(
+        SimpleNamespace(protocol=None, api_base=None, master_config=None),
+        "My Project/my-repo",
+        concrete_other_org,
+        state_root=tmp_path,
+    )
+    assert kept.source == "inferred"
+    assert kept.api_base == "https://dev.azure.com/otherorg"
+
+    # Concrete checkout-derived GitHub binding must not be silently redirected to ADO:
+    concrete_gh = ResolvedRepoConfig(
+        repo="My Project/my-repo",
+        protocol="github",
+        perspective="author",
+        api_base="",
+        source="inferred",
+        binding_concrete=True,
+    )
+    kept_gh, _ = refine_config_from_master(
+        SimpleNamespace(protocol=None, api_base=None, master_config=None),
+        "My Project/my-repo",
+        concrete_gh,
+        state_root=tmp_path,
+    )
+    assert kept_gh.protocol == "github"
+    assert kept_gh.source == "inferred"
+
+    # Matching concrete ADO org (dev.azure.com alias for visualstudio.com) IS safely promoted:
+    concrete_same_org = ResolvedRepoConfig(
+        repo="My Project/my-repo",
+        protocol="azure-devops",
+        perspective="reviewer",
+        api_base="https://dev.azure.com/exampleorg",
+        source="inferred",
+        binding_concrete=True,
+    )
+    promoted, _ = refine_config_from_master(
+        SimpleNamespace(protocol=None, api_base=None, master_config=None),
+        "My Project/my-repo",
+        concrete_same_org,
+        state_root=tmp_path,
+    )
+    assert promoted.source == "master"
+    assert promoted.api_base == "https://dev.azure.com/exampleorg"
+
+
+def test_refine_config_and_resolve_config_reject_mismatched_master_repo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    stale_client = _FakeMasterClient(
+        provider="azure-devops",
+        endpoint="https://exampleorg.visualstudio.com",
+        repo="Different Project/other-repo",
+    )
+    monkeypatch.setattr(
+        "agent_pull_requests.master_cli.resolve_client_for_args",
+        lambda *_a, **_k: stale_client,
+    )
+    inferred = ResolvedRepoConfig(
+        repo="My Project/my-repo",
+        protocol="github",
+        perspective="reviewer",
+        source="inferred",
+        binding_concrete=False,
+    )
+    with pytest.raises(MasterUnavailableError) as exc_info:
+        refine_config_from_master(
+            SimpleNamespace(protocol=None, api_base=None, master_config=None),
+            "My Project/my-repo",
+            inferred,
+            state_root=tmp_path,
+        )
+    assert exc_info.value.code == "master_identity_mismatch"
+
+    # subscriptions resolve-config catches MasterUnavailableError and emits ok=False cleanly:
+    args = argparse.Namespace(
+        repo="My Project/my-repo",
+        project=None,
+        perspective="reviewer",
+        protocol=None,
+        api_base=None,
+        verb="threads",
+        local_only=False,
+        master_config=None,
+        json=True,
+    )
+    rc = dynamic_subscriptions_cli._cmd_resolve_config(args, lambda: tmp_path)
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert "master_identity_mismatch" in payload["error"]
+
+
+def test_run_wait_bypasses_stale_daemon_cache_during_master_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    failing_master = _FakeMasterClient(
+        provider="azure-devops",
+        endpoint="https://exampleorg.visualstudio.com",
+        repo="My Project/my-repo",
+        fetch_error=MasterUnavailableError("master_timeout", "timed out", retryable=True),
+    )
+    monkeypatch.setattr(
+        "agent_pull_requests.master_cli.resolve_client_for_args",
+        lambda *_a, **_k: failing_master,
+    )
+    monkeypatch.setattr(
+        standalone_cli,
+        "resolve_pr_target",
+        lambda *_a, **_k: (
+            "My Project/my-repo",
+            77,
+            ResolvedRepoConfig(
+                repo="My Project/my-repo",
+                protocol="azure-devops",
+                perspective="reviewer",
+                api_base="https://exampleorg.visualstudio.com",
+                source="master",
+                binding_concrete=True,
+            ),
+        ),
+    )
+
+    daemon_calls: list[str] = []
+
+    def _stale_daemon(kind: str, _payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        daemon_calls.append(kind)
+        if kind == "cached_snapshot":
+            return {
+                "ok": True,
+                "snapshot": {
+                    "pr_state": "open",
+                    "merged": False,
+                    "head_sha": "c" * 40,
+                    "mergeable": "MERGEABLE",
+                    "review_decision": "",
+                    "checks_state": "pending",
+                    "updated_at": "2026-12-20T00:00:00Z",
+                    "provider": "azure-devops",
+                },
+            }
+        return {"ok": True}
+
+    class _LiveMergedDriver:
+        def get_snapshot(self, _repo: str, _number: int, *, config: ResolvedRepoConfig) -> PRSnapshot:
+            _ = config
+            return PRSnapshot(
+                pr_state="closed",
+                merged=True,
+                head_sha="c" * 40,
+                mergeable="MERGEABLE",
+                review_decision="APPROVED",
+                checks_state="success",
+                updated_at="2026-12-22T00:00:00Z",
+                provider="azure-devops",
+            )
+
+    monkeypatch.setattr(standalone_cli, "get_protocol_driver", lambda _p: _LiveMergedDriver())
+    args = argparse.Namespace(
+        repo="My Project/my-repo",
+        number=77,
+        interval=0.0,
+        timeout=5.0,
+        until="merged",
+        since=None,
+        json=True,
+        protocol=None,
+        perspective="reviewer",
+        api_base=None,
+        master_config=None,
+        claimant_dir=None,
+        project=None,
+    )
+    rc = standalone_cli.run_wait(
+        args, watch_request=_stale_daemon, state_root=tmp_path, sleep_fn=lambda _s: None,
+    )
+    assert rc == 0
+    assert "cached_snapshot" not in daemon_calls
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["transport"] == "direct-azure-devops"
+    assert payload["master_fallback_reason"] == "master_timeout"
+    assert payload["transitions"] == ["merged"]

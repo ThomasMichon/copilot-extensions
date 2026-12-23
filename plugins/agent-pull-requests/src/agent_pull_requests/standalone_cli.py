@@ -26,13 +26,22 @@ from .cli_convergence import emit_status_formatted, select_output_format
 from .cli_output import render_status as _untyped_render_status
 from .github_peer import validate_claimant_dir
 from .protocol_base import ProtocolError
-from .protocol_drivers import get_protocol_driver, resolve_driver_and_config
+from .protocol_drivers import get_protocol_driver as get_protocol_driver, resolve_driver_and_config
 from .repo_config import ResolvedRepoConfig
+from .standalone_inspect import (
+    run_author_capabilities as run_author_capabilities,
+    run_bar as run_bar,
+    run_diff as run_diff,
+    run_research as run_research,
+    run_rounds as run_rounds,
+    run_threads as run_threads,
+)
 from .standalone_subscriptions import (
     WatchRequest,
     _try_daemon,
     enroll_for_read,
     enroll_for_review_lifecycle,
+    master_fallback_code as _master_fallback_code,
     observe_snapshot,
     read_cached_snapshot,
     resolve_state_root,
@@ -56,32 +65,6 @@ from .watch_contract import Baseline, PRSnapshot, compute_transitions
 _WAIT_TERMINAL_STATES = frozenset({"MERGED", "CLOSED"})
 _PROJECT_ENV = "AGENT_PULL_REQUESTS_PROJECT"
 _render_status = cast(Callable[[dict[str, Any]], str], _untyped_render_status)
-_MASTER_FALLBACK_ERROR_CODES = frozenset({
-    "master_unreachable",
-    "master_timeout",
-    "master_http_error",
-    "master_inventory_incomplete",
-    "master_inventory_stale",
-    "master_pr_not_found",
-    "master_pr_stale",
-    "master_pr_observation_error",
-    "master_pr_facts_unavailable",
-    "master_credential_unavailable",
-    "master_target_unconfigured",
-})
-
-
-def _master_fallback_code(exc: BaseException) -> str | None:
-    """Return error code when a federated-master read failure permits direct forge fallback.
-
-    Security and integrity errors (identity mismatch, refused redirect, invalid or
-    oversize response) remain fail-closed and return ``None``.
-    """
-    from .master_federation import MasterUnavailableError
-
-    if isinstance(exc, MasterUnavailableError) and exc.code in _MASTER_FALLBACK_ERROR_CODES:
-        return exc.code
-    return None
 
 
 def resolve_project(args: argparse.Namespace) -> str | None:
@@ -825,7 +808,9 @@ def run_wait(
                 snap = snapshot_from_status(status, provider=config.protocol)
             else:
                 needs_obs = bool(until_tokens & _OBSERVATION_TRANSITIONS) or "any" in until_tokens
-                daemon_cached = None if needs_obs else _try_daemon(
+                # Bypass local daemon cache during master fallback so a stale cached snapshot
+                # cannot mask a live transition and starve direct forge reads.
+                daemon_cached = None if (needs_obs or wait_fallback_reason is not None) else _try_daemon(
                     watch_request,
                     "cached_snapshot",
                     {
@@ -954,106 +939,4 @@ def run_cursor(
         emit_error(str(exc), json_mode=False, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
         return 2 if isinstance(exc, ValueError) else 1
     print(snapshot_cursor(snap))
-    return 0
-
-
-def run_diff(
-    args: argparse.Namespace, *, watch_request: WatchRequest | None = None, state_root: Path | None = None,
-) -> int:
-    json_mode = bool(getattr(args, "json", False))
-    root = resolve_state_root(explicit=state_root)
-    try:
-        repo, number, config = resolve_pr_target(args, verb="diff", state_root=root)
-        enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root)
-        payload = get_protocol_driver(config.protocol).get_diff(repo, number, config=config)
-    except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
-        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
-        return 2 if isinstance(exc, ValueError) else 1
-    unsupported = payload.get("supported") is False or bool(payload.get("error"))
-    if json_mode:
-        print(json.dumps(payload, indent=2, sort_keys=True))
-    elif unsupported:
-        print(f"agent-pull-requests: {payload.get('error') or f'diff acquisition is not supported for {config.protocol}'}", file=sys.stderr)
-    else:
-        print(str(payload.get("diff") or ""))
-    return 1 if unsupported else 0
-
-
-def run_threads(
-    args: argparse.Namespace, *, watch_request: WatchRequest | None = None, state_root: Path | None = None,
-) -> int:
-    json_mode = bool(getattr(args, "json", False))
-    root = resolve_state_root(explicit=state_root)
-    try:
-        repo, number, config = resolve_pr_target(args, verb="threads", state_root=root)
-        enroll_for_review_lifecycle(repo, number, config=config, watch_request=watch_request, state_root=root)
-        payload = get_protocol_driver(config.protocol).get_threads(repo, number, config=config)
-    except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
-        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
-        return 2 if isinstance(exc, ValueError) else 1
-    if json_mode:
-        print(json.dumps(payload, indent=2, sort_keys=True))
-    else:
-        print(f"{len(payload.get('threads') or [])} thread(s) on {repo}#{number}")
-    return 0
-
-
-def run_bar(
-    args: argparse.Namespace, *, watch_request: WatchRequest | None = None, state_root: Path | None = None,
-) -> int:
-    """Fail closed rather than substituting a partial readiness check without current-head reviewer clauses."""
-    del watch_request, state_root
-    emit_error(
-        "standalone merge-bar evaluation requires current-head reviewer-evidence and finding clauses "
-        "(--worktrees-command); refusing to report a partial check as PASS",
-        json_mode=bool(getattr(args, "json", False)), repo=getattr(args, "repo", None), number=getattr(args, "number", None),
-    )
-    return 2
-
-
-def run_rounds(
-    args: argparse.Namespace, *, watch_request: WatchRequest | None = None, state_root: Path | None = None,
-) -> int:
-    """Fail closed rather than substituting thread counts for review-round convergence telemetry."""
-    del watch_request, state_root
-    emit_error(
-        "standalone rounds convergence evaluation is not supported without --worktrees-command; "
-        "refusing to report unrelated thread counts as round convergence",
-        json_mode=bool(getattr(args, "json", False)), repo=getattr(args, "repo", None), number=getattr(args, "number", None),
-    )
-    return 2
-
-
-def run_research(args: argparse.Namespace) -> int:
-    """Fail closed rather than presenting static local config defaults as live provider research."""
-    emit_error(
-        "standalone live provider branch-protection research is not supported without --worktrees-command; "
-        "use `agent-pull-requests subscriptions resolve-config` to inspect resolved local PR configuration",
-        json_mode=bool(getattr(args, "json", False)), repo=getattr(args, "repo", None),
-    )
-    return 2
-
-
-def run_author_capabilities(args: argparse.Namespace, *, state_root: Path | None = None) -> int:
-    json_mode = bool(getattr(args, "json", False))
-    root = resolve_state_root(explicit=state_root)
-    try:
-        repo, _, config = resolve_target(
-            args, verb="author-capabilities", require_number=False, state_root=root,
-        )
-        payload = {
-            "schema": "agent-pull-requests.standalone-capabilities", "version": 1, "standalone": True,
-            "repo": repo, "provider": config.protocol, "api_base": config.api_base, "perspective": config.perspective,
-            "operations": {
-                "qualified-create": True, "metadata-update": True, "draft-ready": True, "reviewer-request": True,
-                "comment-post": True, "review-submit": True,
-                "thread-resolve": config.protocol in {"github", "azure-devops"},
-                "thread-reopen": config.protocol in {"github", "azure-devops"},
-                "pr-close": True, "source-push": True,
-            },
-        }
-    except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
-        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None))
-        return 2 if isinstance(exc, ValueError) else 1
-    print(json.dumps(payload, indent=2, sort_keys=True))
     return 0
