@@ -44,14 +44,23 @@ def test_adoption_snapshot_detects_registry_change(adoption: SimpleNamespace) ->
         recovery.verify_adoption(adoption.path, adoption.root)
 
 
+@pytest.mark.parametrize("declaration", ["present", "missing", "nonregular"])
 def test_raw_recovery_entry_refuses_a_selected_application_before_construction(
-    adoption: SimpleNamespace,
+    adoption: SimpleNamespace, declaration: str,
 ) -> None:
     scripts = Path(__file__).resolve().parents[1] / "scripts"
     entry = runpy.run_path(str(scripts / "runtime_install.py"))
     slot = adoption.root / "versions" / "0.6.35-dev1"
     slot.mkdir(parents=True)
-    (slot / "application.json").write_text("{}", encoding="utf-8")
+    if declaration == "present":
+        (slot / "application.json").write_text("{}", encoding="utf-8")
+    elif declaration == "nonregular":
+        (slot / "application.json").mkdir()
+    else:
+        (slot / "uv.lock").touch()
+        (slot / "bin").mkdir()
+        for launcher in ("setup.sh", "setup.ps1"):
+            (slot / "bin" / launcher).touch()
     args = SimpleNamespace(root=adoption.root, recover_adopted=adoption.path)
     with pytest.raises(RuntimeError, match="requires prepared application inputs"):
         entry["_install_selected_payload"](

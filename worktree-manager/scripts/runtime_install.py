@@ -663,10 +663,12 @@ def _install_selected_payload(
         if evidence.get("root") != str(args.root.resolve()):
             raise RuntimeError("Recovery adoption names another Manager root")
         previous = _selected_version(args.root)
-        if application is None and previous is not None and (
-            runtime.version_dir(args.root, previous) / "application.json"
-        ).exists():
-            raise RuntimeError("Adopted Manager application recovery requires prepared application inputs")
+        if application is None and previous is not None:
+            from worktree_manager.runtime_identity import is_application_slot
+
+            previous_slot = runtime.version_dir(args.root, previous)
+            if is_application_slot(previous_slot) or (previous_slot / "application.json").exists():
+                raise RuntimeError("Adopted Manager application recovery requires prepared application inputs")
         from worktree_manager.self_install_payload import _copy_payload
 
         candidate_options: ApplicationOptions = {"application": application} if application is not None else {}

@@ -97,6 +97,22 @@ def test_custom_legacy_manager_root_cannot_advertise_a_slot_launcher(
         providers._parse_control_plane_provider_manifest(card, source_path=str(tmp_path / "manager.json"))
 
 
+@pytest.mark.parametrize("resident", [False, True])
+def test_manager_command_rejects_a_fixed_operand_in_a_version_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resident: bool,
+) -> None:
+    root = tmp_path / "manager"
+    monkeypatch.setattr(providers, "_registered_manager_root", lambda: root)
+    card = _card(root)
+    prefix = card["resident_picker"]["command"] if resident else card["command"]
+    prefix.extend(("--fixed-option", str(tmp_path / "ordinary-settings")))
+    source_path = str(tmp_path / "manager.json")
+    providers._parse_control_plane_provider_manifest(card, source_path=source_path)
+    prefix[-1] = str(root / "versions" / "1.0.0" / "manager-script")
+    with pytest.raises(ValueError, match="version slot"):
+        providers._parse_control_plane_provider_manifest(card, source_path=source_path)
+
+
 @pytest.mark.parametrize("layout", ["application", "retained"])
 def test_manager_slot_cannot_disguise_itself_as_another_installation_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str,

@@ -380,10 +380,13 @@ def _parse_control_plane_provider_manifest(
         declared_root = Path(provider_root)
         if declared_root.is_absolute():
             roots.append(declared_root)
+        operands = tuple(
+            part for part in (*command[1:], *resident_command[1:]) if Path(part).is_absolute()
+        )
         if any(
             _version_slot_path(path, root)
             for root in roots
-            for path in (command[0], *resident_command[:1], provider_root, session_root)
+            for path in (command[0], *resident_command[:1], *operands, provider_root, session_root)
         ):
             raise _ManagerSlotRegistrationError(manifest)
     return manifest
