@@ -1,6 +1,7 @@
 """Synthetic ownership/parser controls; real installed acceptance is separate."""
 from __future__ import annotations
 
+import errno
 import json
 import hashlib
 import os
@@ -665,12 +666,13 @@ def test_refused_launcher_retention_precedes_incoming_startup(
     slot = fixture_slot(root)
     stub = si.local_bin() / si._primary_binstub_name()
     os.link(stub, stub.with_name("independently-linked"))
+    stub.write_bytes(b"modified outside the attributed Manager publication")
     before = tree_bytes(tmp_path)
 
     def startup(_slot: Path) -> None:
         pytest.fail("unretained incumbent launcher must prevent incoming startup")
 
-    with pytest.raises(ValueError, match="single-link"):
+    with pytest.raises(ValueError, match="no verified publication identity"):
         si._complete_slot(slot, slot / "payload", slot.name, root, previous=slot.name,
                           was_current=True, reused=True, after_activate=startup, transactional_activation=True)
     observed = tree_bytes(tmp_path)
@@ -715,6 +717,36 @@ with publication.target_leases(root, [target]):
     assert not list(stub.parent.glob(".*.manager-rollback.json"))
     assert removal.uninstall(root, apply=True, as_json=True) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "removed"
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_manager_publication_does_not_require_new_hard_links(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], linked: bool,
+) -> None:
+    root = tmp_path / "manager"
+    slot = fixture_slot(root)
+    stub = si.local_bin() / si._primary_binstub_name()
+    before = stub.lstat()
+    alias = stub.with_name("unrelated-launcher-link")
+    if linked:
+        os.link(stub, alias)
+    original_bytes = stub.read_bytes()
+
+    def unsupported(source: Path, *_args: object, **_kwargs: object) -> None:
+        if linked:
+            assert source != stub, "an independently linked launcher must not gain another link"
+        raise OSError(errno.ENOTSUP, "fixture filesystem does not support hard links")
+
+    monkeypatch.setattr(os, "link", unsupported)
+    result = si._complete_slot(
+        slot, slot / "payload", slot.name, root, previous=slot.name,
+        was_current=True, reused=True, after_activate=lambda _slot: None, transactional_activation=True,
+    )
+    assert result.action == "already-current" and stub.lstat().st_ino != before.st_ino
+    assert removal.uninstall(root, apply=True, as_json=True) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "removed"
+    if linked:
+        assert alias.lstat().st_ino == before.st_ino and alias.read_bytes() == original_bytes
 
 
 @pytest.mark.parametrize("outcome", [
@@ -1022,6 +1054,43 @@ def test_application_install_settles_only_an_attributed_prior_root_journal(
             retry()
         assert journal.read_bytes() == interrupted
         assert stub.read_bytes() == b"interrupted prior root launcher"
+
+
+def test_cross_footprint_recovery_restores_the_prior_apps_root_local_setup(tmp_path: Path) -> None:
+    from worktree_manager import self_install_recovery
+
+    home = tmp_path / "home"
+    app_root = home / ".copilot-extensions" / "apps" / "worktree-manager"
+    legacy_root = home / ".worktree-manager"
+    incoming = fixture_slot(legacy_root, "2.0.0")
+    current = fixture_slot(app_root)
+    (current / "application.json").write_text("{}", encoding="utf-8")
+    shutil.copyfile(
+        SOURCE.parent / "libs" / "installer-engine" / "runtime_application_binstubs.py",
+        current / "runtime_application_binstubs.py",
+    )
+    root_commands = si._expected_frontdoor_contents(current)
+    setup = next(path for path in root_commands if path.parent == app_root / "bin" and path.stem == "setup")
+    setup.parent.mkdir(exist_ok=True)
+    setup.write_text("original setup")
+    before = setup.lstat()
+    shared = si.local_bin() / si._primary_binstub_name()
+    publication = runtime._runtime_component("versioned_runtime_publication")
+    transaction = self_install_recovery.FrontdoorTransaction(publication, app_root, current.name)
+    with runtime._publication_lease(app_root), publication.target_leases(app_root, [shared, setup]):
+        for path in (shared, setup):
+            self_install_recovery.publish_frontdoor(
+                path, "interrupted launcher", publication, publication.replace_selector, transaction.created,
+                transaction.retain, transaction.record_replacement,
+            )
+    assert setup.lstat().st_ino != before.st_ino
+    result = si._complete_slot(
+        incoming, incoming / "payload", incoming.name, legacy_root, previous=incoming.name,
+        was_current=True, reused=True,
+    )
+    assert result.action == "already-current"
+    assert setup.lstat().st_ino == before.st_ino and setup.read_text() == "original setup"
+    assert not self_install_recovery._journal(setup).exists()
 
 
 def test_unsettled_selector_rollback_keeps_the_launcher_and_receipts(

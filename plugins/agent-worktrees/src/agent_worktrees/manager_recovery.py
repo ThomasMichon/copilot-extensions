@@ -26,6 +26,7 @@ from agent_procutil import SyncProcessLaunchError, no_window_kwargs
 from agent_procutil.owned_process import OwnedCleanupError
 
 from . import control_plane_providers as providers, manager_launch_cli, output, update_events
+from .manager_release_custody import StagingCleanupUnconfirmed, release_staging_workspace
 from .manager_launcher_ownership import _OWNED_STUBS as _OWNED_STUBS
 from .manager_launcher_ownership import (
     owns_current_application_launcher,
@@ -114,7 +115,7 @@ def prepare_project_manager_release(command: tuple[str, ...], project: str) -> N
     inputs = adoption.root / ".installer-inputs"
     inputs.mkdir(exist_ok=True)
     _ordinary(inputs, directory=True)
-    with runtime.retention_lease(adoption.root, slot.name), tempfile.TemporaryDirectory(dir=inputs) as held:
+    with release_staging_workspace(inputs, runtime.retention_lease(adoption.root, slot.name)) as held:
         adoption.verify()
         evidence = Path(held) / "adoption.json"
         python = slot / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
@@ -134,7 +135,7 @@ def _settle_failed_staging(error: OwnedCleanupError) -> None:
         output.warn("Manager staging cleanup is unconfirmed; the update worker retains custody until settlement")
     except (OSError, KeyboardInterrupt, SystemExit):
         pass
-    while True:
+    while error.retry_available:
         try:
             error.retry_cleanup(deadline=time.monotonic() + 5)
             return
@@ -144,6 +145,7 @@ def _settle_failed_staging(error: OwnedCleanupError) -> None:
                 time.sleep(1)
             except (KeyboardInterrupt, SystemExit):
                 pass
+    raise StagingCleanupUnconfirmed(error) from error
 
 
 def _stage_and_publish_release(

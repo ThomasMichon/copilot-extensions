@@ -409,22 +409,10 @@ def validate_manager_ownership(
     _ordinary(root)
     marker = root / "current-version"
     _ordinary(marker)
-    slot: Path | None
+    slot = _manager_incumbent_slot(root, marker)
     application_slot: Path | None = None
     package_bound = False
     application = False
-    if marker.exists():
-        version = marker.read_text(encoding="utf-8").strip()
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", version) or version.endswith("."):
-            raise RuntimeError("Manager selection is not an ordinary slot name")
-        slot = root / "versions" / version
-    elif root.is_dir():
-        from versioned_runtime import resolve_python
-
-        python = resolve_python(root)
-        slot = root / "versions" / python.relative_to(root / "versions").parts[0] if python is not None else None
-    else:
-        slot = None
     if slot is not None:
         _ordinary(slot)
         if slot.exists():
@@ -514,3 +502,19 @@ def validate_manager_ownership(
     if expected is not None and commands != expected:
         raise RuntimeError("Manager commands changed during construction")
     return commands
+
+
+def _manager_incumbent_slot(root: Path, marker: Path) -> Path | None:
+    if not root.is_dir():
+        return None
+    from versioned_runtime import resolve_python
+
+    versions = root / "versions"
+    if python := resolve_python(root):
+        return versions / python.relative_to(versions).parts[0]
+    if not marker.exists():
+        return None
+    version = marker.read_text(encoding="utf-8").strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", version) or version.endswith("."):
+        raise RuntimeError("Manager selection is not an ordinary slot name")
+    return versions / version

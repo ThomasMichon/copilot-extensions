@@ -130,7 +130,9 @@ print('published', flush=True)
     assert finished.exists()
 
 
-@pytest.mark.parametrize("outcome", ["prepared", "current-reader", "adoption-changed", "child-refused", "cleanup"])
+@pytest.mark.parametrize("outcome", [
+    "prepared", "current-reader", "adoption-changed", "child-refused", "cleanup", "permanent-cleanup",
+])
 def test_prepare_project_manager_release(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str,
 ) -> None:
@@ -168,6 +170,7 @@ def test_prepare_project_manager_release(
     monkeypatch.setattr(manager_launch_cli, "_agent_worktrees_launch_command", Mock(return_value=["engine"]))
 
     events: list[str] = []
+    uncertain = owned_process.OwnedCleanupError(None, cleanup_resources=[("descriptor", 42)])
 
     @contextmanager
     def lease(selected_root: Path, version: str) -> Iterator[None]:
@@ -191,6 +194,8 @@ def test_prepare_project_manager_release(
         assert evidence["root"] == str(root)
         assert [str(source), hashlib.sha256(source.read_bytes()).hexdigest()] in evidence["evidence"]
         assert env["TEST_WITNESS"] == "owned" and env["WORKTREE_MANAGER_ROOT"] == str(root)
+        if outcome == "permanent-cleanup":
+            raise uncertain
         if outcome == "cleanup":
             def cleanup(deadline: float) -> None:
                 assert time.monotonic() < deadline <= time.monotonic() + 5
@@ -213,7 +218,23 @@ def test_prepare_project_manager_release(
         manager_recovery, "_await_durable_publication",
         lambda *_args, **_kwargs: pytest.fail("staging did not admit any publication"),
     )
-    if outcome in ("adoption-changed", "child-refused", "cleanup"):
+    if outcome == "permanent-cleanup":
+        from agent_worktrees import manager_release_custody as custody
+
+        staging = root / ".installer-inputs" / "manager-project-release-stage"
+        try:
+            with pytest.raises(custody.StagingCleanupUnconfirmed) as refusal:
+                manager_recovery.prepare_project_manager_release(command, "example")
+            assert refusal.value.__cause__ is uncertain
+            assert custody._retained[staging][1] is uncertain
+            assert (staging / "adoption.json").is_file() and events == ["lease", "launch"]
+            with pytest.raises(RuntimeError, match="staging is fenced"):
+                manager_recovery.prepare_project_manager_release(command, "example")
+            assert events.count("launch") == 1
+        finally:
+            if staged := custody._retained.pop(staging, None):
+                staged[0].close()
+    elif outcome in ("adoption-changed", "child-refused", "cleanup"):
         reason = {
             "adoption-changed": "adoption/source changed",
             "child-refused": r"exit 3.*invalid artifact",
@@ -230,6 +251,7 @@ def test_prepare_project_manager_release(
         "current-reader": [], "adoption-changed": ["lease", "release"],
         "prepared": ["lease", "launch", "release"], "child-refused": ["lease", "launch", "release"],
         "cleanup": ["lease", "launch", "retry", "retry", "release"],
+        "permanent-cleanup": ["lease", "launch", "lease", "release", "release"],
     }[outcome]
 
 
@@ -337,6 +359,8 @@ def test_retained_reader_advisory_evidence_preserves_the_registry_binding(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str,
 ) -> None:
     root = tmp_path / "manager"
+    root.mkdir()
+    (root / "current-version").write_text("1.0.0", encoding="utf-8")
     registry = tmp_path / "registry"
     registry.mkdir()
     use_canonical = outcome.endswith("canonical-v1")
@@ -455,6 +479,8 @@ def test_pinned_v1_source_accepts_only_the_bound_canonical_card(
     registry = tmp_path / "providers"
     registry.mkdir()
     root = tmp_path / "manager"
+    root.mkdir()
+    (root / "current-version").write_text("1.0.0", encoding="utf-8")
     primary = "worktree-manager.cmd" if os.name == "nt" else "worktree-manager"
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     command = (str(tmp_path / ".local" / "bin" / primary),)

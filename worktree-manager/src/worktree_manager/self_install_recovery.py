@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
@@ -85,10 +86,14 @@ def _write_journal(path: Path, record: dict[str, Any], publication: ModuleType, 
 
 def _reserve_backup(path: Path, original: Any, publication: ModuleType) -> Path | None:
     backup = path.with_name(f".{path.name}.{uuid.uuid4().hex}.rollback") if original is not None else None
-    _write_journal(path, {
+    links = path.lstat().st_nlink if original is not None else 0
+    record: dict[str, Any] = {
         "schema": _ESCROW_SCHEMA, "target": str(path), "backup": backup.name if backup is not None else None,
         "original": asdict(original) if original is not None else None,
-    }, publication)
+    }
+    if links != 1:
+        record.update(strategy="rename", links=links)
+    _write_journal(path, record, publication)
     return backup
 
 
@@ -103,6 +108,57 @@ def _check_link(path: Path, original: Any, *, links: int, exact: bool = True) ->
         raise ValueError(f"Manager original frontdoor changed before publication: {path}")
 
 
+def _launcher_state(path: Path, publication: ModuleType, *, owned: bool = True) -> Any:
+    limit = 64 << 10
+    try:
+        links = path.lstat().st_nlink
+    except FileNotFoundError:
+        return publication.state_path(path, owned=owned, max_bytes=limit)
+    if links == 1:
+        return publication.state_path(path, owned=owned, max_bytes=limit)
+    publication._plain_parents(path)
+    named = path.lstat()
+    if not stat.S_ISREG(named.st_mode) or getattr(named, "st_file_attributes", 0) & 0x400:
+        raise ValueError(f"Manager linked launcher is not an ordinary file: {path}")
+    fd = os.open(
+        path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0),
+    )
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(fd)
+        if not os.path.samestat(named, before) or not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"Manager linked launcher changed before reading: {path}")
+        if owned:
+            if sys.platform == "win32":
+                same_owner = bool(publication._windows_owned(fd))
+            else:
+                same_owner = before.st_uid == os.getuid()
+            if not same_owner:
+                raise ValueError(f"Manager linked launcher belongs to another principal: {path}")
+        body = stream.read(limit + 1)
+        for observed in (os.fstat(fd), path.lstat()):
+            if not os.path.samestat(before, observed) or (before.st_size, before.st_mtime_ns, before.st_nlink) != (
+                observed.st_size, observed.st_mtime_ns, observed.st_nlink,
+            ):
+                raise ValueError(f"Manager linked launcher changed during reading: {path}")
+    if len(body) > limit or len(body) != before.st_size:
+        raise ValueError(f"Manager linked launcher exceeded its proof bound: {path}")
+    return publication.PhysicalState(
+        before.st_dev, before.st_ino, before.st_mode, before.st_size, before.st_mtime_ns,
+        hashlib.sha256(body).hexdigest(),
+    )
+
+
+def _validate_backup(path: Path, original: Any, links: int, publication: ModuleType) -> None:
+    _check_link(path, original, links=links)
+    actual = _launcher_state(path, publication, owned=False)
+    if os.name == "nt" and actual is not None:
+        # Windows synthesizes execute bits from the name of the retained copy.
+        original = type(original)(**{**asdict(original), "mode": original.mode & ~0o111})
+        actual = type(actual)(**{**asdict(actual), "mode": actual.mode & ~0o111})
+    if actual != original:
+        raise ValueError(f"Manager launcher backup preimage changed: {path}")
+
+
 def _load_journal(path: Path, publication: ModuleType) -> tuple[Any, dict[str, Any]]:
     journal = _journal(path)
     state = publication.state_path(journal, private=True, max_bytes=_ESCROW_LIMIT)
@@ -114,11 +170,15 @@ def _load_journal(path: Path, publication: ModuleType) -> tuple[Any, dict[str, A
         raise ValueError(f"Invalid Manager frontdoor rollback record: {journal}") from error
     if (
         not isinstance(record, dict)
-        or set(record) - {"selectors", "generation", "root", "replacement", "context", "cutover_route"}
+        or set(record) - {"selectors", "generation", "root", "replacement", "context", "cutover_route", "strategy", "links"}
         != {"schema", "target", "backup", "original"}
         or record["schema"] != _ESCROW_SCHEMA
         or not isinstance(record["target"], str) or Path(record["target"]) != path
         or (record["backup"] is None) != (record["original"] is None)
+        or "strategy" in record and (
+            record["strategy"] != "rename" or type(record.get("links")) is not int
+            or record["links"] < (1 if record["backup"] is not None else 0)
+        )
         or record["backup"] is not None and (
             not isinstance(record["backup"], str)
             or re.fullmatch(re.escape(f".{path.name}.") + r"[0-9a-f]{32}\.rollback", record["backup"]) is None
@@ -157,6 +217,9 @@ def _retire_backup(
             raise ValueError(f"Manager frontdoor rollback record changed: {journal}")
         journal.unlink()
         return
+    if record.get("strategy") == "rename":
+        _retire_rename_backup(path, journal, state, record, publication, root=root, settled=settled, resume=resume)
+        return
     backup = path.with_name(record["backup"])
     original = publication.PhysicalState.parse(record["original"])
     try:
@@ -194,6 +257,44 @@ def _retire_backup(
         if restore:
             publication.replace_selector(backup, path)
             if publication.state_path(path, owned=False) != original:
+                raise RuntimeError(f"Manager restored frontdoor changed: {path}")
+        else:
+            backup.unlink()
+    if publication.state_path(journal, private=True, max_bytes=_ESCROW_LIMIT) != state:
+        raise ValueError(f"Manager frontdoor rollback record changed: {journal}")
+    journal.unlink()
+
+
+def _retire_rename_backup(
+    path: Path, journal: Path, state: Any, record: dict[str, Any], publication: ModuleType, *,
+    root: Path | None, settled: bool, resume: Callable[[Path, dict[str, Any], bool], None] | None,
+) -> None:
+    backup = path.with_name(record["backup"])
+    original = publication.PhysicalState.parse(record["original"])
+    live = _launcher_state(path, publication, owned=False)
+    if not os.path.lexists(backup):
+        if live == original or "replacement" not in record and live is not None and (
+            live.device, live.inode
+        ) == (original.device, original.inode):
+            if not settled and _resume_unreplaced(path, root, record, publication, resume):
+                return
+        elif _selector_disposition(path, root, record, publication) != "commit":
+            raise ValueError(f"Manager launcher backup is missing; rollback evidence preserved: {path}")
+    else:
+        _validate_backup(backup, original, record["links"], publication)
+        disposition = "commit" if settled else _selector_disposition(
+            path, root, record, publication, unpublished=live is None,
+        )
+        if disposition == "resume":
+            if resume is None:
+                raise ValueError("An active Manager cutover requires its publication owner")
+            resume(path, record, live is not None)
+            return
+        if publication.state_path(journal, private=True, max_bytes=_ESCROW_LIMIT) != state:
+            raise ValueError(f"Manager frontdoor rollback record changed: {journal}")
+        if disposition == "rollback":
+            publication.replace_selector(backup, path)
+            if _launcher_state(path, publication, owned=False) != original:
                 raise RuntimeError(f"Manager restored frontdoor changed: {path}")
         else:
             backup.unlink()
@@ -268,7 +369,7 @@ _Disposition = Literal["commit", "rollback", "resume"]
 
 
 def _selector_disposition(
-    path: Path, root: Path | None, record: dict[str, Any], publication: ModuleType,
+    path: Path, root: Path | None, record: dict[str, Any], publication: ModuleType, *, unpublished: bool = False,
 ) -> _Disposition:
     selectors, generation = record.get("selectors"), record.get("generation")
     if (
@@ -278,7 +379,7 @@ def _selector_disposition(
     ):
         raise ValueError(f"Manager frontdoor replacement has no attributable selector outcome: {path}")
     replacement = publication.PhysicalState.parse(record["replacement"])
-    if publication.state_path(path) != replacement:
+    if publication.state_path(path) != (None if unpublished else replacement):
         raise ValueError(f"Manager frontdoor replacement changed before recovery: {path}")
     before = {name: publication.PhysicalState.parse(value) if value is not None else None
               for name, value in selectors.items()}
@@ -369,6 +470,7 @@ class FrontdoorTransaction:
         self.selection_context: Path | None = None
         self.created: dict[Path, Any] = {}
         self.originals: dict[Path, tuple[Path, Any] | None] = {}
+        self.moved: set[Path] = set()
         self.admitted: dict[Path, bytes | None] = {}
         self.resumed = False
         self.cutover_route: dict[str, Any] = {}
@@ -443,16 +545,46 @@ class FrontdoorTransaction:
         if self.selection_context is not None:
             record["context"] = self.selection_context.parent.name
         _write_journal(path, record, self.publication, before)
+        if replacement is not None and path not in self.created and record.get("strategy") == "rename":
+            saved = self.originals[path]
+            if saved is not None:
+                backup, original = saved
+                self.moved.add(path)
+                if not os.path.lexists(backup):
+                    _validate_backup(path, original, record["links"], self.publication)
+                    self.publication._publish_receipt(path, backup)
+                _validate_backup(backup, original, record["links"], self.publication)
+                if self.publication.state_path(path) is not None:
+                    raise ValueError(f"Manager launcher path changed after retaining its original: {path}")
 
     def _original(self, path: Path) -> Any:
-        if path not in self.admitted:
-            return self.publication.state_path(path)
-        expected = self.admitted[path]
-        original = self.publication.state_path(path, owned=os.name != "nt" or expected is None)
-        identity = original.digest if original is not None else None
-        if identity != (hashlib.sha256(expected).hexdigest() if expected is not None else None):
-            raise ValueError(f"Manager verified incumbent changed before publication: {path}")
+        expected = self.admitted.get(path)
+        original = _launcher_state(path, self.publication, owned=os.name != "nt" or expected is None)
+        if path in self.admitted:
+            identity = original.digest if original is not None else None
+            if identity != (hashlib.sha256(expected).hexdigest() if expected is not None else None):
+                raise ValueError(f"Manager verified incumbent changed before publication: {path}")
+        elif original is not None and path.lstat().st_nlink != 1 and not self._proven_linked_original(path, original):
+            raise ValueError(f"Manager linked launcher has no verified publication identity: {path}")
         return original
+
+    def _proven_linked_original(self, path: Path, original: Any) -> bool:
+        from .self_install import local_bin
+
+        if self.root is None or path.parent != local_bin():
+            return False
+        proof = self.root / ".manager-frontdoors.json"
+        state = self.publication.state_path(proof, private=True, max_bytes=64 << 10)
+        if state is None:
+            return False
+        record = json.loads(self.publication.CopyPublication._bytes(proof, state), object_pairs_hook=self.publication._pairs)
+        selector = self.publication.read_selector(self.root / "current-version").strip()
+        return (
+            isinstance(record, dict) and record.get("schema") == "worktree-manager.frontdoor-publication"
+            and record.get("version") == 1 and record.get("root") == str(self.root)
+            and record.get("generation") == selector and isinstance(record.get("frontdoors"), dict)
+            and record["frontdoors"].get(path.name) == asdict(original)
+        )
 
     def retain(self, path: Path) -> None:
         if path in self.created:
@@ -462,8 +594,16 @@ class FrontdoorTransaction:
         if path in self.originals:
             saved = self.originals[path]
             if saved is not None:
-                _check_link(path, saved[1], links=2)
-                _check_link(saved[0], saved[1], links=2)
+                retained_backup, original = saved
+                _, record = _load_journal(path, self.publication)
+                if record.get("strategy") == "rename":
+                    retained = os.path.lexists(retained_backup)
+                    _validate_backup(retained_backup if retained else path, original, record["links"], self.publication)
+                    if retained and self.publication.state_path(path) is not None:
+                        raise ValueError(f"Unexpected Manager frontdoor after retaining its original: {path}")
+                else:
+                    _check_link(path, original, links=2)
+                    _check_link(retained_backup, original, links=2)
             elif self.publication.state_path(path) is not None:
                 raise ValueError(f"Unexpected Manager frontdoor before publication: {path}")
             return
@@ -474,24 +614,44 @@ class FrontdoorTransaction:
             self.originals[path] = None
             return
         self.originals[path] = (backup, original)
-        os.link(path, backup, follow_symlinks=False)
-        _check_link(path, original, links=2)
-        _check_link(backup, original, links=2)
+        state, record = _load_journal(path, self.publication)
+        if record.get("strategy") != "rename":
+            try:
+                os.link(path, backup, follow_symlinks=False)
+            except OSError as error:
+                if error.errno not in {errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV} and (
+                    getattr(error, "winerror", None) not in {1, 50, 120}
+                ):
+                    raise
+                _validate_backup(path, original, 1, self.publication)
+                if os.path.lexists(backup):
+                    raise ValueError(f"Manager launcher backup already exists: {backup}") from error
+                record.update(strategy="rename", links=1)
+                _write_journal(path, record, self.publication, state)
+            else:
+                _check_link(path, original, links=2)
+                _check_link(backup, original, links=2)
 
     def recover(self) -> None:
-        for path, created in self.created.items():
+        paths = dict.fromkeys(self.created)
+        for path in self.moved:
             saved = self.originals[path]
-            if self.publication.state_path(path) != created or (
-                saved is not None and self.publication.state_path(saved[0], owned=False) != saved[1]
-            ):
+            if saved is not None and os.path.lexists(saved[0]):
+                paths[path] = None
+        for path in paths:
+            saved = self.originals[path]
+            if self.publication.state_path(path) != self.created.get(path):
                 raise RuntimeError(f"Manager publication changed during recovery: {path}")
-        for path in self.created:
+            if saved is not None:
+                _, record = _load_journal(path, self.publication)
+                _validate_backup(saved[0], saved[1], record.get("links", 1), self.publication)
+        for path in paths:
             saved = self.originals[path]
             if saved is None:
                 path.unlink()
             else:
                 self.publication.replace_selector(saved[0], path)
-                if self.publication.state_path(path, owned=False) != saved[1]:
+                if _launcher_state(path, self.publication, owned=False) != saved[1]:
                     raise RuntimeError(f"Manager restored frontdoor changed: {path}")
 
     def discard(self) -> None:
@@ -590,15 +750,27 @@ def settle_pending_manager_publication(
     if not records:
         return None
     pending = FrontdoorTransaction(publication, bound_root)
-    with runtime._publication_lease(bound_root), publication.target_leases(bound_root, targets):
-        if _pending_installation(root, targets, supported, publication) != (bound_root, records):
-            raise ValueError("Manager launcher journals changed before recovery custody")
-        if bound_root != root:
-            for record in records.values():
-                _verified_recovery_slot(runtime, bound_root, record.get("generation"))
-        before = runtime.current_version(bound_root, _tolerate_slot_error=True)
-        pending.reconcile(targets)
-        previous = runtime.current_version(bound_root, _tolerate_slot_error=True)
+    with runtime._publication_lease(bound_root):
+        extra: set[Path] = set()
+        with publication.target_leases(bound_root, targets):
+            if _pending_installation(root, targets, supported, publication) != (bound_root, records):
+                raise ValueError("Manager launcher journals changed before recovery custody")
+            if bound_root != root:
+                for record in records.values():
+                    slot = _verified_recovery_slot(runtime, bound_root, record.get("generation"))
+                    if (slot / "application.json").is_file():
+                        extra.update(path for path in owner._expected_frontdoor_contents(slot)
+                                     if path.parent == bound_root / "bin" and os.path.lexists(_journal(path)))
+        with publication.target_leases(bound_root, [*targets, *sorted(extra)]):
+            if _pending_installation(root, targets, supported, publication) != (bound_root, records):
+                raise ValueError("Manager launcher journals changed before recovery custody")
+            if extra:
+                _, additional = _pending_installation(bound_root, sorted(extra), {bound_root}, publication)
+                for record in additional.values():
+                    _verified_recovery_slot(runtime, bound_root, record.get("generation"))
+            before = runtime.current_version(bound_root, _tolerate_slot_error=True)
+            pending.reconcile([*targets, *sorted(extra)])
+            previous = runtime.current_version(bound_root, _tolerate_slot_error=True)
     if pending.resumed and (bound_root != root or pending.generation != incoming):
         generation = pending.generation
         assert generation is not None

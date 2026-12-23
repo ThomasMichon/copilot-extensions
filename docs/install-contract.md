@@ -2712,6 +2712,8 @@ installation, the prepared candidate publishes its own launchers and selectors
 using the project's adoption verifier. Release preparation is cancellable on
 Windows and POSIX. If staging cleanup cannot be confirmed, the Update Driver
 worker holds the incumbent and adoption evidence while retrying native cleanup.
+If native cleanup cannot be retried safely, staging reports the refusal and
+leaves a workspace fence and its evidence for the cleanup owner.
 After staging, the worker revalidates and retains the candidate and waits for
 the publisher itself, not for output handles inherited by its descendants. It
 does not cancel publication on inactivity or foreground detachment. Candidates
@@ -2749,7 +2751,10 @@ A verified incoming daemon route makes recovery forward-only for its exact
 generation. The next update finishes that publication before admitting a newer
 generation. Positive native exit evidence instead permits rollback and a
 normal cold start. A shared launcher journal is settled under its verified
-original installation even when the new update targets the other footprint.
+original installation, including its root-local commands, even when the new
+update targets the other footprint. If a new hard link is unavailable, the
+publisher journals a no-clobber move of the original launcher before writing
+its replacement, preserving the original identity and any unrelated links.
 The publisher keeps already-matching launcher objects on a retry
 and records absent preimages so it can also undo a launcher it created.
 A committed installation with unavailable proof storage

@@ -113,8 +113,9 @@ def test_prepared_repair_admits_and_rechecks_its_secondary_launchers(
         validator(root, payload, expected=expected, prepared_application=application)
 
 
+@pytest.mark.parametrize("selection", [None, "invalid../version", "deleted-slot"])
 def test_prepared_repair_accepts_the_fallback_apps_own_historical_renderer(
-    admission: _Admission, monkeypatch: pytest.MonkeyPatch,
+    admission: _Admission, monkeypatch: pytest.MonkeyPatch, selection: str | None,
 ) -> None:
     from worktree_manager import self_install
 
@@ -134,6 +135,8 @@ def test_prepared_repair_accepts_the_fallback_apps_own_historical_renderer(
     runtime = self_install._runtime_installer().runtime
     runtime.mark_complete(root, slot.name, payload_hash="a" * 64)
     (root / "last-known-good").write_text(slot.name, encoding="utf-8")
+    if selection is not None:
+        (root / "current-version").write_text(selection, encoding="utf-8")
     assert runtime.resolve_python(root) == python
     prepared = home / "prepared-app"
     prepared.mkdir()
@@ -157,7 +160,10 @@ def test_prepared_repair_accepts_the_fallback_apps_own_historical_renderer(
     launcher.write_bytes(b"historical manager launcher")
     bound = validator(root, payload, prepared_application=prepared)
     assert bound[launcher] == launcher.read_bytes()
-    assert not (root / "current-version").exists()
+    if selection is None:
+        assert not (root / "current-version").exists()
+    else:
+        assert (root / "current-version").read_text(encoding="utf-8") == selection
 
 
 def test_unregistered_canonical_launcher_is_admitted_without_writes(

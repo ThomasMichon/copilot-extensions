@@ -74,6 +74,7 @@ def test_publication_and_transactional_callback_need_no_task_adoption(
     def publish(
         root: Path, version: str, *, expected: Any,
         before_publish: Callable[[], Any], forward_only: Callable[[], bool], after_publish: Callable[[], None],
+        **_custody: object,
     ) -> None:
         assert events == ["validate"]
         events.append("publication-lease")
