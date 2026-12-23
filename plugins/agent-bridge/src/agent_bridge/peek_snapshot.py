@@ -600,7 +600,7 @@ def _clip_msg(text: str, msg_chars: int) -> str:
 
 
 def _norm_msg(text: str) -> str:
-    return " ".join(text.split())[:120]
+    return " ".join(text.split())
 
 
 def _pick_newer_iso(current: str | None, candidate: str | None) -> str | None:

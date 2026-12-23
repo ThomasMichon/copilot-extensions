@@ -1058,6 +1058,28 @@ def test_merge_live_snapshot_orders_chronologically_and_respects_unset_or_settle
         disk_snap, unset_payload, live_registration=unset_reg, recent_messages=1,
     )
     assert [m["text"] for m in merged_one["recent_messages"]] == ["Current new prompt"]
+    # Messages sharing a 130-char prefix but differing afterward must not collapse.
+    shared_prefix = "Step progress update with shared diagnostic header: " + ("x" * 90) + " "
+    prefix_disk = {
+        **disk_snap,
+        "recent_messages": [
+            {"role": "assistant", "at": "2026-10-06T00:01:00Z", "text": shared_prefix + "part-1"},
+        ],
+    }
+    prefix_payload = {
+        "state": {"at_rest": False},
+        "incremental": {
+            "items": [{
+                "kind": "assistant_message",
+                "summary": shared_prefix + "part-2",
+                "timestamp": 1791245160.0,
+            }],
+        },
+    }
+    merged_prefix = ps.merge_live_represented_snapshot(
+        prefix_disk, prefix_payload, live_registration=unset_reg, recent_messages=1,
+    )
+    assert merged_prefix["recent_messages"][0]["text"].endswith("part-2")
     # Unset turn_state with no active tool must NOT overwrite disk idle with busy.
     assert merged_unset["presence"]["state"] == "idle"
 
