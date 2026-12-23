@@ -272,6 +272,13 @@ def execute_merge_dry_run(
     checks_state = str(
         checks_payload.get("state") or checks_payload.get("checks_state") or ""
     ).lower()
+    # For ADO, evaluate PR statuses before branch-policy evaluations so unmet blocking
+    # policies report the specific policy diagnostic rather than a generic checks failure.
+    status_gate_state = (
+        str(checks_payload.get("status_state") or "").lower()
+        if config.protocol == "azure-devops" and "status_state" in checks_payload
+        else checks_state
+    )
     checks_head = str(checks_payload.get("head_sha") or "").strip()
     mergeable = str(pr_status.get("mergeable") or "")
     unmet_policies: list[dict[str, str]] = []
@@ -310,12 +317,12 @@ def execute_merge_dry_run(
             ineligible_reason = (
                 f"pull request mergeability is not confirmed (observed: {mergeable or 'unknown'})"
             )
-        elif not github_required_checks_verified and checks_state in {"failure", "error"}:
+        elif not github_required_checks_verified and status_gate_state in {"failure", "error"}:
             eligible = False
-            ineligible_reason = f"checks are failing ({checks_state})"
-        elif not github_required_checks_verified and checks_state in {"pending", "in_progress", "queued", "expected"}:
+            ineligible_reason = f"checks are failing ({status_gate_state})"
+        elif not github_required_checks_verified and status_gate_state in {"pending", "in_progress", "queued", "expected"}:
             eligible = False
-            ineligible_reason = f"checks are still pending ({checks_state})"
+            ineligible_reason = f"checks are still pending ({status_gate_state})"
         else:
             policy_reader = getattr(driver, "get_policy_evaluations", None)
             if callable(policy_reader):

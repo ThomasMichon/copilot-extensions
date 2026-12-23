@@ -29,6 +29,7 @@ from .protocol_file_helpers import (
     fetch_gitea_diff as _fetch_gitea_diff,
     fetch_gitea_file as _fetch_gitea_file,
 )
+from .protocol_threads_helpers import normalize_gitea_reviewers as _normalize_gitea_reviewers
 from .review_request_guard import (
     gitea_duplicate_review_refusal,
     no_reviewer_payload,
@@ -439,11 +440,14 @@ class GiteaProtocolDriver:
             "headRepository": head_full_name,
             "mergeable": mergeable,
             "reviewDecision": decision,
+            "reviewers": _normalize_gitea_reviewers(reviews),
             "approval_head_verified": head_approved,
             "approval_stale": bool(decision == "APPROVED" and not head_approved),
             "headRefName": str(head.get("ref") or "") if isinstance(head, dict) else "",
             "baseRefName": str(base.get("ref") or "") if isinstance(base, dict) else "",
             "headRefOid": head_sha,
+            "target_sha": str(base.get("sha") or "") if isinstance(base, dict) else "",
+            "merge_base_sha": str(pr.get("merge_base") or ""),
             "updatedAt": str(pr.get("updated_at") or ""),
             "author": str(user.get("login") or "") if isinstance(user, dict) else "",
             "labels": labels,

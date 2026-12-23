@@ -3,16 +3,22 @@
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+
+from agent_cli_core import OutputFormat, emit_records
 
 from .protocol_base import ProtocolError
 from .protocol_file_helpers import (
     DEFAULT_FILE_MAX_BYTES,
+    _parse_diff_git_header,
     normalize_diff_path_filters,
     normalize_file_path,
+    split_lf_lines,
     validate_file_bounds,
     validate_file_ref,
 )
@@ -24,6 +30,193 @@ from .standalone_subscriptions import (
 )
 
 
+def _emit_records_safe(
+    rows: list[dict[str, object]],
+    *,
+    fmt: OutputFormat,
+    columns: Sequence[str] | None = None,
+) -> None:
+    """Emit records without crashing on non-UTF-8 consoles (e.g., Windows cp1252)."""
+    enc = (getattr(sys.stdout, "encoding", None) or "").lower().replace("-", "_")
+    if enc in {"utf_8", "utf8"}:
+        emit_records(rows, fmt=fmt, columns=columns)
+        return
+    if fmt == "jsonl":
+        for rec in rows:
+            sys.stdout.write(json.dumps(dict(rec), separators=(",", ":"), ensure_ascii=True) + "\n")
+        return
+    if fmt == "table":
+        buf = io.StringIO()
+        emit_records(rows, fmt="table", columns=columns, stream=buf)
+        target_enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        safe_text = buf.getvalue().encode(target_enc, errors="replace").decode(target_enc)
+        sys.stdout.write(safe_text)
+        return
+    emit_records(rows, fmt=fmt, columns=columns)
+
+
+def _preview_text(text: str, limit: int = 80) -> str:
+    single = " ".join(text.split())
+    if len(single) <= limit:
+        return single
+    return single[: limit - 3] + "..."
+
+
+def _warn_incomplete_diff(repo: str, number: int, payload: dict[str, Any]) -> None:
+    omitted = payload.get("omitted_files") or []
+    is_truncated = bool(payload.get("truncated"))
+    if is_truncated or omitted:
+        parts: list[str] = []
+        if omitted:
+            parts.append(f"{len(omitted)} file(s) omitted")
+        if is_truncated:
+            parts.append("diff truncated")
+        print(
+            f"agent-pull-requests: warning: incomplete diff for {repo}#{number} "
+            f"({', '.join(parts)}); pass --json for omitted_files details or --path to inspect specific files",
+            file=sys.stderr,
+        )
+
+
+def normalize_diff_rows(repo: str, number: int, payload: dict[str, Any]) -> list[dict[str, object]]:
+    """Build tabular/JSONL changed-file rows from a standalone ``get_diff`` payload."""
+    omitted_by_path: dict[str, str] = {}
+    for item in payload.get("omitted_files") or []:
+        if isinstance(item, dict) and item.get("path"):
+            omitted_by_path[str(item["path"]).lstrip("/")] = str(item.get("reason") or "")
+    truncated = bool(payload.get("truncated", False))
+    changed = payload.get("changed_files")
+    rows: list[dict[str, object]] = []
+    if isinstance(changed, list):
+        for entry in changed:
+            if not isinstance(entry, dict):
+                continue
+            path = str(entry.get("path") or "")
+            if not path:
+                continue
+            rows.append({
+                "repo": repo,
+                "number": number,
+                "path": path,
+                "change_type": str(entry.get("change_type") or ""),
+                "original_path": str(entry.get("original_path") or ""),
+                "omitted_reason": omitted_by_path.get(path.lstrip("/"), ""),
+                "truncated": truncated,
+            })
+        return rows
+    diff_text = str(payload.get("diff") or "")
+    sections: list[list[str]] = []
+    current: list[str] | None = None
+    for line in split_lf_lines(diff_text):
+        if line.startswith("diff --git "):
+            if current is not None:
+                sections.append(current)
+            current = [line]
+        elif current is not None:
+            current.append(line)
+    if current is not None:
+        sections.append(current)
+    for sec in sections:
+        parsed = _parse_diff_git_header(sec[0].rstrip("\r\n"))
+        if parsed is None:
+            continue
+        a_path, b_path = parsed
+        change_type = "edit"
+        for hdr in sec[1:8]:
+            if hdr.startswith("new file mode "):
+                change_type = "add"
+                break
+            if hdr.startswith("deleted file mode "):
+                change_type = "delete"
+                break
+            if hdr.startswith("rename from "):
+                change_type = "rename"
+                break
+            if hdr.startswith("@@ "):
+                break
+        rows.append({
+            "repo": repo,
+            "number": number,
+            "path": b_path or a_path,
+            "change_type": change_type,
+            "original_path": a_path if (a_path and b_path and a_path != b_path) else "",
+            "omitted_reason": "",
+            "truncated": truncated,
+        })
+    return rows
+
+
+def normalize_thread_rows(repo: str, number: int, payload: dict[str, Any]) -> list[dict[str, object]]:
+    """Build tabular/JSONL discussion rows covering inline threads, issue comments, and reviews."""
+    rows: list[dict[str, object]] = []
+    for t in payload.get("threads") or []:
+        if not isinstance(t, dict):
+            continue
+        comments = [c for c in (t.get("comments") or []) if isinstance(c, dict)]
+        first = comments[0] if comments else {}
+        is_resolved = bool(t.get("is_resolved", False))
+        raw_status = str(t.get("status") or ("resolved" if is_resolved else "active"))
+        rows.append({
+            "repo": repo,
+            "number": number,
+            "id": str(t.get("id") or ""),
+            "kind": str(t.get("kind") or ("review_thread" if t.get("path") else "pr_thread")),
+            "scope": str(t.get("scope") or ("inline" if t.get("path") else "pr")),
+            "status": raw_status,
+            "is_resolved": is_resolved,
+            "path": str(t.get("path") or ""),
+            "line": t.get("line"),
+            "side": str(t.get("side") or ""),
+            "author": str(first.get("author") or ""),
+            "comment_count": len(comments),
+            "preview": _preview_text(str(first.get("body") or "")),
+            "created_at": str(first.get("created_at") or ""),
+        })
+    for ic in payload.get("issue_comments") or []:
+        if not isinstance(ic, dict):
+            continue
+        rows.append({
+            "repo": repo,
+            "number": number,
+            "id": str(ic.get("id") or ""),
+            "kind": "issue_comment",
+            "scope": "pr",
+            "status": "comment",
+            "is_resolved": False,
+            "path": "",
+            "line": None,
+            "side": "",
+            "author": str(ic.get("author") or ""),
+            "comment_count": 1,
+            "preview": _preview_text(str(ic.get("body") or "")),
+            "created_at": str(ic.get("created_at") or ""),
+        })
+    for rev in payload.get("reviews") or []:
+        if not isinstance(rev, dict):
+            continue
+        body = str(rev.get("body") or "")
+        state = str(rev.get("state") or "").upper()
+        if not body.strip() and state == "COMMENTED":
+            continue
+        rows.append({
+            "repo": repo,
+            "number": number,
+            "id": str(rev.get("id") or ""),
+            "kind": "review_summary",
+            "scope": "pr",
+            "status": state.lower() or "commented",
+            "is_resolved": False,
+            "path": "",
+            "line": None,
+            "side": "",
+            "author": str(rev.get("author") or ""),
+            "comment_count": 1,
+            "preview": _preview_text(body) if body.strip() else state,
+            "created_at": str(rev.get("submitted_at") or ""),
+        })
+    return rows
+
+
 def run_diff(
     args: argparse.Namespace,
     *,
@@ -32,7 +225,9 @@ def run_diff(
 ) -> int:
     from . import standalone_cli
 
-    json_mode = bool(getattr(args, "json", False))
+    raw_fmt = getattr(args, "out_format", None)
+    json_flag = bool(getattr(args, "json", False))
+    want_json = json_flag or raw_fmt in {"json", "jsonl"}
     root = resolve_state_root(explicit=state_root)
     try:
         raw_paths = tuple(getattr(args, "path", None) or ())
@@ -46,32 +241,32 @@ def run_diff(
             payload = driver.get_diff(repo, number, config=config)
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
         standalone_cli.emit_error(
-            str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None),
+            str(exc), json_mode=want_json, repo=getattr(args, "repo", None), number=getattr(args, "number", None),
         )
         return 2 if isinstance(exc, ValueError) else 1
     unsupported = payload.get("supported") is False or bool(payload.get("error"))
-    if json_mode:
+    if raw_fmt == "json" or (json_flag and raw_fmt is None):
         print(json.dumps(payload, indent=2, sort_keys=True))
     elif unsupported:
-        print(
-            f"agent-pull-requests: {payload.get('error') or f'diff acquisition is not supported for {config.protocol}'}",
-            file=sys.stderr,
-        )
-    else:
-        print(str(payload.get("diff") or ""))
-        omitted = payload.get("omitted_files") or []
-        is_truncated = bool(payload.get("truncated"))
-        if is_truncated or omitted:
-            parts: list[str] = []
-            if omitted:
-                parts.append(f"{len(omitted)} file(s) omitted")
-            if is_truncated:
-                parts.append("diff truncated")
+        if raw_fmt == "jsonl":
+            print(json.dumps(payload, sort_keys=True))
+        else:
             print(
-                f"agent-pull-requests: warning: incomplete diff for {repo}#{number} "
-                f"({', '.join(parts)}); pass --json for omitted_files details or --path to inspect specific files",
+                f"agent-pull-requests: {payload.get('error') or f'diff acquisition is not supported for {config.protocol}'}",
                 file=sys.stderr,
             )
+    elif raw_fmt in {"table", "jsonl"}:
+        rows = normalize_diff_rows(repo, number, payload)
+        _emit_records_safe(
+            rows,
+            fmt=raw_fmt,
+            columns=("path", "change_type", "original_path", "omitted_reason"),
+        )
+        if raw_fmt == "table":
+            _warn_incomplete_diff(repo, number, payload)
+    else:
+        print(str(payload.get("diff") or ""))
+        _warn_incomplete_diff(repo, number, payload)
     return 1 if unsupported else 0
 
 
@@ -139,7 +334,9 @@ def run_threads(
 ) -> int:
     from . import standalone_cli
 
-    json_mode = bool(getattr(args, "json", False))
+    raw_fmt = getattr(args, "out_format", None)
+    json_flag = bool(getattr(args, "json", False))
+    want_json = json_flag or raw_fmt in {"json", "jsonl"}
     root = resolve_state_root(explicit=state_root)
     try:
         repo, number, config = standalone_cli.resolve_pr_target(args, verb="threads", state_root=root)
@@ -147,13 +344,45 @@ def run_threads(
         payload = standalone_cli.get_protocol_driver(config.protocol).get_threads(repo, number, config=config)
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
         standalone_cli.emit_error(
-            str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None),
+            str(exc), json_mode=want_json, repo=getattr(args, "repo", None), number=getattr(args, "number", None),
         )
         return 2 if isinstance(exc, ValueError) else 1
-    if json_mode:
+    if raw_fmt == "json" or (json_flag and raw_fmt is None):
         print(json.dumps(payload, indent=2, sort_keys=True))
+    elif raw_fmt in {"table", "jsonl"}:
+        rows = normalize_thread_rows(repo, number, payload)
+        _emit_records_safe(
+            rows,
+            fmt=raw_fmt,
+            columns=("id", "kind", "status", "path", "line", "author", "preview"),
+        )
     else:
-        print(f"{len(payload.get('threads') or [])} thread(s) on {repo}#{number}")
+        t_count = len(payload.get("threads") or [])
+        ic_count = len(payload.get("issue_comments") or [])
+        rv_count = len(payload.get("reviews") or [])
+        extras: list[str] = []
+        if ic_count:
+            extras.append(f"{ic_count} issue comment(s)")
+        if rv_count:
+            extras.append(f"{rv_count} review(s)")
+        suffix = f" (+ {', '.join(extras)})" if extras else ""
+        print(f"{t_count} thread(s){suffix} on {repo}#{number}")
+    if raw_fmt not in {"json", "jsonl"} and not json_flag:
+        any_truncated = bool(
+            payload.get("threads_truncated")
+            or payload.get("issue_comments_truncated")
+            or payload.get("reviews_truncated")
+            or any(
+                isinstance(t, dict) and t.get("comments_truncated")
+                for t in (payload.get("threads") or [])
+            )
+        )
+        if any_truncated:
+            print(
+                f"agent-pull-requests: warning: discussion list for {repo}#{number} was truncated; "
+                "pass --json for truncation flags",
+                file=sys.stderr,
+            )
     return 0
 
 

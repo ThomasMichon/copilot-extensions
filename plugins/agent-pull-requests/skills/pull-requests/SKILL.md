@@ -141,8 +141,8 @@ before acting; registration alone is not proof of delivery.
 | `create` | Open a PR from the current worktree (`--title`, `--body`/`--body-file`, `--draft`, `--new`, `--no-open`, `--dry-run`) or cross-repo (`--repo`, `--head`, `--base`, `--key`) |
 | `push` | Push local feedback/rebase commits to the active worktree's open PR branch (`--title`, `--dry-run`) |
 | `update` | Update PR title/body metadata (and push commits in one call with `--push`) |
-| `status` | One-shot live PR state, verdict, mergeability, checks, and effective flow profile (`--all`, `--no-live`, `--threads`, `--resolve-threads`, `--format table\|json\|jsonl`) |
-| `checks` | List CI check runs and commit statuses (`--format table\|json\|jsonl`) |
+| `status` | One-shot live PR state, verdict, reviewer roster, revision lineage, mergeability, checks, and effective flow profile (`--all`, `--no-live`, `--threads`, `--resolve-threads`, `--format table\|json\|jsonl`) |
+| `checks` | List CI check runs, commit statuses, and Azure DevOps branch-policy evaluations (`--format table\|json\|jsonl`) |
 | `list` | List PRs in a target repository (`--repo`, `--state`, `--limit`, `--format`) |
 | `wait` | Block until PR review/CI/conflict/merge transitions occur (`--until`, `--since`, `--interval`, `--timeout`) |
 | `cursor` | Capture a race-proof baseline cursor for `wait --since` |
@@ -150,9 +150,9 @@ before acting; registration alone is not proof of delivery.
 | `ready` | Move a draft PR to ready-for-review (does not grant merge consent) |
 | `nudge` | Request an automated reviewer re-review (e.g., bound bot reviewer) |
 | `complete` | Reconcile the worktree onto upstream after its PR merges (distinct from `agent-worktrees finalize`) |
-| `diff` | Read the PR's unified diff (supports repeatable `--path <file>` filtering; synthesizes bounded unified diffs with exact merge-base metadata on Azure DevOps) |
+| `diff` | Read the PR's unified diff (supports repeatable `--path <file>` filtering and `--format table\|json\|jsonl`; synthesizes bounded unified diffs with exact merge-base metadata on Azure DevOps) |
 | `file` | Read a bounded repository file at a PR revision (`--path`, `--ref head\|base\|target\|<40-char-sha>`, `--start-line`, `--end-line`, `--max-bytes`) |
-| `threads` | Read review discussion threads (and native reply fingerprints) |
+| `threads` | Read review discussion threads, top-level PR comments, and review summaries (`--format table\|json\|jsonl`) |
 | `comment` | Post a general comment (`--body` / `--body-file`) |
 | `review` | Submit a review verdict (`--approve` / `--request-changes` / `--comment`, `--body`) |
 | `abandon` | Two-step confirmed closure of a superseded PR (`--reason`, `--confirm`) or unpublished creation cancellation |

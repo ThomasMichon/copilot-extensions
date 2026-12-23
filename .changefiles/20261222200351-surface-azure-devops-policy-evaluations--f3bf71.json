@@ -1,0 +1,9 @@
+{
+  "comment": "Surface Azure DevOps policy evaluations in checks, enrich PR threads across ADO and GitHub with --format table|json|jsonl on threads and diff, and expose reviewer roster and revision lineage on status",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}

@@ -13,9 +13,15 @@ from .github_contract import parse_repo_slug
 from .protocol_azure_devops_diff import (
     fetch_ado_diff as _fetch_ado_diff,
     fetch_ado_file as _fetch_ado_file,
+    fetch_ado_pr_lineage as _fetch_ado_pr_lineage,
 )
 from .protocol_azure_devops_helpers import (
     ado_error_detail as _error_detail,
+    combine_ado_checks_and_policy_state as _combine_ado_checks_and_policy_state,
+)
+from .protocol_threads_helpers import (
+    extract_ado_threads as _extract_ado_threads,
+    normalize_ado_reviewers as _normalize_ado_reviewers,
 )
 from .protocol_azure_devops_helpers import (
     derive_ado_checks_state as _derive_ado_checks_state,
@@ -285,6 +291,7 @@ class AzureDevOpsProtocolDriver:
         reviewers: list[Any] = raw_reviewers if isinstance(raw_reviewers, list) else []
         created_by = pr.get("createdBy") or {}
         head_commit = pr.get("lastMergeSourceCommit") or {}
+        target_commit = pr.get("lastMergeTargetCommit") or {}
         repo_obj = pr.get("repository") or {}
         proj_obj = repo_obj.get("project") if isinstance(repo_obj, dict) else {}
         project_id = str(proj_obj.get("id") or "") if isinstance(proj_obj, dict) else ""
@@ -295,6 +302,18 @@ class AzureDevOpsProtocolDriver:
         ]
         if pr.get("autoCompleteSetBy"):
             labels.append("auto-complete")
+        target_sha = str(target_commit.get("commitId") or "") if isinstance(target_commit, dict) else ""
+        iteration_id: int | None = None
+        merge_base_sha = ""
+        try:
+            lineage = _fetch_ado_pr_lineage(self, repo, number, config=config, token=tok, pr=pr)
+            iteration_id = lineage.get("iteration_id")
+            merge_base_sha = str(lineage.get("common_commit") or "")
+            if not target_sha:
+                target_sha = str(lineage.get("target_sha") or "")
+        except ProtocolError as exc:
+            if exc.http_status != 404:
+                raise
         return {
             "repo": repo,
             "number": int(pr.get("pullRequestId", number)),
@@ -305,9 +324,13 @@ class AzureDevOpsProtocolDriver:
             "isDraft": bool(pr.get("isDraft", False)),
             "mergeable": mergeable,
             "reviewDecision": _derive_ado_review_decision(reviewers),
+            "reviewers": _normalize_ado_reviewers(reviewers),
             "headRefName": str(pr.get("sourceRefName") or "").removeprefix("refs/heads/"),
             "baseRefName": str(pr.get("targetRefName") or "").removeprefix("refs/heads/"),
             "headRefOid": str(head_commit.get("commitId") or "") if isinstance(head_commit, dict) else "",
+            "target_sha": target_sha,
+            "merge_base_sha": merge_base_sha,
+            "iteration_id": iteration_id,
             "projectId": project_id,
             "updatedAt": str(pr.get("closedDate") or pr.get("creationDate") or ""),
             "author": (
@@ -408,13 +431,35 @@ class AzureDevOpsProtocolDriver:
             if has_iter_scoped
             else None
         )
-        state, checks = _derive_ado_checks_state(statuses, latest_iteration_id=latest_iter)
+        status_state, checks = _derive_ado_checks_state(statuses, latest_iteration_id=latest_iter)
+        state = status_state
+        repo_obj = pr.get("repository") or {}
+        proj_obj = repo_obj.get("project") if isinstance(repo_obj, dict) else {}
+        project_id = str(proj_obj.get("id") or "").strip() if isinstance(proj_obj, dict) else ""
+        blocking_unmet: list[dict[str, str]] = []
+        policy_available = False
+        if project_id:
+            try:
+                pe = _fetch_policy_evaluations(
+                    self, repo, number, project_id=project_id, config=config, token=tok,
+                )
+            except ProtocolError as exc:
+                if exc.http_status != 404:
+                    raise
+            else:
+                policy_available = True
+                checks = [*checks, *pe.get("evaluations", [])]
+                blocking_unmet = list(pe.get("blocking_unmet") or [])
+                state = _combine_ado_checks_and_policy_state(status_state, str(pe.get("policy_state") or ""))
         return {
             "repo": repo,
             "number": number,
             "head_sha": head_sha,
             "state": state,
+            "status_state": status_state,
             "checks": checks,
+            "blocking_unmet_policies": blocking_unmet,
+            "policy_evaluations_available": policy_available,
             "provider": "azure-devops",
         }
 
@@ -474,52 +519,12 @@ class AzureDevOpsProtocolDriver:
                 transient=is_transient_status(status),
                 http_status=status,
             )
-        threads: list[dict[str, Any]] = []
-        for item in data.get("value") or []:
-            if not isinstance(item, dict) or item.get("isDeleted"):
-                continue
-            comments: list[dict[str, Any]] = []
-            for c in item.get("comments") or []:
-                if not isinstance(c, dict) or c.get("isDeleted"):
-                    continue
-                ctype = c.get("commentType")
-                if ctype == 3 or str(ctype).lower() == "system":
-                    continue
-                text = str(c.get("content") or "").strip()
-                if not text:
-                    continue
-                author = c.get("author") or {}
-                comments.append({
-                    "id": str(c.get("id") or ""),
-                    "author": str(author.get("displayName") or author.get("uniqueName") or "") if isinstance(author, dict) else "",
-                    "body": text,
-                    "created_at": str(c.get("publishedDate") or ""),
-                    "updated_at": str(c.get("lastUpdatedDate") or ""),
-                })
-            if not comments:
-                continue
-            ctx = item.get("threadContext") or {}
-            thread_status = str(item.get("status") or "").lower()
-            line_num = None
-            if isinstance(ctx, dict):
-                right = ctx.get("rightFileStart") or {}
-                if isinstance(right, dict) and isinstance(right.get("line"), int):
-                    line_num = right["line"]
-            threads.append({
-                "id": str(item.get("id") or ""),
-                "status": thread_status,
-                "is_resolved": thread_status in {"fixed", "closed", "wontfix", "bydesign"},
-                "is_outdated": False,
-                "path": str(ctx.get("filePath") or "") if isinstance(ctx, dict) else "",
-                "line": line_num,
-                "comments": comments,
-            })
         return {
             "repo": repo,
             "number": number,
             "provider": "azure-devops",
             "supported": True,
-            "threads": threads,
+            "threads": _extract_ado_threads(data.get("value") or []),
         }
 
     def create_pull(

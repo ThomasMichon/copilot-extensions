@@ -30,25 +30,57 @@ RICH_STATUS_QUERY = (
     "repository(owner: $owner, name: $name) { "
     "pullRequest(number: $number) { "
     "id number title body url state isDraft isCrossRepository mergeable mergeStateStatus reviewDecision "
-    "headRefName baseRefName headRefOid updatedAt "
+    "headRefName baseRefName headRefOid baseRefOid updatedAt "
     "headRepository { nameWithOwner } "
     "author { login } "
     "labels(first: 50) { nodes { name } } "
+    "reviewRequests(first: 50) { nodes { requestedReviewer { "
+    "... on User { login } ... on Bot { login } ... on Team { slug name } "
+    "} } } "
+    "latestReviews(first: 50) { nodes { id state submittedAt author { login } commit { oid } } } "
     "} } }"
 )
 
 THREADS_QUERY = (
-    "query($owner: String!, $name: String!, $number: Int!, $cursor: String) { "
+    "query($owner: String!, $name: String!, $number: Int!, $cursor: String, $includeDiscussion: Boolean! = true) { "
     "repository(owner: $owner, name: $name) { "
     "pullRequest(number: $number) { "
+    "comments(first: 100) @include(if: $includeDiscussion) { "
+    "pageInfo { hasNextPage endCursor } "
+    "nodes { id body createdAt updatedAt author { login } } "
+    "} "
+    "reviews(first: 100) @include(if: $includeDiscussion) { "
+    "pageInfo { hasNextPage endCursor } "
+    "nodes { id state body submittedAt author { login } commit { oid } } "
+    "} "
     "reviewThreads(first: 100, after: $cursor) { "
     "pageInfo { hasNextPage endCursor } "
     "nodes { "
-    "id isResolved isOutdated path line originalLine "
+    "id isResolved isOutdated path line originalLine startLine originalStartLine diffSide "
     "comments(first: 50) { "
     "pageInfo { hasNextPage endCursor } "
     "nodes { id body createdAt updatedAt author { login } } "
     "} } } } } }"
+)
+
+PR_ISSUE_COMMENTS_QUERY = (
+    "query($owner: String!, $name: String!, $number: Int!, $cursor: String) { "
+    "repository(owner: $owner, name: $name) { "
+    "pullRequest(number: $number) { "
+    "comments(first: 100, after: $cursor) { "
+    "pageInfo { hasNextPage endCursor } "
+    "nodes { id body createdAt updatedAt author { login } } "
+    "} } } }"
+)
+
+PR_REVIEWS_QUERY = (
+    "query($owner: String!, $name: String!, $number: Int!, $cursor: String) { "
+    "repository(owner: $owner, name: $name) { "
+    "pullRequest(number: $number) { "
+    "reviews(first: 100, after: $cursor) { "
+    "pageInfo { hasNextPage endCursor } "
+    "nodes { id state body submittedAt author { login } commit { oid } } "
+    "} } } }"
 )
 
 THREAD_COMMENTS_QUERY = (
