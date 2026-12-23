@@ -370,9 +370,11 @@ The passive application lane requires a profiled nested `.venv`; ordinary Source
 layouts retain their existing handoff. Preparation attests machine/environment,
 interval and legacy-source mode, which startup must match to its captured plan.
 Startup strictly captures `service.env` before planning either service and reuses
-that snapshot. A confirmed-dead/reused same-generation coordinator can be withdrawn
-through guarded routing CAS; unavailable identity, a cutover breadcrumb or existing
-previous-generation custody still requires owner-led recovery.
+that snapshot. Source startup can withdraw a confirmed dead or PID-reused
+coordinator of any version through guarded routing CAS, without contacting or
+signaling the stale endpoint. It rechecks the exact record and process identity
+inside the guard. A cutover breadcrumb or retained previous generation requires
+owner-led recovery instead; an unknown process identity never authorizes withdrawal.
 Native exit is checked separately from creation time: a retained Windows process
 handle can keep the original birth token queryable after the process has exited.
 Unavailable mutable status reads retain custody and retry only within the existing

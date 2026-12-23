@@ -8,7 +8,19 @@ from typing import Any
 from zdd import routing
 
 from . import config
-from .windows_coordinator_owner import CoordinatorTokenContextError
+from .windows_coordinator_owner import CoordinatorTokenContextError, require_routed_owner
+
+
+def admit_cutover_route(
+    root: Path, *, source_replacement: bool, reconcile_existing: bool, recover: bool,
+) -> dict[str, Any] | None:
+    ordinary = not (source_replacement or reconcile_existing)
+    admitted = None if ordinary else require_routed_owner(root)
+    if not recover and (error := config.reconcile_route_error(
+        root, recover_empty=ordinary, source_recovery_table=admitted if source_replacement else None,
+    )):
+        raise CoordinatorTokenContextError(error)
+    return admitted
 
 
 def reconcile_options(
