@@ -111,12 +111,17 @@ _prepare_vault_directory() {
     esac
 }
 
+_vault_unix_directory_owner_mode() {
+    # BSD stat %Lp masks off the sticky bit along with the other special bits.
+    stat -c '%u %a' . 2>/dev/null || stat -f '%u %Op' .
+}
+
 _prepare_vault_directory_macos() (
     local path="$1" component expected attributes owner mode listing permissions delete_denial=0
     local mac_home_acl='^[[:blank:]]*0:[[:blank:]]+(group:)?everyone[[:blank:]]+deny[[:blank:]]+delete$'
     local -a components
     _check_vault_macos_ancestor() {
-        attributes="$(stat -c '%u %a' . 2>/dev/null || stat -f '%u %Lp' .)" || {
+        attributes="$(_vault_unix_directory_owner_mode)" || {
             _fail "Cannot verify Vault directory ownership and permissions: $expected"; return 1;
         }
         read -r owner mode <<< "$attributes"
@@ -237,7 +242,7 @@ _vault_deadline_temp_parent() (
             [[ ! -L "./$component" ]] &&
                 cd -P -- "./$component" && [[ "$PWD" == "$expected" ]] || return 1
         fi
-        attributes="$(stat -c '%u %a' . 2>/dev/null || stat -f '%u %Lp' .)" || return 1
+        attributes="$(_vault_unix_directory_owner_mode)" || return 1
         read -r owner mode <<< "$attributes"
         [[ ( "$owner" == "$EUID" || "$owner" == 0 ) && "$mode" =~ ^[0-7]+$ ]] || return 1
         (( (8#$mode & 8#022) == 0 || (8#$mode & 8#1000) != 0 )) || return 1

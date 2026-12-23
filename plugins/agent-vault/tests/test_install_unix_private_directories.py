@@ -372,14 +372,17 @@ def test_stage_free_marketplace_command_bounds_the_uninstall_python_probe(
     assert not list(root.iterdir())
 
 
-@pytest.mark.parametrize("trusted", [True, False])
+@pytest.mark.parametrize(
+    ("parent_mode", "trusted"),
+    [(0o700, True), (0o1777, True), (0o777, False)],
+    ids=["private", "sticky", "writable"],
+)
 def test_stage_free_marketplace_command_uses_trusted_temp_parent(
-    stamp_home: Path, packaged_installer: Path, trusted: bool,
+    stamp_home: Path, packaged_installer: Path, parent_mode: int, trusted: bool,
 ) -> None:
     parent = stamp_home / "scratch parent"
-    parent.mkdir(mode=0o700)
-    if not trusted:
-        parent.chmod(0o777)
+    parent.mkdir()
+    parent.chmod(parent_mode)
     tmpdir = parent / "configured temp"
     tmpdir.mkdir(mode=0o700)
     expected = tmpdir if trusted else Path("/tmp").resolve()
