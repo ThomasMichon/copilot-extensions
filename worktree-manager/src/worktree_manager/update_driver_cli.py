@@ -16,7 +16,25 @@ from urllib.parse import urlsplit
 if TYPE_CHECKING:
     from update_driver import Request, RequestSpec
 
-from .engine_acquisition_budget import TIMEOUT_ENV, acquisition_timeout
+from .engine_acquisition_budget import DEFAULT_TIMEOUT_S, TIMEOUT_ENV, acquisition_timeout
+
+TARGETED_RUNNER_TIMEOUT_S = 7200.0
+
+
+def _update_runner_timeout(
+    *, target: str | None, engine_acquisition_timeout: float | None = None,
+) -> float:
+    """Size the outer update-driver executor ceiling from the suite's phase budgets."""
+    if target is not None:
+        return TARGETED_RUNNER_TIMEOUT_S
+    from .runtime_source_update import SUITE_RUNNER_TIMEOUT_S
+
+    extra_acquisition = (
+        max(0.0, engine_acquisition_timeout - DEFAULT_TIMEOUT_S)
+        if engine_acquisition_timeout is not None
+        else 0.0
+    )
+    return SUITE_RUNNER_TIMEOUT_S + extra_acquisition
 
 _BOOTSTRAP_PYTHON = "COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON"
 _CONTEXT_KEYS = (
@@ -719,12 +737,13 @@ def cmd_update_request(rest: list[str]) -> int:
             os.environ.get(_UNATTENDED) == "1" and not _automatic_arguments(arguments)
         ):
             arguments.append("--unattended")
+        selected_acquisition_timeout: float | None = None
         budget = options.engine_acquisition_timeout
         if budget is None and options.target is None:
             budget = os.environ.get(TIMEOUT_ENV)
         if budget is not None:
-            selected_budget = str(acquisition_timeout({TIMEOUT_ENV: budget}))
-            arguments.extend(["--engine-acquisition-timeout", selected_budget])
+            selected_acquisition_timeout = acquisition_timeout({TIMEOUT_ENV: budget})
+            arguments.extend(["--engine-acquisition-timeout", str(selected_acquisition_timeout)])
         spec = driver.RequestSpec(
             backend="manager", argv=tuple(arguments), project=project or "",
             cwd=source_anchor, source=_source_key(), context=tuple(context.items()),
@@ -735,7 +754,12 @@ def cmd_update_request(rest: list[str]) -> int:
         argv, env = driver.runtime_command("worktree_manager", ["update", *arguments])
         request = driver.enqueue(
             spec, runner=driver.TrustedRunner(
-                argv, str(cwd), env=tuple(env.items()),
+                argv, str(cwd),
+                timeout=_update_runner_timeout(
+                    target=options.target,
+                    engine_acquisition_timeout=selected_acquisition_timeout,
+                ),
+                env=tuple(env.items()),
                 context_keys=(
                     (*_runner_context_keys(context), *_TELEMETRY_KEYS)
                     if "--unattended" in arguments or _automatic_arguments(arguments)

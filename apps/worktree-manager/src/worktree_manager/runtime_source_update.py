@@ -15,6 +15,7 @@ from typing import Any
 
 from . import application_footprints
 from . import engine_client as ec
+from .runtime_application_update import MANAGER_SELF_UPDATE_BUDGET_S
 from .runtime_source import ResolvedSource, SourceAcquisitionError, _git, acquire
 from .runtime_source_config import RuntimeSource, configured_source
 from .runtime_source_prepare import (
@@ -31,6 +32,12 @@ SUITE_PREPARATION_BASE_S = 1500.0
 SUITE_PREPARATION_PER_APP_S = 360.0
 SUITE_PREPARATION_FLOOR_S = SUITE_PREPARATION_BASE_S + SUITE_PREPARATION_PER_APP_S
 SUITE_PREPARATION_MAX_S = 6000.0
+SUITE_ENGINE_AND_CLOSEOUT_BUDGET_S = 4200.0
+SUITE_RUNNER_TIMEOUT_S = (
+    SUITE_PREPARATION_MAX_S
+    + MANAGER_SELF_UPDATE_BUDGET_S
+    + SUITE_ENGINE_AND_CLOSEOUT_BUDGET_S
+)
 
 
 class SuitePreparationError(ValueError):
@@ -38,7 +45,7 @@ class SuitePreparationError(ValueError):
 
 
 def _preparation_budget_seconds(count: int) -> float:
-    """Scale suite preparation budget (fixed overhead + per-app build) inside the 7200s runner ceiling."""
+    """Scale suite preparation budget (fixed overhead + per-app build) inside the 7200s cache-prune window."""
     return min(
         SUITE_PREPARATION_MAX_S,
         max(

@@ -104,13 +104,16 @@ def _cached_source_root(root: Path, selection: RuntimeSource) -> Path | None:
     return root
 
 
+MANAGER_SELF_UPDATE_BUDGET_S = 1800.0
+
+
 def update(root: Path, *, repo: str, ref: str, dry_run: bool) -> SelfUpdateResult:
     """Use canonical acquisition, promotion, copy and setup, never legacy installation."""
     from . import self_install, source_config, update_auth
 
     previous = self_install.current_version(root)
     version = None
-    deadline = time.monotonic() + 1800
+    deadline = time.monotonic() + MANAGER_SELF_UPDATE_BUDGET_S
     base = root / "state"
     override_root = root.parent.parent if root.parent.name == "apps" else None
     try:
