@@ -243,13 +243,9 @@ def manager_handoff(args: argparse.Namespace) -> int | None:
             return 1
         mgr = _usable_worktree_manager()
         if mgr:
-            update_context_env = getattr(
-                _core(), "_UPDATE_CONTEXT_ENV", "AGENT_WORKTREES_UPDATE_CONTEXT"
-            )
+            update_context_env = getattr(_core(), "_UPDATE_CONTEXT_ENV", "AGENT_WORKTREES_UPDATE_CONTEXT")
             previous_context = os.environ.get(update_context_env)
-            invocation_context = _core_helper(
-                "_invocation_update_context", _invocation_update_context
-            )()
+            invocation_context = _core_helper("_invocation_update_context", _invocation_update_context)()
             if invocation_context is not None:
                 os.environ[update_context_env] = str(invocation_context)
             try:
