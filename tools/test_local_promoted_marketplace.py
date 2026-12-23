@@ -288,6 +288,38 @@ def test_restore_discards_only_unlisted_marketplace_bytecode(
     assert backup_bytecode.read_bytes() == b"locally generated"
 
 
+def test_retry_recovers_interrupted_marketplace_without_archiving_partial_backup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _main_commit, _dev_commit = base_tests._make_repo(tmp_path)
+    dev_commit = _write_full_marketplace(repo)
+    base_tests._install_fake_pipeline(monkeypatch)
+    output = tmp_path / "promoted"
+    producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+
+    marker = output / ".local-promotion-in-progress.json"
+    prior_marker = b'{"nonce":"interrupted-before-selector"}\n'
+    marker.write_bytes(prior_marker)
+    payload = output / "marketplace" / "plugins" / "efforts" / "skills" / "planning-efforts" / "SKILL.md"
+    payload.write_bytes(b"payload moved before selector")
+
+    def fail_selector(_source: Path, _destination: Path) -> None:
+        raise OSError("second selector publication failed")
+
+    with monkeypatch.context() as retry:
+        retry.setattr(producer, "_replace_selector", fail_selector)
+        with pytest.raises(OSError, match="second selector publication failed"):
+            producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert marker.read_bytes() == prior_marker
+    assert payload.read_bytes() == b"payload moved before selector"
+
+    repaired = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert repaired["action"] == "promoted"
+    assert "previous_backup" not in repaired
+    assert not marker.exists()
+    assert payload.read_text(encoding="utf-8") == "# Efforts\n"
+
+
 def test_export_marketplace_fails_closed_on_missing_plugin_json_vendor_pointer_and_symlinks(
     tmp_path: Path,
 ) -> None:

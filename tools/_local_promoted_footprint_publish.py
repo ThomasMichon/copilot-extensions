@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import sys
 import time
 from typing import Any
@@ -68,6 +69,7 @@ class ConstantTargetTransaction:
     prior_commit: str | None
     had_prior_manifest: bool
     remove_stale_marketplace: bool
+    prior_marker: bytes | None = None
     dirs: list[_DirRecord] = field(default_factory=list)
     files: list[_FileRecord] = field(default_factory=list)
     committed: bool = False
@@ -88,6 +90,7 @@ class ConstantTargetTransaction:
         saved_backup: Path | None = None
         if (
             save_backup
+            and self.prior_marker is None
             and self.prior_was_flat
             and self.had_prior_manifest
             and os.path.lexists(self.backup_staging / _fs.MANIFEST_NAME)
@@ -177,11 +180,17 @@ class ConstantTargetTransaction:
         if errors:
             raise errors[0]
 
+        marker = self.target / _fs.IN_PROGRESS_MARKER_NAME
+        if self.prior_marker is None:
+            try:
+                marker.unlink(missing_ok=True)
+            except OSError:
+                pass
+        else:
+            _publish._write_file_atomic(
+                marker, self.prior_marker, mode=0o600, deadline=cleanup_deadline,
+            )
         self.rolled_back = True
-        try:
-            (self.target / _fs.IN_PROGRESS_MARKER_NAME).unlink(missing_ok=True)
-        except OSError:
-            pass
         if os.path.lexists(self.backup_staging):
             shutil.rmtree(self.backup_staging, ignore_errors=True)
 
@@ -227,7 +236,17 @@ def begin_constant_target_mirror(
     """Mirror verified ``staged`` directories and receipts into constant ``target`` transactionally."""
     preparation._remaining(deadline)
     had_prior_manifest, prior_was_flat, prior_commit, prior_manifest_bytes = _inspect_prior_manifest(target)
-    if verify_prior_marketplace and prior_was_flat and prior_manifest_bytes is not None:
+    marker = target / _fs.IN_PROGRESS_MARKER_NAME
+    prior_marker = None
+    if os.path.lexists(marker):
+        _fs.ordinary(marker)
+        if not stat.S_ISREG(marker.lstat().st_mode):
+            raise _fs.LocalPromotionError(f"Invalid interrupted promotion marker: {marker}")
+        with marker.open("rb") as stream:
+            prior_marker = stream.read(16385)
+        if len(prior_marker) > 16384:
+            raise _fs.LocalPromotionError(f"Interrupted promotion marker exceeds size budget: {marker}")
+    if verify_prior_marketplace and prior_marker is None and prior_was_flat and prior_manifest_bytes is not None:
         try:
             _verify_existing_marketplace(target, json.loads(prior_manifest_bytes), deadline=deadline)
         except (OSError, _fs.LocalPromotionError) as error:
@@ -247,7 +266,7 @@ def begin_constant_target_mirror(
         json.dumps({"nonce": nonce, "backup": str(backup_staging)}, sort_keys=True) + "\n"
     ).encode("utf-8")
     _publish._write_file_atomic(
-        target / _fs.IN_PROGRESS_MARKER_NAME, marker_payload, mode=0o600, deadline=deadline,
+        marker, marker_payload, mode=0o600, deadline=deadline,
     )
 
     dir_names = [*_REQUIRED_DIRS]
@@ -265,6 +284,7 @@ def begin_constant_target_mirror(
         prior_commit=prior_commit,
         had_prior_manifest=had_prior_manifest,
         remove_stale_marketplace=not has_marketplace,
+        prior_marker=prior_marker,
     )
 
     try:
