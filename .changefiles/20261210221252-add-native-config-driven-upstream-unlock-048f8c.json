@@ -1,9 +1,0 @@
-{
-  "comment": "Add native config-driven upstream unlock_broker support to agent-vault",
-  "changes": [
-    {
-      "plugin": "agent-vault",
-      "type": "minor"
-    }
-  ]
-}

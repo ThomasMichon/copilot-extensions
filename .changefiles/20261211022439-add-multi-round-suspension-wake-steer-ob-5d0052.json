@@ -1,9 +1,0 @@
-{
-  "comment": "Add multi-round suspension, wake/steer, obsolete closeout, label filtering, per-pool KillSwitch, per-round timeouts, and Bridge park/resume/prompt primitives to agent-dispatch core_v2.",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

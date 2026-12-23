@@ -1,9 +1,0 @@
-{
-  "comment": "Rebuild context-handoff cleanly from tightened vision: modularize extension/core, replace 3-phase prompt-receipt ledger with ephemeral turn-1 seed-arrival hint, deduplicate warnings (#16237, #16243)",
-  "changes": [
-    {
-      "plugin": "context-handoff",
-      "type": "minor"
-    }
-  ]
-}

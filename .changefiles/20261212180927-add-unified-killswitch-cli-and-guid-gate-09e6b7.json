@@ -1,9 +1,0 @@
-{
-  "comment": "Add unified killswitch CLI and GUID-gated agent-session TUI guard",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Persist launch unreapable posture, guard lock handoff, and resolve rotated ACP IDs",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

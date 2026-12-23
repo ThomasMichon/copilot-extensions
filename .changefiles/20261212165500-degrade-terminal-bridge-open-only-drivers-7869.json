@@ -1,9 +1,0 @@
-{
-  "comment": "Degrade worktree-manager terminal jump and reconcile cleanly on open-only and partial-capability terminal drivers",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "minor"
-    }
-  ]
-}

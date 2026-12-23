@@ -1,9 +1,0 @@
-{
-  "comment": "Add native candidate-fenced comment and review commands with receipt validation and --claimant-dir custody.",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Retire disabled resident handoff-prompt-receipt control protocol (#16238, #16243)",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

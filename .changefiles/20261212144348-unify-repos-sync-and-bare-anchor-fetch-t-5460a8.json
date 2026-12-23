@@ -1,9 +1,0 @@
-{
-  "comment": "Unify repos sync and bare-anchor fetch timeouts with git_acquisition_budget and keep local checkout/merge mutations unbounded",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Bound represented live-session event logs and prune orphaned in-memory logs on stale-session reap",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

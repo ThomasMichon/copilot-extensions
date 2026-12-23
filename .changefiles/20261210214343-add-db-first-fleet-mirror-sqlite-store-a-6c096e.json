@@ -1,9 +1,0 @@
-{
-  "comment": "Add DB-first fleet mirror SQLite store and control-plane push feed (fleet-mirror-v1) to status-monitor",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "dev"
-    }
-  ]
-}

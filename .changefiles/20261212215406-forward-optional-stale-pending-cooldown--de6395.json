@@ -1,9 +1,0 @@
-{
-  "comment": "Forward optional stale_pending_cooldown_seconds in LocalHostConfig (#16282)",
-  "changes": [
-    {
-      "plugin": "services/pr",
-      "type": "patch"
-    }
-  ]
-}

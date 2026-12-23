@@ -1,9 +1,0 @@
-{
-  "comment": "Preserve agent-index host extras during footprint migration preparation and staging",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

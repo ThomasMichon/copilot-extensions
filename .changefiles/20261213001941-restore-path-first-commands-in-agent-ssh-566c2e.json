@@ -1,9 +1,0 @@
-{
-  "comment": "Restore PATH-first commands in agent-ssh static skills",
-  "changes": [
-    {
-      "plugin": "agent-ssh",
-      "type": "patch"
-    }
-  ]
-}

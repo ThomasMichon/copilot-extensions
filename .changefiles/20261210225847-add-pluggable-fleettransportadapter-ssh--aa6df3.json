@@ -1,9 +1,0 @@
-{
-  "comment": "Add pluggable FleetTransportAdapter, SSH peer transport, and PeerSubscriptionManager for fleet mirror",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "dev"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Self-heal stalled core_v2 relevance closeouts by preventing idle_turn auto-suspend on unacknowledged closeouts and re-waking suspended closeout tasks to finalize and submit",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

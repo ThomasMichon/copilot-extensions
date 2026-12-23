@@ -1,9 +1,0 @@
-{
-  "comment": "Remove installer-enforced directory permission lockdown during source preparation/self-update so install and update work repeatably under umask 0002 and owner-configured modes",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

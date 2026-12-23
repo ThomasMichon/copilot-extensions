@@ -1,9 +1,0 @@
-{
-  "comment": "Lower Windows named-pipe mandatory integrity label to Medium and fall back to advertised alt TCP endpoint",
-  "changes": [
-    {
-      "plugin": "agent-vault",
-      "type": "patch"
-    }
-  ]
-}

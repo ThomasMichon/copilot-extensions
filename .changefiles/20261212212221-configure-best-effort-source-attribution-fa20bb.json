@@ -1,9 +1,0 @@
-{
-  "comment": "Configure best-effort source-attribution status bar on unmanaged portable remote tmux sessions",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

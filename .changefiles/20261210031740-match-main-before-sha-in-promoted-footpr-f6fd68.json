@@ -1,9 +1,0 @@
-{
-  "comment": "Match main_before SHA in promoted-footprint history lookup",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Sync daemon_instance_runtime.pyz with bounded daemon log rotation (#16383)",
-  "changes": [
-    {
-      "plugin": "wsl-setup",
-      "type": "patch"
-    }
-  ]
-}

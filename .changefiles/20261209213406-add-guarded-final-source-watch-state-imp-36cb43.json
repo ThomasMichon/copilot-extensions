@@ -1,9 +1,0 @@
-{
-  "comment": "Add guarded final-source watch-state import",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

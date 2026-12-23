@@ -1,9 +1,0 @@
-{
-  "comment": "Stream file-backed stdout via stdout_fd in run_caller_owned and source_preparation_process",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Add thread-safe lazy load and idle auto-unload to InProcessQueryEmbedder, bounded-window streaming file_batches(), and optional stream_yield_ms inter-batch pacing in IndexConfig/engine",
-  "changes": [
-    {
-      "plugin": "agent-index",
-      "type": "patch"
-    }
-  ]
-}

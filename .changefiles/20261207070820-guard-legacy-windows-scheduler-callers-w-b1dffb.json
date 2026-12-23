@@ -1,9 +1,0 @@
-{
-  "comment": "Guard legacy Windows scheduler callers with complete definition and inactivity observations; retain partial mutation outcomes.",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

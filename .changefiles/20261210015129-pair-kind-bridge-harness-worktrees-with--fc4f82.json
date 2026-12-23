@@ -1,9 +1,0 @@
-{
-  "comment": "Pair kind=bridge harness worktrees with knowledge companions and allow knowledge repair-pair",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

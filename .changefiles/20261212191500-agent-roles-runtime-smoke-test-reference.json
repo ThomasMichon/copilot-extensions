@@ -1,9 +1,0 @@
-{
-  "comment": "Reference the standalone zero-install tools/runtime_smoke_test.py post-update footprint validator in maintain-agent-infrastructure rollout-and-recovery checks",
-  "changes": [
-    {
-      "plugin": "agent-roles",
-      "type": "patch"
-    }
-  ]
-}

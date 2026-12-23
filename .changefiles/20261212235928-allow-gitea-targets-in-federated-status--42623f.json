@@ -1,9 +1,0 @@
-{
-  "comment": "Allow Gitea targets in federated status/wait/watch while verifying query response provider and endpoint against the target binding (#16309)",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

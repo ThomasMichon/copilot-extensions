@@ -1,9 +1,0 @@
-{
-  "comment": "Register and release terminal attachment leases from native shell/ps1 remote SSH launchers without holding Python open",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "minor"
-    }
-  ]
-}

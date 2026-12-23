@@ -1,9 +1,0 @@
-{
-  "comment": "Auto-recover clean bare-anchor indexes matching a recent ancestor commit during repos sync",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

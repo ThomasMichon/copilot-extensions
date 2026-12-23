@@ -1,9 +1,0 @@
-{
-  "comment": "Remove installer-enforced directory permission lockdown in vendored _runtime_admission prepare_runtime_source so updates work repeatably under umask 0002",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

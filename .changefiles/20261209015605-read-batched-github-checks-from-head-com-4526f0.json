@@ -1,9 +1,0 @@
-{
-  "comment": "Read batched GitHub checks from head-commit check suites with latest runs, without App or organization fields",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}
