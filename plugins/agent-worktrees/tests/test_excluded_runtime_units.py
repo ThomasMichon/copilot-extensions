@@ -259,6 +259,34 @@ def test_refuse_dispatch_and_index_engine_producer_locks(tmp_path: Path) -> None
     assert not any(args[0] == "disable" for args in engine.calls)
 
 
+def test_refuse_vault_pid_receipt_lock_and_hold_during_disable(tmp_path: Path) -> None:
+    root = (tmp_path / ".agent-vault").as_posix()
+    vault = Registration(
+        tmp_path, "agent-vault", "agent-vault.service",
+        start=f"/bin/sh {root}/bin/vault-service.sh {root}/versions/1.2.3/bin/python {root} --foreground --persistent --handoff-stdin",
+    )
+    assessment, = vault.inspect()
+    pid_receipt = vault.root / ".install.lock.pid"
+    pid_receipt.write_text("copilot-extensions.install-lock-pid:v1:4242\n", encoding="utf-8")
+    blocked = vault.retire(assessment.fingerprint)
+    assert not blocked.retired and (blocked.disposition, blocked.reason) == ("refused-ambiguous", "active-install-lock")
+    assert not any(args[0] == "disable" for args in vault.calls)
+    pid_receipt.unlink()
+
+    reap_mutex = vault.root / ".install.lock.pid.reap"
+    reap_mutex.write_text("copilot-extensions.install-lock-pid:v1:4242\n", encoding="utf-8")
+    reap_blocked = vault.retire(assessment.fingerprint)
+    assert not reap_blocked.retired and (reap_blocked.disposition, reap_blocked.reason) == ("refused-ambiguous", "active-install-lock")
+    reap_mutex.unlink()
+
+    seen_receipt: list[str] = []
+    vault.after_disable = lambda: seen_receipt.append(pid_receipt.read_text(encoding="utf-8"))
+    retired = vault.retire(assessment.fingerprint)
+    assert retired.retired
+    assert seen_receipt == [f"copilot-extensions.install-lock-pid:v1:{os.getpid()}\n"]
+    assert not pid_receipt.exists()
+
+
 def test_retire_inspects_only_target_unit_not_siblings(tmp_path: Path) -> None:
     primary = Registration(
         tmp_path, "agent-dispatch", "agent-dispatch.service",

@@ -478,20 +478,88 @@ def _lock_targets(plugin: str, unit: str, home: Path) -> tuple[tuple[Path, str],
     return tuple(dict.fromkeys(targets))
 
 
-def _dispatch_pid_lock_held(root: Path, pid_alive: Callable[[object], bool]) -> bool:
-    link = root / ".activate.lock.pid"
-    info = _lstat(link)
+def _pid_lock_owner(path: Path) -> int | None:
+    info = _lstat(path)
     if info is None:
-        return False
-    if not stat.S_ISLNK(info.st_mode):
-        return True
+        return None
+    if stat.S_ISLNK(info.st_mode):
+        try:
+            owner = os.readlink(path)
+        except OSError:
+            return -1
+        return int(owner) if re.fullmatch(r"[0-9]{1,10}", owner) else -1
+    if not stat.S_ISREG(info.st_mode) or info.st_size > 65:
+        return -1
     try:
-        owner = os.readlink(link)
+        raw = path.read_bytes()
     except OSError:
-        return True
-    if not re.fullmatch(r"[0-9]{1,10}", owner):
-        return True
-    return pid_alive(int(owner))
+        return -1
+    if b"\x00" in raw or len(raw) > 65:
+        return -1
+    try:
+        text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        return -1
+    if text.endswith("\n"):
+        text = text[:-1]
+    if text.startswith("copilot-extensions.install-lock-pid:v1:"):
+        text = text.removeprefix("copilot-extensions.install-lock-pid:v1:")
+    return int(text) if re.fullmatch(r"[0-9]{1,10}", text) else -1
+
+
+@contextlib.contextmanager
+def _hold_pid_receipt_lock(
+    root: Path, lock_name: str, pid_alive: Callable[[object], bool], *, acquire: bool,
+) -> Iterator[str]:
+    info = _lstat(root)
+    if info is None:
+        yield "ok"
+        return
+    if _indirect(info) or not stat.S_ISDIR(info.st_mode):
+        yield "indirect"
+        return
+    pid_path = root / f"{lock_name}.pid"
+    reap_path = root / f"{lock_name}.pid.reap"
+    if _lstat(reap_path) is not None:
+        yield "contended"
+        return
+    existing = _pid_lock_owner(pid_path)
+    if existing is not None:
+        if existing < 0 or existing == 0 or pid_alive(existing):
+            yield "contended"
+            return
+        if acquire:
+            # Never remove another producer's stale receipt without its reaper mutex.
+            yield "contended"
+            return
+        yield "ok"
+        return
+    if not acquire:
+        yield "ok"
+        return
+    receipt = f"copilot-extensions.install-lock-pid:v1:{os.getpid()}\n".encode("ascii")
+    flags = (
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    )
+    created = False
+    try:
+        fd = os.open(pid_path, flags, 0o600)
+        try:
+            os.write(fd, receipt)
+        finally:
+            os.close(fd)
+        created = True
+        yield "ok"
+    except OSError:
+        yield "contended"
+    finally:
+        if created:
+            try:
+                if _lstat(pid_path) is not None and pid_path.read_bytes() == receipt:
+                    pid_path.unlink()
+            except OSError:
+                pass
 
 
 @contextlib.contextmanager
@@ -695,13 +763,22 @@ def retire_excluded_runtime_unit(
                     "refused-ambiguous", "active-install-lock",
                     "Another installation or lifecycle operation holds this runtime lock.",
                 )
-        if plugin == "agent-dispatch" and any(
-            _dispatch_pid_lock_held(root, pid_alive) for root in _canonical_roots(plugin, unit, home)
-        ):
-            return result(
-                "refused-ambiguous", "active-install-lock",
-                "Another installation or lifecycle operation holds this runtime lock.",
+            receipt_state = locks.enter_context(
+                _hold_pid_receipt_lock(
+                    candidate, lock_name, pid_alive,
+                    acquire=(plugin == "agent-vault" and lock_name == ".install.lock"),
+                )
             )
+            if receipt_state == "indirect":
+                return result(
+                    "refused-ambiguous", "indirect-path",
+                    "The registration or runtime has indirect ancestry.",
+                )
+            if receipt_state != "ok":
+                return result(
+                    "refused-ambiguous", "active-install-lock",
+                    "Another installation or lifecycle operation holds this runtime lock.",
+                )
         inspected = inspect_excluded_runtime_units(
             plugin, home=home, systemctl=systemctl, platform_name=platform_name,
             pid_alive=pid_alive, unit=unit,
