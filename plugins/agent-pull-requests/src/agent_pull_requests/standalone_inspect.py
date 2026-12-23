@@ -262,8 +262,7 @@ def run_diff(
             fmt=raw_fmt,
             columns=("path", "change_type", "original_path", "omitted_reason"),
         )
-        if raw_fmt == "table":
-            _warn_incomplete_diff(repo, number, payload)
+        _warn_incomplete_diff(repo, number, payload)
     else:
         print(str(payload.get("diff") or ""))
         _warn_incomplete_diff(repo, number, payload)
@@ -367,7 +366,7 @@ def run_threads(
             extras.append(f"{rv_count} review(s)")
         suffix = f" (+ {', '.join(extras)})" if extras else ""
         print(f"{t_count} thread(s){suffix} on {repo}#{number}")
-    if raw_fmt not in {"json", "jsonl"} and not json_flag:
+    if raw_fmt != "json" and not (json_flag and raw_fmt is None):
         any_truncated = bool(
             payload.get("threads_truncated")
             or payload.get("issue_comments_truncated")

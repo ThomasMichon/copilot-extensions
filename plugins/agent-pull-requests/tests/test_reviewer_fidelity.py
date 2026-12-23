@@ -500,3 +500,102 @@ def test_cli_format_consistency_on_threads_diff_and_status_direct(
         "--direct", "--worktrees-command", "agent-worktrees", "--json",
     ]) == 2
     assert "--direct" in json.loads(capsys.readouterr().out)["error"]
+
+
+def test_review_round1_fixes_github_reviewer_pagination_team_key_and_truncation_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Regression coverage for Copilot Round 1 review findings on PR #17150."""
+    # 1. Paginated latestReviews & reviewRequests + team slug colliding with user login survive distinctly.
+    def _gh_handler(_m: str, _path: str, _h: dict[str, str], raw: bytes) -> tuple[int, dict[str, str], bytes]:
+        req = json.loads(raw.decode("utf-8"))
+        q = req.get("query", "")
+        if "latestReviews(first: 100, after: $cursor)" in q:
+            return _json_resp(200, {"data": {"repository": {"pullRequest": {
+                "latestReviews": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": [{"id": "R2", "state": "CHANGES_REQUESTED", "submittedAt": "2026-12-22T04:00:00Z", "author": {"login": "dana"}, "commit": {"oid": "a" * 40}}],
+                },
+            }}}})
+        if "reviewRequests(first: 100, after: $cursor)" in q:
+            return _json_resp(200, {"data": {"repository": {"pullRequest": {
+                "reviewRequests": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": [{"requestedReviewer": {"login": "erin"}}],
+                },
+            }}}})
+        return _json_resp(200, {"data": {"repository": {"pullRequest": {
+            "id": "PR_9", "number": 9, "title": "Paginated", "body": "", "url": "https://github.com/octo/demo/pull/9",
+            "state": "OPEN", "isDraft": False, "isCrossRepository": False, "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN", "reviewDecision": "CHANGES_REQUESTED",
+            "headRefName": "feat", "baseRefName": "main", "headRefOid": "a" * 40, "baseRefOid": "b" * 40,
+            "updatedAt": "2026-12-22T04:00:00Z", "author": {"login": "dev"}, "labels": {"nodes": []},
+            "reviewRequests": {
+                "pageInfo": {"hasNextPage": True, "endCursor": "REQ_C1"},
+                "nodes": [{"requestedReviewer": {"slug": "core", "name": "Core Team"}}],
+            },
+            "latestReviews": {
+                "pageInfo": {"hasNextPage": True, "endCursor": "REV_C1"},
+                "nodes": [{"id": "R1", "state": "APPROVED", "submittedAt": "2026-12-22T03:00:00Z", "author": {"login": "core"}, "commit": {"oid": "a" * 40}}],
+            },
+        }}}})
+
+    srv = _LoopbackServer(_gh_handler)
+    try:
+        cfg = ResolvedRepoConfig(
+            repo="octo/demo", protocol="github", perspective="reviewer",
+            api_base=f"{srv.base_url}/api/v3",
+        )
+        st = GitHubProtocolDriver().get_status(
+            "octo/demo", 9, config=cfg, token=ResolvedToken(value="tok", auth_kind="bearer"),
+        )
+        assert st["reviewers_truncated"] is False
+        by_key = {(r["kind"], r["login"]): r for r in st["reviewers"]}
+        assert ("user", "core") in by_key and by_key[("user", "core")]["state"] == "APPROVED"
+        assert by_key[("user", "core")]["is_requested"] is False
+        assert ("team", "core") in by_key and by_key[("team", "core")]["state"] == "REQUESTED"
+        assert ("user", "dana") in by_key and ("user", "erin") in by_key
+    finally:
+        srv.close()
+
+    # 2. status --threads --json preserves truncation flags AND threads --format jsonl warns on stderr.
+    class _TruncDriver:
+        protocol = "github"
+
+        def get_status(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+            return {
+                "repo": repo, "number": number, "title": "T", "state": "OPEN",
+                "headRefOid": "a" * 40, "provider": "github", "transport": "direct-github",
+            }
+
+        def get_threads(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+            return {
+                "repo": repo, "number": number, "provider": "github", "supported": True,
+                "threads": [{"id": "T1", "is_resolved": False, "path": "a.py", "line": 1, "comments": [{"author": "a", "body": "b"}]}],
+                "issue_comments": [{"id": "IC1", "author": "a", "body": "hi"}],
+                "reviews": [],
+                "threads_truncated": True,
+                "issue_comments_truncated": True,
+                "reviews_truncated": False,
+            }
+
+    state_root = tmp_path / "apr-r1"
+    state_root.mkdir()
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_STATE_DIR", str(state_root))
+    monkeypatch.setenv("AGENT_WORKTREES_HOME", str(tmp_path / "wt-r1"))
+    monkeypatch.setattr("agent_pull_requests.standalone_cli.get_protocol_driver", lambda _p: _TruncDriver())
+    monkeypatch.setattr("agent_pull_requests.standalone_cli.enroll_for_read", lambda *a, **kw: None)
+    monkeypatch.setattr("agent_pull_requests.standalone_cli.observe_snapshot", lambda *a, **kw: None)
+    monkeypatch.setattr("agent_pull_requests.standalone_inspect.enroll_for_review_lifecycle", lambda *a, **kw: None)
+
+    assert cli.main(["status", "--repo", "octo/demo", "--number", "9", "--threads", "--json"]) == 0
+    sout = json.loads(capsys.readouterr().out)
+    assert sout["threads_truncated"] is True
+    assert sout["issue_comments_truncated"] is True
+    assert sout["reviews_truncated"] is False
+
+    assert cli.main(["threads", "--repo", "octo/demo", "--number", "9", "--format", "jsonl"]) == 0
+    cap = capsys.readouterr()
+    assert len(cap.out.strip().splitlines()) == 2
+    assert "warning: discussion list" in cap.err
+

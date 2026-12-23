@@ -34,11 +34,36 @@ RICH_STATUS_QUERY = (
     "headRepository { nameWithOwner } "
     "author { login } "
     "labels(first: 50) { nodes { name } } "
-    "reviewRequests(first: 50) { nodes { requestedReviewer { "
+    "reviewRequests(first: 50) { "
+    "pageInfo { hasNextPage endCursor } "
+    "nodes { requestedReviewer { "
     "... on User { login } ... on Bot { login } ... on Team { slug name } "
     "} } } "
-    "latestReviews(first: 50) { nodes { id state submittedAt author { login } commit { oid } } } "
+    "latestReviews(first: 50) { "
+    "pageInfo { hasNextPage endCursor } "
+    "nodes { id state submittedAt author { login } commit { oid } } } "
     "} } }"
+)
+
+PR_REVIEW_REQUESTS_QUERY = (
+    "query($owner: String!, $name: String!, $number: Int!, $cursor: String) { "
+    "repository(owner: $owner, name: $name) { "
+    "pullRequest(number: $number) { "
+    "reviewRequests(first: 100, after: $cursor) { "
+    "pageInfo { hasNextPage endCursor } "
+    "nodes { requestedReviewer { "
+    "... on User { login } ... on Bot { login } ... on Team { slug name } "
+    "} } } } } }"
+)
+
+PR_LATEST_REVIEWS_QUERY = (
+    "query($owner: String!, $name: String!, $number: Int!, $cursor: String) { "
+    "repository(owner: $owner, name: $name) { "
+    "pullRequest(number: $number) { "
+    "latestReviews(first: 100, after: $cursor) { "
+    "pageInfo { hasNextPage endCursor } "
+    "nodes { id state submittedAt author { login } commit { oid } } "
+    "} } } }"
 )
 
 THREADS_QUERY = (

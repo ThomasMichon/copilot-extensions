@@ -6,6 +6,8 @@ from typing import Any
 
 from .github_contract import (
     PR_ISSUE_COMMENTS_QUERY,
+    PR_LATEST_REVIEWS_QUERY,
+    PR_REVIEW_REQUESTS_QUERY,
     PR_REVIEWS_QUERY,
     THREADS_QUERY,
     parse_repo_slug,
@@ -344,7 +346,7 @@ def normalize_ado_reviewers(reviewers: list[Any]) -> list[dict[str, Any]]:
 
 def normalize_github_reviewers(pr: dict[str, Any]) -> list[dict[str, Any]]:
     """Normalize GitHub PR requested reviewers and latest submitted reviews into a unified roster."""
-    by_key: dict[str, dict[str, Any]] = {}
+    by_key: dict[tuple[str, str], dict[str, Any]] = {}
     rev_conn = pr.get("latestReviews") or pr.get("reviews") or {}
     if isinstance(rev_conn, dict):
         for r in rev_conn.get("nodes") or []:
@@ -355,7 +357,7 @@ def normalize_github_reviewers(pr: dict[str, Any]) -> list[dict[str, Any]]:
             if not login:
                 continue
             commit = r.get("commit") or {}
-            by_key[login.casefold()] = {
+            by_key[("user", login.casefold())] = {
                 "login": login,
                 "state": str(r.get("state") or "").upper(),
                 "commit_sha": str(commit.get("oid") or "") if isinstance(commit, dict) else "",
@@ -374,8 +376,8 @@ def normalize_github_reviewers(pr: dict[str, Any]) -> list[dict[str, Any]]:
             login = str(rr.get("login") or rr.get("slug") or rr.get("name") or "").strip()
             if not login:
                 continue
-            is_team = "slug" in rr and "login" not in rr
-            key = login.casefold()
+            kind = "team" if ("slug" in rr and "login" not in rr) else "user"
+            key = (kind, login.casefold())
             existing = by_key.get(key)
             if existing is not None:
                 existing["is_requested"] = True
@@ -386,9 +388,52 @@ def normalize_github_reviewers(pr: dict[str, Any]) -> list[dict[str, Any]]:
                     "commit_sha": "",
                     "submitted_at": "",
                     "is_requested": True,
-                    "kind": "team" if is_team else "user",
+                    "kind": kind,
                 }
     return list(by_key.values())
+
+
+def fetch_github_reviewers(
+    driver: Any,
+    owner: str,
+    name: str,
+    number: int,
+    pr: dict[str, Any],
+    *,
+    config: ResolvedRepoConfig,
+    token: ResolvedToken,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Paginate GitHub ``latestReviews`` and ``reviewRequests`` connections and return ``(reviewers, truncated)``."""
+    truncated = False
+    rev_conn = pr.get("latestReviews")
+    rev_nodes: list[Any] = list(rev_conn.get("nodes") or []) if isinstance(rev_conn, dict) else []
+    if isinstance(rev_conn, dict):
+        rev_pi = rev_conn.get("pageInfo") or {}
+        if rev_pi.get("hasNextPage") and rev_pi.get("endCursor"):
+            extra_revs, rev_trunc = _paginate_gh_pr_connection(
+                driver, PR_LATEST_REVIEWS_QUERY, "latestReviews", lambda ns: list(ns),
+                owner, name, number, str(rev_pi["endCursor"]), config=config, token=token,
+            )
+            rev_nodes.extend(extra_revs)
+            truncated = truncated or rev_trunc
+
+    req_conn = pr.get("reviewRequests")
+    req_nodes: list[Any] = list(req_conn.get("nodes") or []) if isinstance(req_conn, dict) else []
+    if isinstance(req_conn, dict):
+        req_pi = req_conn.get("pageInfo") or {}
+        if req_pi.get("hasNextPage") and req_pi.get("endCursor"):
+            extra_reqs, req_trunc = _paginate_gh_pr_connection(
+                driver, PR_REVIEW_REQUESTS_QUERY, "reviewRequests", lambda ns: list(ns),
+                owner, name, number, str(req_pi["endCursor"]), config=config, token=token,
+            )
+            req_nodes.extend(extra_reqs)
+            truncated = truncated or req_trunc
+
+    merged_pr = {
+        "latestReviews": {"nodes": rev_nodes} if isinstance(rev_conn, dict) else pr.get("reviews"),
+        "reviewRequests": {"nodes": req_nodes},
+    }
+    return normalize_github_reviewers(merged_pr), truncated
 
 
 def normalize_gitea_reviewers(reviews: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -418,6 +463,7 @@ def normalize_gitea_reviewers(reviews: list[dict[str, Any]]) -> list[dict[str, A
 
 __all__ = [
     "extract_ado_threads",
+    "fetch_github_reviewers",
     "fetch_github_threads",
     "normalize_ado_reviewers",
     "normalize_github_reviewers",

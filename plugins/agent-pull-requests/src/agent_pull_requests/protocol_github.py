@@ -53,8 +53,8 @@ from .protocol_file_helpers import (
     fetch_github_file as _fetch_github_file,
 )
 from .protocol_threads_helpers import (
+    fetch_github_reviewers as _fetch_github_reviewers,
     fetch_github_threads as _fetch_github_threads,
-    normalize_github_reviewers as _normalize_github_reviewers,
 )
 from .review_request_guard import (
     GITHUB_CURRENT_HEAD_REVIEWS_QUERY,
@@ -286,6 +286,9 @@ class GitHubProtocolDriver:
             for lbl in labels_nodes
             if isinstance(lbl, dict) and isinstance(lbl.get("name"), str)
         ]
+        reviewers, reviewers_truncated = _fetch_github_reviewers(
+            self, owner, name, number, pr, config=config, token=tok,
+        )
         return {
             "repo": repo,
             "number": int(pr.get("number", number)),
@@ -304,7 +307,8 @@ class GitHubProtocolDriver:
             "mergeable": str(pr.get("mergeable") or ""),
             "mergeStateStatus": str(pr.get("mergeStateStatus") or ""),
             "reviewDecision": str(pr.get("reviewDecision") or ""),
-            "reviewers": _normalize_github_reviewers(pr),
+            "reviewers": reviewers,
+            "reviewers_truncated": reviewers_truncated,
             "headRefName": str(pr.get("headRefName") or ""),
             "baseRefName": str(pr.get("baseRefName") or ""),
             "headRefOid": str(pr.get("headRefOid") or ""),

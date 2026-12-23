@@ -659,10 +659,15 @@ def run_status(
                     if want_threads:
                         thread_data = driver.get_threads(repo, number, config=config)
                         status["threads"] = thread_data.get("threads", [])
-                        if "issue_comments" in thread_data:
-                            status["issue_comments"] = thread_data["issue_comments"]
-                        if "reviews" in thread_data:
-                            status["reviews"] = thread_data["reviews"]
+                        for key in (
+                            "issue_comments",
+                            "reviews",
+                            "threads_truncated",
+                            "issue_comments_truncated",
+                            "reviews_truncated",
+                        ):
+                            if key in thread_data:
+                                status[key] = thread_data[key]
                         if getattr(args, "resolve_threads", False):
                             resolved_ids: list[str] = []
                             for thread in status["threads"]:
