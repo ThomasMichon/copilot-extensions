@@ -59,10 +59,14 @@ using generic defaults:
    that conflicts with this profile.
 3. **Portable user-output policy** in the bound knowledge worktree
    (`<knowledge-worktree>/.copilot-extensions/artifact-storage.json`,
-   `portable.user_output`), queried inertly through
+   `portable.user_output`), for preferred target or layout when no organization
+   profile governs that destination. When a supported `agent-worktrees` runtime
+   and local owning worktree ledger are available, resolve it inertly via
    `agent-worktrees resource-producer output-resolve --json` with verified
-   `owner_roots` (for preferred target or layout when no organization profile
-   governs that destination).
+   `owner_roots`; in standalone sessions without native Worktrees integration
+   or an owning worktree ledger, read the applicable
+   `.copilot-extensions/artifact-storage.json` document directly without
+   requiring native producer setup.
 4. **Generic capability defaults** below (or ask when placement is ambiguous).
 
 Where supported by that owner, prefer the operation's explicit destination over
@@ -86,9 +90,14 @@ dashboards, comparisons, visual briefings, or interactive mockups — prefer a
 - Provide a static-readable fallback so every section remains legible even when
   scripts do not execute.
 
-Cloud drive previewers (including OneDrive Web) render HTML artifacts inside
-sandboxed iframes; adhering to this contract ensures shared reports open
-cleanly across both local browsers and web previewers without broken assets.
+Sandboxed HTML previewers (such as `<iframe sandbox="allow-scripts">`
+embedding surfaces and local browsers) benefit directly from this contract,
+while actual web-preview behavior on cloud drives (including OneDrive and
+SharePoint) depends on tenant and viewer file-handling policy — some
+environments download HTML files or display raw source rather than executing
+scripts. Do not assume sandbox compatibility alone guarantees a rendered cloud
+web preview; verify rendering in the target browser or viewer when live browser
+preview is required.
 
 The scratch procedure owns privacy, exclusive task allocation, breadcrumbs and
 short-path requirements. Use per-child temporary environment settings where

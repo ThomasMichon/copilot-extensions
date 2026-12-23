@@ -19,12 +19,16 @@ custody/disposition, user-delivery receipts and finalization versus cleanup.
    declared in the bound knowledge repository's `AGENTS.md` (for example, a
    user-maintained OneDrive organization profile such as
    `<OneDrive>/Apps/Copilot/OneDrive.md`), then
-   `<knowledge-worktree>/.copilot-extensions/artifact-storage.json` (queried
-   inertly via `agent-worktrees resource-producer output-resolve --json` with
-   verified `owner_roots`) for target preference or when no organization
-   profile governs placement. Do not invent a parallel folder convention that
-   conflicts with an authoritative organization profile. Never duplicate into a
-   second home for convenience or put private state in a shared harness.
+   `<knowledge-worktree>/.copilot-extensions/artifact-storage.json` for target
+   preference or layout when no organization profile governs placement. When
+   a supported `agent-worktrees` runtime and local owning worktree ledger are
+   available, query that policy inertly via
+   `agent-worktrees resource-producer output-resolve --json` with verified
+   `owner_roots`; in standalone sessions without native Worktrees integration,
+   read the applicable `.copilot-extensions/artifact-storage.json` document
+   directly. Do not invent a parallel folder convention that conflicts with an
+   authoritative organization profile. Never duplicate into a second home for
+   convenience or put private state in a shared harness.
 2. Confirm account, authorized provider, content scope and retention.
    Register custody through the existing owner; disclose missing enforcement
    rather than inventing a claim or path. For **rich-content shareable
