@@ -33,13 +33,21 @@ def windows_policy(
         default["primary_start_supervisor"] = True
     if os.name != "nt":
         return default
+    from .install_paths import _selector_is_new, legacy_install_dir
+    from .source_start import _path_name
+
+    if (not os.environ.get("COPILOT_EXTENSIONS_CONTEXT") and _selector_is_new(Path.home() / ".copilot-extensions")
+            and _path_name(root.resolve()) == _path_name(legacy_install_dir().resolve())):
+        default.update(start_coordinator=False, start_supervisor=False)
+        if include_primary:
+            default["primary_start_supervisor"] = False
+        return default
     selector = os.environ.get("AGENT_DISPATCH_INSTALLATION_CONFIG")
     if selector and not Path(selector).is_absolute():
         raise ValueError("native installation configuration selector must be absolute")
     from agent_procutil.owned_process import run_caller_owned
     from .install_paths import installation_suffix
     from .procutil import powershell_host
-    from .source_start import _path_name
 
     def quote(value: str | Path) -> str:
         return "'" + str(value).replace("'", "''") + "'"

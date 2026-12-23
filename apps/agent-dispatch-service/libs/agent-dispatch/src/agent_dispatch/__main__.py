@@ -37,6 +37,7 @@ from .config import (
     client_url,
     failover_machine,
     has_live_local_coordinator,
+    primary_responsive,
     shared_control_token,
     shared_token,
     shared_url,
@@ -289,7 +290,7 @@ def _resolve_client_target(args: argparse.Namespace, *, read_only: bool = False)
     # probe (and only fall back) when a shared URL is configured, so the common
     # single-machine case pays nothing and behaves exactly as before.
     surl = shared_url()
-    if surl and not has_live_local_coordinator():
+    if surl and not primary_responsive(has_live_local_coordinator):
         return surl, (token or shared_token())
     return client_url(), (token or client_token())
 
@@ -314,7 +315,7 @@ def _should_ssh_failover(args: argparse.Namespace) -> str | None:
 
     if not remote_dispatch.is_peer_machine(machine):
         return None
-    if has_live_local_coordinator():
+    if primary_responsive(has_live_local_coordinator):
         return None
     return machine
 
@@ -433,7 +434,13 @@ def _lazy_start_coordinator(*, timeout: float = 20.0, automatic: bool = True) ->
     """
     from . import config
 
-    if config.has_live_local_coordinator():
+    def ready() -> bool | None:
+        try:
+            return config.has_live_local_coordinator()
+        except config.CoordinatorStarting:
+            return None
+
+    if ready():
         return True
     if os.name == "nt":
         from .action_controls import action_decision
@@ -470,7 +477,7 @@ def _lazy_start_coordinator(*, timeout: float = 20.0, automatic: bool = True) ->
         except OSError:
             starter = False
     try:
-        if starter and not config.has_live_local_coordinator():
+        if starter and ready() is False:
             print(
                 "agent-dispatch: no local coordinator answering; starting one...",
                 file=sys.stderr,
@@ -478,10 +485,10 @@ def _lazy_start_coordinator(*, timeout: float = 20.0, automatic: bool = True) ->
             _spawn_coordinator_process()
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
-            if config.has_live_local_coordinator():
+            if ready():
                 return True
             time.sleep(0.4)
-        return config.has_live_local_coordinator()
+        return ready() is True
     finally:
         if starter:
             try:

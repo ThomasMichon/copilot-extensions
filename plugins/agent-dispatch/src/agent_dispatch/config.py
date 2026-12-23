@@ -73,6 +73,7 @@ import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
+from collections.abc import Callable
 
 from .install_paths import install_dir
 
@@ -474,6 +475,39 @@ def _discovered_endpoint_health_responsive(
     return _health_responsive(f"http://{host}:{port}", token=token)
 
 
+class CoordinatorStarting(ConnectionError):
+    """An identified incumbent has not yet begun serving requests."""
+
+
+def primary_responsive(probe: Callable[[], bool]) -> bool:
+    try:
+        return probe()
+    except CoordinatorStarting:
+        return False
+
+
+def _windows_application_discovery() -> bool:
+    from .install_paths import uses_application_install_dir
+
+    return os.name == "nt" and uses_application_install_dir(install_dir().resolve()) and not (
+        os.environ.get(ENDPOINT_ENV) or os.environ.get("AGENT_DISPATCH_PORT")
+    )
+
+
+def reconcile_route_error(root: Path, *, recover_empty: bool = False) -> str | None:
+    if _windows_application_discovery():
+        import sys
+        from .windows_application_endpoint import OwnerUnresolved, selected_url
+
+        try:
+            route = selected_url(root, run_dir(), recover_empty=recover_empty)
+        except (OwnerUnresolved, CoordinatorStarting) as error:
+            return str(error)
+        print(f"agent-dispatch: coordinator reconciliation: {route or 'no live selected application route'}",
+              file=sys.stderr, flush=True)
+    return None
+
+
 def has_live_local_coordinator(*, token: str | None = None) -> bool:
     """True if a local coordinator is discoverable **and** answering its probe.
 
@@ -507,6 +541,15 @@ def has_live_local_coordinator(*, token: str | None = None) -> bool:
     would 401 and be misclassified as dead (ThomasMichon/copilot-extensions#3066
     follow-up).
     """
+    if _windows_application_discovery():
+        from .windows_application_endpoint import selected_url
+
+        url = selected_url(routing_dir(), run_dir())
+        if url is None:
+            return False
+        if not _health_responsive(url, token=token):
+            raise CoordinatorStarting(f"{url}: selected coordinator owns the listener but health is unavailable")
+        return True
     routed = _routing_url()
     if routed is not None:
         return _url_listening(routed) and _health_responsive(routed, token=token)
@@ -529,14 +572,21 @@ def client_url(*, local: bool = False) -> str:
        default gateway for NAT; cached best-effort), taking the **port from the
        rendezvous file** (the Windows-side ``endpoint.json``) when present, else
        the fixed default.
-    3. Otherwise -- standalone Linux, the Windows host, **or (by default) a WSL
-       guest**, each owning its own per-environment coordinator -- the
-       **discovered** local endpoint (zdd routing table -> ``AGENT_DISPATCH_ENDPOINT``
-       -> rendezvous file), falling back to the fixed ``http://127.0.0.1:9847``.
+    3. A Windows application requires its verified native owner; other local
+       environments retain routing, rendezvous and fixed-port compatibility.
     """
     override = os.environ.get("AGENT_DISPATCH_URL")
     if override and not local:
         return override
+    if _windows_application_discovery():
+        from .windows_application_endpoint import OwnerUnresolved, selected_url
+
+        url = selected_url(routing_dir(), run_dir())
+        if url is None:
+            raise OwnerUnresolved(
+                "selected application active.json has no live coordinator; verify the Windows startup registration"
+            )
+        return url
     cfg = load_config()
     try:
         from .netinfo import is_wsl, resolve_wsl_client_url

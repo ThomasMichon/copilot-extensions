@@ -148,6 +148,7 @@ def read(
                         written = selected.put(
                             entry, field, value, generation, canonical=True,
                             expected_revocation=revocation,
+                            report=getattr(service._request_ctx, "cache_write_report", None),
                         )
                     except RevocationChanged as exc:
                         raise ServiceCacheUnavailable(UNAVAILABLE) from exc
