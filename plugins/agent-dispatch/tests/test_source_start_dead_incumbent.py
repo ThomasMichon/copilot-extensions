@@ -2,39 +2,66 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 
 @pytest.mark.parametrize("state", ["dead", "reused"])
-def test_dead_incumbent_of_another_version_is_refused_without_probing_or_withdrawing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str,
+@pytest.mark.parametrize("held", [None, "previous", "breadcrumb", "changed-identity"])
+def test_stale_incumbent_of_another_version_uses_only_guarded_route_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str, held: str | None,
 ) -> None:
     from agent_dispatch import client, source_start
     from agent_dispatch.config import Config
-    from zdd import diagnostics, routing
+    from zdd import breadcrumb, cutover, diagnostics, routing
 
     monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    if held == "previous":
+        routing.publish_active(
+            tmp_path, bind="127.0.0.1", port=43120, pid=os.getpid(), version="0.0.1-previous",
+        )
     endpoint = routing.publish_active(
         tmp_path, bind="127.0.0.1", port=43121, pid=os.getpid(), version="0.0.2-other",
         process_start_time=diagnostics.process_start_time(os.getpid()),
+        demote_existing=held == "previous",
     )
-    monkeypatch.setattr(source_start, "_route_owner_state", lambda _: state, raising=False)
+    if held == "breadcrumb":
+        breadcrumb.breadcrumb_path(tmp_path).write_text("unreadable", encoding="utf-8")
+    observations = iter((state, "matching") if held == "changed-identity" else (state, state))
+    monkeypatch.setattr(source_start, "_route_owner_state", lambda _: next(observations))
 
     class Client:
         def __init__(self, *_args: object, **_kwargs: object) -> None:
-            raise AssertionError("a dead incumbent must not be probed")
+            pytest.fail("a stale incumbent must not be probed")
 
     monkeypatch.setattr(client, "DispatchClient", Client)
 
-    def no_launch(_port: int) -> object:
-        raise AssertionError("unexpected direct launch")
+    class Orchestrator:
+        def __init__(self, *_args: object, **kwargs: object) -> None:
+            assert held is None and kwargs["expected_old"] is None
 
-    with pytest.raises(RuntimeError, match="dead coordinator"):
-        source_start.run_coordinator(
+        def run(self, **_kwargs: object) -> SimpleNamespace:
+            return SimpleNamespace(to_dict=lambda: {"ok": True})
+
+    monkeypatch.setattr(cutover, "CutoverOrchestrator", Orchestrator)
+    before = routing.read_table(tmp_path)
+
+    def run() -> dict[str, object]:
+        return source_start.run_coordinator(
             Config(db_path=str(tmp_path / "tasks.db")), tmp_path,
-            token=None, spawn_passive=no_launch, pick_free_port=lambda: 43122,
+            token=None, spawn_passive=lambda _: pytest.fail("unexpected direct launch"),
+            pick_free_port=lambda: 43122,
         )
+
+    if held:
+        reason = "ownership changed" if held == "changed-identity" else "owner-led recovery"
+        with pytest.raises(RuntimeError, match=reason):
+            run()
+        assert routing.read_table(tmp_path) == before
+        return
+
+    assert run()["ok"]
     table = routing.read_table(tmp_path)
-    assert table is not None
-    assert table["active"] == endpoint.to_dict()
+    assert table is not None and table.get("active") is None
+    assert table["previous"] == endpoint.to_dict()

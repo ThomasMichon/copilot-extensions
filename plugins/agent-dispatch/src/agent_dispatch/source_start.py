@@ -231,17 +231,21 @@ def run_coordinator(
     behavior = behavior_identity(cfg) if not start_if_missing else None
     handles: dict[int, Any] = {}
 
-    if old is not None and old.version == __version__ and _route_owner_state(old) in {"dead", "reused"}:
+    if old is not None and (owner_state := _route_owner_state(old)) in {"dead", "reused"}:
         if not start_if_missing:
             raise RuntimeError("coordinator inactive state is unconfirmed")
-        if breadcrumb.read_breadcrumb(routing_root) is not None or table.get("previous") is not None:
-            raise RuntimeError("previous cutover remains unsettled; owner-led recovery is required")
+        if os.path.lexists(breadcrumb.breadcrumb_path(routing_root)) or table.get("previous") is not None:
+            raise RuntimeError(
+                f"previous cutover remains unsettled with a {owner_state} coordinator "
+                f"(pid {old.pid}, version {old.version}); owner-led recovery is required"
+            )
         stale = old
 
         def refuse_stale(current: dict[str, Any] | None) -> str | None:
             verify_selected()
             if (
                 current != raw or routing.read_table(routing_root, strict=True) != table
+                or os.path.lexists(breadcrumb.breadcrumb_path(routing_root))
                 or _route_owner_state(stale) not in {"dead", "reused"}
             ):
                 return "stale coordinator ownership changed or is unconfirmed"
@@ -252,16 +256,6 @@ def run_coordinator(
             lock_deadline=time.monotonic() + 5.0,
         )
         old, raw = None, None
-
-    if old is not None and _route_owner_state(old) in {"dead", "reused"}:
-        # A dead incumbent of another version cannot be drained, and withdrawing it here
-        # would overwrite previous-generation custody. Fail closed with the cause instead
-        # of probing the dead endpoint until the request times out.
-        raise RuntimeError(
-            f"routing table names a dead coordinator (pid {old.pid}, version {old.version}) "
-            "that source startup does not own; owner-led recovery is required "
-            "(reap the stale route with the dead-port watchdog, then retry)"
-        )
 
     if old is None and not start_if_missing:
         if (
