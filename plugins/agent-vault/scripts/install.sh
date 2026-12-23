@@ -192,6 +192,10 @@ _vault_cleanup_stage_free_command() {
     if [[ "$interrupted" == 1 && -n "$child" ]]; then
         wait "$child" || true
     fi
+    if [[ -n "$channel_dir" ]]; then
+        rm -f -- "$channel_dir/result" || true
+        rmdir -- "$channel_dir" || true
+    fi
     trap - HUP INT TERM
 }
 
@@ -202,37 +206,71 @@ _vault_interrupt_stage_free_command() {
     exit "$pending"
 }
 
+_vault_open_stage_free_channel() {
+    channel_dir="$(mktemp -d /tmp/agent-vault-deadline.XXXXXXXX)" || return
+    mkfifo -m 600 "$channel_dir/result" &&
+        exec 9<>"$channel_dir/result" &&
+        rm -f -- "$channel_dir/result" &&
+        rmdir -- "$channel_dir" || return
+    channel_dir=""
+}
+
+_vault_report_stage_free_command() (
+    # Keep errexit in the action and the result descriptor out of it.
+    set +e
+    (set -e; "$@") 9>&-
+    printf 'command:%s\n' "$?" >&9
+)
+
+_vault_report_stage_free_timeout() {
+    if sleep "$deadline" 9>&-; then
+        printf 'timeout:124\n' >&9
+    else
+        printf 'timeout:%s\n' "$?" >&9
+    fi
+}
+
 _vault_marketplace_command() {
     local deadline="${AGENT_VAULT_INSTALL_DEADLINE_SEC:-${COPILOT_PLUGIN_INSTALL_DEADLINE_SEC:-480}}"
     [[ "$deadline" =~ ^-?[0-9]+$ ]] || deadline=480
-    local child="" timer="" rc=0 launching=1 pending=0 timer_rc
+    local child="" timer="" rc=0 launching=1 pending=0 timed=0 channel_dir="" result
     trap '_vault_interrupt_stage_free_command 129' HUP
     trap '_vault_interrupt_stage_free_command 130' INT
     trap '_vault_interrupt_stage_free_command 143' TERM
+    if [[ "$deadline" != -* && ! "$deadline" =~ ^0+$ ]]; then
+        if ! _vault_open_stage_free_channel; then
+            launching=0
+            _vault_interrupt_stage_free_command 1
+        fi
+        timed=1
+    fi
     # Record every installer-owned job before honoring an interrupt.
     set -m
-    "$@" &
-    child=$!
-    if [[ "$deadline" != -* && ! "$deadline" =~ ^0+$ ]]; then
-        sleep "$deadline" &
+    if [[ "$timed" == 1 ]]; then
+        _vault_report_stage_free_command "$@" &
+        child=$!
+        _vault_report_stage_free_timeout &
         timer=$!
+    else
+        "$@" &
+        child=$!
     fi
     set +m
     launching=0
     [[ "$pending" == 0 ]] || _vault_interrupt_stage_free_command "$pending"
-    if [[ -n "$timer" ]]; then
-        # macOS Bash lacks wait -n. Observe both jobs without a signal from the timer.
-        while kill -0 "$child" 2>/dev/null; do
-            if ! kill -0 "$timer" 2>/dev/null; then
-                timer_rc=124
-                wait "$timer" || timer_rc=$?
-                timer=""
-                _vault_interrupt_stage_free_command "$timer_rc"
-            fi
-            /bin/sleep 0.2
-        done
+    if [[ "$timed" == 1 ]]; then
+        # Both records fit in an atomic pipe write; the first completion wins.
+        IFS= read -r result <&9 || _vault_interrupt_stage_free_command 1
+        case "$result" in
+            command:*) rc="${result#command:}" ;;
+            timeout:*) _vault_interrupt_stage_free_command "${result#timeout:}" ;;
+            *) _vault_interrupt_stage_free_command 1 ;;
+        esac
+        wait "$child" || true
+        exec 9>&-
+    else
+        wait "$child" || rc=$?
     fi
-    wait "$child" || rc=$?
     _vault_cleanup_stage_free_command 0
     return "$rc"
 }
