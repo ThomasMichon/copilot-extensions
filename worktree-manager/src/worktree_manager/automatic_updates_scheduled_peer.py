@@ -58,20 +58,33 @@ def scheduled_inventory_command(home: Path, selected: list[str]) -> list[str]:
         if _READY_FRONT.match(data):
             return [str(launcher)]
         if _is_selected_application_front(home, Path(selected[0]), data):
-            return selected
+            return [str(launcher)]
         raise ValueError("no recognized ready-only front for the scheduled runtime")
     except (OSError, ValueError) as exc:
         raise PolicyError(f"scheduled Agent Machines launcher cannot qualify external handoff: {exc}") from exc
 
 
 def _is_selected_application_front(home: Path, interpreter: Path, data: bytes) -> bool:
-    from .footprint_convergence import _expected_frontdoors, _launcher_renderer
+    from .footprint_convergence import _expected_frontdoors, _launcher_renderer, _read_file
 
     app = home / ".copilot-extensions" / "apps" / "agent-machines"
     slot = interpreter.parent.parent.parent
     if slot.parent != app / "versions" or interpreter.parent.parent.name != ".venv":
         return False
+    version = _read_file(app / "current-version", 4096)
+    if version not in (slot.name.encode(), slot.name.encode() + b"\n"):
+        return False
     _, launchers = _expected_frontdoors(
         app, {"state": "observed", "value": slot.name}, _launcher_renderer(),
     )
-    return launchers.get("agent-machines") == data
+    if launchers.get("agent-machines") != data:
+        return False
+    render_slot = _launcher_renderer("slot_binstubs")
+    if render_slot is None:
+        return False
+    slot_launcher = _read_file(slot / "agent-machines.sh", _LAUNCHER_SIZE)
+    return any(slot_launcher == render_slot(
+        "agent-machines", module, removal=removal,
+    )["agent-machines.sh"].encode("utf-8") for module in (
+        "agent_machines", "agent_machines.__main__:main",
+    ) for removal in (False, True))

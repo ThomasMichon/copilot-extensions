@@ -211,7 +211,7 @@ def _frontdoor(path: Path, expected: bytes | None, app: Path, cache: Path) -> di
         return {**result, "state": "unknown", "reason": "frontdoor-unreadable"}
 
 
-def _launcher_renderer() -> Callable[..., dict[str, str]] | None:
+def _launcher_renderer(name: str = "global_binstubs") -> Callable[..., dict[str, str]] | None:
     # Load code from the running Manager's own resources, not the diagnosed slot.
     packaged = _runtime_scripts() / "runtime-input-provider/libs/installer-engine/runtime_application_binstubs.py"
     repo = Path(__file__).resolve().parents[3]
@@ -220,7 +220,7 @@ def _launcher_renderer() -> Callable[..., dict[str, str]] | None:
     if path is not None:
         try:
             promoted._ordinary(path)
-            return cast(Callable[..., dict[str, str]], runpy.run_path(str(path))["global_binstubs"])
+            return cast(Callable[..., dict[str, str]], runpy.run_path(str(path))[name])
         except (OSError, ValueError, ImportError, SyntaxError, KeyError):
             return None
     return None

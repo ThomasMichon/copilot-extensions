@@ -71,7 +71,7 @@ def test_preview_is_read_only_and_names_the_declared_controller(
 
 @pytest.mark.parametrize(
     "case", [
-        "legacy", "application", "incomplete-app", "stale-launcher", "fleet", "downlevel",
+        "legacy", "application", "incomplete-app", "stale-launcher", "stale-slot", "fleet", "downlevel",
         "hold", "legacy-hold",
     ],
 )
@@ -80,7 +80,7 @@ def test_apply_preserves_admission_and_observes_committed_policy(
 ) -> None:
     legacy = account / ".worktree-manager"
     root = legacy
-    if case in {"application", "incomplete-app", "stale-launcher", "legacy-hold"}:
+    if case in {"application", "incomplete-app", "stale-launcher", "stale-slot", "legacy-hold"}:
         suite = account / ".copilot-extensions"
         suite.mkdir()
         (suite / "install-footprint").write_text("new\n", encoding="utf-8")
@@ -88,7 +88,7 @@ def test_apply_preserves_admission_and_observes_committed_policy(
     argv = arguments(root) + ["--apply"]
     monkeypatch.setattr(worker, "worker_status", lambda root: {"running": False})
     expected_python = "fixture-machines"
-    if case in {"application", "incomplete-app", "stale-launcher"}:
+    if case in {"application", "incomplete-app", "stale-launcher", "stale-slot"}:
         app = root.with_name("agent-machines")
         slot = app / "versions" / "1.2.3"
         python = slot / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
@@ -103,16 +103,22 @@ def test_apply_preserves_admission_and_observes_committed_policy(
             (slot / ".install-complete.json").write_text("{}", encoding="utf-8")
         launcher = account / ".local" / "bin" / "agent-machines"
         launcher.parent.mkdir(parents=True)
-        renderer = runpy.run_path(str(
+        renderers = runpy.run_path(str(
             Path(__file__).resolve().parents[2] / "libs/installer-engine/runtime_application_binstubs.py"
-        ))["global_binstubs"]
-        monkeypatch.setattr(footprint_convergence, "_launcher_renderer", lambda: renderer)
+        ))
+        monkeypatch.setattr(
+            footprint_convergence, "_launcher_renderer", lambda name="global_binstubs": renderers[name],
+        )
         launcher_root = account / ".agent-machines" if case == "stale-launcher" else app
-        launcher.write_bytes(renderer(
+        launcher.write_bytes(renderers["global_binstubs"](
             "agent-machines", "AGENT_MACHINES_HOME", ".agent-machines", root=launcher_root,
         )["agent-machines"].encode("utf-8"))
         launcher.chmod(0o700)
-        expected_python = str(python)
+        slot_launcher = slot / "agent-machines.sh"
+        slot_launcher.write_bytes(renderers["slot_binstubs"](
+            "agent-machines", "other_module" if case == "stale-slot" else "agent_machines",
+        )["agent-machines.sh"].encode("utf-8"))
+        expected_python = str(launcher)
     else:
         monkeypatch.setattr(
             agent_plugin_runtime, "resolve_installed_plugin_command",
@@ -131,7 +137,7 @@ def test_apply_preserves_admission_and_observes_committed_policy(
         reply["legacy_artifacts"][1].update(present=True)
 
     def run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
-        assert case not in {"hold", "legacy-hold", "incomplete-app", "stale-launcher"}
+        assert case not in {"hold", "legacy-hold", "incomplete-app", "stale-launcher", "stale-slot"}
         assert command[0] == expected_python
         assert command[-4:] == ["fleet-update", "inventory", "--json", "--external-handoff"]
         assert not (root / policy.POLICY_NAME).exists()
@@ -147,7 +153,7 @@ def test_apply_preserves_admission_and_observes_committed_policy(
         reason = json.loads(capsys.readouterr().out)["reason"]
         assert {"fleet": "competing fleet trigger", "downlevel": "did not verify",
                 "incomplete-app": "inventory runtime is unavailable",
-                "stale-launcher": "scheduled Agent Machines launcher",
+                "stale-launcher": "scheduled Agent Machines launcher", "stale-slot": "scheduled Agent Machines launcher",
                 "hold": "explicit local disable", "legacy-hold": "legacy Manager root"}[case] in reason
         assert policy.load_policy(root).owner == "disabled"
         return
