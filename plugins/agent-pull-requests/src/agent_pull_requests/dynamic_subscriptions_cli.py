@@ -586,6 +586,6 @@ def _cmd_resolve_config(
             root = resolve_root() if resolve_root is not None else state_dir()
             resolved, _ = refine_config_from_master(args, resolved.repo, resolved, state_root=root)
         payload: dict[str, Any] = {"ok": True, **resolved.subscription_descriptor()}
-    except (ValueError, MasterUnavailableError) as exc:
+    except (ValueError, OSError, MasterUnavailableError) as exc:
         payload = {"ok": False, "error": str(exc)}
     return _emit(payload, json_mode=bool(args.json))

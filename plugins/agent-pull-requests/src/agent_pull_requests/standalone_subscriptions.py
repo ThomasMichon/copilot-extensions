@@ -623,10 +623,12 @@ def refine_config_from_master(
     try:
         client = resolve_client_for_args(args, state_root=state_root)
     except MasterUnavailableError as exc:
-        if master_fallback_code(exc) is None:
+        if master_fallback_code(exc) is None or not config.binding_concrete:
             raise
         return config, None
     except (ValueError, OSError):
+        if not config.binding_concrete:
+            raise
         return config, None
     if client is None:
         return config, None
@@ -654,6 +656,8 @@ def refine_config_from_master(
     except MasterUnavailableError as exc:
         return _handle_outage(exc, client)
     except (ValueError, OSError):
+        if not config.binding_concrete:
+            raise
         return config, client
     explicit_proto = normalize_protocol(getattr(args, "protocol", None))
     explicit_api_raw = str(getattr(args, "api_base", None) or "").strip()
@@ -674,6 +678,8 @@ def refine_config_from_master(
     except MasterUnavailableError as exc:
         return _handle_outage(exc, client, scoped)
     except (ValueError, OSError):
+        if not config.binding_concrete:
+            raise
         return config, scoped
     if target is None:
         return config, scoped
@@ -687,6 +693,8 @@ def refine_config_from_master(
     except MasterUnavailableError as exc:
         return _handle_outage(exc, client, scoped)
     except (ValueError, OSError):
+        if not config.binding_concrete:
+            raise
         return config, scoped
 
     if hasattr(binding, "repo"):
