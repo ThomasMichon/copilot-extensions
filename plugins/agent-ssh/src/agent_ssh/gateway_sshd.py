@@ -451,16 +451,27 @@ class ForegroundIngress:
         self._job_settled = False
         self._closed = False
 
-    def ready(self) -> bool:
-        """Observe this child's loopback listener and banner, not SSH authentication."""
-        from ._native_listener import listener_pid, ssh_banner
+    def attributed(self) -> bool:
+        """Observe this child's loopback listener attribution without opening a TCP connection."""
+        from ._native_listener import listener_pid
 
         if self._job_settled or self.process.poll() is not None:
             return False
         try:
-            if listener_pid(self.port) != self.process.pid or not ssh_banner(self.port):
+            return listener_pid(self.port) == self.process.pid and self.process.poll() is None
+        except OSError:
+            return False
+
+    def ready(self) -> bool:
+        """Observe this child's loopback listener and banner, not SSH authentication."""
+        from ._native_listener import ssh_banner
+
+        if not self.attributed():
+            return False
+        try:
+            if not ssh_banner(self.port):
                 return False
-            return self.process.poll() is None and listener_pid(self.port) == self.process.pid
+            return self.attributed()
         except OSError:
             return False
 

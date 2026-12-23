@@ -534,6 +534,25 @@ def test_foreground_readiness_never_adopts_another_listener(
     assert not owner.ready()
 
 
+@pytest.mark.parametrize("condition", ["owned", "foreign", "dead", "unavailable"])
+def test_foreground_attributed_verifies_socket_without_banner_probe(
+    monkeypatch: pytest.MonkeyPatch, condition: str,
+) -> None:
+    process, job = Mock(pid=71), Mock()
+    process.poll.return_value = 1 if condition == "dead" else None
+    observe = Mock(return_value=72 if condition == "foreign" else 71)
+    if condition == "unavailable":
+        observe.side_effect = OSError("no attribution")
+    banner = Mock(side_effect=AssertionError("steady-state attribution must not open TCP banner probes"))
+    monkeypatch.setattr(listener, "listener_pid", observe)
+    monkeypatch.setattr(listener, "ssh_banner", banner)
+    owner = ingress.ForegroundIngress(process, job, 24107)
+    assert owner.attributed() is (condition == "owned")
+    banner.assert_not_called()
+    owner.close()
+    assert not owner.attributed()
+
+
 def test_foreground_cleanup_failure_retains_the_original_custody() -> None:
     process, job = Mock(pid=71), Mock()
     job.terminate_and_wait.side_effect = (OSError("unconfirmed"), None)

@@ -295,9 +295,10 @@ class NativeReceiver:
                 pass
             raise
         self.started.set()
+        steady_check = getattr(self.listener, "attributed", self.listener.ready)
         next_refresh = asyncio.get_running_loop().time() + self.refresh_interval
         while True:
-            if not await _local(self.listener.ready):
+            if not await _local(steady_check):
                 raise RuntimeError("Native receiver lost its attributed listener")
             if asyncio.get_running_loop().time() >= next_refresh:
                 try:
