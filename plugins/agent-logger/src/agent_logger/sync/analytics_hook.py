@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import sys
+import tarfile
+import zipfile
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +35,12 @@ def _repo_tokens(value: str) -> set[str]:
     return tokens
 
 
-def _hub_ref_admitted(ref: sessions.SessionRef, cfg: Any) -> bool:
+def _hub_ref_admitted(
+    ref: sessions.SessionRef,
+    cfg: Any,
+    *,
+    errors: list[str] | None = None,
+) -> bool:
     """Re-verify a hub session/archive against the current sync policy."""
     allowlist = [p.lower() for p in (cfg.sync_repo_allowlist or [])]
     denylist = [p.lower() for p in (cfg.sync_repo_denylist or [])]
@@ -41,7 +49,22 @@ def _hub_ref_admitted(ref: sessions.SessionRef, cfg: Any) -> bool:
     if not allowlist and not denylist and not require_opt_in:
         return True
 
-    ws, origin = read_workspace_and_origin_compat(ref)
+    try:
+        ws, origin = read_workspace_and_origin_compat(ref)
+    except (
+        OSError,
+        ValueError,
+        tarfile.TarError,
+        zipfile.BadZipFile,
+        zlib.error,
+        EOFError,
+        NotImplementedError,
+    ) as exc:
+        msg = f"session-sync: analytics policy rejected unreadable session {ref.id}: {exc}"
+        if errors is not None:
+            errors.append(msg)
+        print(msg, file=sys.stderr)
+        return False
     candidates = [
         str(v).strip()
         for v in (

@@ -75,7 +75,7 @@ def segment_number(name: str) -> int | None:
 def _json_object(line: str) -> dict[str, object] | None:
     try:
         value = json.loads(line)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return value if isinstance(value, dict) else None
 

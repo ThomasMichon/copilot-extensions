@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 import zipfile
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator
@@ -175,7 +176,7 @@ def open_tar_member_bounded(
                         f"session archive member {name!r} exceeds byte budget "
                         f"({info.size} > {mlimit})"
                     )
-                    if capture_errors is None:
+                    if capture_errors is None or name != "usage-evidence.json":
                         raise ValueError(msg)
                     capture_errors[name] = msg
                     with source:
@@ -302,6 +303,87 @@ def audit_archive_single_pass(
     return digests, wrap_prefix, chain
 
 
+def store_is_case_insensitive(store: Path) -> bool:
+    """Detect whether *store* treats filenames case-insensitively without writing."""
+    if os.name == "nt":
+        return True
+    for candidate in (store, store.parent):
+        alt_name = candidate.name.swapcase()
+        if alt_name == candidate.name:
+            continue
+        try:
+            st1 = candidate.lstat()
+            st2 = (candidate.parent / alt_name).lstat()
+            return (st1.st_dev, st1.st_ino) == (st2.st_dev, st2.st_ino)
+        except OSError:
+            return False
+    return False
+
+
+def read_tar_metadata_single_pass(
+    archive: Path,
+    session_id: str,
+    wanted: frozenset[str],
+) -> dict[str, bytes]:
+    """Resolve wrapper layout and read bounded *wanted* metadata in ONE TAR scan."""
+    wrap_candidate = f"{session_id}/"
+    all_names: list[str] = []
+    root_data: dict[str, bytes] = {}
+    wrap_data: dict[str, bytes] = {}
+    root_errs: dict[str, str] = {}
+    wrap_errs: dict[str, str] = {}
+    names: set[str] = set()
+    total = 0
+
+    with _open_bounded_tar(archive) as tar:
+        for info in tar:
+            name = _validate_tar_entry(info, names, total)
+            if name is None:
+                continue
+            all_names.append(name)
+            target_map: dict[str, bytes] | None = None
+            err_map: dict[str, str] | None = None
+            logical = ""
+            if "/" not in name and name in wanted:
+                target_map, err_map, logical = root_data, root_errs, name
+            elif name.startswith(wrap_candidate):
+                cand = name[len(wrap_candidate) :]
+                if "/" not in cand and cand in wanted:
+                    target_map, err_map, logical = wrap_data, wrap_errs, cand
+            source = tar.extractfile(info)
+            if source is None:
+                raise ValueError(f"missing session archive member: {info.name!r}")
+            if target_map is not None and err_map is not None:
+                mlimit = META_MEMBER_LIMITS.get(logical, MAX_META_SIDECAR_BYTES)
+                if info.size > mlimit:
+                    err_map[logical] = (
+                        f"session archive member {name!r} exceeds byte budget "
+                        f"({info.size} > {mlimit})"
+                    )
+                    with source:
+                        copied = _copy_and_digest(source, None, info.size, digest=False)
+                else:
+                    buf = io.BytesIO()
+                    with source:
+                        copied = _copy_and_digest(source, buf, info.size, digest=False)
+                    target_map[logical] = buf.getvalue()
+                    buf.close()
+            else:
+                with source:
+                    copied = _copy_and_digest(source, None, info.size, digest=False)
+            if copied.size != info.size:
+                raise ValueError(f"truncated session archive member: {info.name!r}")
+            total += copied.size
+        _check_tar_trailer(tar)
+
+    resolved_wrap = detect_archive_wrapper_prefix(all_names, session_id)
+    chosen_errs = wrap_errs if resolved_wrap else root_errs
+    if chosen_errs:
+        first_key = sorted(chosen_errs)[0]
+        raise ValueError(chosen_errs[first_key])
+    return wrap_data if resolved_wrap else root_data
+
+
 def select_archive_refs_wrapper_aware(
     archived_root: Path,
     seen_live_ids: set[str],
@@ -314,18 +396,23 @@ def select_archive_refs_wrapper_aware(
     pair_cache_dirty: list[bool] | None = None,
 ) -> list[sessions.SessionRef]:
     """Select archived session refs with wrapper-aware multi-format agreement checks."""
+    ci = store_is_case_insensitive(archived_root)
+    seen_keys = {s.casefold() if ci else s for s in seen_live_ids}
     refs: list[sessions.SessionRef] = []
-    by_id: dict[str, list[sessions.SessionRef]] = defaultdict(list)
+    by_key: dict[str, list[sessions.SessionRef]] = defaultdict(list)
     for entry in sorted(archived_root.iterdir(), key=lambda p: p.name):
         stem = sessions.archive_stem(entry)
-        if stem is None or stem in seen_live_ids:
+        if stem is None:
+            continue
+        skey = stem.casefold() if ci else stem
+        if skey in seen_keys:
             continue
         if validate_ref_fn is None and not entry.is_file():
             continue
-        by_id[stem].append(
+        by_key[skey].append(
             sessions.SessionRef(id=stem, kind="archive", path=entry, store=archived_root)
         )
-    for sid, cand_refs in sorted(by_id.items()):
+    for skey, cand_refs in sorted(by_key.items()):
         if validate_source is not None:
             validate_source()
         if validate_ref_fn is not None:
@@ -334,7 +421,7 @@ def select_archive_refs_wrapper_aware(
         if len(cand_refs) == 1:
             refs.append(cand_refs[0])
             continue
-        pair_key = f"pair::{source_key}::{sid}"
+        pair_key = f"pair::{source_key}::{skey}"
         pair_sig = pair_stamp(cand_refs)
         if pair_cache is not None and pair_sig is not None:
             cached_choice = pair_cache.get(pair_key)
@@ -348,7 +435,7 @@ def select_archive_refs_wrapper_aware(
         canonical_choice: sessions.SessionRef | None = None
         for ref in cand_refs:
             raw_digests = sessions.codec_for_archive(ref.path).member_digests(ref.path)
-            wrap = detect_archive_wrapper_prefix(raw_digests.keys(), sid)
+            wrap = detect_archive_wrapper_prefix(raw_digests.keys(), ref.id)
             logical = (
                 {k[len(wrap) :]: v for k, v in raw_digests.items() if k.startswith(wrap)}
                 if wrap

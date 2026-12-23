@@ -13,16 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agent_logger import analytics_archive_io as _aio
 from agent_logger import sessions
-from agent_logger.analytics_archive_io import (
-    MAX_META_SIDECAR_BYTES as _MAX_META_SIDECAR_BYTES,
-)
-from agent_logger.analytics_archive_io import (
-    MAX_USAGE_EVIDENCE_BYTES as _MAX_USAGE_EVIDENCE_BYTES,
-)
-from agent_logger.analytics_archive_io import (
-    META_MEMBER_LIMITS as _META_MEMBER_LIMITS,
-)
 from agent_logger.analytics_archive_io import (
     audit_archive_single_pass as audit_archive_single_pass,
 )
@@ -30,19 +22,10 @@ from agent_logger.analytics_archive_io import (
     detect_archive_wrapper_prefix as detect_archive_wrapper_prefix,
 )
 from agent_logger.analytics_archive_io import (
-    is_journal_segment_name as _is_journal_segment_name,
-)
-from agent_logger.analytics_archive_io import (
     open_tar_member_bounded as open_tar_member_bounded,
 )
 from agent_logger.analytics_archive_io import (
     peek_tar_first_member_name as peek_tar_first_member_name,
-)
-from agent_logger.analytics_archive_io import (
-    zip_read_member_bounded as _zip_read_member_bounded,
-)
-from agent_logger.analytics_archive_io import (
-    zip_segment_opener as _zip_segment_opener,
 )
 from agent_logger.journal_chain import (
     HEAD_SEGMENT,
@@ -61,6 +44,14 @@ from agent_logger.session_codecs import (
     _open_zip,
     _zip_members,
 )
+
+_MAX_META_SIDECAR_BYTES = _aio.MAX_META_SIDECAR_BYTES
+_MAX_USAGE_EVIDENCE_BYTES = _aio.MAX_USAGE_EVIDENCE_BYTES
+_META_MEMBER_LIMITS = _aio.META_MEMBER_LIMITS
+_is_journal_segment_name = _aio.is_journal_segment_name
+_read_tar_metadata_single_pass = _aio.read_tar_metadata_single_pass
+_zip_read_member_bounded = _aio.zip_read_member_bounded
+_zip_segment_opener = _aio.zip_segment_opener
 
 _SCHEMA_ERA_BY_SOURCE: dict[str, str] = {
     "transcript-usage-record": "usage-record",
@@ -419,6 +410,20 @@ def read_workspace_and_origin_compat(
                 if org_raw is not None:
                     origin = _parse_origin_bytes(org_raw)
         return workspace, origin
+    if isinstance(codec, TarGzCodec):
+        wanted = frozenset(
+            m
+            for m, present in (("workspace.yaml", has_ws), ("origin.json", has_org))
+            if not present
+        )
+        tar_meta = _read_tar_metadata_single_pass(ref.path, ref.id, wanted)
+        if not has_ws and "workspace.yaml" in tar_meta:
+            workspace = sessions.parse_workspace_text(
+                tar_meta["workspace.yaml"].decode("utf-8", errors="replace")
+            )
+        if not has_org and "origin.json" in tar_meta:
+            origin = _parse_origin_bytes(tar_meta["origin.json"])
+        return workspace, origin
     if not has_ws:
         ws_raw = read_member_compat(ref, "workspace.yaml", max_bytes=_MAX_META_SIDECAR_BYTES)
         if ws_raw is not None:
@@ -589,13 +594,26 @@ def open_analytics_session(
             )
             return
 
-    # Fast path when both sidecars exist AND TAR archive is not wrapped/rotated:
-    # stream canonical head and capture unshadowed usage-evidence.json in one pass.
-    if has_ws and has_org and not _tar_needs_staging_fast(ref.path, ref.id):
+    # Streaming path for canonical unrotated TARs (even when optional sidecars
+    # like origin.json or workspace.yaml are absent) and custom read-only codecs
+    # that do not implement bounded staging: zero temp-disk writes!
+    if (
+        isinstance(codec, TarGzCodec) and not _tar_needs_staging_fast(ref.path, ref.id)
+    ) or not _codec_supports_bounded_staging(codec):
+        if not isinstance(codec, TarGzCodec) and (not has_ws or not has_org):
+            workspace, origin = read_workspace_and_origin_compat(ref)
         wrap_sink: list[str] = []
         ue_sidecar = ref._sidecar("usage-evidence.json")
         has_ue_sidecar = ue_sidecar is not None and ue_sidecar.is_file()
-        ue_captured: dict[str, bytes | None] = {}
+        meta_captured: dict[str, bytes | None] = {}
+        if isinstance(codec, TarGzCodec):
+            if not has_ws:
+                meta_captured["workspace.yaml"] = None
+            if not has_org:
+                meta_captured["origin.json"] = None
+            if not has_ue_sidecar:
+                meta_captured["usage-evidence.json"] = None
+        meta_done: list[bool] = []
         ue_errors: dict[str, str] = {}
 
         def _fast_archive_lines() -> Iterator[str]:
@@ -605,12 +623,19 @@ def open_analytics_session(
                     since_cutoff_epoch=since_cutoff_epoch,
                     chain_status_sink=chain_sink,
                     wrapper_prefix_sink=wrap_sink,
-                    usage_evidence_sink=None if has_ue_sidecar else ue_captured,
+                    meta_sink=meta_captured if meta_captured else None,
+                    meta_done_sink=meta_done,
                     usage_evidence_error_sink=None if has_ue_sidecar else ue_errors,
                 )
             finally:
                 if wrap_sink:
                     prepared.wrapper_prefix = wrap_sink[-1]
+                if not has_ws and (ws_b := meta_captured.get("workspace.yaml")) is not None:
+                    prepared.workspace = sessions.parse_workspace_text(
+                        ws_b.decode("utf-8", errors="replace")
+                    )
+                if not has_org and (org_b := meta_captured.get("origin.json")) is not None:
+                    prepared.origin = _parse_origin_bytes(org_b)
 
         def _fast_usage_evidence() -> list[dict[str, Any]]:
             if has_ue_sidecar and ue_sidecar is not None:
@@ -621,8 +646,8 @@ def open_analytics_session(
                 )
             if "usage-evidence.json" in ue_errors:
                 raise ValueError(ue_errors["usage-evidence.json"])
-            if "usage-evidence.json" in ue_captured:
-                return _parse_usage_evidence_bytes(ue_captured["usage-evidence.json"])
+            if meta_done and "usage-evidence.json" in meta_captured:
+                return _parse_usage_evidence_bytes(meta_captured["usage-evidence.json"])
             return read_usage_evidence_fallback(ref, wrapper_prefix=prepared.wrapper_prefix)
 
         prepared = PreparedAnalyticsSession(
@@ -728,7 +753,8 @@ def iter_events_lines(
     chain_status_sink: list[Any] | None = None,
     wrapper_prefix_sink: list[str] | None = None,
     known_wrapper_prefix: str | None = None,
-    usage_evidence_sink: dict[str, bytes | None] | None = None,
+    meta_sink: dict[str, bytes | None] | None = None,
+    meta_done_sink: list[bool] | None = None,
     usage_evidence_error_sink: dict[str, str] | None = None,
 ) -> Iterator[str]:
     """Stream original history lines for live or archived (canonical/wrapped) sessions."""
@@ -792,8 +818,8 @@ def iter_events_lines(
         abandon_probe: list[bool] = []
         saw_rotated: list[bool] = []
         capture_meta: dict[str, bytes | None] | None = (
-            {"usage-evidence.json": None}
-            if (usage_evidence_sink is not None and isinstance(codec, TarGzCodec))
+            {k: None for k in meta_sink}
+            if (meta_sink is not None and isinstance(codec, TarGzCodec))
             else None
         )
         capture_errs: dict[str, str] | None = (
@@ -856,8 +882,10 @@ def iter_events_lines(
                         abandon_probe.append(True)
                         rotated_prefix = ""
         if completed_canonical:
-            if capture_meta is not None and usage_evidence_sink is not None:
-                usage_evidence_sink["usage-evidence.json"] = capture_meta["usage-evidence.json"]
+            if capture_meta is not None and meta_sink is not None:
+                meta_sink.update(capture_meta)
+                if meta_done_sink is not None:
+                    meta_done_sink.append(True)
             if (
                 capture_errs
                 and usage_evidence_error_sink is not None
@@ -869,29 +897,38 @@ def iter_events_lines(
             return
 
     # Either canonical head is rotated OR canonical head is absent (possibly wrapped):
-    # run ONE strict bounded pass via stage_members_bounded (capturing usage-evidence if needed).
+    # run ONE strict bounded pass via stage_members_bounded (capturing unshadowed metadata).
     tmp_dir = Path(tempfile.mkdtemp(prefix=f"agentlog-rot-{ref.id}-"))
     try:
-        stage_ue = usage_evidence_sink is not None
+        wanted_meta = frozenset(meta_sink) if meta_sink is not None else frozenset()
         resolved_wrap, journal_dir, staged, oversized_meta = _stage_archive_selected(
             ref.path,
             tmp_dir,
             ref.id,
-            include_meta=stage_ue,
-            wanted_meta=frozenset({"usage-evidence.json"}) if stage_ue else frozenset(),
+            include_meta=bool(wanted_meta),
+            wanted_meta=wanted_meta,
             wrapper_prefix=rotated_prefix if found_canonical else known_wrapper_prefix,
         )
+        for req_name in ("workspace.yaml", "origin.json"):
+            if req_name in wanted_meta and req_name in oversized_meta:
+                raise ValueError(oversized_meta[req_name])
         if usage_evidence_error_sink is not None and "usage-evidence.json" in oversized_meta:
             usage_evidence_error_sink["usage-evidence.json"] = oversized_meta[
                 "usage-evidence.json"
             ]
-        elif usage_evidence_sink is not None:
-            ue_staged = staged.get("usage-evidence.json")
-            usage_evidence_sink["usage-evidence.json"] = (
-                _read_file_bounded(ue_staged, _MAX_USAGE_EVIDENCE_BYTES, "usage-evidence.json")
-                if ue_staged is not None and ue_staged.is_file()
-                else None
-            )
+        if meta_sink is not None:
+            for mname in wanted_meta:
+                if mname == "usage-evidence.json" and mname in oversized_meta:
+                    continue
+                mpath = staged.get(mname)
+                mlim = _META_MEMBER_LIMITS.get(mname, _MAX_USAGE_EVIDENCE_BYTES)
+                meta_sink[mname] = (
+                    _read_file_bounded(mpath, mlim, mname)
+                    if mpath is not None and mpath.is_file()
+                    else None
+                )
+            if meta_done_sink is not None:
+                meta_done_sink.append(True)
         if wrapper_prefix_sink is not None and not found_canonical:
             wrapper_prefix_sink.append(resolved_wrap)
         if not journal_dir.is_dir():

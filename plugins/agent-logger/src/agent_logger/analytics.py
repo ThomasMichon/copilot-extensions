@@ -134,17 +134,12 @@ def _analyze_prepared_session(
     source_layout: str | None, venue_kind: str | None,
 ) -> dict[str, Any]:
     workspace, origin, session_id = prepared.workspace, prepared.origin, ref.id
-    effective_machine = machine or origin.get("machine") or origin.get("host") or "unknown"
     cwd = workspace.get("cwd") or ""
     git_root = workspace.get("git_root") or ""
     branch = workspace.get("branch") or ""
     repository = workspace.get("repository") or ""
     raw_summary = workspace.get("summary") or ""
-    copilot_version = ""
-    selected_model = ""
-    reasoning_effort = ""
-    context_tier = ""
-
+    copilot_version = selected_model = reasoning_effort = context_tier = ""
     first_ts: datetime | None = parse_iso_timestamp(workspace.get("created_at"))
     last_ts: datetime | None = parse_iso_timestamp(workspace.get("updated_at"))
 
@@ -878,6 +873,19 @@ def _analyze_prepared_session(
         "guidance_files_read": files_list,
         "total_guidance_ingested_tokens_est": total_guidance_est,
     }
+
+    # Reconcile metadata captured late during single-pass canonical TAR streaming.
+    workspace, origin = prepared.workspace, prepared.origin
+    effective_machine = machine or origin.get("machine") or origin.get("host") or "unknown"
+    cwd = cwd or workspace.get("cwd") or ""
+    git_root = git_root or workspace.get("git_root") or ""
+    branch = branch or workspace.get("branch") or ""
+    repository = repository or workspace.get("repository") or ""
+    raw_summary = workspace.get("summary") or raw_summary
+    ws_c = parse_iso_timestamp(workspace.get("created_at"))
+    ws_u = parse_iso_timestamp(workspace.get("updated_at"))
+    first_ts = ws_c if (ws_c and (first_ts is None or ws_c < first_ts)) else first_ts
+    last_ts = ws_u if (ws_u and (last_ts is None or ws_u > last_ts)) else last_ts
 
     uncompleted_subagents = max(0, subagents_started - subagents_completed)
     unclosed_turns = max(0, turn_start_count - turn_end_count)

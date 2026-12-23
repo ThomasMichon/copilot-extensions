@@ -1454,3 +1454,200 @@ def test_wrapped_policy_state_root_deferred_ue_readonly_codec_and_audit_edge_cas
     assert set(uv_arcs) == {"sess-uv.tar.gz", "sess-uv.zip"}
     # sess-wt.zip has 3 files (events.jsonl, workspace.yaml, worktree-state marker) -> 3 opens!
     assert member_opens == 3
+
+
+def test_round13_casefold_policy_isolation_streaming_tar_and_audit_resilience(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from agent_logger import corpus_audit_fs
+    from agent_logger.sync.analytics_hook import _hub_ref_admitted
+
+    # 1. Case-insensitive store groups Session.tar.gz + session.zip & matches sidecars
+    ci_corpus = tmp_path / "ci_corpus"
+    ci_arc = ci_corpus / "host-ci" / "archived"
+    ci_stage = tmp_path / "_ci_stage"
+    s_ci = _make_live_session(ci_stage, "Session-CI", _sample_events("Session-CI"), age_hours=72)
+    sessions.archive_session(s_ci, ci_arc, codec="targz")
+    # Write a divergent second format differing only in filename case
+    s_ci_div = _make_live_session(
+        tmp_path / "_ci_stage2",
+        "session-ci",
+        _sample_events("session-ci", legacy_assistant_usage=True),
+        age_hours=72,
+    )
+    sessions.get_codec("zip").archive_dir(s_ci_div, ci_arc / "session-ci.zip")
+    monkeypatch.setattr(analytics_archive_io, "store_is_case_insensitive", lambda _p: True)
+    monkeypatch.setattr("agent_logger.corpus_audit.store_is_case_insensitive", lambda _p: True)
+    ci_daily = compile_daily_analytics(
+        out_dir=tmp_path / "ci_out", corpus_root=ci_corpus, machine="host-ci"
+    )
+    assert any("divergent session archive representations" in e for e in ci_daily["errors"])
+    ci_audit = audit_corpus(ci_corpus, source_filter="host-ci")
+    assert ci_audit["finding_counts"].get("same_store_format_overlap_divergent") == 1
+    assert ci_audit["finding_counts"].get("orphan_archive_sidecar", 0) == 0
+
+    # 2. Policy error on one unreadable session rejects only that session (others still compile!)
+    pol_corpus = tmp_path / "pol_corpus"
+    pol_arc = pol_corpus / "host-pol" / "archived"
+    s_ok = _make_live_session(
+        tmp_path / "_p_ok", "sess-pol-ok", _sample_events("sess-pol-ok"), age_hours=72
+    )
+    (s_ok / "workspace.yaml").write_text("id: sess-pol-ok\nrepository: acme/good\n")
+    sessions.archive_session(s_ok, pol_arc, codec="targz")
+    s_bad = _make_live_session(
+        tmp_path / "_p_bad", "sess-pol-bad", _sample_events("sess-pol-bad"), age_hours=72
+    )
+    sessions.archive_session(s_bad, pol_arc, codec="targz")
+    (pol_arc / "sess-pol-bad.workspace.yaml").write_bytes(b"x" * (1024 * 1024 + 32))
+    pol_cfg = SimpleNamespace(
+        sync_repo_allowlist=["good"],
+        sync_repo_denylist=[],
+        sync_repo_allowlist_fail_closed=True,
+        sync_require_repo_opt_in=False,
+    )
+    pol_errors: list[str] = []
+    pol_out = compile_daily_analytics(
+        out_dir=tmp_path / "pol_out",
+        corpus_root=pol_corpus,
+        machine="host-pol",
+        session_filter=lambda ref: _hub_ref_admitted(ref, pol_cfg, errors=pol_errors),
+    )
+    assert pol_out["errors"] == []
+    assert pol_out["sessions_included"] == 1
+    assert len(pol_errors) == 1 and "sess-pol-bad" in pol_errors[0]
+
+    # 3. Wrapped TAR with neither sidecar uses 1 TAR pass in read_workspace_and_origin_compat
+    wtar_dir = tmp_path / "wtar_pol"
+    ev_w = "\n".join(json.dumps(e) for e in _sample_events("sess-wtar")).encode() + b"\n"
+    _make_wrapped_targz(
+        wtar_dir / "sess-wtar.tar.gz",
+        "sess-wtar",
+        {
+            "events.jsonl": ev_w,
+            "workspace.yaml": b"id: sess-wtar\nrepository: acme/wrap-one\n",
+            "origin.json": b'{"machine": "wrap-m"}',
+        },
+    )
+    wtar_opens = 0
+    orig_obt = session_codecs._open_bounded_tar
+
+    @contextmanager
+    def _cnt_obt(*args: Any, **kwargs: Any) -> Iterator[Any]:
+        nonlocal wtar_opens
+        wtar_opens += 1
+        with orig_obt(*args, **kwargs) as tf:
+            yield tf
+
+    monkeypatch.setattr(analytics_archive_io, "_open_bounded_tar", _cnt_obt)
+    w_ref = sessions.SessionRef(
+        id="sess-wtar", kind="archive", path=wtar_dir / "sess-wtar.tar.gz", store=wtar_dir
+    )
+    ws_w, org_w = analytics_io.read_workspace_and_origin_compat(w_ref)
+    assert wtar_opens == 1
+    assert ws_w["repository"] == "acme/wrap-one"
+    assert org_w["machine"] == "wrap-m"
+
+    # 4. Canonical unrotated TAR missing optional origin.json streams with 0 temp staging!
+    stream_arc = tmp_path / "stream_arc"
+    s_no_org = _make_live_session(
+        tmp_path / "_no_org", "sess-no-org", _sample_events("sess-no-org"), age_hours=72
+    )
+    (s_no_org / "origin.json").write_text('{"machine": "embedded-origin"}', encoding="utf-8")
+    sessions.archive_session(s_no_org, stream_arc, codec="targz")
+    (stream_arc / "sess-no-org.origin.json").unlink()
+    mkdtemp_n = 0
+    orig_mk = tempfile.mkdtemp
+
+    def _cnt_mk(*args: Any, **kwargs: Any) -> Any:
+        nonlocal mkdtemp_n
+        mkdtemp_n += 1
+        return orig_mk(*args, **kwargs)
+
+    monkeypatch.setattr(tempfile, "mkdtemp", _cnt_mk)
+    doc_no_org = analyze_session(stream_arc / "sess-no-org.tar.gz")
+    assert mkdtemp_n == 0
+    assert doc_no_org["machine"] == "embedded-origin"
+    assert doc_no_org["usage"]["totals"]["total_tokens"] == 4500
+
+    # 5. _snapshot_tree counts empty directories incrementally against budget
+    empty_tree = tmp_path / "empty_tree"
+    empty_tree.mkdir()
+    for i in range(6):
+        (empty_tree / f"d{i}").mkdir()
+    monkeypatch.setattr(corpus_audit_fs, "_MAX_TREE_FILES", 4)
+    _, hit_limit, _ = corpus_audit_fs.snapshot_tree(empty_tree)
+    assert hit_limit is True
+
+    # 6. Stale size-mismatched sidecar fails agreement without hashing to EOF
+    hashed_paths: list[Path] = []
+    orig_hash = corpus_audit_fs.hash_regular_file
+
+    def _spy_hash(path: Path, **kwargs: Any) -> Any:
+        hashed_paths.append(path)
+        return orig_hash(path, **kwargs)
+
+    monkeypatch.setattr(corpus_audit_fs, "hash_regular_file", _spy_hash)
+    sc_root = tmp_path / "sc_root"
+    sc_root.mkdir()
+    (sc_root / "sess-sc.workspace.yaml").write_bytes(b"z" * 500)
+    ok_sc, mm_sc, _ = corpus_audit_fs.sidecars_agree_with_archive(
+        sc_root, "sess-sc", {"workspace.yaml": session_codecs.ArchiveMemberDigest(10, "0" * 64)}
+    )
+    assert ok_sc is False and mm_sc == ["workspace.yaml"]
+    assert hashed_paths == []
+
+    # 7. Live dir missing events.jsonl but retaining events.1.jsonl -> broken_journal_chain,
+    #    pending_replacement_recovery gates wrapped repack & missing sidecar, NotImplementedError
+    #    and deeply nested JSON RecursionError are handled without aborting audit!
+    res_corpus = tmp_path / "res_corpus"
+    res_host = res_corpus / "host-res"
+    res_ss = res_host / "session-state"
+    res_arc = res_host / "archived"
+    # Rotated-only live dir (lost head events.jsonl)
+    lost_head = res_ss / "sess-lost-head"
+    lost_head.mkdir(parents=True)
+    (lost_head / "events.1.jsonl").write_text('{"type":"session.start"}\n', encoding="utf-8")
+    # Deeply nested JSON prefix -> RecursionError caught as malformed record
+    deep_dir = res_ss / "sess-deep"
+    deep_dir.mkdir(parents=True)
+    (deep_dir / "events.jsonl").write_text(("[" * 2500) + ("]" * 2500) + "\n", encoding="utf-8")
+    # Wrapped archive + missing-sidecar canonical archive with pending replacement
+    _make_wrapped_zip(
+        res_arc / "sess-pend-w.zip",
+        "sess-pend-w",
+        {"events.jsonl": ev_w, "workspace.yaml": b"id: sess-pend-w\n"},
+    )
+    s_pm = _make_live_session(tmp_path / "_pm", "sess-pend-sc", _sample_events("sess-pend-sc"))
+    sessions.archive_session(s_pm, res_arc, codec="targz")
+    _set_tree_age(res_arc / "sess-pend-sc.tar.gz", age_hours=72)
+    (res_arc / "sess-pend-sc.workspace.yaml").unlink()
+    ((res_host / ".session-sync-replacement") / "tx-act.active").mkdir(parents=True)
+    # Unsupported ZIP raising NotImplementedError
+    (res_arc / "sess-unsup.zip").write_bytes(b"PK\x05\x06" + b"\x00" * 18)
+    orig_audit_sp = analytics_archive_io.audit_archive_single_pass
+
+    def _raise_ni(archive: Path, session_id: str) -> Any:
+        if archive.name == "sess-unsup.zip":
+            raise NotImplementedError("compression type 99")
+        return orig_audit_sp(archive, session_id)
+
+    monkeypatch.setattr("agent_logger.corpus_audit.audit_archive_single_pass", _raise_ni)
+    res_audit = audit_corpus(res_corpus, source_filter="host-res", writers_quiesced=True)
+    by_rk = {(f["kind"], f["session_id"]): f for f in res_audit["findings"]}
+    assert ("broken_journal_chain", "sess-lost-head") in by_rk
+    assert by_rk[("broken_journal_chain", "sess-lost-head")]["details"]["missing_head"] == (
+        "events.jsonl"
+    )
+    assert ("archive_read_error", "sess-unsup") in by_rk
+    assert by_rk[("wrapped_archive", "sess-pend-w")]["settled"] is False
+    assert (
+        by_rk[("wrapped_archive", "sess-pend-w")]["settle_reason"]
+        == "pending_replacement_recovery"
+    )
+    assert by_rk[("missing_archive_sidecar", "sess-pend-sc")]["settled"] is False
+    assert (
+        by_rk[("missing_archive_sidecar", "sess-pend-sc")]["settle_reason"]
+        == "pending_replacement_recovery"
+    )
