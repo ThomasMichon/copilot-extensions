@@ -464,8 +464,44 @@ def test_stage_free_marketplace_command_bounds_blocked_output(
     assert not (stamp_home / ".agent-vault").exists()
 
 
+def test_stage_free_marketplace_command_uses_path_when_watchdog_tools_are_not_in_bin(
+    stamp_home: Path, packaged_installer: Path,
+) -> None:
+    tools = stamp_home / "test-bin"
+    tools.mkdir(mode=0o700)
+    log = stamp_home / "watchdog-tool-calls"
+    source = packaged_installer.read_text(encoding="utf-8")
+    for tool in ("ps", "sleep"):
+        real = shutil.which(tool)
+        assert real is not None
+        preferred = f"_vault_stage_free_tool /bin/{tool}"
+        assert preferred in source
+        source = source.replace(
+            preferred, f"_vault_stage_free_tool {shlex.quote(str(stamp_home / 'missing-bin' / tool))}",
+        )
+        stub = tools / tool
+        stub.write_text(
+            f"#!/bin/sh\nprintf '%s\\n' {tool} >> {shlex.quote(str(log))}\n"
+            f"exec {shlex.quote(real)} \"$@\"\n", encoding="utf-8",
+        )
+        stub.chmod(0o700)
+    packaged_installer.write_text(source, encoding="utf-8")
+    systemctl = tools / "systemctl"
+    systemctl.write_text("#!/bin/sh\nexec /bin/sleep 30\n", encoding="utf-8")
+    systemctl.chmod(0o700)
+
+    result = _invoke(
+        stamp_home, packaged=packaged_installer, action="stop",
+        deadline_variable="AGENT_VAULT_INSTALL_DEADLINE_SEC",
+    )
+    assert result.returncode == 124, result.stdout + result.stderr
+    assert set(log.read_text(encoding="utf-8").splitlines()) == {"ps", "sleep"}
+    assert not (stamp_home / ".agent-vault").exists()
+
+
 @pytest.mark.parametrize("scenario", [
-    "normal-completion", "timeout", "setup-timeout", "ignored-usr1-timeout", "ignored-term-timeout",
+    "normal-completion", "join-reporter", "join-lifeline", "timeout", "setup-timeout",
+    "prelaunch-timeout", "ignored-usr1-timeout", "ignored-term-timeout",
     "near-deadline-timeout", "late-result-timeout", "forced-timeout",
     "descendant-timeout", "inherited-tmout-timeout", "hangup", "hangup-no-timer", "interrupt", "terminate",
     "launch-guardian", "launch-timer",
@@ -502,7 +538,8 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     without_timer = scenario.endswith("-no-timer")
     near_deadline = scenario == "near-deadline-timeout"
     late_result = scenario == "late-result-timeout"
-    normal_completion = scenario == "normal-completion"
+    prelaunch_timeout = scenario == "prelaunch-timeout"
+    normal_completion = scenario in ("normal-completion", "join-reporter", "join-lifeline")
     force_stop = scenario == "forced-timeout"
     stubborn_descendant = scenario == "descendant-timeout"
     dispatcher_loss = scenario.startswith("dispatcher-loss")
@@ -531,41 +568,64 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     debug = stamp_home / "installer-debug.sh"
     debug.write_text(
         "set -T\n"
+        "fixture_pause() {\n"
+        "    local pid\n"
+        "    pid=\"$(exec /bin/sh -c 'printf \"%s\" \"$PPID\"')\"\n"
+        "    printf '%s\\n' \"$pid\" > \"$HOME/$1.pid\"\n"
+        "    IFS= TMOUT=0 builtin read -r _ <&\"$FIXTURE_PAUSE_FD\" || true\n"
+        "}\n"
         "fixture_event() {\n"
         "    local slot= pid=\n"
         "    case \"$1\" in\n"
         "        'guardian=$!') slot=guardian; pid=$! ;;\n"
         "        'owner=$!') slot=group-owner; pid=$! ;;\n"
+        "        'exec 26< <(_vault_report_stage_free_command \"$@\")') slot=reporter-launch ;;\n"
         "        '_vault_report_stage_free_command \"$@\"') slot=reporter ;;\n"
-        "        'IFS= read -r -t 1 outcome '*) slot=timer-start ;;\n"
-        "        'printf '\\''command:%s\\n'\\'''*) slot=command-report ;;\n"
+        "        'IFS= read -r -t 1 record '*|'IFS= read -r -t 1 outcome '*) slot=timer-start ;;\n"
+        "        '_vault_stage_free_child_alive \"$lifeline_pid\" \"$dispatcher_pid\"'|"
+        "'_vault_stage_free_dispatcher_alive') slot=lifeline-probe ;;\n"
+        "        'IFS= TMOUT=0 read -r _')\n"
+        "            if [[ \"$FIXTURE_PAUSE_SLOT\" == lifeline-exit ]]; then trap 'fixture_pause lifeline-exit' EXIT; fi ;;\n"
+        "        'printf '\\''command:%s\\n'\\'''*)\n"
+        "            slot=command-report\n"
+        "            if [[ \"$FIXTURE_PAUSE_SLOT\" == reporter-exit ]]; then trap 'fixture_pause reporter-exit' EXIT; fi ;;\n"
         "    esac\n"
         "    [[ -n \"$slot\" ]] || return 0\n"
         "    [[ -n \"$pid\" ]] || pid=\"$(exec /bin/sh -c 'printf \"%s\" \"$PPID\"')\"\n"
         "    printf '%s\\n' \"$pid\" > \"$HOME/$slot.pid\"\n"
         "    if [[ \"$slot\" == \"$FIXTURE_HUP_SLOT\" ]]; then kill -HUP \"$$\"; fi\n"
-        "    if [[ \"$slot\" == \"$FIXTURE_STOP_SLOT\" ]]; then kill -STOP \"$pid\"; fi\n"
+        "    if [[ \"$slot\" == \"$FIXTURE_PAUSE_SLOT\" ]]; then fixture_pause \"$slot\"; fi\n"
         "}\n"
         "trap 'fixture_event \"$BASH_COMMAND\"' DEBUG\n",
         encoding="utf-8",
     )
     env["BASH_ENV"] = str(debug)
     env["FIXTURE_HUP_SLOT"] = {"launch-guardian": "guardian", "launch-timer": "timer-start"}.get(scenario, "")
-    env["FIXTURE_STOP_SLOT"] = "timer-start" if late_result else ""
+    pause_slot = {
+        "late-result-timeout": "timer-start", "prelaunch-timeout": "lifeline-probe",
+        "join-reporter": "reporter-exit", "join-lifeline": "lifeline-exit",
+    }.get(scenario, "")
+    env["FIXTURE_PAUSE_SLOT"] = pause_slot
     if near_deadline or late_result or normal_completion:
         env["FIXTURE_FINISH_ON_EOF"] = "1"
     if force_stop:
         env["FIXTURE_IGNORE_TERM"] = "1"
     if stubborn_descendant:
         env["FIXTURE_STUBBORN_DESCENDANT"] = "1"
-    lifetime_reader, lifetime_writer = os.pipe()
-    reserved: list[int] = []
-    while lifetime_reader in (22, 23, 24, 25, 26):
-        reserved.append(lifetime_reader)
-        lifetime_reader = os.dup(lifetime_reader)
-    for fd in reserved:
-        os.close(fd)
+    def fixture_pipe() -> tuple[int, int]:
+        reader, writer = os.pipe()
+        reserved: list[int] = []
+        while reader in (22, 23, 24, 25, 26):
+            reserved.append(reader)
+            reader = os.dup(reader)
+        for fd in reserved:
+            os.close(fd)
+        return reader, writer
+
+    lifetime_reader, lifetime_writer = fixture_pipe()
+    pause_reader, pause_writer = fixture_pipe()
     env["FIXTURE_LIFETIME_READER"] = str(lifetime_reader)
+    env["FIXTURE_PAUSE_FD"] = str(pause_reader)
     pids: dict[str, int] = {}
     argv = ["bash", str(packaged_installer), "stop"]
     if scenario in ("ignored-usr1-timeout", "ignored-term-timeout"):
@@ -586,7 +646,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     try:
         with _full_stderr() as stderr, subprocess.Popen(
             argv, cwd=stamp_home.parent,
-            env=env, stdout=subprocess.DEVNULL, stderr=stderr, pass_fds=(lifetime_reader,),
+            env=env, stdout=subprocess.DEVNULL, stderr=stderr, pass_fds=(lifetime_reader, pause_reader),
             start_new_session=True,
         ) as process:
             try:
@@ -594,6 +654,11 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                 pids["group-owner"] = observe_pid("group-owner")
                 if during_launch:
                     assert process.wait(timeout=6) == 129
+                elif prelaunch_timeout:
+                    observe_pid(pause_slot)
+                    time.sleep(2.15)
+                    os.close(pause_writer)
+                    pause_writer = -1
                 else:
                     pids["reporter"] = observe_pid("reporter")
                     pids[command] = observe_pid(command)
@@ -607,6 +672,12 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                 if normal_completion:
                     os.close(lifetime_writer)
                     lifetime_writer = -1
+                if scenario.startswith("join-"):
+                    pids[pause_slot] = observe_pid(pause_slot)
+                    with pytest.raises(subprocess.TimeoutExpired):
+                        process.wait(timeout=0.25)
+                    os.close(pause_writer)
+                    pause_writer = -1
                 if near_deadline:
                     # The group must settle after expiry even with the dispatcher stopped.
                     process.send_signal(signal.SIGSTOP)
@@ -619,15 +690,14 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                     finally:
                         process.send_signal(signal.SIGCONT)
                 if late_result:
-                    owner = observe_pid("timer-start")
-                    try:
-                        time.sleep(2.15)
-                        os.close(lifetime_writer)
-                        lifetime_writer = -1
-                        observe_pid("command-report")
-                        assert (stamp_home / "command-finished").exists()
-                    finally:
-                        os.kill(owner, signal.SIGCONT)
+                    observe_pid(pause_slot)
+                    time.sleep(2.15)
+                    os.close(lifetime_writer)
+                    lifetime_writer = -1
+                    observe_pid("command-report")
+                    assert (stamp_home / "command-finished").exists()
+                    os.close(pause_writer)
+                    pause_writer = -1
                 if cancellation is not None:
                     assert os.getpgid(process.pid) == process.pid
                     guardian = pids["guardian"]
@@ -654,10 +724,16 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                         reaped = False
                     _assert_exited(pid, reaped=reaped)
                 assert not (stamp_home / "sleep.pid").exists()
-                if scenario == "setup-timeout":
+                if scenario in ("setup-timeout", "prelaunch-timeout"):
                     assert not (stamp_home / "systemctl.pid").exists()
+                if prelaunch_timeout:
+                    assert not (stamp_home / "reporter-launch.pid").exists()
+                    assert not (stamp_home / "reporter.pid").exists()
             finally:
                 # EOF lets both stand-ins leave even if installer cleanup failed.
+                if pause_writer != -1:
+                    os.close(pause_writer)
+                    pause_writer = -1
                 if lifetime_writer != -1:
                     os.close(lifetime_writer)
                     lifetime_writer = -1
@@ -668,7 +744,10 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     finally:
         if lifetime_writer != -1:
             os.close(lifetime_writer)
+        if pause_writer != -1:
+            os.close(pause_writer)
         os.close(lifetime_reader)
+        os.close(pause_reader)
 
 
 @pytest.mark.parametrize("legacy", [False, True])
