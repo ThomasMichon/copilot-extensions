@@ -936,6 +936,94 @@ def test_missing_incumbent_backup_preserves_an_uncommitted_launcher_journal(tmp_
     assert journal.read_bytes() == before and stub.read_bytes() == b"uncommitted"
 
 
+def test_retry_cold_starts_after_the_exact_persisted_route_owner_exits(tmp_path: Path) -> None:
+    from worktree_manager import mux_daemon_cutover, self_install_recovery
+    from zdd import process_exit
+
+    root = tmp_path / "manager"
+    next_slot = fixture_slot(root, "2.0.0")
+    prior = fixture_slot(root)
+    stub = si.local_bin() / si._primary_binstub_name()
+    before = stub.lstat()
+    publication = runtime._runtime_component("versioned_runtime_publication")
+    with subprocess.Popen(
+        [getattr(sys, "_base_executable", sys.executable), "-I", "-B", "-c",
+         "import sys; sys.stdin.buffer.read(1)"],
+        stdin=subprocess.PIPE, **no_window_kwargs(),
+    ) as process:
+        with runtime._publication_lease(root), publication.target_leases(root, [stub]):
+            transaction = self_install_recovery.FrontdoorTransaction(publication, root, prior.name)
+            transaction.retain(stub)
+            transaction.before_cutover()
+            endpoint = mux_daemon_cutover.publish_route(46201, root=root, pid=process.pid, version=prior.name)
+            self_install_recovery.publish_frontdoor(
+                stub, "abandoned incoming launcher", publication, publication.replace_selector,
+                transaction.created, transaction.retain, transaction.record_replacement,
+            )
+        assert process.stdin is not None and endpoint.pid is not None and endpoint.process_start_time
+        process.stdin.write(b"x")
+        process.stdin.flush()
+        assert process.wait(timeout=10) == 0
+    assert process_exit.observe_original_exit(endpoint.pid, endpoint.process_start_time)
+    starts: list[Path] = []
+
+    def cold_start(slot: Path) -> None:
+        assert stub.lstat().st_ino == before.st_ino
+        assert si.current_version(root) == prior.name
+        starts.append(slot)
+
+    result = si._complete_slot(
+        next_slot, next_slot / "payload", next_slot.name, root, previous=prior.name,
+        was_current=False, reused=True, after_activate=cold_start, transactional_activation=True,
+    )
+    assert result.action == "installed" and starts == [next_slot]
+    assert not self_install_recovery._journal(stub).exists()
+
+
+@pytest.mark.parametrize("attributable", [True, False])
+def test_application_install_settles_only_an_attributed_prior_root_journal(
+    tmp_path: Path, attributable: bool,
+) -> None:
+    from worktree_manager import self_install_recovery
+
+    home = tmp_path / "home"
+    root = home / ".copilot-extensions" / "apps" / "worktree-manager"
+    older_root = home / (".worktree-manager" if attributable else "unverified-manager")
+    incoming = fixture_slot(root, "2.0.0")
+    prior = fixture_slot(older_root)
+    stub = si.local_bin() / si._primary_binstub_name()
+    original = stub.lstat()
+    publication = runtime._runtime_component("versioned_runtime_publication")
+    transaction = self_install_recovery.FrontdoorTransaction(publication, older_root, prior.name)
+    with runtime._publication_lease(older_root), publication.target_leases(older_root, [stub]):
+        self_install_recovery.publish_frontdoor(
+            stub, "interrupted prior root launcher", publication, publication.replace_selector,
+            transaction.created, transaction.retain, transaction.record_replacement,
+        )
+    journal = self_install_recovery._journal(stub)
+    interrupted = journal.read_bytes()
+
+    def startup(slot: Path) -> None:
+        assert slot == incoming
+        assert stub.lstat().st_ino == original.st_ino
+        assert si.current_version(older_root) == prior.name
+
+    def retry() -> si.SelfInstallResult:
+        return si._complete_slot(
+            incoming, incoming / "payload", incoming.name, root, previous=incoming.name,
+            was_current=True, reused=True, after_activate=startup, transactional_activation=True,
+        )
+
+    if attributable:
+        assert retry().action == "already-current"
+        assert not journal.exists()
+    else:
+        with pytest.raises(ValueError, match="unsupported installation root"):
+            retry()
+        assert journal.read_bytes() == interrupted
+        assert stub.read_bytes() == b"interrupted prior root launcher"
+
+
 def test_unsettled_selector_rollback_keeps_the_launcher_and_receipts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

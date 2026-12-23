@@ -136,6 +136,8 @@ def _retire_backup(
     state, record = _load_journal(path, publication)
     if state is None:
         return
+    if "root" in record and (root is None or record["root"] != str(root)):
+        raise ValueError(f"Manager launcher journal belongs to another installation: {path}")
     if record["backup"] is None:
         live = publication.state_path(path)
         if not settled and live is None and _resume_unreplaced(path, root, record, publication, resume):
@@ -232,7 +234,7 @@ def _route_state(root: Path, publication: ModuleType) -> Any:
 def _resume_cutover(root: Path, generation: str, record: dict[str, Any], publication: ModuleType) -> bool:
     if "cutover_route" not in record:
         return False
-    from zdd import routing
+    from zdd import process_exit, routing
     from . import mux_serving_observation
     from .mux_daemon_cutover import routing_dir
 
@@ -242,10 +244,20 @@ def _resume_cutover(root: Path, generation: str, record: dict[str, Any], publica
     table = routing.read_table(routing_dir(root), strict=True) or {}
     active = table.get("active")
     if isinstance(active, dict) and active.get("version") == generation:
-        if mux_serving_observation.observe(root) == {"state": "ready", "generation": generation} and (
-            _route_state(root, publication) == current
-        ):
+        endpoint = routing.Endpoint.from_dict(active)
+        try:
+            ready = mux_serving_observation.observe(root) == {"state": "ready", "generation": generation}
+        except mux_serving_observation.ServingObservationError:
+            ready = False
+        if ready and _route_state(root, publication) == current:
             return True
+        if (
+            endpoint is not None and endpoint.bind == "127.0.0.1"
+            and endpoint.pid is not None and endpoint.pid > 0 and endpoint.process_start_time
+            and process_exit.observe_original_exit(endpoint.pid, endpoint.process_start_time) is True
+            and _route_state(root, publication) == current
+        ):
+            return False
         raise ValueError("The incoming Manager route exists but its serving custody is unconfirmed")
     if current != before or _route_state(root, publication) != current:
         raise ValueError("Manager cutover routing changed; rollback evidence preserved")
@@ -571,26 +583,71 @@ def settle_pending_manager_publication(
     installer = owner._runtime_installer()
     runtime = installer.runtime
     publication = runtime._runtime_component("versioned_runtime_publication")
-    pending = FrontdoorTransaction(publication, root)
-    with runtime._publication_lease(root), publication.target_leases(root, targets):
-        before = runtime.current_version(root, _tolerate_slot_error=True)
+    home = Path(os.environ.get("USERPROFILE") or Path.home()).absolute()
+    supported = {root, home / ".worktree-manager", home / ".copilot-extensions" / "apps" / "worktree-manager"}
+    with publication.target_leases(root, targets):
+        bound_root, records = _pending_installation(root, targets, supported, publication)
+    if not records:
+        return None
+    pending = FrontdoorTransaction(publication, bound_root)
+    with runtime._publication_lease(bound_root), publication.target_leases(bound_root, targets):
+        if _pending_installation(root, targets, supported, publication) != (bound_root, records):
+            raise ValueError("Manager launcher journals changed before recovery custody")
+        if bound_root != root:
+            for record in records.values():
+                _verified_recovery_slot(runtime, bound_root, record.get("generation"))
+        before = runtime.current_version(bound_root, _tolerate_slot_error=True)
         pending.reconcile(targets)
-        previous = runtime.current_version(root, _tolerate_slot_error=True)
-    if pending.resumed and pending.generation != incoming:
+        previous = runtime.current_version(bound_root, _tolerate_slot_error=True)
+    if pending.resumed and (bound_root != root or pending.generation != incoming):
         generation = pending.generation
         assert generation is not None
-        runtime._validate_dev_previous_version(generation)
-        slot = runtime.version_dir(root, generation)
-        with runtime.retention_lease(root, generation):
-            if not runtime.is_complete(root, generation):
-                raise ValueError("The still-serving Manager generation is not a verified complete slot")
+        with runtime.retention_lease(bound_root, generation):
+            slot = _verified_recovery_slot(runtime, bound_root, generation)
             payload = slot / "payload" if (slot / "payload").is_dir() else slot
             owner._complete_slot(
-                slot, payload, generation, root, previous=previous, was_current=previous == generation,
+                slot, payload, generation, bound_root, previous=previous, was_current=previous == generation,
                 reused=True, _resume_required=True,
             )
         previous = generation
-    return before, previous
+    return (before, previous) if bound_root == root else None
+
+
+def _pending_installation(
+    requested: Path, targets: list[Path], supported: set[Path], publication: ModuleType,
+) -> tuple[Path, dict[Path, dict[str, Any]]]:
+    records: dict[Path, dict[str, Any]] = {}
+    roots: set[Path] = set()
+    for path in targets:
+        _, record = _load_journal(path, publication)
+        if not record:
+            continue
+        raw_root = record.get("root", str(requested))
+        if not isinstance(raw_root, str) or Path(raw_root) not in supported:
+            raise ValueError("Manager launcher journal names an unsupported installation root")
+        root = Path(raw_root)
+        check_provider_registry_parents(root / "current-version")
+        if root.resolve(strict=True) != root or not root.is_dir():
+            raise ValueError("Manager launcher journal installation is indirect")
+        roots.add(root)
+        records[path] = record
+    if len(roots) > 1:
+        raise ValueError("Shared Manager launchers have conflicting rollback owners")
+    return next(iter(roots), requested), records
+
+
+def _verified_recovery_slot(runtime: ModuleType, root: Path, generation: object) -> Path:
+    from update_entry import manager_slot_package
+
+    if not isinstance(generation, str):
+        raise ValueError("Manager launcher journal has no attributable generation")
+    runtime._validate_dev_previous_version(generation)
+    slot = Path(runtime.version_dir(root, generation))
+    if not runtime.is_complete(root, generation) or manager_slot_package(slot) not in (
+        "copilot-extensions-worktree-manager", "uv-application-copilot-extensions-worktree-manager",
+    ):
+        raise ValueError("The journaled Manager generation is not a verified complete slot")
+    return slot
 
 
 def reap_stranded_cutover_passive(root: Path, slot: Path, mux_daemon_cutover: ModuleType) -> str | None:
