@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
 
 @contextmanager
-def selection_workspace(inputs: Path) -> Iterator[Path]:
+def selection_workspace(inputs: Path, *, can_release: Callable[[], bool] | None = None) -> Iterator[Path]:
     workspace = Path(tempfile.mkdtemp(prefix="manager-selection-", dir=inputs))
     try:
         yield workspace
@@ -30,7 +30,8 @@ def selection_workspace(inputs: Path) -> Iterator[Path]:
         print(f"Manager selection evidence retained: {workspace}", file=sys.stderr, flush=True)
         raise
     else:
-        shutil.rmtree(workspace)
+        if can_release is None or can_release():
+            shutil.rmtree(workspace)
 
 
 def selector_text(data: bytes) -> str | None:

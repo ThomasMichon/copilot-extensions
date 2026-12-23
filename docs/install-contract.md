@@ -2742,7 +2742,8 @@ records bind the replacement and both selector preimages so the next installer
 can restore the original identity after an uncommitted replacement or release
 it after confirmed selection. The next installer uses the same selector
 receipts under the selector lease to reverse a provably partial write before
-reconciling launchers. Ambiguous changes preserve the rollback evidence.
+reconciling launchers. The publisher keeps those receipts until the dependent
+launcher journals are gone. Ambiguous changes preserve the rollback evidence.
 A committed installation with unavailable proof storage
 warns without undoing selection; republishing repairs the proof before removal.
 The daemon's existing spawn lease prevents ordinary

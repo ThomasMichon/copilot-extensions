@@ -794,6 +794,55 @@ with versioned_runtime._publication_lease(root), publication.target_leases(root,
     assert bool(list(stub.parent.glob(".*.manager-rollback.json"))) == (outcome == "ambiguous")
 
 
+@pytest.mark.parametrize("cleanup_denied", [False, True])
+def test_selector_receipts_outlive_dependent_launcher_journals(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cleanup_denied: bool,
+) -> None:
+    from worktree_manager import self_install_recovery
+
+    root = tmp_path / "manager"
+    slot = fixture_slot(root)
+    stub = si.local_bin() / si._primary_binstub_name()
+    old = stub.lstat()
+    journal = self_install_recovery._journal(stub)
+    retire = self_install_recovery._retire_backup
+    inputs = root / ".installer-inputs"
+
+    def deny_cleanup(path: Path, publication: Any, *, root: Path | None, settled: bool) -> None:
+        if path == stub and settled:
+            raise PermissionError("test rollback journal cleanup denied")
+        retire(path, publication, root=root, settled=settled)
+
+    with monkeypatch.context() as blocked:
+        if cleanup_denied:
+            blocked.setattr(self_install_recovery, "_retire_backup", deny_cleanup)
+        si._complete_slot(
+            slot, slot / "payload", slot.name, root,
+            previous=slot.name, was_current=True, reused=True,
+        )
+    committed = stub.lstat()
+    assert committed.st_ino != old.st_ino
+    assert journal.is_file() == cleanup_denied
+    if not cleanup_denied:
+        assert not list(inputs.glob("manager-selection-*"))
+        return
+    record = json.loads(journal.read_bytes())
+    workspace = inputs / record["context"]
+    assert (workspace / "context.json").is_file()
+    assert (workspace / "forward.0.jsonl").is_file()
+
+    def failed_retry(_slot: Path) -> None:
+        raise RuntimeError("test retry failed after receipt recovery")
+
+    with pytest.raises(RuntimeError, match="test retry failed after receipt recovery"):
+        si._complete_slot(
+            slot, slot / "payload", slot.name, root, previous=slot.name,
+            was_current=True, reused=True, after_activate=failed_retry, transactional_activation=True,
+        )
+    assert stub.lstat().st_ino == committed.st_ino
+    assert not journal.exists()
+
+
 @pytest.mark.skipif(os.name != "nt", reason="Windows legacy launcher ownership transition")
 @pytest.mark.parametrize("matched", [False, True])
 def test_only_verified_legacy_incumbent_can_transfer_to_the_new_launcher_owner(

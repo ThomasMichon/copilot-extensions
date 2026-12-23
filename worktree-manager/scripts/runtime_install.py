@@ -188,7 +188,8 @@ def candidate(
 def activate(root: Path, version: str, *, expected: str | None, after_publish: Callable[[], None] | None = None,
              before_publish: Callable[[], None] | None = None, forward_only: Callable[[], bool] | None = None,
              reconcile_selection: Callable[[], None] | None = None,
-             bind_selection: Callable[[Path], None] | None = None) -> None:
+             bind_selection: Callable[[Path], None] | None = None, selection_owner: ExitStack | None = None,
+             release_selection: Callable[[], bool] | None = None) -> None:
     """Publish under custody; acknowledged incoming startup is forward-only."""
     runtime._validate_dev_previous_version(version)
     root = root.resolve()
@@ -227,7 +228,8 @@ def activate(root: Path, version: str, *, expected: str | None, after_publish: C
             inputs = root / ".installer-inputs"
             inputs.mkdir(exist_ok=True)
             cancelled = None
-            with _selection_workspace(inputs) as workspace:
+            with ExitStack() as selection:
+                workspace = selection.enter_context(_selection_workspace(inputs, can_release=release_selection))
                 bindings = []
                 for index, path in enumerate(targets):
                     before = baseline[path]
@@ -289,6 +291,8 @@ def activate(root: Path, version: str, *, expected: str | None, after_publish: C
                         if not committed:
                             _settle(recover)
                         raise
+                if selection_owner is not None:
+                    selection_owner.push(selection.pop_all().__exit__)
             if cancelled is not None:
                 raise cancelled
 

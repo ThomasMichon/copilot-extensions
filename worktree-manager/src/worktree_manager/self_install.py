@@ -942,6 +942,7 @@ def _complete_slot(
                 root, slot.name, expected=previous, before_publish=publish_frontdoors,
                 after_publish=mark_selected, forward_only=lambda: started,
                 reconcile_selection=reconcile_selection, bind_selection=frontdoors.bind_selection,
+                selection_owner=publication_custody, release_selection=lambda: not frontdoors.has_rollback(targets),
             ),
             finish_publication, selected=lambda: selected, started=lambda: started,
             after_activation=after_activate if not transactional_activation else None, slot=slot,
