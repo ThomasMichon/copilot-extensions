@@ -384,7 +384,7 @@ def test_stage_free_marketplace_command_channel_failure_does_not_wait_on_stderr(
 
 @pytest.mark.parametrize("scenario", [
     "normal-completion", "timeout", "setup-timeout", "ignored-usr1-timeout", "near-deadline-timeout", "forced-timeout",
-    "hangup", "hangup-no-timer", "launch-guardian", "launch-timer",
+    "descendant-timeout", "hangup", "hangup-no-timer", "launch-guardian", "launch-timer",
 ])
 def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     stamp_home: Path, packaged_installer: Path, scenario: str,
@@ -394,14 +394,19 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     tools = stamp_home / "test-bin"
     tools.mkdir(mode=0o700)
     stand_in = (
-        "import os, pathlib, select, signal, sys\n"
+        "import os, pathlib, select, signal, subprocess, sys\n"
         "name, duration = sys.argv[1:3]\n"
+        "lifetime = int(os.environ['FIXTURE_LIFETIME_READER'])\n"
         "if os.environ.get('FIXTURE_IGNORE_TERM'):\n"
         "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
         "else:\n"
         "    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))\n"
+        "if name == 'systemctl' and os.environ.get('FIXTURE_STUBBORN_DESCENDANT'):\n"
+        "    child = 'import os, pathlib, select, signal, sys; signal.signal(signal.SIGTERM, signal.SIG_IGN); ' \\\n"
+        "        'pathlib.Path(os.environ[\"HOME\"], \"descendant.pid\").write_text(str(os.getpid())); ' \\\n"
+        "        'select.select([int(sys.argv[1])], [], [], 30)'\n"
+        "    subprocess.Popen([sys.executable, '-B', '-c', child, str(lifetime)], pass_fds=(lifetime,))\n"
         "pathlib.Path(os.environ['HOME'], name + '.pid').write_text(str(os.getpid()))\n"
-        "lifetime = int(os.environ['FIXTURE_LIFETIME_READER'])\n"
         "closed = select.select([lifetime], [], [], float(duration))[0]\n"
         "if closed and name == 'systemctl' and os.environ.get('FIXTURE_FINISH_ON_EOF'):\n"
         "    pathlib.Path(os.environ['HOME'], 'command-finished').touch()\n"
@@ -413,6 +418,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
     near_deadline = scenario == "near-deadline-timeout"
     normal_completion = scenario == "normal-completion"
     force_stop = scenario == "forced-timeout"
+    stubborn_descendant = scenario == "descendant-timeout"
     tool_names = ("systemctl", "sleep", "tr") if command == "tr" else ("systemctl", "sleep")
     for name in tool_names:
         tool = tools / name
@@ -456,6 +462,8 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         env["FIXTURE_FINISH_ON_EOF"] = "1"
     if force_stop:
         env["FIXTURE_IGNORE_TERM"] = "1"
+    if stubborn_descendant:
+        env["FIXTURE_STUBBORN_DESCENDANT"] = "1"
     lifetime_reader, lifetime_writer = os.pipe()
     reserved: list[int] = []
     while 20 <= lifetime_reader <= 28:
@@ -484,6 +492,7 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
         with _full_stderr() as stderr, subprocess.Popen(
             argv, cwd=stamp_home.parent,
             env=env, stdout=subprocess.DEVNULL, stderr=stderr, pass_fds=(lifetime_reader,),
+            start_new_session=True,
         ) as process:
             try:
                 pids["guardian"] = observe_pid("guardian")
@@ -497,9 +506,12 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                     if not without_timer:
                         pids["timer"] = observe_pid("timer")
                         grouped.append("timer")
+                    if stubborn_descendant:
+                        pids["descendant"] = observe_pid("descendant")
+                        grouped.append("descendant")
                     for name in grouped:
                         assert os.getpgid(pids[name]) == pids["group-owner"]
-                    assert os.getpgid(pids["guardian"]) != pids["group-owner"]
+                    assert os.getpgid(pids["guardian"]) == pids["guardian"]
                 if normal_completion:
                     os.close(lifetime_writer)
                     lifetime_writer = -1
@@ -516,10 +528,13 @@ def test_stage_free_marketplace_command_reaps_groups_without_diagnostics(
                     finally:
                         process.send_signal(signal.SIGCONT)
                 if scenario.startswith("hangup"):
-                    process.send_signal(signal.SIGHUP)
+                    assert os.getpgid(process.pid) == process.pid
+                    os.killpg(process.pid, signal.SIGHUP)
                 assert process.wait(timeout=6) == (124 if timed_out else (0 if normal_completion else 129))
                 for name, pid in pids.items():
-                    reaped = name in ("guardian", "group-owner", "timer") or not (force_stop or command == "tr")
+                    reaped = name in ("guardian", "group-owner", "timer") or (
+                        not force_stop and command != "tr" and name != "descendant"
+                    )
                     _assert_exited(pid, reaped=reaped)
                 assert not (stamp_home / "sleep.pid").exists()
                 if without_timer:

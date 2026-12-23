@@ -327,10 +327,10 @@ diagnostic. These commands use private system-temporary completion and
 cancellation pipes unlinked before the action starts. The timer uses a timed
 shell read instead of spawning `sleep`; the group leader cancels and reaps it
 before signaling in-flight work. Normal completion reaps workers without
-signaling them; cancellation allows them to exit and reap before escalating
-to a group kill. The guardian waits outside that group to reap its leader
-even on escalation. A non-positive deadline disables the timer, not
-cancellation. On macOS,
+signaling them; cancellation gives them time to exit and reap before the
+live group leader kills any remaining members. A separate guardian stays
+outside both process groups and reaps the leader even on escalation.
+A non-positive deadline disables the timer, not cancellation. On macOS,
 the standard non-inheriting `everyone deny delete` ACL is allowed on ancestors.
 The final Vault home, staging and rendezvous directories must be readable,
 writable and searchable by their owner. The installer leaves existing

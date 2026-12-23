@@ -257,9 +257,9 @@ _vault_own_stage_free_group() {
     while IFS= read -r -t 1 result <&24; do
         if [[ "$result" == command:* ]]; then
             wait "$reporter" || true
-            return 0
         fi
     done
+    # A reaped reporter does not rule out descendants that ignored TERM.
     kill -KILL -- "-$owner_pid"
 }
 
@@ -288,9 +288,11 @@ _vault_marketplace_command() {
         launching=0
         _vault_interrupt_stage_free_command 1
     fi
-    # The guardian stays outside the command group to reap its leader even on escalation.
+    # The guardian is outside both the dispatcher and command groups.
+    set -m
     _vault_guard_stage_free_command "$@" 23>&- &
     guardian=$!
+    set +m
     exec 22<&- 25>&- 26<&- 27>&-
     launching=0
     [[ "$pending" == 0 ]] || _vault_interrupt_stage_free_command "$pending"
