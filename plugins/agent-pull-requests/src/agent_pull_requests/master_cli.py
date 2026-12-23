@@ -227,11 +227,22 @@ def wrap_daemon_bound_fetch(
             norm_api = _normalize_api_base(api_base)
         except ValueError:
             return False
-        if client is not None and _active_master_outage(client) is None:
+        if client is not None:
+            scoped: MasterClient | None = None
             try:
-                if _master_binding_matches(client, repo, expected_proto, norm_api):
+                scoped = client.for_repo(repo) if hasattr(client, "for_repo") else client
+                if _active_master_outage(scoped) is None and _master_binding_matches(
+                    scoped, repo, expected_proto, norm_api,
+                ):
                     return True
-            except (MasterUnavailableError, ValueError, OSError):
+            except MasterUnavailableError as exc:
+                if (
+                    scoped is not None
+                    and master_fallback_code(exc) is not None
+                    and exc.code in _MASTER_OUTAGE_BACKOFF_CODES
+                ):
+                    _record_master_outage(scoped, exc)
+            except (ValueError, OSError):
                 pass
         return standalone_supports_binding(expected_proto, norm_api)
 
@@ -240,11 +251,10 @@ def wrap_daemon_bound_fetch(
         if expected_proto is None:
             raise ValueError(f"unsupported protocol: {protocol!r}")
         norm_api = _normalize_api_base(api_base)
-        if client is not None and _active_master_outage(client) is None:
-            scoped: MasterClient = client
+        if client is not None:
+            scoped: MasterClient | None = None
             try:
-                if hasattr(client, "for_repo"):
-                    scoped = client.for_repo(repo)
+                scoped = client.for_repo(repo) if hasattr(client, "for_repo") else client
                 if _active_master_outage(scoped) is None and _master_binding_matches(
                     scoped, repo, expected_proto, norm_api,
                 ):
@@ -257,8 +267,7 @@ def wrap_daemon_bound_fetch(
             except MasterUnavailableError as exc:
                 if master_fallback_code(exc) is None:
                     raise
-                if exc.code in _MASTER_OUTAGE_BACKOFF_CODES:
-                    _record_master_outage(client, exc)
+                if scoped is not None and exc.code in _MASTER_OUTAGE_BACKOFF_CODES:
                     _record_master_outage(scoped, exc)
         if expected_proto == "github" and not norm_api and fallback_github_fetch is not None:
             snap = fallback_github_fetch(repo, number)

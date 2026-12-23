@@ -97,26 +97,27 @@ def _try_master_subscription(
     outage = _active_master_outage(client)
     if outage is not None:
         return False, None, str(outage)
-    parent_client = client
+    scoped: Any = None
     try:
         repo_val = payload.get("repo")
         if isinstance(repo_val, str) and repo_val.strip() and hasattr(client, "for_repo"):
-            client = client.for_repo(repo_val.strip())
-            scoped_outage = _active_master_outage(client)
-            if scoped_outage is not None:
-                return False, None, str(scoped_outage)
-        if not client.supports_dynamic_subscriptions():
+            scoped = client.for_repo(repo_val.strip())
+        else:
+            scoped = client
+        scoped_outage = _active_master_outage(scoped)
+        if scoped_outage is not None:
+            return False, None, str(scoped_outage)
+        if not scoped.supports_dynamic_subscriptions():
             return False, None, ""
         if operation == "ensure":
-            return True, client.ensure_subscription(payload), ""
+            return True, scoped.ensure_subscription(payload), ""
         if operation == "retire":
-            return True, client.retire_subscription(payload), ""
+            return True, scoped.retire_subscription(payload), ""
         if operation == "observe":
-            return True, client.observe_subscription(payload), ""
+            return True, scoped.observe_subscription(payload), ""
     except MasterUnavailableError as exc:
-        if exc.code in _MASTER_OUTAGE_BACKOFF_CODES:
-            _record_master_outage(parent_client, exc)
-            _record_master_outage(client, exc)
+        if scoped is not None and exc.code in _MASTER_OUTAGE_BACKOFF_CODES:
+            _record_master_outage(scoped, exc)
         return False, None, str(exc)
     except (ValueError, OSError) as exc:
         return False, None, str(exc)
@@ -248,7 +249,7 @@ def notify_master_refresh_hint(
         return False
     if _active_master_outage(client) is not None:
         return False
-    scoped = client
+    scoped: Any = None
     try:
         norm_api = _normalize_api_base(config.api_base)
         scoped = client.for_repo(repo) if hasattr(client, "for_repo") else client
@@ -270,8 +271,7 @@ def notify_master_refresh_hint(
         scoped.refresh_hint(target, number, deadline_override=deadline)
         return True
     except MasterUnavailableError as exc:
-        if exc.code in _MASTER_OUTAGE_BACKOFF_CODES:
-            _record_master_outage(client, exc)
+        if scoped is not None and exc.code in _MASTER_OUTAGE_BACKOFF_CODES:
             _record_master_outage(scoped, exc)
         return False
     except (ValueError, OSError):
@@ -684,11 +684,11 @@ def refine_config_from_master(
 
     scoped_outage = _active_master_outage(scoped)
     if scoped_outage is not None:
-        return _handle_outage(scoped_outage, client, scoped)
+        return _handle_outage(scoped_outage, scoped)
     try:
         target = scoped.resolve_target(repo)
     except MasterUnavailableError as exc:
-        return _handle_outage(exc, client, scoped)
+        return _handle_outage(exc, scoped)
     except (ValueError, OSError):
         if not config.binding_concrete:
             raise
@@ -703,7 +703,7 @@ def refine_config_from_master(
     try:
         binding = scoped._binding(target)
     except MasterUnavailableError as exc:
-        return _handle_outage(exc, client, scoped)
+        return _handle_outage(exc, scoped)
     except (ValueError, OSError):
         if not config.binding_concrete:
             raise

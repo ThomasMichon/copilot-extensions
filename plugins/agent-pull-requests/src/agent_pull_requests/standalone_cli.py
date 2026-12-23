@@ -855,9 +855,10 @@ def run_wait(
                 snap = snapshot_from_status(status, provider=config.protocol)
             else:
                 needs_obs = bool(until_tokens & _OBSERVATION_TRANSITIONS) or "any" in until_tokens
-                # Bypass local daemon cache during master fallback so a stale cached snapshot
-                # cannot mask a live transition and starve direct forge reads.
-                daemon_cached = None if (needs_obs or wait_fallback_reason is not None) else _try_daemon(
+                # Bypass local daemon cache during master fallback or explicit --direct waits
+                # so a stale cached snapshot cannot mask a live forge transition.
+                bypass_daemon = needs_obs or wait_fallback_reason is not None or bool(getattr(args, "direct", False))
+                daemon_cached = None if bypass_daemon else _try_daemon(
                     watch_request,
                     "cached_snapshot",
                     {

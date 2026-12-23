@@ -394,3 +394,105 @@ def test_bound_fetch_stays_fail_closed_on_master_security_errors(
         bound("org/app", 42, "github", "")
     assert exc_info.value.code == "master_identity_mismatch"
     assert direct_calls == []
+
+
+def test_wait_direct_bypasses_stale_watch_daemon_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """wait --direct must bypass a stale OPEN snapshot from a running WatchDaemon and query the forge."""
+    driver = _FakeDriver("github")
+    driver.snapshot = PRSnapshot(
+        pr_state="closed", merged=True, head_sha=HEAD_SHA,
+        mergeable="MERGEABLE", review_decision="APPROVED", checks_state="success", provider="github",
+    )
+    _isolate_env(tmp_path, monkeypatch, {"github": driver})
+    _bind_local_repo(tmp_path / "home", "org/app")
+
+    daemon_cached_calls = 0
+
+    def _stale_daemon(kind: str, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        nonlocal daemon_cached_calls
+        if kind == "cached_snapshot":
+            daemon_cached_calls += 1
+            return {
+                "ok": True,
+                "hit": True,
+                "snapshot": {
+                    "pr_state": "open",
+                    "merged": False,
+                    "head_sha": HEAD_SHA,
+                    "mergeable": "MERGEABLE",
+                    "review_decision": "",
+                    "checks_state": "pending",
+                    "provider": "github",
+                },
+            }
+        return {"ok": True}
+
+    monkeypatch.setattr(cli, "_watch_request", _stale_daemon)
+    assert cli.main([
+        "wait", "--repo", "org/app", "--number", "42", "--direct",
+        "--interval", "0", "--timeout", "1", "--json",
+    ]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["merged"] is True
+    assert out["transport"] == "direct-github"
+    assert daemon_cached_calls == 0
+
+
+def test_supports_binding_records_backoff_and_isolates_two_harness_masters(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Support checks share backoff with polling, and a 503 on harness A never suppresses healthy harness B."""
+    from agent_pull_requests.master_harness import HarnessDeclaration
+
+    fake_mono = [2000.0]
+    direct_calls: list[tuple[str, int]] = []
+
+    def _direct_fetch(repo: str, number: int, protocol: str, api_base: str = "") -> PRSnapshot:
+        direct_calls.append((repo, number))
+        return PRSnapshot(pr_state="open", merged=False, head_sha=HEAD_SHA, provider=protocol)
+
+    monkeypatch.setattr(protocol_drivers, "standalone_bound_fetch", _direct_fetch)
+
+    with (
+        _FlakyMasterServer(status_code=503) as master_a,
+        _FlakyMasterServer(status_code=200) as master_b,
+    ):
+        master_b.head_sha = "e" * 40
+        cfg = MasterConfig(
+            url=master_a.url,
+            timeout_seconds=2.0,
+            harnesses={
+                "harness-a": HarnessDeclaration(
+                    harness_id="harness-a",
+                    url=master_a.url,
+                    repos=("org/down",),
+                ),
+                "harness-b": HarnessDeclaration(
+                    harness_id="harness-b",
+                    url=master_b.url,
+                    repos=("org/app",),
+                ),
+            },
+        )
+        router = MasterClient(cfg, monotonic_clock=lambda: fake_mono[0])
+        monkeypatch.setattr(master_cli, "resolve_client", lambda **_kw: router)
+        bound = master_cli.wrap_daemon_bound_fetch(state_root=tmp_path)
+        supports = getattr(bound, "supports_binding")
+
+        # 1. supports_binding on down harness A probes master A once and records backoff on harness A's client.
+        assert supports("org/down", "github", "") is True
+        assert len(master_a.requests) == 1
+
+        # 2. Immediate _bound_fetch for org/down reuses backoff (0 extra probes to master A) and polls direct forge.
+        snap_a = bound("org/down", 7, "github", "")
+        assert snap_a.head_sha == HEAD_SHA
+        assert len(master_a.requests) == 1
+        assert direct_calls == [("org/down", 7)]
+
+        # 3. Healthy harness B is completely unaffected by harness A's outage and serves directly from master B!
+        snap_b = bound("org/app", 42, "github", "")
+        assert snap_b.head_sha == master_b.head_sha
+        assert direct_calls == [("org/down", 7)]
+        assert len(master_b.requests) >= 1
