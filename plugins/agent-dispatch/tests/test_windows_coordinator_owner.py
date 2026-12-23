@@ -11,6 +11,34 @@ from zdd.diagnostics import process_start_time
 from agent_dispatch import cutover_process, windows_coordinator_owner as owner
 
 
+@pytest.mark.parametrize(("incumbent", "matches"), [
+    ((b"user-a", False), True),
+    ((b"user-b", False), False),
+    ((b"user-a", True), False),
+])
+def test_native_context_requires_both_same_user_and_elevation(
+    monkeypatch: pytest.MonkeyPatch, incumbent: tuple[bytes, bool], matches: bool,
+) -> None:
+    closed: list[int] = []
+    kernel = SimpleNamespace(
+        OpenProcess=lambda *_: 17, GetCurrentProcess=lambda: 18,
+        WaitForSingleObject=lambda *_: 258, CloseHandle=closed.append,
+    )
+    monkeypatch.setattr(owner, "_kernel", lambda: (kernel, None))
+    monkeypatch.setattr(owner, "_birth", lambda *_: "100")
+    monkeypatch.setattr(owner, "_token", lambda handle, *_: {
+        17: incumbent, 18: (b"user-a", False),
+    }[handle])
+    monkeypatch.setattr(owner, "is_windows", lambda: True)
+
+    if matches:
+        owner.require_same_owner(42, "100")
+    else:
+        with pytest.raises(owner.CoordinatorTokenContextError, match="user or elevation differs"):
+            owner.require_same_owner(42, "100")
+    assert closed == [17]
+
+
 @pytest.mark.parametrize(("observed_birth", "exit_code", "refused"), [
     ("101", 259, False), ("100", 0, False), ("100", 259, True),
 ])

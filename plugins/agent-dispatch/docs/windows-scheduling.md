@@ -184,6 +184,11 @@ route and coordinator untouched; use the existing owner path for that
 installation instead of switching tokens. A replacement must pass the same
 native checks before it can become the active coordinator. The existing
 birth-identity, trampoline and graceful retirement checks still apply.
+The checks are confined to explicit Windows startup and replacement. They use
+short-lived local kernel handles, without spawning helpers, polling a token, or
+adding work to task submission and coordinator request handling. A denied
+control handle adds at most one query-only observation, which can disprove a
+stale identity but cannot authorize control of a live matching one.
 
 A classic lane observes selected-version/profile supersession at a cycle
 boundary and leaves its loop without stopping its workers. An ordinary ensure

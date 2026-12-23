@@ -445,6 +445,7 @@ def _cmd_cutover(
     from zdd.cutover import CutoverOrchestrator
     from .action_controls import action_decision
     from .install_paths import INSTALL_DIR_ENV, install_dir
+    from .windows_coordinator_owner import CoordinatorTokenContextError, require_routed_owner
     if source_replacement and reconcile_existing:
         raise ValueError("coordinator replacement modes cannot be combined")
     if source_replacement:
@@ -702,8 +703,6 @@ def _cmd_cutover(
         ordinary = not (source_replacement or reconcile_existing)
         admitted_table = None
         if not ordinary:
-            from .windows_coordinator_owner import CoordinatorTokenContextError, require_routed_owner
-
             try:
                 admitted_table = require_routed_owner(captured_routing_dir)
             except CoordinatorTokenContextError as token_error:
@@ -717,29 +716,15 @@ def _cmd_cutover(
                 {} if admitted_table is None else {"expected_table": admitted_table}
             )
             if reconcile_existing:
-                from .coordinator_observation import observe
-                from .source_start import require_selected_generation
+                from .source_coordinator_options import reconcile_options
 
-                expected_table = routing.read_table(captured_routing_dir, strict=True) or {}
-                if admitted_table is not None and expected_table != admitted_table:
-                    return refusal("coordinator route changed after Windows token admission")
-                observe(
-                    cfg, captured_routing_dir, run_dir=_config.run_dir(), token=token,
-                    environment=effective_env, timeout=args.health_timeout, require_behavior=False,
-                )
-                if (routing.read_table(captured_routing_dir, strict=True) or {}) != expected_table:
-                    raise RuntimeError("coordinator preflight route changed")
-
-                def confirm_inactive(_table: dict[str, Any]) -> bool:
-                    return observe(
-                        cfg, captured_routing_dir, run_dir=_config.run_dir(), token=token,
-                        environment=effective_env, timeout=args.health_timeout, require_behavior=False,
-                    ) == {"state": "inactive", "generation": None}
-
-                options = {
-                    "verify_selected": require_selected_generation, "start_if_missing": False,
-                    "confirm_inactive": confirm_inactive, "expected_table": expected_table,
-                }
+                try:
+                    options = reconcile_options(
+                        cfg, captured_routing_dir, token=token, environment=effective_env,
+                        timeout=args.health_timeout, admitted_table=admitted_table,
+                    )
+                except CoordinatorTokenContextError as token_error:
+                    return refusal(str(token_error))
             run_selected = cast(Callable[..., dict[str, Any]], run_coordinator)
             source_result = run_selected(
                 cfg, captured_routing_dir, token=token,
