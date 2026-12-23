@@ -37,7 +37,7 @@ import zipfile
 import zlib
 from collections import Counter
 from collections.abc import Callable, Iterable
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, nullcontext, suppress
 from pathlib import Path
 from typing import Any, TextIO
 
@@ -193,34 +193,38 @@ def _validate_journal_location(journal_path: Path, corpus_root: Path) -> None:
 
 
 def _verify_existing_journal_content(path: Path) -> None:
-    """Refuse to append to an existing file that is not a newline-terminated journal."""
-    raw_bytes = path.read_bytes()
-    if not raw_bytes:
-        return
-    if not raw_bytes.endswith(b"\n"):
+    """Stream-validate an existing journal without loading its full history into RAM."""
+    saw_any = False
+    last_ended_nl = True
+    with path.open("rb") as fh:
+        for line_no, raw_line in enumerate(fh, 1):
+            saw_any = True
+            last_ended_nl = raw_line.endswith(b"\n")
+            try:
+                text = raw_line.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                raise ValueError(
+                    f"existing file is not a UTF-8 normalization journal: {path}"
+                ) from exc
+            stripped = text.strip()
+            if not stripped:
+                continue
+            try:
+                obj = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    f"existing file is not a normalization journal ({path}:{line_no})"
+                ) from exc
+            if (
+                not isinstance(obj, dict)
+                or obj.get("schema") != CORPUS_JOURNAL_SCHEMA
+                or obj.get("phase") not in ("intent", "outcome")
+            ):
+                raise ValueError(
+                    f"existing file is not a normalization journal ({path}:{line_no})"
+                )
+    if saw_any and not last_ended_nl:
         raise ValueError(f"existing normalization journal lacks trailing newline: {path}")
-    try:
-        text = raw_bytes.decode("utf-8")
-    except UnicodeDecodeError as exc:
-        raise ValueError(f"existing file is not a UTF-8 normalization journal: {path}") from exc
-    for line_no, raw in enumerate(text.splitlines(), 1):
-        stripped = raw.strip()
-        if not stripped:
-            continue
-        try:
-            obj = json.loads(stripped)
-        except json.JSONDecodeError as exc:
-            raise ValueError(
-                f"existing file is not a normalization journal ({path}:{line_no})"
-            ) from exc
-        if (
-            not isinstance(obj, dict)
-            or obj.get("schema") != CORPUS_JOURNAL_SCHEMA
-            or obj.get("phase") not in ("intent", "outcome")
-        ):
-            raise ValueError(
-                f"existing file is not a normalization journal ({path}:{line_no})"
-            )
 
 
 class _DurableJournal:
@@ -283,6 +287,14 @@ class _DurableJournal:
                 self._fh.close()
             self._fh = None
         self._stack.close()
+
+
+def _owned_dir_op(
+    store_index: ArchivedStoreIndex | None, directory: Path
+) -> Any:
+    if store_index is not None and store_index.root == directory:
+        return store_index.owned_dir_mutation()
+    return nullcontext()
 
 
 def _source_root_for_target(corpus_root: Path, source_key: str) -> Path:
@@ -380,9 +392,10 @@ def _extract_missing_sidecars_apply(
         skipped_existing: list[str] = []
         for member, data in staged.items():
             sc_name = f"{session_id}.{member}"
-            pub_state, did_create = _publish_bytes_exclusive(
-                admitted, sc_name, data, access_source=archive_path
-            )
+            with _owned_dir_op(store_index, admitted):
+                pub_state, did_create = _publish_bytes_exclusive(
+                    admitted, sc_name, data, access_source=archive_path
+                )
             if pub_state == "permissions_not_preservable":
                 return "skipped_permissions_not_preservable", {
                     "reason": "cannot_preserve_archive_read_access",
@@ -475,9 +488,10 @@ def _repack_wrapped_archive_apply(
         created_stage = False
         created_tmp = False
         replaced = False
-        with publication_directory(admitted, create=False) as pub:
-            pub.mkdir(stage_name, private=True)
-            created_stage = True
+        with _owned_dir_op(store_index, admitted):
+            with publication_directory(admitted, create=False) as pub:
+                pub.mkdir(stage_name, private=True)
+                created_stage = True
         try:
             extract_dir = stage_parent / "extract"
             extract_dir.mkdir(mode=0o700)
@@ -493,13 +507,14 @@ def _repack_wrapped_archive_apply(
 
             # Stage in `store` with private creation (owner-only DACL on Windows / 0600 POSIX),
             # flush data to disk, then restore original archive permissions / Windows DACL.
-            with publication_directory(admitted, create=False) as pub:
-                with pub.create(publish_name, mode=0o600) as out_fh:
-                    created_tmp = True
-                    with private_archive.open("rb") as in_fh:
-                        shutil.copyfileobj(in_fh, out_fh, length=1024 * 1024)
-                    out_fh.flush()
-                    os.fsync(out_fh.fileno())
+            with _owned_dir_op(store_index, admitted):
+                with publication_directory(admitted, create=False) as pub:
+                    with pub.create(publish_name, mode=0o600) as out_fh:
+                        created_tmp = True
+                        with private_archive.open("rb") as in_fh:
+                            shutil.copyfileobj(in_fh, out_fh, length=1024 * 1024)
+                        out_fh.flush()
+                        os.fsync(out_fh.fileno())
 
             if sys.platform == "win32":
                 if not _copy_windows_dacl(archive_path, publish_tmp):
@@ -521,20 +536,23 @@ def _repack_wrapped_archive_apply(
             ):
                 return "skipped_source_changed", {}
 
-            with publication_directory(admitted, create=False) as pub:
-                pub.replace(publish_name, archive_path.name)
-                created_tmp = False
-                replaced = True
+            with _owned_dir_op(store_index, admitted):
+                with publication_directory(admitted, create=False) as pub:
+                    pub.replace(publish_name, archive_path.name)
+                    created_tmp = False
+                    replaced = True
             return "applied", {
                 "members": len(verified_digests),
                 "events_sha256": verified_digests[sessions.EVENTS_MEMBER].sha256,
             }
         finally:
-            if created_tmp:
-                with suppress(OSError):
-                    publish_tmp.unlink()
-            if created_stage:
-                shutil.rmtree(stage_parent, ignore_errors=True)
+            if created_tmp or created_stage:
+                with _owned_dir_op(store_index, admitted):
+                    if created_tmp:
+                        with suppress(OSError):
+                            publish_tmp.unlink()
+                    if created_stage:
+                        shutil.rmtree(stage_parent, ignore_errors=True)
             if replaced and store_index is not None and store_index.root == admitted:
                 store_index.record_replaced_archive(session_id, archive_path)
 

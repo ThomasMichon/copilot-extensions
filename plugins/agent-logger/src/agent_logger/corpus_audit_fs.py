@@ -9,6 +9,8 @@ import tarfile
 import tempfile
 import zipfile
 import zlib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from agent_logger import sessions
@@ -424,18 +426,33 @@ class ArchivedStoreIndex:
             found[member] = cand
         return found
 
+    @contextmanager
+    def owned_dir_mutation(self) -> Iterator[None]:
+        """Advance cached dir stamp across an owned staging op without masking external edits."""
+        was_fresh = (
+            self._dir_stamp is not None and self._dir_stamp == self._current_dir_stamp()
+        )
+        try:
+            yield
+        finally:
+            if was_fresh:
+                self._dir_stamp = self._current_dir_stamp()
+
     def record_published_sidecar(self, session_id: str, member: str, path: Path) -> None:
         """Record a sidecar published by this run and refresh the directory stamp."""
+        was_fresh = (
+            self._dir_stamp is not None and self._dir_stamp == self._current_dir_stamp()
+        )
         self._sidecars.setdefault(self._key(session_id), {})[member] = path
-        self._dir_stamp = self._current_dir_stamp()
+        if was_fresh:
+            self._dir_stamp = self._current_dir_stamp()
 
     def record_replaced_archive(self, session_id: str, path: Path) -> None:
-        """Refresh index state after this run atomically replaces an archive in place."""
+        """Record an archive replaced in place by this run."""
         bucket = self._archives.setdefault(self._key(session_id), [])
         if path not in bucket:
             bucket.append(path)
             bucket.sort(key=lambda p: p.name)
-        self._dir_stamp = self._current_dir_stamp()
 
 
 def archive_set_for_id(

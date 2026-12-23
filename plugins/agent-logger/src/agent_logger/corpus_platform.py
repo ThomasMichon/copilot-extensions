@@ -89,10 +89,6 @@ def copy_windows_owner_and_dacl(source: Path, dest: Path) -> bool:
     advapi.GetNamedSecurityInfoW.restype = wintypes.DWORD
     advapi.EqualSid.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     advapi.EqualSid.restype = wintypes.BOOL
-    advapi.GetSecurityDescriptorControl.argtypes = [
-        ctypes.c_void_p, ctypes.POINTER(wintypes.WORD), ctypes.POINTER(wintypes.DWORD),
-    ]
-    advapi.GetSecurityDescriptorControl.restype = wintypes.BOOL
     advapi.SetNamedSecurityInfoW.argtypes = [
         wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD,
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
@@ -120,13 +116,10 @@ def copy_windows_owner_and_dacl(source: Path, dest: Path) -> bool:
             same_owner = bool(
                 src_owner.value and dst_owner.value and advapi.EqualSid(src_owner, dst_owner)
             )
-            control = wintypes.WORD()
-            revision = wintypes.DWORD()
-            if not advapi.GetSecurityDescriptorControl(
-                src_desc, ctypes.byref(control), ctypes.byref(revision)
-            ):
-                return False
-            sec_info = 0x00000004 | (0x80000000 if (control.value & 0x1000) else 0x20000000)
+            # Always apply PROTECTED_DACL_SECURITY_INFORMATION (0x80000000) so
+            # copying an unprotected restrictive DACL from a moved archive never
+            # inherits broader access grants from the destination's parent dir.
+            sec_info = 0x00000004 | 0x80000000
             owner_arg = None
             if not same_owner:
                 if not src_owner.value:

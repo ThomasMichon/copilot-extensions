@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import stat
+import sys
 import time
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -13,8 +16,15 @@ import pytest
 
 from agent_logger import sessions
 from agent_logger.corpus_audit_fs import ArchivedStoreIndex, read_present_sidecars_bounded
-from agent_logger.corpus_normalize import normalize_corpus
-from agent_logger.corpus_platform import platform_supports_acl_preservation
+from agent_logger.corpus_normalize import (
+    CORPUS_JOURNAL_SCHEMA,
+    _verify_existing_journal_content,
+    normalize_corpus,
+)
+from agent_logger.corpus_platform import (
+    copy_windows_owner_and_dacl,
+    platform_supports_acl_preservation,
+)
 from agent_logger.session_codecs import ArchiveMemberDigest, Codec, TarGzCodec
 
 
@@ -79,7 +89,7 @@ def test_archived_store_index_avoids_quadratic_scans_and_invalidates_on_change(
     arc = host / "archived"
     stage = tmp_path / "_stage"
 
-    # Populate 6 actionable live overlaps + 6 actionable missing-sidecar sessions.
+    # Populate 6 live overlaps + 6 missing-sidecar sessions + 4 wrapped archives.
     for i in range(6):
         sid = f"sess-overlap-{i}"
         sdir = _make_live_session(ss, sid)
@@ -90,6 +100,12 @@ def test_archived_store_index_avoids_quadratic_scans_and_invalidates_on_change(
         sdir = _make_live_session(stage, sid)
         sessions.archive_session(sdir, arc, codec="targz")
         (arc / f"{sid}.workspace.yaml").unlink()
+    for i in range(4):
+        sid = f"sess-wrap-{i}"
+        ev_bytes = "\n".join(json.dumps(e) for e in _sample_events(sid)).encode() + b"\n"
+        with zipfile.ZipFile(arc / f"{sid}.zip", "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(f"{sid}/events.jsonl", ev_bytes)
+            zf.writestr(f"{sid}/workspace.yaml", f"id: {sid}\n".encode())
     _set_age(arc)
 
     archived_scans_after_audit = 0
@@ -99,7 +115,11 @@ def test_archived_store_index_avoids_quadratic_scans_and_invalidates_on_change(
 
     def _counting_scandir(path: Any = ".") -> Any:
         nonlocal archived_scans_after_audit
-        if in_apply_phase and Path(path).resolve() == real_arc:
+        if (
+            in_apply_phase
+            and isinstance(path, (str, os.PathLike))
+            and Path(path).resolve() == real_arc
+        ):
             archived_scans_after_audit += 1
         return orig_scandir(path)
 
@@ -115,15 +135,41 @@ def test_archived_store_index_avoids_quadratic_scans_and_invalidates_on_change(
         on_after_audit=_mark_apply,
     )
     if platform_supports_acl_preservation():
-        assert res["outcome_counts"] == {"applied": 12}
+        assert res["outcome_counts"] == {"applied": 16}
     else:
         assert res["outcome_counts"] == {
             "applied": 6,
-            "skipped_permissions_not_preservable": 6,
+            "skipped_permissions_not_preservable": 10,
         }
-    # Strictly O(1) directory scans across all 12 actionable sessions (1 probe
-    # for case-sensitivity + 1 initial index build, never O(N) per-session scans).
+    # Strictly O(1) directory scans across all 16 actionable sessions (6 live
+    # retirements + 6 sidecar extractions + 4 wrapped repacks).
     assert archived_scans_after_audit <= 2
+
+    # Refused sidecar publications (permissions_not_preservable after temp-file
+    # creation/unlink) must also keep the store index fresh across N sessions.
+    if platform_supports_acl_preservation():
+        for i in range(4):
+            (arc / f"sess-sc-{i}.workspace.yaml").unlink()
+        _set_age(arc)
+        monkeypatch.setattr(
+            "agent_logger.corpus_platform.copy_windows_owner_and_dacl",
+            lambda _s, _d: False,
+        )
+        monkeypatch.setattr(
+            "agent_logger.corpus_platform.preserve_posix_access",
+            lambda _s, _d: False,
+        )
+        archived_scans_after_audit = 0
+        in_apply_phase = False
+        refused = normalize_corpus(
+            corpus,
+            apply=True,
+            actions=["extract_missing_sidecars"],
+            writers_quiesced=True,
+            on_after_audit=_mark_apply,
+        )
+        assert refused["outcome_counts"] == {"skipped_permissions_not_preservable": 8}
+        assert archived_scans_after_audit <= 2
 
     # Verify external directory mutation invalidates the cached index cleanly.
     idx = ArchivedStoreIndex(real_arc)
@@ -268,3 +314,161 @@ def test_retire_live_overlap_removes_readonly_0555_session_directories(
         for dpath in (s_ro, files_dir, sub_dir):
             if dpath.exists():
                 os.chmod(dpath, stat.S_IRWXU)
+
+
+def test_existing_journal_validation_streams_without_read_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    journal = tmp_path / ".corpus-normalize-journal.jsonl"
+    row = json.dumps({"schema": CORPUS_JOURNAL_SCHEMA, "phase": "intent", "action": "test"})
+    journal.write_text((row + "\n") * 50, encoding="utf-8")
+
+    def _forbid_read_bytes(self: Path) -> bytes:
+        raise AssertionError("journal validation must stream instead of calling read_bytes")
+
+    monkeypatch.setattr(Path, "read_bytes", _forbid_read_bytes)
+    _verify_existing_journal_content(journal)
+
+    # Missing trailing newline and invalid UTF-8 are still caught incrementally.
+    no_nl = tmp_path / "no-nl.jsonl"
+    no_nl.write_text(row + "\n" + row, encoding="utf-8")
+    with pytest.raises(ValueError, match="trailing newline"):
+        _verify_existing_journal_content(no_nl)
+
+    bad_utf8 = tmp_path / "bad-utf8.jsonl"
+    bad_utf8.write_bytes(b"\xff\xfe\n")
+    with pytest.raises(ValueError, match="UTF-8"):
+        _verify_existing_journal_content(bad_utf8)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows DACL inheritance regression")
+def test_windows_dacl_copy_does_not_inherit_broader_parent_grants(tmp_path: Path) -> None:
+    if sys.platform != "win32":
+        return
+    from ctypes import wintypes
+
+    from agent_logger.sync.provenance import windows_extended_path
+
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi.GetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi.ConvertSidToStringSidW.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)
+    ]
+    advapi.ConvertSidToStringSidW.restype = wintypes.BOOL
+    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD,
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.ULONG),
+    ]
+    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+    advapi.GetSecurityDescriptorDacl.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL),
+    ]
+    advapi.GetSecurityDescriptorDacl.restype = wintypes.BOOL
+    advapi.SetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    advapi.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = [
+        ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+        ctypes.POINTER(wintypes.LPWSTR), ctypes.POINTER(wintypes.ULONG),
+    ]
+    advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW.restype = wintypes.BOOL
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel.LocalFree.restype = ctypes.c_void_p
+
+    def _owner_sid_str(p: Path) -> str:
+        owner, desc = ctypes.c_void_p(), ctypes.c_void_p()
+        err = advapi.GetNamedSecurityInfoW(
+            windows_extended_path(p), 1, 0x01,
+            ctypes.byref(owner), None, None, None, ctypes.byref(desc),
+        )
+        assert err == 0
+        try:
+            sid_ptr = wintypes.LPWSTR()
+            assert advapi.ConvertSidToStringSidW(owner, ctypes.byref(sid_ptr))
+            try:
+                assert sid_ptr.value is not None
+                return sid_ptr.value
+            finally:
+                kernel.LocalFree(sid_ptr)
+        finally:
+            kernel.LocalFree(desc)
+
+    def _apply_sddl_dacl(p: Path, sddl: str, *, protected: bool) -> None:
+        sd = ctypes.c_void_p()
+        assert advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl, 1, ctypes.byref(sd), None
+        )
+        try:
+            present, defaulted = wintypes.BOOL(), wintypes.BOOL()
+            dacl = ctypes.c_void_p()
+            assert advapi.GetSecurityDescriptorDacl(
+                sd, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)
+            )
+            sec_info = 0x00000004 | (0x80000000 if protected else 0x20000000)
+            assert (
+                advapi.SetNamedSecurityInfoW(
+                    windows_extended_path(p), 1, sec_info, None, None, dacl, None
+                )
+                == 0
+            )
+        finally:
+            kernel.LocalFree(sd)
+
+    def _dacl_sddl(p: Path) -> str:
+        dacl, desc = ctypes.c_void_p(), ctypes.c_void_p()
+        err = advapi.GetNamedSecurityInfoW(
+            windows_extended_path(p), 1, 0x04,
+            None, None, ctypes.byref(dacl), None, ctypes.byref(desc),
+        )
+        assert err == 0
+        try:
+            out = wintypes.LPWSTR()
+            assert advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                desc, 1, 0x04, ctypes.byref(out), None
+            )
+            try:
+                assert out.value is not None
+                return out.value
+            finally:
+                kernel.LocalFree(out)
+        finally:
+            kernel.LocalFree(desc)
+
+    restrictive_dir = tmp_path / "private_src"
+    permissive_dir = tmp_path / "shared_corpus"
+    restrictive_dir.mkdir()
+    permissive_dir.mkdir()
+    owner_sid = _owner_sid_str(restrictive_dir)
+
+    # Restrictive parent grants ONLY owner; permissive parent also grants Everyone (WD) read.
+    _apply_sddl_dacl(restrictive_dir, f"D:P(A;OICI;FA;;;{owner_sid})", protected=True)
+    _apply_sddl_dacl(
+        permissive_dir, f"D:P(A;OICI;FA;;;{owner_sid})(A;OICI;FR;;;WD)", protected=True
+    )
+
+    # Create file inside restrictive_dir (inherits restrictive DACL, stays unprotected),
+    # then move it into permissive_dir (NTFS move preserves the unprotected restrictive DACL).
+    src_file = restrictive_dir / "moved.tar.gz"
+    src_file.write_bytes(b"archive-bytes")
+    moved_src = permissive_dir / "moved.tar.gz"
+    os.rename(src_file, moved_src)
+    assert ";WD)" not in _dacl_sddl(moved_src)
+
+    # Replacement/sidecar created in permissive_dir starts with Everyone read inherited;
+    # copying moved_src's DACL MUST NOT retain or re-inherit Everyone (WD) read!
+    dest_file = permissive_dir / "moved.workspace.yaml"
+    dest_file.write_bytes(b"id: moved\n")
+    assert copy_windows_owner_and_dacl(moved_src, dest_file) is True
+    dest_sddl = _dacl_sddl(dest_file)
+    assert ";WD)" not in dest_sddl
+    assert "S-1-1-0" not in dest_sddl
