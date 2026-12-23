@@ -1,0 +1,9 @@
+{
+  "comment": "Document artifact-storage preference discovery order and sandbox=allow-scripts self-contained HTML preference in managing-artifacts",
+  "changes": [
+    {
+      "plugin": "agent-conduct-guidance",
+      "type": "patch"
+    }
+  ]
+}

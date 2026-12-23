@@ -13,12 +13,27 @@ current task. It is the single guide for classification, configurable defaults,
 custody/disposition, user-delivery receipts and finalization versus cleanup.
 
 1. Identify who needs the result, in which sessions and on which machines.
-   Resolve the owner's effective preferences before using a generic default.
-   Honor supported explicit destinations. Never duplicate into a second home
-   for convenience or put private state in a shared harness.
+   Discover and resolve the owner's effective artifact-storage preferences
+   before falling back to a generic default: check an explicit request
+   destination first, then any authoritative storage/organization profile
+   declared in the bound knowledge repository's `AGENTS.md` (for example, a
+   user-maintained OneDrive organization profile such as
+   `<OneDrive>/Apps/Copilot/OneDrive.md`), then
+   `<knowledge-worktree>/.copilot-extensions/artifact-storage.json` (queried
+   inertly via `agent-worktrees resource-producer output-resolve --json` with
+   verified `owner_roots`) for target preference or when no organization
+   profile governs placement. Do not invent a parallel folder convention that
+   conflicts with an authoritative organization profile. Never duplicate into a
+   second home for convenience or put private state in a shared harness.
 2. Confirm account, authorized provider, content scope and retention.
    Register custody through the existing owner; disclose missing enforcement
-   rather than inventing a claim or path.
+   rather than inventing a claim or path. For **rich-content shareable
+   artifacts** (reports, dashboards, evaluations, briefings, or mockups),
+   prefer a **single self-contained HTML file compatible with
+   `<iframe sandbox="allow-scripts">`** — all CSS, JS, SVG, and media inline;
+   zero external network/CDN requests; zero `localStorage`, `sessionStorage`,
+   `document.cookie`, `history.pushState`/`replaceState`, popups, or top-level
+   navigation; and a static-readable fallback when scripts do not execute.
 3. For user output, [stage, deliver and verify](../../docs/artifact-lifecycle.md#stage-deliver-verify).
    For a configured local OneDrive sync folder, copy the finished file
    normally without overwriting, then verify the destination. Choose this
