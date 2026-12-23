@@ -189,6 +189,7 @@ def _cmd_control_readiness(args: argparse.Namespace) -> int:
     authority = client_authority(args)
     explicit_url = getattr(args, "url", None)
     explicit_token = getattr(args, "token", None)
+    discovery = {"token": explicit_token} if explicit_token else {}
     shared_flag = bool(getattr(args, "shared", False))
     use_shared_control = False
 
@@ -197,7 +198,7 @@ def _cmd_control_readiness(args: argparse.Namespace) -> int:
         data_token = explicit_token or _config.client_token()
         use_shared_control = shared_flag or authority == "central"
     elif authority == "local":
-        url = _config.client_url(local=True)
+        url = _config.client_url(local=True, **discovery)
         data_token = explicit_token or _config.client_token()
     elif authority == "central" or shared_flag:
         surl = _config.shared_url()
@@ -221,12 +222,12 @@ def _cmd_control_readiness(args: argparse.Namespace) -> int:
         data_token = explicit_token or _config.shared_token()
     else:
         surl = _config.shared_url()
-        if surl and not _config.primary_responsive(_live_local_coordinator):
+        if surl and not _config.primary_responsive(lambda: _live_local_coordinator(**discovery)):
             url = surl
             data_token = explicit_token or _config.shared_token()
             use_shared_control = True
         else:
-            url = _config.client_url()
+            url = _config.client_url(**discovery)
             data_token = explicit_token or _config.client_token()
 
     probe = resolve_control_source(args, shared=use_shared_control)
@@ -254,7 +255,7 @@ def _cmd_print_endpoint(args: argparse.Namespace) -> int:
     to discover the dynamic loopback port to port-forward to for SSH failover.
     Local-only: it reports *this* host's coordinator, never a failover target.
     """
-    print(_resolve_cli_module().client_url())
+    print(_resolve_cli_module().client_url(**({"token": args.token} if getattr(args, "token", None) else {})))
     return 0
 
 
@@ -445,6 +446,7 @@ def _cmd_cutover(
     from zdd.cutover import CutoverOrchestrator
     from .action_controls import action_decision
     from .install_paths import INSTALL_DIR_ENV, install_dir
+    from .windows_coordinator_owner import CoordinatorTokenContextError, require_routed_owner
     if source_replacement and reconcile_existing:
         raise ValueError("coordinator replacement modes cannot be combined")
     if source_replacement:
@@ -633,8 +635,10 @@ def _cmd_cutover(
         )
         from .cutover_process import CoordinatorProcess, is_windows
 
-        process_class = cast(Callable[[Any], Any], CoordinatorProcess)
-        handle = process_class(launcher) if is_windows() else launcher
+        handle = (
+            CoordinatorProcess(launcher, require_same_token=source_replacement or reconcile_existing)
+            if is_windows() else launcher
+        )
         spawned[port] = handle
         return handle
 
@@ -698,34 +702,30 @@ def _cmd_cutover(
         if not admitted():
             return 3
         ordinary = not (source_replacement or reconcile_existing)
+        admitted_table = None
+        if not ordinary:
+            try:
+                admitted_table = require_routed_owner(captured_routing_dir)
+            except CoordinatorTokenContextError as token_error:
+                return refusal(str(token_error))
         if not getattr(args, "recover", False) and (error := _config.reconcile_route_error(captured_routing_dir, recover_empty=ordinary)):
             return refusal(error)
         if source_replacement or reconcile_existing:
             from .source_start import run_coordinator
 
-            options: dict[str, Any] = {}
+            options: dict[str, Any] = (
+                {} if admitted_table is None else {"expected_table": admitted_table}
+            )
             if reconcile_existing:
-                from .coordinator_observation import observe
-                from .source_start import require_selected_generation
+                from .source_coordinator_options import reconcile_options
 
-                expected_table = routing.read_table(captured_routing_dir, strict=True) or {}
-                observe(
-                    cfg, captured_routing_dir, run_dir=_config.run_dir(), token=token,
-                    environment=effective_env, timeout=args.health_timeout, require_behavior=False,
-                )
-                if (routing.read_table(captured_routing_dir, strict=True) or {}) != expected_table:
-                    raise RuntimeError("coordinator preflight route changed")
-
-                def confirm_inactive(_table: dict[str, Any]) -> bool:
-                    return observe(
-                        cfg, captured_routing_dir, run_dir=_config.run_dir(), token=token,
-                        environment=effective_env, timeout=args.health_timeout, require_behavior=False,
-                    ) == {"state": "inactive", "generation": None}
-
-                options = {
-                    "verify_selected": require_selected_generation, "start_if_missing": False,
-                    "confirm_inactive": confirm_inactive, "expected_table": expected_table,
-                }
+                try:
+                    options = reconcile_options(
+                        cfg, captured_routing_dir, token=token, environment=effective_env,
+                        timeout=args.health_timeout, admitted_table=admitted_table,
+                    )
+                except CoordinatorTokenContextError as token_error:
+                    return refusal(str(token_error))
             run_selected = cast(Callable[..., dict[str, Any]], run_coordinator)
             source_result = run_selected(
                 cfg, captured_routing_dir, token=token,

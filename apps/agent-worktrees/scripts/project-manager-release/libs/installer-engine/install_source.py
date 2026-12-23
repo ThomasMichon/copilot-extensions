@@ -582,6 +582,17 @@ def install_application(
                     raise engine.ContentRepairRequired(
                         "application declaration gained runtime_scope; select a distinct repair generation"
                     )
+                if (
+                    component == "agent-containers"
+                    and declaration.get("name") == component
+                    and declaration.get("start") == []
+                    and installed.get("start") == ["__source-start"]
+                    and {**installed, "start": []} == declaration
+                ):
+                    raise engine.ContentRepairRequired(
+                        "agent-containers removed its no-op start callback; "
+                        "select a distinct repair generation"
+                    )
                 raise _ApplicationDeclarationConflict(
                     "application declaration differs from its completed slot; "
                     "select a distinct repair generation"

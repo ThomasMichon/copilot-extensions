@@ -3936,6 +3936,33 @@ def test_application_adapter_requires_explicit_repair_for_changed_callbacks(appl
     assert json.loads((repaired / "application.json").read_text()) == declaration
 
 
+@pytest.mark.parametrize("unrelated_change", [False, True])
+def test_containers_rollback_repairs_only_removed_noop_start(
+    application_adapter: SimpleNamespace, unrelated_change: bool,
+) -> None:
+    fixture = application_adapter
+    old_path = fixture.old / "application.json"
+    incoming_path = fixture.application / "application.json"
+    installed = json.loads(old_path.read_text())
+    installed.update(name="agent-containers", commands=["agent-containers"], start=["__source-start"])
+    declaration = {**installed, "start": []}
+    if unrelated_change:
+        declaration["setup"] = ["--changed"]
+    old_path.write_text(json.dumps(installed))
+    incoming_path.write_text(json.dumps(declaration))
+
+    if unrelated_change:
+        with pytest.raises(fixture.source.engine.ContentRepairRequired, match="distinct repair generation"):
+            fixture.install(component="agent-containers")
+        assert fixture.children == []
+    else:
+        selected = Path(fixture.install(component="agent-containers")["slot"])
+        assert selected.name.startswith(fixture.old.name + ".repair.")
+        assert fixture.children == [selected.name]
+        assert json.loads((selected / "application.json").read_text()) == declaration
+    assert json.loads(old_path.read_text()) == installed
+
+
 @pytest.mark.parametrize("damage", ["health", "content", "missing", "malformed", "different"])
 def test_application_adapter_automatically_repairs_only_preexecution_incumbent_damage(
     application_adapter: SimpleNamespace, damage: str,

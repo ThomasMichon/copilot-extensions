@@ -174,6 +174,30 @@ Capability detection and Source startup share one selected interpreter, retainin
 the existing unsupported-probe fallback without treating startup-action failures
 as permission to start a classic lane.
 
+On Windows, the active coordinator in the selected installation declares that
+installation's current cutover owner: the caller must match its native token
+user and elevation and be able to query, synchronize with, and control the
+recorded process identity. Source startup checks before scheduled-launcher
+changes and again under the coordinator start lock. A reachable HTTP endpoint
+does not prove process authority. A token-context refusal leaves the active
+route and coordinator untouched; use the existing owner path for that
+installation instead of switching tokens. A replacement must pass the same
+native checks before it can become the active coordinator. The existing
+birth-identity, trampoline and graceful retirement checks still apply.
+The checks are confined to explicit Windows startup and replacement. They use
+short-lived local kernel handles, without spawning helpers, polling a token, or
+adding work to task submission and coordinator request handling. A denied
+control handle adds at most one query-only observation, which can disprove a
+stale identity but cannot authorize control of a live matching one.
+
+Client discovery is separate from process control. If Windows denies a process
+query for the selected listener, clients can still use the route when native
+listener and kernel birth evidence match, the coordinator's own health response
+confirms the selected active slot through the configured client authentication
+path, and a final read confirms the route did not change. The normal same-token
+client path does not add a health round trip. This additional read-only path does
+not admit startup, cutover, or retirement.
+
 A classic lane observes selected-version/profile supersession at a cycle
 boundary and leaves its loop without stopping its workers. An ordinary ensure
 waits for its own completed cycle. The installer and Source startup wait up to
