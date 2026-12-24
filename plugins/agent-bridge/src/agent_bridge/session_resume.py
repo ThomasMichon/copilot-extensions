@@ -293,6 +293,7 @@ class _SessionResumeMixin:
             async def register_retained_native() -> None:
                 from . import worktree_lineage
 
+                child_copilot_home = (session.target.env or {}).get("COPILOT_HOME")
                 if current() is None:
                     if (
                         session.target.type == "local"
@@ -306,6 +307,7 @@ class _SessionResumeMixin:
                                 session.acp_session_id,
                                 pid=session.pid,
                                 worktree_dir=session.target.cwd,
+                                copilot_home=child_copilot_home,
                             )
                         )
                         try:
@@ -334,6 +336,7 @@ class _SessionResumeMixin:
                         pid=hosted["child"]["pid"] if hosted is not None else session.pid,
                         worktree_dir=session.target.cwd,
                         hosted_activation=hosted,
+                        copilot_home=child_copilot_home,
                     ):
                         raise ValueError("Retained native registration was not confirmed")
                 except Exception:

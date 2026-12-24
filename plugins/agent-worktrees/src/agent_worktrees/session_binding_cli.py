@@ -419,6 +419,8 @@ def cmd_register_session(args: argparse.Namespace) -> int:
     linked_handoff = None
     native_witness = native_lifecycle_source.witness(payload, resident=resident_environment)
     source_identity = native_lifecycle_source.start_identity(session_id, native_witness)
+    if source_identity is None and payload is None and not resident_environment and isinstance(pid, int) and pid > 0:
+        source_identity = native_lifecycle_source.retained_start_identity(session_id, pid)
     try:
         linked_handoff = getattr(tracking, "register_session")(
             wt_id,

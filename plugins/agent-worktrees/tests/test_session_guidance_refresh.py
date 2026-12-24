@@ -18,14 +18,18 @@ import test_creation_tail_repair as fixture_source
 from agent_worktrees import (
     __main__ as core,
     config as cfg,
+    config_authority,
     context_cli,
     launch_seed_state,
+    native_lifecycle_source,
     output,
     procs,
+    related,
     session_binding_cli,
     session_guidance_refresh,
     sessions,
     tracking,
+    tracking_write,
     worktree_trust,
 )
 
@@ -261,3 +265,227 @@ def test_refresh_skips_missing_session_state_directory_without_creating_it(
         config, record, missing_id, source="repair-pair",
     ) is False
     assert not (fx.copilot_home / "session-state" / missing_id).exists()
+
+
+def test_refresh_preserves_ready_payload_catalog_under_installed_wheel_layout(
+    unpaired_with_session: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fx = unpaired_with_session
+    with output.capture_json_output():
+        code = context_cli.cmd_knowledge_dispatch([
+            "repair-pair",
+            "--worktree-id", fx.record.worktree_id,
+            "--apply",
+            "--creation-nonce", fx.record.creation_nonce,
+            "--json",
+        ])
+    assert code == 0
+
+    # Seed existing guidance with a real, ready payload command catalog (as written at sessionStart).
+    ready_payload = {
+        "schema": "copilot-extensions.session-command-catalog",
+        "version": 1,
+        "plugin": "agent-worktrees",
+        "payload": {"provenance": "payload-local"},
+        "commands": [
+            {
+                "id": "agent-worktrees",
+                "argv": ["/installed-plugins/agent-worktrees/bin/payload/agent-worktrees"],
+                "shell": "direct",
+                "purpose": "Manage worktrees",
+                "availability": "ready",
+            }
+        ],
+        "binding": {"status": "selected", "version": 1},
+        "residentControl": {"version": 1, "pluginId": "agent-worktrees"},
+    }
+    ts_ms = int(time.time() * 1000) + 10_000
+    marker = json.dumps({"launchKey": "b" * 64, "timestamp": ts_ms})
+    fx.guidance_path.write_text(
+        "# Agent Worktrees session guidance\n\n"
+        "## agent-worktrees session command catalog\n\n"
+        "Invoke `agent-worktrees` directly on `PATH`.\n\n"
+        f"```json\n{json.dumps(ready_payload, sort_keys=True)}\n```\n\n"
+        f"Checkout: repo=harness; id={fx.record.worktree_id}; role=unpaired.\n"
+        f"\n<!-- agent-worktrees:session-guidance {marker} -->\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+    # Simulate an installed-wheel hook_client whose _runtime_assets lacks bin/payload/.
+    real_hook_client = core._load_hook_client_module()
+    assert real_hook_client is not None
+    unbundled_catalog = {
+        "schema": "copilot-extensions.session-command-catalog",
+        "version": 1,
+        "plugin": "agent-worktrees",
+        "payload": {"provenance": "payload-local"},
+        "commands": [
+            {
+                "id": "agent-worktrees",
+                "argv": ["/site-packages/agent_worktrees/_runtime_assets/bin/payload/agent-worktrees"],
+                "shell": "direct",
+                "purpose": "Manage worktrees",
+                "availability": "unavailable",
+            }
+        ],
+        "binding": {"status": "unresolved", "version": 1},
+    }
+    real_enrich = real_hook_client._enrich_session_payload
+
+    def _wheel_enrich(payload: dict[str, Any]) -> dict[str, Any]:
+        enriched = dict(real_enrich(payload))
+        meta = dict(enriched.get("_agentWorktrees") or {})
+        meta["commandCatalog"] = (
+            "## agent-worktrees session command catalog\n\n"
+            "Invoke `agent-worktrees` directly on `PATH`.\n\n"
+            f"```json\n{json.dumps(unbundled_catalog, sort_keys=True)}\n```"
+        )
+        enriched["_agentWorktrees"] = meta
+        return enriched
+
+    monkeypatch.setattr(real_hook_client, "_enrich_session_payload", _wheel_enrich)
+    monkeypatch.setattr(core, "_load_hook_client_module", lambda: real_hook_client)
+
+    config = cfg.load_config(include_control_plane_related_pr=False)
+    record = tracking.load_record(fx.record.yaml_path)
+    assert session_guidance_refresh.refresh_session_guidance(
+        config, record, fx.session_id, source="repair-pair",
+    ) is True
+
+    after_text = fx.guidance_path.read_text(encoding="utf-8")
+    assert "/installed-plugins/agent-worktrees/bin/payload/agent-worktrees" in after_text
+    assert '"availability": "ready"' in after_text
+    assert "_runtime_assets/bin/payload" not in after_text
+    assert '"residentControl"' in after_text
+    assert "role=harness" in after_text
+    assert f"KnowledgePair: role=knowledge; id={fx.record.worktree_id}-k;" in after_text
+
+
+def test_batch_refresh_resolves_active_plugin_graph_once_across_multiple_sessions(
+    unpaired_with_session: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fx = unpaired_with_session
+    second_id = "sess-repair-4444-5555-6666"
+    record = tracking.load_record(fx.record.yaml_path)
+    if record.sessions is None:
+        record.sessions = []
+    record.sessions.append(
+        tracking.SessionEntry(
+            session_id=second_id,
+            started_at="2026-12-23T00:01:00+00:00",
+            state="active",
+        )
+    )
+    tracking.save_record(record)
+    _seed_stale_guidance(fx.copilot_home, second_id, record.worktree_id, fx.initial_ts)
+
+    monkeypatch.delenv(related.INSTALLED_PLUGINS_ENV, raising=False)
+    scan_calls = 0
+    real_resolve = related.resolve_active_plugins
+
+    def _counting_resolve(*args: Any, **kwargs: Any) -> Any:
+        nonlocal scan_calls
+        scan_calls += 1
+        return real_resolve(*args, **kwargs)
+
+    monkeypatch.setattr(related, "resolve_active_plugins", _counting_resolve)
+
+    config = cfg.load_config(include_control_plane_related_pr=False)
+    refreshed = session_guidance_refresh.refresh_worktree_session_guidance(
+        config, record, source="repair-pair",
+    )
+    assert refreshed == [fx.session_id, second_id]
+    assert scan_calls == 1
+
+
+def test_source_bound_resume_corroborates_native_pid_and_refuses_uncorroborated(
+    unpaired_with_session: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fx = unpaired_with_session
+    with output.capture_json_output():
+        code = context_cli.cmd_knowledge_dispatch([
+            "repair-pair",
+            "--worktree-id", fx.record.worktree_id,
+            "--apply",
+            "--creation-nonce", fx.record.creation_nonce,
+            "--json",
+        ])
+    assert code == 0
+
+    # Add an existing source-bound activation so tracking_session_registration_write enforces source checks.
+    record = tracking.load_record(fx.record.yaml_path)
+    entry = record.session_entry(fx.session_id)
+    assert entry is not None
+    entry.activations.append(
+        tracking.SessionActivation(
+            ordinal=1,
+            started_at="2026-12-23T00:00:00+00:00",
+            start_recorded_at="2026-12-23T00:00:00+00:00",
+            start_source="hook:startup",
+            ended_at="2026-12-23T00:10:00+00:00",
+            source_identity="src-prior-activation",
+        )
+    )
+    tracking.save_record(record)
+
+    stale_ts = int(time.time() * 1000) + 20_000
+    _seed_stale_guidance(fx.copilot_home, fx.session_id, fx.record.worktree_id, stale_ts)
+
+    monkeypatch.setattr(session_binding_cli, "_spawn_status_updater", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        session_binding_cli, "_register_manager_owned_monitor_session", lambda *_a, **_k: True,
+    )
+    monkeypatch.setattr(worktree_trust, "ensure_record_trusted", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        config_authority, "require_registration_record_mutation", lambda *_a, **_k: None,
+    )
+    monkeypatch.setattr(
+        tracking_write, "read_lock_data", lambda *_a, **_k: None, raising=False,
+    )
+    monkeypatch.setattr(native_lifecycle_source, "start_identity", lambda *_a, **_k: None)
+
+    def _make_args(pid: int | None) -> argparse.Namespace:
+        return argparse.Namespace(
+            worktree_id=fx.record.worktree_id,
+            session_id=fx.session_id,
+            cwd=fx.record.worktree_path,
+            stdin=False,
+            pid=pid,
+            pane=None,
+            launch_id=None,
+            assignment_token=None,
+            emit_context=False,
+            handoff_token=None,
+            handoff_candidate_token=None,
+            hook_payload=None,
+            resident_environment=False,
+        )
+
+    # 1. Uncorroborated PID must be refused by real registration handler without weakening source checks.
+    capsys.readouterr()
+    monkeypatch.setattr(native_lifecycle_source, "retained_start_identity", lambda *_a, **_k: None)
+    assert session_binding_cli.cmd_register_session(_make_args(99999)) == 1
+    captured_out = capsys.readouterr()
+    assert "Registration source is unavailable or superseded" in (captured_out.out + captured_out.err)
+    assert "role=unpaired" in fx.guidance_path.read_text(encoding="utf-8")
+
+    # 2. Corroborated native PID succeeds through real registration handler and refreshes guidance.
+    monkeypatch.setattr(
+        native_lifecycle_source,
+        "retained_start_identity",
+        lambda sid, pid: "src-corroborated-resume" if sid == fx.session_id and pid == 4242 else None,
+    )
+    assert session_binding_cli.cmd_register_session(_make_args(4242)) == 0
+    after_text = fx.guidance_path.read_text(encoding="utf-8")
+    assert "role=harness" in after_text
+    assert f"KnowledgePair: role=knowledge; id={fx.record.worktree_id}-k;" in after_text
+    assert _marker_timestamp(after_text) > stale_ts
+    updated = tracking.load_record(fx.record.yaml_path)
+    updated_entry = updated.session_entry(fx.session_id)
+    assert updated_entry is not None
+    assert any(act.source_identity == "src-corroborated-resume" for act in updated_entry.activations)

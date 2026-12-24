@@ -89,8 +89,9 @@ async def test_local_acp_resume_calls_worktree_lineage_register_session(
         worktree_dir: str | None = None,
         owner_prefix: tuple[str, ...] | None = None,
         hosted_activation: dict[str, Any] | None = None,
+        copilot_home: str | None = None,
     ) -> bool:
-        del pane, owner_prefix, hosted_activation
+        del pane, owner_prefix, hosted_activation, copilot_home
         calls.append({
             "worktree_id": worktree_id,
             "session_id": session_id,
@@ -193,11 +194,12 @@ async def test_local_acp_resume_registration_does_not_block_event_loop(
     )
     entered = threading.Event()
     release = threading.Event()
-    progressed = False
+    released_in_time: list[bool] = []
+    resume_pending_when_peer_ran: list[bool] = []
 
     def _blocking_register(*_a: Any, **_k: Any) -> bool:
         entered.set()
-        assert release.wait(timeout=5.0)
+        released_in_time.append(release.wait(timeout=5.0))
         return True
 
     def _attach_client(s: Session, **_k: Any) -> bool:
@@ -218,20 +220,21 @@ async def test_local_acp_resume_registration_does_not_block_event_loop(
         AsyncMock(side_effect=_attach_client),
     )
 
-    async def _concurrent_peer() -> None:
-        nonlocal progressed
-        while not entered.is_set():
-            await asyncio.sleep(0.01)
-        progressed = True
-        release.set()
-
     async def _run_resume() -> None:
         await session_manager.resume_session(session.session_id, drain=False)
 
     resume_task: asyncio.Task[None] = asyncio.create_task(_run_resume())
+
+    async def _concurrent_peer() -> None:
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        resume_pending_when_peer_ran.append(not resume_task.done())
+        release.set()
+
     peer_task = asyncio.create_task(_concurrent_peer())
     await asyncio.gather(resume_task, peer_task)
-    assert progressed is True
+    assert released_in_time == [True]
+    assert resume_pending_when_peer_ran == [True]
 
 
 @pytest.mark.asyncio
@@ -288,3 +291,63 @@ async def test_local_acp_resume_settles_registration_on_cancellation(
     with pytest.raises(asyncio.CancelledError):
         await resume_task
     assert finished.is_set() is True
+
+
+@pytest.mark.asyncio
+async def test_local_acp_resume_propagates_target_copilot_home_without_changing_owner_routing(
+    session_manager: SessionManager,
+    tmp_db: Database,
+    mock_acp_client: Mock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    wt_dir = tmp_path / "wt-profile"
+    wt_dir.mkdir()
+    daemon_copilot = tmp_path / "daemon-copilot"
+    child_copilot = tmp_path / "child-copilot"
+    daemon_copilot.mkdir()
+    child_copilot.mkdir()
+    monkeypatch.setenv("COPILOT_HOME", str(daemon_copilot))
+    monkeypatch.setenv("AGENT_WORKTREES_HOME", str(tmp_path / "owner-home"))
+
+    session = _stopped_session(
+        session_manager,
+        tmp_db,
+        target_type="local",
+        cwd=str(wt_dir),
+        worktree_id="wt-profile",
+    )
+    session.target.env = {"COPILOT_HOME": str(child_copilot)}
+
+    captured: list[dict[str, Any]] = []
+
+    def _fake_subprocess_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured.append({"cmd": cmd, "env": dict(kwargs.get("env") or {}), "cwd": kwargs.get("cwd")})
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    def _attach_client(s: Session, **_k: Any) -> bool:
+        s.client = mock_acp_client
+        return True
+
+    monkeypatch.setattr("agent_bridge.worktree_lineage._agent_worktrees_launch_prefix", lambda: ["agent-worktrees"])
+    monkeypatch.setattr("agent_bridge.worktree_lineage.subprocess.run", _fake_subprocess_run)
+    monkeypatch.setattr(
+        "agent_bridge.hosting_policy.require_session_hosting", AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        "agent_bridge.hosting_policy.require_target_hosting", AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(session_manager, "_admit_relaunch", AsyncMock())
+    monkeypatch.setattr(
+        session_manager,
+        "_try_reattach_live_host",
+        AsyncMock(side_effect=_attach_client),
+    )
+
+    await session_manager.resume_session(session.session_id, drain=False)
+    assert len(captured) == 1
+    assert captured[0]["cmd"][:2] == ["agent-worktrees", "register-session"]
+    assert captured[0]["env"]["COPILOT_HOME"] == str(child_copilot)
+    assert captured[0]["env"]["AGENT_WORKTREES_HOME"] == str(tmp_path / "owner-home")

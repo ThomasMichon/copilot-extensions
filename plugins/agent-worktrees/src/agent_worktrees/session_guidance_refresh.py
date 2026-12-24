@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.metadata
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -11,7 +12,7 @@ from types import ModuleType
 from typing import Any
 
 from . import config as cfg
-from . import related_briefing, session_context, tracking
+from . import related, related_briefing, session_context, tracking
 
 
 def _package_version() -> str:
@@ -20,8 +21,78 @@ def _package_version() -> str:
     except importlib.metadata.PackageNotFoundError:
         return "0"
 
+
 _SESSION_IDENTIFIER = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,127})$")
 _GUIDANCE_MAX_BYTES = 16 * 1024
+_CATALOG_HEADING = "## agent-worktrees session command catalog"
+_CATALOG_SECTION_RE = re.compile(
+    r"(?ms)^## agent-worktrees session command catalog\r?\n.*?^```json\r?\n(\{.*?\})\r?\n```(?=\r?\n|$)"
+)
+_UNRESOLVED_PLUGIN_CONTEXT = object()
+
+
+def _parse_catalog_section(text: str | None) -> tuple[str, dict[str, Any]] | None:
+    if not isinstance(text, str) or _CATALOG_HEADING not in text:
+        return None
+    match = _CATALOG_SECTION_RE.search(text)
+    if match is None:
+        return None
+    try:
+        data = json.loads(match.group(1))
+    except ValueError:
+        return None
+    if (
+        not isinstance(data, dict)
+        or data.get("schema") != "copilot-extensions.session-command-catalog"
+        or data.get("version") != 1
+        or data.get("plugin") != "agent-worktrees"
+    ):
+        return None
+    return match.group(0), data
+
+
+def _catalog_is_ready(data: dict[str, Any]) -> bool:
+    commands = data.get("commands")
+    if not isinstance(commands, list) or not commands:
+        return False
+    return all(
+        isinstance(item, dict) and item.get("availability") == "ready"
+        for item in commands
+    )
+
+
+def _select_command_catalog(fresh_catalog: object, existing_guidance: str | None) -> str | None:
+    """Keep an existing attributable payload catalog when wheel enrichment lacks bin/."""
+    fresh = _parse_catalog_section(fresh_catalog if isinstance(fresh_catalog, str) else None)
+    if fresh is not None and _catalog_is_ready(fresh[1]):
+        return fresh[0]
+    existing = _parse_catalog_section(existing_guidance)
+    if existing is not None:
+        return existing[0]
+    return fresh[0] if fresh is not None else None
+
+
+def _resolve_plugin_context(home: Path) -> tuple[list[str], Any]:
+    """Resolve the active-plugin graph and related anchors once per refresh batch."""
+    using_override = bool(os.environ.get(related.INSTALLED_PLUGINS_ENV))
+    active_report: Any = None
+    scan_failed = False
+    if not using_override:
+        try:
+            copilot = cfg.copilot_home(fallback_home=home)
+            active_report = related.resolve_active_plugins(
+                home=home, copilot_home=copilot,
+            )
+        except (OSError, ValueError):
+            scan_failed = True
+    anchors = (
+        []
+        if scan_failed
+        else related.installed_plugin_related_anchors(
+            home=home, report=active_report,
+        )
+    )
+    return anchors, active_report
 
 
 def _valid_session_id(session_id: object) -> str | None:
@@ -133,6 +204,7 @@ def refresh_session_guidance(
     home: Path | None = None,
     pane_id: str | None = None,
     mux_session: str | None = None,
+    plugin_context: tuple[list[str], Any] | object = _UNRESOLVED_PLUGIN_CONTEXT,
 ) -> bool:
     """Recompute and rewrite exact-session guidance for an existing local session.
 
@@ -161,7 +233,18 @@ def refresh_session_guidance(
         target = hook_runtime.guidance_target(resolved_home, valid_id)
         if target is None:
             return False
+        read_fn = getattr(hook_runtime, "read_bounded_text", None)
+        existing_guidance = (
+            read_fn(target, limit=_GUIDANCE_MAX_BYTES)
+            if callable(read_fn) else None
+        )
         refresh_ts = _next_refresh_timestamp(target, hook_runtime)
+
+        if plugin_context is _UNRESOLVED_PLUGIN_CONTEXT:
+            plugin_anchors, active_report = _resolve_plugin_context(resolved_home)
+        else:
+            assert isinstance(plugin_context, tuple)
+            plugin_anchors, active_report = plugin_context
 
         registry_context = session_context.render_registry_context(
             config,
@@ -169,10 +252,17 @@ def refresh_session_guidance(
             cwd=target_cwd,
             pane_id=pane_id,
             mux_session=mux_session,
+            plugin_related_anchors=plugin_anchors,
         )
         message = f"[agent-worktrees] This Copilot session is bound.\n{registry_context}"
         message = related_briefing.augment_session_message(
-            message, config, record, cwd=target_cwd, session_id=valid_id,
+            message,
+            config,
+            record,
+            cwd=target_cwd,
+            session_id=valid_id,
+            plugin_related_anchors=plugin_anchors,
+            active_report=active_report,
         )
         machine_text = session_context.render_machine_context(config)
 
@@ -184,8 +274,15 @@ def refresh_session_guidance(
         }
         enriched = hook_client._enrich_session_payload(payload)
         meta = enriched.get("_agentWorktrees")
-        if isinstance(meta, dict) and not meta.get("pluginVersion"):
-            meta["pluginVersion"] = _package_version()
+        if isinstance(meta, dict):
+            if not meta.get("pluginVersion"):
+                meta["pluginVersion"] = _package_version()
+            selected_catalog = _select_command_catalog(
+                meta.get("commandCatalog"),
+                existing_guidance if isinstance(existing_guidance, str) else None,
+            )
+            if selected_catalog is not None:
+                meta["commandCatalog"] = selected_catalog
         reg_json = json.dumps({"additionalContext": message})
         mach_json = json.dumps({"additionalContext": machine_text})
         core._write_session_lifecycle_snapshot("register-session", enriched, reg_json)
@@ -248,10 +345,20 @@ def refresh_worktree_session_guidance(
     home: Path | None = None,
 ) -> list[str]:
     """Refresh guidance for every active/head session of ``record`` on disk."""
+    session_ids = worktree_session_ids(record)
+    if not session_ids:
+        return []
+    resolved_home = home or Path.home()
+    plugin_context = _resolve_plugin_context(resolved_home)
     refreshed: list[str] = []
-    for session_id in worktree_session_ids(record):
+    for session_id in session_ids:
         if refresh_session_guidance(
-            config, record, session_id, source=source, home=home,
+            config,
+            record,
+            session_id,
+            source=source,
+            home=resolved_home,
+            plugin_context=plugin_context,
         ):
             refreshed.append(session_id)
     return refreshed
