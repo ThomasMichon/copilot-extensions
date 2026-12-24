@@ -192,23 +192,78 @@ def test_atomic_write_private_handles_short_writes_and_rejects_zero_write(
 def test_store_binds_cache_dir_at_construction_across_env_switches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import os
+
     dir_a = tmp_path / "dir-a"
     dir_b = tmp_path / "dir-b"
+    abs_a = Path(os.path.abspath(os.fspath(dir_a)))
+    abs_b = Path(os.path.abspath(os.fspath(dir_b)))
     monkeypatch.delenv(TOKEN_CACHE_DISABLE_ENV, raising=False)
     monkeypatch.setenv(TOKEN_CACHE_DIR_ENV, str(dir_a))
 
     now = time.time()
     store_a = TokenCacheStore()
-    assert store_a.cache_dir == dir_a.resolve()
+    assert store_a.cache_dir == abs_a
     assert store_a.put("custom", "res-bind", "tok-a", now + 600.0, profile_fp="", now=now)
 
     # Switching AGENT_VAULT_TOKEN_CACHE_DIR must not redirect an existing store instance.
     monkeypatch.setenv(TOKEN_CACHE_DIR_ENV, str(dir_b))
-    assert store_a.cache_dir == dir_a.resolve()
+    assert store_a.cache_dir == abs_a
     assert store_a.get("custom", "res-bind", profile_fp="", now=now + 1.0) is not None
 
     # A new store bound to dir_b sees an empty directory, not dir_a's token.
     store_b = TokenCacheStore()
-    assert store_b.cache_dir == dir_b.resolve()
+    assert store_b.cache_dir == abs_b
     assert store_b.get("custom", "res-bind", profile_fp="", now=now + 1.0) is None
+
+
+def test_symlinked_cache_root_is_rejected_without_writing_to_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    real_target = tmp_path / "real-target"
+    real_target.mkdir()
+    link_dir = tmp_path / "link-cache"
+    try:
+        os.symlink(real_target, link_dir, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable in this environment")
+    monkeypatch.delenv(TOKEN_CACHE_DISABLE_ENV, raising=False)
+    store = TokenCacheStore(cache_dir=link_dir)
+    assert store.cache_dir == Path(os.path.abspath(os.fspath(link_dir)))
+    assert store.put("custom", "res-sym", "secret", time.time() + 600.0, profile_fp="") is None
+    assert list(real_target.iterdir()) == []
+
+
+def test_implicit_az_profile_switch_while_waiting_on_lock_returns_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache_dir = tmp_path / "implicit-switch"
+    az_dir = tmp_path / "az-implicit"
+    az_dir.mkdir()
+    profile = az_dir / "azureProfile.json"
+    profile.write_text('{"subscriptions":[{"id":"acct-old"}]}', encoding="utf-8")
+    monkeypatch.delenv(TOKEN_CACHE_DISABLE_ENV, raising=False)
+
+    now = time.time()
+    fp_old = token_cache.azure_profile_fingerprint(az_dir)
+    store = TokenCacheStore(cache_dir=cache_dir)
+    assert store.put("az", "res-imp", "old-acct-tok", now + 600.0, profile_fp=fp_old, now=now)
+
+    # Simulate profile changing between pre-lock fingerprint capture and post-lock validation.
+    real_fp = token_cache.azure_profile_fingerprint
+    calls = {"n": 0}
+
+    def flipping_fp(d: Path | None = None) -> str:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            profile.write_text('{"subscriptions":[{"id":"acct-new"}]}', encoding="utf-8")
+        return real_fp(d)
+
+    monkeypatch.setattr(token_cache, "azure_profile_fingerprint", flipping_fp)
+    res = store.get_or_mint("az", "res-imp", profile_fp=None, az_dir=az_dir, now=now + 1.0)
+    assert res["ok"] is False
+    assert res["code"] == "az_profile_mismatch"
+
 

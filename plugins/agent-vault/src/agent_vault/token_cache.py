@@ -440,7 +440,7 @@ class TokenCacheStore:
         max_ttl_s: float = DEFAULT_MAX_TTL_S,
         expiry_margin_s: float = DEFAULT_EXPIRY_MARGIN_S,
     ) -> None:
-        self._cache_dir = resolve_token_cache_dir(cache_dir).resolve()
+        self._cache_dir = Path(os.path.abspath(os.fspath(resolve_token_cache_dir(cache_dir))))
         self._max_ttl_s = max_ttl_s
         self._expiry_margin_s = expiry_margin_s
         self._guard = threading.Lock()
@@ -791,11 +791,12 @@ class TokenCacheStore:
                     "resource": res,
                     "error": "invalid non-finite current timestamp",
                 }
-            # When an explicit profile_fp was supplied for Azure, verify it still matches
-            # az_dir before returning a warm cache hit or minting under a different account.
-            if prov == "az" and profile_fp is not None:
+            # Verify the live Azure profile still matches fp_before after acquiring
+            # the single-flight lock (for both explicit and implicit profile calls)
+            # so an account switch while waiting cannot return the previous account's token.
+            if prov == "az":
                 local_fp = azure_profile_fingerprint(az_dir)
-                if local_fp != profile_fp:
+                if local_fp != fp_before:
                     return {
                         "ok": False,
                         "code": "az_profile_mismatch",
