@@ -23,6 +23,8 @@ def _install_forbidden_seams(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "_ssh_session", _forbidden)
     monkeypatch.setattr(cli, "_interactive_ssh", _forbidden)
     monkeypatch.setattr(copilot_detach, "_codespace", _forbidden)
+    monkeypatch.setattr(copilot_detach, "plan_for", _forbidden)
+    monkeypatch.setattr("agent_codespaces.config.load_merged_config", _forbidden)
     monkeypatch.setattr(copilot_venue, "claim_or_exit_code", _forbidden)
     monkeypatch.setattr(owner, "get_hold", _forbidden)
     monkeypatch.setattr(owner, "list_holds", _forbidden)
