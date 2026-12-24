@@ -1,9 +1,0 @@
-{
-  "comment": "Allow preview-first declaration of an existing external automatic-update owner on Linux.",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

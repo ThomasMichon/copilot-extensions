@@ -1,9 +1,0 @@
-{
-  "comment": "Clarify elevated Windows relay acp_session_id refusals and document post-resume keyed follow-up recovery",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

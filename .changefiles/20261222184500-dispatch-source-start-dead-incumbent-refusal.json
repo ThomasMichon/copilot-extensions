@@ -1,9 +1,0 @@
-{
-  "comment": "Source startup recovers a confirmed dead or PID-reused coordinator route without contacting it, while retaining owner-led recovery for an unsettled previous cutover.",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Remove temporary shadow_only Azure DevOps write fencing",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}
