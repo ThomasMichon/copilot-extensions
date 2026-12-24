@@ -72,6 +72,12 @@ still ensures the selected Owner generation through its existing direct launcher
 never through Task Scheduler. Disabled capability starts nothing. Unknown
 capability status fails explicitly rather than reporting complete readiness.
 
+On Windows, the source installer gives an enabled Connection Owner up to
+60 seconds to publish readiness for the selected slot. Ordinary on-demand
+startup still defaults to 30 seconds. A timeout does not verify that startup
+failed: the installer retains the startup attempt and does not advance
+last-known-good.
+
 For registration-only retirement without selecting an incoming source runtime:
 
 ```powershell
