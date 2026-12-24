@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, TypeGuard
 
 from agent_procutil import no_window_kwargs
+from agent_procutil.footprint import peer_root
 
 from .watch_private import require_private, write_private
 from .watch_storage import StateCommitUncertain
@@ -52,16 +53,13 @@ def _is_finite_number(value: object) -> TypeGuard[int | float]:
 
 
 def _vault_token_cache_dir_key() -> str:
-    """Return normalized effective Vault token-cache root (dir override, home, or default)."""
+    """Return normalized effective Vault token-cache root matching ``agent-vault``."""
     explicit_dir = os.environ.get(VAULT_TOKEN_CACHE_DIR_ENV, "").strip()
-    if explicit_dir:
-        target = Path(explicit_dir)
-    else:
-        vault_home = os.environ.get(VAULT_HOME_ENV, "").strip()
-        if vault_home:
-            target = Path(vault_home) / "token-cache"
-        else:
-            target = Path.home() / ".agent-vault" / "token-cache"
+    target = (
+        Path(explicit_dir)
+        if explicit_dir
+        else (peer_root("agent-vault") / "token-cache")
+    )
     return os.path.normcase(str(target.resolve(strict=False)))
 
 

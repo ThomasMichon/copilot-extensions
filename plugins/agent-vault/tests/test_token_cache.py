@@ -719,3 +719,64 @@ def test_put_replacement_advances_rev_so_other_stores_reload_new_token(
     r3 = store_1.get_or_mint("az", "res-az-rep", az_dir=az_dir, now=now + 6.0)
     assert r3["ok"] is True and r3["access_token"] == "az-B" and r3["rev"] == 2
 
+
+def test_failed_publication_does_not_cache_in_resident_memory_or_bypass_invalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache_dir = tmp_path / "fail-pub"
+    az_dir = tmp_path / "az-fail"
+    az_dir.mkdir()
+    monkeypatch.delenv(TOKEN_CACHE_DISABLE_ENV, raising=False)
+    now = 1_800_000_000.0
+
+    store_1 = TokenCacheStore(cache_dir=cache_dir)
+    store_2 = TokenCacheStore(cache_dir=cache_dir)
+
+    # 1) Encryption failure must NOT cache in store_1 memory and must omit rev/rev_path.
+    orig_encode = token_cache._encode_payload
+    monkeypatch.setattr(
+        token_cache,
+        "_encode_payload",
+        lambda _p: (_ for _ in ()).throw(RuntimeError("dpapi unavailable")),
+    )
+    assert store_1.put("custom", "res-enc", "tok-enc", now + 600.0, profile_fp="", now=now) is None
+    assert store_1.get("custom", "res-enc", profile_fp="", now=now + 1.0) is None
+
+    monkeypatch.setattr(
+        token_cache,
+        "_mint_az_access_token",
+        lambda _r, *, now, **_kw: ("az-enc-fail", now + 600.0, ""),
+    )
+    r_enc = store_1.get_or_mint("az", "res-az-enc", az_dir=az_dir, now=now)
+    assert r_enc["ok"] is True and r_enc["access_token"] == "az-enc-fail"
+    assert "rev" not in r_enc and "rev_path" not in r_enc
+    assert store_1.get("az", "res-az-enc", az_dir=az_dir, now=now + 1.0) is None
+    # store_2 invalidation succeeds and store_1 still has no stale in-memory entry.
+    store_2.invalidate("az", "res-az-enc", az_dir=az_dir)
+    assert store_1.get("az", "res-az-enc", az_dir=az_dir, now=now + 2.0) is None
+
+    # 2) Token-file write failure must NOT cache in store_1 memory and must omit rev/rev_path.
+    monkeypatch.setattr(token_cache, "_encode_payload", orig_encode)
+    orig_write = token_cache._atomic_write_private
+
+    def fail_token_write(path: Path, blob: bytes) -> bool:
+        if path.suffix != ".rev":
+            return False
+        return orig_write(path, blob)
+
+    monkeypatch.setattr(token_cache, "_atomic_write_private", fail_token_write)
+    assert store_1.put("custom", "res-io", "tok-io", now + 600.0, profile_fp="", now=now) is None
+    assert store_1.get("custom", "res-io", profile_fp="", now=now + 1.0) is None
+
+    monkeypatch.setattr(
+        token_cache,
+        "_mint_az_access_token",
+        lambda _r, *, now, **_kw: ("az-io-fail", now + 600.0, ""),
+    )
+    r_io = store_1.get_or_mint("az", "res-az-io", az_dir=az_dir, now=now)
+    assert r_io["ok"] is True and r_io["access_token"] == "az-io-fail"
+    assert "rev" not in r_io and "rev_path" not in r_io
+    assert store_1.get("az", "res-az-io", az_dir=az_dir, now=now + 1.0) is None
+    store_2.invalidate("az", "res-az-io", az_dir=az_dir)
+    assert store_1.get("az", "res-az-io", az_dir=az_dir, now=now + 2.0) is None
+

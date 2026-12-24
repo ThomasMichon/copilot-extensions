@@ -628,6 +628,7 @@ class TokenCacheStore:
         )
         key = _cache_key(prov, res, fp)
         # Serialize revision check, replacement bump, and persistence without holding self._guard.
+        _ = require_persist
         try:
             with self._key_file_lock(key):
                 current_rev = self._current_rev(key)
@@ -645,28 +646,17 @@ class TokenCacheStore:
                 try:
                     blob = _encode_payload(payload)
                 except (OSError, RuntimeError, ValueError):
-                    if require_persist:
-                        return None
-                    with self._guard:
-                        cur_gen = self._invalidation_gen.get(key, 0)
-                        if expected_gen is not None and cur_gen != expected_gen:
-                            return None
-                        if cur_gen != current_rev:
-                            return None
-                        self._invalidation_gen[key] = next_rev
-                        self._mem[key] = (prov, res, cleaned_tok, capped, next_rev)
-                    return capped, next_rev
-                persisted = _atomic_write_private(self._entry_path(key), blob)
-                if not persisted and require_persist:
                     return None
-                if persisted:
-                    rev_ok = _atomic_write_private(
-                        self._rev_path(key), str(next_rev).encode("ascii"),
-                    )
-                    if not rev_ok:
-                        with contextlib.suppress(OSError):
-                            self._entry_path(key).unlink(missing_ok=True)
-                        return None
+                persisted = _atomic_write_private(self._entry_path(key), blob)
+                if not persisted:
+                    return None
+                rev_ok = _atomic_write_private(
+                    self._rev_path(key), str(next_rev).encode("ascii"),
+                )
+                if not rev_ok:
+                    with contextlib.suppress(OSError):
+                        self._entry_path(key).unlink(missing_ok=True)
+                    return None
                 with self._guard:
                     if self._invalidation_gen.get(key, 0) != current_rev:
                         return None
