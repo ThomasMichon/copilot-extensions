@@ -41,22 +41,25 @@ material retain their independent handling rules regardless of storage class.
 
 ## Resolve preferences, then paths
 
-Honor explicit destinations and the existing owners of knowledge preferences,
-machine configuration and user storage. Separate portable organization/retention
-choices from physical roots on a particular machine. Resolve through the owning
-configuration contract; do not invent configuration keys or add storage fields
-to another capability's allowlist.
+When creating, renaming, or organizing files into or within a space, follow
+the organization preferences pertaining to or provided by that space. Honor
+explicit destinations and the existing owners of space-level profiles,
+knowledge preferences, machine configuration and user storage. Separate
+portable organization/retention choices from physical roots on a particular
+machine. Resolve through the owning configuration contract; do not invent
+configuration keys or add storage fields to another capability's allowlist.
 
 Discover effective user-deliverable preferences in this concrete order before
 using generic defaults:
 
 1. **Explicit request destination** supplied by the user.
-2. **Knowledge-declared storage/organization profile (authoritative for placement)** —
-   check the bound knowledge repository's `AGENTS.md` (or operator config) for
-   a declared organization guide (for example, a user-maintained OneDrive
-   organization profile such as `<OneDrive>/Apps/Copilot/OneDrive.md`,
-   inspected safely before reading). Do not invent a parallel folder template
-   that conflicts with this profile.
+2. **Space-provided or knowledge-declared organization profile (authoritative for placement)** —
+   check preferences provided directly by the target space (for example, a
+   user-maintained OneDrive organization profile at
+   `<OneDrive>/Apps/Copilot/OneDrive.md` with optional frontmatter, or a
+   library's `ORGANIZATION.MD`), or declared in the bound knowledge
+   repository's `AGENTS.md`, inspecting metadata safely before reading. Do not
+   invent a parallel folder template that conflicts with this profile.
 3. **Portable user-output policy** in the bound knowledge worktree
    (`<knowledge-worktree>/.copilot-extensions/artifact-storage.json`,
    `portable.user_output`), for preferred target or layout when no organization
@@ -83,12 +86,15 @@ dashboards, comparisons, visual briefings, or interactive mockups — prefer a
 **single self-contained HTML file compatible with `<iframe sandbox="allow-scripts">`**:
 
 - Inline all CSS, JavaScript, SVG, and bounded data/media directly in the file;
-  make zero external network, font, or CDN requests.
+  make zero external network, font, or CDN requests, and do not load live data
+  from sidecar JSON files unless the destination space's preferences explicitly
+  allow it.
 - Avoid APIs blocked or error-prone in a null-origin `sandbox="allow-scripts"`
   iframe (`localStorage`, `sessionStorage`, `document.cookie`,
   `history.pushState`/`replaceState`, popups, and top-level navigation).
 - Provide a static-readable fallback so every section remains legible even when
   scripts do not execute.
+- Use Markdown for basic note-taking and JSON for raw structured data.
 
 Sandboxed HTML previewers (such as `<iframe sandbox="allow-scripts">`
 embedding surfaces and local browsers) benefit directly from this contract,
