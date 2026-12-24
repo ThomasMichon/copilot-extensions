@@ -20,7 +20,8 @@ from .token_cache import (
     is_token_cache_disabled,
 )
 
-SERVICE_IPC_TIMEOUT_S = 5.0
+SERVICE_IPC_TIMEOUT_S = 30.0
+SERVICE_PUT_IPC_TIMEOUT_S = 5.0
 SERVICE_INVALIDATE_TIMEOUT_S = 2.0
 SERVICE_TOKEN_TIMEOUT_S = SERVICE_IPC_TIMEOUT_S
 
@@ -116,7 +117,7 @@ def store_token(
     ttl_seconds: float = DEFAULT_MAX_TTL_S,
     use_service: bool = True,
     cache_dir: Path | None = None,
-    ipc_timeout: float = SERVICE_IPC_TIMEOUT_S,
+    ipc_timeout: float = SERVICE_PUT_IPC_TIMEOUT_S,
 ) -> dict[str, Any]:
     """Store a caller-supplied short-lived token in the cross-process cache."""
     prov = provider.strip().lower()
@@ -347,7 +348,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     p_put.add_argument(
         "--ipc-timeout",
         type=float,
-        default=SERVICE_IPC_TIMEOUT_S,
+        default=SERVICE_PUT_IPC_TIMEOUT_S,
         help="Bounded service IPC timeout in seconds before disk fallback",
     )
     p_put.add_argument("--json", action="store_true", help="Emit JSON result")
@@ -372,6 +373,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
 __all__ = [
     "SERVICE_INVALIDATE_TIMEOUT_S",
     "SERVICE_IPC_TIMEOUT_S",
+    "SERVICE_PUT_IPC_TIMEOUT_S",
     "SERVICE_TOKEN_TIMEOUT_S",
     "acquire_token",
     "invalidate_token",

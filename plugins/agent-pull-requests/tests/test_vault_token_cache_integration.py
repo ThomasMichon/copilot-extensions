@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -78,15 +79,21 @@ def test_vault_revision_fast_path_skips_subprocess_and_misses_on_invalidation(
     assert len(invocations) == 1
     assert invocations[0][1:3] == ["token-cache", "get"]
 
+    # On Windows, Vault-returned tokens must NEVER be persisted as plaintext JSON on disk.
+    if sys.platform == "win32":
+        assert list(local_cache_dir.glob("ado-aad-vault-*.json")) == []
+        for p in local_cache_dir.glob("*"):
+            assert "vault-tok-1" not in p.read_text(encoding="utf-8")
+
     # Second warm lookup (same process) validates .rev directly with ZERO subprocess spawns.
     assert auth_cache.get_or_mint_ado_aad_token(resource) == "vault-tok-1"
     assert len(invocations) == 1
 
-    # Third warm lookup (simulated new process after clearing in-process cache) also makes ZERO
-    # agent-vault subprocess calls while .rev remains unchanged (absent == rev 0).
-    auth_cache._VAULT_MEM_CACHE.clear()
-    assert auth_cache.get_or_mint_ado_aad_token(resource) == "vault-tok-1"
-    assert len(invocations) == 1
+    # On POSIX, a fresh process (cleared memory cache) also hits the 0600 revision-tagged file.
+    if sys.platform != "win32":
+        auth_cache._VAULT_MEM_CACHE.clear()
+        assert auth_cache.get_or_mint_ado_aad_token(resource) == "vault-tok-1"
+        assert len(invocations) == 1
 
     # Another process invalidates via Vault (bumping .rev to 1) -> immediate miss & re-query!
     rev_file.write_text("1", encoding="utf-8")
@@ -105,6 +112,73 @@ def test_vault_revision_fast_path_skips_subprocess_and_misses_on_invalidation(
     assert len(invocations) == 3
     assert invocations[2][1:3] == ["token-cache", "invalidate"]
     assert auth_cache.read_cached_ado_aad_token(resource) is None
+
+
+def test_vault_fast_path_isolates_vault_token_cache_dir_and_timeout_headroom(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    local_cache_dir = tmp_path / "apr-cache-dirs"
+    vault_dir_a = tmp_path / "vault-a"
+    vault_dir_b = tmp_path / "vault-b"
+    vault_dir_a.mkdir()
+    vault_dir_b.mkdir()
+    rev_a = vault_dir_a / "tok-a.rev"
+    rev_b = vault_dir_b / "tok-b.rev"
+    az_dir = tmp_path / "az"
+    az_dir.mkdir()
+    monkeypatch.setenv("AZURE_CONFIG_DIR", str(az_dir))
+    monkeypatch.setenv(auth_cache.AAD_CACHE_DIR_ENV, str(local_cache_dir))
+    monkeypatch.delenv(auth_cache.AAD_CACHE_DISABLE_ENV, raising=False)
+    monkeypatch.delenv(auth_cache.AAD_VAULT_CACHE_DISABLE_ENV, raising=False)
+
+    resource = "499b84ac-1321-427f-aa17-267ca6975798"
+    valid_until = time.time() + 600.0
+    calls = 0
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal calls
+        calls += 1
+        cur_dir = auth_cache._vault_token_cache_dir_key()
+        if cur_dir.endswith("vault-a"):
+            payload = {
+                "ok": True,
+                "access_token": "tok-dir-a",
+                "valid_until": valid_until,
+                "rev": 0,
+                "rev_path": str(rev_a),
+            }
+        else:
+            payload = {
+                "ok": True,
+                "access_token": "tok-dir-b",
+                "valid_until": valid_until,
+                "rev": 0,
+                "rev_path": str(rev_b),
+            }
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(
+        shutil, "which", lambda name: "/usr/bin/agent-vault" if name == "agent-vault" else None,
+    )
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    monkeypatch.setenv(auth_cache.VAULT_TOKEN_CACHE_DIR_ENV, str(vault_dir_a))
+    assert auth_cache.get_or_mint_ado_aad_token(resource) == "tok-dir-a"
+    assert auth_cache.get_or_mint_ado_aad_token(resource) == "tok-dir-a"
+    assert calls == 1
+
+    # Switching AGENT_VAULT_TOKEN_CACHE_DIR to dir B must NOT return dir A's token.
+    key_a = auth_cache._vault_token_cache_dir_key()
+    monkeypatch.setenv(auth_cache.VAULT_TOKEN_CACHE_DIR_ENV, str(vault_dir_b))
+    key_b = auth_cache._vault_token_cache_dir_key()
+    assert auth_cache._vault_fast_path_file(
+        resource, profile_fp="fp", vault_dir_key=key_a,
+    ) != auth_cache._vault_fast_path_file(
+        resource, profile_fp="fp", vault_dir_key=key_b,
+    )
+    assert auth_cache.get_or_mint_ado_aad_token(resource) == "tok-dir-b"
+    assert calls == 2
+    assert auth_cache.VAULT_SUBPROCESS_TIMEOUT_S > 30.0 + 25.0
 
 
 def test_unpublished_vault_response_without_rev_is_not_cached_locally(
@@ -138,7 +212,7 @@ def test_unpublished_vault_response_without_rev_is_not_cached_locally(
     assert list(local_cache_dir.glob("*")) == []
     assert auth_cache.get_or_mint_ado_aad_token(resource) == "ephemeral-2"
     assert calls == 2
-    assert auth_cache.VAULT_SUBPROCESS_TIMEOUT_S >= 30.0
+    assert auth_cache.VAULT_SUBPROCESS_TIMEOUT_S >= 65.0
 
 
 def test_get_or_mint_ignores_stale_local_file_when_vault_is_reachable_and_fails(

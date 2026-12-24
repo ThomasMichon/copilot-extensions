@@ -618,3 +618,48 @@ def test_service_transition_and_ipc_timeout_fall_back_to_disk(
     assert r_err["transport"] == "service"
     assert "AADSTS" in str(r_err["error"])
 
+
+def test_cold_mint_ipc_timeout_budget_and_default_timeouts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert token_cache_cli.SERVICE_IPC_TIMEOUT_S >= 30.0
+    assert token_cache_cli.SERVICE_IPC_TIMEOUT_S > token_cache.DEFAULT_MINT_TIMEOUT_S
+    assert token_cache_cli.SERVICE_PUT_IPC_TIMEOUT_S == 5.0
+    assert token_cache_cli.SERVICE_INVALIDATE_TIMEOUT_S == 2.0
+
+    monkeypatch.delenv(TOKEN_CACHE_DIR_ENV, raising=False)
+    monkeypatch.delenv(TOKEN_CACHE_DISABLE_ENV, raising=False)
+    az_dir = tmp_path / "az"
+    az_dir.mkdir()
+    monkeypatch.setenv("AZURE_CONFIG_DIR", str(az_dir))
+
+    recorded: list[tuple[str, float]] = []
+
+    def fake_send(req: dict[str, Any], *, timeout: float = 0.0) -> dict[str, Any]:
+        op = str(req.get("op") or "")
+        recorded.append((op, timeout))
+        if op == "get":
+            return {
+                "ok": True,
+                "provider": "az",
+                "resource": "res-cold",
+                "access_token": "cold-minted-tok",
+                "valid_until": time.time() + 600.0,
+                "cached": False,
+            }
+        return {
+            "ok": True,
+            "provider": "custom",
+            "resource": "res-put",
+            "valid_until": time.time() + 300.0,
+        }
+
+    monkeypatch.setattr(cli, "send_command", fake_send)
+    res_get = token_cache_cli.acquire_token("az", "res-cold")
+    assert res_get["ok"] is True and res_get["transport"] == "service"
+    assert res_get["access_token"] == "cold-minted-tok"
+
+    res_put = token_cache_cli.store_token("custom", "res-put", "tok-p", ttl_seconds=300.0)
+    assert res_put["ok"] is True and res_put["transport"] == "service"
+    assert recorded == [("get", 30.0), ("put", 5.0)]
+

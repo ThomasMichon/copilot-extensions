@@ -31,14 +31,15 @@ from .watch_storage import StateCommitUncertain
 AAD_CACHE_DISABLE_ENV = "AGENT_PULL_REQUESTS_DISABLE_AAD_CACHE"
 AAD_CACHE_DIR_ENV = "AGENT_PULL_REQUESTS_AAD_CACHE_DIR"
 AAD_VAULT_CACHE_DISABLE_ENV = "AGENT_PULL_REQUESTS_DISABLE_VAULT_TOKEN_CACHE"
+VAULT_TOKEN_CACHE_DIR_ENV = "AGENT_VAULT_TOKEN_CACHE_DIR"  # noqa: S105
 DEFAULT_AAD_CACHE_MAX_TTL_S = 900.0  # 15 minutes hard ceiling
 DEFAULT_AAD_EXPIRY_MARGIN_S = 300.0  # refresh 5 minutes before token expiry
-# Headroom above agent-vault's bounded IPC timeout (5s) + az mint timeout (25s).
-VAULT_SUBPROCESS_TIMEOUT_S = 40.0
+# Headroom above agent-vault's get IPC timeout (30s) + fallback az mint timeout (25s).
+VAULT_SUBPROCESS_TIMEOUT_S = 65.0
 VAULT_INVALIDATE_SUBPROCESS_TIMEOUT_S = 10.0
 
 _VAULT_MEM_LOCK = threading.Lock()
-_VAULT_MEM_CACHE: dict[tuple[str, str, str], tuple[str, float, int, Path]] = {}
+_VAULT_MEM_CACHE: dict[tuple[str, str, str, str], tuple[str, float, int, Path]] = {}
 
 
 def _is_finite_number(value: object) -> TypeGuard[int | float]:
@@ -47,6 +48,25 @@ def _is_finite_number(value: object) -> TypeGuard[int | float]:
         and type(value) is not bool
         and math.isfinite(float(value))
     )
+
+
+def _vault_token_cache_dir_key() -> str:
+    """Return normalized ``AGENT_VAULT_TOKEN_CACHE_DIR`` value (empty string when unset)."""
+    raw = os.environ.get(VAULT_TOKEN_CACHE_DIR_ENV, "").strip()
+    if not raw:
+        return ""
+    return os.path.normcase(os.path.abspath(raw))
+
+
+def _vault_fast_path_file(
+    resource: str, *, profile_fp: str, vault_dir_key: str,
+) -> Path:
+    base = resolve_aad_cache_dir()
+    raw = json.dumps(
+        [resource, profile_fp, vault_dir_key], separators=(",", ":"), ensure_ascii=True,
+    ).encode()
+    digest = hashlib.sha256(raw).hexdigest()[:24]
+    return base / f"ado-aad-vault-{digest}.json"
 
 
 def is_vault_token_cache_disabled() -> bool:
@@ -88,7 +108,8 @@ def _read_vault_fast_path(
     if not _is_finite_number(cur):
         return None
     cache_root = str(resolve_aad_cache_dir())
-    mem_key = (resource, profile_fp, cache_root)
+    vault_dir_key = _vault_token_cache_dir_key()
+    mem_key = (resource, profile_fp, cache_root, vault_dir_key)
     with _VAULT_MEM_LOCK:
         mem = _VAULT_MEM_CACHE.get(mem_key)
     if mem is not None:
@@ -98,7 +119,12 @@ def _read_vault_fast_path(
         with _VAULT_MEM_LOCK:
             if _VAULT_MEM_CACHE.get(mem_key) == mem:
                 _VAULT_MEM_CACHE.pop(mem_key, None)
-    path = _cache_file_path(resource, profile_fp=profile_fp)
+    # On Windows, never persist or read plaintext Vault tokens on disk (Vault uses DPAPI).
+    if sys.platform == "win32":
+        return None
+    path = _vault_fast_path_file(
+        resource, profile_fp=profile_fp, vault_dir_key=vault_dir_key,
+    )
     if _is_unsafe_path(path) or not path.is_file():
         return None
     try:
@@ -159,9 +185,17 @@ def _store_vault_fast_path(
         return
     deadline = float(valid_until)
     cache_root = str(resolve_aad_cache_dir())
+    vault_dir_key = _vault_token_cache_dir_key()
     with _VAULT_MEM_LOCK:
-        _VAULT_MEM_CACHE[(resource, profile_fp, cache_root)] = (cleaned, deadline, rev, rev_path)
-    path = _cache_file_path(resource, profile_fp=profile_fp)
+        _VAULT_MEM_CACHE[(resource, profile_fp, cache_root, vault_dir_key)] = (
+            cleaned, deadline, rev, rev_path,
+        )
+    # On Windows, keep Vault fast-path hits in-process memory-only (no plaintext disk copy).
+    if sys.platform == "win32":
+        return
+    path = _vault_fast_path_file(
+        resource, profile_fp=profile_fp, vault_dir_key=vault_dir_key,
+    )
     if _is_unsafe_path(path):
         return
     payload: dict[str, Any] = {
@@ -468,12 +502,20 @@ def invalidate_cached_ado_aad_token(
     with _VAULT_MEM_LOCK:
         for k in [k for k in _VAULT_MEM_CACHE if k[0] == resource]:
             _VAULT_MEM_CACHE.pop(k, None)
-    path = _cache_file_path(resource, cache_dir=cache_dir)
-    if not _is_unsafe_path(path):
-        try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            pass
+    fp = _azure_profile_fingerprint(_azure_config_dir())
+    candidates = [_cache_file_path(resource, cache_dir=cache_dir, profile_fp=fp)]
+    if cache_dir is None:
+        candidates.append(
+            _vault_fast_path_file(
+                resource, profile_fp=fp, vault_dir_key=_vault_token_cache_dir_key(),
+            ),
+        )
+    for path in candidates:
+        if not _is_unsafe_path(path):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
     if cache_dir is None:
         _try_vault_invalidate_ado_token(resource)
 
@@ -527,8 +569,11 @@ def get_or_mint_ado_aad_token(
                 )
             else:
                 cache_root = str(resolve_aad_cache_dir())
+                vault_dir_key = _vault_token_cache_dir_key()
                 with _VAULT_MEM_LOCK:
-                    _VAULT_MEM_CACHE.pop((resource, fp_before, cache_root), None)
+                    _VAULT_MEM_CACHE.pop(
+                        (resource, fp_before, cache_root, vault_dir_key), None,
+                    )
             return vault_tok
     if not vault_reachable and not force_refresh:
         cached = read_cached_ado_aad_token(resource, cache_dir=cache_dir)
