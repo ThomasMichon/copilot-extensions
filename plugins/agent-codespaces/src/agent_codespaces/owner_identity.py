@@ -19,7 +19,7 @@ import platform
 import tempfile
 from typing import Any
 
-from .config import checked_runtime_dir
+from .runtime_directory import checked_runtime_dir
 
 log = logging.getLogger("agent-codespaces")
 _last_barrier: tuple[str, str, int | None, str] | None = None

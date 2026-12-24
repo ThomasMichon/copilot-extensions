@@ -44,6 +44,8 @@ from plugin_activation import (
     resolve_active_plugins,
 )
 
+from .runtime_directory import ensure_runtime_directory
+
 log = logging.getLogger("agent-codespaces")
 
 
@@ -1419,26 +1421,9 @@ def cwd_repo_root() -> Path | None:
 DOTFILES_DIR = "/workspaces/.codespaces/.persistedshare/dotfiles"
 
 
-def checked_runtime_dir(root: Path, *, create: bool = False) -> Path:
-    """Require an owned, direct runtime directory; create missing state privately."""
-    from agent_procutil._daemon_instance_store import _root
-
-    root = _root(root, create=create)
-    if os.name != "nt" and root.lstat().st_mode & 0o022:
-        raise OSError(f"Legacy exclusion root permits untrusted writes: {root}")
-    return root
-
-
 def ensure_runtime_dir() -> None:
     """Create or admit a runtime state directory before writing to it."""
-    try:
-        checked_runtime_dir(RUNTIME_DIR, create=True)
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise RuntimeError(
-            f"Cannot use Codespaces runtime directory {RUNTIME_DIR} ({exc}); "
-            "verify that it is an ordinary directory owned by the current user "
-            "and review previously writable state before removing group/other write permissions"
-        ) from exc
+    ensure_runtime_directory(RUNTIME_DIR)
 
 
 def _norm_repo(value: str) -> str:
