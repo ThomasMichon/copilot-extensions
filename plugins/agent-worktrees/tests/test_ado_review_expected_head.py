@@ -40,11 +40,13 @@ def test_ado_submit_review_rejects_changed_head(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     prov = azure_devops.AzureDevOpsProvider()
-    monkeypatch.setattr(
-        prov,
-        "get_snapshot",
-        lambda *_a, **_k: PRSnapshot(pr_state="open", head_sha="b" * 40),
-    )
+    seen_verify: list[bool] = []
+
+    def fake_snapshot(*_a: Any, **kw: Any) -> PRSnapshot:
+        seen_verify.append(bool(kw.get("verify_target")))
+        return PRSnapshot(pr_state="open", head_sha="b" * 40)
+
+    monkeypatch.setattr(prov, "get_snapshot", fake_snapshot)
     monkeypatch.setattr(
         prov, "post_comment", lambda *_a, **_k: pytest.fail("must not comment on moved head"),
     )
@@ -61,3 +63,36 @@ def test_ado_submit_review_rejects_changed_head(
         expected_head="a" * 40,
     )
     assert "head moved" in err
+    assert seen_verify == [True]
+
+
+def test_cmd_pr_review_forwards_expected_head(
+    pr_repo: tuple[Any, str, Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import argparse
+
+    from agent_worktrees import config as aw_cfg
+    from agent_worktrees import pr_state_cli
+
+    config, wid, _wt, _ = pr_repo
+    captured: dict[str, Any] = {}
+
+    def fake_pr_review(worktree_id: str, **kw: Any) -> dict[str, Any]:
+        captured["worktree_id"] = worktree_id
+        captured.update(kw)
+        return {"has_pr": True, "number": 7, "repo": "Proj/Repo", "event": "APPROVED"}
+
+    monkeypatch.setattr(pr_reviewer_ops, "pr_review", fake_pr_review)
+    monkeypatch.setattr(aw_cfg, "load_config", lambda *_a, **_k: config)
+    args = argparse.Namespace(
+        worktree_id=wid,
+        event="APPROVED",
+        body="LGTM",
+        expected_head="a" * 40,
+        json=True,
+        config=None,
+    )
+    rc = pr_state_cli.cmd_pr_review(args)
+    assert rc == 0
+    assert captured["expected_head"] == "a" * 40
