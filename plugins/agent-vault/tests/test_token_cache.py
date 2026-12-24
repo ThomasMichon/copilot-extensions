@@ -311,8 +311,6 @@ def test_overlapping_and_out_of_order_invalidators_serialize_monotonic_revisions
             return ok
         return orig_write(path, blob)
 
-    monkeypatch.setattr(token_cache, "_atomic_write_private", delayed_first_rev_write)
-
     store_1 = TokenCacheStore(cache_dir=cache_dir)
     store_2 = TokenCacheStore(cache_dir=cache_dir)
     store_3 = TokenCacheStore(cache_dir=cache_dir)
@@ -320,6 +318,10 @@ def test_overlapping_and_out_of_order_invalidators_serialize_monotonic_revisions
         store_1.put("custom", "res-ser", "tok-0", now + 600.0, profile_fp="", now=now)
         is not None
     )
+
+    # Install delayed writer after initial put (which persisted rev=1) so the 3 concurrent
+    # invalidators serialize cleanly through revisions [2, 3, 4].
+    monkeypatch.setattr(token_cache, "_atomic_write_private", delayed_first_rev_write)
 
     errors: list[str] = []
 
@@ -348,22 +350,22 @@ def test_overlapping_and_out_of_order_invalidators_serialize_monotonic_revisions
         t.join(timeout=5.0)
 
     assert errors == []
-    assert written_revs == [1, 2, 3]
+    assert written_revs == [2, 3, 4]
     key = token_cache._cache_key("custom", "res-ser", "")
-    assert store_1._read_disk_rev(key) == 3
+    assert store_1._read_disk_rev(key) == 4
 
     # An in-flight mint started before the latest invalidation cannot pass expected_gen.
     assert (
         store_2.put(
             "custom", "res-ser", "stale-mint", now + 600.0,
-            profile_fp="", now=now, expected_gen=1,
+            profile_fp="", now=now, expected_gen=2,
         )
         is None
     )
     assert (
         store_2.put(
             "custom", "res-ser", "stale-mint-2", now + 600.0,
-            profile_fp="", now=now, expected_gen=2,
+            profile_fp="", now=now, expected_gen=3,
         )
         is None
     )
@@ -390,7 +392,7 @@ def test_overlapping_and_out_of_order_invalidators_serialize_monotonic_revisions
     for proc in procs:
         _out, _err = proc.communicate(timeout=15.0)
         assert proc.returncode == 0
-    assert store_1._read_disk_rev(key) == 7
+    assert store_1._read_disk_rev(key) == 8
 
 
 def test_invalidation_reports_error_when_rev_persistence_fails_despite_token_deletion(
@@ -428,18 +430,22 @@ def test_invalidation_reports_error_when_rev_persistence_fails_despite_token_del
     assert not entry_path.exists()
     assert "tombstone" in err
 
-    # Re-seed and verify invalidate(), handle_service_request(), and CLI all report failure.
+    # Re-seed with healthy writes, then fail .rev writes during each invalidation check.
+    monkeypatch.setattr(token_cache, "_atomic_write_private", orig_write)
     assert (
         store_a.put("custom", "res-full", "tok-live-2", now + 600.0, profile_fp="", now=now)
         is not None
     )
+    monkeypatch.setattr(token_cache, "_atomic_write_private", fail_rev_write)
     assert store_a.invalidate("custom", "res-full", profile_fp="") is False
     assert not entry_path.exists()
 
+    monkeypatch.setattr(token_cache, "_atomic_write_private", orig_write)
     assert (
         store_a.put("custom", "res-full", "tok-live-3", now + 600.0, profile_fp="", now=now)
         is not None
     )
+    monkeypatch.setattr(token_cache, "_atomic_write_private", fail_rev_write)
     svc_res = handle_service_request(
         store_a,
         {
@@ -454,10 +460,12 @@ def test_invalidation_reports_error_when_rev_persistence_fails_despite_token_del
     assert svc_res["removed"] is True
     assert "tombstone" in str(svc_res["error"])
 
+    monkeypatch.setattr(token_cache, "_atomic_write_private", orig_write)
     assert (
         store_a.put("custom", "res-full", "tok-live-4", now + 600.0, profile_fp="", now=now)
         is not None
     )
+    monkeypatch.setattr(token_cache, "_atomic_write_private", fail_rev_write)
     cli_res = token_cache_cli.invalidate_token(
         "custom", "res-full", use_service=False, cache_dir=cache_dir,
     )
@@ -530,10 +538,11 @@ def test_expiry_caps_both_sources_and_rejects_expired_or_non_finite_mint(
         lambda _r, *, now, **_kw: ("tok-ok", now + 600.0, ""),
     )
     pub = store.get_or_mint("az", "res-pub", az_dir=az_dir, now=now)
-    assert pub["ok"] is True and pub["rev"] == 0 and Path(pub["rev_path"]).is_absolute()
+    assert pub["ok"] is True and pub["rev"] == 1 and Path(pub["rev_path"]).is_absolute()
+    assert Path(pub["rev_path"]).read_text(encoding="utf-8").strip() == "1"
 
     hit = store.get_or_mint("az", "res-pub", az_dir=az_dir, now=now + 1.0)
-    assert hit["ok"] is True and hit["cached"] is True and hit["rev"] == 0
+    assert hit["ok"] is True and hit["cached"] is True and hit["rev"] == 1
 
     def mint_with_race(resource: str, *, now: float, **_kw: Any) -> tuple[str | None, float, str]:
         store.invalidate("az", resource, az_dir=az_dir)
@@ -662,4 +671,51 @@ def test_cold_mint_ipc_timeout_budget_and_default_timeouts(
     res_put = token_cache_cli.store_token("custom", "res-put", "tok-p", ttl_seconds=300.0)
     assert res_put["ok"] is True and res_put["transport"] == "service"
     assert recorded == [("get", 30.0), ("put", 5.0)]
+
+
+def test_put_replacement_advances_rev_so_other_stores_reload_new_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache_dir = tmp_path / "put-rev"
+    monkeypatch.delenv(TOKEN_CACHE_DISABLE_ENV, raising=False)
+    now = 1_800_000_000.0
+
+    store_1 = TokenCacheStore(cache_dir=cache_dir)
+    store_2 = TokenCacheStore(cache_dir=cache_dir)
+
+    assert (
+        store_1.put("custom", "res-rep", "token-A", now + 600.0, profile_fp="", now=now)
+        is not None
+    )
+    # Warm store_1's in-memory entry with token-A (rev=1).
+    hit_1 = store_1.get("custom", "res-rep", profile_fp="", now=now + 1.0)
+    assert hit_1 is not None and hit_1[0] == "token-A"
+
+    # store_2 replaces the entry with token-B -> must advance .rev on disk to 2.
+    assert (
+        store_2.put("custom", "res-rep", "token-B", now + 600.0, profile_fp="", now=now + 2.0)
+        is not None
+    )
+    key = token_cache._cache_key("custom", "res-rep", "")
+    assert store_2._read_disk_rev(key) == 2
+
+    # store_1 must observe rev=2 != mem_rev=1 and reload token-B (NOT stale token-A).
+    hit_2 = store_1.get("custom", "res-rep", profile_fp="", now=now + 3.0)
+    assert hit_2 is not None and hit_2[0] == "token-B"
+
+    # get_or_mint on a force-refreshed az token also returns the incremented rev.
+    az_dir = tmp_path / "az-rep"
+    az_dir.mkdir()
+    tokens = ["az-A", "az-B"]
+    monkeypatch.setattr(
+        token_cache,
+        "_mint_az_access_token",
+        lambda _r, *, now, **_kw: (tokens.pop(0), now + 600.0, ""),
+    )
+    r1 = store_1.get_or_mint("az", "res-az-rep", az_dir=az_dir, now=now)
+    assert r1["ok"] is True and r1["access_token"] == "az-A" and r1["rev"] == 1
+    r2 = store_2.get_or_mint("az", "res-az-rep", force_refresh=True, az_dir=az_dir, now=now + 5.0)
+    assert r2["ok"] is True and r2["access_token"] == "az-B" and r2["rev"] == 2
+    r3 = store_1.get_or_mint("az", "res-az-rep", az_dir=az_dir, now=now + 6.0)
+    assert r3["ok"] is True and r3["access_token"] == "az-B" and r3["rev"] == 2
 

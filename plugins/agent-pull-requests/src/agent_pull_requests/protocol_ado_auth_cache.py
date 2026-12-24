@@ -32,6 +32,7 @@ AAD_CACHE_DISABLE_ENV = "AGENT_PULL_REQUESTS_DISABLE_AAD_CACHE"
 AAD_CACHE_DIR_ENV = "AGENT_PULL_REQUESTS_AAD_CACHE_DIR"
 AAD_VAULT_CACHE_DISABLE_ENV = "AGENT_PULL_REQUESTS_DISABLE_VAULT_TOKEN_CACHE"
 VAULT_TOKEN_CACHE_DIR_ENV = "AGENT_VAULT_TOKEN_CACHE_DIR"  # noqa: S105
+VAULT_HOME_ENV = "AGENT_VAULT_HOME"
 DEFAULT_AAD_CACHE_MAX_TTL_S = 900.0  # 15 minutes hard ceiling
 DEFAULT_AAD_EXPIRY_MARGIN_S = 300.0  # refresh 5 minutes before token expiry
 # Headroom above agent-vault's get IPC timeout (30s) + fallback az mint timeout (25s).
@@ -51,11 +52,17 @@ def _is_finite_number(value: object) -> TypeGuard[int | float]:
 
 
 def _vault_token_cache_dir_key() -> str:
-    """Return normalized ``AGENT_VAULT_TOKEN_CACHE_DIR`` value (empty string when unset)."""
-    raw = os.environ.get(VAULT_TOKEN_CACHE_DIR_ENV, "").strip()
-    if not raw:
-        return ""
-    return os.path.normcase(os.path.abspath(raw))
+    """Return normalized effective Vault token-cache root (dir override, home, or default)."""
+    explicit_dir = os.environ.get(VAULT_TOKEN_CACHE_DIR_ENV, "").strip()
+    if explicit_dir:
+        target = Path(explicit_dir)
+    else:
+        vault_home = os.environ.get(VAULT_HOME_ENV, "").strip()
+        if vault_home:
+            target = Path(vault_home) / "token-cache"
+        else:
+            target = Path.home() / ".agent-vault" / "token-cache"
+    return os.path.normcase(str(target.resolve(strict=False)))
 
 
 def _vault_fast_path_file(

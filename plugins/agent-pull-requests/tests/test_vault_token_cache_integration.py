@@ -178,6 +178,78 @@ def test_vault_fast_path_isolates_vault_token_cache_dir_and_timeout_headroom(
     )
     assert auth_cache.get_or_mint_ado_aad_token(resource) == "tok-dir-b"
     assert calls == 2
+
+    # With AGENT_VAULT_TOKEN_CACHE_DIR unset, switching AGENT_VAULT_HOME must also isolate keys.
+    monkeypatch.delenv(auth_cache.VAULT_TOKEN_CACHE_DIR_ENV, raising=False)
+    home_a = tmp_path / "vault-home-a"
+    home_b = tmp_path / "vault-home-b"
+    (home_a / "token-cache").mkdir(parents=True)
+    (home_b / "token-cache").mkdir(parents=True)
+    rev_ha = home_a / "token-cache" / "tok-ha.rev"
+    rev_hb = home_b / "token-cache" / "tok-hb.rev"
+
+    def fake_home_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal calls
+        calls += 1
+        cur_root = auth_cache._vault_token_cache_dir_key()
+        if "vault-home-a" in cur_root:
+            payload = {
+                "ok": True,
+                "access_token": "tok-home-a",
+                "valid_until": valid_until,
+                "rev": 1,
+                "rev_path": str(rev_ha),
+            }
+            rev_ha.write_text("1", encoding="utf-8")
+        else:
+            payload = {
+                "ok": True,
+                "access_token": "tok-home-b",
+                "valid_until": valid_until,
+                "rev": 1,
+                "rev_path": str(rev_hb),
+            }
+            rev_hb.write_text("1", encoding="utf-8")
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_home_run)
+    monkeypatch.setenv(auth_cache.VAULT_HOME_ENV, str(home_a))
+    hk_a = auth_cache._vault_token_cache_dir_key()
+    assert auth_cache.get_or_mint_ado_aad_token(resource) == "tok-home-a"
+    assert auth_cache.get_or_mint_ado_aad_token(resource) == "tok-home-a"
+    assert calls == 3
+
+    monkeypatch.setenv(auth_cache.VAULT_HOME_ENV, str(home_b))
+    hk_b = auth_cache._vault_token_cache_dir_key()
+    assert hk_a != hk_b
+    assert auth_cache._vault_fast_path_file(
+        resource, profile_fp="fp", vault_dir_key=hk_a,
+    ) != auth_cache._vault_fast_path_file(
+        resource, profile_fp="fp", vault_dir_key=hk_b,
+    )
+    assert auth_cache.get_or_mint_ado_aad_token(resource) == "tok-home-b"
+    assert calls == 4
+
+    # Vault put() replacement bumps .rev (1 -> 2), so fast path holding A misses and fetches B.
+    rev_hb.write_text("2", encoding="utf-8")
+
+    def fake_replaced_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal calls
+        calls += 1
+        payload = {
+            "ok": True,
+            "access_token": "tok-home-b-replaced",
+            "valid_until": valid_until,
+            "rev": 2,
+            "rev_path": str(rev_hb),
+        }
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_replaced_run)
+    assert auth_cache.get_or_mint_ado_aad_token(resource) == "tok-home-b-replaced"
+    assert calls == 5
+    assert auth_cache.get_or_mint_ado_aad_token(resource) == "tok-home-b-replaced"
+    assert calls == 5
     assert auth_cache.VAULT_SUBPROCESS_TIMEOUT_S > 30.0 + 25.0
 
 

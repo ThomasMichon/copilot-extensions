@@ -627,15 +627,16 @@ class TokenCacheStore:
             else profile_fp
         )
         key = _cache_key(prov, res, fp)
-        # Serialize revision check and persistence across processes without holding self._guard.
+        # Serialize revision check, replacement bump, and persistence without holding self._guard.
         try:
             with self._key_file_lock(key):
-                rev = self._current_rev(key)
-                if expected_gen is not None and rev != expected_gen:
+                current_rev = self._current_rev(key)
+                if expected_gen is not None and current_rev != expected_gen:
                     return None
+                next_rev = current_rev + 1
                 payload: dict[str, Any] = {
                     "version": 1,
-                    "rev": rev,
+                    "rev": next_rev,
                     "provider": prov,
                     "resource": res,
                     "access_token": cleaned_tok,
@@ -650,24 +651,28 @@ class TokenCacheStore:
                         cur_gen = self._invalidation_gen.get(key, 0)
                         if expected_gen is not None and cur_gen != expected_gen:
                             return None
-                        if cur_gen != rev:
+                        if cur_gen != current_rev:
                             return None
-                        self._mem[key] = (prov, res, cleaned_tok, capped, rev)
-                    return capped, rev
+                        self._invalidation_gen[key] = next_rev
+                        self._mem[key] = (prov, res, cleaned_tok, capped, next_rev)
+                    return capped, next_rev
                 persisted = _atomic_write_private(self._entry_path(key), blob)
                 if not persisted and require_persist:
                     return None
-                if self._current_rev(key) != rev:
-                    try:
-                        self._entry_path(key).unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    return None
-                with self._guard:
-                    if self._invalidation_gen.get(key, 0) != rev:
+                if persisted:
+                    rev_ok = _atomic_write_private(
+                        self._rev_path(key), str(next_rev).encode("ascii"),
+                    )
+                    if not rev_ok:
+                        with contextlib.suppress(OSError):
+                            self._entry_path(key).unlink(missing_ok=True)
                         return None
-                    self._mem[key] = (prov, res, cleaned_tok, capped, rev)
-                return capped, rev
+                with self._guard:
+                    if self._invalidation_gen.get(key, 0) != current_rev:
+                        return None
+                    self._invalidation_gen[key] = next_rev
+                    self._mem[key] = (prov, res, cleaned_tok, capped, next_rev)
+                return capped, next_rev
         except (OSError, TimeoutError):
             return None
 
