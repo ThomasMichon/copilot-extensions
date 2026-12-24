@@ -465,3 +465,154 @@ def test_invalidation_reports_error_when_rev_persistence_fails_despite_token_del
     assert cli_res["removed"] is True
     assert "tombstone" in str(cli_res["error"])
 
+
+def _make_jwt(exp: object) -> str:
+    import base64
+
+    hdr = base64.urlsafe_b64encode(b'{"alg":"none"}').decode("ascii").rstrip("=")
+    raw_body = json.dumps({"exp": exp}).encode("utf-8")
+    body = base64.urlsafe_b64encode(raw_body).decode("ascii").rstrip("=")
+    return f"{hdr}.{body}.sig"
+
+
+def test_expiry_caps_both_sources_and_rejects_expired_or_non_finite_mint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 1_800_000_000.0
+    # expires_on in future while JWT exp in past -> rejected.
+    tok, valid = parse_az_token_json(
+        json.dumps({"accessToken": _make_jwt(int(now - 10)), "expires_on": int(now + 3600)}),
+        now=now,
+    )
+    assert tok is None and valid == 0.0
+
+    # JWT exp in future while expires_on in past -> rejected.
+    tok, valid = parse_az_token_json(
+        json.dumps({"accessToken": _make_jwt(int(now + 3600)), "expires_on": int(now - 10)}),
+        now=now,
+    )
+    assert tok is None and valid == 0.0
+
+    # Both future -> capped by min(expires_on, jwt_exp) - margin.
+    tok, valid = parse_az_token_json(
+        json.dumps({"accessToken": _make_jwt(int(now + 500)), "expires_on": int(now + 3600)}),
+        now=now,
+    )
+    assert tok is not None and valid == pytest.approx(now + 200.0)
+
+    tok, valid = parse_az_token_json(
+        json.dumps({"accessToken": _make_jwt(int(now + 3600)), "expires_on": int(now + 500)}),
+        now=now,
+    )
+    assert tok is not None and valid == pytest.approx(now + 200.0)
+
+    # get_or_mint rejects expired or non-finite minted deadlines even when cache is disabled.
+    cache_dir = tmp_path / "exp-mint"
+    az_dir = tmp_path / "az"
+    az_dir.mkdir()
+    monkeypatch.setenv(TOKEN_CACHE_DISABLE_ENV, "1")
+    store = TokenCacheStore(cache_dir=cache_dir)
+
+    for bad_deadline in (float("nan"), float("inf"), now - 5.0):
+        monkeypatch.setattr(
+            token_cache,
+            "_mint_az_access_token",
+            lambda _r, *, now, dl=bad_deadline, **_kw: ("tok-bad", dl, ""),
+        )
+        res = store.get_or_mint("az", "res-bad", az_dir=az_dir, now=now)
+        assert res["ok"] is False
+
+    # Published get_or_mint returns rev & rev_path; unpublished (invalidated mid-mint) omits them.
+    monkeypatch.delenv(TOKEN_CACHE_DISABLE_ENV, raising=False)
+    monkeypatch.setattr(
+        token_cache,
+        "_mint_az_access_token",
+        lambda _r, *, now, **_kw: ("tok-ok", now + 600.0, ""),
+    )
+    pub = store.get_or_mint("az", "res-pub", az_dir=az_dir, now=now)
+    assert pub["ok"] is True and pub["rev"] == 0 and Path(pub["rev_path"]).is_absolute()
+
+    hit = store.get_or_mint("az", "res-pub", az_dir=az_dir, now=now + 1.0)
+    assert hit["ok"] is True and hit["cached"] is True and hit["rev"] == 0
+
+    def mint_with_race(resource: str, *, now: float, **_kw: Any) -> tuple[str | None, float, str]:
+        store.invalidate("az", resource, az_dir=az_dir)
+        return "tok-unpub", now + 600.0, ""
+
+    monkeypatch.setattr(token_cache, "_mint_az_access_token", mint_with_race)
+    unpub = store.get_or_mint("az", "res-unpub", az_dir=az_dir, now=now)
+    assert unpub["ok"] is True
+    assert "rev" not in unpub and "rev_path" not in unpub
+
+
+def test_env_cache_dir_override_bypasses_service_ipc(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache_dir = tmp_path / "env-override"
+    monkeypatch.setenv(TOKEN_CACHE_DIR_ENV, str(cache_dir))
+    monkeypatch.delenv(TOKEN_CACHE_DISABLE_ENV, raising=False)
+
+    def fail_ipc(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("must bypass service IPC when AGENT_VAULT_TOKEN_CACHE_DIR is set")
+
+    monkeypatch.setattr(token_cache_cli, "_try_service", fail_ipc)
+
+    put_res = token_cache_cli.store_token("custom", "res-env", "env-tok", ttl_seconds=300.0)
+    assert put_res["ok"] is True and put_res["transport"] == "disk"
+
+    get_res = token_cache_cli.acquire_token("custom", "res-env")
+    assert get_res["ok"] is True and get_res["transport"] == "disk"
+    assert get_res["access_token"] == "env-tok"
+
+    inv_res = token_cache_cli.invalidate_token("custom", "res-env")
+    assert inv_res["ok"] is True and inv_res["removed"] is True
+
+
+def test_service_transition_and_ipc_timeout_fall_back_to_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "vault-home"
+    disk_dir = home / "token-cache"
+    monkeypatch.delenv(TOKEN_CACHE_DIR_ENV, raising=False)
+    monkeypatch.delenv(TOKEN_CACHE_DISABLE_ENV, raising=False)
+    monkeypatch.setattr(token_cache.config, "home_dir", lambda: home)
+
+    seeded = TokenCacheStore(cache_dir=disk_dir)
+    assert seeded.put("custom", "res-fb", "seeded-disk-tok", time.time() + 600.0, profile_fp="")
+
+    # 1) service_transition falls back cleanly to seeded disk cache.
+    monkeypatch.setattr(
+        cli,
+        "send_command",
+        lambda *_a, **_k: {"ok": False, "error": "service_transition", "retryable": True},
+    )
+    r_trans = token_cache_cli.acquire_token("custom", "res-fb")
+    assert r_trans["ok"] is True
+    assert r_trans["transport"] == "disk"
+    assert r_trans["access_token"] == "seeded-disk-tok"
+
+    # 2) IPC TimeoutError falls back cleanly to seeded disk cache.
+    seen_timeouts: list[float] = []
+
+    def timeout_ipc(_req: dict[str, Any], *, timeout: float = 0.0) -> dict[str, Any]:
+        seen_timeouts.append(timeout)
+        raise TimeoutError("daemon IPC timed out")
+
+    monkeypatch.setattr(cli, "send_command", timeout_ipc)
+    r_timeout = token_cache_cli.acquire_token("custom", "res-fb", ipc_timeout=3.5)
+    assert r_timeout["ok"] is True
+    assert r_timeout["transport"] == "disk"
+    assert r_timeout["access_token"] == "seeded-disk-tok"
+    assert seen_timeouts == [3.5]
+
+    # 3) Genuine non-retryable provider error from service is preserved (not masked by fallback).
+    monkeypatch.setattr(
+        cli,
+        "send_command",
+        lambda *_a, **_k: {"ok": False, "error": "az account get-access-token failed: AADSTS"},
+    )
+    r_err = token_cache_cli.acquire_token("custom", "res-fb")
+    assert r_err["ok"] is False
+    assert r_err["transport"] == "service"
+    assert "AADSTS" in str(r_err["error"])
+

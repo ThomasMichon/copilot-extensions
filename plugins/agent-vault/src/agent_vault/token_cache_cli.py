@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 import time
 from pathlib import Path
@@ -12,17 +13,39 @@ from typing import Any
 
 from .token_cache import (
     DEFAULT_MAX_TTL_S,
+    TOKEN_CACHE_DIR_ENV,
     TokenCacheStore,
     azure_config_dir,
     azure_profile_fingerprint,
     is_token_cache_disabled,
 )
 
-SERVICE_TOKEN_TIMEOUT_S = 35.0
+SERVICE_IPC_TIMEOUT_S = 5.0
+SERVICE_INVALIDATE_TIMEOUT_S = 2.0
+SERVICE_TOKEN_TIMEOUT_S = SERVICE_IPC_TIMEOUT_S
 
 
-def _try_service(request: dict[str, Any], *, timeout: float = SERVICE_TOKEN_TIMEOUT_S) -> dict[str, Any] | None:
-    """Send a token-cache request to an already-running VaultService without forcing unlock/start."""
+def _has_explicit_cache_dir(cache_dir: Path | None) -> bool:
+    """Return True when caller selected an explicit token-cache dir (arg or env override)."""
+    return cache_dir is not None or bool(os.environ.get(TOKEN_CACHE_DIR_ENV, "").strip())
+
+
+def _is_retryable_service_unavailable(resp: dict[str, Any]) -> bool:
+    if resp.get("ok") is not False:
+        return False
+    err = str(resp.get("error") or "").strip().lower()
+    return (
+        err == "service_transition"
+        or resp.get("accepting_work") is False
+        or resp.get("retryable") is True
+        or "unknown" in err
+    )
+
+
+def _try_service(
+    request: dict[str, Any], *, timeout: float = SERVICE_IPC_TIMEOUT_S,
+) -> dict[str, Any] | None:
+    """Send a token-cache request to a running VaultService without forcing unlock/start."""
     from . import cli
 
     try:
@@ -31,10 +54,15 @@ def _try_service(request: dict[str, Any], *, timeout: float = SERVICE_TOKEN_TIME
         return None
     if not isinstance(resp, dict):
         return None
-    # Older daemons without token-cache support return ok=False with an unknown-action error.
-    if resp.get("ok") is False and "unknown" in str(resp.get("error") or "").lower():
+    if _is_retryable_service_unavailable(resp):
         return None
     return resp
+
+
+def _validate_positive_timeout(value: float) -> float | None:
+    if type(value) is bool or not math.isfinite(float(value)) or float(value) <= 0:
+        return None
+    return float(value)
 
 
 def acquire_token(
@@ -44,12 +72,22 @@ def acquire_token(
     force_refresh: bool = False,
     use_service: bool = True,
     cache_dir: Path | None = None,
+    ipc_timeout: float = SERVICE_IPC_TIMEOUT_S,
 ) -> dict[str, Any]:
     """Acquire a short-lived token across processes via VaultService or protected disk cache."""
     prov = provider.strip().lower()
+    valid_timeout = _validate_positive_timeout(ipc_timeout)
+    if valid_timeout is None:
+        return {
+            "ok": False,
+            "provider": prov,
+            "resource": resource,
+            "error": "ipc_timeout must be a finite positive number",
+            "transport": "none",
+        }
     az_dir = azure_config_dir() if prov == "az" else None
     profile_fp = azure_profile_fingerprint(az_dir) if prov == "az" else ""
-    if use_service and cache_dir is None and not is_token_cache_disabled():
+    if use_service and not _has_explicit_cache_dir(cache_dir) and not is_token_cache_disabled():
         req: dict[str, Any] = {
             "action": "token-cache",
             "op": "get",
@@ -60,7 +98,7 @@ def acquire_token(
         }
         if az_dir is not None:
             req["az_config_dir"] = str(az_dir)
-        resp = _try_service(req)
+        resp = _try_service(req, timeout=valid_timeout)
         if resp is not None and resp.get("code") != "az_profile_mismatch":
             return {**resp, "transport": "service"}
     store = TokenCacheStore(cache_dir=cache_dir)
@@ -78,10 +116,15 @@ def store_token(
     ttl_seconds: float = DEFAULT_MAX_TTL_S,
     use_service: bool = True,
     cache_dir: Path | None = None,
+    ipc_timeout: float = SERVICE_IPC_TIMEOUT_S,
 ) -> dict[str, Any]:
     """Store a caller-supplied short-lived token in the cross-process cache."""
     prov = provider.strip().lower()
-    if type(ttl_seconds) is bool or not math.isfinite(float(ttl_seconds)) or float(ttl_seconds) <= 0:
+    if (
+        type(ttl_seconds) is bool
+        or not math.isfinite(float(ttl_seconds))
+        or float(ttl_seconds) <= 0
+    ):
         return {
             "ok": False,
             "provider": prov,
@@ -89,9 +132,18 @@ def store_token(
             "error": "ttl_seconds must be a finite positive number",
             "transport": "none",
         }
+    valid_timeout = _validate_positive_timeout(ipc_timeout)
+    if valid_timeout is None:
+        return {
+            "ok": False,
+            "provider": prov,
+            "resource": resource,
+            "error": "ipc_timeout must be a finite positive number",
+            "transport": "none",
+        }
     az_dir = azure_config_dir() if prov == "az" else None
     profile_fp = azure_profile_fingerprint(az_dir) if prov == "az" else ""
-    if use_service and cache_dir is None and not is_token_cache_disabled():
+    if use_service and not _has_explicit_cache_dir(cache_dir) and not is_token_cache_disabled():
         req: dict[str, Any] = {
             "action": "token-cache",
             "op": "put",
@@ -103,7 +155,7 @@ def store_token(
         }
         if az_dir is not None:
             req["az_config_dir"] = str(az_dir)
-        resp = _try_service(req, timeout=5.0)
+        resp = _try_service(req, timeout=valid_timeout)
         if resp is not None:
             return {**resp, "transport": "service"}
     store = TokenCacheStore(cache_dir=cache_dir)
@@ -141,9 +193,19 @@ def invalidate_token(
     *,
     use_service: bool = True,
     cache_dir: Path | None = None,
+    ipc_timeout: float = SERVICE_INVALIDATE_TIMEOUT_S,
 ) -> dict[str, Any]:
     """Invalidate a cached short-lived token (disk first, then running VaultService)."""
     prov = provider.strip().lower()
+    valid_timeout = _validate_positive_timeout(ipc_timeout)
+    if valid_timeout is None:
+        return {
+            "ok": False,
+            "provider": prov,
+            "resource": resource,
+            "removed": False,
+            "error": "ipc_timeout must be a finite positive number",
+        }
     az_dir = azure_config_dir() if prov == "az" else None
     profile_fp = azure_profile_fingerprint(az_dir) if prov == "az" else ""
     # Always delete the protected disk entry before waiting on service IPC so a
@@ -153,7 +215,7 @@ def invalidate_token(
     )
     service_removed = False
     service_err = ""
-    if use_service and cache_dir is None:
+    if use_service and not _has_explicit_cache_dir(cache_dir):
         req: dict[str, Any] = {
             "action": "token-cache",
             "op": "invalidate",
@@ -163,7 +225,7 @@ def invalidate_token(
         }
         if az_dir is not None:
             req["az_config_dir"] = str(az_dir)
-        resp = _try_service(req, timeout=2.0)
+        resp = _try_service(req, timeout=valid_timeout)
         if resp is not None:
             if resp.get("ok"):
                 service_removed = bool(resp.get("removed", False))
@@ -192,6 +254,7 @@ def _cmd_get(args: argparse.Namespace) -> int:
         args.resource,
         force_refresh=bool(args.refresh),
         use_service=not bool(args.no_service),
+        ipc_timeout=float(args.ipc_timeout),
     )
     if args.json:
         print(json.dumps(result, sort_keys=True))
@@ -219,6 +282,7 @@ def _cmd_put(args: argparse.Namespace) -> int:
         token,
         ttl_seconds=float(args.ttl),
         use_service=not bool(args.no_service),
+        ipc_timeout=float(args.ipc_timeout),
     )
     if args.json:
         print(json.dumps(result, sort_keys=True))
@@ -232,6 +296,7 @@ def _cmd_invalidate(args: argparse.Namespace) -> int:
         args.provider,
         args.resource,
         use_service=not bool(args.no_service),
+        ipc_timeout=float(args.ipc_timeout),
     )
     if args.json:
         print(json.dumps(result, sort_keys=True))
@@ -246,31 +311,68 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     )
     tc_sub = parser.add_subparsers(dest="token_cache_command", required=True)
 
-    p_get = tc_sub.add_parser("get", help="Return a cached token or mint a fresh one for supported providers")
+    p_get = tc_sub.add_parser(
+        "get", help="Return a cached token or mint a fresh one for supported providers",
+    )
     p_get.add_argument("--provider", required=True, help="Token provider name (e.g. az)")
-    p_get.add_argument("--resource", required=True, help="Target resource/audience/scope identifier")
-    p_get.add_argument("--refresh", action="store_true", help="Force a fresh mint instead of returning cache")
-    p_get.add_argument("--no-service", action="store_true", help="Use protected on-disk cache directly")
-    p_get.add_argument("--json", action="store_true", help="Emit JSON result including expiry and cache-hit state")
+    p_get.add_argument("--resource", required=True, help="Target resource/audience/scope")
+    p_get.add_argument(
+        "--refresh", action="store_true", help="Force a fresh mint instead of returning cache",
+    )
+    p_get.add_argument(
+        "--no-service", action="store_true", help="Use protected on-disk cache directly",
+    )
+    p_get.add_argument(
+        "--ipc-timeout",
+        type=float,
+        default=SERVICE_IPC_TIMEOUT_S,
+        help="Bounded service IPC timeout in seconds before disk fallback",
+    )
+    p_get.add_argument(
+        "--json", action="store_true", help="Emit JSON result including expiry and revision",
+    )
     p_get.set_defaults(func=_cmd_get)
 
-    p_put = tc_sub.add_parser("put", help="Store a short-lived token read from stdin into the shared cache")
+    p_put = tc_sub.add_parser(
+        "put", help="Store a short-lived token read from stdin into the shared cache",
+    )
     p_put.add_argument("--provider", required=True, help="Token provider name")
-    p_put.add_argument("--resource", required=True, help="Target resource/audience/scope identifier")
-    p_put.add_argument("--ttl", type=float, default=DEFAULT_MAX_TTL_S, help="Lifetime in seconds (capped)")
-    p_put.add_argument("--no-service", action="store_true", help="Use protected on-disk cache directly")
+    p_put.add_argument("--resource", required=True, help="Target resource/audience/scope")
+    p_put.add_argument(
+        "--ttl", type=float, default=DEFAULT_MAX_TTL_S, help="Lifetime in seconds (capped)",
+    )
+    p_put.add_argument(
+        "--no-service", action="store_true", help="Use protected on-disk cache directly",
+    )
+    p_put.add_argument(
+        "--ipc-timeout",
+        type=float,
+        default=SERVICE_IPC_TIMEOUT_S,
+        help="Bounded service IPC timeout in seconds before disk fallback",
+    )
     p_put.add_argument("--json", action="store_true", help="Emit JSON result")
     p_put.set_defaults(func=_cmd_put)
 
     p_inv = tc_sub.add_parser("invalidate", help="Invalidate a cached short-lived token")
     p_inv.add_argument("--provider", required=True, help="Token provider name")
-    p_inv.add_argument("--resource", required=True, help="Target resource/audience/scope identifier")
-    p_inv.add_argument("--no-service", action="store_true", help="Invalidate on-disk cache directly")
+    p_inv.add_argument("--resource", required=True, help="Target resource/audience/scope")
+    p_inv.add_argument(
+        "--no-service", action="store_true", help="Invalidate on-disk cache directly",
+    )
+    p_inv.add_argument(
+        "--ipc-timeout",
+        type=float,
+        default=SERVICE_INVALIDATE_TIMEOUT_S,
+        help="Bounded service IPC timeout in seconds",
+    )
     p_inv.add_argument("--json", action="store_true", help="Emit JSON result")
     p_inv.set_defaults(func=_cmd_invalidate)
 
 
 __all__ = [
+    "SERVICE_INVALIDATE_TIMEOUT_S",
+    "SERVICE_IPC_TIMEOUT_S",
+    "SERVICE_TOKEN_TIMEOUT_S",
     "acquire_token",
     "invalidate_token",
     "register",

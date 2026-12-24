@@ -47,6 +47,7 @@ TOKEN_CACHE_DIR_ENV = "AGENT_VAULT_TOKEN_CACHE_DIR"  # noqa: S105
 TOKEN_CACHE_DISABLE_ENV = "AGENT_VAULT_DISABLE_TOKEN_CACHE"  # noqa: S105
 DEFAULT_MAX_TTL_S = 900.0
 DEFAULT_EXPIRY_MARGIN_S = 300.0
+DEFAULT_MINT_TIMEOUT_S = 25.0
 SUPPORTED_MINT_PROVIDERS: frozenset[str] = frozenset({"az"})
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
@@ -142,7 +143,7 @@ def _jwt_expiry_epoch(token: str) -> float | None:
     except (ValueError, UnicodeDecodeError):
         return None
     exp = obj.get("exp") if isinstance(obj, dict) else None
-    if isinstance(exp, (int, float)) and exp > 0:
+    if _is_finite_number(exp) and float(exp) > 0:
         return float(exp)
     return None
 
@@ -155,6 +156,8 @@ def parse_az_token_json(
     expiry_margin_s: float = DEFAULT_EXPIRY_MARGIN_S,
 ) -> tuple[str | None, float]:
     """Parse ``az account get-access-token --output json`` -> ``(token, valid_until)``."""
+    if not _is_finite_number(now):
+        return None, 0.0
     try:
         data: Any = json.loads(stdout)
     except ValueError:
@@ -164,17 +167,21 @@ def parse_az_token_json(
     token = str(data.get("accessToken") or "").strip()
     if not token:
         return None, 0.0
+    candidates: list[float] = []
     raw_exp = data.get("expires_on")
-    exp_epoch: float | None = None
-    if isinstance(raw_exp, (int, float)) and raw_exp > 0:
-        exp_epoch = float(raw_exp)
+    if _is_finite_number(raw_exp) and float(raw_exp) > 0:
+        candidates.append(float(raw_exp))
     elif isinstance(raw_exp, str) and raw_exp.strip().isdigit():
-        exp_epoch = float(int(raw_exp.strip()))
-    if exp_epoch is None:
-        exp_epoch = _jwt_expiry_epoch(token)
-    if exp_epoch is None:
-        exp_epoch = now + max_ttl_s
+        parsed_int = int(raw_exp.strip())
+        if parsed_int > 0:
+            candidates.append(float(parsed_int))
+    jwt_exp = _jwt_expiry_epoch(token)
+    if jwt_exp is not None:
+        candidates.append(jwt_exp)
+    exp_epoch = min(candidates) if candidates else (now + max_ttl_s)
     valid_until = min(exp_epoch - expiry_margin_s, now + max_ttl_s)
+    if not _is_finite_number(valid_until) or valid_until <= now:
+        return None, 0.0
     return token, valid_until
 
 
@@ -372,6 +379,7 @@ def _mint_az_access_token(
     az_dir: Path | None = None,
     max_ttl_s: float = DEFAULT_MAX_TTL_S,
     expiry_margin_s: float = DEFAULT_EXPIRY_MARGIN_S,
+    timeout: float = DEFAULT_MINT_TIMEOUT_S,
 ) -> tuple[str | None, float, str]:
     az_bin = shutil.which("az")
     if not az_bin:
@@ -397,7 +405,7 @@ def _mint_az_access_token(
             encoding="utf-8",
             errors="replace",
             check=False,
-            timeout=30.0,
+            timeout=timeout,
             env=run_env,
             **no_window_kwargs(),
         )
@@ -522,7 +530,7 @@ class TokenCacheStore:
             return None
         return token.strip(), deadline, entry_rev
 
-    def get(
+    def _get_with_rev(
         self,
         provider: str,
         resource: str,
@@ -530,8 +538,7 @@ class TokenCacheStore:
         profile_fp: str | None = None,
         az_dir: Path | None = None,
         now: float | None = None,
-    ) -> tuple[str, float] | None:
-        """Return ``(access_token, valid_until)`` from memory or protected disk, or ``None``."""
+    ) -> tuple[str, float, int] | None:
         if is_token_cache_disabled():
             return None
         prov = _normalize_identifier(provider, label="provider", max_len=64).lower()
@@ -557,7 +564,7 @@ class TokenCacheStore:
                     and _is_finite_number(m_valid)
                     and cur < m_valid
                 ):
-                    return m_tok, m_valid
+                    return m_tok, m_valid, m_rev
                 self._mem.pop(key, None)
         disk_entry = self._read_disk(prov, res, key, now=cur, min_rev=rev_before)
         if disk_entry is not None:
@@ -567,10 +574,25 @@ class TokenCacheStore:
                 if self._invalidation_gen.get(key, 0) != rev_before:
                     return None
                 self._mem[key] = (prov, res, disk_entry[0], disk_entry[1], disk_entry[2])
-            return disk_entry[0], disk_entry[1]
+            return disk_entry
         return None
 
-    def put(
+    def get(
+        self,
+        provider: str,
+        resource: str,
+        *,
+        profile_fp: str | None = None,
+        az_dir: Path | None = None,
+        now: float | None = None,
+    ) -> tuple[str, float] | None:
+        """Return ``(access_token, valid_until)`` from memory or protected disk, or ``None``."""
+        hit = self._get_with_rev(
+            provider, resource, profile_fp=profile_fp, az_dir=az_dir, now=now,
+        )
+        return (hit[0], hit[1]) if hit is not None else None
+
+    def _put_with_rev(
         self,
         provider: str,
         resource: str,
@@ -582,8 +604,7 @@ class TokenCacheStore:
         now: float | None = None,
         expected_gen: int | None = None,
         require_persist: bool = False,
-    ) -> float | None:
-        """Store a short-lived token in memory and protected disk cache."""
+    ) -> tuple[float, int] | None:
         if is_token_cache_disabled():
             return None
         prov = _normalize_identifier(provider, label="provider", max_len=64).lower()
@@ -632,7 +653,7 @@ class TokenCacheStore:
                         if cur_gen != rev:
                             return None
                         self._mem[key] = (prov, res, cleaned_tok, capped, rev)
-                    return capped
+                    return capped, rev
                 persisted = _atomic_write_private(self._entry_path(key), blob)
                 if not persisted and require_persist:
                     return None
@@ -646,9 +667,36 @@ class TokenCacheStore:
                     if self._invalidation_gen.get(key, 0) != rev:
                         return None
                     self._mem[key] = (prov, res, cleaned_tok, capped, rev)
-                return capped
+                return capped, rev
         except (OSError, TimeoutError):
             return None
+
+    def put(
+        self,
+        provider: str,
+        resource: str,
+        token: str,
+        valid_until: float,
+        *,
+        profile_fp: str | None = None,
+        az_dir: Path | None = None,
+        now: float | None = None,
+        expected_gen: int | None = None,
+        require_persist: bool = False,
+    ) -> float | None:
+        """Store a short-lived token in memory and protected disk cache."""
+        stored = self._put_with_rev(
+            provider,
+            resource,
+            token,
+            valid_until,
+            profile_fp=profile_fp,
+            az_dir=az_dir,
+            now=now,
+            expected_gen=expected_gen,
+            require_persist=require_persist,
+        )
+        return stored[0] if stored is not None else None
 
     def invalidate_with_status(
         self,
@@ -737,8 +785,15 @@ class TokenCacheStore:
         with self._lock_for(key):
             gen_before = self._current_rev(key)
             cur = time.time() if now is None else now
+            if not _is_finite_number(cur):
+                return {
+                    "ok": False,
+                    "provider": prov,
+                    "resource": res,
+                    "error": "invalid non-finite current timestamp",
+                }
             if not force_refresh:
-                hit = self.get(prov, res, profile_fp=fp_before, now=cur)
+                hit = self._get_with_rev(prov, res, profile_fp=fp_before, now=cur)
                 if hit is not None:
                     return {
                         "ok": True,
@@ -747,6 +802,8 @@ class TokenCacheStore:
                         "access_token": hit[0],
                         "valid_until": hit[1],
                         "cached": True,
+                        "rev": hit[2],
+                        "rev_path": str(self._rev_path(key)),
                     }
             if prov != "az":
                 return {
@@ -781,25 +838,37 @@ class TokenCacheStore:
                     "resource": res,
                     "error": err or "failed to mint Azure CLI access token",
                 }
+            effective_valid = float(valid_until) if _is_finite_number(valid_until) else 0.0
+            jwt_exp = _jwt_expiry_epoch(token)
+            if jwt_exp is not None:
+                effective_valid = min(effective_valid, jwt_exp - self._expiry_margin_s)
+            effective_valid = min(effective_valid, cur + self._max_ttl_s)
+            if not _is_finite_number(effective_valid) or effective_valid <= cur:
+                return {
+                    "ok": False,
+                    "provider": prov,
+                    "resource": res,
+                    "error": "minted Azure CLI access token is expired or has invalid deadline",
+                }
             fp_after = (
                 _default_profile_fingerprint(prov, az_dir=az_dir)
                 if profile_fp is None
                 else azure_profile_fingerprint(az_dir)
             )
-            effective_valid = valid_until
+            published_rev: int | None = None
             if fp_after == fp_before and not is_token_cache_disabled():
-                stored = self.put(
+                stored = self._put_with_rev(
                     prov,
                     res,
                     token,
-                    valid_until,
+                    effective_valid,
                     profile_fp=fp_before,
                     now=cur,
                     expected_gen=gen_before,
                 )
                 if stored is not None:
-                    effective_valid = stored
-            return {
+                    effective_valid, published_rev = stored
+            response: dict[str, Any] = {
                 "ok": True,
                 "provider": prov,
                 "resource": res,
@@ -807,6 +876,10 @@ class TokenCacheStore:
                 "valid_until": effective_valid,
                 "cached": False,
             }
+            if published_rev is not None:
+                response["rev"] = published_rev
+                response["rev_path"] = str(self._rev_path(key))
+            return response
 
 
 def handle_service_request(store: TokenCacheStore, request: dict[str, Any]) -> dict[str, Any]:
@@ -879,6 +952,7 @@ def handle_service_request(store: TokenCacheStore, request: dict[str, Any]) -> d
 __all__ = [
     "DEFAULT_EXPIRY_MARGIN_S",
     "DEFAULT_MAX_TTL_S",
+    "DEFAULT_MINT_TIMEOUT_S",
     "SUPPORTED_MINT_PROVIDERS",
     "TOKEN_CACHE_DIR_ENV",
     "TOKEN_CACHE_DISABLE_ENV",
