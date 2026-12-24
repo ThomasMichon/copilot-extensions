@@ -55,10 +55,12 @@ disagree on their fencing token (even when holder and `lease_id` match):
    `leases.json`, or hand-edit fencing tokens. Matching holder/lease names do
    not establish permission to release or reuse a generation whose token
    diverged.
-2. **Inspect read-only:** check `agent-worktrees lease inspect codespace <name> --json`,
-   `agent-codespaces leases`, and `agent-codespaces status <name>` to distinguish
-   a same-holder unpersisted renewal (live or expired) from a different holder
-   or an already-released shared lease.
+2. **Inspect read-only:** run `agent-worktrees lease inspect codespace <name>`
+   and `agent-codespaces list --json`, and read `leases.json` directly without
+   modifying it (avoid `agent-codespaces leases`, which prunes expired local
+   claims that lack pending return progress), to distinguish a same-holder
+   unpersisted renewal (live or expired) from a different holder or an
+   already-released shared lease.
 3. **Preserve work and check liveness:** confirm remote agent/session liveness
    and off-box git/conversation safety before tearing down any connection.
 4. **Require explicit owner action:** when authority cannot be re-established

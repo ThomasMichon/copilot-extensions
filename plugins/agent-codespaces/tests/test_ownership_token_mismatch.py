@@ -111,7 +111,8 @@ def test_release_claim_same_holder_token_mismatch_reports_actionable_diagnostics
     assert f"lease_id '{GEN}'" in message
     assert expected_state in message
     assert "fencing token diverged" in message
-    assert f"agent-worktrees lease inspect codespace {NAME} --json" in message
+    assert f"agent-worktrees lease inspect codespace {NAME}'" in message
+    assert "agent-codespaces list --json" in message
     assert "do not force-delete or hand-edit tokens" in message
     assert T1 not in message
     assert T2 not in message
@@ -119,9 +120,11 @@ def test_release_claim_same_holder_token_mismatch_reports_actionable_diagnostics
     assert lease._read_leases()[NAME].lease_token == T1
 
 
-def test_release_claim_different_holder_reports_current_owner_without_tokens(
+def test_release_claim_different_holder_via_real_owner_resolver_reports_diagnostics_without_tokens(
     monkeypatch: pytest.MonkeyPatch, isolated_store: Path,
 ) -> None:
+    import subprocess
+
     lease._write_leases({NAME: _make_lease(T1)})
     monkeypatch.setattr(
         coord,
@@ -134,16 +137,41 @@ def test_release_claim_different_holder_reports_current_owner_without_tokens(
             "live": True,
         },
     )
-    monkeypatch.setattr(claim_return, "_original_holder", lambda name, held, shared: HOLDER)
+    monkeypatch.setattr(
+        coord,
+        "_run",
+        lambda args, **kw: subprocess.CompletedProcess(args, 0, '{"owners": []}', ""),
+    )
     with pytest.raises(RuntimeError) as exc_info:
         claim_return.release_claim(NAME, OWNER)
 
     message = str(exc_info.value)
-    assert message.startswith(f"Shared ownership of '{NAME}' changed; local claim is retained")
+    assert message.startswith(f"Return of '{NAME}' is unconfirmed; original owner and local claim are retained")
     assert OTHER_HOLDER in message
+    assert f"lease_id '{GEN}'" in message
     assert "do not interrupt the current owner" in message
+    assert f"agent-worktrees lease inspect codespace {NAME}'" in message
+    assert "agent-codespaces list --json" in message
     assert T1 not in message
     assert T2 not in message
+    assert lease._read_leases()[NAME].lease_token == T1
+
+
+def test_release_claim_absent_shared_record_via_real_owner_resolver_reports_diagnostics(
+    monkeypatch: pytest.MonkeyPatch, isolated_store: Path,
+) -> None:
+    lease._write_leases({NAME: _make_lease(T1)})
+    monkeypatch.setattr(coord, "inspect", lambda name: None)
+    with pytest.raises(RuntimeError) as exc_info:
+        claim_return.release_claim(NAME, OWNER)
+
+    message = str(exc_info.value)
+    assert message.startswith(f"Return of '{NAME}' is unconfirmed; original owner and local claim are retained")
+    assert "shared lease record is absent or unreadable" in message
+    assert f"agent-worktrees lease inspect codespace {NAME}'" in message
+    assert "agent-codespaces list --json" in message
+    assert T1 not in message
+    assert lease._read_leases()[NAME].lease_token == T1
 
 
 def test_release_claim_shared_released_without_progress_explains_reconciliation(
@@ -167,4 +195,6 @@ def test_release_claim_shared_released_without_progress_explains_reconciliation(
     assert message.startswith(f"Shared ownership of '{NAME}' changed; local claim is retained")
     assert "already released without local return progress" in message
     assert f"lease_id '{GEN}'" in message
+    assert f"agent-worktrees lease inspect codespace {NAME}'" in message
+    assert "agent-codespaces list --json" in message
     assert T1 not in message

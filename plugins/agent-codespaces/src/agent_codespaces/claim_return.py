@@ -194,16 +194,44 @@ def _original_holder(name: str, held: lease.Lease, shared: dict[str, Any]) -> st
     return holder if len(matches) == 1 else None
 
 
+def _inspect_hint(name: str) -> str:
+    return (
+        f"do not force-delete or hand-edit tokens; inspect read-only with "
+        f"'agent-worktrees lease inspect codespace {name}' and "
+        f"'agent-codespaces list --json'"
+    )
+
+
+def _unconfirmed_owner_message(name: str, held: lease.Lease, shared: dict[str, Any] | None) -> str:
+    """Explain an early owner-resolution refusal without exposing fencing tokens."""
+    del held
+    prefix = f"Return of '{name}' is unconfirmed; original owner and local claim are retained"
+    hint = _inspect_hint(name)
+    if not isinstance(shared, dict):
+        return f"{prefix} (shared lease record is absent or unreadable; {hint})"
+    state = shared.get("state")
+    shared_holder = shared.get("holder")
+    generation = _generation(shared)
+    gen_text = f" lease_id '{generation}'" if generation else ""
+    if state == "leased" and isinstance(shared_holder, str):
+        return (
+            f"{prefix} (shared lease{gen_text} is held by '{shared_holder}', which could not be "
+            f"confirmed as this local claim's owner; do not interrupt the current owner; {hint})"
+        )
+    if state == "released":
+        return (
+            f"{prefix} (shared lease{gen_text} is already released without local return progress; "
+            f"{hint} and verify remote workspace state before reconciling)"
+        )
+    return f"{prefix} (shared lease state '{state}' could not confirm original ownership; {hint})"
+
+
 def _ownership_mismatch_message(
     name: str, holder: str, held: lease.Lease, shared: dict[str, Any] | None,
 ) -> str:
     """Explain why shared ownership no longer matches without exposing fencing tokens."""
     prefix = f"Shared ownership of '{name}' changed; local claim is retained"
-    inspect_hint = (
-        f"do not force-delete or hand-edit tokens; inspect read-only with "
-        f"'agent-worktrees lease inspect codespace {name} --json' and "
-        f"'agent-codespaces status {name}'"
-    )
+    inspect_hint = _inspect_hint(name)
     if not isinstance(shared, dict):
         return f"{prefix} (shared lease record is absent or unreadable; {inspect_hint})"
     state = shared.get("state")
@@ -258,7 +286,7 @@ def _release_claim(name: str, owner: str, expected: lease.Lease | None) -> bool:
         else:
             holder = _original_holder(name, held, shared) if shared else None
         if not holder:
-            raise RuntimeError(f"Return of '{name}' is unconfirmed; original owner and local claim are retained")
+            raise RuntimeError(_unconfirmed_owner_message(name, held, shared))
         from .driving_worktrees import _qualified_claim_states
 
         states = _qualified_claim_states(holder)

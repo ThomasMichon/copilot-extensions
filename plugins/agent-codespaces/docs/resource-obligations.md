@@ -135,10 +135,12 @@ local claim, and classifies the mismatch without exposing raw token values:
 
 1. **Do not force-delete, force-release, or hand-edit fencing tokens.** Matching
    holder and `lease_id` names do not override fencing-token authority.
-2. **Inspect read-only:** run `agent-worktrees lease inspect codespace <name> --json`,
-   `agent-codespaces leases`, and `agent-codespaces status <name>` to confirm
-   whether the shared lease is held by the same holder (and whether it is live
-   or expired) or has moved to another owner.
+2. **Inspect read-only:** run `agent-worktrees lease inspect codespace <name>`
+   and `agent-codespaces list --json`, and read `leases.json` directly without
+   modifying it (avoid `agent-codespaces leases`, which prunes expired local
+   claims that lack pending return progress), to confirm whether the shared
+   lease is held by the same holder (and whether it is live or expired) or has
+   moved to another owner.
 3. **Verify remote liveness and preserve work:** check bridge/session status and
    uncommitted or unpushed repository work inside `<name>` before shutting down
    or tearing down any connection.
