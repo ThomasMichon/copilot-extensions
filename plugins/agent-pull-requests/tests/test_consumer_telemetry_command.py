@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -338,7 +337,7 @@ def test_native_command_clears_inherited_handoff_marker_and_peer_launch_forwards
     ) == 0
     assert seen_envs[-1].get(consumer_telemetry.PEER_TELEMETRY_OWNED_ENV) == "1"
 
-    monkeypatch.setattr(shutil, "which", lambda _name: "pwsh")
+    monkeypatch.setattr(native_command, "_windows_powershell", lambda: str(tmp_path / "pwsh.exe"))
     assert _run(
         monkeypatch, ["create", "--json"],
         lambda: (native_command.run_command(["agent-worktrees.ps1", "create-pr"], timeout=5.0), 0)[1],
