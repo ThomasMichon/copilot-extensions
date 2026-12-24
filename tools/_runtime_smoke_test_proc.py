@@ -19,6 +19,7 @@ from typing import Any, Union
 
 SCHEMA = "copilot-extensions.runtime-smoke-test"
 VERSION = 1
+_REPARSE_ATTR: int = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
 ProcessRow = Union[tuple[int, str], tuple[int, str, int]]
 
@@ -576,9 +577,12 @@ def _new_application_footprint(home: Path) -> bool:
     try:
         for path, is_expected_type in ((selector.parent, stat.S_ISDIR), (selector, stat.S_ISREG)):
             info = path.lstat()
+            tag: int = getattr(info, "st_reparse_tag", 0)
+            attributes: int = getattr(info, "st_file_attributes", 0)
             if (
                 not is_expected_type(info.st_mode)
-                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+                or tag
+                or attributes & _REPARSE_ATTR
             ):
                 return False
         with selector.open("rb") as stream:

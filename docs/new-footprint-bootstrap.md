@@ -263,6 +263,10 @@ run the standalone, zero-install smoke test (`<=5 min`, stdlib-only Python
 python3 tools/runtime_smoke_test.py --project <project-name> --json
 ```
 
+On the new application footprint, a Copilot `agent-ssh` plugin copy alone is
+not evidence that the CLI is installed. Smoke still checks the alias when a
+legacy or new application runtime is present, or when the command is on `PATH`.
+
 Pass `--ssh <alias>` to stream the script and its sibling probes module over
 stdin to verify a remote host over SSH without needing a remote source
 checkout.

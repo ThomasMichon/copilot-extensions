@@ -815,15 +815,16 @@ def test_new_footprint_ssh_payload_is_not_an_installed_runtime(tmp_path: Path) -
 
 
 @pytest.mark.parametrize(
-    ("is_parent", "mode", "attributes"),
+    ("is_parent", "mode", "attributes", "tag"),
     [
-        (False, stat.S_IFLNK, 0),
-        (False, stat.S_IFREG, stat.FILE_ATTRIBUTE_REPARSE_POINT),
-        (True, stat.S_IFDIR, stat.FILE_ATTRIBUTE_REPARSE_POINT),
+        (False, stat.S_IFLNK, 0, 0),
+        (False, stat.S_IFREG, 0x400, 0),
+        (False, stat.S_IFREG, 0, 0xA000000C),
+        (True, stat.S_IFDIR, 0x400, 0),
     ],
 )
 def test_linked_footprint_selector_preserves_legacy_ssh_discovery(
-    tmp_path: Path, monkeypatch: Any, is_parent: bool, mode: int, attributes: int,
+    tmp_path: Path, monkeypatch: Any, is_parent: bool, mode: int, attributes: int, tag: int,
 ) -> None:
     ssh_payload = tmp_path / ".copilot" / "installed-plugins" / "copilot-extensions" / "agent-ssh"
     ssh_payload.mkdir(parents=True)
@@ -838,7 +839,7 @@ def test_linked_footprint_selector_preserves_legacy_ssh_discovery(
 
     def lstat(candidate: Path) -> os.stat_result | SimpleNamespace:
         if candidate == linked_path:
-            return SimpleNamespace(st_mode=mode, st_file_attributes=attributes)
+            return SimpleNamespace(st_mode=mode, st_file_attributes=attributes, st_reparse_tag=tag)
         return original_lstat(candidate)
 
     monkeypatch.setattr(Path, "lstat", lstat)
