@@ -512,21 +512,21 @@ def normalize_check_rows(repo: str, number: int, payload: dict[str, Any]) -> lis
             if item.get("policy_kind"):
                 row["policy_kind"] = str(item["policy_kind"])
             rows.append(row)
-        if isinstance(payload.get("policy_summary"), dict):
-            from .policy_extensions import policy_summary_check_rows
-            rows.extend(policy_summary_check_rows(repo, number, head_sha, rollup_state, payload))
-        return rows
-    rows.append({
-        "repo": repo,
-        "number": number,
-        "head_sha": head_sha,
-        "rollup_state": rollup_state,
-        "name": "checks_rollup",
-        "kind": "rollup",
-        "status": "COMPLETED" if rollup_state in {"success", "failure", "error"} else "PENDING",
-        "conclusion": rollup_state.upper() if rollup_state else "UNKNOWN",
-        "details_url": "",
-    })
+    else:
+        rows.append({
+            "repo": repo,
+            "number": number,
+            "head_sha": head_sha,
+            "rollup_state": rollup_state,
+            "name": "checks_rollup",
+            "kind": "rollup",
+            "status": "COMPLETED" if rollup_state in {"success", "failure", "error"} else "PENDING",
+            "conclusion": rollup_state.upper() if rollup_state else "UNKNOWN",
+            "details_url": "",
+        })
+    if isinstance(payload.get("policy_summary"), dict):
+        from .policy_extensions import policy_summary_check_rows
+        rows.extend(policy_summary_check_rows(repo, number, head_sha, rollup_state, payload))
     return rows
 
 
@@ -780,10 +780,8 @@ def run_checks(
         m_cfg = getattr(args, "master_config", None)
         enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg, master_client=mc)
         driver = get_protocol_driver(config.protocol)
-        payload = driver.get_checks(repo, number, config=config)
-        if config.policy_config is not None and "policy_summary" not in payload:
-            from .policy_extensions import evaluate_pr_policies
-            payload = evaluate_pr_policies(payload, policy_config=config.policy_config, extra_secret_envs=(config.token_env,) if config.token_env else ())
+        from .policy_extensions import read_checks_with_policies
+        payload = read_checks_with_policies(driver, repo, number, config=config)
         rows = normalize_check_rows(repo, number, payload)
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
         emit_error(str(exc), json_mode=want_json, repo=getattr(args, "repo", None), number=getattr(args, "number", None))

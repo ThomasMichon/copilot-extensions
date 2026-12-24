@@ -28,6 +28,7 @@ import math
 import os
 import subprocess
 import threading
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -50,7 +51,21 @@ MAX_EXTENSION_TIMEOUT_S = 60.0
 MAX_EXTENSION_OUTPUT_BYTES = 524_288
 EXTENSION_PROTOCOL_SCHEMA = "agent-pull-requests.policy-extension/v1"
 
-_SATISFIED_STATES: frozenset[str] = frozenset({"approved", "succeeded", "success", "notapplicable", "skipped"})
+_SATISFIED_STATES: frozenset[str] = frozenset({
+    "approved",
+    "neutral",
+    "notapplicable",
+    "skipped",
+    "succeeded",
+    "success",
+})
+_DEFAULT_BLOCKING_KINDS: frozenset[str] = frozenset({
+    "ado_status",
+    "check_run",
+    "commit_status",
+    "status_context",
+    "status",
+})
 _SECRET_ENV_PREFIXES: tuple[str, ...] = (
     "GH_TOKEN",
     "GITHUB_TOKEN",
@@ -63,6 +78,7 @@ _SECRET_ENV_PREFIXES: tuple[str, ...] = (
 _TRUSTED_CONFIG_SOURCES: frozenset[str] = frozenset({
     "machine-local",
     "project",
+    "registry",
     "related",
     "global",
     "control-plane",
@@ -144,7 +160,7 @@ def _is_trusted_source(source: str) -> bool:
     norm = source.strip().lower()
     if norm in _TRUSTED_CONFIG_SOURCES:
         return True
-    if norm.startswith(("machine", "project", "related", "global", "plugin")):
+    if norm.startswith(("machine", "project", "registry", "related", "global", "plugin")):
         return True
     return False
 
@@ -179,6 +195,7 @@ def extract_policy_observation_config(
     merged_pr: Mapping[str, Any],
     *,
     source: str = "",
+    policy_extensions_source: str = "",
     inrepo_pr: Mapping[str, Any] | None = None,
 ) -> PolicyObservationConfig | None:
     """Parse ``pr.observation.{policy_rules,policy_extensions,requirements}`` into an immutable config."""
@@ -206,8 +223,12 @@ def extract_policy_observation_config(
             if any((rule.name, rule.context_name, rule.context_genre, rule.policy_type)):
                 rules.append(rule)
 
-    layer_trusted = _is_trusted_source(source)
-    untrusted_inrepo_cmds = _inrepo_extension_keys(inrepo_pr)
+    has_explicit_ext_provenance = bool(policy_extensions_source.strip())
+    effective_ext_source = policy_extensions_source if has_explicit_ext_provenance else source
+    layer_trusted = _is_trusted_source(effective_ext_source)
+    untrusted_inrepo_cmds = (
+        set() if has_explicit_ext_provenance else _inrepo_extension_keys(inrepo_pr)
+    )
     extensions: list[PolicyExtensionSpec] = []
     config_errors: list[dict[str, str]] = []
     raw_exts = raw_obs.get("policy_extensions")
@@ -325,36 +346,78 @@ def _run_policy_extension(
     except OSError as exc:
         return None, f"policy extension {spec.name!r} failed to launch: {exc}"
 
+    deadline = time.monotonic() + spec.timeout_s
     out_holder: list[tuple[bytes, bool]] = []
     err_holder: list[tuple[bytes, bool]] = []
 
+    def _feed_in() -> None:
+        stdin_stream = proc.stdin
+        if stdin_stream is None:
+            return
+        try:
+            view = memoryview(encoded_in)
+            offset = 0
+            while offset < len(view):
+                stdin_stream.write(view[offset : offset + 16_384])
+                offset += 16_384
+            stdin_stream.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        finally:
+            try:
+                stdin_stream.close()
+            except (BrokenPipeError, OSError, ValueError):
+                pass
+
     def _drain_out() -> None:
-        assert proc.stdout is not None
-        out_holder.append(_read_bounded(proc.stdout, MAX_EXTENSION_OUTPUT_BYTES))
+        stdout_stream = proc.stdout
+        if stdout_stream is None:
+            out_holder.append((b"", False))
+            return
+        try:
+            out_holder.append(_read_bounded(stdout_stream, MAX_EXTENSION_OUTPUT_BYTES))
+        except (OSError, ValueError):
+            out_holder.append((b"", False))
 
     def _drain_err() -> None:
-        assert proc.stderr is not None
-        err_holder.append(_read_bounded(proc.stderr, 65_536))
+        stderr_stream = proc.stderr
+        if stderr_stream is None:
+            err_holder.append((b"", False))
+            return
+        try:
+            err_holder.append(_read_bounded(stderr_stream, 65_536))
+        except (OSError, ValueError):
+            err_holder.append((b"", False))
 
+    t_in = threading.Thread(target=_feed_in, daemon=True)
     t_out = threading.Thread(target=_drain_out, daemon=True)
     t_err = threading.Thread(target=_drain_err, daemon=True)
+    t_in.start()
     t_out.start()
     t_err.start()
+    timed_out = False
     try:
-        assert proc.stdin is not None
-        try:
-            proc.stdin.write(encoded_in)
-            proc.stdin.close()
-        except BrokenPipeError:
-            pass
-        proc.wait(timeout=spec.timeout_s)
+        remaining = max(0.0, deadline - time.monotonic())
+        proc.wait(timeout=remaining)
     except subprocess.TimeoutExpired:
+        timed_out = True
         proc.kill()
-        proc.wait(timeout=5.0)
-        return None, f"policy extension {spec.name!r} timed out after {spec.timeout_s}s"
+        try:
+            proc.wait(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            pass
     finally:
+        t_in.join(timeout=2.0)
         t_out.join(timeout=2.0)
         t_err.join(timeout=2.0)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+    if timed_out:
+        return None, f"policy extension {spec.name!r} timed out after {spec.timeout_s}s"
 
     stdout_bytes, stdout_truncated = out_holder[0] if out_holder else (b"", False)
     stderr_bytes, _ = err_holder[0] if err_holder else (b"", False)
@@ -437,7 +500,7 @@ def _partition_classified_checks(
     for row in classified_checks:
         pkind = str(row.get("policy_kind") or "")
         satisfied = _check_is_satisfied(row)
-        is_blocking = bool(row.get("is_blocking", row.get("kind") in {"ado_status", "check_run", "status_context", "status"}))
+        is_blocking = bool(row.get("is_blocking", row.get("kind") in _DEFAULT_BLOCKING_KINDS))
         entry = {
             "name": str(row.get("name") or ""),
             "status": str(row.get("status") or ""),
@@ -567,7 +630,7 @@ def evaluate_pr_policies(
 def policy_summary_check_rows(
     repo: str, number: int, head_sha: str, rollup_state: str, payload: Mapping[str, Any],
 ) -> list[dict[str, object]]:
-    """Build synthetic check rows for policy extension errors and active barriers."""
+    """Build synthetic check rows for policy extension errors, active barriers, and gates."""
     summary = payload.get("policy_summary")
     if not isinstance(summary, Mapping):
         return []
@@ -588,7 +651,134 @@ def policy_summary_check_rows(
                 "status": "ACTIVE", "conclusion": "BLOCKED", "details_url": "",
                 "description": str(barrier.get("summary") or ""), "is_blocking": True,
             })
+    for gate in summary.get("extension_gates") or []:
+        if not isinstance(gate, Mapping):
+            continue
+        satisfied = bool(gate.get("satisfied", False))
+        gate_kind = str(gate.get("kind") or "").strip().lower() or "blocking"
+        is_blocking = (
+            bool(gate["is_blocking"])
+            if "is_blocking" in gate and gate["is_blocking"] is not None
+            else gate_kind not in {"informational", "advisory"}
+        )
+        desc = str(
+            gate.get("summary")
+            or gate.get("reason")
+            or gate.get("detail")
+            or gate.get("description")
+            or ""
+        )
+        extra.append({
+            "repo": repo,
+            "number": number,
+            "head_sha": head_sha,
+            "rollup_state": rollup_state,
+            "name": str(gate.get("name") or gate.get("id") or f"policy-gate:{gate.get('extension', 'unknown')}"),
+            "kind": "policy_gate",
+            "policy_kind": gate_kind,
+            "satisfied": satisfied,
+            "status": "SATISFIED" if satisfied else "UNSATISFIED",
+            "conclusion": "SATISFIED" if satisfied else "UNSATISFIED",
+            "details_url": str(gate.get("details_url") or gate.get("url") or ""),
+            "description": desc,
+            "is_blocking": is_blocking,
+        })
     return extra
+
+
+_STATUS_SNAPSHOT_FIELDS: tuple[str, ...] = (
+    "state",
+    "isDraft",
+    "author",
+    "reviewDecision",
+    "mergeable",
+    "mergeStateStatus",
+    "headRefName",
+    "baseRefName",
+    "headRefOid",
+    "labels",
+    "autoComplete",
+    "iteration_id",
+    "approval_head_verified",
+    "approval_stale",
+)
+
+
+def normalize_policy_status_and_reviewers(
+    status: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """Extract a compact secret-free status snapshot and normalized reviewer list for extensions."""
+    if not isinstance(status, Mapping):
+        return None, []
+    status_doc = {k: status[k] for k in _STATUS_SNAPSHOT_FIELDS if k in status}
+    raw_reviewers = status.get("reviewers")
+    reviewers = (
+        [dict(r) for r in raw_reviewers if isinstance(r, Mapping)]
+        if isinstance(raw_reviewers, Sequence) and not isinstance(raw_reviewers, (str, bytes))
+        else []
+    )
+    return (status_doc or None), reviewers
+
+
+def ensure_checks_policy_evaluated(
+    payload: dict[str, Any],
+    *,
+    config: Any,
+    driver: Any = None,
+    repo: str = "",
+    number: int = 0,
+    status: Mapping[str, Any] | None = None,
+    token: Any = None,
+) -> dict[str, Any]:
+    """Shared checks-read boundary: apply PR policy rules/extensions once with status & reviewers."""
+    policy_config = getattr(config, "policy_config", None)
+    if policy_config is None or "policy_summary" in payload:
+        return payload
+    resolved_status: Mapping[str, Any] | None = status
+    if resolved_status is None and policy_config.extensions and driver is not None:
+        get_status = getattr(driver, "get_status", None)
+        if callable(get_status):
+            tok_kwargs: dict[str, Any] = {"token": token} if token is not None else {}
+            candidate = get_status(repo, number, config=config, **tok_kwargs)
+            if isinstance(candidate, Mapping):
+                resolved_status = candidate
+    status_doc, reviewers = normalize_policy_status_and_reviewers(resolved_status)
+    token_env = str(getattr(config, "token_env", "") or "").strip()
+    return evaluate_pr_policies(
+        payload,
+        policy_config=policy_config,
+        status=status_doc,
+        reviewers=reviewers,
+        extra_secret_envs=(token_env,) if token_env else (),
+    )
+
+
+def read_checks_with_policies(
+    driver: Any,
+    repo: str,
+    number: int,
+    *,
+    config: Any,
+    status: Mapping[str, Any] | None = None,
+    token: Any = None,
+) -> dict[str, Any]:
+    """Fetch PR checks through ``driver`` and evaluate configured policy rules/extensions once."""
+    resolved_tok = token
+    if resolved_tok is None:
+        resolver = getattr(driver, "resolve_token", None)
+        if callable(resolver):
+            resolved_tok = resolver(config)
+    tok_kwargs: dict[str, Any] = {"token": resolved_tok} if resolved_tok is not None else {}
+    payload = driver.get_checks(repo, number, config=config, **tok_kwargs)
+    return ensure_checks_policy_evaluated(
+        payload,
+        config=config,
+        driver=driver,
+        repo=repo,
+        number=number,
+        status=status,
+        token=resolved_tok,
+    )
 
 
 __all__ = [
@@ -596,12 +786,15 @@ __all__ = [
     "DEFAULT_EXTENSION_TIMEOUT_S",
     "EXTENSION_PROTOCOL_SCHEMA",
     "MAX_EXTENSION_OUTPUT_BYTES",
+    "VALID_POLICY_KINDS",
     "PolicyExtensionSpec",
     "PolicyKind",
     "PolicyObservationConfig",
     "PolicyRule",
-    "VALID_POLICY_KINDS",
+    "ensure_checks_policy_evaluated",
     "evaluate_pr_policies",
     "extract_policy_observation_config",
+    "normalize_policy_status_and_reviewers",
     "policy_summary_check_rows",
+    "read_checks_with_policies",
 ]

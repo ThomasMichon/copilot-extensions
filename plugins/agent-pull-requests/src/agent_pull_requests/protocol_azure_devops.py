@@ -471,15 +471,32 @@ class AzureDevOpsProtocolDriver:
             from .policy_extensions import evaluate_pr_policies
 
             raw_revs = pr.get("reviewers")
-            revs = _normalize_ado_reviewers(raw_revs if isinstance(raw_revs, list) else [])
+            rev_list = raw_revs if isinstance(raw_revs, list) else []
+            revs = _normalize_ado_reviewers(rev_list)
+            created_by = pr.get("createdBy") or {}
+            author = (
+                str(created_by.get("displayName") or created_by.get("uniqueName") or "")
+                if isinstance(created_by, dict)
+                else ""
+            )
+            raw_pr_status = str(pr.get("status") or "active").lower()
+            norm_state = (
+                "MERGED" if raw_pr_status == "completed"
+                else ("CLOSED" if raw_pr_status == "abandoned" else "OPEN")
+            )
             return evaluate_pr_policies(
                 result,
                 policy_config=config.policy_config,
                 reviewers=revs,
                 extra_secret_envs=(config.token_env,) if config.token_env else (),
                 status={
-                    "state": str(pr.get("status") or ""),
+                    "state": norm_state,
                     "isDraft": bool(pr.get("isDraft", False)),
+                    "author": author,
+                    "reviewDecision": _derive_ado_review_decision(rev_list),
+                    "headRefName": str(pr.get("sourceRefName") or "").removeprefix("refs/heads/"),
+                    "baseRefName": str(pr.get("targetRefName") or "").removeprefix("refs/heads/"),
+                    "headRefOid": head_sha,
                     "autoComplete": bool(pr.get("autoCompleteSetBy")),
                     "iteration_id": latest_iter,
                 },

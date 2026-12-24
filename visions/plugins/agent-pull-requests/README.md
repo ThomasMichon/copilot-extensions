@@ -103,6 +103,11 @@ semantics through a clean policy-extension seam:
   `warnings` without embedding proprietary compliance rules in
   `agent-pull-requests`. Extension failures remain explicit and fail closed.
 
+See the authoritative
+[configuration and policy-extension protocol reference](../../../plugins/agent-pull-requests/docs/configuration.md#pluggable-pr-policy-rules-and-extensions-probservation)
+for field schemas, layer provenance/trust rules, timeout defaults, and JSON
+request/response contracts.
+
 ### Native stale-PR reminders owned by the fleet-level daemon
 
 As the sole long-running PR daemon, the fleet-level `agent-pull-requests`

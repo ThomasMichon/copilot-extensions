@@ -615,6 +615,7 @@
       "t:clean-room/scenarios/plugin-process-hygiene-convergence/fixtures/plugin_process_hygiene_convergence.py::_spawn::Popen": 1
     },
     "caller-contained": {
+      "p:policy_extensions.py::_run_policy_extension::Popen": 1,
       "s:probe.py::_probe_posix_async::create_subprocess_exec": 1,
       "s:windows_command_init.py::main::Popen": 1,
       "l:sync/events_rotate.py::_ProcessTree.popen::Popen": 2,
