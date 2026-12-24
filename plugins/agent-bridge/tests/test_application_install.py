@@ -230,6 +230,56 @@ def test_default_source_start_timeout_survives_cold_windows_venv_startup(
     assert now[0] == 40.0
 
 
+@pytest.mark.parametrize(
+    ("platform_name", "expected_timeout", "ready_at", "expected_ok"),
+    [
+        ("win32", 150.0, 105.0, True),
+        ("linux", 90.0, 105.0, False),
+    ],
+)
+def test_platform_source_start_default_timeout_bounds_windows_and_posix(
+    runtime: Runtime,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    platform_name: str,
+    expected_timeout: float,
+    ready_at: float,
+    expected_ok: bool,
+) -> None:
+    """Windows source startup tolerates >90s cold starts inside the 180s callback
+    budget while POSIX keeps its 90s default."""
+    _, state, core, source_start = runtime
+    monkeypatch.setattr(source_start.sys, "platform", platform_name)
+    assert source_start.default_source_start_timeout() == expected_timeout
+    assert 90.0 <= source_start.default_source_start_timeout() < 180.0
+    now = [0.0]
+    state.ready = False
+
+    def slow_launch(argv: list[str], **options: Any) -> SimpleNamespace:
+        state.launches.append((argv, options))
+        state.endpoint = Endpoint(
+            bind="127.0.0.1", port=int(argv[-1]), pid=25, generation=2,
+            version=GENERATION, process_start_time="25",
+        )
+        return SimpleNamespace(pid=25, poll=lambda: None)
+
+    def advance(_seconds: float) -> None:
+        now[0] += 15.0
+        if now[0] >= ready_at:
+            state.ready = True
+
+    core._launch_bridge_daemon = slow_launch
+    monkeypatch.setattr(source_start, "time", SimpleNamespace(
+        monotonic=lambda: now[0], sleep=advance,
+    ))
+    assert source_start.start_selected_source() is expected_ok
+    if expected_ok:
+        assert now[0] == ready_at
+    else:
+        err = capsys.readouterr().err
+        assert f"did not become ready within {expected_timeout:.1f}s" in err
+
+
 def test_source_start_fails_fast_when_spawned_child_exits_early(
     runtime: Runtime, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
