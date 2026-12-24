@@ -705,3 +705,39 @@ async def test_joined_remote_venue_registration_does_not_inherit_local_worktree_
     assert row["hosting_reason"] is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("server_state", "expected_hosting", "expected_reason"),
+    [
+        ("dead", "cli", "mux_server_dead"),
+        ("dead_pane", "cli", "mux_pane_dead"),
+        ("unknown", "unknown", "mux_verification_unavailable"),
+        ("live", "unknown", "mux_host_process_unverified"),
+    ],
+)
+async def test_unqualified_legacy_local_registration_retains_worktree_mux_evidence(
+    server_state: MuxServerPaneState,
+    expected_hosting: str,
+    expected_reason: str,
+) -> None:
+    """A legacy local registration missing machine/worktree_id joins its worktree
+    via the native owner head; dead/unknown worktree mux evidence must still hold
+    and a live server without verified ancestry must report unknown, not mux."""
+    ws = _workspace("wt-legacy", machine="host-win", mux_session=True, live=True)
+    legacy_reg = _live_registration("wt-legacy", machine="host-win")
+    for key in ("machine", "worktree_id", "repo"):
+        legacy_reg["registration"].pop(key)
+    observer = LocalMuxHostingObserver(
+        mux_probe=lambda names: {name: server_state for name in names},
+        enabled=True,
+    )
+    targets = [ws, legacy_reg]
+    await observer.observe(targets, local_host="host-win")
+    assert "mux_hosting" not in legacy_reg
+    (row,) = project_bridges(targets, _sources(), project="demo")["bridges"]
+    assert row["session_id"] == "native-1"
+    assert row["control"] == "registered"
+    assert row["hosting"] == expected_hosting
+    assert row["hosting_reason"] == expected_reason
+
+

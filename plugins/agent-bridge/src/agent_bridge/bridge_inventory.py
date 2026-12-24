@@ -234,7 +234,29 @@ def _select_mux_hosting(
     elif not registration:
         observations = worktree_observations
     else:
-        return None
+        venue = registration.get("venue")
+        if isinstance(venue, dict):
+            if venue.get("kind") not in (None, "", "local"):
+                return None
+            explicit_mux = _text(venue.get("mux_session_name"))
+            if explicit_mux is not None:
+                worktree_observations = [
+                    obs for obs in worktree_observations
+                    if obs.get("mux_session") == explicit_mux
+                ]
+        if not worktree_observations:
+            return None
+        chosen = max(
+            worktree_observations,
+            key=lambda obs: _MUX_HOSTING_PRIORITY.get(str(obs.get("state") or ""), 0),
+        )
+        if chosen.get("state") == "live":
+            return {
+                "state": "unknown",
+                "reason": "mux_host_process_unverified",
+                "mux_session": chosen.get("mux_session"),
+            }
+        return chosen
     if not observations:
         return None
     return max(
