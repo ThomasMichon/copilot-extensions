@@ -27,8 +27,12 @@ LOCK_END = "# === end install-transaction lock ==="
 SELF_STAGE_END = "# === end install-contract:v4 self-stage ==="
 SMOKE_END = "# === end install-contract:v4 smoke seam ==="
 PS_FIRST_MUTATION = "    switch ($Action) {"
-SH_FIRST_MUTATION = "case \"$ACTION\" in\n    install)   do_install || exit 1 ;;"
+SH_FIRST_MUTATION = "\n_vault_dispatch\n"
 LOCK_FAILURE = "Could not acquire the install transaction lock"
+if sys.platform == "win32":
+    PS_CREATION_FLAGS = subprocess.CREATE_NO_WINDOW
+else:
+    PS_CREATION_FLAGS = 0
 
 
 def _text(path: Path) -> str:
@@ -136,7 +140,7 @@ def _ps_holder(pwsh: str, lock: Path) -> subprocess.Popen[str]:
     holder = subprocess.Popen(
         [pwsh, "-NoProfile", "-NonInteractive", "-Command", script],
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-        **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+        creationflags=PS_CREATION_FLAGS,
     )
     assert holder.stdout is not None
     assert holder.stdout.readline().strip() == "held"
@@ -152,7 +156,7 @@ def _run_ps_block(pwsh: str, install_dir: Path, body: str) -> subprocess.Complet
     return subprocess.run(
         [pwsh, "-NoProfile", "-NonInteractive", "-Command", script],
         capture_output=True, text=True, timeout=60,
-        **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+        creationflags=PS_CREATION_FLAGS,
     )
 
 
@@ -279,7 +283,7 @@ def test_powershell_installer_fails_closed_without_mutating(tmp_path: Path, acti
              "-File", str(runner), str(PS_SCRIPT), action, str(install_dir)],
             capture_output=True, text=True, timeout=120, env=_isolated_env(home),
             cwd=tmp_path,
-            **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}),
+            creationflags=PS_CREATION_FLAGS,
         )
     finally:
         holder.kill()
@@ -382,7 +386,7 @@ def test_posix_installer_fails_closed_without_mutating(
     home = tmp_path / "home"
     home.mkdir()
     install_dir = tmp_path / "rt"
-    install_dir.mkdir()
+    install_dir.mkdir(mode=0o700)
     fake_bin = home / "fake-bin"
     fake_bin.mkdir()
     systemctl = fake_bin / "systemctl"
@@ -535,7 +539,7 @@ fi
                      "release-checker", "release-contender"):
             (tmp_path / name).touch()
         for proc in processes:
-            if proc.poll() is None:
+            if sys.platform != "win32" and proc.poll() is None:
                 os.killpg(proc.pid, 9)
             proc.wait(timeout=5)
 
@@ -567,7 +571,7 @@ def test_posix_pid_fallback_directory_nodes_never_admit_or_mutate(
         node.symlink_to(target, target_is_directory=True)
     (contents / "sentinel").write_text("unchanged")
     identity = node.lstat()
-    target = os.readlink(node) if node.is_symlink() else None
+    recorded_target = os.readlink(node) if node.is_symlink() else None
     log = tmp_path / "log"
     script = (
         "set -euo pipefail\n_fail() { printf 'FAIL:%s\\n' \"$1\"; }\n"
@@ -591,8 +595,8 @@ def test_posix_pid_fallback_directory_nodes_never_admit_or_mutate(
         )
         assert not log.exists()
         assert (node.lstat().st_dev, node.lstat().st_ino) == (identity.st_dev, identity.st_ino)
-        if target is not None:
-            assert os.readlink(node) == target
+        if recorded_target is not None:
+            assert os.readlink(node) == recorded_target
         assert sorted(path.name for path in contents.iterdir()) == ["sentinel"]
         assert (contents / "sentinel").read_text() == "unchanged"
         assert sorted(path.name for path in outside.iterdir()) == ["sentinel"]
@@ -601,7 +605,7 @@ def test_posix_pid_fallback_directory_nodes_never_admit_or_mutate(
         )
     finally:
         for proc in procs:
-            if proc.poll() is None:
+            if sys.platform != "win32" and proc.poll() is None:
                 os.killpg(proc.pid, 9)
             proc.wait(timeout=5)
 
