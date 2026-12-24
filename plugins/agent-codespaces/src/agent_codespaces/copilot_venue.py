@@ -12,7 +12,7 @@ import argparse
 import os
 import sys
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, cast
 
@@ -189,6 +189,18 @@ def add_copilot_subparser(sub: argparse._SubParsersAction[argparse.ArgumentParse
         help="With --detach: print the resolved plan (identities, venue) "
              "without touching anything.",
     )
+    _base_parse_known_args = copilot_parser.parse_known_args
+
+    def _parse_known_args_validated(
+        arg_strings: Sequence[str] | None = None,
+        namespace: argparse.Namespace | None = None,
+    ) -> tuple[argparse.Namespace, list[str]]:
+        parsed, extras = _base_parse_known_args(arg_strings, namespace)
+        if getattr(parsed, "dry_run", False) and not getattr(parsed, "detach", False):
+            copilot_parser.error("--dry-run requires --detach")
+        return parsed, extras
+
+    setattr(copilot_parser, "parse_known_args", _parse_known_args_validated)
 
 
 def _resolve_anchor_identity(name: str, config: CodespacesConfig) -> str:
@@ -503,6 +515,9 @@ def cmd_copilot(
         return 2
     if getattr(args, "keep_claim", False) and not getattr(args, "stop", False):
         print("[FAIL] --keep-claim requires --stop", file=sys.stderr)
+        return 2
+    if getattr(args, "dry_run", False) and not getattr(args, "detach", False):
+        print("[FAIL] --dry-run requires --detach", file=sys.stderr)
         return 2
     if getattr(args, "stop", False) or getattr(args, "detach", False):
         from . import copilot_detach
