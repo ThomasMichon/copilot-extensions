@@ -354,6 +354,7 @@ def _live_references(
 def plan(
     home: Path, copilot: Path, checkout: Path | None, *,
     enumerate_processes: processes.Enumerator = processes.enumerate_processes,
+    plan_retirement: bool = False,
 ) -> dict[str, Any]:
     root = suite_root(home)
     cache = copilot / "installed-plugins" / MARKETPLACE
@@ -372,12 +373,22 @@ def plan(
         checkout_marketplace = _registration(user_files + project_files, source.get("marketplace"))
     except (OSError, ValueError):
         checkout_marketplace = {"state": "unknown", "reason": "checkout-unavailable"}
+    selector = _selector(root / "install-footprint", re.compile(r"new|legacy"))
+    process_observations = _live_references([cache, *legacy, *legacy_homes], applications, enumerate_processes)
+    retirement: dict[str, Any] = {"state": "report-only", "owner": "native-installation-and-runtime-gc"}
+    if plan_retirement:
+        from .footprint_retirement_plan import reference_reader, slot_review
+
+        retirement["slot_review"] = slot_review(
+            applications, process_observations, new_footprint=selector.get("value") == "new",
+            inventory_complete=apps_complete, read_references=reference_reader(),
+        )
     return {
         "schema": SCHEMA,
         "version": 1,
         "mode": "read-only",
         "checkout": str(checkout) if checkout is not None else None,
-        "selector": _selector(root / "install-footprint", re.compile(r"new|legacy")),
+        "selector": selector,
         "promoted_source": source,
         "user_marketplace": _registration(user_files, source.get("marketplace")),
         "checkout_marketplace": checkout_marketplace,
@@ -386,21 +397,22 @@ def plan(
         "applications_complete": apps_complete,
         "legacy_suite_directories": [str(path) for path in legacy],
         "legacy_directories_complete": legacy_complete,
-        "process_observations": _live_references([cache, *legacy, *legacy_homes], applications, enumerate_processes),
-        "retirement": {"state": "report-only", "owner": "native-installation-and-runtime-gc"},
+        "process_observations": process_observations,
+        "retirement": retirement,
     }
 
 
 def add_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--checkout", type=Path, help="include plugin settings from this checkout")
     parser.add_argument("--json", action="store_true", help="emit the versioned report")
+    parser.add_argument("--plan-retirement", action="store_true", help="list exact runtime slots for owner review")
 
 
 def render(args: argparse.Namespace) -> int:
     checkout = args.checkout
     if checkout is not None:
         checkout = checkout.absolute()
-    report = plan(Path.home(), copilot_home(), checkout)
+    report = plan(Path.home(), copilot_home(), checkout, plan_retirement=args.plan_retirement)
     if args.json:
         print(json.dumps(report, indent=2))
     else:
@@ -424,4 +436,16 @@ def render(args: argparse.Namespace) -> int:
             print(f"    PID {item['pid']}: {item['root']}")
         for item in live.get("application_slot_references", ()):
             print(f"    PID {item['pid']}: {item['slot']}")
+        if args.plan_retirement:
+            review = report["retirement"]["slot_review"]
+            print("  Runtime retirement review (no removal authorized):")
+            for reason in review["blockers"]:
+                print(f"    {reason}")
+            for app in review["applications"]:
+                for reason in app["blockers"]:
+                    print(f"    {app['root']}: {reason}")
+                for slot in app["slots"]:
+                    reasons = ", ".join(slot["observed_protection"])
+                    detail = f" ({reasons})" if reasons else ""
+                    print(f"    {slot['disposition']}: {slot['path']}{detail}")
     return 0
