@@ -254,6 +254,7 @@ def recover(
             if paired_claims.reciprocal_sibling(record) is None:
                 raise ValueError("native pair publication remains incomplete; retain both records")
             report["applied"] = True
+        if report["applied"]:
             from . import session_guidance_refresh
 
             refreshed = session_guidance_refresh.refresh_worktree_session_guidance(

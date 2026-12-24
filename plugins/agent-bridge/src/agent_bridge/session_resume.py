@@ -299,12 +299,27 @@ class _SessionResumeMixin:
                         and session.target.worktree_id
                         and session.acp_session_id
                     ):
-                        worktree_lineage.register_session(
-                            session.target.worktree_id,
-                            session.acp_session_id,
-                            pid=session.pid,
-                            worktree_dir=session.target.cwd,
+                        reg_task = asyncio.create_task(
+                            asyncio.to_thread(
+                                worktree_lineage.register_session,
+                                session.target.worktree_id,
+                                session.acp_session_id,
+                                pid=session.pid,
+                                worktree_dir=session.target.cwd,
+                            )
                         )
+                        try:
+                            await asyncio.shield(reg_task)
+                        except asyncio.CancelledError:
+                            with contextlib.suppress(Exception):
+                                await reg_task
+                            raise
+                        except Exception:
+                            log.debug(
+                                "Ordinary local resume lineage registration failed for %s",
+                                session.session_id,
+                                exc_info=True,
+                            )
                     return
                 try:
                     if session.target.worktree_id is None or session.acp_session_id is None:

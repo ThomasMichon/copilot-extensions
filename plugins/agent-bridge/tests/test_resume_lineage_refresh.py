@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -170,3 +172,113 @@ async def test_ssh_acp_resume_skips_local_worktree_lineage_register_session(
 
     await session_manager.resume_session(session.session_id, drain=False)
     assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_local_acp_resume_registration_does_not_block_event_loop(
+    session_manager: SessionManager,
+    tmp_db: Database,
+    mock_acp_client: Mock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wt_dir = tmp_path / "wt-nonblocking"
+    wt_dir.mkdir()
+    session = _stopped_session(
+        session_manager,
+        tmp_db,
+        target_type="local",
+        cwd=str(wt_dir),
+        worktree_id="wt-nonblocking",
+    )
+    entered = threading.Event()
+    release = threading.Event()
+    progressed = False
+
+    def _blocking_register(*_a: Any, **_k: Any) -> bool:
+        entered.set()
+        assert release.wait(timeout=5.0)
+        return True
+
+    def _attach_client(s: Session, **_k: Any) -> bool:
+        s.client = mock_acp_client
+        return True
+
+    monkeypatch.setattr("agent_bridge.worktree_lineage.register_session", _blocking_register)
+    monkeypatch.setattr(
+        "agent_bridge.hosting_policy.require_session_hosting", AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        "agent_bridge.hosting_policy.require_target_hosting", AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(session_manager, "_admit_relaunch", AsyncMock())
+    monkeypatch.setattr(
+        session_manager,
+        "_try_reattach_live_host",
+        AsyncMock(side_effect=_attach_client),
+    )
+
+    async def _concurrent_peer() -> None:
+        nonlocal progressed
+        while not entered.is_set():
+            await asyncio.sleep(0.01)
+        progressed = True
+        release.set()
+
+    resume_task = asyncio.create_task(session_manager.resume_session(session.session_id, drain=False))
+    peer_task = asyncio.create_task(_concurrent_peer())
+    await asyncio.gather(resume_task, peer_task)
+    assert progressed is True
+
+
+@pytest.mark.asyncio
+async def test_local_acp_resume_settles_registration_on_cancellation(
+    session_manager: SessionManager,
+    tmp_db: Database,
+    mock_acp_client: Mock,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wt_dir = tmp_path / "wt-cancel"
+    wt_dir.mkdir()
+    session = _stopped_session(
+        session_manager,
+        tmp_db,
+        target_type="local",
+        cwd=str(wt_dir),
+        worktree_id="wt-cancel",
+    )
+    entered = threading.Event()
+    finished = threading.Event()
+
+    def _slow_register(*_a: Any, **_k: Any) -> bool:
+        entered.set()
+        time.sleep(0.08)
+        finished.set()
+        return True
+
+    def _attach_client(s: Session, **_k: Any) -> bool:
+        s.client = mock_acp_client
+        return True
+
+    monkeypatch.setattr("agent_bridge.worktree_lineage.register_session", _slow_register)
+    monkeypatch.setattr(
+        "agent_bridge.hosting_policy.require_session_hosting", AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        "agent_bridge.hosting_policy.require_target_hosting", AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(session_manager, "_admit_relaunch", AsyncMock())
+    monkeypatch.setattr(
+        session_manager,
+        "_try_reattach_live_host",
+        AsyncMock(side_effect=_attach_client),
+    )
+
+    resume_task = asyncio.create_task(session_manager.resume_session(session.session_id, drain=False))
+    while not entered.is_set():
+        await asyncio.sleep(0.01)
+    resume_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await resume_task
+    assert finished.is_set() is True

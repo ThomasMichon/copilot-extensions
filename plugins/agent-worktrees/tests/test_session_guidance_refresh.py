@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -113,11 +114,37 @@ def unpaired_with_session(
 
 def test_repair_pair_dry_run_preserves_guidance_and_apply_refreshes_immediately(
     unpaired_with_session: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fx = unpaired_with_session
     before_text = fx.guidance_path.read_text(encoding="utf-8")
     assert "role=unpaired" in before_text
     assert "Pair: unavailable" in before_text
+
+    # Verify tracking-record lock is already released when guidance refresh runs.
+    lock_released_during_refresh: list[bool] = []
+    real_refresh = session_guidance_refresh.refresh_worktree_session_guidance
+
+    def _spy_refresh(
+        config: cfg.Config, record: tracking.WorktreeRecord, **kw: Any,
+    ) -> list[str]:
+        acquired: list[bool] = []
+
+        def _probe_from_other_thread() -> None:
+            with tracking._RecordLock(
+                fx.record.yaml_path, blocking=False, require_sidecar=True,
+            ) as guard:
+                acquired.append(guard.acquired)
+
+        probe = threading.Thread(target=_probe_from_other_thread)
+        probe.start()
+        probe.join(timeout=5.0)
+        lock_released_during_refresh.extend(acquired)
+        return real_refresh(config, record, **kw)
+
+    monkeypatch.setattr(
+        session_guidance_refresh, "refresh_worktree_session_guidance", _spy_refresh,
+    )
 
     # Dry-run must not mutate session guidance.
     with output.capture_json_output() as stream:
@@ -142,6 +169,7 @@ def test_repair_pair_dry_run_preserves_guidance_and_apply_refreshes_immediately(
     apply_report = json.loads(stream.getvalue())
     assert apply_report["applied"] is True
     assert apply_report["refreshed_sessions"] == [fx.session_id]
+    assert lock_released_during_refresh == [True]
 
     after_text = fx.guidance_path.read_text(encoding="utf-8")
     assert "role=harness" in after_text
