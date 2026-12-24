@@ -1,0 +1,9 @@
+{
+  "comment": "Prefer agent-vault cross-process token cache for Azure DevOps AAD access tokens with local fallback",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}

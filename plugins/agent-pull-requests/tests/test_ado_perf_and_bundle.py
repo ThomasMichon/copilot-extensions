@@ -18,6 +18,7 @@ from agent_pull_requests import protocol_ado_auth_cache, protocol_azure_devops
 from agent_pull_requests.protocol_ado_auth_cache import (
     AAD_CACHE_DIR_ENV,
     AAD_CACHE_DISABLE_ENV,
+    AAD_VAULT_CACHE_DISABLE_ENV,
     DEFAULT_AAD_CACHE_MAX_TTL_S,
     get_or_mint_ado_aad_token,
     invalidate_cached_ado_aad_token,
@@ -72,7 +73,11 @@ def test_aad_token_cache_hit_invalidation_profile_change_and_disable_env(
     monkeypatch.setenv("AZURE_CONFIG_DIR", str(az_dir))
     monkeypatch.setenv(AAD_CACHE_DIR_ENV, str(cache_dir))
     monkeypatch.delenv(AAD_CACHE_DISABLE_ENV, raising=False)
-    monkeypatch.setattr("agent_pull_requests.protocol_ado_auth_cache.shutil.which", lambda _name: "az")
+    monkeypatch.setenv(AAD_VAULT_CACHE_DISABLE_ENV, "1")
+    monkeypatch.setattr(
+        "agent_pull_requests.protocol_ado_auth_cache.shutil.which",
+        lambda name: "az" if name == "az" else None,
+    )
 
     mint_count = 0
     future_exp = int(time.time()) + 3600
@@ -127,7 +132,11 @@ def test_aad_cache_skips_publication_when_profile_changes_during_mint_and_reject
     monkeypatch.setenv("AZURE_CONFIG_DIR", str(az_dir))
     monkeypatch.setenv(AAD_CACHE_DIR_ENV, str(cache_dir))
     monkeypatch.delenv(AAD_CACHE_DISABLE_ENV, raising=False)
-    monkeypatch.setattr("agent_pull_requests.protocol_ado_auth_cache.shutil.which", lambda _name: "az")
+    monkeypatch.setenv(AAD_VAULT_CACHE_DISABLE_ENV, "1")
+    monkeypatch.setattr(
+        "agent_pull_requests.protocol_ado_auth_cache.shutil.which",
+        lambda name: "az" if name == "az" else None,
+    )
 
     calls = 0
     future_exp = int(time.time()) + 3600
@@ -172,6 +181,7 @@ def test_ado_explicit_sha_file_read_invalidates_cached_bearer_on_401_and_203(
     cache_dir = tmp_path / "cache"
     monkeypatch.setenv(AAD_CACHE_DIR_ENV, str(cache_dir))
     monkeypatch.delenv(AAD_CACHE_DISABLE_ENV, raising=False)
+    monkeypatch.setenv(AAD_VAULT_CACHE_DISABLE_ENV, "1")
 
     responses: list[tuple[int, Any, str]] = [
         (401, b"Unauthorized", "text/plain"),
@@ -276,6 +286,7 @@ def test_ado_driver_invalidates_cached_bearer_token_on_401_and_203(
     cache_dir = tmp_path / "cache"
     monkeypatch.setenv(AAD_CACHE_DIR_ENV, str(cache_dir))
     monkeypatch.delenv(AAD_CACHE_DISABLE_ENV, raising=False)
+    monkeypatch.setenv(AAD_VAULT_CACHE_DISABLE_ENV, "1")
 
     responses: list[tuple[int, Any, str]] = [
         (401, {"message": "Unauthorized"}, "application/json"),

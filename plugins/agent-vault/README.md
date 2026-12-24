@@ -920,9 +920,23 @@ detach children from their caller or change credential stdin/output handling.
   glibc to return free heap pages, reporting resident memory before and after.
   `agent-vault ping` also shows the service's resident memory as `rss=... MiB`.
 
+### Short-lived provider token cache (`token-cache`)
+
+Separately from the KeePass-backed persistent credential cache below, `agent-vault token-cache` provides a standalone, cross-process cache for short-lived minted provider tokens (such as Azure CLI AAD tokens via `--provider az`). It does not require a KeePassXC database, an unlock ceremony, or `AGENT_VAULT_CACHE=1`, and is enabled by default for supported providers:
+
+```bash
+agent-vault token-cache get --provider az --resource <resource> --json
+printf '%s' "$TOKEN" | agent-vault token-cache put --provider custom --resource <resource> --ttl 600
+agent-vault token-cache invalidate --provider az --resource <resource> --json
+```
+
+- **Opt-out & storage overrides:** Set `AGENT_VAULT_DISABLE_TOKEN_CACHE=1` to disable caching, `AGENT_VAULT_TOKEN_CACHE_DIR=<dir>` to select a custom directory (which bypasses service IPC and operates directly on that directory), or `--no-service` to bypass service IPC on a single command.
+- **Protection & expiry guarantees:** Entries are encrypted with user-scoped DPAPI on Windows and stored in owner-private (`0700`/`0600`) files on POSIX, rejecting symlinked paths. Keys bind `(provider, resource, profile_fingerprint)` so account or subscription changes invalidate automatically. Lifetimes are capped by `min(expires_on, jwt.exp) - margin` and a 15-minute ceiling; expired or non-finite deadlines are rejected.
+- **Transport, revocation & fallback:** Service IPC is restricted to owner-gated `0600` Unix domain sockets (`unix`); loopback TCP and default-DACL Windows named pipes are refused with `token_cache_requires_owner_ipc`, so Windows uses DPAPI-encrypted disk storage (with callers using an in-process memory fast path) while POSIX uses `0600` Unix IPC with `0600` disk fallback. Invalidations serialize per-key `.rev` tombstone increments under a short cross-process file lock so overlapping invalidators cannot regress revisions and in-flight mints cannot republish revoked tokens. Published `get --json` responses expose `rev` and `rev_path` so callers can validate warm hits against the tombstone directly. When the resident service is stopped, transitioning (`service_transition`), refuses transport, or exceeds `--ipc-timeout` (default `30s` for `get` to allow cold single-flight minting, `5s` for `put`, `2s` for `invalidate`), `token-cache` falls back cleanly to the protected disk store.
+
 ## Persistent cache and sealed values
 
-The persistent cache is off by default. Enable it only when a locked, unattended process must reuse previously fetched values:
+The KeePass-backed persistent cache is off by default (separate from `token-cache` above). Enable it only when a locked, unattended process must reuse previously fetched values:
 
 ```bash
 export AGENT_VAULT_CACHE=1
