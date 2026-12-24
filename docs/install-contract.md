@@ -80,6 +80,19 @@ records the read-only default, new app-root selection and failure boundaries.
 This initial consumer is not complete promotion/Manager-reference adoption;
 the receiving effort retains those pending gates.
 
+On Windows, Manager frontdoor publication creates new user-profile command
+and provider directories with the token user as owner and a protected
+DACL. File staging uses the same policy for forward publication and
+transaction restoration, without inheriting the elevated token's default
+owner or the parent DACL. This applies only to declared frontdoor outputs;
+existing directory permissions and machine-scope destinations are not
+rewritten. Existing ownership proof and real access failures still apply.
+When Windows bootstrap needs to acquire `uv` at its default user-profile
+bin path, it prepares missing directories with that ownership policy
+and pins that destination for the vendor installer. Custom install locations
+do not require or modify the default bin path. Bootstrap refuses destinations
+that cannot be represented on Windows PATH before running the installer.
+
 **Preparing the Manager footprint.**
 
 The repository tooling entry `tools/application_footprint.py` prepares the

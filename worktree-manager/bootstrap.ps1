@@ -851,11 +851,99 @@ $LocalBin = Join-Path $env:USERPROFILE '.local\bin'
 $Uv = Find-BootstrapUv
 if (-not $Uv) {
     Write-BootstrapProgress 'uv 0.8.0+ required - preparing it (user-local, no admin)...'
-    try { Invoke-RestMethod https://astral.sh/uv/install.ps1 | Invoke-Expression }
+    $UvInstallBin = $LocalBin
+    $useDefaultBin = $true
+    $pinDefaultUvBin = $false
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+        $explicitUvDir = @($env:UV_INSTALL_DIR, $env:CARGO_DIST_FORCE_INSTALL_DIR, $env:UV_UNMANAGED_INSTALL) |
+            Where-Object { $_ } | Select-Object -First 1
+        if ($explicitUvDir) {
+            $useDefaultBin = $false
+            $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+            $UvInstallBin = if ($explicitUvDir.Replace('\\', '\') -eq $cargoHome) {
+                Join-Path $explicitUvDir 'bin'
+            } else { $explicitUvDir }
+        } elseif ($env:XDG_BIN_HOME) {
+            $useDefaultBin = $false
+            $UvInstallBin = $env:XDG_BIN_HOME
+        } elseif ($env:XDG_DATA_HOME) {
+            $useDefaultBin = $false
+            $UvInstallBin = Join-Path $env:XDG_DATA_HOME '..\bin'
+        }
+        $pinDefaultUvBin = $useDefaultBin
+        $provider = $null
+        $drive = $null
+        $UvInstallBin = [IO.Path]::GetFullPath(
+            $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
+                $UvInstallBin, [ref]$provider, [ref]$drive
+            )
+        )
+        if ($provider.Name -cne 'FileSystem') {
+            throw 'Windows uv installation directory must use the filesystem provider.'
+        }
+        $defaultBin = [IO.Path]::GetFullPath($LocalBin).TrimEnd([char[]]'\/')
+        $useDefaultBin = [string]::Equals(
+            $UvInstallBin.TrimEnd([char[]]'\/'), $defaultBin, [StringComparison]::OrdinalIgnoreCase
+        )
+        if ($UvInstallBin -match '[;\x00-\x1f]') {
+            throw 'Windows uv installation directory cannot be represented safely on PATH; no installer was run.'
+        }
+    }
+    if ($useDefaultBin -and [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+        $profileRoot = [IO.Path]::GetFullPath($env:USERPROFILE)
+        $localRoot = Join-Path $profileRoot '.local'
+        if (-not [IO.Directory]::Exists($profileRoot)) { throw 'Windows user profile directory is unavailable.' }
+        $user = [Security.Principal.WindowsIdentity]::GetCurrent().User
+        foreach ($directory in @($profileRoot, $localRoot, $LocalBin)) {
+            if (-not [IO.Directory]::Exists($directory)) {
+                $security = [Security.AccessControl.DirectorySecurity]::new()
+                $security.SetOwner($user)
+                $security.SetAccessRuleProtection($true, $false)
+                foreach ($sid in @($user.Value, 'S-1-5-18', 'S-1-5-32-544')) {
+                    $rule = [Security.AccessControl.FileSystemAccessRule]::new(
+                        [Security.Principal.SecurityIdentifier]::new($sid),
+                        [Security.AccessControl.FileSystemRights]::FullControl,
+                        [Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit',
+                        [Security.AccessControl.PropagationFlags]::None,
+                        [Security.AccessControl.AccessControlType]::Allow)
+                    $security.AddAccessRule($rule)
+                }
+                $info = [IO.DirectoryInfo]::new($directory)
+                if ($PSVersionTable.PSEdition -eq 'Core') {
+                    [IO.FileSystemAclExtensions]::Create($info, $security)
+                    $actual = [IO.FileSystemAclExtensions]::GetAccessControl($info)
+                } else {
+                    [void][IO.Directory]::CreateDirectory($directory, $security)
+                    $actual = $info.GetAccessControl()
+                }
+                if (-not $actual.AreAccessRulesProtected -or
+                    $actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $user.Value) {
+                    throw "Windows bootstrap could not confirm user-owned uv destination: $directory"
+                }
+            }
+            if (([IO.File]::GetAttributes($directory) -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Windows bootstrap refuses a reparse point in the uv destination: $directory"
+            }
+        }
+    }
+    $priorUvInstallDir = $env:UV_INSTALL_DIR
+    $priorCargoHome = $env:CARGO_HOME
+    $clearCargoHome = $pinDefaultUvBin -and $priorCargoHome -and
+        $priorCargoHome -eq $UvInstallBin
+    try {
+        # Pin the path we prepared; the vendor's $HOME may differ from USERPROFILE.
+        if ($pinDefaultUvBin) { $env:UV_INSTALL_DIR = $UvInstallBin }
+        # A forced destination equal to CARGO_HOME changes uv's install layout.
+        if ($clearCargoHome) { $env:CARGO_HOME = $null }
+        Invoke-RestMethod https://astral.sh/uv/install.ps1 | Invoke-Expression
+    }
     catch { throw "uv install failed: $_" }
-    # uv installs into ~\.local\bin; amend THIS session's PATH so we can continue
-    # without a restart (the installer persists PATH for future shells).
-    $env:PATH = $LocalBin + [IO.Path]::PathSeparator + $env:PATH
+    finally {
+        if ($clearCargoHome) { $env:CARGO_HOME = $priorCargoHome }
+        if ($pinDefaultUvBin) { $env:UV_INSTALL_DIR = $priorUvInstallDir }
+    }
+    # Continue with the chosen destination even if the vendor installer did not update PATH.
+    $env:PATH = $UvInstallBin + [IO.Path]::PathSeparator + $env:PATH
     $Uv = Find-BootstrapUv
     if (-not $Uv) { throw 'uv 0.8.0 or newer is required after prerequisite preparation.' }
 }
