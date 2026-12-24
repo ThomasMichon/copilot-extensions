@@ -134,3 +134,4 @@ was changed. Parent ownership, numeric-policy and adoption gates remain open.
 - [2026-12-15 - Bounded fixture/import correction](journal/2026/12.15%20fixture-import-reconciliation.md)
 - [2026-12-15 - Worktree discovery wall-overrun admission and bounded crawl fan-out](journal/2026/12.15%20worktree-discovery-admission-fanout.md)
 - [2026-12-20 - Discovery source exclusivity](journal/2026/12.20%20discovery-source-exclusivity.md)
+- [2026-12-24 - Windows passive inventory custody](journal/2026/12.24%20windows-passive-inventory-custody.md)
