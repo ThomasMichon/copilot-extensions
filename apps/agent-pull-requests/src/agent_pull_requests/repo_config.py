@@ -90,6 +90,7 @@ class ResolvedRepoConfig:
     anchor: Path | None = None
     source: str = "inferred"
     binding_concrete: bool = False
+    policy_config: Any = None
 
     def subscription_descriptor(self) -> dict[str, Any]:
         """Secret-free descriptor persisted alongside dynamic subscriptions."""
@@ -847,7 +848,7 @@ def resolve_repo_config(
         remote_for_inference, gitea_hosts=gitea_hosts,
     )
 
-    merged_pr, source = _layer_pr_sections(
+    merged_pr, source, policy_ext_source = _layer_pr_sections(
         global_cfg=global_cfg,
         matched=matched,
         inrepo_cfg=inrepo_cfg,
@@ -890,7 +891,7 @@ def resolve_repo_config(
         or (bool(explicit_api) and not _api_bases_match(resolved_protocol, resolved_api, configured_api))
     )
     if override_mismatches_binding:
-        source = "inferred"
+        source, policy_ext_source = "inferred", ""
     default_branch = str(
         machine_repo.get("default_branch")
         or project_cfg.get("default_branch")
@@ -959,6 +960,8 @@ def resolve_repo_config(
     parsed_protected = _as_str_tuple(raw_protected)
     protected_branches = parsed_protected if parsed_protected else ((default_branch,) if default_branch else ())
 
+    from .policy_extensions import extract_policy_observation_config
+
     return ResolvedRepoConfig(
         repo=effective_repo,
         protocol=resolved_protocol,
@@ -988,4 +991,7 @@ def resolve_repo_config(
         anchor=anchor,
         source=source,
         binding_concrete=binding_concrete,
+        policy_config=extract_policy_observation_config(
+            merged_pr, source=source, policy_extensions_source=policy_ext_source,
+        ),
     )

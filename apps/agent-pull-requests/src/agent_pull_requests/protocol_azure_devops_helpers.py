@@ -75,13 +75,13 @@ def derive_ado_checks_state(
     for _, item in latest_by_context.values():
         raw_state = str(item.get("state") or "").lower()
         ctx = item.get("context") or {}
-        name = (
-            f"{ctx.get('genre', '')}/{ctx.get('name', '')}".strip("/")
-            if isinstance(ctx, dict)
-            else ""
-        )
+        ctx_genre = str(ctx.get("genre") or "") if isinstance(ctx, dict) else ""
+        ctx_name = str(ctx.get("name") or "") if isinstance(ctx, dict) else ""
+        name = f"{ctx_genre}/{ctx_name}".strip("/")
         checks.append({
             "name": name,
+            "context_genre": ctx_genre,
+            "context_name": ctx_name,
             "status": raw_state,
             "conclusion": raw_state,
             "url": str(item.get("targetUrl") or ""),
@@ -160,9 +160,14 @@ def normalize_ado_policy_evaluations(
             continue
         ptype = cfg.get("type")
         type_name = str(ptype.get("displayName") or "").strip() if isinstance(ptype, dict) else ""
+        type_id = str(ptype.get("id") or "").strip() if isinstance(ptype, dict) else ""
+        raw_policy_id = cfg.get("id")
+        policy_id = str(raw_policy_id).strip() if raw_policy_id is not None else ""
         raw_settings = cfg.get("settings")
         settings: dict[str, Any] = raw_settings if isinstance(raw_settings, dict) else {}
         settings_name = str(settings.get("displayName") or "").strip()
+        context_name = str(settings.get("statusName") or "").strip()
+        context_genre = str(settings.get("statusGenre") or "").strip()
         raw_ctx = ev.get("context")
         ctx: dict[str, Any] = raw_ctx if isinstance(raw_ctx, dict) else {}
         build_def_name = str(ctx.get("buildDefinitionName") or "").strip()
@@ -188,13 +193,18 @@ def normalize_ado_policy_evaluations(
         is_expired = bool(ctx.get("isExpired", False))
         rows.append({
             "name": name,
+            "policy_id": policy_id,
+            "settings_name": settings_name,
+            "context_name": context_name,
+            "context_genre": context_genre,
             "status": ev_status,
             "conclusion": ev_status,
             "url": build_url,
             "description": "expired" if is_expired else "",
             "is_blocking": is_blocking,
             "evaluation_id": str(ev.get("evaluationId") or ""),
-            "policy_type": type_name,
+            "policy_type": type_name or type_id,
+            "policy_type_id": type_id,
             "build_id": build_id,
             "kind": "ado_policy",
         })

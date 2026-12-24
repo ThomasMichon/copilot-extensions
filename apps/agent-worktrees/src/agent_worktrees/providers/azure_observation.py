@@ -243,6 +243,7 @@ def _policy_kind(configuration: Row, config: ObservationConfig) -> tuple[dict[st
         "name": str(settings.get("displayName") or settings.get("statusName") or native_type),
         "context_name": str(settings.get("statusName") or ""),
         "context_genre": str(settings.get("statusGenre") or ""),
+        "policy_type": str(native_type or type_id),
     }
     matches = [rule.kind for rule in config.policy_rules if rule.matches(row)]
     if len(set(matches)) > 1:
@@ -326,6 +327,14 @@ def policies_from_evaluations(
     return tuple(result)
 
 
+def _effective_policy_required(policy: Policy) -> bool:
+    if policy.kind == "blocking":
+        return True
+    if policy.kind in ("advisory", "informational"):
+        return False
+    return policy.required
+
+
 def policy_gates(policies: Iterable[Policy], *, known: bool, existing: Sequence[Gate]) -> list[Gate]:
     gates: list[Gate] = []
     state: GateState
@@ -343,7 +352,7 @@ def policy_gates(policies: Iterable[Policy], *, known: bool, existing: Sequence[
         gates.append(Gate("policy:" + policy.id, policy.kind, state,
                           "human" if policy.kind == "human" else "agent",
                           policy.name + ": " + ("stale evaluation" if policy.stale else policy.state),
-                          policy.required, url=policy.url))
+                          _effective_policy_required(policy), url=policy.url))
     if not known:
         gates.append(Gate("policy_evidence", "policy", "unknown", "external",
                           "Required policy evidence is unavailable or incomplete"))
@@ -509,7 +518,7 @@ def get_snapshot(
                 approved_candidates[str(row["configuration"]["id"])] = context["lastMergeCommitId"]
     enriched: list[Policy] = []
     for policy in policies:
-        if policy.build_id and policy.required and config.builds and not policy.stale:
+        if policy.build_id and _effective_policy_required(policy) and config.builds and not policy.stale:
             try:
                 build = reader.build(policy.build_id)
                 source = str(build.get("sourceVersion") or "")
