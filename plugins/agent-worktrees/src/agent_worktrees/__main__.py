@@ -2344,7 +2344,12 @@ def _build_launch_cmd(
     # `acp_launch` also covers producer-side ACP intent (`acp`, `--bridge`,
     # `--native-resume-session`).
     is_acp = "--acp" in native_options
-    acp_launch = is_acp or acp or bool(getattr(args, "native_resume_session", None)) or bool(getattr(args, "bridge", False))
+    acp_launch = (
+        is_acp
+        or acp
+        or bool(getattr(args, "native_resume_session", None))
+        or (bool(getattr(args, "bridge", False)) and bool(getattr(args, "json", False)))
+    )
     if not acp_launch and not any(
         flag in native_options for flag in ("--allow-all-tools", "--allow-all", "--yolo")
     ):

@@ -81,6 +81,7 @@ def test_acp_launch_intent_suppresses_fusion_and_ambient_prefs_while_keeping_env
         recovery=True,
         native_resume_session="retained-head" if intent == "native-resume" else None,
         bridge=(intent == "bridge"),
+        json=(intent == "bridge"),
     )
     persisted = SessionModelSelection(
         model="auto",
@@ -364,3 +365,29 @@ def test_resolve_non_json_new_forwards_bridge_kind_to_worktree_creation(
     )
     assert resolve_launch_cli._resolve_new(config, args) == 0
     assert captured_kinds == [expected_kind]
+
+
+@pytest.mark.parametrize("platform_name", ["Windows", "Linux"])
+def test_non_json_bridge_direct_launch_preserves_normal_cli_preferences(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    platform_name: str,
+) -> None:
+    _write_fusion_settings(tmp_path, monkeypatch)
+    monkeypatch.setattr(m.platform, "system", lambda: platform_name)
+    workspace = tmp_path / "worktrees" / "wt-direct-bridge"
+    workspace.mkdir(parents=True)
+    args = argparse.Namespace(copilot_args=[], recovery=True, bridge=True, json=False)
+    cmd = m._build_launch_cmd(
+        _normalized_config(tmp_path, platform_name),
+        args,
+        str(workspace),
+        preflight=LaunchPreflight(),
+    )
+    native = _native_args(cmd)
+    assert "--allow-all" in native
+    assert "--experimental" in native
+    assert native[native.index("--model") + 1] == "auto"
+    assert native[native.index("--reasoning-effort") + 1] == "medium"
+    assert native[native.index("--fusion-tier") + 1] == "high"
+    assert native[native.index("--context") + 1] == "long_context"

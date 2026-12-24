@@ -153,27 +153,21 @@ def _owned_setup_index(command: list[str], record_path: str | None) -> int | Non
     return None
 
 
-def _adds_acp_option(arguments: list[str]) -> bool:
-    """True when *arguments* supplies ``--acp`` as an option before ``--``."""
+def _has_acp_and_fusion_tier_conflict(arguments: list[str]) -> bool:
+    """True when *arguments* (before ``--``) combine ``--acp`` and ``--fusion-tier`` as options."""
+    has_acp = False
+    has_fusion_tier = False
     index = 0
     while index < len(arguments) and arguments[index] != "--":
         token = arguments[index]
         if token == "--acp":
+            has_acp = True
+        elif token == "--fusion-tier" or token.startswith("--fusion-tier="):
+            has_fusion_tier = True
+        if has_acp and has_fusion_tier:
             return True
         takes_value = token in NATIVE_VALUE_OPTIONS or token == "-C"
         index += 2 if takes_value and index + 1 < len(arguments) else 1
-    return False
-
-
-def _has_fusion_tier_option(native_prefix: list[str]) -> bool:
-    """True when *native_prefix* (pre-``--``) carries ``--fusion-tier`` as an option."""
-    index = 0
-    while index < len(native_prefix):
-        token = native_prefix[index]
-        if token == "--fusion-tier" or token.startswith("--fusion-tier="):
-            return True
-        takes_value = token in NATIVE_VALUE_OPTIONS or token == "-C"
-        index += 2 if takes_value else 1
     return False
 
 
@@ -184,13 +178,14 @@ def _insert_native_options(native: list[str], arguments: list[str]) -> list[str]
         if takes_value and index + 1 >= len(native):
             raise RuntimeError(f"Invalid worktree native argument envelope: {native[index]} requires a value")
         index += 2 if takes_value else 1
-    if _adds_acp_option(arguments) and _has_fusion_tier_option(native[:index]):
+    assembled = [*native[:index], *arguments, *native[index:]]
+    if _has_acp_and_fusion_tier_conflict(assembled):
         raise RuntimeError(
-            "Incompatible '--fusion-tier' option in worktree launch plan cannot be used "
-            "with '--acp'; remove explicit '--fusion-tier' from the launch profile/template "
+            "Incompatible '--fusion-tier' option cannot be used with '--acp'; "
+            "remove explicit '--fusion-tier' from caller arguments or launch profile/template, "
             "or update agent-worktrees"
         )
-    return [*native[:index], *arguments, *native[index:]]
+    return assembled
 
 
 def append_local_launch_arguments(

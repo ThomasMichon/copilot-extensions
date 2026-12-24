@@ -486,6 +486,7 @@ def _create_worktree_core(
     build_launch_plan: bool = True,
     receiving_allocation: ReceivingAllocation | None = None,
     copilot_args: list[str] | None = None,
+    acp_launch: bool = False,
 ) -> dict[str, Any]:
     """Create a new worktree and return a dict with worktree info + launch plan.
 
@@ -669,6 +670,7 @@ def _create_worktree_core(
             no_mux=no_mux,
             no_resume=False,
             bridge=(kind == "bridge" or interface == "acp"),
+            json=acp_launch,
             profile=(profile.name if profile is not None and profile_is_explicit else None),
         )
         launch_preflight = launch_preflight or core._preflight_launch(

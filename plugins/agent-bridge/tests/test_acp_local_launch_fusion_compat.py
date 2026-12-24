@@ -47,6 +47,34 @@ def test_append_reports_clear_conflict_when_envelope_contains_fusion_tier(
         append_local_launch_arguments(_setup_command(native), ["--acp", "--stdio"])
 
 
+@pytest.mark.parametrize(
+    "caller_args",
+    [
+        ["--acp", "--stdio", "--fusion-tier", "high"],
+        ["--acp", "--stdio", "--fusion-tier=max"],
+        ["--fusion-tier", "high", "--acp", "--stdio"],
+    ],
+)
+def test_append_reports_clear_conflict_when_caller_arguments_contain_fusion_tier(
+    caller_args: list[str],
+) -> None:
+    with pytest.raises(RuntimeError, match="Incompatible '--fusion-tier' option"):
+        append_local_launch_arguments(_setup_command(["--experimental"]), caller_args)
+
+
+def test_append_allows_literal_fusion_tier_in_caller_arguments() -> None:
+    result = append_local_launch_arguments(
+        _setup_command(["--experimental"]),
+        ["--acp", "--stdio", "--name", "--fusion-tier", "--", "--fusion-tier", "literal"],
+    )
+    assert json.loads(result[-1]) == {
+        "args": [
+            "--experimental", "--acp", "--stdio",
+            "--name", "--fusion-tier", "--", "--fusion-tier", "literal",
+        ]
+    }
+
+
 def test_append_allows_literal_fusion_tier_values_and_post_terminator_data() -> None:
     native = ["--name", "--fusion-tier", "--experimental", "--", "--fusion-tier", "literal"]
     result = append_local_launch_arguments(
@@ -188,6 +216,7 @@ async def test_end_to_end_native_resume_producer_and_bridge_resolver_omit_fusion
             copilot_args=[],
             native_resume_session="original-head",
             bridge=True,
+            json=True,
         )),
         str(workspace),
         preflight=cast(Any, SimpleNamespace(error=None, config_root_path=None)),
