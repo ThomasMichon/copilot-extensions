@@ -171,7 +171,7 @@ def test_mismatch_and_unsupported_composition_refuse_without_fallback_or_effects
     monkeypatch: pytest.MonkeyPatch, changed: str,
 ) -> None:
     from agent_worktrees import config as cfg
-    from _tracked_publication_fixtures import change_association  # type: ignore[import-not-found]
+    from _tracked_publication_fixtures import change_association
 
     store, _, _, attachment, backend, _ = environment
     gateway, _, native, _, _, _ = prepared_workspace
