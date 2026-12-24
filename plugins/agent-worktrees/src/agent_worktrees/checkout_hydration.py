@@ -59,7 +59,8 @@ def capabilities() -> dict[str, Any]:
         "entry_hydration": True,
         "scope": "clean-managed-linked-checkout-on-recorded-branch",
         "refuses": [
-            "anchor-or-unmanaged", "missing-checkout", "branch-mismatch", "detached-head",
+            "anchor-or-unmanaged", "missing-checkout", "branch-mismatch", "protected-branch",
+            "branch-held", "detached-head",
             "operation-in-progress", "submodules", "sparse-checkout", "dirty-checkout",
             "hidden-index-flags", "retained-data", "live-session", "mutation-refused",
             "entry-pending",
@@ -342,7 +343,18 @@ def _restore_worktree_config(checkout: Path, snapshot: object) -> None:
         raise HydrationRefused("worktree-config-unverified", "restored per-worktree config does not match the snapshot")
 
 
-def _inspect(record: Any, checkout: Path, anchor: Path) -> dict[str, Any]:
+def _protected_branches(config: Any) -> frozenset[str]:
+    protected = {"main", "master"}
+    default_repo = getattr(config, "default_repo", None)
+    default_branch = getattr(default_repo, "default_branch", None) if default_repo is not None else None
+    if isinstance(default_branch, str) and default_branch:
+        protected.add(default_branch)
+    return frozenset(protected)
+
+
+def _inspect(
+    record: Any, checkout: Path, anchor: Path, *, config: Any = None, accept_branch: bool = False,
+) -> dict[str, Any]:
     """Every dehydration gate; returns the git snapshot when admissible."""
     from . import checkout_data, procs, retained_checkout, sessions
 
@@ -362,13 +374,29 @@ def _inspect(record: Any, checkout: Path, anchor: Path) -> dict[str, Any]:
     head_ref = _git(checkout, "symbolic-ref", "-q", "HEAD", check=False)
     if head_ref.returncode != 0:
         raise HydrationRefused("detached-head", "checkout HEAD is detached")
-    if head_ref.stdout.strip() != f"refs/heads/{record.branch}":
-        raise HydrationRefused(
-            "branch-mismatch", "checkout is not on its recorded branch",
-            expected=record.branch, actual=head_ref.stdout.strip(),
-        )
+    actual_ref = head_ref.stdout.strip()
+    target_branch = record.branch
+    if actual_ref != f"refs/heads/{record.branch}":
+        if not accept_branch or not actual_ref.startswith("refs/heads/"):
+            raise HydrationRefused(
+                "branch-mismatch", "checkout is not on its recorded branch",
+                expected=record.branch, actual=actual_ref,
+            )
+        actual_branch = actual_ref[len("refs/heads/"):]
+        if actual_branch in _protected_branches(config):
+            raise HydrationRefused(
+                "protected-branch", f"checkout is on protected/default branch {actual_branch!r}",
+                expected=record.branch, actual=actual_branch,
+            )
+        holder = catalog.dehydrated_branch_holder(anchor, actual_branch, config)
+        if holder is not None and holder != record.worktree_id:
+            raise HydrationRefused(
+                "branch-held", f"branch {actual_branch!r} is already held by dehydrated worktree {holder}",
+                branch=actual_branch, holder=holder,
+            )
+        target_branch = actual_branch
     try:
-        retained_checkout.require_git_checkout(checkout, anchor, record.branch)
+        retained_checkout.require_git_checkout(checkout, anchor, target_branch)
     except Exception as exc:
         raise HydrationRefused("not-linked-checkout", str(exc)) from exc
     head = _git(checkout, "rev-parse", "--verify", "HEAD^{commit}", check=False)
@@ -394,7 +422,7 @@ def _inspect(record: Any, checkout: Path, anchor: Path) -> dict[str, Any]:
     blocker = procs.checkout_retirement_blocker(str(checkout))
     if blocker:
         raise HydrationRefused("live-process", blocker)
-    return {"branch": record.branch, "head": head.stdout.strip(), "worktree_config": _worktree_config(checkout)}
+    return {"branch": target_branch, "head": head.stdout.strip(), "worktree_config": _worktree_config(checkout)}
 
 
 def _require_no_entry(ledger: Path) -> None:
@@ -407,12 +435,12 @@ def _require_no_entry(ledger: Path) -> None:
         )
 
 
-def plan(worktree_id: str, config: Any) -> dict[str, Any]:
+def plan(worktree_id: str, config: Any, *, accept_branch: bool = False) -> dict[str, Any]:
     """Read-only admission check; never writes the catalog."""
     ledger = _ledger(worktree_id, config)
     anchor, _root = _repo(config)
     record = _load(ledger)
-    git = _inspect(record, Path(record.worktree_path), anchor)
+    git = _inspect(record, Path(record.worktree_path), anchor, config=config, accept_branch=accept_branch)
     return {"schema": SCHEMA, "worktree_id": worktree_id, "admissible": True, "git": git}
 
 
@@ -459,6 +487,7 @@ def _read_for(worktree_id: str, entry_path: Path) -> dict[str, Any] | None:
 
 def dehydrate(
     worktree_id: str, config: Any, *, final_check: Callable[[], str | None] | None = None,
+    accept_branch: bool = False,
 ) -> dict[str, Any]:
     """Remove a clean, retired checkout behind a published catalog entry.
 
@@ -466,7 +495,7 @@ def dehydrate(
     locks after catalog publication, immediately before removal; a returned
     refusal code withdraws the entry and raises :class:`HydrationRefused`.
     """
-    from . import checkout_data
+    from . import checkout_data, tracking
 
     ledger = _ledger(worktree_id, config)
     anchor, root = _repo(config)
@@ -484,7 +513,7 @@ def dehydrate(
             entry_path = _entry_location(record, root, worktree_id)
         _require_no_entry(ledger)
         checkout = Path(record.worktree_path)
-        git = _inspect(record, checkout, anchor)
+        git = _inspect(record, checkout, anchor, config=config, accept_branch=accept_branch)
         entry: dict[str, Any] = {
             "schema": catalog.SCHEMA, "schema_version": catalog.SCHEMA_VERSION,
             "operation_id": catalog.new_operation_id(), "stage": catalog.STAGE_REMOVING,
@@ -505,6 +534,16 @@ def dehydrate(
         except (catalog.CatalogError, OSError, TimeoutError) as exc:
             raise HydrationRefused("catalog-unavailable", f"cannot publish the dehydration catalog: {exc}") from exc
         try:
+            if git["branch"] != record.branch:
+                holder = catalog.dehydrated_branch_holder(anchor, git["branch"], config)
+                if holder is not None and holder != worktree_id:
+                    raise HydrationRefused(
+                        "branch-held",
+                        f"branch {git['branch']!r} is already held by dehydrated worktree {holder}",
+                        branch=git["branch"], holder=holder,
+                    )
+                record.branch = git["branch"]
+                tracking.save_record(record, ledger)
             # Managed branch writes recheck the reservation under this lock, so none
             # can move or delete the branch between publication and removal.
             catalog.write_entry(entry_path, entry)

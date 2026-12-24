@@ -20,6 +20,10 @@ def add_parsers(sub: Any) -> None:
         p.add_argument("worktree_id", nargs="?")
         if name == "dehydrate":
             p.add_argument("--plan", action="store_true", help="Check admission only; change nothing")
+            p.add_argument(
+                "--accept-branch", action="store_true",
+                help="Accept a clean checkout on another non-default local branch and update the recorded branch",
+            )
         p.add_argument("--capabilities", action="store_true")
         p.add_argument("--json", action="store_true")
     p = sub.add_parser("hydration", help="Reconcile interrupted dehydration or recover tracking from the catalog")
@@ -66,7 +70,10 @@ def cmd_hydration(args: argparse.Namespace) -> int:
         if args.command == "dehydrate":
             if not args.worktree_id:
                 raise hydration.HydrationRefused("invalid-id", "dehydrate requires an exact worktree ID")
-            result = (hydration.plan if args.plan else hydration.dehydrate)(args.worktree_id, config)
+            accept_branch = bool(getattr(args, "accept_branch", False))
+            result = (hydration.plan if args.plan else hydration.dehydrate)(
+                args.worktree_id, config, accept_branch=accept_branch,
+            )
         elif args.command == "rehydrate":
             if not args.worktree_id:
                 raise hydration.HydrationRefused("invalid-id", "rehydrate requires an exact worktree ID")

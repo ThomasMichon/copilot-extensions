@@ -1283,3 +1283,81 @@ def test_is_dehydrated_empty_catalog_fast_path_and_entry_detection(
         assert catalog.is_dehydrated(record) is True
         assert catalog.is_dehydrated_checkout(record.worktree_path) is True
 
+
+def test_accept_branch_round_trip_and_readonly_plan(env: SimpleNamespace) -> None:
+    alt_branch = "user/test/feature-123"
+    _git(env.checkout, "checkout", "-q", "-b", alt_branch)
+    (env.checkout / "alt.txt").write_text("alt\n", encoding="utf-8")
+    _git(env.checkout, "add", "alt.txt")
+    _git(env.checkout, "commit", "-q", "-m", "alt")
+    alt_head = _git(env.checkout, "rev-parse", "HEAD")
+
+    # Default still refuses branch mismatch.
+    with pytest.raises(hydration.HydrationRefused) as caught:
+        hydration.dehydrate(WT_ID, env.config)
+    assert caught.value.code == "branch-mismatch"
+
+    # plan(..., accept_branch=True) admits without mutating the tracking ledger or catalog.
+    planned = hydration.plan(WT_ID, env.config, accept_branch=True)
+    assert planned["admissible"] is True and planned["git"]["branch"] == alt_branch
+    assert tracking.load_record(env.ledger).branch == env.branch
+    assert not env.entry.exists()
+
+    # dehydrate(..., accept_branch=True) updates record.branch and dehydrates cleanly.
+    result = hydration.dehydrate(WT_ID, env.config, accept_branch=True)
+    assert result["state"] == catalog.STATE_DEHYDRATED
+    assert result["branch"] == alt_branch and result["head"] == alt_head
+    assert not env.checkout.exists()
+    assert tracking.load_record(env.ledger).branch == alt_branch
+
+    # rehydrate restores on the accepted branch.
+    restored = hydration.rehydrate(WT_ID, env.config)
+    assert restored["state"] == catalog.STATE_HYDRATED and restored["head"] == alt_head
+    assert _git(env.checkout, "symbolic-ref", "HEAD") == f"refs/heads/{alt_branch}"
+    assert (env.checkout / "alt.txt").read_text(encoding="utf-8") == "alt\n"
+
+
+def test_accept_branch_refuses_protected_and_default_branches(env: SimpleNamespace) -> None:
+    env.config.default_repo.default_branch = "develop"
+    for protected in ("master", "develop"):
+        _git(env.checkout, "checkout", "-q", "-b", protected)
+        with pytest.raises(hydration.HydrationRefused) as caught:
+            hydration.dehydrate(WT_ID, env.config, accept_branch=True)
+        assert caught.value.code == "protected-branch"
+        assert env.checkout.exists() and not env.entry.exists()
+        assert tracking.load_record(env.ledger).branch == env.branch
+
+
+def test_accept_branch_refuses_branch_held_by_another_dehydrated_worktree(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _git(env.checkout, "checkout", "-q", "-b", "user/test/shared")
+    monkeypatch.setattr(catalog, "dehydrated_branch_holder", lambda *_a, **_k: "other-wt-1234")
+    with pytest.raises(hydration.HydrationRefused) as caught:
+        hydration.dehydrate(WT_ID, env.config, accept_branch=True)
+    assert caught.value.code == "branch-held"
+    assert caught.value.details["holder"] == "other-wt-1234"
+    assert env.checkout.exists() and not env.entry.exists()
+    assert tracking.load_record(env.ledger).branch == env.branch
+
+
+def test_cli_dehydrate_accept_branch_flag(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import argparse
+
+    from agent_worktrees import checkout_hydration_cli
+
+    _git(env.checkout, "checkout", "-q", "-b", "user/test/cli-branch")
+    monkeypatch.setattr(cfg, "load_config", lambda: env.config)
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command")
+    checkout_hydration_cli.add_parsers(sub)
+
+    args = parser.parse_args(["dehydrate", WT_ID, "--plan", "--accept-branch", "--json"])
+    assert checkout_hydration_cli.cmd_hydration(args) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["admissible"] is True and payload["git"]["branch"] == "user/test/cli-branch"
+    assert tracking.load_record(env.ledger).branch == env.branch
+
+
