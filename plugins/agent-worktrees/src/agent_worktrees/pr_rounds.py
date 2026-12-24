@@ -74,8 +74,7 @@ def rounds_of(snap: pr_bar.Snapshot, reviewer: str) -> list[Round]:
     effect on that head (ordered by that review)."""
     latest: dict[str, dict[str, Any]] = {}
     for r in sorted(snap.reviews, key=pr_bar._order):
-        if ((r.get("author") or "").lower() == reviewer.lower() and r.get("state") in pr_bar._EFFECTIVE
-                and r.get("commit")):
+        if pr_bar._is_effective_reviewer_review(r, reviewer) and r.get("commit"):
             latest[r["commit"]] = r
     out: list[Round] = []
     for head, r in sorted(latest.items(), key=lambda kv: pr_bar._order(kv[1])):
