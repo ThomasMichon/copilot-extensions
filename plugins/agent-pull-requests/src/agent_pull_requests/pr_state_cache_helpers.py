@@ -231,6 +231,7 @@ class _ExpiryIndex:
     def __init__(self, cache_dir: Path) -> None:
         self._cache_dir = cache_dir
         self._db_path = cache_dir / "expiry-index.sqlite"
+        self._initialized = False
 
     def _is_safe(self) -> bool:
         if _is_unsafe_path(self._cache_dir) or _is_unsafe_path(self._db_path):
@@ -257,16 +258,17 @@ class _ExpiryIndex:
     def _connect(self, *, create: bool) -> sqlite3.Connection | None:
         if not self._is_safe():
             return None
-        if not create and not self._db_path.is_file():
+        exists = self._db_path.is_file()
+        if not create and not exists:
             return None
-        if create:
+        if create and not exists:
             self._cache_dir.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(str(self._db_path), timeout=1.0)
         try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
             conn.execute("PRAGMA busy_timeout=1000")
-            if create:
+            if create and (not exists or not self._initialized):
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute("PRAGMA synchronous=NORMAL")
                 conn.execute(
                     "CREATE TABLE IF NOT EXISTS cache_entries ("
                     "rel_path TEXT PRIMARY KEY, expires_at REAL NOT NULL)"
@@ -276,28 +278,34 @@ class _ExpiryIndex:
                     "ON cache_entries (expires_at)"
                 )
                 conn.commit()
-            self._harden_permissions()
+                self._harden_permissions()
+                self._initialized = True
             return conn
         except sqlite3.Error:
             with suppress(sqlite3.Error):
                 conn.close()
             return None
 
-    def upsert(self, rel_path: str, expires_at: float) -> None:
+    def upsert_many(self, entries: list[tuple[str, float]]) -> None:
+        if not entries:
+            return
         try:
             conn = self._connect(create=True)
             if conn is None:
                 return
             try:
-                conn.execute(
+                conn.executemany(
                     "INSERT OR REPLACE INTO cache_entries (rel_path, expires_at) VALUES (?, ?)",
-                    (rel_path, float(expires_at)),
+                    [(rel, float(exp)) for rel, exp in entries],
                 )
                 conn.commit()
             finally:
                 conn.close()
         except (sqlite3.Error, OSError):
             pass
+
+    def upsert(self, rel_path: str, expires_at: float) -> None:
+        self.upsert_many([(rel_path, expires_at)])
 
     def delete(self, rel_paths: list[str]) -> None:
         if not rel_paths:

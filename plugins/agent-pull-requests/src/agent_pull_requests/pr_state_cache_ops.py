@@ -665,9 +665,11 @@ def cached_get_bundle(
     gen_before = cache.current_generation(key)
 
     results: dict[str, Any] = {}
+    status_from_cache = False
     if not force_refresh:
         status_rec = _daemon_cache_get(watch_request, key=key, entry_kind="status")
         if status_rec is not None and isinstance(status_rec.get("payload"), dict):
+            status_from_cache = True
             results["status"] = _mark_cache_hit(
                 status_rec["payload"],
                 cached_at=status_rec.get("cached_at"),
@@ -777,6 +779,60 @@ def cached_get_bundle(
     status_payload: dict[str, Any] = raw_status if isinstance(raw_status, dict) else {}
     status_head = _extract_head_sha(status_payload)
     status_diff_base = _extract_diff_base_key(status_payload)
+
+    raw_checks = results.get("checks")
+    checks_head = _extract_head_sha(raw_checks) if isinstance(raw_checks, dict) else ""
+    raw_diff = results.get("diff")
+    diff_head = _extract_head_sha(raw_diff) if isinstance(raw_diff, dict) else ""
+    if (
+        status_from_cache
+        and status_head
+        and (
+            (checks_head and checks_head.casefold() != status_head.casefold())
+            or (diff_head and diff_head.casefold() != status_head.casefold())
+        )
+    ):
+        # Cached status lagged behind a newer revision observed in checks/diff:
+        # perform one bounded refresh of status and reselect mismatched revision-bound sections.
+        refreshed_status = _fetch_status()
+        fetched["status"] = refreshed_status
+        results["status"] = refreshed_status
+        status_payload = refreshed_status if isinstance(refreshed_status, dict) else {}
+        status_head = _extract_head_sha(status_payload)
+        status_diff_base = _extract_diff_base_key(status_payload)
+        reconcile_tasks: dict[str, Any] = {}
+        if status_head:
+            if include_checks and (not checks_head or checks_head.casefold() != status_head.casefold()):
+                chk_rec = _daemon_cache_get(
+                    watch_request, key=key, entry_kind="checks",
+                    extra={"expected_head_sha": status_head},
+                )
+                if chk_rec is not None and isinstance(chk_rec.get("payload"), dict):
+                    results["checks"] = _mark_cache_hit(
+                        chk_rec["payload"],
+                        cached_at=chk_rec.get("cached_at"),
+                        transport="watch-daemon-cache",
+                    )
+                    fetched.pop("checks", None)
+                else:
+                    reconcile_tasks["checks"] = _fetch_checks
+            if include_diff and (not diff_head or diff_head.casefold() != status_head.casefold()):
+                diff_hit = _lookup_cached_diff(
+                    cache=cache, watch_request=watch_request, key=key,
+                    head_sha=status_head, base_sha=status_diff_base, paths=paths,
+                )
+                if diff_hit is not None:
+                    results["diff"] = diff_hit
+                    fetched.pop("diff", None)
+                else:
+                    reconcile_tasks["diff"] = _fetch_diff
+        if reconcile_tasks:
+            with ThreadPoolExecutor(max_workers=len(reconcile_tasks)) as pool:
+                rec_futures = {k: pool.submit(fn) for k, fn in reconcile_tasks.items()}
+                for k, fut in rec_futures.items():
+                    val = fut.result()
+                    fetched[k] = val
+                    results[k] = val
 
     if isinstance(fetched.get("status"), dict):
         _publish_bundle_facet(

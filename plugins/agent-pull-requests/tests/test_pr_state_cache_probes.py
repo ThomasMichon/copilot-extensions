@@ -21,7 +21,11 @@ from agent_pull_requests.pr_state_cache import (
     PRStateCache,
 )
 from agent_pull_requests.pr_state_cache_helpers import _thread_lock_for
-from agent_pull_requests.pr_state_cache_ops import cached_get_file
+from agent_pull_requests.pr_state_cache_ops import (
+    cached_get_bundle,
+    cached_get_checks,
+    cached_get_file,
+)
 from agent_pull_requests.protocol_base import ProtocolError, ResolvedToken, http_request
 from agent_pull_requests.protocol_gitea import GiteaProtocolDriver
 from agent_pull_requests.protocol_github import GitHubProtocolDriver
@@ -165,17 +169,19 @@ def test_repeated_short_lived_instances_prune_past_permanent_prefix_and_refreshe
 
     # > 256 continually refreshed fresh artifacts in prefix shard "00".
     fresh_prefix: list[Path] = []
+    seed_rows: list[tuple[str, float]] = []
     for i in range(PRUNE_CANDIDATES_PER_PASS + 24):
         f = shard_00 / f"00{i:04d}-file-fresh.json"
         f.write_text('{"version":1}', encoding="utf-8")
-        seeder._index_entry(f, expires_at=now + 3600.0)
+        seed_rows.append((seeder._rel_path(f), now + 3600.0))
         fresh_prefix.append(f)
 
     # Expired artifacts in later shard "ff".
     expired_tail = [shard_ff / f"ff{i:04d}-diff-stale.json" for i in range(4)]
     for art in expired_tail:
         art.write_text('{"version":1}', encoding="utf-8")
-        seeder._index_entry(art, expires_at=expired_at)
+        seed_rows.append((seeder._rel_path(art), expired_at))
+    seeder._expiry_index.upsert_many(seed_rows)
 
     key = PRCacheKey(protocol="github", api_base="", repo="octo/demo", number=205)
 
@@ -200,16 +206,18 @@ def test_same_shard_expired_tail_pruned_across_short_lived_instances_without_dir
     seeder = PRStateCache(state_root=tmp_path, immutable_ttl_s=60.0)
     # 280 fresh entries lexicographically precede 3 expired tail entries INSIDE THE SAME SHARD "00".
     fresh_prefix: list[Path] = []
+    seed_rows: list[tuple[str, float]] = []
     for i in range(280):
         f = shard_00 / f"00{i:04d}-file-fresh.json"
         f.write_text('{"version":1}', encoding="utf-8")
-        seeder._index_entry(f, expires_at=now + 3600.0)
+        seed_rows.append((seeder._rel_path(f), now + 3600.0))
         fresh_prefix.append(f)
 
     same_shard_expired = [shard_00 / f"zz{i:04d}-diff-expired.json" for i in range(3)]
     for i, art in enumerate(same_shard_expired):
         art.write_text('{"version":1}', encoding="utf-8")
-        seeder._index_entry(art, expires_at=now - 600.0 + i)
+        seed_rows.append((seeder._rel_path(art), now - 600.0 + i))
+    seeder._expiry_index.upsert_many(seed_rows)
 
     key = PRCacheKey(protocol="github", api_base="", repo="octo/demo", number=206)
 
@@ -345,3 +353,95 @@ def test_github_and_gitea_diff_succeed_unpinned_when_revision_probes_raise(
         assert "+gt-ok" in gt_res["diff"] and "head_sha" not in gt_res
     finally:
         gt_srv.close()
+
+
+def test_bundle_reconciles_warm_h1_status_and_diff_when_checks_advance_to_h2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests.policy_extensions import (
+        PolicyObservationConfig,
+        PolicyRule,
+        ensure_checks_policy_evaluated,
+    )
+
+    monkeypatch.delenv(PR_CACHE_DISABLE_ENV, raising=False)
+    state_root = tmp_path / "bundle-h1-to-h2"
+    state_root.mkdir()
+    watch_request = _make_daemon_request(state_root)
+    policy_cfg = PolicyObservationConfig(
+        rules=(PolicyRule(kind="blocking", name="ci"),),
+    )
+    cfg = ResolvedRepoConfig(
+        repo="octo/demo",
+        protocol="github",
+        perspective="reviewer",
+        policy_config=policy_cfg,
+    )
+
+    h1 = "1" * 40
+    h2 = "2" * 40
+    base = "b" * 40
+
+    class _AdvancingDriver:
+        def __init__(self) -> None:
+            self.head_sha = h1
+            self.calls: list[str] = []
+
+        def get_status(self, repo: str, number: int, **_kw: Any) -> dict[str, Any]:
+            self.calls.append(f"status:{self.head_sha[:4]}")
+            return {
+                "repo": repo, "number": number, "state": "OPEN",
+                "headRefOid": self.head_sha, "target_sha": base, "provider": "github",
+            }
+
+        def get_checks(self, repo: str, number: int, **_kw: Any) -> dict[str, Any]:
+            self.calls.append(f"checks:{self.head_sha[:4]}")
+            return {
+                "repo": repo, "number": number, "head_sha": self.head_sha,
+                "state": "success",
+                "checks": [{"name": "ci", "kind": "check_run", "status": "completed", "conclusion": "success"}],
+            }
+
+        def get_threads(self, repo: str, number: int, **_kw: Any) -> dict[str, Any]:
+            self.calls.append("threads")
+            return {"repo": repo, "number": number, "threads": []}
+
+        def get_diff(self, repo: str, number: int, **_kw: Any) -> dict[str, Any]:
+            self.calls.append(f"diff:{self.head_sha[:4]}")
+            return {
+                "repo": repo, "number": number, "head_sha": self.head_sha,
+                "target_sha": base, "diff": f"diff@{self.head_sha[:6]}\n",
+            }
+
+    drv = _AdvancingDriver()
+    # 1. Warm H1 caches for status, diff, threads, and checks.
+    b1 = cached_get_bundle(
+        drv, "octo/demo", 301, config=cfg, watch_request=watch_request, state_root=state_root,
+    )
+    assert b1["status"]["headRefOid"] == h1
+    assert b1["diff"]["head_sha"] == h1
+    assert b1["checks"]["head_sha"] == h1
+
+    # 2. PR advances to H2 and a standalone checks read caches H2 checks while H1 status/diff remain warm.
+    drv.head_sha = h2
+    cached_get_checks(
+        drv, "octo/demo", 301, config=cfg, watch_request=watch_request,
+        state_root=state_root, force_refresh=True,
+    )
+
+    # 3. Bundle sees cached H1 status + H2 checks -> refreshes status to H2 and re-fetches H2 diff!
+    b2 = cached_get_bundle(
+        drv, "octo/demo", 301, config=cfg, watch_request=watch_request, state_root=state_root,
+    )
+    assert b2["status"]["headRefOid"] == h2
+    assert b2["checks"]["head_sha"] == h2
+    assert b2["diff"]["head_sha"] == h2
+    assert b2["diff"]["diff"] == f"diff@{h2[:6]}\n"
+
+    # 4. Policy evaluation succeeds cleanly with zero head-mismatch errors!
+    evaluated = ensure_checks_policy_evaluated(
+        b2["checks"], config=cfg, driver=drv, repo="octo/demo", number=301, status=b2["status"],
+    )
+    summary = evaluated["policy_summary"]
+    assert summary["extension_errors"] == []
+
