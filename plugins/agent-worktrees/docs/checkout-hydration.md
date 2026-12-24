@@ -28,10 +28,10 @@ never deletes the branch, unpairs, releases claims or changes lifecycle status.
 | `hydration --recover [--apply] [--json]` | Report (and with `--apply`, rebuild) tracking from catalog entries. |
 | `hydration --release-recovery-hold <id> [--json]` | Clear a recovery hold after relationships are reconciled. |
 | `hydration --run-pending [--json]` | Run one bounded automatic pass (reconcile, then queued candidates). The resident status monitor runs this. |
-| `hydration --hold <id> --reason <text> [--json]` | Persist a per-worktree dehydration hold; blocks manual and automatic dehydration. |
-| `hydration --clear-hold <id> [--json]` | Remove a per-worktree dehydration hold. |
+| `hydration --hold <id> --reason <text> [--dry-run] [--json]` | Persist a per-worktree dehydration hold (or preview with `--dry-run`); blocks manual and automatic dehydration. |
+| `hydration --clear-hold <id> [--dry-run] [--json]` | Remove a per-worktree dehydration hold (or preview with `--dry-run`). |
 | `hydration --policy [--json]` | Report the machine-local `checkout_dehydration.mode` setting. |
-| `hydration --set-mode manual\|automatic [--json]` | Update machine-local `checkout_dehydration.mode` in the project `config.yaml`. |
+| `hydration --set-mode manual\|automatic [--dry-run] [--json]` | Update machine-local `checkout_dehydration.mode` in the project `config.yaml` (or preview with `--dry-run`). |
 | `dehydrate --capabilities` | The `agent-worktrees.checkout-hydration.v1` contract. |
 
 Exit codes: `0` success, `2` a hold that needs inspection, `1` a structured

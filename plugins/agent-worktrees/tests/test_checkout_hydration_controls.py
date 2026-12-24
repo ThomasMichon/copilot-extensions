@@ -217,8 +217,13 @@ def test_prior_state_and_list_projection_preserve_base_state_stages_and_holds(en
     assert rec_proj is not None and rec_proj["state"] == "hold"
     assert rec_proj["recovery_hold"] == {"reason": "reconcile claims"}
 
-    # Finalized dehydrated worktree projects base_state='completed'.
+    # Finalized status does not mask a recorded WIP prior_state (stamp-reopened case);
+    # a legacy entry without prior_state.git_state falls back to 'completed'.
     record.status = "finalized"
+    reopened_proj = controls.project_hydration(record)
+    assert reopened_proj is not None and reopened_proj["base_state"] == "wip"
+    entry["prior_state"].pop("git_state", None)
+    catalog.write_entry(env.entry, entry)
     finalized_proj = controls.project_hydration(record)
     assert finalized_proj is not None and finalized_proj["base_state"] == "completed"
 
@@ -226,8 +231,21 @@ def test_prior_state_and_list_projection_preserve_base_state_stages_and_holds(en
 def test_clean_unused_convo_prior_state_and_cli_round_trip(
     env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    # Reset branch back to main so ahead == 0 (unused / CONVO candidate).
-    _git(env.checkout, "reset", "--hard", "main")
+    # Create a clean branch directly from main with no commits on it (unused / CONVO candidate).
+    unused_id = "fixture-win-20261224-100001-0001"
+    unused_checkout = env.root / unused_id
+    unused_branch = f"worktree/{unused_id}"
+    _git(env.anchor, "worktree", "add", "-q", "-b", unused_branch, str(unused_checkout))
+    unused_ledger = env.project_dir / "worktrees" / f"{unused_id}.yaml"
+    tracking.save_record(
+        tracking.WorktreeRecord(
+            worktree_id=unused_id, branch=unused_branch, worktree_path=str(unused_checkout), repo="sample",
+            machine="fixture", platform="windows", started_at="2026-12-24T10:00:00Z",
+            last_resumed_at="2026-12-24T10:00:00Z", resume_count=0, title="unused", status="active",
+            completed_at=None,
+        ),
+        unused_ledger,
+    )
     monkeypatch.setattr(cfg, "load_config", lambda *_a, **_k: env.config)
 
     parser = argparse.ArgumentParser()
@@ -243,22 +261,22 @@ def test_clean_unused_convo_prior_state_and_cli_round_trip(
         assert op in caps["operations"]
 
     assert hydration_cli.cmd_hydration(
-        parser.parse_args(["hydration", "--hold", WT_ID, "--reason", "manual hold", "--json"])
+        parser.parse_args(["hydration", "--hold", unused_id, "--reason", "manual hold", "--json"])
     ) == 0
     assert json.loads(capsys.readouterr().out)["held"] is True
 
-    assert hydration_cli.cmd_hydration(parser.parse_args(["dehydrate", WT_ID, "--json"])) == 1
+    assert hydration_cli.cmd_hydration(parser.parse_args(["dehydrate", unused_id, "--json"])) == 1
     assert json.loads(capsys.readouterr().out)["code"] == "dehydration-hold"
 
     assert hydration_cli.cmd_hydration(
-        parser.parse_args(["hydration", "--clear-hold", WT_ID, "--json"])
+        parser.parse_args(["hydration", "--clear-hold", unused_id, "--json"])
     ) == 0
     assert json.loads(capsys.readouterr().out)["held"] is False
 
-    assert hydration_cli.cmd_hydration(parser.parse_args(["dehydrate", WT_ID, "--json"])) == 0
+    assert hydration_cli.cmd_hydration(parser.parse_args(["dehydrate", unused_id, "--json"])) == 0
     assert json.loads(capsys.readouterr().out)["state"] == "dehydrated"
 
-    record = tracking.load_record(env.ledger)
+    record = tracking.load_record(unused_ledger)
     proj = controls.project_hydration(record, turn_count=3)
     assert proj is not None and proj["base_state"] == "unused" and proj["ahead"] == 0
 
@@ -268,3 +286,181 @@ def test_clean_unused_convo_prior_state_and_cli_round_trip(
     assert json.loads(capsys.readouterr().out)["mode"] == "automatic"
     assert hydration_cli.cmd_hydration(parser.parse_args(["hydration", "--policy", "--json"])) == 0
     assert json.loads(capsys.readouterr().out)["mode"] == "automatic"
+
+
+def test_dry_run_previews_leave_holds_candidates_config_and_notifications_unchanged(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    notified: list[str | None] = []
+    monkeypatch.setattr(controls, "_notify_change", lambda path: notified.append(path))
+    monkeypatch.setattr(cfg, "load_config", lambda *_a, **_k: env.config)
+
+    config_file = env.project_dir / "config.yaml"
+    config_file.write_text(yaml.safe_dump({"checkout_dehydration": {"mode": "automatic"}}), encoding="utf-8")
+    record = tracking.load_record(env.ledger)
+    assert auto.note_exit(record, env.config) is True
+    candidate = auto._state_dir(env.ledger) / auto.CANDIDATE
+    assert candidate.exists()
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command")
+    hydration_cli.add_parsers(sub)
+
+    assert hydration_cli.cmd_hydration(
+        parser.parse_args(["hydration", "--hold", WT_ID, "--reason", "preview hold", "--dry-run", "--json"])
+    ) == 0
+    hold_preview = json.loads(capsys.readouterr().out)
+    assert hold_preview["dry_run"] is True and hold_preview["would_hold"] is True
+    assert not controls.hold_path(env.ledger).exists()
+    assert candidate.exists()
+    assert notified == []
+
+    controls.set_hold(WT_ID, "real hold", env.config)
+    assert notified == [str(env.checkout)]
+    notified.clear()
+
+    assert hydration_cli.cmd_hydration(
+        parser.parse_args(["hydration", "--clear-hold", WT_ID, "-n", "--json"])
+    ) == 0
+    clear_preview = json.loads(capsys.readouterr().out)
+    assert clear_preview["dry_run"] is True and clear_preview["would_clear"] is True
+    assert controls.hold_path(env.ledger).exists()
+    assert notified == []
+
+    controls.clear_hold(WT_ID, env.config)
+    assert notified == [str(env.checkout)]
+
+    before_config = config_file.read_text(encoding="utf-8")
+    assert hydration_cli.cmd_hydration(
+        parser.parse_args(["hydration", "--set-mode", "manual", "--dry-run", "--json"])
+    ) == 0
+    mode_preview = json.loads(capsys.readouterr().out)
+    assert mode_preview["dry_run"] is True and mode_preview["would_change"] is True
+    assert mode_preview["current_mode"] == "automatic" and mode_preview["mode"] == "manual"
+    assert config_file.read_text(encoding="utf-8") == before_config
+
+
+def test_non_string_policy_mode_and_cross_process_lock_contention(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config_file = env.project_dir / "config.yaml"
+    config_file.write_text("checkout_dehydration:\n  mode: []\n", encoding="utf-8")
+    status = controls.policy_status(env.config)
+    assert status["mode"] == "manual" and status["configured"] is False and status["malformed"] is True
+
+    with pytest.raises(hydration.HydrationRefused) as bad_type:
+        controls.set_policy_mode(["automatic"], env.config)  # type: ignore[arg-type]
+    assert bad_type.value.code == "invalid-mode"
+
+    seen_require_sidecar: list[bool] = []
+
+    class _ContendedLock:
+        def __init__(self, _path: Path, *, require_sidecar: bool = False) -> None:
+            seen_require_sidecar.append(require_sidecar)
+
+        def __enter__(self) -> _ContendedLock:
+            raise TimeoutError("sidecar lock busy")
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    monkeypatch.setattr(tracking, "_RecordLock", _ContendedLock)
+    config_file.write_text("checkout_dehydration:\n  mode: manual\n", encoding="utf-8")
+    with pytest.raises(hydration.HydrationRefused) as busy_exc:
+        controls.set_policy_mode("automatic", env.config)
+    assert busy_exc.value.code == "busy"
+    assert seen_require_sidecar == [True]
+    assert yaml.safe_load(config_file.read_text(encoding="utf-8"))["checkout_dehydration"]["mode"] == "manual"
+
+
+def test_merged_squash_merged_and_reopened_finalized_prior_states(env: SimpleNamespace) -> None:
+    # 1. Normal merge: wip branch merged into main -> ahead == 0 with reflog commit -> completed.
+    _git(env.anchor, "merge", "--ff-only", env.branch)
+    hydration.dehydrate(WT_ID, env.config)
+    normal_entry = catalog.read_entry(env.entry)
+    assert normal_entry is not None
+    assert normal_entry["prior_state"]["git_state"] == "completed"
+    record = tracking.load_record(env.ledger)
+    proj = controls.project_hydration(record)
+    assert proj is not None and proj["base_state"] == "completed"
+
+    # 2. Squash merge: ahead == 1 on branch, same content on main -> completed.
+    sq_id = "fixture-win-20261224-100002-0002"
+    sq_checkout = env.root / sq_id
+    sq_branch = f"worktree/{sq_id}"
+    _git(env.anchor, "worktree", "add", "-q", "-b", sq_branch, str(sq_checkout))
+    _git(sq_checkout, "config", "user.email", "t@example.invalid")
+    _git(sq_checkout, "config", "user.name", "t")
+    (sq_checkout / "sq.txt").write_text("squashed\n", encoding="utf-8")
+    _git(sq_checkout, "add", ".")
+    _git(sq_checkout, "commit", "-q", "-m", "squash me")
+    _git(env.anchor, "merge", "--squash", sq_branch)
+    _git(env.anchor, "commit", "-q", "-m", "squash merged")
+    sq_ledger = env.project_dir / "worktrees" / f"{sq_id}.yaml"
+    tracking.save_record(
+        tracking.WorktreeRecord(
+            worktree_id=sq_id, branch=sq_branch, worktree_path=str(sq_checkout), repo="sample",
+            machine="fixture", platform="windows", started_at="2026-12-24T10:00:00Z",
+            last_resumed_at="2026-12-24T10:00:00Z", resume_count=0, title="sq", status="active",
+            completed_at=None,
+        ),
+        sq_ledger,
+    )
+    hydration.dehydrate(sq_id, env.config)
+    sq_entry = catalog.read_entry(catalog.entry_path(env.root, sq_id))
+    assert sq_entry is not None and sq_entry["prior_state"]["git_state"] == "completed"
+
+    # 3. Finalized checkout whose HEAD moved past finalized_checkout stamp -> wip (never masked).
+    fin_id = "fixture-win-20261224-100003-0003"
+    fin_checkout = env.root / fin_id
+    fin_branch = f"worktree/{fin_id}"
+    _git(env.anchor, "worktree", "add", "-q", "-b", fin_branch, str(fin_checkout))
+    _git(fin_checkout, "config", "user.email", "t@example.invalid")
+    _git(fin_checkout, "config", "user.name", "t")
+    stamped_head = _git(fin_checkout, "rev-parse", "HEAD")
+    (fin_checkout / "reopened.txt").write_text("new work\n", encoding="utf-8")
+    _git(fin_checkout, "add", ".")
+    _git(fin_checkout, "commit", "-q", "-m", "new work after finalize")
+    fin_ledger = env.project_dir / "worktrees" / f"{fin_id}.yaml"
+    tracking.save_record(
+        tracking.WorktreeRecord(
+            worktree_id=fin_id, branch=fin_branch, worktree_path=str(fin_checkout), repo="sample",
+            machine="fixture", platform="windows", started_at="2026-12-24T10:00:00Z",
+            last_resumed_at="2026-12-24T10:00:00Z", resume_count=0, title="fin", status="finalized",
+            completed_at="2026-12-24T10:01:00Z",
+            finalized_checkout={"head": stamped_head, "branch": fin_branch},
+        ),
+        fin_ledger,
+    )
+    hydration.dehydrate(fin_id, env.config)
+    fin_entry = catalog.read_entry(catalog.entry_path(env.root, fin_id))
+    assert fin_entry is not None and fin_entry["prior_state"]["git_state"] == "wip"
+    fin_proj = controls.project_hydration(tracking.load_record(fin_ledger))
+    assert fin_proj is not None and fin_proj["base_state"] == "wip"
+
+
+def test_passive_projection_does_not_retry_busy_hold_files(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    controls.set_hold(WT_ID, "busy test", env.config)
+    record = tracking.load_record(env.ledger)
+    shared_calls = 0
+
+    def _fail_if_called(_op: object) -> object:
+        nonlocal shared_calls
+        shared_calls += 1
+        raise AssertionError("passive projection must not invoke sharing retry loop")
+
+    monkeypatch.setattr(auto, "_shared", _fail_if_called)
+    real_read_text = Path.read_text
+
+    def _busy_hold_read(self: Path, *args: object, **kwargs: object) -> str:
+        if self.name == controls.HOLD_FILE:
+            raise PermissionError("sharing violation")
+        return real_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", _busy_hold_read)
+    projected = controls.project_hydration(record)
+    assert shared_calls == 0
+    assert projected is not None and projected["state"] == "hydrated"
+    assert "sharing violation" in projected["hold_error"]

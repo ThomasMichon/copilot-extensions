@@ -51,6 +51,7 @@ def add_parsers(sub: Any) -> None:
         help="Set machine-local checkout_dehydration.mode to manual or automatic",
     )
     p.add_argument("--reason", help="With --hold, the visible reason for retaining the checkout")
+    p.add_argument("-n", "--dry-run", action="store_true", help="Preview --hold, --clear-hold or --set-mode without writing")
     p.add_argument("--apply", action="store_true", help="With --recover, write reconstructable held records")
     p.add_argument("--capabilities", action="store_true")
     p.add_argument("--json", action="store_true")
@@ -64,6 +65,18 @@ def _emit(args: argparse.Namespace, payload: dict[str, Any]) -> None:
         for item in payload["entries"]:
             print(f"{item.get('worktree_id')}: {item.get('verdict')} {item.get('reason', '')}".rstrip())
         return
+    if payload.get("dry_run"):
+        if payload.get("would_hold"):
+            hold = payload.get("hold") or {}
+            print(f"{payload.get('worktree_id')}: dry-run would hold ({hold.get('reason', '')})".rstrip())
+            return
+        if "would_clear" in payload:
+            action = "would clear hold" if payload["would_clear"] else "no hold to clear"
+            print(f"{payload.get('worktree_id')}: dry-run {action}")
+            return
+        if "mode" in payload and "key" in payload:
+            print(f"{payload['key']}: dry-run {payload.get('current_mode', '?')} -> {payload['mode']}")
+            return
     if "held" in payload:
         hold = payload.get("hold") or {}
         if payload["held"]:
@@ -110,13 +123,13 @@ def cmd_hydration(args: argparse.Namespace) -> int:
 
             result = {"schema": hydration.SCHEMA, **checkout_hydration_auto.run_pending(config)}
         elif getattr(args, "hold", None):
-            result = controls.set_hold(args.hold, args.reason, config)
+            result = controls.set_hold(args.hold, args.reason, config, dry_run=bool(getattr(args, "dry_run", False)))
         elif getattr(args, "clear_hold", None):
-            result = controls.clear_hold(args.clear_hold, config)
+            result = controls.clear_hold(args.clear_hold, config, dry_run=bool(getattr(args, "dry_run", False)))
         elif getattr(args, "policy", False):
             result = controls.policy_status(config)
         elif getattr(args, "set_mode", None):
-            result = controls.set_policy_mode(args.set_mode, config)
+            result = controls.set_policy_mode(args.set_mode, config, dry_run=bool(getattr(args, "dry_run", False)))
         else:
             raise hydration.HydrationRefused(
                 "usage",
