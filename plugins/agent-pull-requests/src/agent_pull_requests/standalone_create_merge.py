@@ -37,9 +37,9 @@ from .repo_config_matching import api_bases_match as _api_bases_match
 from .standalone_cli import (
     emit_error,
     resolve_cwd,
-    resolve_pr_target,
+    resolve_pr_target_with_master,
     resolve_project,
-    resolve_target,
+    resolve_target_with_master,
 )
 from .standalone_dry_run import (
     emit_create_or_merge_error,
@@ -503,7 +503,7 @@ def run_create(
                 f"--claimant-dir {explicit_claimant_dir!r} does not trace to a tracked local worktree"
             )
 
-        repo, _, config = resolve_target(
+        repo, _, config, mc = resolve_target_with_master(
             args, verb="create", require_number=False, state_root=root,
         )
         driver = get_protocol_driver(config.protocol)
@@ -730,10 +730,11 @@ def run_create(
 
         # Automatically subscribe to the created PR for its full author lifetime.
         if pr_number > 0:
+            m_cfg = getattr(args, "master_config", None)
             sub_res = enroll_for_author_lifecycle(
-                repo, pr_number, config=config, watch_request=watch_request, state_root=root,
+                repo, pr_number, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg, master_client=mc,
             )
-            notify_master_refresh_hint(repo, pr_number, config=config, state_root=root)
+            notify_master_refresh_hint(repo, pr_number, config=config, state_root=root, master_config=m_cfg, master_client=mc)
             sub_obj = sub_res.get("subscription") if isinstance(sub_res, dict) else None
             if isinstance(sub_obj, dict):
                 result["subscription_id"] = sub_obj.get("subscription_id")
@@ -803,7 +804,7 @@ def run_merge(
                 raise ValueError("--all cannot be combined with --number")
             if raw_key:
                 raise ValueError("--key is not supported with merge --all")
-            repo, _, config = resolve_target(
+            repo, _, config, mc = resolve_target_with_master(
                 args, verb="merge", require_number=False, state_root=root,
             )
             driver = get_protocol_driver(config.protocol)
@@ -844,13 +845,14 @@ def run_merge(
                     config=config,
                 )
                 decisions.append({"pr": num, "applied": True, **res})
+                m_cfg = getattr(args, "master_config", None)
                 if res.get("merged"):
-                    retire_for_pr(repo, num, config=config, watch_request=watch_request, state_root=root)
+                    retire_for_pr(repo, num, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg, master_client=mc)
                 else:
                     enroll_for_author_lifecycle(
-                        repo, num, config=config, watch_request=watch_request, state_root=root,
+                        repo, num, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg, master_client=mc,
                     )
-                notify_master_refresh_hint(repo, num, config=config, state_root=root)
+                notify_master_refresh_hint(repo, num, config=config, state_root=root, master_config=m_cfg, master_client=mc)
             out = {
                 "repo": repo,
                 "apply": not is_dry,
@@ -861,7 +863,7 @@ def run_merge(
             print(json.dumps(out, indent=2, sort_keys=True))
             return 0
 
-        repo, number, config = resolve_pr_target(args, verb="merge", state_root=root)
+        repo, number, config, mc = resolve_pr_target_with_master(args, verb="merge", state_root=root)
         driver = get_protocol_driver(config.protocol)
         method = str(getattr(args, "method", "squash") or "squash")
         explicit_now = bool(getattr(args, "now", False))
@@ -963,17 +965,18 @@ def run_merge(
             f"merged {repo}#{number}" if result.get("merged") else f"merge requested for {repo}#{number}",
         )
 
+        m_cfg = getattr(args, "master_config", None)
         if result.get("merged"):
-            retired = retire_for_pr(repo, number, config=config, watch_request=watch_request, state_root=root)
+            retired = retire_for_pr(repo, number, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg, master_client=mc)
             result["retired_subscriptions"] = retired
         else:
             sub_res = enroll_for_author_lifecycle(
-                repo, number, config=config, watch_request=watch_request, state_root=root,
+                repo, number, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg, master_client=mc,
             )
             sub_obj = sub_res.get("subscription") if isinstance(sub_res, dict) else None
             if isinstance(sub_obj, dict):
                 result["subscription_id"] = sub_obj.get("subscription_id")
-        notify_master_refresh_hint(repo, number, config=config, state_root=root)
+        notify_master_refresh_hint(repo, number, config=config, state_root=root, master_config=m_cfg, master_client=mc)
 
         if ledger is not None:
             ledger.complete(scope, raw_key, token, result)

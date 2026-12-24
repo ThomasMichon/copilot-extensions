@@ -232,8 +232,9 @@ def run_diff(
     try:
         raw_paths = tuple(getattr(args, "path", None) or ())
         path_filters = normalize_diff_path_filters(raw_paths) if raw_paths else ()
-        repo, number, config = standalone_cli.resolve_pr_target(args, verb="diff", state_root=root)
-        enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root)
+        repo, number, config, mc = standalone_cli.resolve_pr_target_with_master(args, verb="diff", state_root=root)
+        m_cfg = getattr(args, "master_config", None)
+        enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg, master_client=mc)
         driver = standalone_cli.get_protocol_driver(config.protocol)
         if path_filters:
             payload = driver.get_diff(repo, number, paths=path_filters, config=config)
@@ -287,11 +288,12 @@ def run_file(
             start_line=getattr(args, "start_line", None),
             end_line=getattr(args, "end_line", None),
         )
-        repo, number, config = standalone_cli.resolve_target(
+        repo, number, config, mc = standalone_cli.resolve_target_with_master(
             args, verb="file", require_number=not is_sha, state_root=root,
         )
+        m_cfg = getattr(args, "master_config", None)
         if number is not None:
-            enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root)
+            enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg, master_client=mc)
         driver = standalone_cli.get_protocol_driver(config.protocol)
         payload = driver.get_file(
             repo,
@@ -338,8 +340,9 @@ def run_threads(
     want_json = json_flag or raw_fmt in {"json", "jsonl"}
     root = resolve_state_root(explicit=state_root)
     try:
-        repo, number, config = standalone_cli.resolve_pr_target(args, verb="threads", state_root=root)
-        enroll_for_review_lifecycle(repo, number, config=config, watch_request=watch_request, state_root=root)
+        repo, number, config, mc = standalone_cli.resolve_pr_target_with_master(args, verb="threads", state_root=root)
+        m_cfg = getattr(args, "master_config", None)
+        enroll_for_review_lifecycle(repo, number, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg, master_client=mc)
         payload = standalone_cli.get_protocol_driver(config.protocol).get_threads(repo, number, config=config)
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
         standalone_cli.emit_error(

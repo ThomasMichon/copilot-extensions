@@ -129,3 +129,52 @@ sync:
     # rate_card: /optional/path/to/rates.json
     # timezone: UTC
 ```
+
+## By-convention scheduled JSON runner & post-compile trigger
+
+To run single-writer fleet analytics purely from installation-local
+`config.yaml` (without custom PowerShell wrappers), configure the `analytics:`
+block and invoke `agent-logger analytics run`:
+
+```yaml
+analytics_scheduled_task: enabled  # preserve (default) | enabled | absent
+analytics:
+  enabled: true
+  writer_host: my-analytics-host
+  corpus_root: /path/to/synced/sessions
+  out_dir: /path/to/analytics
+  reports_dir: /path/to/analytics/reports
+  rate_card: /path/to/rate-card.json
+  compare_cutoff: 2026-12-19T07:10:00Z
+  min_turns: 5
+  timezone: UTC
+  schedule:
+    interval_hours: 6
+    execution_time_limit_minutes: 180  # PT3H -- covers full cold recompiles
+    start_minute: 20
+  on_complete:
+    # mode: none | command | scheduled_task
+    mode: command
+    command:
+      - uv
+      - run
+      - --no-project
+      - python
+      - /path/to/render_reports.py
+      - --analytics-dir
+      - "{out_dir}"
+      - --out
+      - "{reports_dir}"
+    timeout_seconds: 600
+```
+
+`agent-logger analytics run` emits only JSON data (`daily/`, `rollups/`, and
+atomic `<reports_dir>/latest.json`) under a single-writer lock
+(`fleet-analytics.lock`), then fires the optional headless `on_complete`
+trigger (`command` argv list with safe `{out_dir}`/`{reports_dir}`/`{latest_json}`/`{rate_card}`/`{compare_cutoff}`/`{min_turns}`/`{corpus_root}`/`{timezone}`
+tokens, or `scheduled_task` via `schtasks.exe /Run`). On Windows,
+`agent-logger analytics schedule --reconcile` (and `source-start` when
+`analytics_scheduled_task` is `enabled` or `absent`) reconciles a headless
+`pythonw.exe` launcher (`<home>/bin/fleet-analytics-task.py`) using a
+kill-on-close Job object, avoiding PowerShell `ConsoleHost`/`conhost.exe`
+console-title failures.

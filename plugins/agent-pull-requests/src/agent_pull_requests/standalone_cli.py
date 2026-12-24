@@ -108,14 +108,14 @@ def emit_error(
         print(f"agent-pull-requests: {message}", file=sys.stderr)
 
 
-def resolve_target(
+def resolve_target_with_master(
     args: argparse.Namespace,
     *,
     verb: str,
     require_number: bool = True,
     state_root: Path | None = None,
-) -> tuple[str, int | None, ResolvedRepoConfig]:
-    """Resolve ``(repo, number, config)`` directly from args, local tracking YAML, and repo config."""
+) -> tuple[str, int | None, ResolvedRepoConfig, Any]:
+    """Resolve ``(repo, number, config, master_client)`` reusing one master client per command."""
     cwd = resolve_cwd(args)
     project = resolve_project(args)
     explicit_repo = getattr(args, "repo", None)
@@ -177,9 +177,39 @@ def resolve_target(
         verb=verb,
         cwd=cwd,
     )
+    master_client: Any = None
     if state_root is not None and not getattr(args, "local_only", False):
-        config, _ = _refine_config_from_master(args, config.repo, config, state_root=state_root)
-    return config.repo, resolved_number, config
+        config, master_client = _refine_config_from_master(args, config.repo, config, state_root=state_root)
+    return config.repo, resolved_number, config, master_client
+
+
+def resolve_target(
+    args: argparse.Namespace,
+    *,
+    verb: str,
+    require_number: bool = True,
+    state_root: Path | None = None,
+) -> tuple[str, int | None, ResolvedRepoConfig]:
+    """Resolve ``(repo, number, config)`` directly from args, local tracking YAML, and repo config."""
+    repo, number, config, _ = resolve_target_with_master(
+        args, verb=verb, require_number=require_number, state_root=state_root,
+    )
+    return repo, number, config
+
+
+def resolve_pr_target_with_master(
+    args: argparse.Namespace,
+    *,
+    verb: str,
+    state_root: Path | None = None,
+) -> tuple[str, int, ResolvedRepoConfig, Any]:
+    """Resolve a required ``(repo, number, config, master_client)`` tuple."""
+    repo, number, config, mc = resolve_target_with_master(
+        args, verb=verb, require_number=True, state_root=state_root,
+    )
+    if number is None or number < 1:
+        raise ValueError("--number must be positive")
+    return repo, number, config, mc
 
 
 def resolve_pr_target(
@@ -189,11 +219,7 @@ def resolve_pr_target(
     state_root: Path | None = None,
 ) -> tuple[str, int, ResolvedRepoConfig]:
     """Resolve a required ``(repo, number, config)`` triple."""
-    repo, number, config = resolve_target(
-        args, verb=verb, require_number=True, state_root=state_root,
-    )
-    if number is None or number < 1:
-        raise ValueError("--number must be positive")
+    repo, number, config, _ = resolve_pr_target_with_master(args, verb=verb, state_root=state_root)
     return repo, number, config
 
 
@@ -718,8 +744,9 @@ def run_list(
     want_json = fmt in {"json", "jsonl"}
     root = resolve_state_root(explicit=state_root)
     try:
-        repo, _, config = resolve_target(args, verb="list", require_number=False, state_root=root)
-        enroll_for_read(repo, None, config=config, watch_request=watch_request, state_root=root)
+        repo, _, config, mc = resolve_target_with_master(args, verb="list", require_number=False, state_root=root)
+        m_cfg = getattr(args, "master_config", None)
+        enroll_for_read(repo, None, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg, master_client=mc)
         driver = get_protocol_driver(config.protocol)
         raw_items = driver.list_pulls(repo, state=args.state, limit=args.limit, config=config)
         rows = [normalize_list_row(repo, item) for item in raw_items]
@@ -744,8 +771,9 @@ def run_checks(
     want_json = fmt in {"json", "jsonl"}
     root = resolve_state_root(explicit=state_root)
     try:
-        repo, number, config = resolve_pr_target(args, verb="checks", state_root=root)
-        enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root)
+        repo, number, config, mc = resolve_pr_target_with_master(args, verb="checks", state_root=root)
+        m_cfg = getattr(args, "master_config", None)
+        enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg, master_client=mc)
         driver = get_protocol_driver(config.protocol)
         payload = driver.get_checks(repo, number, config=config)
         rows = normalize_check_rows(repo, number, payload)
@@ -808,7 +836,7 @@ def run_wait(
         while True:
             master_result = None
             wait_fallback_reason: str | None = None
-            if master_client is not None:
+            if master_client is not None and not getattr(args, "direct", False):
                 try:
                     master_result = _fetch_from_master_if_covered(
                         args, repo, number, config, state_root=root, client=master_client,
@@ -827,9 +855,10 @@ def run_wait(
                 snap = snapshot_from_status(status, provider=config.protocol)
             else:
                 needs_obs = bool(until_tokens & _OBSERVATION_TRANSITIONS) or "any" in until_tokens
-                # Bypass local daemon cache during master fallback so a stale cached snapshot
-                # cannot mask a live transition and starve direct forge reads.
-                daemon_cached = None if (needs_obs or wait_fallback_reason is not None) else _try_daemon(
+                # Bypass local daemon cache during master fallback or explicit --direct waits
+                # so a stale cached snapshot cannot mask a live forge transition.
+                bypass_daemon = needs_obs or wait_fallback_reason is not None or bool(getattr(args, "direct", False))
+                daemon_cached = None if bypass_daemon else _try_daemon(
                     watch_request,
                     "cached_snapshot",
                     {
@@ -938,8 +967,9 @@ def run_cursor(
 ) -> int:
     root = resolve_state_root(explicit=state_root)
     try:
-        repo, number, config = resolve_pr_target(args, verb="cursor", state_root=root)
-        enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root)
+        repo, number, config, mc = resolve_pr_target_with_master(args, verb="cursor", state_root=root)
+        m_cfg = getattr(args, "master_config", None)
+        enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg, master_client=mc)
         cached = read_cached_snapshot(
             repo, number, config=config, ensure_temp=True, fetch_on_miss=False,
             watch_request=watch_request, state_root=root,
@@ -953,6 +983,7 @@ def run_cursor(
             snap = driver.get_snapshot(repo, number, config=config)
             observe_snapshot(
                 repo, number, snap, config=config, watch_request=watch_request, state_root=root,
+                master_config=m_cfg, master_client=mc,
             )
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
         emit_error(str(exc), json_mode=False, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
