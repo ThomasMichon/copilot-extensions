@@ -107,7 +107,7 @@ def acquire_token(
             return {**resp, "transport": "service"}
     store = TokenCacheStore(cache_dir=cache_dir)
     result = store.get_or_mint(
-        prov, resource, force_refresh=force_refresh, profile_fp=profile_fp, az_dir=az_dir,
+        prov, resource, force_refresh=force_refresh, az_dir=az_dir,
     )
     return {**result, "transport": "disk"}
 
