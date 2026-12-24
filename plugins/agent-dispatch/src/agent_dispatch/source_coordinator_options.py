@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +11,50 @@ from zdd import routing
 
 from . import config
 from .windows_coordinator_owner import CoordinatorTokenContextError, require_routed_owner
+
+_DEFAULT_CUTOVER_LOCK_WAIT_S = 30.0
+_WINDOWS_RECONCILE_LOCK_WAIT_S = 120.0
+_MAX_CUTOVER_LOCK_WAIT_S = 180.0
+
+
+def _positive_finite(value: object, fallback: float) -> float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        numeric = float(value)
+        if math.isfinite(numeric) and numeric > 0:
+            return numeric
+    return fallback
+
+
+def cutover_lock_wait_budget(
+    args: object, *, source_replacement: bool, reconcile_existing: bool,
+) -> float:
+    """Derive the ``serve-start.lock`` wait budget from caller cutover timeouts.
+
+    - ``reconcile_existing`` callers pass their overall timeout in
+      ``args.health_timeout`` and must never block past it (capped at 120s on
+      Windows and 30s on POSIX).
+    - ``source_replacement`` (installer ``__source-start``) allows a concurrent
+      cold-venv cutover up to ``min(180s, health_timeout + drain_timeout)``
+      (120s for ``__source-start``'s 60s health + 60s drain, inside its 360s
+      start callback budget).
+    - Ordinary ``deploy`` retains its 30s floor while honoring larger explicit
+      ``--health-timeout`` values up to 180s.
+    """
+    health_timeout = _positive_finite(
+        getattr(args, "health_timeout", _DEFAULT_CUTOVER_LOCK_WAIT_S),
+        _DEFAULT_CUTOVER_LOCK_WAIT_S,
+    )
+    if reconcile_existing:
+        cap = (
+            _WINDOWS_RECONCILE_LOCK_WAIT_S
+            if sys.platform == "win32"
+            else _DEFAULT_CUTOVER_LOCK_WAIT_S
+        )
+        return min(cap, health_timeout)
+    if source_replacement:
+        drain_timeout = _positive_finite(getattr(args, "drain_timeout", 0.0), 0.0)
+        return min(_MAX_CUTOVER_LOCK_WAIT_S, health_timeout + drain_timeout)
+    return min(_MAX_CUTOVER_LOCK_WAIT_S, max(_DEFAULT_CUTOVER_LOCK_WAIT_S, health_timeout))
 
 
 def admit_cutover_route(

@@ -446,7 +446,7 @@ def _cmd_cutover(
     from zdd.cutover import CutoverOrchestrator
     from .action_controls import action_decision
     from .install_paths import INSTALL_DIR_ENV, install_dir
-    from .source_coordinator_options import admit_cutover_route
+    from .source_coordinator_options import admit_cutover_route, cutover_lock_wait_budget
     from .windows_coordinator_owner import CoordinatorTokenContextError
     if source_replacement and reconcile_existing:
         raise ValueError("coordinator replacement modes cannot be combined")
@@ -678,7 +678,9 @@ def _cmd_cutover(
     routing_lock_path = _config.coordinator_start_lock_path(captured_routing_dir)
     routing_lock = SingleInstance(routing_lock_path)
     acquired = routing_lock.acquire()
-    wait_budget = min(30.0, args.health_timeout) if reconcile_existing else 30.0
+    wait_budget = cutover_lock_wait_budget(
+        args, source_replacement=source_replacement, reconcile_existing=reconcile_existing,
+    )
     if not acquired:
         deadline = core_time.monotonic() + wait_budget
         while (remaining := deadline - core_time.monotonic()) > 0:
