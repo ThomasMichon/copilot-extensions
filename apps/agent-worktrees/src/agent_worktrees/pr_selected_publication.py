@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 from functools import partial
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from . import config as cfg, output, pr_ops, tracking
 from .config import Config
@@ -20,13 +21,14 @@ class Publication(Protocol):
     phase: str
 
     def execute(
-        self, *, worktree_id: str, target: dict | None,
+        self, *, worktree_id: str, target: dict[str, Any] | None,
         command: str, body: str, event: str,
-    ) -> dict: ...
+    ) -> dict[str, Any]: ...
 
 
 def dispatch(argv: list[str], publication: Publication) -> int:
-    from . import __main__ as core, pr_state_cli
+    from . import __main__ as core
+    from . import front_door_cli, pr_state_cli
 
     argv, project = core._extract_project_flag(argv)
     handlers = {
@@ -37,13 +39,17 @@ def dispatch(argv: list[str], publication: Publication) -> int:
         return 1
     if publication.phase != "recover":
         try:
-            if not core.front_door_cli.resolve_invocation_project(
+            front_door: Any = getattr(core, "front_door_cli", front_door_cli)
+            if not front_door.resolve_invocation_project(
                 argv, project, core._resolve_active_project, core._cwd_is_inside_project,
                 core._is_no_project_invocation,
             ):
                 raise ValueError("selected publication requires its resolved invocation project")
         except (OSError, ValueError, RuntimeError) as exc:
-            return output._json_error(str(exc)) if "--json" in argv else (output.err(str(exc)) or 1)
+            if "--json" in argv:
+                return output._json_error(str(exc))
+            output.err(str(exc))
+            return 1
     command = argv[0]
     commands = {
         **(getattr(core, "COMMAND_MAP", None) or {}),
@@ -52,10 +58,24 @@ def dispatch(argv: list[str], publication: Publication) -> int:
     return core._dispatch_lazy(command, argv, commands=commands)
 
 
+def _supports_expected_head(publication: Publication) -> bool:
+    """Return True only when ``publication.execute`` explicitly declares ``expected_head``."""
+    try:
+        params = inspect.signature(publication.execute).parameters
+    except (TypeError, ValueError):
+        return False
+    param = params.get("expected_head")
+    return param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
 def publish(
     worktree_id: str, *, publication: Publication, command: str,
     body: str, event: str = "", config: Config | None = None,
-) -> dict:
+    expected_head: str = "",
+) -> dict[str, Any]:
     """Never reconcile, acquire credentials or fall back to a legacy write."""
     base = {"worktree_id": worktree_id}
     try:
@@ -64,6 +84,13 @@ def publish(
             or publication.phase not in ("preview", "submit", "recover")
         ):
             raise ValueError("selected publication binding unsupported")
+        if expected_head:
+            if not expected_head.strip():
+                raise ValueError("selected publication expected_head must not be blank")
+            if not _supports_expected_head(publication):
+                raise ValueError(
+                    "selected publication binding does not support expected_head verification"
+                )
         target = None
         if publication.phase != "recover":
             record = pr_ops._load_record_or_none(worktree_id)
@@ -82,9 +109,18 @@ def publish(
                 "repo": active.repo or record.repo or "",
                 "number": active.number,
             }
-        return {**base, **publication.execute(
-            worktree_id=worktree_id, target=target, command=command, body=body, event=event,
-        )}
+        if expected_head:
+            execute_with_head: Any = publication.execute
+            outcome = execute_with_head(
+                worktree_id=worktree_id, target=target, command=command,
+                body=body, event=event, expected_head=expected_head.strip(),
+            )
+        else:
+            outcome = publication.execute(
+                worktree_id=worktree_id, target=target, command=command,
+                body=body, event=event,
+            )
+        return {**base, **outcome}
     except Exception as exc:
         return {
             **base, "error": str(exc),
@@ -110,6 +146,7 @@ def run(args: argparse.Namespace, publication: Publication, *, command: str) -> 
             result = pr_reviewer_ops.pr_review(
                 args.worktree_id, event=args.event, body=args.body,
                 config=config, publication=publication,
+                expected_head=getattr(args, "expected_head", ""),
             )
     except Exception as exc:
         result = {

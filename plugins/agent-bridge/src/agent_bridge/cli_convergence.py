@@ -602,8 +602,9 @@ def run_converged_send(
             exit_code = 2
             err_msg = (
                 f"send --key {clean_key!r} requires a receiver-deduplicated target "
-                "(bridge session, registered live inbox, live: peer address, or "
-                "--expected-native-session-id); legacy ACP fallback does not forward --key"
+                "(exact --bridge conversation, registered live inbox, live: peer address, or "
+                "--expected-native-session-id); legacy ACP fallback does not forward --key -- "
+                "for a managed/elevated Bridge session, omit --legacy-selector and address its exact Bridge ID with --project"
             )
         if getattr(args, "json", False):
             print(

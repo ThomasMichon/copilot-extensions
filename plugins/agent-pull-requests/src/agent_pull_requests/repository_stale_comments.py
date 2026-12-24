@@ -439,10 +439,6 @@ class ForgeCommentClient:
         remaining_budget: Callable[[], float] | None = None,
     ) -> dict[str, Any]:
         """Post one PR conversation comment and verify readback contains the canonical marker."""
-        if identity.provider == "azure-devops":
-            from .protocol_base import enforce_ado_mutation_allowed
-
-            enforce_ado_mutation_allowed("stale_reminder_comment")
         budget = remaining_budget() if remaining_budget is not None else None
         token = self._token(timeout=budget)
         api_base = resolve_api_base(identity)
@@ -712,24 +708,7 @@ class StaleReminderRunner:
                 next_retry_after: int | None = retry_after if in_backoff else None
 
                 if target_cfg.comments.enabled and comment_status not in ("posted", "already_present"):
-                    from .protocol_base import SHADOW_ONLY_ERROR_CODE, is_shadow_only_enabled
-
-                    if (
-                        identity.provider == "azure-devops"
-                        and not target_cfg.comments.dry_run
-                        and is_shadow_only_enabled()
-                    ):
-                        comment_status = "disabled"
-                        comment_error = (
-                            f"{SHADOW_ONLY_ERROR_CODE}: azure-devops stale_reminder_comment "
-                            "blocked in shadow_only mode"
-                        )
-                        next_retry_after = now + self._retry_backoff_seconds
-                        LOG.info(
-                            "stale-reminder ADO comment skipped in shadow_only mode for %s#%s (%s)",
-                            identity.repo, number, milestone,
-                        )
-                    elif in_backoff:
+                    if in_backoff:
                         # Honor comment backoff even when the durable event still needs emission.
                         comment_status = "failed"
                         comment_error = str(existing.get("comment_error") or "comment delivery in retry backoff")[:256]
