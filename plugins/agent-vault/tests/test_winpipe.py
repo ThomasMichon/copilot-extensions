@@ -12,6 +12,7 @@ import json
 import sys
 import threading
 import uuid
+from typing import Any
 
 import pytest
 
@@ -25,24 +26,30 @@ def _unique_pipe() -> str:
 class _PipeEcho:
     """Run a proactor-loop pipe server in a thread that echoes a canned reply."""
 
-    def __init__(self, pipe_path: str, response: dict):
+    def __init__(self, pipe_path: str, response: dict[str, Any]) -> None:
         self.pipe_path = pipe_path
         self.response = response
         self.loop: asyncio.AbstractEventLoop | None = None
+        self.servers: list[Any] = []
         self._ready = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
         if not self._ready.wait(5):
             raise RuntimeError("pipe server did not start")
 
-    def _run(self):
-        self.loop = asyncio.ProactorEventLoop()
-        asyncio.set_event_loop(self.loop)
-        self.loop.run_until_complete(self._start())
-        self.loop.run_forever()
+    def _run(self) -> None:
+        if sys.platform != "win32":
+            return
+        loop = asyncio.ProactorEventLoop()
+        self.loop = loop
+        asyncio.set_event_loop(loop)
+        loop.run_until_complete(self._start())
+        loop.run_forever()
 
-    async def _start(self):
-        async def handle(reader, writer):
+    async def _start(self) -> None:
+        async def handle(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+        ) -> None:
             try:
                 await reader.readline()
                 writer.write((json.dumps(self.response) + "\n").encode())
@@ -53,18 +60,19 @@ class _PipeEcho:
         self.servers = await winpipe.start_pipe_server(self.pipe_path, handle)
         self._ready.set()
 
-    def close(self):
-        if self.loop is not None:
-            def _shutdown():
-                for s in getattr(self, "servers", []):
+    def close(self) -> None:
+        loop = self.loop
+        if loop is not None:
+            def _shutdown() -> None:
+                for s in self.servers:
                     with contextlib.suppress(Exception):
                         s.close()
-                self.loop.stop()
+                loop.stop()
 
-            self.loop.call_soon_threadsafe(_shutdown)
+            loop.call_soon_threadsafe(_shutdown)
             self.thread.join(timeout=3)
             with contextlib.suppress(Exception):
-                self.loop.close()
+                loop.close()
 
 
 # ---------------------------------------------------------------------------
@@ -72,14 +80,14 @@ class _PipeEcho:
 # ---------------------------------------------------------------------------
 
 
-def test_pipe_send_none_off_windows(monkeypatch):
+def test_pipe_send_none_off_windows(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(winpipe, "IS_WINDOWS", False)
     assert winpipe.pipe_send(r"\\.\pipe\whatever", {"action": "ping"}) is None
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="off-Windows behavior")
-def test_start_pipe_server_raises_off_windows():
-    async def _call():
+def test_start_pipe_server_raises_off_windows() -> None:
+    async def _call() -> None:
         await winpipe.start_pipe_server(r"\\.\pipe\x", lambda r, w: None)
 
     with pytest.raises(RuntimeError):
@@ -92,7 +100,7 @@ def test_start_pipe_server_raises_off_windows():
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="named pipes are Windows-only")
-def test_pipe_round_trip():
+def test_pipe_round_trip() -> None:
     pipe = _unique_pipe()
     server = _PipeEcho(pipe, {"ok": True, "value": "pong"})
     try:
@@ -105,7 +113,7 @@ def test_pipe_round_trip():
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="named pipes are Windows-only")
-def test_pipe_round_trip_multiple_connections():
+def test_pipe_round_trip_multiple_connections() -> None:
     pipe = _unique_pipe()
     server = _PipeEcho(pipe, {"ok": True})
     try:
@@ -116,6 +124,72 @@ def test_pipe_round_trip_multiple_connections():
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="named pipes are Windows-only")
-def test_pipe_send_missing_pipe_returns_none():
+def test_pipe_send_missing_pipe_returns_none() -> None:
     # No server bound -> CreateFileW fails -> None (caller falls through).
     assert winpipe.pipe_send(_unique_pipe(), {"action": "ping"}, timeout=1.0) is None
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="named pipes are Windows-only")
+def test_pipe_send_times_out_when_connected_peer_stalls() -> None:
+    import time
+
+    pipe = _unique_pipe()
+    ready = threading.Event()
+    done_handler = threading.Event()
+    loop_holder: list[asyncio.AbstractEventLoop] = []
+    release_holder: list[asyncio.Event] = []
+    servers: list[Any] = []
+
+    def _run() -> None:
+        if sys.platform != "win32":
+            return
+        loop = asyncio.ProactorEventLoop()
+        loop_holder.append(loop)
+        asyncio.set_event_loop(loop)
+        release_evt = asyncio.Event()
+        release_holder.append(release_evt)
+
+        async def handle(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+        ) -> None:
+            try:
+                await reader.readline()
+                await release_evt.wait()
+            finally:
+                with contextlib.suppress(Exception):
+                    writer.close()
+                done_handler.set()
+
+        async def _start() -> None:
+            servers.extend(await winpipe.start_pipe_server(pipe, handle))
+            ready.set()
+
+        loop.run_until_complete(_start())
+        loop.run_forever()
+
+    thread = threading.Thread(target=_run, daemon=True)
+    thread.start()
+    assert ready.wait(5)
+    try:
+        t0 = time.monotonic()
+        resp = winpipe.pipe_send(pipe, {"action": "ping"}, timeout=0.25)
+        elapsed = time.monotonic() - t0
+        assert resp is None
+        assert winpipe.last_pipe_error() == "timeout"
+        assert elapsed < 2.0
+    finally:
+        if loop_holder and release_holder:
+            loop_holder[0].call_soon_threadsafe(release_holder[0].set)
+            done_handler.wait(timeout=2.0)
+
+            def _shutdown() -> None:
+                for s in servers:
+                    with contextlib.suppress(Exception):
+                        s.close()
+                loop_holder[0].stop()
+
+            loop_holder[0].call_soon_threadsafe(_shutdown)
+        thread.join(timeout=3)
+        if loop_holder:
+            with contextlib.suppress(Exception):
+                loop_holder[0].close()

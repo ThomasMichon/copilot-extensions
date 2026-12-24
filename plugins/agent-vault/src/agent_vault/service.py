@@ -655,7 +655,7 @@ class VaultService:
         if action == "token-cache":
             from .token_cache import handle_service_request
 
-            return handle_service_request(self._token_cache, request)
+            return handle_service_request(self._token_cache, request, transport=transport)
         client = request.get("_client", "")
         kpdb: Any = request.get("kpdb") or (self._default_kpdb if action == "ping" else resolve_kpdb(required=False))
         kpdb = canonical_kpdb(kpdb) if isinstance(kpdb, str) and kpdb else kpdb

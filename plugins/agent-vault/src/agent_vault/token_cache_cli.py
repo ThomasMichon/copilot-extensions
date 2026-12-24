@@ -36,7 +36,7 @@ def _is_retryable_service_unavailable(resp: dict[str, Any]) -> bool:
         return False
     err = str(resp.get("error") or "").strip().lower()
     return (
-        err == "service_transition"
+        err in {"service_transition", "token_cache_requires_owner_ipc"}
         or resp.get("accepting_work") is False
         or resp.get("retryable") is True
         or "unknown" in err
@@ -46,11 +46,14 @@ def _is_retryable_service_unavailable(resp: dict[str, Any]) -> bool:
 def _try_service(
     request: dict[str, Any], *, timeout: float = SERVICE_IPC_TIMEOUT_S,
 ) -> dict[str, Any] | None:
-    """Send a token-cache request to a running VaultService without forcing unlock/start."""
+    """Send a token-cache request to a running VaultService over local native owner IPC."""
     from . import cli
+    from .command_transport import CommandRoute
 
     try:
-        resp = cli.send_command(request, timeout=timeout)
+        resp = cli.send_command(
+            request, timeout=timeout, _route=CommandRoute(native_local_only=True),
+        )
     except Exception:
         return None
     if not isinstance(resp, dict):

@@ -49,6 +49,7 @@ DEFAULT_MAX_TTL_S = 900.0
 DEFAULT_EXPIRY_MARGIN_S = 300.0
 DEFAULT_MINT_TIMEOUT_S = 25.0
 SUPPORTED_MINT_PROVIDERS: frozenset[str] = frozenset({"az"})
+TOKEN_CACHE_ALLOWED_TRANSPORTS: frozenset[str] = frozenset({"unix", "pipe"})
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
@@ -503,7 +504,7 @@ class TokenCacheStore:
         return next_rev, persisted
 
     def _read_disk(
-        self, provider: str, resource: str, key: str, *, now: float, min_rev: int,
+        self, provider: str, resource: str, key: str, *, now: float, expected_rev: int,
     ) -> tuple[str, float, int] | None:
         path = self._entry_path(key)
         if _is_unsafe_path(path) or not path.is_file() or not _verify_posix_private(path):
@@ -519,7 +520,8 @@ class TokenCacheStore:
             return None
         raw_rev = data.get("rev", 0)
         entry_rev = raw_rev if type(raw_rev) is int and raw_rev >= 0 else 0
-        if entry_rev < min_rev:
+        # Require exact match with committed .rev so uncommitted ahead-of-rev files are rejected.
+        if entry_rev != expected_rev:
             return None
         token = data.get("access_token")
         valid_until = data.get("valid_until")
@@ -560,13 +562,13 @@ class TokenCacheStore:
                 if (
                     m_prov == prov
                     and m_res == res
-                    and m_rev >= rev_before
+                    and m_rev == rev_before
                     and _is_finite_number(m_valid)
                     and cur < m_valid
                 ):
                     return m_tok, m_valid, m_rev
                 self._mem.pop(key, None)
-        disk_entry = self._read_disk(prov, res, key, now=cur, min_rev=rev_before)
+        disk_entry = self._read_disk(prov, res, key, now=cur, expected_rev=rev_before)
         if disk_entry is not None:
             if self._current_rev(key) != rev_before:
                 return None
@@ -877,8 +879,19 @@ class TokenCacheStore:
             return response
 
 
-def handle_service_request(store: TokenCacheStore, request: dict[str, Any]) -> dict[str, Any]:
+def handle_service_request(
+    store: TokenCacheStore,
+    request: dict[str, Any],
+    *,
+    transport: str | None = None,
+) -> dict[str, Any]:
     """Handle one ``action == 'token-cache'`` IPC request inside ``VaultService``."""
+    if transport is not None and transport not in TOKEN_CACHE_ALLOWED_TRANSPORTS:
+        return {
+            "ok": False,
+            "error": "token_cache_requires_owner_ipc",
+            "retryable": True,
+        }
     op = str(request.get("op") or "get").strip().lower()
     try:
         provider = _normalize_identifier(

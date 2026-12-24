@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from agent_vault import cli, token_cache, token_cache_cli
+from agent_vault import cli, config, token_cache, token_cache_cli
 from agent_vault.token_cache import (
     DEFAULT_MAX_TTL_S,
     TOKEN_CACHE_DIR_ENV,
@@ -605,7 +605,7 @@ def test_service_transition_and_ipc_timeout_fall_back_to_disk(
     # 2) IPC TimeoutError falls back cleanly to seeded disk cache.
     seen_timeouts: list[float] = []
 
-    def timeout_ipc(_req: dict[str, Any], *, timeout: float = 0.0) -> dict[str, Any]:
+    def timeout_ipc(_req: dict[str, Any], *, timeout: float = 0.0, **_kw: Any) -> dict[str, Any]:
         seen_timeouts.append(timeout)
         raise TimeoutError("daemon IPC timed out")
 
@@ -644,7 +644,7 @@ def test_cold_mint_ipc_timeout_budget_and_default_timeouts(
 
     recorded: list[tuple[str, float]] = []
 
-    def fake_send(req: dict[str, Any], *, timeout: float = 0.0) -> dict[str, Any]:
+    def fake_send(req: dict[str, Any], *, timeout: float = 0.0, **_kw: Any) -> dict[str, Any]:
         op = str(req.get("op") or "")
         recorded.append((op, timeout))
         if op == "get":
@@ -779,4 +779,196 @@ def test_failed_publication_does_not_cache_in_resident_memory_or_bypass_invalida
     assert store_1.get("az", "res-az-io", az_dir=az_dir, now=now + 1.0) is None
     store_2.invalidate("az", "res-az-io", az_dir=az_dir)
     assert store_1.get("az", "res-az-io", az_dir=az_dir, now=now + 2.0) is None
+
+
+def test_token_cache_refused_over_loopback_tcp_and_cli_falls_back_to_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    home = tmp_path / "vault-home-tcp"
+    disk_dir = home / "token-cache"
+    monkeypatch.delenv(TOKEN_CACHE_DIR_ENV, raising=False)
+    monkeypatch.delenv(TOKEN_CACHE_DISABLE_ENV, raising=False)
+    monkeypatch.setattr(config, "home_dir", lambda: home)
+
+    store = TokenCacheStore(cache_dir=disk_dir)
+    now = time.time()
+    assert store.put("custom", "res-tcp", "secret-tok", now + 600.0, profile_fp="", now=now)
+
+    # Loopback TCP and unknown transports cannot read, write, or invalidate cached tokens.
+    for bad_transport in ("tcp", "unknown"):
+        for req in (
+            {"action": "token-cache", "op": "get", "provider": "custom", "resource": "res-tcp"},
+            {
+                "action": "token-cache",
+                "op": "put",
+                "provider": "custom",
+                "resource": "res-tcp",
+                "access_token": "attacker-tok",
+            },
+            {
+                "action": "token-cache",
+                "op": "invalidate",
+                "provider": "custom",
+                "resource": "res-tcp",
+            },
+        ):
+            resp = handle_service_request(store, req, transport=bad_transport)
+            assert resp["ok"] is False
+            assert resp["error"] == "token_cache_requires_owner_ipc"
+            assert resp["retryable"] is True
+
+    # Seeded token remains intact after refused TCP put/invalidate attempts.
+    hit_after = store.get("custom", "res-tcp", profile_fp="", now=now + 1.0)
+    assert hit_after is not None and hit_after[0] == "secret-tok"
+
+    # VaultService.handle_request passes transport through and refuses loopback TCP.
+    from agent_vault.service import VaultService
+
+    svc = VaultService()
+    svc._token_cache = store
+    svc_tcp = svc.handle_request(
+        {"action": "token-cache", "op": "get", "provider": "custom", "resource": "res-tcp"},
+        peer="127.0.0.1:54321",
+        transport="tcp",
+    )
+    assert svc_tcp["ok"] is False and svc_tcp["error"] == "token_cache_requires_owner_ipc"
+
+    # Owner-scoped transports (unix, pipe) are permitted.
+    for good_transport in ("unix", "pipe"):
+        ok_resp = handle_service_request(
+            store,
+            {"action": "token-cache", "op": "get", "provider": "custom", "resource": "res-tcp"},
+            transport=good_transport,
+        )
+        assert ok_resp["ok"] is True and ok_resp["access_token"] == "secret-tok"
+
+    # token_cache_cli falls back cleanly to protected disk cache on owner-IPC refusal.
+    monkeypatch.setattr(
+        cli,
+        "send_command",
+        lambda *_a, **_k: {
+            "ok": False, "error": "token_cache_requires_owner_ipc", "retryable": True,
+        },
+    )
+    cli_res = token_cache_cli.acquire_token("custom", "res-tcp")
+    assert cli_res["ok"] is True
+    assert cli_res["transport"] == "disk"
+    assert cli_res["access_token"] == "secret-tok"
+
+
+def test_disk_entry_ahead_of_committed_rev_is_rejected_and_not_cached_in_memory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache_dir = tmp_path / "ahead-rev"
+    monkeypatch.delenv(TOKEN_CACHE_DISABLE_ENV, raising=False)
+    now = 1_800_000_000.0
+
+    writer = TokenCacheStore(cache_dir=cache_dir)
+    assert writer.put("custom", "res-eq", "tok-rev1", now + 600.0, profile_fp="", now=now)
+    key = token_cache._cache_key("custom", "res-eq", "")
+    assert writer._read_disk_rev(key) == 1
+
+    # Simulate an uncommitted disk entry with rev = committed_rev + 1 (2 > 1).
+    uncommitted_payload = {
+        "version": 1,
+        "rev": 2,
+        "provider": "custom",
+        "resource": "res-eq",
+        "access_token": "tok-uncommitted-rev2",
+        "valid_until": now + 600.0,
+    }
+    blob = token_cache._encode_payload(uncommitted_payload)
+    assert token_cache._atomic_write_private(writer._entry_path(key), blob) is True
+    assert writer._read_disk_rev(key) == 1
+
+    reader = TokenCacheStore(cache_dir=cache_dir)
+    assert reader.get("custom", "res-eq", profile_fp="", now=now + 1.0) is None
+    assert key not in reader._mem
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows named-pipe I/O deadline test")
+def test_nonresponding_named_pipe_peer_times_out_and_falls_back_to_disk(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import contextlib
+    import uuid
+
+    from agent_vault import winpipe
+
+    home = tmp_path / "vault-home-pipe-hang"
+    disk_dir = home / "token-cache"
+    monkeypatch.delenv(TOKEN_CACHE_DIR_ENV, raising=False)
+    monkeypatch.delenv(TOKEN_CACHE_DISABLE_ENV, raising=False)
+    monkeypatch.setattr(config, "home_dir", lambda: home)
+
+    seeded = TokenCacheStore(cache_dir=disk_dir)
+    assert seeded.put("custom", "res-hang", "seeded-hang-tok", time.time() + 600.0, profile_fp="")
+
+    pipe_path = rf"\\.\pipe\agent-vault-hang-{uuid.uuid4().hex}"
+    ready = threading.Event()
+    done_handler = threading.Event()
+    loop_holder: list[asyncio.AbstractEventLoop] = []
+    release_evt_holder: list[asyncio.Event] = []
+    servers_holder: list[Any] = []
+
+    def run_hanging_pipe() -> None:
+        if sys.platform != "win32":
+            return
+        loop = asyncio.ProactorEventLoop()
+        loop_holder.append(loop)
+        asyncio.set_event_loop(loop)
+        release_evt = asyncio.Event()
+        release_evt_holder.append(release_evt)
+
+        async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+            try:
+                await reader.readline()
+                # Connected peer intentionally stalls without sending a response.
+                await release_evt.wait()
+            finally:
+                with contextlib.suppress(Exception):
+                    writer.close()
+                done_handler.set()
+
+        async def start() -> None:
+            servers_holder.extend(await winpipe.start_pipe_server(pipe_path, handle))
+            ready.set()
+
+        loop.run_until_complete(start())
+        loop.run_forever()
+
+    srv_thread = threading.Thread(target=run_hanging_pipe, daemon=True)
+    srv_thread.start()
+    assert ready.wait(timeout=5.0)
+    try:
+        monkeypatch.setattr(
+            cli,
+            "send_command",
+            lambda req, timeout=5.0, **_kw: winpipe.pipe_send(pipe_path, req, timeout=timeout),
+        )
+        t0 = time.monotonic()
+        res = token_cache_cli.acquire_token("custom", "res-hang", ipc_timeout=0.3)
+        elapsed = time.monotonic() - t0
+        assert res["ok"] is True
+        assert res["transport"] == "disk"
+        assert res["access_token"] == "seeded-hang-tok"
+        assert winpipe.last_pipe_error() == "timeout"
+        assert elapsed < 2.5
+    finally:
+        if loop_holder and release_evt_holder:
+            loop_holder[0].call_soon_threadsafe(release_evt_holder[0].set)
+            done_handler.wait(timeout=2.0)
+
+            def _stop() -> None:
+                for srv in servers_holder:
+                    with contextlib.suppress(Exception):
+                        srv.close()
+                loop_holder[0].stop()
+
+            loop_holder[0].call_soon_threadsafe(_stop)
+        srv_thread.join(timeout=3.0)
+        if loop_holder:
+            with contextlib.suppress(Exception):
+                loop_holder[0].close()
 
