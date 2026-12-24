@@ -887,7 +887,7 @@ bash "$_probe" "$_snapshot" "$_name" "$_root" || exit $?
 _resolve_python normal
 [ -n "$_python" ] && exec "$_python" -m agent_codespaces "$@"
 # --- not provisioned: self-install on first use --------------------------
-mkdir -p "$_root"
+mkdir -m 700 -p -- "$_root" || exit 1
 _status="$_root/.provision-status"
 # Announce -- human line (stderr) + machine-readable signal. NEVER silent: a
 # caller seeing ::agent-provisioning:: should extend its timeout, not kill us.

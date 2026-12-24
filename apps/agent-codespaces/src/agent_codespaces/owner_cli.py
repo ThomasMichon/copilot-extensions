@@ -116,9 +116,12 @@ def _attach_owner_log() -> str | None:
 
 
 def cmd_source_setup(_args: argparse.Namespace) -> int:
-    """Publish the plain application provider without starting its backend."""
+    """Qualify incoming state before publishing the plain application provider."""
     from .application_provider import register_installed_application
+    from .config import _runtime_dir
+    from .owner_identity import qualify_install_runtime
 
+    qualify_install_runtime(_runtime_dir())
     register_installed_application()
     return 0
 

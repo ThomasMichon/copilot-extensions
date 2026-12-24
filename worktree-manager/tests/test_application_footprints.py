@@ -378,6 +378,34 @@ def test_real_setup_stages_entire_closure_before_dependency_ordered_activation(
     assert not (planned[0].root / "state").exists()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits")
+def test_new_application_root_is_private_at_stage_and_activation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR",
+                 "TMPDIR", "TEMP", "TMP"):
+        monkeypatch.setenv(name, str(tmp_path))
+    source = application_set(tmp_path, [("agent-codespaces", "1.0", [])])
+    applications = footprints.plan(source, tmp_path / "installed")
+    prepared = footprints._preflight(applications)
+    installer, _shell = prepared
+    observed: list[tuple[bool, int]] = []
+
+    def setup(command: list[str], **options: object) -> subprocess.CompletedProcess[str]:
+        root = options["runtime_root"]
+        assert isinstance(root, Path)
+        observed.append(("--stage" in command, stat.S_IMODE(root.stat().st_mode)))
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(installer.engine, "run_owned", setup)
+    before = os.umask(0o002)
+    try:
+        footprints.install(applications, stage=False, deadline=time.monotonic() + 30, prepared=prepared)
+    finally:
+        os.umask(before)
+    assert observed == [(True, 0o700), (False, 0o700)]
+
+
 def test_stage_failure_never_activates_any_application(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
