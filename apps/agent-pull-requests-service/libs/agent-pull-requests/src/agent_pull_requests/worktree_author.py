@@ -569,6 +569,20 @@ def run_worktree_simple(
         )
         argv = _build_simple_argv(cmd, args, prefix, run_kwargs)
         proc = run_command(argv, timeout=120.0, **run_kwargs)
+        if (
+            cmd == "review"
+            and proc.returncode != 0
+            and str(getattr(args, "expected_head", "") or "").strip()
+        ):
+            combined = f"{proc.stderr}\n{proc.stdout}".lower()
+            if "--expected-head" in combined and any(
+                tok in combined for tok in ("unrecognized", "unknown", "no such option")
+            ):
+                raise ValueError(
+                    "selected agent-worktrees runtime does not support 'pr-review --expected-head'; "
+                    "update agent-worktrees (or use explicit --repo/--number/--expected-head/--operation-id "
+                    "native review) — refusing to drop the expected-head guard"
+                )
         return _forward_completed(proc)
     except OwnedCleanupError:
         raise
@@ -662,6 +676,9 @@ def _build_simple_argv(
                 "--event APPROVE|REQUEST_CHANGES|COMMENT"
             )
         argv = [*prefix, "pr-review", event_flag]
+        expected_head = str(getattr(args, "expected_head", "") or "").strip()
+        if expected_head:
+            argv.extend(["--expected-head", expected_head])
         raw_body = _read_text_arg(args, required=False)
         if raw_body:
             allow = bool(getattr(args, "allow_mentions", False))

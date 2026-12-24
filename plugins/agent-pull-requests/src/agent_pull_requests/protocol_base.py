@@ -113,8 +113,6 @@ def normalize_review_event(event: str) -> str:
     return normalized
 
 
-SHADOW_ONLY_ENV = "AGENT_PULL_REQUESTS_SHADOW_ONLY"
-SHADOW_ONLY_ERROR_CODE = "shadow_only_mutation_blocked"
 ADO_NATIVE_VOTE_CODES: frozenset[int] = frozenset({-10, -5, 0, 5, 10})
 ADO_VERDICT_VOTE_CODES: dict[str, int] = {
     "APPROVED": 10,
@@ -130,50 +128,6 @@ ADO_VERDICT_VOTE_CODES: dict[str, int] = {
     "REJECTED": -10,
     "REJECT": -10,
 }
-
-
-class ShadowOnlyMutationBlockedError(ProtocolError):
-    """Fail-closed refusal raised before any auth or HTTP call in shadow_only mode."""
-
-    def __init__(
-        self,
-        action: str,
-        *,
-        provider: str = "azure-devops",
-        vote: int | None = None,
-    ) -> None:
-        self.code = SHADOW_ONLY_ERROR_CODE
-        self.action = action
-        self.provider = provider
-        self.vote = vote
-        detail = f" (vote={vote})" if vote is not None else ""
-        super().__init__(
-            f"{SHADOW_ONLY_ERROR_CODE}: {provider} {action}{detail} blocked in shadow_only mode",
-            transient=False,
-        )
-
-
-def is_shadow_only_enabled(*, shadow_only: bool = False) -> bool:
-    """Return True when shadow_only is explicitly enabled or set via environment."""
-    if type(shadow_only) is not bool:
-        raise ValueError("shadow_only must be a boolean")
-    if shadow_only:
-        return True
-    raw = os.environ.get(SHADOW_ONLY_ENV, "").strip().lower()
-    if not raw or raw in {"0", "false", "no", "off"}:
-        return False
-    return True
-
-
-def enforce_ado_mutation_allowed(
-    action: str,
-    *,
-    shadow_only: bool = False,
-    vote: int | None = None,
-) -> None:
-    """Refuse outbound ADO mutations before any credential lookup or provider IO."""
-    if is_shadow_only_enabled(shadow_only=shadow_only):
-        raise ShadowOnlyMutationBlockedError(action, provider="azure-devops", vote=vote)
 
 
 def bearer_auth_header(token: str) -> str:
@@ -929,18 +883,13 @@ __all__ = [
     "PRProtocolDriver",
     "ProtocolError",
     "ResolvedToken",
-    "SHADOW_ONLY_ENV",
-    "SHADOW_ONLY_ERROR_CODE",
-    "ShadowOnlyMutationBlockedError",
     "basic_pat_auth_header",
     "bearer_auth_header",
-    "enforce_ado_mutation_allowed",
     "ensure_wip_title",
     "gitea_token_auth_header",
     "github_hostname_from_api_base",
     "http_json_request",
     "http_request",
-    "is_shadow_only_enabled",
     "is_transient_status",
     "normalize_review_event",
     "reject_disallowed_mention",

@@ -52,10 +52,6 @@ def dispatch(
     try:
         from .pr_read_context import load_read_config, resolve_read_repo_config
         from .providers import account_token_for_slug, get_provider
-        from .providers.azure_owned_review import (
-            ShadowOnlyMutationBlockedError,
-            enforce_ado_mutation_allowed,
-        )
         from .providers.azure_remediation import Remediator
 
         config = load_read_config(Path(args.config) if args.config else None)
@@ -65,7 +61,6 @@ def dispatch(
         binding = resolution.repo_config.pr
         if binding.provider != "azure-devops":
             raise RemediationError("Bounded remediation is unsupported for this provider")
-        enforce_ado_mutation_allowed(f"pr_watch_{verb}")
         provider = get_provider(binding.provider)
         token = account_token_for_slug(args.repo, binding)
         operation = (remediator_factory or Remediator)(
@@ -81,10 +76,10 @@ def dispatch(
                                      idempotency_key=args.idempotency_key, status=args.status)
         print(json.dumps(result))
         return 0 if result["state"] == "verified" else 1
-    except (RemediationError, ProviderError, ShadowOnlyMutationBlockedError, ValueError, OSError) as exc:
+    except (RemediationError, ProviderError, ValueError, OSError) as exc:
         message = (
             str(exc)
-            if isinstance(exc, (ValueError, ProviderError, ShadowOnlyMutationBlockedError))
+            if isinstance(exc, (ValueError, ProviderError))
             else "Local remediation state/input is unavailable"
         )
         if args.json:

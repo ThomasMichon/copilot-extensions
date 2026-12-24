@@ -8,19 +8,14 @@ from dataclasses import dataclass, field
 import hashlib
 import json
 import math
-import os
 import re
 from collections.abc import Callable, Iterator
 from typing import Any
 from urllib.parse import quote, urlencode
 
 from .azure_observation_reads import AdoReader, MAX_RESPONSE_BYTES
-from .base import ProviderError
 
 Document = dict[str, Any]
-
-SHADOW_ONLY_ENV = "AGENT_PULL_REQUESTS_SHADOW_ONLY"
-SHADOW_ONLY_ERROR_CODE = "shadow_only_mutation_blocked"
 
 ADO_VERDICT_VOTES: dict[str, int] = {
     "APPROVED": 10,
@@ -30,35 +25,6 @@ ADO_VERDICT_VOTES: dict[str, int] = {
     "CHANGES_REQUESTED": -10,
     "REJECTED": -10,
 }
-
-
-class ShadowOnlyMutationBlockedError(ProviderError):
-    """Fail-closed permanent refusal when shadow_only blocks an outbound ADO mutation."""
-
-    def __init__(self, action: str, *, vote: int | None = None) -> None:
-        self.code = SHADOW_ONLY_ERROR_CODE
-        self.action = action
-        self.provider = "azure-devops"
-        self.vote = vote
-        detail = f" (vote={vote})" if vote is not None else ""
-        super().__init__(
-            f"{SHADOW_ONLY_ERROR_CODE}: azure-devops {action}{detail} blocked in shadow_only mode",
-            transient=False,
-        )
-
-
-def is_shadow_only_enabled() -> bool:
-    """Return True when AGENT_PULL_REQUESTS_SHADOW_ONLY enables fail-closed write fencing."""
-    raw = os.environ.get(SHADOW_ONLY_ENV, "").strip().lower()
-    if not raw or raw in {"0", "false", "no", "off"}:
-        return False
-    return True
-
-
-def enforce_ado_mutation_allowed(action: str, *, vote: int | None = None) -> None:
-    """Block outbound ADO mutations before any credential lookup or HTTP call."""
-    if is_shadow_only_enabled():
-        raise ShadowOnlyMutationBlockedError(action, vote=vote)
 
 
 class ReviewContextUnavailable(RuntimeError):
@@ -153,8 +119,6 @@ class AdoReviewContext:
     def call(
         self, method: str, url: str, body: Document | None, *, query: Document | None = None,
     ) -> NativeReviewResponse:
-        if method.upper() != "GET":
-            enforce_ado_mutation_allowed(f"http_{method.lower()}")
         self.check()
         if self.remaining is None:
             raise ReviewContextUnavailable("write context lacks a finite operation budget")
@@ -278,8 +242,6 @@ class AdoReviewContext:
 
     def perform(self, operation: Document, action: Document) -> NativeActionOutcome:
         kind = action["kind"]
-        vote_code = ADO_VERDICT_VOTES.get(action.get("verdict", "")) if kind == "verdict" else None
-        enforce_ado_mutation_allowed(kind, vote=vote_code)
         base = self.reader.base
         if kind == "comment":
             body = {

@@ -206,6 +206,7 @@ def add_parsers(sub: Any) -> None:
         help="Leave a non-blocking review comment with no verdict",
     )
     p.add_argument("--body", default="", help="Review summary text")
+    p.add_argument("--expected-head", default="", help="Require the live PR head SHA to match before voting")
     p.add_argument("--json", action="store_true", help="JSON output mode")
     p.add_argument("--config", default=None)
 
@@ -714,12 +715,12 @@ def cmd_pr_complete(args: argparse.Namespace) -> int:
         output._json_output(result)
         return 0 if result.get("success") else 1
     if result.get("success"):
-        output.ok(result.get("message", f"pr-complete: {result.get('action')}"))
+        output.ok(str(result.get("message", f"pr-complete: {result.get('action')}")))
     else:
-        output.err(result.get("error", "pr-complete failed."))
+        output.err(str(result.get("error", "pr-complete failed.")))
     if result.get("backup_ref"):
         print(
-            f"  revisit the pre-complete state with: git switch --detach {shlex.quote(result['backup_ref'])}"
+            f"  revisit the pre-complete state with: git switch --detach {shlex.quote(str(result['backup_ref']))}"
         )
     return 0 if result.get("success") else 1
 
@@ -812,7 +813,11 @@ def cmd_pr_review(args: argparse.Namespace, *, publication: Publication | None =
     worktree_id = worktree_identity._resolve_worktree_id(worktree_id)
 
     result = pr_reviewer_ops.pr_review(
-        worktree_id, event=args.event, body=getattr(args, "body", ""), config=config
+        worktree_id,
+        event=args.event,
+        body=getattr(args, "body", ""),
+        config=config,
+        expected_head=getattr(args, "expected_head", ""),
     )
     if use_json:
         output._json_output(result)

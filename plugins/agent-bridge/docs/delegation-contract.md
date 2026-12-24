@@ -333,6 +333,15 @@ no resume, replacement or turn is attempted. An already-retained exact receipt
 can still be read while stopped. Omission preserves strict-resume behavior and
 the original fact shape, so existing calls and receipts are unchanged.
 
+For Windows elevated sessions relayed through the elevated sub-daemon, the
+primary Bridge holds the sub-daemon's shorter relay ID in `acp_session_id`
+rather than the inner Copilot native UUID. Passing that inner UUID to
+`--expected-native-session-id` continues to refuse fail-closed with
+`expected_native_mismatch` (exit 69, `retryable: false`). See
+[elevated Windows sessions after resume](session-stop-and-resume.md#elevated-windows-sessions-after-resume)
+for the supported keyed follow-up (`--project <repo> send <bridge-id> --key <key>`)
+and recovery without dropping `--key` or changing conversations.
+
 #### Read-only ordinary-send receipt observation
 
 The optional `native_send_receipt` capability (version 1, HTTP baseline 51)
