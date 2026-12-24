@@ -1,4 +1,4 @@
-"""Passive POSIX inventory retains its original group after the root exits."""
+"""Passive inventory retains native descendant custody after the root exits."""
 
 from __future__ import annotations
 
@@ -14,8 +14,9 @@ import sys
 import threading
 import time
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
+from agent_procutil._interpreter import physical_executable
 from agent_procutil.owned_process import OwnedCleanupError
 import pytest
 
@@ -106,6 +107,23 @@ async def test_posix_cancellation_joins_the_owner_and_preserves_unconfirmed_clea
 
 @contextmanager
 def pinned_exit(pid: int) -> Iterator[Callable[[], bool]]:
+    if sys.platform == "win32":
+        import _winapi
+
+        win = cast(Any, _winapi)
+        handle = win.OpenProcess(win.SYNCHRONIZE, False, pid)
+        try:
+            def observed_windows() -> bool:
+                state = win.WaitForSingleObject(handle, 0)
+                assert state in (win.WAIT_OBJECT_0, win.WAIT_TIMEOUT)
+                return bool(state == win.WAIT_OBJECT_0)
+
+            assert not observed_windows()
+            yield observed_windows
+        finally:
+            win.CloseHandle(handle)
+        return
+
     native: Any = select
     if sys.platform == "darwin":
         with native.kqueue() as queue:
@@ -137,7 +155,7 @@ def pinned_exit(pid: int) -> Iterator[Callable[[], bool]]:
             os.close(descriptor)
 
 
-@pytest.mark.skipif(sys.platform not in {"linux", "darwin"}, reason="requires native POSIX group custody")
+@pytest.mark.skipif(sys.platform not in {"win32", "linux", "darwin"}, reason="requires native Job or group custody")
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancelled", [False, True])
 @pytest.mark.parametrize("cycle", [0, 1])
@@ -154,15 +172,19 @@ async def test_exited_parent_does_not_release_pipe_holding_descendant(
     root = (
         "import json,os,pathlib,subprocess,sys,time;"
         f"child=subprocess.Popen([sys.executable,'-I','-c',{child!r}],"
+        "stdout=sys.stdout,stderr=sys.stderr,"
         "creationflags=(0x08000000 if sys.platform=='win32' else 0));"
-        f"pathlib.Path({str(marker)!r}).write_text(json.dumps({{'root':os.getpid(),'child':child.pid}}));"
+        f"marker=pathlib.Path({str(marker)!r}); pending=marker.with_suffix('.pending');"
+        "pending.write_text(json.dumps({'root':os.getpid(),'child':child.pid}));pending.replace(marker);"
         f"release=pathlib.Path({str(root_release)!r})\n"
         "while not release.exists(): time.sleep(.01)\n"
         "os._exit(0)\n"
     )
+    interpreter = physical_executable(sys.executable)
+    assert interpreter is not None
     monkeypatch.setattr(
         session_lifecycle_cli, "_agent_worktrees_launch_prefix",
-        lambda **kwargs: [sys.executable, "-I", "-c", root],
+        lambda **kwargs: [interpreter, "-I", "-c", root],
     )
     task = asyncio.create_task(worktree_inventory.read("source", ["list", "--json"], timeout=3))
     try:
@@ -178,12 +200,18 @@ async def test_exited_parent_does_not_release_pipe_holding_descendant(
                 assert time.monotonic() < deadline
                 await asyncio.sleep(.01)
             assert not child_exited()
+            assert not task.done(), "root exit released the inventory read while its pipes remained open"
             if cancelled:
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await task
             else:
                 assert await task == (None, "worktree_owner_timeout")
+            if sys.platform == "win32":
+                # Job close requests termination, but does not attest native exit.
+                deadline = time.monotonic() + 5
+                while not child_exited() and time.monotonic() < deadline:
+                    await asyncio.sleep(.01)
             assert child_exited(), "the original pipe-holding descendant survived cleanup"
     finally:
         root_release.touch()
