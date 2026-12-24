@@ -310,8 +310,12 @@ def snapshot_prior_state(record: Any, anchor: Path, branch: str, config: Any) ->
         elif checkout is not None and checkout.is_dir():
             local_ref = f"refs/heads/{default_branch}"
             if hydration._git(anchor, "rev-parse", "--verify", "--quiet", local_ref, check=False).returncode == 0:
+                def _local_git(*args: str, timeout_cap: float | None = None) -> Any:
+                    limit = min(60.0, float(timeout_cap)) if timeout_cap is not None else 60.0
+                    return hydration._git(checkout, *args, check=False, timeout=limit)
+
                 raw_info = git_ops._classify_branch(
-                    lambda *args, **_kw: hydration._git(checkout, *args, check=False),
+                    _local_git,
                     checkout, branch, local_ref, 0,
                     {
                         "current_branch": branch, "branch_drift": False,

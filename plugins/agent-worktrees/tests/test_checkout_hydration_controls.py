@@ -493,3 +493,80 @@ def test_resident_current_row_projection_round_trips_held_and_dehydrated_rows(
         )["worktrees"] == [dehydrated_row]
     finally:
         store.close()
+
+
+def test_unsupported_hydration_dry_run_combinations_are_refused(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(cfg, "load_config", lambda *_a, **_k: env.config)
+    controls.set_policy_mode(auto.MODE_AUTOMATIC, env.config)
+    record = tracking.load_record(env.ledger)
+    assert auto.note_exit(record, env.config) is True
+
+    parser = argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command")
+    hydration_cli.add_parsers(sub)
+
+    assert hydration_cli.cmd_hydration(
+        parser.parse_args(["hydration", "--run-pending", "--dry-run", "--json"])
+    ) == 1
+    assert json.loads(capsys.readouterr().out)["code"] == "usage"
+    assert env.checkout.exists()
+
+    # Create a dehydrated entry and remove the tracking record so --recover --apply would write it.
+    hydration.dehydrate(WT_ID, env.config)
+    env.ledger.unlink()
+    assert hydration_cli.cmd_hydration(
+        parser.parse_args(["hydration", "--recover", "--apply", "--dry-run", "--json"])
+    ) == 1
+    assert json.loads(capsys.readouterr().out)["code"] == "usage"
+    assert not env.ledger.exists()
+
+
+def test_switching_to_manual_blocks_waiting_automatic_candidate_inside_removal_guard(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    controls.set_policy_mode(auto.MODE_AUTOMATIC, env.config)
+    record = tracking.load_record(env.ledger)
+    assert auto.note_exit(record, env.config) is True
+    real_dehydrate = hydration.dehydrate
+
+    def _switch_before_lock(worktree_id: str, config: object, **kwargs: object) -> dict[str, object]:
+        # Simulate the operator flipping mode to manual after _process_candidate read automatic.
+        controls.set_policy_mode(auto.MODE_MANUAL, env.config)
+        return real_dehydrate(worktree_id, config, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(hydration, "dehydrate", _switch_before_lock)
+    result = auto.run_pending(env.config)
+    assert result["candidates"] == [{"worktree_id": WT_ID, "outcome": "dropped", "reason": "policy-manual"}]
+    assert env.checkout.exists() and not env.entry.exists()
+
+
+def test_snapshot_prior_state_honors_cherry_timeout_cap(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from typing import Any
+
+    from agent_worktrees import git_ops
+
+    seen_timeouts: list[tuple[tuple[str, ...], float]] = []
+    real_git: Any = git_ops.git
+
+    def _recording_git(*args: str, **kwargs: Any) -> Any:
+        if "cherry" in args:
+            seen_timeouts.append((args, float(kwargs.get("timeout", 0))))
+        return real_git(*args, **kwargs)
+
+    monkeypatch.setattr(git_ops, "_CHERRY_MAX_BEHIND", 0)
+    monkeypatch.setattr(git_ops, "_FAR_BEHIND_CHERRY_TIMEOUT", 1.5)
+    monkeypatch.setattr(git_ops, "git", _recording_git)
+    # Add a commit on main so behind == 1 > _CHERRY_MAX_BEHIND (0).
+    (env.anchor / "main_advance.txt").write_text("ahead on main\n", encoding="utf-8")
+    _git(env.anchor, "add", ".")
+    _git(env.anchor, "commit", "-q", "-m", "advance main")
+
+    record = tracking.load_record(env.ledger)
+    prior = controls.snapshot_prior_state(record, env.anchor, env.branch, env.config)
+    assert prior["git_state"] == "wip"
+    assert len(seen_timeouts) == 1
+    assert seen_timeouts[0][1] == 1.5

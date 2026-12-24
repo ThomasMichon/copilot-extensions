@@ -79,12 +79,12 @@ def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
+def _git(cwd: Path, *args: str, check: bool = True, timeout: float = 60) -> subprocess.CompletedProcess[str]:
     from . import git_longpaths, git_ops
 
     return git_ops.git(
         "--no-optional-locks", "-c", "core.fsmonitor=false", *git_longpaths.invocation_args(), *args,
-        cwd=cwd, check=check, timeout=60, kill_tree=True, isolated_repository=True,
+        cwd=cwd, check=check, timeout=timeout, kill_tree=True, isolated_repository=True,
     )
 
 

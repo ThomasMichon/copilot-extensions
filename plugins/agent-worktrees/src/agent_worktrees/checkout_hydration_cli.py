@@ -112,6 +112,12 @@ def cmd_hydration(args: argparse.Namespace) -> int:
             if not args.worktree_id:
                 raise hydration.HydrationRefused("invalid-id", "rehydrate requires an exact worktree ID")
             result = hydration.rehydrate(args.worktree_id, config)
+        elif getattr(args, "dry_run", False) and not (
+            getattr(args, "hold", None) or getattr(args, "clear_hold", None) or getattr(args, "set_mode", None)
+        ):
+            raise hydration.HydrationRefused(
+                "usage", "--dry-run is supported only with --hold, --clear-hold or --set-mode",
+            )
         elif args.reconcile:
             result = hydration.reconcile(args.reconcile, config)
         elif args.recover:
