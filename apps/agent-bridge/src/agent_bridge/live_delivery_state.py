@@ -119,9 +119,9 @@ class LiveDeliveryState:
             return observed
         return None
 
-    async def observe_native_processes(
+    async def observe_native_process_map(
         self, rows: list[dict[str, Any]], host: str | None,
-    ) -> set[str]:
+    ) -> dict[str, NativeProcess]:
         now = time.monotonic()
         candidates = [
             (row["session_id"], observed)
@@ -133,11 +133,11 @@ class LiveDeliveryState:
             and now - observed.observed_at <= OBSERVATION_TTL
         ]
         if not candidates:
-            return set()
+            return {}
 
-        def verify() -> set[str]:
+        def verify() -> dict[str, NativeProcess]:
             checked: dict[tuple[int, float], NativeProcess | None] = {}
-            verified: set[str] = set()
+            verified: dict[str, NativeProcess] = {}
             deadline = time.monotonic() + _INVENTORY_PROBE_BUDGET
             for sid, observed in candidates:
                 key = observed.value.pid, observed.value.process_started_at
@@ -145,19 +145,27 @@ class LiveDeliveryState:
                     if time.monotonic() >= deadline:
                         continue
                     checked[key] = local_copilot_process(*key)
-                if checked[key] == observed.native_process:
-                    verified.add(sid)
+                if checked[key] == observed.native_process and observed.native_process is not None:
+                    verified[sid] = observed.native_process
             return verified
 
         verified = await asyncio.to_thread(verify)
         now = time.monotonic()
         return {
-            sid for sid, observed in candidates if sid in verified
+            sid: observed.native_process
+            for sid, observed in candidates
+            if sid in verified
+            and observed.native_process is not None
             and now - observed.observed_at <= OBSERVATION_TTL
             and (current := self._matching_observation(
                 sid, observed.value.pid, observed.value.process_started_at,
             )) is not None and current.native_process == observed.native_process
         }
+
+    async def observe_native_processes(
+        self, rows: list[dict[str, Any]], host: str | None,
+    ) -> set[str]:
+        return set((await self.observe_native_process_map(rows, host)).keys())
 
     def inspect(self, row: dict[str, Any] | None) -> dict[str, Any]:
         unknown = {"availability": "unavailable", "state": "unknown", "reasons": []}

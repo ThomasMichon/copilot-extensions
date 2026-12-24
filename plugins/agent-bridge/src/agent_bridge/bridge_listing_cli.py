@@ -71,9 +71,12 @@ def command(args: argparse.Namespace) -> None:
             disposition.get("activity") or disposition.get("summary") or row.get("title") or ""
         )
         project = f" project={row.get('project') or 'unknown'}" if cross_project else ""
+        hosting = row.get("hosting", "unknown")
+        if hosting_reason := row.get("hosting_reason"):
+            hosting = f"{hosting}({hosting_reason})"
         print(
             f"{handle}/{row['handle']} [{row['status']}] "
-            f"{row.get('hosting', 'unknown')}/{row.get('transport', 'unknown')} "
+            f"{hosting}/{row.get('transport', 'unknown')} "
             f"control={row['control']}{project}"
             f"{' archived' if row.get('archived') else ''} {activity}".rstrip()
         )
@@ -125,7 +128,7 @@ def show(args: argparse.Namespace) -> None:
     route = row.get("route") or {}
     host = route.get("host") or row.get("machine") or "unknown-host"
     print(f"{host}/{row['handle']} [{row['status']}] control={row['control']}")
-    for key in ("session_id", "hosting", "transport", "directory", "title"):
+    for key in ("session_id", "hosting", "hosting_reason", "transport", "directory", "title"):
         if row.get(key) is not None:
             print(f"  {key}: {row[key]}")
     if not result["complete"]:

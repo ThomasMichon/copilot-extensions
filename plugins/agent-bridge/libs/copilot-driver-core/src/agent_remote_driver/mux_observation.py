@@ -70,13 +70,24 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
+class _ConnectUnavailable(OSError):
+    """Loopback TCP connect to a rendezvous port was refused or never accepted."""
+
+
 def _exchange(port: int, key: str, deadline: float) -> str:
     scheme = "AU" + "TH "
     output = bytearray()
     # Older providers accept only one command on each authenticated connection.
-    for query in _QUERIES:
+    for index, query in enumerate(_QUERIES):
         request = (scheme + key + "\n").encode("utf-8") + query
-        with socket.create_connection(("127.0.0.1", port), timeout=_remaining(deadline)) as stream:
+        connect_timeout = min(_remaining(deadline), 0.5) if index == 0 else _remaining(deadline)
+        try:
+            stream = socket.create_connection(("127.0.0.1", port), timeout=connect_timeout)
+        except (ConnectionRefusedError, TimeoutError) as exc:
+            if index == 0:
+                raise _ConnectUnavailable(str(exc)) from exc
+            raise
+        with stream:
             stream.settimeout(_remaining(deadline))
             stream.sendall(request)
             chunks = bytearray()
@@ -205,7 +216,19 @@ def observe_psmux(
             raise ValueError("Invalid native port")
         if not key or any(c in key for c in "\r\n\0"):
             raise ValueError("Invalid native authentication")
-        result = _parse(_exchange(int(port_text), key, deadline), session)
+        try:
+            result = _parse(_exchange(int(port_text), key, deadline), session)
+        except _ConnectUnavailable:
+            if expected_incarnation is not None:
+                return Observation("unknown", "native-query-unavailable")
+            inventory = (
+                _inventory() if _inventory is not None
+                else _settled_inventory(root, deadline)
+            )
+            return (
+                Observation("absent") if base not in inventory
+                else Observation("unknown", "native-query-unavailable")
+            )
         if _read(paths["port"]) != port_raw or _read(paths["key"]) != key_raw:
             return Observation("unknown", "changed-rendezvous")
         if expected_incarnation is not None and result.incarnation != expected_incarnation:
