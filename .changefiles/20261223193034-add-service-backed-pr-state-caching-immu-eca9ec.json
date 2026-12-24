@@ -1,9 +1,0 @@
-{
-  "comment": "Add service-backed PR state caching (immutable diff/file and mutable status/checks/threads) with incremental thread delta refresh and post-write invalidation",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

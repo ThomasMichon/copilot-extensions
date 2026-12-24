@@ -1,7 +1,0 @@
-{
-  "comment": "Diagnose failed unattended Windows Git authentication without prompting or exposing credentials, and use only a running Vault owner from a noninteractive Windows helper.",
-  "changes": [
-    {"plugin": "agent-worktrees", "type": "patch"},
-    {"plugin": "agent-vault", "type": "patch"}
-  ]
-}
