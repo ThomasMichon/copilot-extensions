@@ -57,6 +57,46 @@ def cutover_lock_wait_budget(
     return min(_MAX_CUTOVER_LOCK_WAIT_S, max(_DEFAULT_CUTOVER_LOCK_WAIT_S, health_timeout))
 
 
+def acquire_cutover_lock(
+    routing_dir: Path,
+    args: object,
+    *,
+    source_replacement: bool,
+    reconcile_existing: bool,
+    clock: Any,
+) -> Any | None:
+    """Acquire ``serve-start.lock`` within the caller's cutover wait budget."""
+    from .single_instance import SingleInstance, read_holder_pid
+
+    routing_lock_path = config.coordinator_start_lock_path(routing_dir)
+    routing_lock = SingleInstance(routing_lock_path)
+    acquired = routing_lock.acquire()
+    wait_budget = cutover_lock_wait_budget(
+        args, source_replacement=source_replacement, reconcile_existing=reconcile_existing,
+    )
+    if not acquired:
+        deadline = clock.monotonic() + wait_budget
+        while (remaining := deadline - clock.monotonic()) > 0:
+            clock.sleep(min(0.5, remaining))
+            acquired = routing_lock.acquire()
+            if acquired:
+                break
+    if not acquired:
+        holder_pid = read_holder_pid(routing_lock_path)
+        holder_note = f" (held by pid {holder_pid})" if holder_pid else ""
+        print(
+            "agent-dispatch: another process is concurrently starting or "
+            f"cutting over a coordinator on this host{holder_note}; refusing "
+            f"to race it for the active route after waiting {wait_budget:g}s for it to "
+            "finish. Retry once it finishes, or -- if that process is "
+            "genuinely wedged, not just slow -- terminate it externally "
+            "first.",
+            file=sys.stderr,
+        )
+        return None
+    return routing_lock
+
+
 def admit_cutover_route(
     root: Path, *, source_replacement: bool, reconcile_existing: bool, recover: bool,
 ) -> dict[str, Any] | None:

@@ -446,7 +446,7 @@ def _cmd_cutover(
     from zdd.cutover import CutoverOrchestrator
     from .action_controls import action_decision
     from .install_paths import INSTALL_DIR_ENV, install_dir
-    from .source_coordinator_options import admit_cutover_route, cutover_lock_wait_budget
+    from .source_coordinator_options import acquire_cutover_lock, admit_cutover_route
     from .windows_coordinator_owner import CoordinatorTokenContextError
     if source_replacement and reconcile_existing:
         raise ValueError("coordinator replacement modes cannot be combined")
@@ -673,33 +673,12 @@ def _cmd_cutover(
         except Exception:
             return False
 
-    from .single_instance import SingleInstance, read_holder_pid
-
-    routing_lock_path = _config.coordinator_start_lock_path(captured_routing_dir)
-    routing_lock = SingleInstance(routing_lock_path)
-    acquired = routing_lock.acquire()
-    wait_budget = cutover_lock_wait_budget(
-        args, source_replacement=source_replacement, reconcile_existing=reconcile_existing,
+    routing_lock = acquire_cutover_lock(
+        captured_routing_dir, args,
+        source_replacement=source_replacement, reconcile_existing=reconcile_existing,
+        clock=core_time,
     )
-    if not acquired:
-        deadline = core_time.monotonic() + wait_budget
-        while (remaining := deadline - core_time.monotonic()) > 0:
-            core_time.sleep(min(0.5, remaining))
-            acquired = routing_lock.acquire()
-            if acquired:
-                break
-    if not acquired:
-        holder_pid = read_holder_pid(routing_lock_path)
-        holder_note = f" (held by pid {holder_pid})" if holder_pid else ""
-        print(
-            "agent-dispatch: another process is concurrently starting or "
-            f"cutting over a coordinator on this host{holder_note}; refusing "
-            f"to race it for the active route after waiting {wait_budget:g}s for it to "
-            "finish. Retry once it finishes, or -- if that process is "
-            "genuinely wedged, not just slow -- terminate it externally "
-            "first.",
-            file=sys.stderr,
-        )
+    if routing_lock is None:
         return 2
     try:
         if not admitted():
