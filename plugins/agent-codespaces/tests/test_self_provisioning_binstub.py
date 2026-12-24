@@ -47,7 +47,7 @@ def test_binstub_resolves_marker_only_runtime_after_provision() -> None:
     assert "_marker_valid" not in stub
     assert "_version_key" not in stub
     assert stub.index('bash "$_probe"') < stub.index("_resolve_python normal")
-    assert stub.index('bash "$_probe"') < stub.index('mkdir -p "$_root"')
+    assert stub.index('bash "$_probe"') < stub.index('mkdir -m 700 -p -- "$_root"')
     assert 'installed-plugins/*/' not in stub
     assert 'exec "$_python" -m agent_codespaces "$@"' in stub
 

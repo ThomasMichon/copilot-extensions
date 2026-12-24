@@ -7,14 +7,17 @@ import json
 import logging
 import os
 from pathlib import Path
+import stat
 import tempfile
 from types import SimpleNamespace
 
 import pytest
 
 from agent_codespaces import __main__ as cli
+from agent_codespaces import config
 from agent_codespaces import connection_owner
 from agent_codespaces import owner_identity as identity
+from agent_codespaces import status
 from agent_codespaces.config import CodespacesConfig, ConnectionOwnerConfig
 from agent_procutil import _daemon_instance_store as store
 
@@ -25,6 +28,11 @@ FOREIGN = "daemon instance path has a foreign owner"
 def runtime_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     """Keep the barrier hermetic from the host's real owner runtime directory."""
     runtime = tmp_path / "runtime"
+    for name in ("HOME", "USERPROFILE", "AGENT_HOME", "XDG_CONFIG_HOME",
+                 "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "TMPDIR", "TEMP", "TMP"):
+        monkeypatch.setenv(name, str(tmp_path))
+    monkeypatch.setenv("AGENT_CODESPACES_HOME", str(runtime))
+    monkeypatch.setattr(config, "RUNTIME_DIR", runtime)
     monkeypatch.setattr(connection_owner, "RUNTIME_DIR", runtime)
     monkeypatch.setattr(identity, "_last_barrier", None)
     return runtime
@@ -60,6 +68,84 @@ def _readiness(capsys: pytest.CaptureFixture[str], code: int) -> dict[str, str]:
     assert cli._cmd_installer_readiness() == code
     result: dict[str, str] = json.loads(capsys.readouterr().out)
     return result
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits")
+@pytest.mark.parametrize("entry", ["runtime-write", "installer-setup"])
+def test_new_runtime_is_private_under_group_writable_umask(
+    monkeypatch: pytest.MonkeyPatch, runtime_dir: Path, entry: str,
+) -> None:
+    monkeypatch.setattr(
+        "agent_codespaces.application_provider.register_installed_application", lambda: None,
+    )
+    before = os.umask(0o002)
+    try:
+        if entry == "runtime-write":
+            config.ensure_runtime_dir()
+        else:
+            assert cli.main(["__source-setup"]) == 0
+    finally:
+        os.umask(before)
+    assert stat.S_IMODE(runtime_dir.stat().st_mode) == 0o700
+    assert identity.runtime_barrier_issue() is None
+
+
+def test_setup_preserves_admitted_runtime_and_its_evidence(
+    monkeypatch: pytest.MonkeyPatch, runtime_dir: Path,
+) -> None:
+    runtime_dir.mkdir()
+    if os.name == "posix":
+        runtime_dir.chmod(0o755)
+    identity._write_exclusions([identity.LegacyExclusion(999999, None)])
+    evidence = runtime_dir / "connection-owner.predecessors.json"
+    before = (runtime_dir.stat().st_mode, evidence.read_bytes(), evidence.stat().st_mtime_ns)
+    monkeypatch.setattr(
+        "agent_codespaces.application_provider.register_installed_application", lambda: None,
+    )
+
+    assert cli.main(["__source-setup"]) == 0
+    assert (runtime_dir.stat().st_mode, evidence.read_bytes(), evidence.stat().st_mtime_ns) == before
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits")
+def test_list_reports_unsafe_runtime_without_a_traceback(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], runtime_dir: Path,
+) -> None:
+    runtime_dir.mkdir()
+    runtime_dir.chmod(0o775)
+    monkeypatch.setattr(cli, "list_codespaces", lambda: [])
+    monkeypatch.setattr(status, "_LOCK_FILE", runtime_dir / "status.lock")
+    monkeypatch.setattr(status, "STATUS_FILE", runtime_dir / "status.json")
+
+    assert cli.main(["list"]) == 1
+    error = capsys.readouterr().err
+    assert str(runtime_dir) in error
+    assert "review previously writable state" in error
+    assert "Traceback" not in error
+    assert stat.S_IMODE(runtime_dir.stat().st_mode) == 0o775
+    assert not list(runtime_dir.iterdir())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory symlinks")
+@pytest.mark.parametrize("missing", [False, True])
+def test_setup_refuses_linked_runtime_or_parent(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    runtime_dir: Path, missing: bool,
+) -> None:
+    target = runtime_dir.with_name("target")
+    target.mkdir(mode=0o700)
+    runtime_dir.symlink_to(target, target_is_directory=True)
+    selected = runtime_dir / "missing" if missing else runtime_dir
+    monkeypatch.setenv("AGENT_CODESPACES_HOME", str(selected))
+    monkeypatch.setattr(
+        "agent_codespaces.application_provider.register_installed_application",
+        lambda: pytest.fail("refused setup must not register a provider"),
+    )
+
+    assert cli.main(["__source-setup"]) == 1
+    assert "redirected" in capsys.readouterr().err
+    assert runtime_dir.readlink() == target
+    assert not list(target.iterdir())
 
 
 def test_missing_runtime_dir_is_not_a_barrier_and_is_not_created(
