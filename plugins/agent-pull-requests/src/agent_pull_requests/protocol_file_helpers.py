@@ -365,7 +365,10 @@ def fetch_github_diff(
     pr_path = f"{repo_prefix}/pulls/{number}"
 
     def _pr_revisions() -> tuple[str, str]:
-        p_status, pr = driver._rest("GET", pr_path, config=config, token=tok)
+        try:
+            p_status, pr = driver._rest("GET", pr_path, config=config, token=tok)
+        except (ProtocolError, OSError):
+            return "", ""
         if p_status == 200 and isinstance(pr, dict):
             h = str((pr.get("head") or {}).get("sha") or "").strip()
             t = str((pr.get("base") or {}).get("sha") or "").strip()
@@ -383,12 +386,15 @@ def fetch_github_diff(
             f"{rest_base}{repo_prefix}/compare/"
             f"{quote(target_sha, safe='')}...{quote(head_sha, safe='')}"
         )
-        c_status, c_raw, c_headers = http_request(
-            "GET",
-            cmp_url,
-            headers=driver._headers(tok, accept="application/vnd.github.v3.diff"),
-            max_bytes=MAX_DIFF_BYTES,
-        )
+        try:
+            c_status, c_raw, c_headers = http_request(
+                "GET",
+                cmp_url,
+                headers=driver._headers(tok, accept="application/vnd.github.v3.diff"),
+                max_bytes=MAX_DIFF_BYTES,
+            )
+        except (ProtocolError, OSError):
+            c_status, c_raw, c_headers = 0, b"", {}
         c_ct = str(c_headers.get("content-type") or "").split(";", 1)[0].strip().lower()
         if c_status == 200 and c_ct != "application/json":
             diff_text = c_raw.decode("utf-8", errors="replace")
@@ -414,6 +420,8 @@ def fetch_github_diff(
             diff_text = raw.decode("utf-8", errors="replace")
             if head_sha:
                 head_after, target_after = _pr_revisions()
+                if not head_after:
+                    break
                 if (head_after, target_after) == (head_sha, target_sha):
                     pinned = True
                     break
@@ -573,7 +581,10 @@ def fetch_gitea_diff(
     diff_url = driver._api(config, f"{pr_path}.diff")
 
     def _pr_revisions() -> tuple[str, str, str]:
-        p_status, pr = driver._request("GET", pr_path, config=config, token=tok, retries=2)
+        try:
+            p_status, pr = driver._request("GET", pr_path, config=config, token=tok, retries=2)
+        except (ProtocolError, OSError):
+            return "", "", ""
         if p_status == 200 and isinstance(pr, dict):
             h = str((pr.get("head") or {}).get("sha") or "").strip()
             t = str((pr.get("base") or {}).get("sha") or "").strip()
@@ -602,6 +613,8 @@ def fetch_gitea_diff(
         diff_text = raw.decode("utf-8", errors="replace")
         if head_sha:
             h_after, mb_after, t_after = _pr_revisions()
+            if not h_after:
+                break
             if (h_after, mb_after, t_after) == (head_sha, merge_base_sha, target_sha):
                 pinned = True
                 break

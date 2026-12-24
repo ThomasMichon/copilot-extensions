@@ -34,6 +34,16 @@ from pathlib import Path
 from typing import Any
 
 from .dynamic_subscriptions import _normalize_api_base
+from .pr_state_cache_helpers import (
+    _close_scandir_holder,
+    _is_unsafe_path,
+    _lock_fd_nonblocking,
+    _subkey_digest,
+    _thread_lock_for,
+    _unlock_fd,
+    compute_threads_delta,
+    merge_threads_incremental,
+)
 from .watch_private import require_private, write_private
 from .watch_storage import StateCommitUncertain, state_dir
 
@@ -43,6 +53,7 @@ DEFAULT_MUTABLE_TTL_S = 30.0
 DEFAULT_IMMUTABLE_TTL_S = 86_400.0
 MAX_MEM_ENTRIES = 128
 PRUNE_EVERY_N_WRITES = 32
+PRUNE_INTERVAL_S = 60.0
 PRUNE_CANDIDATES_PER_PASS = 256
 PRUNE_RAW_SCAN_PER_PASS = 4096
 LOCK_ACQUIRE_TIMEOUT_S = 5.0
@@ -51,8 +62,6 @@ MUTABLE_FACETS: frozenset[str] = frozenset({"status", "checks", "threads"})
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _STORE_LOCK = threading.Lock()
 _STORES_BY_ROOT: dict[str, PRStateCache] = {}
-_KEY_LOCKS_MUTEX = threading.Lock()
-_KEY_LOCKS: dict[str, threading.Lock] = {}
 
 
 def is_pr_cache_disabled() -> bool:
@@ -99,42 +108,6 @@ class PRCacheKey:
         return hashlib.sha256(raw).hexdigest()[:24]
 
 
-def _subkey_digest(parts: tuple[str, ...]) -> str:
-    raw = json.dumps(list(parts), separators=(",", ":"), ensure_ascii=True).encode("utf-8")
-    return hashlib.sha256(raw).hexdigest()[:24]
-
-
-def _is_unsafe_path(path: Path) -> bool:
-    try:
-        if path.is_symlink():
-            return True
-        if path.parent.is_symlink():
-            return True
-    except OSError:
-        return True
-    return False
-
-
-def _normalize_anchor_pos(raw: Any) -> Any:
-    if isinstance(raw, dict):
-        return {
-            str(k): v
-            for k, v in sorted(raw.items())
-            if isinstance(v, (str, int, float, bool)) or v is None
-        }
-    if isinstance(raw, (str, int, float, bool)) or raw is None:
-        return raw
-    return str(raw)
-
-
-def _close_scandir_holder(holder: list[Any]) -> None:
-    it = holder[0]
-    holder[0] = None
-    if it is not None:
-        with suppress(OSError):
-            it.close()
-
-
 def _close_all_stores() -> None:
     with _STORE_LOCK:
         stores = list(_STORES_BY_ROOT.values())
@@ -143,153 +116,6 @@ def _close_all_stores() -> None:
 
 
 atexit.register(_close_all_stores)
-
-
-def _thread_lock_for(lock_path: Path) -> threading.Lock:
-    key = str(lock_path)
-    with _KEY_LOCKS_MUTEX:
-        lock = _KEY_LOCKS.get(key)
-        if lock is None:
-            lock = threading.Lock()
-            _KEY_LOCKS[key] = lock
-        return lock
-
-
-def _lock_fd_nonblocking(fd: int) -> None:
-    os.lseek(fd, 0, os.SEEK_SET)
-    if sys.platform == "win32":
-        import msvcrt
-
-        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        return
-    import fcntl
-
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-
-def _unlock_fd(fd: int) -> None:
-    if sys.platform == "win32":
-        import msvcrt
-
-        with suppress(OSError):
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-        return
-    import fcntl
-
-    with suppress(OSError):
-        fcntl.flock(fd, fcntl.LOCK_UN)
-
-
-def _thread_fingerprint(thread: dict[str, Any]) -> str:
-    comments = [c for c in (thread.get("comments") or []) if isinstance(c, dict)]
-    comment_sigs: list[list[Any]] = []
-    for comment in comments:
-        body = str(comment.get("body") or "")
-        body_digest = hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
-        comment_sigs.append([
-            str(comment.get("id") or ""),
-            str(comment.get("author") or ""),
-            str(comment.get("updated_at") or comment.get("created_at") or ""),
-            body_digest,
-        ])
-    normalized = {
-        "status": str(thread.get("status") or ("resolved" if thread.get("is_resolved") else "active")),
-        "is_resolved": bool(thread.get("is_resolved", False)),
-        "is_outdated": bool(thread.get("is_outdated", False)),
-        "path": str(thread.get("path") or ""),
-        "line": thread.get("line"),
-        "start_line": thread.get("start_line"),
-        "end_line": thread.get("end_line"),
-        "original_line": thread.get("original_line"),
-        "original_start_line": thread.get("original_start_line"),
-        "right_file_start": _normalize_anchor_pos(thread.get("right_file_start")),
-        "right_file_end": _normalize_anchor_pos(thread.get("right_file_end")),
-        "left_file_start": _normalize_anchor_pos(thread.get("left_file_start")),
-        "left_file_end": _normalize_anchor_pos(thread.get("left_file_end")),
-        "side": str(thread.get("side") or ""),
-        "comments": comment_sigs,
-    }
-    encoded = json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def compute_threads_delta(
-    previous_payload: dict[str, Any] | None,
-    fresh_payload: dict[str, Any],
-) -> dict[str, Any]:
-    """Compute which threads were added or updated since ``previous_payload``."""
-    fresh_threads = [t for t in (fresh_payload.get("threads") or []) if isinstance(t, dict)]
-    if not isinstance(previous_payload, dict):
-        return {
-            "incremental": False,
-            "new_thread_ids": [str(t.get("id") or "") for t in fresh_threads if t.get("id")],
-            "updated_thread_ids": [],
-            "unchanged_thread_count": 0,
-            "total_threads": len(fresh_threads),
-        }
-    prev_map: dict[str, str] = {}
-    for item in previous_payload.get("threads") or []:
-        if isinstance(item, dict) and item.get("id"):
-            prev_map[str(item["id"])] = _thread_fingerprint(item)
-    new_ids: list[str] = []
-    updated_ids: list[str] = []
-    unchanged = 0
-    for item in fresh_threads:
-        tid = str(item.get("id") or "")
-        if not tid:
-            continue
-        fp = _thread_fingerprint(item)
-        if tid not in prev_map:
-            new_ids.append(tid)
-        elif prev_map[tid] != fp:
-            updated_ids.append(tid)
-        else:
-            unchanged += 1
-    return {
-        "incremental": True,
-        "new_thread_ids": new_ids,
-        "updated_thread_ids": updated_ids,
-        "unchanged_thread_count": unchanged,
-        "total_threads": len(fresh_threads),
-    }
-
-
-def merge_threads_incremental(
-    previous_payload: dict[str, Any],
-    delta_threads: list[dict[str, Any]],
-) -> dict[str, Any]:
-    """Merge incrementally fetched ``delta_threads`` into ``previous_payload`` by thread ID."""
-    merged = copy.deepcopy(previous_payload)
-    existing = [t for t in (merged.get("threads") or []) if isinstance(t, dict)]
-    by_id: dict[str, dict[str, Any]] = {}
-    order: list[str] = []
-    for item in existing:
-        tid = str(item.get("id") or "")
-        if tid:
-            by_id[tid] = item
-            order.append(tid)
-    new_ids: list[str] = []
-    updated_ids: list[str] = []
-    for item in delta_threads:
-        if not isinstance(item, dict) or not item.get("id"):
-            continue
-        tid = str(item["id"])
-        if tid not in by_id:
-            new_ids.append(tid)
-            order.append(tid)
-        elif _thread_fingerprint(by_id[tid]) != _thread_fingerprint(item):
-            updated_ids.append(tid)
-        by_id[tid] = copy.deepcopy(item)
-    merged["threads"] = [by_id[tid] for tid in order if tid in by_id]
-    merged["incremental_delta"] = {
-        "incremental": True,
-        "new_thread_ids": new_ids,
-        "updated_thread_ids": updated_ids,
-        "unchanged_thread_count": max(0, len(merged["threads"]) - len(new_ids) - len(updated_ids)),
-        "total_threads": len(merged["threads"]),
-    }
-    return merged
 
 
 class PRStateCache:
@@ -342,54 +168,67 @@ class PRStateCache:
     def _diff_hint_path(self, key: PRCacheKey) -> Path:
         return self._cache_dir / f"{key.digest()}-diff-latest.json"
 
+    def _file_hint_path(self, key: PRCacheKey, path: str) -> Path:
+        sub = _subkey_digest((path.strip().lstrip("/"),))
+        return self._cache_dir / f"{key.digest()}-file-hint-{sub}.json"
+
+    def _prune_stamp_path(self) -> Path:
+        return self._cache_dir / ".prune-stamp"
+
     @contextmanager
-    def _pr_lock(self, key: PRCacheKey) -> Iterator[bool]:
-        """Short cross-process + in-process critical section for per-PR facet publish/invalidate."""
+    def _pr_lock(
+        self, key: PRCacheKey, *, timeout_s: float = LOCK_ACQUIRE_TIMEOUT_S,
+    ) -> Iterator[bool]:
+        """Short cross-process + in-process critical section bounded by one shared deadline."""
         lock_path = self._lock_path(key)
         if _is_unsafe_path(self._cache_dir) or _is_unsafe_path(lock_path):
             yield False
             return
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
         tlock = _thread_lock_for(lock_path)
-        with tlock:
-            fd: int | None = None
-            acquired = False
-            try:
-                self._cache_dir.mkdir(parents=True, exist_ok=True)
-                if sys.platform != "win32" and os.name != "nt":
-                    with suppress(OSError):
-                        os.chmod(self._cache_dir, 0o700)
-                if _is_unsafe_path(lock_path):
-                    yield False
-                    return
-                flags = os.O_RDWR | os.O_CREAT
-                if sys.platform != "win32" and os.name != "nt":
-                    fd = os.open(lock_path, flags, 0o600)
-                    with suppress(OSError):
-                        os.fchmod(fd, 0o600)
-                else:
-                    fd = os.open(lock_path, flags)
-                if os.fstat(fd).st_size == 0:
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    os.write(fd, b"1")
-                deadline = time.monotonic() + LOCK_ACQUIRE_TIMEOUT_S
-                while True:
-                    try:
-                        _lock_fd_nonblocking(fd)
-                        acquired = True
-                        break
-                    except OSError:
-                        if time.monotonic() >= deadline:
-                            break
-                        time.sleep(0.005)
-                yield acquired
-            except OSError:
+        if not tlock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            yield False
+            return
+        fd: int | None = None
+        acquired = False
+        try:
+            self._cache_dir.mkdir(parents=True, exist_ok=True)
+            if sys.platform != "win32" and os.name != "nt":
+                with suppress(OSError):
+                    os.chmod(self._cache_dir, 0o700)
+            if _is_unsafe_path(lock_path):
                 yield False
-            finally:
-                if fd is not None:
-                    if acquired:
-                        _unlock_fd(fd)
-                    with suppress(OSError):
-                        os.close(fd)
+                return
+            flags = os.O_RDWR | os.O_CREAT
+            if sys.platform != "win32" and os.name != "nt":
+                fd = os.open(lock_path, flags, 0o600)
+                with suppress(OSError):
+                    os.fchmod(fd, 0o600)
+            else:
+                fd = os.open(lock_path, flags)
+            if os.fstat(fd).st_size == 0:
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, b"1")
+            while True:
+                try:
+                    _lock_fd_nonblocking(fd)
+                    acquired = True
+                    break
+                except OSError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        break
+                    time.sleep(min(0.005, remaining))
+            yield acquired
+        except OSError:
+            yield False
+        finally:
+            if fd is not None:
+                if acquired:
+                    _unlock_fd(fd)
+                with suppress(OSError):
+                    os.close(fd)
+            tlock.release()
 
     def current_generation(self, key: PRCacheKey) -> int:
         """Return the shared cross-process invalidation generation for ``key``."""
@@ -473,12 +312,51 @@ class PRStateCache:
                 _close_scandir_holder(self._prune_iter_holder)
         return removed
 
+    def _touch_prune_stamp(self, *, now: float) -> None:
+        stamp = self._prune_stamp_path()
+        if _is_unsafe_path(self._cache_dir) or _is_unsafe_path(stamp):
+            return
+        try:
+            self._cache_dir.mkdir(parents=True, exist_ok=True)
+            flags = os.O_WRONLY | os.O_CREAT
+            if sys.platform != "win32" and os.name != "nt":
+                fd = os.open(stamp, flags, 0o600)
+                with suppress(OSError):
+                    os.fchmod(fd, 0o600)
+            else:
+                fd = os.open(stamp, flags)
+            try:
+                os.write(fd, b"1")
+            finally:
+                os.close(fd)
+            os.utime(stamp, (now, now))
+        except OSError:
+            pass
+
     def _maybe_prune_expired(self, *, now: float) -> None:
+        due_by_count = False
         with self._lock:
             self._writes_since_prune += 1
-            if self._writes_since_prune < PRUNE_EVERY_N_WRITES:
-                return
-            self._writes_since_prune = 0
+            if self._writes_since_prune >= PRUNE_EVERY_N_WRITES:
+                self._writes_since_prune = 0
+                due_by_count = True
+        due_by_stamp = False
+        if not due_by_count:
+            stamp = self._prune_stamp_path()
+            if not _is_unsafe_path(self._cache_dir) and not _is_unsafe_path(stamp):
+                try:
+                    st = stamp.stat(follow_symlinks=False)
+                    due_by_stamp = (now - st.st_mtime) >= PRUNE_INTERVAL_S
+                except FileNotFoundError:
+                    due_by_stamp = True
+                except OSError:
+                    due_by_stamp = False
+        if not due_by_count and not due_by_stamp:
+            return
+        if due_by_stamp:
+            with self._lock:
+                self._writes_since_prune = 0
+        self._touch_prune_stamp(now=now)
         self._prune_expired_pass(now=now)
 
     def _read_record(self, mem_key: str, path: Path) -> dict[str, Any] | None:
@@ -779,7 +657,35 @@ class PRStateCache:
             "payload": copy.deepcopy(payload),
         }
         mem_key = f"{key.digest()}:file:{subkey}"
-        self._write_record(mem_key, self._record_path(key, "file", subkey), record)
+        self._write_record(mem_key, self._record_path(key, "file", subkey), record, now=cur)
+        hint_path = self._file_hint_path(key, path)
+        if not _is_unsafe_path(hint_path):
+            with suppress(PermissionError, OSError, StateCommitUncertain):
+                write_private(
+                    hint_path, {"version": 1, "cached_at": cur}, replace=True, create_parent=True,
+                )
+
+    def has_cached_file(self, key: PRCacheKey, *, path: str, now: float | None = None) -> bool:
+        """Return True when a non-expired immutable file artifact exists for ``(key, path)``."""
+        norm_path = path.strip().lstrip("/")
+        if is_pr_cache_disabled() or not norm_path:
+            return False
+        cur = time.time() if now is None else now
+        prefix = f"{key.digest()}:file:"
+        with self._lock:
+            for mem_key, (_, rec) in self._mem.items():
+                if mem_key.startswith(prefix) and str(rec.get("path") or "") == norm_path:
+                    cached_at = rec.get("cached_at")
+                    if isinstance(cached_at, (int, float)) and (cur - float(cached_at)) <= self._immutable_ttl_s:
+                        return True
+        hint_path = self._file_hint_path(key, norm_path)
+        if _is_unsafe_path(hint_path) or not hint_path.is_file():
+            return False
+        try:
+            st = hint_path.stat(follow_symlinks=False)
+        except OSError:
+            return False
+        return (cur - st.st_mtime) <= self._immutable_ttl_s
 
     def get_merge_base(
         self, key: PRCacheKey, *, head_sha: str, target_sha: str, now: float | None = None,

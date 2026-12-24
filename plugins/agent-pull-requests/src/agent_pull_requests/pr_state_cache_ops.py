@@ -448,6 +448,7 @@ def cached_get_file(
         and ref in {"head", "base", "target"}
         and not force_refresh
         and not is_pr_cache_disabled()
+        and cache.has_cached_file(key, path=rel_path)
     ):
         res_head, res_base, res_target = _resolve_revision_from_status(
             driver,
