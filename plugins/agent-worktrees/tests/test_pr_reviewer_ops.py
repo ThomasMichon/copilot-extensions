@@ -156,6 +156,45 @@ class TestPRReview:
         assert res["has_pr"] is True
         assert "differs from configured provider" in res["error"]
 
+    def test_legacy_ado_review_requires_expected_head(self, pr_repo, monkeypatch):
+        from dataclasses import replace
+
+        from agent_worktrees import providers
+
+        config, wid, _wt, _ = pr_repo
+        ado_pr = replace(config.default_repo.pr, provider="azure-devops", api_base="https://dev.azure.com/example")
+        ado_repo = replace(config.default_repo, pr=ado_pr)
+        ado_cfg = replace(config, repos={k: ado_repo for k in config.repos})
+        pr_ops.set_pr(wid, number=7, state="open", provider="azure-devops")
+
+        monkeypatch.setattr(providers, "get_provider", lambda _name: pytest.fail("must refuse before provider"))
+        res = pr_reviewer_ops.pr_review(wid, event="APPROVED", config=ado_cfg)
+        assert res["has_pr"] is True
+        assert "expected_head" in res["error"]
+
+    def test_ado_submit_review_rejects_changed_head(self, monkeypatch):
+        from agent_worktrees.pr_bar import Snapshot
+        from agent_worktrees.providers import azure_devops
+
+        prov = azure_devops.AzureDevOpsProvider()
+        monkeypatch.setattr(
+            prov,
+            "get_snapshot",
+            lambda *_a, **_k: Snapshot(repo="Proj/Repo", number=7, state="OPEN", head="b" * 40),
+        )
+        monkeypatch.setattr(prov, "post_comment", lambda *_a, **_k: pytest.fail("must not comment on moved head"))
+        monkeypatch.setattr(azure_devops, "run_cli", lambda *_a, **_k: pytest.fail("must not vote on moved head"))
+
+        err = prov.submit_review(
+            "Proj/Repo",
+            7,
+            event="APPROVED",
+            body="LGTM",
+            api_base="https://dev.azure.com/example",
+            expected_head="a" * 40,
+        )
+        assert "head moved" in err
+
 
 def test_selected_consumer_is_optional_and_never_resolves_legacy_credentials(pr_repo, monkeypatch):
     from agent_worktrees import providers

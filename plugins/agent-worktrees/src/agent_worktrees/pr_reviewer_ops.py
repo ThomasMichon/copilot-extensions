@@ -123,7 +123,7 @@ def pr_comment(
 
 def pr_review(
     worktree_id: str, *, event: str, body: str = "", config: Config | None = None,
-    publication: Publication | None = None,
+    publication: Publication | None = None, expected_head: str = "",
 ) -> dict[str, Any]:
     """Publish a review verdict on the active tracked PR."""
     if publication is not None:
@@ -141,15 +141,30 @@ def pr_review(
     assert active is not None and active.number is not None and config is not None
     out: dict[str, Any] = {**base, "has_pr": True, "number": active.number, "repo": target_repo,
                            "event": event.upper()}
+    if provider_name == "azure-devops" and not expected_head.strip():
+        return {
+            **out,
+            "error": (
+                "legacy Azure DevOps pr-review requires expected_head to prevent "
+                "voting on a moved head; use `agent-pull-requests review --expected-head <sha>`"
+            ),
+        }
     try:
         from . import providers
 
         provider = providers.get_provider(provider_name)
         token = providers.account_token_for_slug(target_repo, config.default_repo.pr)
-        error = provider.submit_review(
-            target_repo, active.number, event=event, body=body,
-            api_base=api_base, token=token,
-        )
+        if provider_name == "azure-devops":
+            ado_provider: Any = provider
+            error = ado_provider.submit_review(
+                target_repo, active.number, event=event, body=body,
+                api_base=api_base, token=token, expected_head=expected_head,
+            )
+        else:
+            error = provider.submit_review(
+                target_repo, active.number, event=event, body=body,
+                api_base=api_base, token=token,
+            )
     except Exception as exc:
         return {**out, "error": str(exc)}
     if error:

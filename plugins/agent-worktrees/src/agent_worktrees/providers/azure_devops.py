@@ -922,7 +922,7 @@ class AzureDevOpsProvider:
 
     def submit_review(
         self, repo: str, number: int, *, event: str, body: str = "",
-        api_base: str = "", token: str | None = None,
+        api_base: str = "", token: str | None = None, expected_head: str = "",
     ) -> str:
         """Publish a review verdict: ``az repos pr set-vote`` for the vote
         (``APPROVED``/``CHANGES_REQUESTED``), plus ``body`` as a comment
@@ -935,6 +935,16 @@ class AzureDevOpsProvider:
                 f"azure-devops: unknown review event {event!r} (expected one "
                 "of 'APPROVED', 'CHANGES_REQUESTED', 'COMMENTED')."
             )
+        if expected_head.strip():
+            if not api_base:
+                return "Azure DevOps provider needs the org URL (api_base)."
+            snap = self.get_snapshot(repo, number, api_base=api_base, token=token)
+            live_head = ((snap.head_after or snap.head) if snap is not None else "").strip()
+            if not live_head or live_head.casefold() != expected_head.strip().casefold():
+                return (
+                    f"azure-devops: PR {repo}#{number} head moved: expected "
+                    f"{expected_head.strip()!r}, observed {live_head!r}; refusing review submission."
+                )
         if body:
             comment_err = self.post_comment(
                 repo, number, body, api_base=api_base, token=token
