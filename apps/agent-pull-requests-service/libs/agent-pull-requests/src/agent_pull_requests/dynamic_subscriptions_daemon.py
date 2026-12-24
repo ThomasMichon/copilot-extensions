@@ -24,11 +24,16 @@ DYNAMIC_KINDS = frozenset({
     "retire_subscription",
     "list_subscriptions",
     "cached_snapshot",
+    "pr_cache_get",
+    "pr_cache_put",
+    "pr_cache_invalidate",
 })
 DYNAMIC_MUTATION_KINDS = frozenset({
     "ensure_subscription",
     "retire_subscription",
     "cached_snapshot",
+    "pr_cache_put",
+    "pr_cache_invalidate",
 })
 
 
@@ -122,6 +127,14 @@ def handle_dynamic_request(
 ) -> dict[str, Any]:
     """Execute one dynamic-subscription control-plane request on ``WatchDaemon``."""
     try:
+        if kind in {"pr_cache_get", "pr_cache_put", "pr_cache_invalidate"}:
+            if not getattr(store, "_persist", False):
+                return {"ok": False, "error": "pr cache disabled on non-persistent daemon"}
+            from .pr_state_cache import handle_daemon_cache_request
+
+            return handle_daemon_cache_request(
+                kind, payload, state_root=getattr(store, "_state_root", None),
+            )
         if kind == "ensure_subscription":
             scope_raw = payload.get("scope", "pr" if payload.get("number") else "repo")
             if scope_raw not in {"temp", "pr", "repo"}:

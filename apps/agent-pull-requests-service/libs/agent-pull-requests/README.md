@@ -18,7 +18,8 @@ Canonical author-side and cross-repository pull-request CLI for Copilot CLI
 sessions — covering both local worktree PRs (via `agent-pull-requests <verb>`
 or `<repo> pull-requests <verb>`) and checkout-free `--repo owner/repo` targets.
 
-Configuration: [canonical owner reference](docs/configuration.md). PR/provider
+Configuration: [canonical owner reference](docs/configuration.md) (including
+[PR state caching](docs/configuration.md#pr-state-caching)). PR/provider
 preferences remain delegated to Worktrees; this plugin has no independent YAML.
 
 This plugin replaces the author-side PR command surface formerly housed under

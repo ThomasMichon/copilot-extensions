@@ -204,3 +204,32 @@ json.dump(
 )
 ```
 
+## PR state caching
+
+Standalone PR read commands (`status`, `checks`, `threads`, `diff`, `file`, and
+`bundle`) share an in-memory and on-disk PR state cache (mediated by the local
+watch daemon when running) under an owner-private `pr-cache/` directory inside
+the plugin's state root. The cache never stores credentials, tokens, or
+authorization headers.
+
+- **Mutable facets (`status`, `checks`, `threads`):** cached with a bounded TTL
+  (default `30` seconds) and generation-qualified records. Refreshed thread
+  reads attach an `incremental_delta` summary (`new_thread_ids`,
+  `updated_thread_ids`, `unchanged_thread_count`).
+- **Immutable revision artifacts (`diff`, `file`, `merge_base`):** keyed by
+  exact commit SHAs and request bounds (default 24-hour retention) and reused
+  directly across repeated reads of the same revision.
+- **Environment controls:**
+  - `AGENT_PULL_REQUESTS_PR_CACHE_TTL_S`: override the mutable-facet TTL in
+    seconds (forwarded to daemon reads; `0` disables serving cached mutable
+    entries).
+  - `AGENT_PULL_REQUESTS_DISABLE_PR_CACHE`: set to `1`, `true`, `yes`, or `on`
+    to bypass PR state cache reads and writes completely.
+- **Forced-refresh CLI flags:** pass `--refresh` on `bundle` and `file` (or
+  `--direct` on `status` and `wait`) to bypass cached PR state and query the
+  forge live.
+- **Automatic write invalidation:** local PR mutations (`push`, `update`,
+  `ready`, `nudge`, `comment`, `review`, `resolve-thread`, `reopen-thread`,
+  `close`, `abandon`, and `status --resolve-threads`) immediately invalidate
+  mutable cached facets at confirmed write boundaries while preserving
+  immutable revision-bound artifacts.

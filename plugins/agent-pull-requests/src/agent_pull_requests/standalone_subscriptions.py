@@ -221,6 +221,7 @@ def notify_master_refresh_hint(
     number: int,
     *,
     config: ResolvedRepoConfig,
+    watch_request: WatchRequest | None = None,
     state_root: Path | None = None,
     master_config: str | Path | None = None,
     master_client: Any = None,
@@ -236,8 +237,12 @@ def notify_master_refresh_hint(
         return False
     from .master_cli import _master_binding_matches, resolve_client
     from .master_federation import MasterUnavailableError
+    from .pr_state_cache_ops import invalidate_pr_state_cache
 
     root = resolve_state_root(explicit=state_root)
+    invalidate_pr_state_cache(
+        repo, number, config=config, watch_request=watch_request, state_root=root,
+    )
     if master_client is not None:
         client = master_client
     else:
