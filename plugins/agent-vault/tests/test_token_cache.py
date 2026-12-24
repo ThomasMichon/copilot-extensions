@@ -573,9 +573,11 @@ def test_service_transition_and_ipc_timeout_fall_back_to_disk(
 ) -> None:
     home = tmp_path / "vault-home"
     disk_dir = home / "token-cache"
+    from agent_vault import config as vault_config
+
     monkeypatch.delenv(TOKEN_CACHE_DIR_ENV, raising=False)
     monkeypatch.delenv(TOKEN_CACHE_DISABLE_ENV, raising=False)
-    monkeypatch.setattr(token_cache.config, "home_dir", lambda: home)
+    monkeypatch.setattr(vault_config, "home_dir", lambda: home)
 
     seeded = TokenCacheStore(cache_dir=disk_dir)
     assert seeded.put("custom", "res-fb", "seeded-disk-tok", time.time() + 600.0, profile_fp="")
