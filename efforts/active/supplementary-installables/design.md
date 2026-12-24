@@ -24,7 +24,7 @@ extensions:
     project: example-tool     # key in the owning repository's
                               # [tool.copilot-extensions.python-projects]
     commands: [example-tool]  # must equal the project's declared entry points
-    dependencies: []          # qualified installable ids (IPC providers)
+    dependencies: []          # qualified installable or first-party:<app> ids
     platforms: [windows, linux, darwin]   # optional; omitted = all
 ```
 
@@ -53,9 +53,15 @@ Each entry is the same `service.yaml` shape. No directory globbing.
 
 ### Qualified identity
 
-- Plugin-owned: `plugin:<plugin>@<marketplace>/<name>`.
-- Repository-owned: `repository:<repository>/<name>`, where `<repository>` is
-  the Manager-registered repository identity of the adopting checkout.
+- Plugin-owned: `plugin:<plugin>@<repository>/<name>`, where `<repository>` is
+  the canonical identity of the Git repository the marketplace resolves to.
+  The marketplace alias is recorded as source metadata, never as identity, so
+  rebinding an alias to another repository yields a different owner; the
+  commit is revision metadata and never changes the owner.
+- Repository-owned: `repository:<repository>/<name>`, using the same
+  canonical repository identity for the adopting checkout.
+- First-party provider: `first-party:<application>`, valid only as a
+  dependency.
 - The installed application name is `<name>`; it must not collide with a
   first-party application, another selected installable or a command owner.
   Collisions are a `conflict` outcome for every participant, not a winner.
@@ -86,8 +92,11 @@ explicit, already-synchronized inputs. It never consults installed inventory.
 4. **Repository manifests** are enumerated separately for each synchronized
    adopting repository (harness, then bound knowledge).
 5. Explicit `false` enables produce `disabled`; platform mismatch produces
-   `not-applicable`; dependency edges must resolve to selected installables
-   (else `missing-dependency`) and be acyclic; identity, application name,
+   `not-applicable`; dependency edges must resolve to selected supplementary
+   installables or to first-party applications selected by the suite roster
+   (else `missing-dependency`) and be acyclic. First-party providers stay
+   suite-owned: the planner only checks their selection, their names stay
+   reserved, and install orders them ready before the consumer's setup; identity, application name,
    command or root-environment collisions produce `conflict` for every party.
 6. Output (`worktree-manager.supplementary-roster` v1): per-installable
    `{id, name, state, source:{repository, ref, commit, marketplace, plugin,
@@ -143,16 +152,20 @@ plan|install|status|which`.
 
 ## Service ownership
 
-A `service.yaml` with `extensions.installable` is Manager-owned: the legacy
-`agent_worktrees.services` deployment sweep must skip it (as it skips
-`auto_update: false`) so there is one installation owner. Starting or
+A `service.yaml` with `extensions.installable` is Manager-owned. The legacy
+`agent_worktrees.services` path refuses every deploy action for it --
+explicit single-service actions refuse with a pointer to Manager, and batch
+sweeps skip it even with `--force` -- so there is one installation owner.
+Status reads remain available. Starting or
 enabling a service role requires the selected configuration or an explicit
 action; plugin loading or installation alone never starts it.
 
 ## Phases
 
 - **P1** contract + strict parser + roster planner (composed selection,
-  canonical source binding, committed bytes), unit-tested; no installation.
+  canonical source binding, committed bytes), unit-tested including a mixed
+  first-party/supplementary dependency case; legacy service refusal proven for
+  explicit and `--force` actions; no installation.
 - **P2** adopter admission + canonical export + handler, with isolated-root
   end-to-end tests (fixture adopter repo with a tiny Python tool and a
   service fixture), reservations and timing records.
