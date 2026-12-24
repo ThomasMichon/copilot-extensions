@@ -241,6 +241,14 @@ def test_worktree_push_update_ready_nudge_complete_abandon_and_simple_verbs(
     assert cli.main(["review", "--worktrees-command", str(aw), "--approve", "--body", "lgtm @author", "--json"]) == 0
     assert seen[-1][1:5] == ["pr-review", "--approve", "--body", "lgtm `@author`"]
 
+    assert cli.main([
+        "review", "--worktrees-command", str(aw), "--approve",
+        "--expected-head", "a" * 40, "--body", "lgtm", "--json",
+    ]) == 0
+    assert seen[-1][1:] == [
+        "pr-review", "--approve", "--expected-head", "a" * 40, "--body", "lgtm", "--json",
+    ]
+
     assert cli.main(["research", "--worktrees-command", str(aw), "--repo", "org/app", "--json"]) == 0
     assert seen[-1][1:] == ["pr-research", "org/app", "--json"]
 

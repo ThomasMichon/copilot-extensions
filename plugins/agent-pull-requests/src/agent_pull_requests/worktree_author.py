@@ -662,6 +662,9 @@ def _build_simple_argv(
                 "--event APPROVE|REQUEST_CHANGES|COMMENT"
             )
         argv = [*prefix, "pr-review", event_flag]
+        expected_head = str(getattr(args, "expected_head", "") or "").strip()
+        if expected_head:
+            argv.extend(["--expected-head", expected_head])
         raw_body = _read_text_arg(args, required=False)
         if raw_body:
             allow = bool(getattr(args, "allow_mentions", False))
