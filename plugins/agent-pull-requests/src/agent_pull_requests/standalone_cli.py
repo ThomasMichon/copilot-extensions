@@ -688,49 +688,36 @@ def run_status(
                 if status_override is not None:
                     status = status_override(repo, number)
                 else:
+                    from .pr_state_cache_ops import cached_read_status_with_threads
+
                     driver = get_protocol_driver(config.protocol)
-                    status = driver.get_status(repo, number, config=config)
-                    if want_threads:
-                        thread_data = driver.get_threads(repo, number, config=config)
-                        status["threads"] = thread_data.get("threads", [])
-                        for key in (
-                            "issue_comments",
-                            "reviews",
-                            "threads_truncated",
-                            "issue_comments_truncated",
-                            "reviews_truncated",
-                        ):
-                            if key in thread_data:
-                                status[key] = thread_data[key]
-                        if getattr(args, "resolve_threads", False):
-                            resolved_ids: list[str] = []
-                            for thread in status["threads"]:
-                                if isinstance(thread, dict) and not thread.get("is_resolved") and thread.get("id"):
-                                    tid = str(thread["id"])
-                                    driver.set_thread_resolved(
-                                        repo, number, tid, resolved=True, config=config,
-                                    )
-                                    resolved_ids.append(tid)
-                            status["resolved_thread_ids"] = resolved_ids
+                    status = cached_read_status_with_threads(
+                        driver, repo, number, config=config,
+                        want_threads=want_threads,
+                        resolve_threads=bool(getattr(args, "resolve_threads", False)),
+                        force_refresh=bool(getattr(args, "direct", False) or getattr(args, "refresh", False)),
+                        watch_request=watch_request, state_root=root,
+                    )
                 if master_fallback_reason is not None:
                     status = dict(status)
                     status.setdefault("transport", f"direct-{config.protocol}")
                     status["master_fallback_reason"] = master_fallback_reason
-                observed_head = str(status.get("headRefOid") or status.get("headSha") or status.get("head_sha") or "")
-                prior_checks = _cached_checks_state(
-                    repo,
-                    number,
-                    expected_head_sha=observed_head,
-                    config=config,
-                    watch_request=watch_request,
-                    state_root=root,
-                )
-                observe_snapshot(
-                    repo, number,
-                    snapshot_from_status(status, provider=config.protocol, fallback_checks_state=prior_checks),
-                    config=config, watch_request=watch_request, state_root=root,
-                    master_config=m_cfg, master_client=master_client,
-                )
+                if not status.get("cache_hit"):
+                    observed_head = str(status.get("headRefOid") or status.get("headSha") or status.get("head_sha") or "")
+                    prior_checks = _cached_checks_state(
+                        repo,
+                        number,
+                        expected_head_sha=observed_head,
+                        config=config,
+                        watch_request=watch_request,
+                        state_root=root,
+                    )
+                    observe_snapshot(
+                        repo, number,
+                        snapshot_from_status(status, provider=config.protocol, fallback_checks_state=prior_checks),
+                        config=config, watch_request=watch_request, state_root=root,
+                        master_config=m_cfg, master_client=master_client,
+                    )
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
         emit_error(str(exc), json_mode=want_json, repo=getattr(args, "repo", None), number=getattr(args, "number", None), exc=exc)
         return 2 if isinstance(exc, ValueError) else 1
@@ -781,9 +768,13 @@ def run_checks(
         repo, number, config, mc = resolve_pr_target_with_master(args, verb="checks", state_root=root)
         m_cfg = getattr(args, "master_config", None)
         enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg, master_client=mc)
+        from .pr_state_cache_ops import cached_read_checks_with_policies
+
         driver = get_protocol_driver(config.protocol)
-        from .policy_extensions import read_checks_with_policies
-        payload = read_checks_with_policies(driver, repo, number, config=config)
+        payload = cached_read_checks_with_policies(
+            driver, repo, number, config=config, watch_request=watch_request, state_root=root,
+            force_refresh=bool(getattr(args, "direct", False) or getattr(args, "refresh", False)),
+        )
         rows = normalize_check_rows(repo, number, payload)
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
         emit_error(str(exc), json_mode=want_json, repo=getattr(args, "repo", None), number=getattr(args, "number", None))

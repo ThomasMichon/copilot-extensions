@@ -361,29 +361,79 @@ def fetch_github_diff(
     owner, name = parse_repo_slug(repo)
     tok = driver._token(config, token)
     rest_base, _ = github_endpoints(config.api_base)
-    url = f"{rest_base}/repos/{quote(owner, safe='')}/{quote(name, safe='')}/pulls/{number}"
-    status, raw, _ = http_request(
-        "GET",
-        url,
-        headers=driver._headers(tok, accept="application/vnd.github.v3.diff"),
-        max_bytes=MAX_DIFF_BYTES,
-    )
-    if status != 200:
-        raise ProtocolError(
-            f"GitHub PR #{number} diff failed (HTTP {status})",
-            transient=is_transient_status(status),
-            http_status=status,
+    repo_prefix = f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}"
+    pr_path = f"{repo_prefix}/pulls/{number}"
+
+    def _pr_revisions() -> tuple[str, str]:
+        p_status, pr = driver._rest("GET", pr_path, config=config, token=tok)
+        if p_status == 200 and isinstance(pr, dict):
+            h = str((pr.get("head") or {}).get("sha") or "").strip()
+            t = str((pr.get("base") or {}).get("sha") or "").strip()
+            return h, t
+        return "", ""
+
+    head_sha, target_sha = _pr_revisions()
+    diff_text: str | None = None
+    pinned = False
+
+    # Prefer the exact compare endpoint when head+target SHAs are known so the
+    # diff bytes are immutably bound to (target_sha, head_sha) across concurrent pushes.
+    if head_sha and target_sha:
+        cmp_url = (
+            f"{rest_base}{repo_prefix}/compare/"
+            f"{quote(target_sha, safe='')}...{quote(head_sha, safe='')}"
         )
-    diff_text = raw.decode("utf-8", errors="replace")
+        c_status, c_raw, c_headers = http_request(
+            "GET",
+            cmp_url,
+            headers=driver._headers(tok, accept="application/vnd.github.v3.diff"),
+            max_bytes=MAX_DIFF_BYTES,
+        )
+        c_ct = str(c_headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+        if c_status == 200 and c_ct != "application/json":
+            diff_text = c_raw.decode("utf-8", errors="replace")
+            pinned = True
+
+    if diff_text is None:
+        url = f"{rest_base}{pr_path}"
+        for attempt in range(2):
+            if attempt > 0:
+                head_sha, target_sha = _pr_revisions()
+            status, raw, _ = http_request(
+                "GET",
+                url,
+                headers=driver._headers(tok, accept="application/vnd.github.v3.diff"),
+                max_bytes=MAX_DIFF_BYTES,
+            )
+            if status != 200:
+                raise ProtocolError(
+                    f"GitHub PR #{number} diff failed (HTTP {status})",
+                    transient=is_transient_status(status),
+                    http_status=status,
+                )
+            diff_text = raw.decode("utf-8", errors="replace")
+            if head_sha:
+                head_after, target_after = _pr_revisions()
+                if (head_after, target_after) == (head_sha, target_sha):
+                    pinned = True
+                    break
+            else:
+                break
+
+    resolved_diff = diff_text or ""
     if path_filters:
-        diff_text = filter_unified_diff_by_paths(diff_text, path_filters)
+        resolved_diff = filter_unified_diff_by_paths(resolved_diff, path_filters)
     payload: dict[str, Any] = {
         "repo": repo,
         "number": number,
         "provider": "github",
         "supported": True,
-        "diff": diff_text,
+        "diff": resolved_diff,
     }
+    if pinned and head_sha:
+        payload["head_sha"] = head_sha
+        if target_sha:
+            payload["target_sha"] = target_sha
     if path_filters:
         payload["path_filter"] = list(path_filters)
     return payload
@@ -411,6 +461,8 @@ def fetch_github_file(
     )
     owner, name = parse_repo_slug(repo)
     tok = driver._token(config, token)
+    head_sha = ""
+    base_sha = ""
     if is_sha:
         commit_sha = norm_ref
     else:
@@ -489,7 +541,7 @@ def fetch_github_file(
     ct = str(resp_headers.get("content-type") or "").split(";", 1)[0].strip().lower()
     if _is_github_directory_listing(raw, ct):
         raise ProtocolError(f"GitHub path {rel_path!r} is a directory, not a file")
-    return build_file_payload(
+    payload = build_file_payload(
         repo=repo,
         number=number,
         provider="github",
@@ -500,6 +552,10 @@ def fetch_github_file(
         start_line=s_line,
         end_line=e_line,
     )
+    if norm_ref == "base" and head_sha and base_sha:
+        payload["head_sha"] = head_sha
+        payload["target_sha"] = base_sha
+    return payload
 
 
 def fetch_gitea_diff(
@@ -513,20 +569,45 @@ def fetch_gitea_diff(
 ) -> dict[str, Any]:
     path_filters = normalize_diff_path_filters(paths) if paths else ()
     tok = driver._token(config, token)
-    url = driver._api(config, f"{driver._repo_path(repo)}/pulls/{number}.diff")
-    status, raw, _ = http_request(
-        "GET",
-        url,
-        headers=driver._headers(tok, accept="text/plain"),
-        max_bytes=MAX_DIFF_BYTES,
-    )
-    if status != 200:
-        raise ProtocolError(
-            f"Gitea PR #{number} diff failed (HTTP {status})",
-            transient=is_transient_status(status),
-            http_status=status,
+    pr_path = f"{driver._repo_path(repo)}/pulls/{number}"
+    diff_url = driver._api(config, f"{pr_path}.diff")
+
+    def _pr_revisions() -> tuple[str, str, str]:
+        p_status, pr = driver._request("GET", pr_path, config=config, token=tok, retries=2)
+        if p_status == 200 and isinstance(pr, dict):
+            h = str((pr.get("head") or {}).get("sha") or "").strip()
+            t = str((pr.get("base") or {}).get("sha") or "").strip()
+            mb = str(pr.get("merge_base") or "").strip()
+            return h, mb, t
+        return "", "", ""
+
+    head_sha, merge_base_sha, target_sha = _pr_revisions()
+    diff_text = ""
+    pinned = False
+    for attempt in range(2):
+        if attempt > 0:
+            head_sha, merge_base_sha, target_sha = _pr_revisions()
+        status, raw, _ = http_request(
+            "GET",
+            diff_url,
+            headers=driver._headers(tok, accept="text/plain"),
+            max_bytes=MAX_DIFF_BYTES,
         )
-    diff_text = raw.decode("utf-8", errors="replace")
+        if status != 200:
+            raise ProtocolError(
+                f"Gitea PR #{number} diff failed (HTTP {status})",
+                transient=is_transient_status(status),
+                http_status=status,
+            )
+        diff_text = raw.decode("utf-8", errors="replace")
+        if head_sha:
+            h_after, mb_after, t_after = _pr_revisions()
+            if (h_after, mb_after, t_after) == (head_sha, merge_base_sha, target_sha):
+                pinned = True
+                break
+        else:
+            break
+
     if path_filters:
         diff_text = filter_unified_diff_by_paths(diff_text, path_filters)
     payload: dict[str, Any] = {
@@ -536,6 +617,12 @@ def fetch_gitea_diff(
         "supported": True,
         "diff": diff_text,
     }
+    if pinned and head_sha:
+        payload["head_sha"] = head_sha
+        if merge_base_sha:
+            payload["merge_base_sha"] = merge_base_sha
+        if target_sha:
+            payload["target_sha"] = target_sha
     if path_filters:
         payload["path_filter"] = list(path_filters)
     return payload
@@ -560,6 +647,8 @@ def fetch_gitea_file(
         max_bytes=max_bytes, start_line=start_line, end_line=end_line,
     )
     tok = driver._token(config, token)
+    head_sha = ""
+    base_sha = ""
     if is_sha:
         commit_sha = norm_ref
     else:
@@ -618,7 +707,7 @@ def fetch_gitea_file(
             transient=is_transient_status(status),
             http_status=status,
         )
-    return build_file_payload(
+    payload = build_file_payload(
         repo=repo,
         number=number,
         provider="gitea",
@@ -629,6 +718,10 @@ def fetch_gitea_file(
         start_line=s_line,
         end_line=e_line,
     )
+    if norm_ref == "base" and head_sha and base_sha:
+        payload["head_sha"] = head_sha
+        payload["target_sha"] = base_sha
+    return payload
 
 
 __all__ = [

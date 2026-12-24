@@ -236,10 +236,18 @@ def run_diff(
         m_cfg = getattr(args, "master_config", None)
         enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg, master_client=mc)
         driver = standalone_cli.get_protocol_driver(config.protocol)
-        if path_filters:
-            payload = driver.get_diff(repo, number, paths=path_filters, config=config)
-        else:
-            payload = driver.get_diff(repo, number, config=config)
+        from .pr_state_cache_ops import cached_get_diff
+
+        payload = cached_get_diff(
+            driver,
+            repo,
+            number,
+            config=config,
+            paths=path_filters,
+            watch_request=watch_request,
+            state_root=root,
+            force_refresh=bool(getattr(args, "direct", False) or getattr(args, "refresh", False)),
+        )
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
         standalone_cli.emit_error(
             str(exc), json_mode=want_json, repo=getattr(args, "repo", None), number=getattr(args, "number", None),
@@ -295,15 +303,22 @@ def run_file(
         if number is not None:
             enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg, master_client=mc)
         driver = standalone_cli.get_protocol_driver(config.protocol)
-        payload = driver.get_file(
+        from .pr_state_cache_ops import cached_get_file
+
+        payload = cached_get_file(
+            driver,
             repo,
             number,
             rel_path,
             ref=norm_ref,
+            is_sha=is_sha,
             start_line=start_line,
             end_line=end_line,
             max_bytes=max_bytes or DEFAULT_FILE_MAX_BYTES,
             config=config,
+            watch_request=watch_request,
+            state_root=root,
+            force_refresh=bool(getattr(args, "direct", False) or getattr(args, "refresh", False)),
         )
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
         standalone_cli.emit_error(
@@ -343,7 +358,17 @@ def run_threads(
         repo, number, config, mc = standalone_cli.resolve_pr_target_with_master(args, verb="threads", state_root=root)
         m_cfg = getattr(args, "master_config", None)
         enroll_for_review_lifecycle(repo, number, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg, master_client=mc)
-        payload = standalone_cli.get_protocol_driver(config.protocol).get_threads(repo, number, config=config)
+        from .pr_state_cache_ops import cached_get_threads
+
+        payload = cached_get_threads(
+            standalone_cli.get_protocol_driver(config.protocol),
+            repo,
+            number,
+            config=config,
+            watch_request=watch_request,
+            state_root=root,
+            force_refresh=bool(getattr(args, "direct", False) or getattr(args, "refresh", False)),
+        )
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
         standalone_cli.emit_error(
             str(exc), json_mode=want_json, repo=getattr(args, "repo", None), number=getattr(args, "number", None),
@@ -484,9 +509,8 @@ def run_bundle(
     watch_request: WatchRequest | None = None,
     state_root: Path | None = None,
 ) -> int:
-    """Fetch PR status, checks, threads, and diff concurrently in one process with one token."""
-    from concurrent.futures import ThreadPoolExecutor
-
+    """Fetch PR status, checks, threads, and diff concurrently with caching and incremental refresh."""
+    from .pr_state_cache_ops import cached_get_bundle
     from .protocol_base import ResolvedToken
     from .protocol_drivers import get_protocol_driver
     from .standalone_cli import emit_error, resolve_pr_target
@@ -507,26 +531,20 @@ def run_bundle(
             cand = resolver(config)
             if isinstance(cand, ResolvedToken):
                 resolved_tok = cand
-        tok_kwargs: dict[str, Any] = {"token": resolved_tok} if resolved_tok is not None else {}
-
-        tasks: dict[str, Any] = {
-            "status": lambda: driver.get_status(repo, number, config=config, **tok_kwargs),
-        }
-        if include_checks:
-            tasks["checks"] = lambda: driver.get_checks(repo, number, config=config, **tok_kwargs)
-        if include_threads:
-            tasks["threads"] = lambda: driver.get_threads(repo, number, config=config, **tok_kwargs)
-        if include_diff:
-            diff_kwargs: dict[str, Any] = dict(tok_kwargs)
-            if path_filters:
-                diff_kwargs["paths"] = path_filters
-            tasks["diff"] = lambda: driver.get_diff(repo, number, config=config, **diff_kwargs)
-
-        results: dict[str, Any] = {}
-        with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
-            futures = {key: pool.submit(fn) for key, fn in tasks.items()}
-            for key, fut in futures.items():
-                results[key] = fut.result()
+        results = cached_get_bundle(
+            driver,
+            repo,
+            number,
+            config=config,
+            include_checks=include_checks,
+            include_threads=include_threads,
+            include_diff=include_diff,
+            paths=path_filters,
+            watch_request=watch_request,
+            state_root=root,
+            token=resolved_tok,
+            force_refresh=bool(getattr(args, "direct", False) or getattr(args, "refresh", False)),
+        )
 
         if isinstance(results.get("checks"), dict):
             from .policy_extensions import ensure_checks_policy_evaluated
