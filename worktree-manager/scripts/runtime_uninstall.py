@@ -7,12 +7,14 @@ import argparse
 import importlib
 import importlib.util
 import json
+import logging
 import os
 import re
 import stat
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
+from dataclasses import asdict
 from functools import lru_cache
 from pathlib import Path
 from types import ModuleType
@@ -23,6 +25,12 @@ import versioned_runtime as runtime
 
 SCRIPTS = Path(__file__).absolute().parent
 INVENTORY = ".manager-artifacts.json"
+FRONTDOOR_PROOF = ".manager-frontdoors.json"
+LEGACY_FRONTDOORS = ("worktree-manager", "worktree-manager.cmd", "worktree-manager.ps1")
+APPLICATION_COMMANDS = frozenset({"worktree-manager", "worktree-manager-install"})
+OPTIONAL_FRONTDOORS = frozenset("worktree-manager-install" + suffix for suffix in ("", ".cmd", ".ps1", ".sh"))
+FRONTDOOR_SCHEMA = "worktree-manager.frontdoor-publication"
+FRONTDOOR_LIMIT = 64 * 1024
 CONTRACT = {
     "schema": "copilot-extensions.manager-uninstall-contract",
     "version": 1, "identity": "worktree-manager.uninstall", "generation": 1,
@@ -217,6 +225,23 @@ def _manager_layout(slot: Path) -> tuple[dict[str, Any], Path, Path]:
     return project, contract, slot
 
 
+def _shared_frontdoor_names(slot: Path) -> frozenset[str]:
+    declaration = slot / "application.json"
+    if not os.path.lexists(declaration):
+        return frozenset(LEGACY_FRONTDOORS if os.name == "nt" else LEGACY_FRONTDOORS[:1])
+    _plain(declaration)
+    if not declaration.is_file():
+        raise ValueError("Manager application declaration is not a regular file")
+    commands = _json(declaration).get("commands", ["worktree-manager"])
+    if (
+        not isinstance(commands, list) or "worktree-manager" not in commands
+        or any(not isinstance(command, str) or command not in APPLICATION_COMMANDS for command in commands)
+        or len(set(commands)) != len(commands)
+    ):
+        raise ValueError("Manager application declaration names unsupported shared commands")
+    return frozenset(command + suffix for command in commands for suffix in ("", ".sh", ".cmd", ".ps1"))
+
+
 def seal_inventory(
     slot: Path, *, frontdoors: dict[str, str], provider: dict[str, Any],
     on_progress: Callable[[], None] | None = None,
@@ -227,6 +252,8 @@ def seal_inventory(
         raise ValueError("Manager inventory requires an unfinished, unsealed candidate")
     _project, contract, _source = _manager_layout(slot)
     _contract(contract)
+    if frontdoors and set(frontdoors) != _shared_frontdoor_names(slot):
+        raise ValueError("Manager construction inventory names unexpected shared commands")
     record = {
         "schema": "worktree-manager.artifact-inventory", "version": 1,
         "generation": slot.name, "slot": _state(slot),
@@ -323,12 +350,129 @@ def _validate_inventory(slot: Path) -> dict[str, Any]:
     return dict(record, entries={**record["entries"], **extras})
 
 
-def _integration(root: Path, record: dict[str, Any]) -> list[Path]:
+def record_frontdoor_publication(
+    root: Path, generation: str, created: dict[Path, Any], *, previous: str | None = None,
+) -> None:
+    """Persist the created shared commands while their publication leases are held."""
+    publication = runtime._runtime_component("versioned_runtime_publication")
+    names = {path.name for path in created}
+    if len(names) != len(created) or names != _shared_frontdoor_names(root / "versions" / generation):
+        raise ValueError("Manager publication names unexpected shared commands")
+    if any(publication.state_path(command) != state for command, state in created.items()):
+        raise ValueError("Manager frontdoor changed before ownership was recorded")
+    record: dict[str, Any] = {
+        "schema": FRONTDOOR_SCHEMA, "version": 1, "root": str(root.resolve()),
+        "generation": generation, "frontdoors": {command.name: asdict(state)
+                                                  for command, state in created.items()},
+    }
+    try:
+        _, prior = _read_frontdoor_proof(root.resolve(), publication)
+        if prior and prior["generation"] in (previous, generation):
+            older = {**prior.get("omitted", {}), **prior["frontdoors"]}
+            omitted = {name: asdict(publication.PhysicalState.parse(older[name]))
+                       for name in (OPTIONAL_FRONTDOORS - names) & older.keys()}
+            if omitted:
+                record["omitted"] = omitted
+    except (OSError, ValueError, TypeError):
+        pass
+    try:
+        _store_frontdoor_proof(root / FRONTDOOR_PROOF, publication, record)
+    except (OSError, ValueError) as error:
+        logging.getLogger(__name__).warning(
+            "Manager activated; could not record launcher ownership for uninstall: %s", error,
+        )
+
+
+def _store_frontdoor_proof(path: Path, publication: ModuleType, record: dict[str, Any]) -> None:
+    before = publication.state_path(path, private=True, max_bytes=FRONTDOOR_LIMIT)
+    fd, temporary = publication._temporary_file(path.parent, ".manager-frontdoors-")
+    stage = Path(temporary)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write((json.dumps(record, sort_keys=True) + "\n").encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+        if publication.state_path(path, private=True, max_bytes=FRONTDOOR_LIMIT) != before:
+            raise ValueError("Manager frontdoor proof changed before publication")
+        publication.replace_selector(stage, path)
+        if sys.platform != "win32":
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    finally:
+        stage.unlink(missing_ok=True)
+
+
+def _read_frontdoor_proof(root: Path, publication: ModuleType) -> tuple[Any, dict[str, Any]]:
+    path = root / FRONTDOOR_PROOF
+    state = publication.state_path(path, private=True, max_bytes=FRONTDOOR_LIMIT)
+    if state is None:
+        return None, {}
+    try:
+        data = json.loads(publication.CopyPublication._bytes(path, state),
+                          object_pairs_hook=publication._pairs)
+    except RecursionError as error:
+        raise ValueError("Invalid Manager frontdoor publication proof") from error
+    if (
+        not isinstance(data, dict)
+        or set(data) - {"omitted"} != {"schema", "version", "root", "generation", "frontdoors"}
+        or data["schema"] != FRONTDOOR_SCHEMA or type(data["version"]) is not int or data["version"] != 1
+        or data["root"] != str(root) or not isinstance(data["generation"], str)
+        or not isinstance(data["frontdoors"], dict)
+        or not isinstance(omitted := data.get("omitted", {}), dict)
+        or set(omitted) - OPTIONAL_FRONTDOORS or set(omitted) & data["frontdoors"].keys()
+    ):
+        raise ValueError("Invalid Manager frontdoor publication proof")
+    return state, data
+
+
+def _frontdoor_proof(
+    root: Path, record: dict[str, Any], publication: ModuleType,
+) -> tuple[Any, dict[str, Any]]:
+    state, data = _read_frontdoor_proof(root, publication)
+    if not data:
+        return state, {}
+    if data["generation"] != record["generation"] or set(data["frontdoors"]) != set(record["frontdoors"]):
+        raise ValueError("Invalid Manager frontdoor publication proof")
+    return state, {name: publication.PhysicalState.parse(value)
+                   for name, value in {**data.get("omitted", {}), **data["frontdoors"]}.items()}
+
+
+def _owned_provider_registration(
+    home: Path, expected: dict[str, Any], publication: ModuleType,
+) -> tuple[Path, Any] | None:
+    provider = Path(os.environ.get("AGENT_WORKTREES_CONTROL_PLANE_PROVIDERS_DIR")
+                    or home / ".agent-worktrees" / "control-plane-providers.d").expanduser()
+    provider /= "worktree-manager.json"
+    try:
+        state = publication.state_path(provider, max_bytes=FRONTDOOR_LIMIT)
+        if state is not None:
+            data = json.loads(publication.CopyPublication._bytes(provider, state),
+                              object_pairs_hook=publication._pairs)
+            if json.dumps(data, sort_keys=True) == json.dumps(expected, sort_keys=True):
+                return provider, state
+    except (OSError, ValueError, RecursionError):
+        pass
+    return None
+
+
+def _sealed_frontdoor_digest(root: Path, path: Path, state: Any, digest: str | None, publication: ModuleType) -> bool:
+    if state.digest == digest:
+        return True
+    if path.name not in LEGACY_FRONTDOORS or state.size > FRONTDOOR_LIMIT:
+        return False
+    identity = hashlib.sha256(os.fsencode(os.path.normcase(os.path.abspath(root)))).hexdigest()
+    tag = (f"rem manager-installation: {identity}\r\n" if path.suffix == ".cmd"
+           else f"# manager-installation: {identity}\n").encode()
+    stock, separator, remainder = publication.CopyPublication._bytes(path, state).rpartition(b"\n" + tag)
+    return bool(separator) and not remainder and hashlib.sha256(stock + b"\n").hexdigest() == digest
+
+
+def _integration(root: Path, record: dict[str, Any]) -> tuple[dict[Path, Any], Any]:
     home = Path(os.environ.get("USERPROFILE") or Path.home())
     local_bin = _plain(home / ".local" / "bin")
-    registry = _plain(Path(os.environ.get("AGENT_WORKTREES_CONTROL_PLANE_PROVIDERS_DIR")
-                           or home / ".agent-worktrees" / "control-plane-providers.d").expanduser())
-    provider = registry / "worktree-manager.json"
     expected = record["provider"]
     primary = "worktree-manager.cmd" if os.name == "nt" else "worktree-manager"
     if (
@@ -342,27 +486,46 @@ def _integration(root: Path, record: dict[str, Any]) -> list[Path]:
     if selected and selected != "worktree-manager":
         raise ValueError("Another control-plane provider is selected")
     publication = runtime._runtime_component("versioned_runtime_publication")
-    owned = []
-    for name, digest in record["frontdoors"].items():
-        if name not in ("worktree-manager", "worktree-manager.cmd", "worktree-manager.ps1"):
-            raise ValueError("Inventory names an unknown frontdoor")
-        path = local_bin / name
-        state = publication.state_path(path)
-        if state is not None:
-            if state.digest != digest:
-                raise ValueError(f"Changed or foreign Manager frontdoor preserved: {path}")
-            owned.append(path)
-    for name in ("worktree-manager", "worktree-manager.cmd", "worktree-manager.ps1"):
-        if os.path.lexists(local_bin / name) and name not in record["frontdoors"]:
-            raise ValueError("Unattributed Manager frontdoor preserved")
-    if publication.state_path(provider) is None:
+    slot = root / "versions" / record["generation"]
+    shareable = _shared_frontdoor_names(slot)
+    if set(record["frontdoors"]) - shareable:
+        raise ValueError("Inventory names an unknown frontdoor")
+    try:
+        directory = local_bin.lstat()
+    except FileNotFoundError:
+        directory = None
+    if directory is not None and not stat.S_ISDIR(directory.st_mode):
+        raise ValueError(f"Manager shared bin path is not a directory: {local_bin}")
+    owned = {
+        path: state for name in sorted(shareable | set(LEGACY_FRONTDOORS))
+        if directory is not None and (state := publication.state_path(path := local_bin / name)) is not None
+    }
+    try:
+        proof, states = _frontdoor_proof(root, record, publication)
+    except (OSError, ValueError, RuntimeError, TypeError):
         if owned:
-            raise ValueError("Missing Manager registration cannot attribute shared frontdoors")
-    else:
-        if _json(provider) != expected:
-            raise ValueError("Changed or foreign Manager registration preserved")
-        owned.append(provider)
-    return owned
+            raise
+        proof, states = None, {}
+    for path, state in owned.items():
+        if proof is None:
+            raise ValueError("Missing Manager frontdoor publication proof; republish before removal")
+        digest = record["frontdoors"].get(path.name)
+        if state != states.get(path.name) or (
+            state.digest != digest and (
+                (slot / "application.json").is_file() or not _sealed_frontdoor_digest(root, path, state, digest, publication)
+            )
+        ):
+            raise ValueError(f"Changed or foreign Manager frontdoor preserved: {path}")
+    if directory is not None:
+        for name in (OPTIONAL_FRONTDOORS - shareable) & states.keys():
+            path = local_bin / name
+            try:
+                live = publication.state_path(path)
+            except (OSError, ValueError):
+                continue
+            if live is not None and live == states[name]:
+                owned[path] = live
+    return owned, proof
 
 
 @contextmanager
@@ -444,13 +607,15 @@ def _plan(root: Path, *, daemon_held: bool = False) -> dict[str, Any]:
         if version not in records:
             raise ValueError("Selector names an unowned Manager generation")
         selected[path.name] = version
-    integrations = _integration(root, records[selected["current-version"]])
+    integrations, frontdoor_proof = _integration(root, records[selected["current-version"]])
     if daemon_held:
         _quiescent(root)
     else:
         with _daemon_custody(root, create=False):
             _quiescent(root)
-    return {"versions": versions, "selectors": selectors, "integrations": integrations,
+    return {"versions": versions, "selectors": selectors, "integrations": list(integrations),
+            "provider": records[selected["current-version"]]["provider"],
+            "frontdoor_proof": frontdoor_proof,
             "inventories": records,
             "control_states": {
                 path: publication.state_path(path, private=True)
@@ -459,7 +624,7 @@ def _plan(root: Path, *, daemon_held: bool = False) -> dict[str, Any]:
                     versions_dir / version / runtime.COMPLETE_MARKER,
                 )
             },
-            "integration_states": {path: publication.state_path(path) for path in integrations}}
+            "integration_states": integrations}
 
 
 def _remove_broker(root: Path, removed: list[str]) -> None:
@@ -491,10 +656,31 @@ def _remove(root: Path, plan: dict[str, Any], removed: list[str]) -> None:
     with _daemon_custody(root, create=True):
         if _plan(root, daemon_held=True) != plan:
             raise ValueError("Manager selection or artifacts changed before broker removal")
+        home = Path(os.environ.get("USERPROFILE") or Path.home())
+        registration = _owned_provider_registration(home, plan["provider"], publication)
         _remove_broker(root, removed)
         with leases.batch_removal_custody(root, plan["versions"]):
             with publication.target_leases(root, plan["integrations"]):
                 _remove_locked(root, plan, removed, publication)
+            if registration is not None:
+                _remove_provider_registration(root, registration, removed, publication)
+
+
+def _remove_provider_registration(
+    root: Path, registration: tuple[Path, Any], removed: list[str], publication: ModuleType,
+) -> None:
+    path, expected = registration
+    try:
+        canonical = publication.absolute(path)
+        with publication.lease_component()._kernel_lease(
+            canonical.parent, publication.group(root, canonical), kind="publication", shared=False, timeout=0.1,
+        ):
+            if publication.state_path(path, max_bytes=FRONTDOOR_LIMIT) != expected:
+                raise ValueError("provider card identity changed")
+            path.unlink()
+            removed.append(str(path))
+    except (OSError, RuntimeError, ValueError) as error:
+        logging.getLogger(__name__).warning("Manager removed; could not clean up provider registration: %s", error)
 
 
 def _remove_locked(
@@ -529,6 +715,12 @@ def _remove_locked(
         removed.append(str(slot))
     if list((root / "versions").iterdir()):
         raise ValueError("Concurrent runtime construction remains; removal is incomplete")
+    if proof := plan["frontdoor_proof"]:
+        path = root / FRONTDOOR_PROOF
+        if publication.state_path(path, private=True, max_bytes=FRONTDOOR_LIMIT) != proof:
+            raise ValueError("Manager frontdoor proof changed during removal")
+        path.unlink()
+        removed.append(str(path))
 
 
 def _result(root: Path) -> dict[str, Any]:

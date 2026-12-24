@@ -1,17 +1,18 @@
 """The normal updater repairs only its selected, already-adopted Manager."""
 
+from collections.abc import Iterator
 from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 import subprocess
 
 import pytest
 from agent_procutil import SyncProcessLaunchError
 
-from agent_worktrees import manager_launch_cli as launch, manager_recovery as recovery
+from agent_worktrees import config, control_plane_providers, manager_launch_cli as launch, manager_recovery as recovery
 
 
 LEGACY_STUBS = {
@@ -49,7 +50,7 @@ def legacy_stub() -> tuple[str, str]:
 
 
 @pytest.mark.parametrize("name,body", LEGACY_STUBS.items())
-def test_published_legacy_launcher_fingerprints_are_owned(name, body):
+def test_published_legacy_launcher_fingerprints_are_owned(name: str, body: str) -> None:
     assert hashlib.sha256(body.encode("utf-8")).hexdigest() in recovery._OWNED_STUBS[name]
     edited = (body + "\necho edited\n").encode("utf-8")
     assert hashlib.sha256(edited).hexdigest() not in recovery._OWNED_STUBS[name]
@@ -60,7 +61,9 @@ def test_published_legacy_launcher_fingerprints_are_owned(name, body):
     ("worktree-manager.cmd", "_cmd_binstub"),
     ("worktree-manager.ps1", "_ps1_binstub"),
 ])
-def test_current_generated_launcher_fingerprints_are_owned(monkeypatch, name, producer):
+def test_current_generated_launcher_fingerprints_are_owned(
+    monkeypatch: pytest.MonkeyPatch, name: str, producer: str,
+) -> None:
     source = Path(__file__).resolve().parents[3] / "worktree-manager" / "src"
     monkeypatch.syspath_prepend(str(source))
     from worktree_manager import runtime_launchers
@@ -74,7 +77,7 @@ def test_current_generated_launcher_fingerprints_are_owned(monkeypatch, name, pr
 
 
 @pytest.fixture
-def adopted(tmp_path, monkeypatch):
+def adopted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     home = tmp_path / "home"
     root = home / ".worktree-manager"
     slot = root / "versions" / "0.6.35-dev1"
@@ -105,18 +108,65 @@ def adopted(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDERS_DIR", str(providers))
     monkeypatch.delenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", raising=False)
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(root))
     monkeypatch.setattr(launch, "_core", lambda: SimpleNamespace())
     return SimpleNamespace(root=root, slot=slot, stub=stub, manifest=manifest, repo=repo, providers=providers)
 
 
-def test_unadopted_host_is_untouched(adopted, monkeypatch):
+def test_unadopted_host_is_untouched(adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
     adopted.manifest.unlink()
+    adopted.stub.unlink()
     monkeypatch.setattr(recovery, "_run", lambda *a, **k: pytest.fail("unadopted host executed a child"))
     assert recovery.recover() == {"status": "not-adopted"}
     assert (adopted.root / "current-version").read_text() == "0.6.35-dev1"
 
 
-def test_selected_other_provider_is_not_manager_adoption(adopted, monkeypatch):
+@pytest.mark.parametrize("registration_changed", [False, True])
+def test_repaired_legacy_manager_is_rediscovered_at_its_custom_root(
+    adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, registration_changed: bool,
+) -> None:
+    root = adopted.root.with_name("custom-manager")
+    adopted.root.rename(root)
+    monkeypatch.delenv("WORKTREE_MANAGER_ROOT")
+    card = json.loads(adopted.manifest.read_text())
+    card["provider_root"] = str(root)
+    adopted.manifest.write_text(json.dumps(card))
+    monkeypatch.setattr(control_plane_providers, "_registered_manager_root", lambda: adopted.root)
+    monkeypatch.setattr(control_plane_providers, "_profile_manager_application_selected", lambda: False)
+    original = recovery.adopted_manager()
+    assert original is not None and original.root == root
+
+    card.update(
+        minimum_version=control_plane_providers._MANAGER_VERSION_FLOOR,
+        resident_picker={
+            "version": 1, "command": [str(adopted.stub), "--resident-picker"],
+            "session": {"version": 1, "root": str(root)},
+        },
+    )
+    adopted.manifest.write_text(json.dumps(card))
+
+    def health(candidate: recovery.Adoption, env: dict[str, str]) -> bool:
+        assert candidate.root == root and candidate.command == (str(adopted.stub),)
+        assert env["WORKTREE_MANAGER_ROOT"] == str(root)
+        assert "WORKTREE_MANAGER_ROOT" not in os.environ
+        if registration_changed:
+            card["provider"] = "other"
+            adopted.manifest.write_text(json.dumps(card))
+        return True
+
+    monkeypatch.setattr(recovery, "_healthy", health)
+    env = {"WORKTREE_MANAGER_ROOT": str(root)}
+    if registration_changed:
+        with pytest.raises(recovery.RecoveryRefused, match="selection changed"):
+            recovery._verified_repaired_manager(original, env)
+    else:
+        repaired = recovery._verified_repaired_manager(original, env)
+        assert repaired is not None and repaired.root == root
+
+
+def test_selected_other_provider_is_not_manager_adoption(
+    adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     data = json.loads(adopted.manifest.read_text())
     data["provider"] = "other"
     adopted.manifest.write_text(json.dumps(data))
@@ -124,32 +174,65 @@ def test_selected_other_provider_is_not_manager_adoption(adopted, monkeypatch):
     assert recovery.recover() == {"status": "not-adopted"}
 
 
-def _controller_integration(adopted, monkeypatch):
-    from agent_worktrees import picker_profiles_cli, registry_paths, update_integration
+def test_legacy_registration_ignores_invalid_canonical_card_but_not_an_alternate(
+    adopted: SimpleNamespace,
+) -> None:
+    alias = adopted.manifest.with_name("registered-manager.json")
+    alias.write_bytes(adopted.manifest.read_bytes())
+    adopted.manifest.write_text('{"provider":"worktree-manager "}', encoding="utf-8")
+    selected = recovery.adopted_manager()
+    assert selected is not None and selected.registrations == (alias.name,)
+    adopted.manifest.write_text('{"provider":"alternate","schema_version":1,"command":["other"],'
+                                '"minimum_version":"0.1.0"}', encoding="utf-8")
+    with pytest.raises(recovery.RecoveryRefused, match="Multiple control-plane providers"):
+        selected.verify()
+
+
+def test_leftover_generated_card_does_not_enroll_an_uninstalled_manager(
+    adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    card = json.loads(adopted.manifest.read_bytes())
+    card.update(resident_picker={
+        "version": 1, "command": [str(adopted.stub), "--resident-picker"],
+        "session": {"version": 1, "root": str(adopted.root)},
+    })
+    adopted.manifest.write_text(json.dumps(card), encoding="utf-8")
+    (adopted.root / "current-version").unlink()
+    adopted.stub.unlink()
+    assert recovery.recover() == {"status": "not-adopted"}
+    monkeypatch.setenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", "worktree-manager")
+    with pytest.raises(recovery.RecoveryRefused):
+        recovery.recover()
+
+
+def _controller_integration(
+    adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[ModuleType, list[tuple[list[str], dict[str, str]]]]:
+    from agent_worktrees import registry_paths, update_integration
 
     monkeypatch.setattr(launch, "_worktree_manager_root", lambda: adopted.root)
-    monkeypatch.setattr(picker_profiles_cli.cfg, "project_name", lambda: "demo")
-    monkeypatch.setattr(picker_profiles_cli.cfg, "project_dir", lambda name: adopted.root)
-    monkeypatch.setattr(
-        picker_profiles_cli.cfg, "load_config", lambda *a, **k: SimpleNamespace(machine="host"),
-    )
+    monkeypatch.setattr(config, "project_name", lambda: "demo")
+    monkeypatch.setattr(config, "project_dir", lambda name: adopted.root)
+    monkeypatch.setattr(config, "load_config", lambda *a, **k: SimpleNamespace(machine="host"))
     monkeypatch.setattr(registry_paths, "installation_context", lambda: None)
-    calls = []
+    calls: list[tuple[list[str], dict[str, str]]] = []
 
-    def run(argv, **kwargs):
-        calls.append((argv, kwargs))
-        return SimpleNamespace(
-            returncode=0, stderr="", stdout=json.dumps({
+    def run(argv: list[str], *, env: dict[str, str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append((argv, env))
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=json.dumps({
                 "schema": "copilot-extensions.terminal-profile-refresh",
                 "version": 1, "status": "verified_current",
-            }),
+            }), stderr="",
         )
 
-    monkeypatch.setattr(picker_profiles_cli.subprocess, "run", run)
+    monkeypatch.setattr(subprocess, "run", run)
     return update_integration, calls
 
 
-def test_controller_integration_refuses_foreign_selected_provider(adopted, monkeypatch):
+def test_controller_integration_refuses_foreign_selected_provider(
+    adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     integration, calls = _controller_integration(adopted, monkeypatch)
     data = json.loads(adopted.manifest.read_text())
     data["provider"] = "other"
@@ -163,13 +246,18 @@ def test_controller_integration_refuses_foreign_selected_provider(adopted, monke
 
 
 @pytest.mark.parametrize("provider", ["worktree-manager", "other"])
-def test_controller_integration_rechecks_absent_registration(adopted, monkeypatch, provider):
+def test_controller_integration_rechecks_absent_registration(
+    adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
     integration, calls = _controller_integration(adopted, monkeypatch)
     data = json.loads(adopted.manifest.read_text())
     data["provider"] = provider
     adopted.manifest.unlink()
+    launcher = adopted.stub.read_bytes()
+    adopted.stub.unlink()
 
-    def reconcile():
+    def reconcile() -> dict[str, str]:
+        adopted.stub.write_bytes(launcher)
         adopted.manifest.write_text(json.dumps(data))
         return {}
 
@@ -178,11 +266,14 @@ def test_controller_integration_rechecks_absent_registration(adopted, monkeypatc
     assert calls == []
 
 
-def test_controller_integration_rechecks_root_when_unadopted(adopted, monkeypatch):
+def test_controller_integration_rechecks_root_when_unadopted(
+    adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     integration, calls = _controller_integration(adopted, monkeypatch)
     adopted.manifest.unlink()
+    adopted.stub.unlink()
 
-    def reconcile():
+    def reconcile() -> dict[str, str]:
         monkeypatch.setattr(launch, "_worktree_manager_root", lambda: adopted.root.parent / "other")
         return {}
 
@@ -191,10 +282,12 @@ def test_controller_integration_rechecks_root_when_unadopted(adopted, monkeypatc
     assert calls == []
 
 
-def test_controller_integration_never_dispatches_replaced_provider(adopted, monkeypatch):
+def test_controller_integration_never_dispatches_replaced_provider(
+    adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     integration, calls = _controller_integration(adopted, monkeypatch)
 
-    def reconcile():
+    def reconcile() -> dict[str, str]:
         data = json.loads(adopted.manifest.read_text())
         data["command"] = ["replacement-manager"]
         adopted.manifest.write_text(json.dumps(data))
@@ -205,14 +298,16 @@ def test_controller_integration_never_dispatches_replaced_provider(adopted, monk
     assert calls == []
 
 
-def test_controller_integration_rechecks_selected_provider(adopted, monkeypatch):
+def test_controller_integration_rechecks_selected_provider(
+    adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     integration, calls = _controller_integration(adopted, monkeypatch)
     data = json.loads(adopted.manifest.read_text())
     data["provider"] = "other"
     (adopted.providers / "other.json").write_text(json.dumps(data))
     monkeypatch.setenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", "worktree-manager")
 
-    def reconcile():
+    def reconcile() -> dict[str, str]:
         monkeypatch.setenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", "other")
         return {}
 
@@ -221,22 +316,26 @@ def test_controller_integration_rechecks_selected_provider(adopted, monkeypatch)
     assert calls == []
 
 
-def test_controller_integration_rechecks_immediately_before_profile_dispatch(adopted, monkeypatch):
+def test_controller_integration_rechecks_immediately_before_profile_dispatch(
+    adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     integration, calls = _controller_integration(adopted, monkeypatch)
     monkeypatch.setattr(integration.installer, "reconcile_binstubs", lambda: {})
 
-    def load_config(*args, **kwargs):
+    def load_config(*_args: object, **_kwargs: object) -> SimpleNamespace:
         data = json.loads(adopted.manifest.read_text())
         data["command"] = ["replacement-manager"]
         adopted.manifest.write_text(json.dumps(data))
         return SimpleNamespace(machine="host")
 
-    monkeypatch.setattr(integration.picker_profiles_cli.cfg, "load_config", load_config)
+    monkeypatch.setattr(config, "load_config", load_config)
     assert not integration.finish(adopted.root, "windows", {}, manager_owned_by_controller=True)
     assert calls == []
 
 
-def test_controller_integration_dispatches_captured_provider(adopted, monkeypatch):
+def test_controller_integration_dispatches_captured_provider(
+    adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     integration, calls = _controller_integration(adopted, monkeypatch)
     monkeypatch.setattr(integration.installer, "reconcile_binstubs", lambda: {})
     monkeypatch.setattr(
@@ -248,10 +347,10 @@ def test_controller_integration_dispatches_captured_provider(adopted, monkeypatc
     assert integration.finish(adopted.root, "windows", {}, manager_owned_by_controller=True)
     assert len(calls) == 1
     assert calls[0][0] == [str(adopted.stub), "refresh-profiles", "demo", "--machine", "host"]
-    assert calls[0][1]["env"]["WORKTREE_MANAGER_ROOT"] == str(adopted.root)
+    assert calls[0][1]["WORKTREE_MANAGER_ROOT"] == str(adopted.root)
 
 
-def test_ambiguous_registration_refuses_before_acquisition(adopted):
+def test_ambiguous_registration_refuses_before_acquisition(adopted: SimpleNamespace) -> None:
     data = json.loads(adopted.manifest.read_text())
     data["provider"] = "other"
     (adopted.providers / "other.json").write_text(json.dumps(data))
@@ -259,24 +358,29 @@ def test_ambiguous_registration_refuses_before_acquisition(adopted):
         recovery.recover()
 
 
-def test_registered_changed_launcher_is_admitted_without_historical_hash(adopted):
+def test_registered_changed_launcher_is_admitted_without_historical_hash(adopted: SimpleNamespace) -> None:
     adopted.stub.write_text("older or damaged registered launcher")
     selected = recovery.adopted_manager()
+    assert selected is not None
     assert selected.command == (str(adopted.stub),)
     selected.verify()
 
 
-def test_manager_owns_source_selection_not_updater_marketplace(adopted):
+def test_manager_owns_source_selection_not_updater_marketplace(adopted: SimpleNamespace) -> None:
     config = adopted.root / "config.toml"
     config.write_text(f'[source]\nrepo={json.dumps(str(adopted.repo))}\nref="explicit-pin"\n')
-    snapshot = recovery.adopted_manager().with_source()
+    admission = recovery.adopted_manager()
+    assert admission is not None
+    snapshot = admission.with_source()
     assert snapshot.repo == str(adopted.repo) and snapshot.ref == "explicit-pin"
     config.write_text(config.read_text().replace("explicit-pin", "changed-pin"))
     with pytest.raises(recovery.RecoveryRefused, match="changed"):
         snapshot.verify()
 
 
-def test_healthy_constructed_manager_never_acquires_source(adopted, monkeypatch):
+def test_healthy_constructed_manager_never_acquires_source(
+    adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     (adopted.root / "config.toml").write_text("malformed = [")
     monkeypatch.setattr(recovery, "_healthy", lambda *args: True)
     monkeypatch.setattr(recovery, "_runtime_api", lambda: pytest.fail("healthy Manager acquired custody/rebuilt"))
@@ -284,27 +388,30 @@ def test_healthy_constructed_manager_never_acquires_source(adopted, monkeypatch)
     assert not (adopted.root / ".installer-inputs").exists()
 
 
-def test_registered_launcher_change_after_admission_is_refused(adopted):
+def test_registered_launcher_change_after_admission_is_refused(adopted: SimpleNamespace) -> None:
     selected = recovery.adopted_manager()
+    assert selected is not None
     adopted.stub.write_bytes(adopted.stub.read_bytes() + b"\necho changed\n")
     with pytest.raises(recovery.RecoveryRefused, match="changed"):
         selected.verify()
 
 
-def test_duplicate_provider_registration_is_not_silently_ignored(adopted):
+def test_duplicate_provider_registration_is_not_silently_ignored(adopted: SimpleNamespace) -> None:
     (adopted.providers / "duplicate.json").write_bytes(adopted.manifest.read_bytes())
     with pytest.raises(recovery.RecoveryRefused, match="Duplicate"):
         recovery.adopted_manager()
 
 
-def test_invalid_registration_is_not_silently_ignored(adopted):
+def test_invalid_registration_is_not_silently_ignored(adopted: SimpleNamespace) -> None:
     (adopted.providers / "other.json").write_text("{")
     with pytest.raises(recovery.RecoveryRefused, match="Invalid"):
         recovery.adopted_manager()
 
 
-def test_registration_added_during_health_refuses_success(adopted, monkeypatch):
-    def health(*args):
+def test_registration_added_during_health_refuses_success(
+    adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def health(*_args: object) -> bool:
         (adopted.providers / "new.json").write_bytes(adopted.manifest.read_bytes())
         return True
 
@@ -313,11 +420,13 @@ def test_registration_added_during_health_refuses_success(adopted, monkeypatch):
         recovery.recover()
 
 
-def test_selection_and_admission_evidence_use_the_same_bytes(adopted, monkeypatch):
+def test_selection_and_admission_evidence_use_the_same_bytes(
+    adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     original = recovery._slot
 
-    def changing(*args):
-        result = original(*args)
+    def changing(root: Path, marker: bytes | None) -> Path | None:
+        result = original(root, marker)
         (adopted.root / "current-version").write_text("different-slot")
         return result
 
@@ -326,13 +435,16 @@ def test_selection_and_admission_evidence_use_the_same_bytes(adopted, monkeypatc
         recovery.adopted_manager()
 
 
-def test_source_snapshot_cannot_replace_an_admission_snapshot(adopted, monkeypatch):
+def test_source_snapshot_cannot_replace_an_admission_snapshot(
+    adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     config = adopted.root / "config.toml"
     config.write_text('[source]\nref="one"\n')
     admission = recovery.adopted_manager()
+    assert admission is not None
     original = recovery._source
 
-    def changing(root, slot):
+    def changing(root: Path, slot: Path | None) -> tuple[str, str, list[tuple[Path, str | None]]]:
         result = original(root, slot)
         config.write_text('[source]\nref="two"\n')
         return result
@@ -342,7 +454,9 @@ def test_source_snapshot_cannot_replace_an_admission_snapshot(adopted, monkeypat
         admission.with_source()
 
 
-def test_prefix_health_does_not_substitute_for_registered_command(adopted, monkeypatch):
+def test_prefix_health_does_not_substitute_for_registered_command(
+    adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     python = adopted.slot / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     python.parent.mkdir()
     python.touch()
@@ -350,18 +464,20 @@ def test_prefix_health_does_not_substitute_for_registered_command(adopted, monke
     bootstrap = adopted.slot / ".runtime-bootstrap" / "runtime_launcher.py"
     bootstrap.parent.mkdir()
     bootstrap.touch()
-    calls = []
+    calls: list[tuple[list[str], dict[str, str]]] = []
 
-    def run(arguments, **kwargs):
-        calls.append((arguments, kwargs))
+    def run(arguments: list[str], *, env: dict[str, str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append((arguments, env))
         return subprocess.CompletedProcess(
             arguments, int(arguments[0] == str(adopted.stub)), "worktree-manager 0.6.35-dev1",
         )
 
     monkeypatch.setattr(recovery, "_run", run)
-    assert not recovery._healthy(recovery.adopted_manager(), {})
+    admission = recovery.adopted_manager()
+    assert admission is not None
+    assert not recovery._healthy(admission, {})
     assert calls[-1][0] == [str(adopted.stub), "--version"]
-    assert calls[-1][1]["env"]["UV_NO_SYNC"] == "1"
+    assert calls[-1][1]["UV_NO_SYNC"] == "1"
 
 
 @pytest.mark.parametrize("failure", [
@@ -370,7 +486,9 @@ def test_prefix_health_does_not_substitute_for_registered_command(adopted, monke
     recovery.RecoveryTimeout("settled probe timeout"),
 ])
 @pytest.mark.parametrize("registered", [False, True])
-def test_health_failure_classification_preserves_unsettled_errors(adopted, monkeypatch, failure, registered):
+def test_health_failure_classification_preserves_unsettled_errors(
+    adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, failure: Exception, registered: bool,
+) -> None:
     python = adopted.slot / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     python.parent.mkdir()
     python.touch()
@@ -379,20 +497,24 @@ def test_health_failure_classification_preserves_unsettled_errors(adopted, monke
     bootstrap.parent.mkdir()
     bootstrap.touch()
 
-    def run(arguments, **kwargs):
+    def run(arguments: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         if not registered or arguments[0] == str(adopted.stub):
             raise failure
         return subprocess.CompletedProcess(arguments, 0, "worktree-manager 0.6.35-dev1")
 
     monkeypatch.setattr(recovery, "_run", run)
+    admission = recovery.adopted_manager()
+    assert admission is not None
     if os.name == "nt" and isinstance(failure, subprocess.TimeoutExpired):
         with pytest.raises(subprocess.TimeoutExpired):
-            recovery._healthy(recovery.adopted_manager(), {})
+            recovery._healthy(admission, {})
     else:
-        assert not recovery._healthy(recovery.adopted_manager(), {})
+        assert not recovery._healthy(admission, {})
 
 
-def test_health_cleanup_refusal_does_not_license_repair(adopted, monkeypatch):
+def test_health_cleanup_refusal_does_not_license_repair(
+    adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_worktrees.installer_run import InstallerCleanupError
 
     monkeypatch.setattr(
@@ -404,10 +526,12 @@ def test_health_cleanup_refusal_does_not_license_repair(adopted, monkeypatch):
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows Job admission error distinction")
-def test_health_job_admission_os_error_does_not_license_repair(adopted, monkeypatch):
+def test_health_job_admission_os_error_does_not_license_repair(
+    adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     failure = OSError("Job admission failed after process creation")
 
-    def failed(*args, **kwargs):
+    def failed(*_args: object, **_kwargs: object) -> None:
         raise failure
 
     monkeypatch.setattr(recovery, "_run", failed)
@@ -417,7 +541,9 @@ def test_health_job_admission_os_error_does_not_license_repair(adopted, monkeypa
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows Job timeout classification")
-def test_settled_windows_health_timeout_is_not_a_containment_refusal(adopted, monkeypatch):
+def test_settled_windows_health_timeout_is_not_a_containment_refusal(
+    adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_worktrees import installer_run
 
     monkeypatch.setattr(installer_run, "run_installer", lambda *args, **kwargs: SimpleNamespace(
@@ -428,12 +554,12 @@ def test_settled_windows_health_timeout_is_not_a_containment_refusal(adopted, mo
 
 
 @pytest.fixture
-def broken(adopted, monkeypatch):
+def broken(adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr(recovery, "_healthy", lambda *args: False)
-    held = []
+    held: list[str] = []
 
     @contextmanager
-    def retaining(root, version):
+    def retaining(root: Path, version: str) -> Iterator[Path]:
         held.append(version)
         try:
             yield root / "versions" / version
@@ -449,10 +575,12 @@ def broken(adopted, monkeypatch):
     return adopted
 
 
-def test_pin_without_canonical_adopter_stays_blocked_and_selected(broken, monkeypatch):
-    calls = []
+def test_pin_without_canonical_adopter_stays_blocked_and_selected(
+    broken: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
 
-    def run(arguments, **kwargs):
+    def run(arguments: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         assert broken.held == ["0.6.35-dev1"]
         calls.append(arguments)
         return subprocess.CompletedProcess(arguments, 0, "a" * 40 if "rev-parse" in arguments else "")
@@ -465,7 +593,9 @@ def test_pin_without_canonical_adopter_stays_blocked_and_selected(broken, monkey
     assert not any("--recover-adopted" in args for args in calls)
 
 
-def test_admission_failure_never_rewrites_selection(broken, monkeypatch):
+def test_admission_failure_never_rewrites_selection(
+    broken: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(recovery, "_source_environment", lambda *args: (_ for _ in ()).throw(
         recovery.RecoveryRefused("credential admission failed"),
     ))
@@ -477,15 +607,19 @@ def test_admission_failure_never_rewrites_selection(broken, monkeypatch):
 
 
 @pytest.mark.parametrize("changed_launcher", [False, True])
-def test_staged_source_is_exactly_selected_ref_not_main(broken, monkeypatch, changed_launcher):
+def test_staged_source_is_exactly_selected_ref_not_main(
+    broken: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, changed_launcher: bool,
+) -> None:
     if changed_launcher:
         broken.stub.write_bytes(b"damaged registered Manager command\n")
-    calls = []
-    environments = []
+    calls: list[list[str]] = []
+    environments: list[dict[str, str]] = []
 
-    def run(arguments, *, cwd, **kwargs):
+    def run(
+        arguments: list[str], *, cwd: Path, env: dict[str, str], **_kwargs: object,
+    ) -> subprocess.CompletedProcess[str]:
         calls.append(arguments)
-        environments.append(kwargs["env"])
+        environments.append(env)
         if "checkout" in arguments:
             entry = cwd / "worktree-manager" / "scripts" / "runtime_install.py"
             entry.parent.mkdir(parents=True)
@@ -523,14 +657,16 @@ def test_staged_source_is_exactly_selected_ref_not_main(broken, monkeypatch, cha
 
 
 @pytest.mark.parametrize("failed_operation", ["init", "fetch"])
-def test_source_auth_use_requires_a_launched_fetch(broken, monkeypatch, failed_operation):
-    used = []
+def test_source_auth_use_requires_a_launched_fetch(
+    broken: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, failed_operation: str,
+) -> None:
+    used: list[str] = []
     monkeypatch.setattr(
         recovery, "_source_environment",
         lambda adoption, cwd, env: (env, lambda: used.append("fetch")),
     )
 
-    def run(arguments, **kwargs):
+    def run(arguments: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(arguments, int(failed_operation in arguments), "refused")
 
     monkeypatch.setattr(recovery, "_run", run)
@@ -540,13 +676,19 @@ def test_source_auth_use_requires_a_launched_fetch(broken, monkeypatch, failed_o
     assert (broken.root / "current-version").read_text() == "0.6.35-dev1"
 
 
-def test_manager_auth_uses_its_source_and_records_fallback_use(adopted, monkeypatch):
+def test_manager_auth_uses_its_source_and_records_fallback_use(
+    adopted: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_worktrees import update_auth as auth, update_auth_context as context, update_events
 
-    selected = recovery.adopted_manager().with_source()
-    sources, results, uses = [], [], []
+    admission = recovery.adopted_manager()
+    assert admission is not None
+    selected = admission.with_source()
+    sources: list[tuple[str, str, dict[str, object]]] = []
+    results: list[tuple[object, dict[str, object]]] = []
+    uses: list[dict[str, object]] = []
 
-    def source(identity, url, **kwargs):
+    def source(identity: str, url: str, **kwargs: object) -> SimpleNamespace:
         sources.append((identity, url, kwargs))
         return SimpleNamespace(id=identity)
 
@@ -579,10 +721,12 @@ def test_manager_auth_uses_its_source_and_records_fallback_use(adopted, monkeypa
 @pytest.mark.parametrize("name,version", [
     ("foreign-package", "2.0.0"), ("copilot-extensions-worktree-manager", "0.0.1"),
 ])
-def test_selected_target_contract_refuses_before_constructor(broken, monkeypatch, name, version):
-    calls = []
+def test_selected_target_contract_refuses_before_constructor(
+    broken: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, name: str, version: str,
+) -> None:
+    calls: list[list[str]] = []
 
-    def run(arguments, *, cwd, **kwargs):
+    def run(arguments: list[str], *, cwd: Path, **_kwargs: object) -> subprocess.CompletedProcess[str]:
         calls.append(arguments)
         if "checkout" in arguments:
             payload = cwd / "worktree-manager"

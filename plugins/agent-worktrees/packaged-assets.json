@@ -10,7 +10,7 @@
     {
       "canonicalDir": "worktree-manager/src/worktree_manager",
       "payloadDir": "scripts/project-manager-release",
-      "files": ["runtime_source_release.py"]
+      "files": ["runtime_source_release.py", "runtime_recovery.py"]
     },
     {
       "canonicalDir": "tools",

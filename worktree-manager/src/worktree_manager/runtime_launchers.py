@@ -1,6 +1,60 @@
 """Manager-owned native launchers for retained and compatible legacy runtimes."""
 
 import base64
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+from types import ModuleType
+
+
+def application_renderer(slot: Path) -> ModuleType:
+    script = slot / "runtime_application_binstubs.py"
+    spec = importlib.util.spec_from_file_location("_manager_application_binstubs", script)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("Manager application launchers are unavailable")
+    launchers = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(launchers)
+    return launchers
+
+
+def application_binstubs(slot: Path) -> dict[str, str]:
+    from .self_install_recovery_targets import MANAGER_COMMANDS
+
+    launchers = application_renderer(slot)
+    declaration = slot / "application.json"
+    record = json.loads(declaration.read_text(encoding="utf-8")) if declaration.exists() else {}
+    if not isinstance(record, dict):
+        raise ValueError("Manager application declaration must be an object")
+    commands = record.get("commands", ["worktree-manager"])
+    if (
+        not isinstance(commands, list) or not commands
+        or any(not isinstance(command, str) or command not in MANAGER_COMMANDS for command in commands)
+        or "worktree-manager" not in commands or len(set(commands)) != len(commands)
+    ):
+        raise ValueError("Manager application must name supported, unique commands and include Manager")
+    contents: dict[str, str] = {}
+    for command in commands:
+        contents.update(launchers.global_binstubs(
+            command, "WORKTREE_MANAGER_ROOT", ".worktree-manager", root=slot.parent.parent,
+        ))
+    return contents
+
+
+def legacy_binstubs(root: Path | None) -> dict[str, str]:
+    contents = ({"worktree-manager.cmd": _cmd_binstub(), "worktree-manager.ps1": _ps1_binstub()}
+                if os.name == "nt" else {})
+    contents["worktree-manager"] = _sh_binstub()
+    if root is None:
+        return contents
+    identity = hashlib.sha256(os.fsencode(os.path.normcase(os.path.abspath(root)))).hexdigest()
+    return {
+        name: body + (f"rem manager-installation: {identity}\r\n" if name.endswith(".cmd")
+                      else f"# manager-installation: {identity}\n")
+        for name, body in contents.items()
+    }
+
 
 _CACHE_SELECTOR_SH = (
     "import sys\n"

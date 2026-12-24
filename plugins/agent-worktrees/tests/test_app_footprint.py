@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import importlib
 from pathlib import Path
 import shutil
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_worktrees import app_footprint, config, registry_paths, status_monitor_cutover, status_monitor_runtime
+from test_manager_provider_card import write_application_binstub
 
 REPO = Path(__file__).resolve().parents[3]
 
@@ -277,7 +279,10 @@ def test_e18_app_footprint_discovers_machine_control_plane_provider_and_manager_
     machine_dir = profile / ".agent-worktrees" / "control-plane-providers.d"
     machine_dir.mkdir(parents=True)
     manager_root = suite / "apps" / "worktree-manager"
-    manager_cmd = str(profile / ".local" / "bin" / "worktree-manager.cmd")
+    manager_cmd = str(profile / ".local" / "bin" / (
+        "worktree-manager.cmd" if os.name == "nt" else "worktree-manager"
+    ))
+    write_application_binstub(Path(manager_cmd), manager_root, monkeypatch)
     (machine_dir / "worktree-manager.json").write_text(json.dumps({
         "schema_version": 1,
         "provider": "worktree-manager",
@@ -296,8 +301,7 @@ def test_e18_app_footprint_discovers_machine_control_plane_provider_and_manager_
     assert manifest.provider == "worktree-manager"
     assert manifest.command == (manager_cmd,)
 
-    # Repeated _worktree_manager_root() lookups (e.g. per-session mux orphan sweeps)
-    # reuse the stat-validated cache instead of re-parsing manifests on every call.
+    # Root lookups use the installation layout without parsing the card.
     parse_calls = 0
     real_parse = control_plane_providers._parse_control_plane_provider_manifest
 
@@ -307,13 +311,16 @@ def test_e18_app_footprint_discovers_machine_control_plane_provider_and_manager_
         return real_parse(payload, source_path=source_path)
 
     monkeypatch.setattr(control_plane_providers, "_parse_control_plane_provider_manifest", counting_parse)
-    monkeypatch.setattr(control_plane_providers, "_PROVIDER_ROOT_CACHE", None)
     for _ in range(20):
         assert manager_launch_cli._worktree_manager_root() == manager_root
-    assert parse_calls == 1
+    assert parse_calls == 0
 
-    # Editing the manifest invalidates the cached root immediately.
+    # A card cannot select a different root's marker or its older generation.
     alt_root = suite / "apps" / "worktree-manager-alt"
+    (manager_root / "versions" / "2.0.0").mkdir(parents=True)
+    (alt_root / "versions" / "1.0.0").mkdir(parents=True)
+    (manager_root / "current-version").write_text("2.0.0\n", encoding="utf-8")
+    (alt_root / "current-version").write_text("1.0.0\n", encoding="utf-8")
     (machine_dir / "worktree-manager.json").write_text(json.dumps({
         "schema_version": 1,
         "provider": "worktree-manager",
@@ -321,8 +328,10 @@ def test_e18_app_footprint_discovers_machine_control_plane_provider_and_manager_
         "minimum_version": "0.1.0",
         "provider_root": str(alt_root),
     }), encoding="utf-8")
-    assert manager_launch_cli._worktree_manager_root() == alt_root
-    assert parse_calls == 2
+    root = manager_launch_cli._worktree_manager_root()
+    assert root == manager_root
+    assert manager_launch_cli._current_version_slot(root) == (manager_root / "versions" / "2.0.0").resolve()
+    assert parse_calls == 0
 
     # Without a manifest, app-footprint _worktree_manager_root still resolves to suite/apps/worktree-manager.
     (machine_dir / "worktree-manager.json").unlink()
@@ -362,7 +371,10 @@ def test_e18_picker_bootstrap_build_discovers_machine_provider_on_app_footprint(
     )
     machine_dir = profile / ".agent-worktrees" / "control-plane-providers.d"
     machine_dir.mkdir(parents=True)
-    manager_cmd = str(profile / ".local" / "bin" / "worktree-manager.cmd")
+    manager_cmd = str(profile / ".local" / "bin" / (
+        "worktree-manager.cmd" if os.name == "nt" else "worktree-manager"
+    ))
+    write_application_binstub(Path(manager_cmd), suite / "apps" / "worktree-manager", monkeypatch)
     (machine_dir / "worktree-manager.json").write_text(json.dumps({
         "schema_version": 1,
         "provider": "worktree-manager",
@@ -380,6 +392,25 @@ def test_e18_picker_bootstrap_build_discovers_machine_provider_on_app_footprint(
     })
     assert built["bootstrap"]["project"] == "sample"
     assert built["manager_command"] == [manager_cmd, "--resident-picker"]
+
+    custom = tmp_path / "legacy-wrapper"
+    canonical = machine_dir / "worktree-manager.json"
+    canonical.write_text(json.dumps({
+        "schema_version": 1,
+        "provider": "worktree-manager",
+        "command": [str(custom)],
+        "minimum_version": "0.1.0",
+        "resident_picker": {
+            "version": 1, "command": [str(custom), "--resident-picker"],
+            "session": {"version": 1, "root": str(tmp_path / "legacy-manager")},
+        },
+    }), encoding="utf-8")
+    monkeypatch.setattr(control_plane_providers, "_application_layout_selected", lambda: False)
+    legacy = picker_bootstrap_runtime.build({
+        "contract_version": 1, "project": "sample", "cwd": str(anchor),
+    })
+    assert legacy["manager_command"] == [str(custom), "--resident-picker"]
+    assert "manager_session" not in legacy
 
 
 def test_session_start_hook_powershell_resolves_new_footprint_slot_not_legacy(

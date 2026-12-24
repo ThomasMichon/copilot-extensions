@@ -205,12 +205,12 @@ def test_registered_batch_provider_admits_health_and_pins_terminal_receiver(
     registry = tmp_path / "providers"
     registry.mkdir()
     command = [str(provider), prefix]
-    (registry / "worktree-manager.json").write_text(json.dumps({
-        "schema_version": 1, "provider": "worktree-manager", "command": command,
+    (registry / "fixture-manager.json").write_text(json.dumps({
+        "schema_version": 1, "provider": "fixture-manager", "command": command,
         "minimum_version": "0.1.0-dev21",
     }), encoding="utf-8")
     monkeypatch.setenv(launch._CONTROL_PLANE_PROVIDERS_DIR_ENV, str(registry))
-    monkeypatch.setenv(launch._CONTROL_PLANE_PROVIDER_ENV, "worktree-manager")
+    monkeypatch.setenv(launch._CONTROL_PLANE_PROVIDER_ENV, "fixture-manager")
     monkeypatch.delenv(terminal_launch.QUERY_ENVIRONMENT, raising=False)
     for foreground in (False, True):
         health = launch._worktree_manager_health(foreground=foreground)
@@ -247,12 +247,12 @@ def test_unsafe_registered_batch_prefix_is_rejected_before_health_or_terminal_la
     registry = tmp_path / "providers"
     registry.mkdir()
     command = [str(provider), prefix]
-    (registry / "worktree-manager.json").write_text(json.dumps({
-        "schema_version": 1, "provider": "worktree-manager", "command": command,
+    (registry / "fixture-manager.json").write_text(json.dumps({
+        "schema_version": 1, "provider": "fixture-manager", "command": command,
         "minimum_version": "0.1.0-dev21",
     }), encoding="utf-8")
     monkeypatch.setenv(launch._CONTROL_PLANE_PROVIDERS_DIR_ENV, str(registry))
-    monkeypatch.setenv(launch._CONTROL_PLANE_PROVIDER_ENV, "worktree-manager")
+    monkeypatch.setenv(launch._CONTROL_PLANE_PROVIDER_ENV, "fixture-manager")
     def unexpected_launch(*_args: object, **_options: object) -> NoReturn:
         pytest.fail("unsafe batch prefix reached a subprocess launch boundary")
 
@@ -324,12 +324,12 @@ def test_real_invalid_utf8_probe_rejects_version_and_uses_normal_fallback_once(
     command = [sys.executable, "-I", "-S", "-B", "-c", script]
     registry = tmp_path / "providers"
     registry.mkdir()
-    (registry / "worktree-manager.json").write_text(json.dumps({
-        "schema_version": 1, "provider": "worktree-manager", "command": command,
+    (registry / "fixture-manager.json").write_text(json.dumps({
+        "schema_version": 1, "provider": "fixture-manager", "command": command,
         "minimum_version": "0.1.0-dev21",
     }), encoding="utf-8")
     monkeypatch.setenv(launch._CONTROL_PLANE_PROVIDERS_DIR_ENV, str(registry))
-    monkeypatch.setenv(launch._CONTROL_PLANE_PROVIDER_ENV, "worktree-manager")
+    monkeypatch.setenv(launch._CONTROL_PLANE_PROVIDER_ENV, "fixture-manager")
     monkeypatch.setattr(core, "_is_noninteractive_invocation", lambda: False)
     monkeypatch.setattr(core, "_is_headless_project", lambda: False)
     monkeypatch.setattr(core, "_bundled_picker_available", lambda: fallback == "bundled")

@@ -117,6 +117,7 @@ def prepare_runtime_candidate(data: dict[str, Any]) -> None:
     uninstall.seal_inventory(
         slot, frontdoors=_expected_binstub_contents(
             application_slot=slot if (slot / "application.json").is_file() else None,
+            root=slot.parent.parent,
         ),
         provider=_expected_control_plane_provider_manifest(root=slot.parent.parent),
         on_progress=_completed_progress("inventory"),

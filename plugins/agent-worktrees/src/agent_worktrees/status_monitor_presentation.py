@@ -14,6 +14,7 @@ from typing import Any, cast
 from agent_remote_driver.mux_creation import is_psmux
 
 from . import config as cfg, config_cache, push_timeout
+from .mux_status_link import manager_mux_scan
 from . import status_bar_cli, status_monitor_native, status_monitor_runtime
 from .closure_descriptor import interpret_descriptor_payload
 from .monitor_projection_cache import ProjectedSegments, SegmentOwner
@@ -156,6 +157,7 @@ def _native_entry(entry: dict[str, Any], observed: tuple[int, str]) -> dict[str,
     return None
 
 
+@manager_mux_scan()
 def run_monitor_sweep(
     sweep: Callable[..., int], mux_bin: str | None, token: str, prefix: str,
     ctx_done: set[str], *, progress: PresentationProgress | None = None,

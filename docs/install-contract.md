@@ -80,6 +80,77 @@ records the read-only default, new app-root selection and failure boundaries.
 This initial consumer is not complete promotion/Manager-reference adoption;
 the receiving effort retains those pending gates.
 
+The built-in Manager provider registration is a regenerable, versionless
+discovery card. It names the stable binstub and a constant compatibility
+floor, not a selected slot or a content proof. The installer reconciles
+the card after selector publication, while still holding the frontdoor
+leases, and warns if it cannot refresh it. The card itself is not a
+transactional target or an ownership proof.
+Doctor reports a missing, stale, or foreign-owned card as a separate
+diagnostic without marking the installed core unavailable.
+Uninstall uses private, root- and generation-bound publication evidence for
+the exact shared files the installer created. Matching versionless launcher
+bytes and a discovery card cannot prove that those files still belong to that
+installation. Missing or foreign cards are preserved and do not block
+withdrawal of otherwise proved commands.
+Worktrees derives the Manager installation root from its own selected
+layout (or an explicit root override) for slot lookup, resident Picker
+attachment, and mux status and discovery. Registration that pins a slot
+under the selected Manager's `versions` directory is refused.
+Application installations also require the standard
+versionless profile binstub; legacy registrations retain custom command
+support and the existing minimum-version health check.
+When the profile binstub ignores an inherited footprint root, including a
+sibling under the profile's `apps` directory, its baked root must match the
+selected Manager installation.
+Application update admission binds to the selected root rather than the
+card, including when discovery is unavailable. Multiple built-in
+advertisements for that application remain advisory; alternate provider
+changes still invalidate the update's selection. Automatic updates that follow
+the profile leave that root unpinned so the live update policy still applies.
+Bootstrap verifies the selected package and independently attributable bytes
+for every command it may replace. Explicitly selected alternate providers
+are not replaced.
+
+An application Manager is repaired through the Manager application update
+owner with prepared inputs. Worktrees refuses raw-payload recovery for a
+selected application instead of replacing its frontdoor with a legacy one.
+When bootstrap can still verify the selected application and its launchers,
+it hands the ordinary update to that application rather than installing the
+raw bootstrap payload. Unverified application repair still requires prepared
+inputs. Native frontdoors leave final admission and discovery-card repair to
+that installer; they do not treat a damaged canonical card as an alternate
+provider or count it as a second legacy alias.
+An explicit bootstrap repair with live Update Driver custody can settle an
+unresponsive incoming mux daemon from an interrupted publication. It checks
+the recorded route, slot, launch arguments and native process identity under
+cutover custody, rechecks health immediately before termination, and requires
+confirmed exit before recovering selectors. For a healthy incoming daemon,
+the owner can archive an exact exited cutover's record and finish publication
+without restarting it. A record with a predecessor needs an explicit
+no-drain flag; legacy records without that flag retain their drain evidence.
+Stateful or unproven cutover records remain fenced.
+Unattended updates and ambiguous ownership or health do not authorize a stop.
+Rollback restores owned shared and root-local launchers from transaction
+journals without relying on the interrupted slot still being complete.
+An unacknowledged route change preserves those journals for the next update.
+The transaction identity survives retries that open a fresh selector workspace.
+Older installers refuse journals with this new binding; use the updated
+installation owner to settle an in-flight publication before downgrading.
+The project publisher records its own PID and native birth before changing
+the installation. A separate attempt-bound marker precedes installation
+effects. An explicit retry can archive unclaimed staging under the claim lease
+or staging claimed by an exited child with a durable construction-settlement
+record. It rechecks a root-bound publication before probing the shared launcher
+and can settle an exited publisher that never crossed the effect boundary.
+Writing a rollback preimage does not authorize any frontdoor or daemon change;
+the effect marker must follow that preimage but precede the change.
+Attempts that may have made changes still require journal-based recovery. Commit and verified
+recovery record the outcome in the private workspace before retiring launcher
+journals. That receipt can finish a later retry after journal removal but
+before workspace archival. Unconfirmed exit or missing outcome evidence fences
+staging rather than authorizing another publication.
+
 On Windows, Manager frontdoor publication creates new user-profile command
 and provider directories with the token user as owner and a protected
 DACL. File staging uses the same policy for forward publication and
@@ -2649,7 +2720,8 @@ and rollback custody, and runs completion/mux activation under the constructed
 Manager interpreter. It does not import application dependencies into the
 stdlib bootstrap interpreter or recursively run the full update flow. Adoption
 is reverified before publication; failed activation restores both selectors
-using canonical publication receipts.
+using canonical publication receipts. Post-repair health and registration
+checks stay bound to the admitted root, including a nondefault legacy root.
 
 The Worktree Manager consumes the same report through its existing engine JSON
 process seam before its own Git fetch. Its engine environment preserves an
@@ -2691,6 +2763,27 @@ emits new syntax against an older selected provider. Missing/invalid capability
 or unsupported legacy ownership gives explicit refusal without reconstruction;
 existing install/update behavior remains available.
 
+When a project prepares a verified Manager release on behalf of an older
+installation, the prepared candidate publishes its own launchers and selectors
+using the project's adoption verifier. Release preparation is cancellable on
+Windows and POSIX. If staging cleanup cannot be confirmed, the Update Driver
+worker holds the incumbent and adoption evidence while retrying native cleanup.
+If native cleanup cannot be retried safely, staging reports the refusal and
+leaves a workspace fence and its evidence for the cleanup owner.
+A later worker archives prior evidence only after the recorded owner exits
+and a durable phase proves staging never started or already settled.
+After staging, the worker revalidates and retains the candidate and waits for
+the publisher itself, not for output handles inherited by its descendants. It
+does not cancel publication on inactivity or foreground detachment. The
+ordinary foreground update observes the durable request; interrupting that
+wait, or submitting with `--detach`, leaves the worker and its custody intact.
+On Windows, publication and reconciliation launch from the volume root, with
+absolute arguments binding them to the Manager installation. Candidates
+without the adopted publication contract refuse before activation. If the
+settled outcome cannot prove publication, the worker reports it as unknown
+rather than authorizing a retry. Prepared application repair checks every
+shared command it may replace, including secondary launchers.
+
 Construction seals an attributable per-slot inventory before completion.
 The inventory is created privately even under a permissive POSIX umask.
 Manager-owned child interpreters, including daemon, configuration and demo
@@ -2698,7 +2791,44 @@ self-reexecution, disable bytecode writes to preserve that seal.
 Removal validates all present generations and integrations, then revalidates
 under canonical construction, exclusive retention and publication custody.
 Manager frontdoor publication uses that same publication authority. The
-daemon's existing spawn lease prevents ordinary service startup during removal;
+publisher atomically replaces shared launchers and records their physical
+identities in a private root-local
+`.manager-frontdoors.json` outside the sealed slot. Current removal refuses
+present shared frontdoors without a valid matching proof; a legacy sealed
+installation must republish its own frontdoors with an updated installer
+before retrying removal. Legacy shared launchers are byte-distinct across roots,
+so even an older uninstaller using a stale card and byte comparison refuses
+a different root's launchers. Current removal accepts a retained untagged
+inventory only if the physical publication proof matches and stripping the
+expected root tag reproduces the sealed digest. A new generation carries the
+previous physical proof for omitted optional launchers so removal can clean
+up only those unchanged files. When no shared launcher remains, damaged or stale
+proof is preserved without blocking removal of verified slots. An owned
+discovery card is cleaned up separately under the writer's target lease after
+required removal; a changed or
+read-only registration cannot make removal incomplete. An older installer or
+uninstaller does not enforce the new proof contract. Before starting an incoming Manager, the installer
+retains incumbent launchers under publication custody. Private rollback
+records bind the replacement and both selector preimages so the next installer
+can restore the original identity after an uncommitted replacement or release
+it after confirmed selection. The next installer uses the same selector
+receipts under the selector lease to reverse a provably partial write before
+reconciling launchers. The publisher keeps those receipts until the dependent
+launcher journals are gone. Ambiguous changes preserve the rollback evidence.
+A verified incoming daemon route makes recovery forward-only for its exact
+generation. The next update finishes that publication before admitting a newer
+generation. Positive native exit evidence instead permits rollback and a
+normal cold start. A shared launcher journal is settled under its verified
+original installation, including its root-local commands, even when the new
+update targets the other footprint. If a new hard link is unavailable, the
+publisher journals a no-clobber move of the original launcher before writing
+its replacement, preserving the original identity and any unrelated links.
+The publisher keeps already-matching launcher objects on a retry
+and records absent preimages so it can also undo a launcher it created.
+A committed installation with unavailable proof storage
+warns without undoing selection; republishing repairs the proof before removal.
+The daemon's existing spawn lease prevents ordinary
+service startup during removal;
 live/unknown lifecycle custody refuses, while settled routing history and
 persistent control files remain intact. No parallel selector, service or
 force-cleared lock is introduced.

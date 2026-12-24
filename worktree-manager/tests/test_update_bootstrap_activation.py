@@ -66,7 +66,7 @@ def constructed_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Simpl
     monkeypatch.setattr(installer, "_installation_custody", lambda: nullcontext(object()))
     monkeypatch.setattr(self_install, "needs_install", lambda *args: True)
     monkeypatch.setattr(self_install, "clean_legacy_artifacts", lambda *args: [])
-    monkeypatch.setattr(self_install, "_deploy_binstubs", lambda: ())
+    monkeypatch.setattr(self_install, "_deploy_binstubs", lambda **_: [])
     monkeypatch.setattr(self_install, "_write_control_plane_provider_manifest", lambda *args, **kwargs: None)
     monkeypatch.setitem(
         sys.modules, "update_entry",
