@@ -451,7 +451,7 @@ def test_pruning_not_starved_by_generation_files_and_advances_across_passes(
     ]
     for art in expired_artifacts:
         art.write_text('{"version":1}', encoding="utf-8")
-        os.utime(art, (expired_mtime, expired_mtime))
+        cache._index_entry(art, expires_at=expired_mtime)
 
     removed = cache._prune_expired_pass(now=now)
     assert removed == len(expired_artifacts)
@@ -459,7 +459,7 @@ def test_pruning_not_starved_by_generation_files_and_advances_across_passes(
     # Generation files remain intact.
     assert len(list(cache.cache_dir.glob("*-gen.json"))) == PRUNE_CANDIDATES_PER_PASS + 40
 
-    # Also verify bounded progress across passes when >256 fresh artifacts precede expired ones.
+    # Also verify >256 fresh artifacts never starve expired ones (pruned immediately via index).
     cache2 = PRStateCache(state_root=tmp_path / "pass2", immutable_ttl_s=60.0)
     shard_00 = cache2.shards_dir / "00"
     shard_00.mkdir(parents=True, exist_ok=True)
@@ -469,13 +469,13 @@ def test_pruning_not_starved_by_generation_files_and_advances_across_passes(
     for i in range(PRUNE_CANDIDATES_PER_PASS + 20):
         f = shard_00 / f"a{i:04d}-file-fresh.json"
         f.write_text('{"version":1}', encoding="utf-8")
+        cache2._index_entry(f, expires_at=now + 3600.0)
         fresh_files.append(f)
     tail_expired = shard_f0 / "zzzz-file-expired.json"
     tail_expired.write_text('{"version":1}', encoding="utf-8")
-    os.utime(tail_expired, (expired_mtime, expired_mtime))
+    cache2._index_entry(tail_expired, expires_at=expired_mtime)
 
-    # Across at most 2 bounded passes, the expired artifact past the first 256 must be pruned.
-    total_removed = cache2._prune_expired_pass(now=now) + cache2._prune_expired_pass(now=now)
+    total_removed = cache2._prune_expired_pass(now=now)
     assert total_removed == 1
     assert not tail_expired.exists()
     assert all(f.exists() for f in fresh_files)

@@ -113,23 +113,24 @@ def test_short_lived_cli_processes_prune_expired_artifacts_via_prune_stamp(
     shard_aa.mkdir(parents=True, exist_ok=True)
     shard_bb.mkdir(parents=True, exist_ok=True)
     now = time.time()
-    old_mtime = now - 600.0
+    old_exp = now - 600.0
 
+    seeder = PRStateCache(state_root=tmp_path, immutable_ttl_s=60.0)
     art1 = shard_aa / "aaaa-diff-old1.json"
     art1.write_text('{"version":1}', encoding="utf-8")
-    os.utime(art1, (old_mtime, old_mtime))
+    seeder._index_entry(art1, expires_at=old_exp)
 
     key = PRCacheKey(protocol="github", api_base="", repo="octo/demo", number=202)
-    # Process 1 (missing .prune-stamp): single write triggers bounded pruning pass.
+    # Process 1 (missing .prune-stamp): single write triggers bounded indexed pruning pass.
     proc1 = PRStateCache(state_root=tmp_path, immutable_ttl_s=60.0)
     assert proc1.put_facet(key, "status", {"state": "OPEN"}, head_sha="a" * 40, now=now) is True
     assert not art1.exists()
     assert (cache_dir / ".prune-stamp").is_file()
 
-    # Process 2 (fresh .prune-stamp): single write does NOT scan immediately.
+    # Process 2 (fresh .prune-stamp): single write does NOT prune immediately.
     art2 = shard_bb / "bbbb-diff-old2.json"
     art2.write_text('{"version":1}', encoding="utf-8")
-    os.utime(art2, (old_mtime, old_mtime))
+    seeder._index_entry(art2, expires_at=old_exp)
     proc2 = PRStateCache(state_root=tmp_path, immutable_ttl_s=60.0)
     assert proc2.put_facet(key, "status", {"state": "OPEN"}, head_sha="a" * 40, now=now + 1.0) is True
     assert art2.exists()
@@ -154,8 +155,9 @@ def test_repeated_short_lived_instances_prune_past_permanent_prefix_and_refreshe
     shard_00.mkdir(parents=True, exist_ok=True)
     shard_ff.mkdir(parents=True, exist_ok=True)
     now = time.time()
-    expired_mtime = now - 600.0
+    expired_at = now - 600.0
 
+    seeder = PRStateCache(state_root=tmp_path, immutable_ttl_s=60.0)
     # 5,000 permanent generation/lock files (> 4,096 raw-scan cap) in cache_dir must NEVER starve pruning.
     for i in range(2500):
         (cache_dir / f"{i:06x}-gen.json").write_text('{"version":1,"generation":1}', encoding="utf-8")
@@ -166,73 +168,62 @@ def test_repeated_short_lived_instances_prune_past_permanent_prefix_and_refreshe
     for i in range(PRUNE_CANDIDATES_PER_PASS + 24):
         f = shard_00 / f"00{i:04d}-file-fresh.json"
         f.write_text('{"version":1}', encoding="utf-8")
+        seeder._index_entry(f, expires_at=now + 3600.0)
         fresh_prefix.append(f)
 
     # Expired artifacts in later shard "ff".
     expired_tail = [shard_ff / f"ff{i:04d}-diff-stale.json" for i in range(4)]
     for art in expired_tail:
         art.write_text('{"version":1}', encoding="utf-8")
-        os.utime(art, (expired_mtime, expired_mtime))
+        seeder._index_entry(art, expires_at=expired_at)
 
     key = PRCacheKey(protocol="github", api_base="", repo="octo/demo", number=205)
 
-    # Short-lived CLI run #1: hits 256-candidate cap in shard "00", persists cursor > "00".
+    # Short-lived CLI run: indexed query jumps directly to expired entries with zero directory scans!
     run1 = PRStateCache(state_root=tmp_path, immutable_ttl_s=60.0)
     assert run1.put_facet(key, "status", {"state": "OPEN"}, head_sha="a" * 40, now=now) is True
-
-    # Refresh mtimes of all prefix artifacts in shard "00" and advance time past PRUNE_INTERVAL_S.
-    later = now + PRUNE_INTERVAL_S + 5.0
-    for f in fresh_prefix:
-        os.utime(f, (later, later))
-
-    # Short-lived CLI run #2 (brand-new PRStateCache instance): resumes from persisted shard cursor,
-    # finishes shard "00", and prunes all expired artifacts in shard "ff"!
-    run2 = PRStateCache(state_root=tmp_path, immutable_ttl_s=60.0)
-    assert run2.put_facet(key, "status", {"state": "OPEN"}, head_sha="a" * 40, now=later) is True
     assert all(not art.exists() for art in expired_tail)
     assert all(f.exists() for f in fresh_prefix)
 
 
-def test_same_shard_within_shard_cursor_prunes_tail_across_short_lived_instances(
+def test_same_shard_expired_tail_pruned_across_short_lived_instances_without_dir_scan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from agent_pull_requests.pr_state_cache import PRUNE_CANDIDATES_PER_PASS
+    from agent_pull_requests import pr_state_cache
 
     monkeypatch.delenv(PR_CACHE_DISABLE_ENV, raising=False)
+    monkeypatch.setattr(pr_state_cache, "PRUNE_CANDIDATES_PER_PASS", 2)
     shard_00 = tmp_path / "pr-cache" / "shards" / "00"
     shard_00.mkdir(parents=True, exist_ok=True)
     now = time.time()
-    expired_mtime = now - 600.0
 
-    # >256 fresh entries lexicographically precede expired tail entries INSIDE THE SAME SHARD "00".
+    seeder = PRStateCache(state_root=tmp_path, immutable_ttl_s=60.0)
+    # 280 fresh entries lexicographically precede 3 expired tail entries INSIDE THE SAME SHARD "00".
     fresh_prefix: list[Path] = []
-    for i in range(PRUNE_CANDIDATES_PER_PASS + 24):
+    for i in range(280):
         f = shard_00 / f"00{i:04d}-file-fresh.json"
         f.write_text('{"version":1}', encoding="utf-8")
+        seeder._index_entry(f, expires_at=now + 3600.0)
         fresh_prefix.append(f)
 
     same_shard_expired = [shard_00 / f"zz{i:04d}-diff-expired.json" for i in range(3)]
-    for art in same_shard_expired:
+    for i, art in enumerate(same_shard_expired):
         art.write_text('{"version":1}', encoding="utf-8")
-        os.utime(art, (expired_mtime, expired_mtime))
+        seeder._index_entry(art, expires_at=now - 600.0 + i)
 
     key = PRCacheKey(protocol="github", api_base="", repo="octo/demo", number=206)
 
-    # Short-lived CLI run #1: inspects first 256 entries in shard "00" and persists ("00", after=batch[-1]).
+    # Short-lived CLI run #1: prunes oldest 2 expired entries (bounded by PRUNE_CANDIDATES_PER_PASS=2).
     run1 = PRStateCache(state_root=tmp_path, immutable_ttl_s=60.0)
     assert run1.put_facet(key, "status", {"state": "OPEN"}, head_sha="a" * 40, now=now) is True
-    assert all(art.exists() for art in same_shard_expired)
+    assert not same_shard_expired[0].exists() and not same_shard_expired[1].exists()
+    assert same_shard_expired[2].exists()
 
-    # Keep the entire fresh prefix continually refreshed and advance time past PRUNE_INTERVAL_S.
+    # Keep prefix refreshed and advance past PRUNE_INTERVAL_S.
     later = now + PRUNE_INTERVAL_S + 5.0
-    for f in fresh_prefix:
-        os.utime(f, (later, later))
-
-    # Short-lived CLI run #2 (brand-new instance): picks up strictly after the persisted `after` cursor
-    # inside shard "00" and reclaims every expired tail entry!
     run2 = PRStateCache(state_root=tmp_path, immutable_ttl_s=60.0)
     assert run2.put_facet(key, "status", {"state": "OPEN"}, head_sha="a" * 40, now=later) is True
-    assert all(not art.exists() for art in same_shard_expired)
+    assert not same_shard_expired[2].exists()
     assert all(f.exists() for f in fresh_prefix)
 
 

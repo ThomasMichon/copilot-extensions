@@ -217,106 +217,62 @@ def test_cached_status_hit_does_not_overwrite_newer_observed_snapshot(
     assert snap_after is not None and snap_after["snapshot"]["head_sha"] == h2
 
 
-def test_pruning_resumes_scandir_iterator_with_strict_per_pass_bound(
+def test_pruning_uses_bounded_expiry_index_with_zero_directory_enumeration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv(PR_CACHE_DISABLE_ENV, raising=False)
-    per_pass_limit = 40
+    per_pass_limit = 10
     monkeypatch.setattr(pr_state_cache, "PRUNE_CANDIDATES_PER_PASS", per_pass_limit)
 
     cache = PRStateCache(state_root=tmp_path, immutable_ttl_s=60.0)
     cache.cache_dir.mkdir(parents=True, exist_ok=True)
     now = time.time()
-    expired_mtime = now - 600.0
 
     gen_count = 260
     for i in range(gen_count):
-        gf = cache.cache_dir / f"0000{i:04d}-gen.json"
-        gf.write_text('{"version":1,"generation":1}', encoding="utf-8")
-        os.utime(gf, (expired_mtime, expired_mtime))
+        (cache.cache_dir / f"0000{i:04d}-gen.json").write_text('{"version":1,"generation":1}', encoding="utf-8")
 
-    # Place fresh artifacts in earlier shards and expired artifacts in a later shard.
-    for shard_hex in ("00", "01", "02"):
-        sd = cache.shards_dir / shard_hex
-        sd.mkdir(parents=True, exist_ok=True)
-        for i in range(30):
-            (sd / f"fresh{i:03d}-diff-ok.json").write_text('{"version":1}', encoding="utf-8")
+    sd = cache.shards_dir / "00"
+    sd.mkdir(parents=True, exist_ok=True)
+    fresh: list[Path] = []
+    for i in range(50):
+        f = sd / f"fresh{i:03d}-diff-ok.json"
+        f.write_text('{"version":1}', encoding="utf-8")
+        cache._index_entry(f, expires_at=now + 3600.0)
+        fresh.append(f)
+
     tail_shard = cache.shards_dir / "ff"
     tail_shard.mkdir(parents=True, exist_ok=True)
-    expired = [tail_shard / f"zzzz{i:04d}-diff-deadbeef.json" for i in range(5)]
-    for art in expired:
+    expired = [tail_shard / f"zzzz{i:04d}-diff-deadbeef.json" for i in range(25)]
+    for i, art in enumerate(expired):
         art.write_text('{"version":1}', encoding="utf-8")
-        os.utime(art, (expired_mtime, expired_mtime))
+        cache._index_entry(art, expires_at=now - 600.0 + i)
 
-    pass_stat_counts: list[int] = []
-    cur_stats = {"n": 0}
+    # Assert ZERO directory enumeration occurs during pruning passes!
+    def _forbid_dir_scan(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("pruning must not enumerate directories via scandir/listdir")
+
     real_scandir = os.scandir
+    real_listdir = os.listdir
+    monkeypatch.setattr(os, "scandir", _forbid_dir_scan)
+    monkeypatch.setattr(os, "listdir", _forbid_dir_scan)
+    try:
+        removed_1 = cache._prune_expired_pass(now=now)
+        removed_2 = cache._prune_expired_pass(now=now)
+        removed_3 = cache._prune_expired_pass(now=now)
+        removed_4 = cache._prune_expired_pass(now=now)
+    finally:
+        monkeypatch.setattr(os, "scandir", real_scandir)
+        monkeypatch.setattr(os, "listdir", real_listdir)
 
-    class _TrackingEntry:
-        def __init__(self, inner: os.DirEntry[str]) -> None:
-            self._inner = inner
-            self.name = inner.name
-            self.path = inner.path
-
-        def is_symlink(self) -> bool:
-            return self._inner.is_symlink()
-
-        def is_dir(self, *, follow_symlinks: bool = True) -> bool:
-            return self._inner.is_dir(follow_symlinks=follow_symlinks)
-
-        def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
-            cur_stats["n"] += 1
-            return self._inner.stat(follow_symlinks=follow_symlinks)
-
-    class _CountingIter:
-        def __init__(self, inner: Any, track_stats: bool) -> None:
-            self._inner = inner
-            self._track = track_stats
-            self.closed = False
-
-        def __iter__(self) -> _CountingIter:
-            return self
-
-        def __next__(self) -> Any:
-            item = next(self._inner)
-            return _TrackingEntry(item) if self._track else item
-
-        def close(self) -> None:
-            self.closed = True
-            self._inner.close()
-
-        def __enter__(self) -> _CountingIter:
-            return self
-
-        def __exit__(self, *_exc: Any) -> None:
-            self.close()
-
-    holders: list[_CountingIter] = []
-
-    def _wrapped_scandir(path: Any) -> Any:
-        is_shard_dir = Path(path).parent == cache.shards_dir
-        wrapped = _CountingIter(real_scandir(path), track_stats=is_shard_dir)
-        holders.append(wrapped)
-        return wrapped
-
-    monkeypatch.setattr(os, "scandir", _wrapped_scandir)
-
-    total_removed = 0
-    for _ in range(10):
-        cur_stats["n"] = 0
-        total_removed += cache._prune_expired_pass(now=now)
-        pass_stat_counts.append(cur_stats["n"])
-        if all(not art.exists() for art in expired):
-            break
-    monkeypatch.setattr(os, "scandir", real_scandir)
-
-    assert total_removed == len(expired)
+    # Each pass processes strictly <= per_pass_limit rows (oldest first) and drains cleanly.
+    assert removed_1 == 10
+    assert removed_2 == 10
+    assert removed_3 == 5
+    assert removed_4 == 0
     assert all(not art.exists() for art in expired)
+    assert all(f.exists() for f in fresh)
     assert len(list(cache.cache_dir.glob("*-gen.json"))) == gen_count
-    assert all(h.closed for h in holders)
-    # Every pass stayed strictly bounded at per_pass_limit candidate stat calls.
-    assert all(c <= per_pass_limit for c in pass_stat_counts)
-    assert len(pass_stat_counts) >= 3
     cache.close()
 
 

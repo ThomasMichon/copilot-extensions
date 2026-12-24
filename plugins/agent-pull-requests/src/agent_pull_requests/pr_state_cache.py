@@ -34,8 +34,10 @@ from typing import Any
 
 from .dynamic_subscriptions import _normalize_api_base
 from .pr_state_cache_helpers import (
+    _ExpiryIndex,
     _is_unsafe_path,
     _lock_fd_nonblocking,
+    _safe_cache_target,
     _subkey_digest,
     _thread_lock_for,
     _unlock_fd,
@@ -129,6 +131,7 @@ class PRStateCache:
         root = state_root if state_root is not None else state_dir()
         self._cache_dir = Path(root) / "pr-cache"
         self._shards_dir = self._cache_dir / "shards"
+        self._expiry_index = _ExpiryIndex(self._cache_dir)
         self._mutable_ttl_s = mutable_ttl_s
         self._immutable_ttl_s = immutable_ttl_s
         self._lock = threading.Lock()
@@ -273,134 +276,53 @@ class PRStateCache:
         while len(self._mem) > MAX_MEM_ENTRIES:
             self._mem.popitem(last=False)
 
-    def _read_prune_cursor(self) -> tuple[str, str, float | None]:
+    def _rel_path(self, path: Path) -> str:
+        try:
+            return path.relative_to(self._cache_dir).as_posix()
+        except ValueError:
+            return ""
+
+    def _index_entry(self, path: Path, *, expires_at: float) -> None:
+        rel = self._rel_path(path)
+        if rel:
+            self._expiry_index.upsert(rel, expires_at)
+
+    def _read_prune_stamp_mtime(self) -> float | None:
         stamp = self._prune_stamp_path()
         if _is_unsafe_path(self._cache_dir) or _is_unsafe_path(stamp):
-            return "00", "", None
+            return None
         try:
-            st = stamp.stat(follow_symlinks=False)
-            mtime: float | None = float(st.st_mtime)
+            return float(stamp.stat(follow_symlinks=False).st_mtime)
         except OSError:
-            return "00", "", None
-        shard = "00"
-        after = ""
-        try:
-            require_private(stamp)
-            loaded = json.loads(stamp.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                raw = str(loaded.get("shard") or "").strip().lower()
-                if len(raw) == 2 and all(ch in "0123456789abcdef" for ch in raw):
-                    shard = raw
-                raw_after = loaded.get("after")
-                if isinstance(raw_after, str):
-                    after = raw_after
-        except (PermissionError, OSError, UnicodeDecodeError, ValueError):
-            pass
-        return shard, after, mtime
+            return None
 
-    def _write_prune_cursor(self, *, next_shard: str, after: str, now: float) -> None:
+    def _touch_prune_stamp(self, *, now: float) -> None:
         stamp = self._prune_stamp_path()
         if _is_unsafe_path(self._cache_dir) or _is_unsafe_path(stamp):
             return
         try:
-            write_private(
-                stamp,
-                {"version": 1, "shard": next_shard, "after": after, "ts": now},
-                replace=True,
-                create_parent=True,
-            )
+            write_private(stamp, {"version": 1, "ts": now}, replace=True, create_parent=True)
             os.utime(stamp, (now, now))
         except (PermissionError, OSError, StateCommitUncertain):
             pass
 
-    def _list_existing_shards(self) -> list[str]:
-        if _is_unsafe_path(self._cache_dir) or _is_unsafe_path(self._shards_dir):
-            return []
-        if not self._shards_dir.is_dir():
-            return []
-        names: list[str] = []
-        try:
-            with os.scandir(self._shards_dir) as it:
-                for entry in it:
-                    name = entry.name
-                    if (
-                        len(name) == 2
-                        and all(ch in "0123456789abcdef" for ch in name)
-                        and not entry.is_symlink()
-                        and entry.is_dir(follow_symlinks=False)
-                    ):
-                        names.append(name)
-        except OSError:
-            return []
-        names.sort()
-        return names
-
     def _prune_expired_pass(self, *, now: float) -> int:
-        if _is_unsafe_path(self._cache_dir) or _is_unsafe_path(self._shards_dir):
+        if _is_unsafe_path(self._cache_dir):
             return 0
-        max_mut = max(self._effective_mutable_ttl(None), DEFAULT_MUTABLE_TTL_S) * 4.0
         removed = 0
-        examined_candidates = 0
-        scanned_raw = 0
         with self._prune_lock:
-            shards = self._list_existing_shards()
-            if not shards:
-                self._write_prune_cursor(next_shard="00", after="", now=now)
-                return 0
-            cursor_shard, cursor_after, _ = self._read_prune_cursor()
-            start_idx = next((i for i, s in enumerate(shards) if s >= cursor_shard), 0)
-            next_shard = "00"
-            next_after = ""
-            for offset in range(len(shards)):
-                shard_name = shards[(start_idx + offset) % len(shards)]
-                shard_path = self._shards_dir / shard_name
-                if _is_unsafe_path(shard_path):
+            expired_rels = self._expiry_index.pop_expired(now=now, limit=PRUNE_CANDIDATES_PER_PASS)
+            for rel in expired_rels:
+                target = _safe_cache_target(self._cache_dir, rel)
+                if target is None:
                     continue
-                shard_after = cursor_after if (offset == 0 and shard_name == cursor_shard) else ""
                 try:
-                    with os.scandir(shard_path) as it:
-                        json_entries = [e for e in it if e.name.endswith(".json")]
+                    if target.exists():
+                        target.unlink(missing_ok=True)
+                        removed += 1
                 except OSError:
-                    continue
-                scanned_raw += len(json_entries)
-                json_entries.sort(key=lambda e: e.name)
-                remaining = (
-                    [e for e in json_entries if e.name > shard_after]
-                    if shard_after
-                    else json_entries
-                )
-                budget = max(1, PRUNE_CANDIDATES_PER_PASS - examined_candidates)
-                batch = remaining[:budget]
-                for entry in batch:
-                    try:
-                        if entry.is_symlink():
-                            continue
-                        st = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    examined_candidates += 1
-                    age = now - st.st_mtime
-                    name = entry.name
-                    is_artifact = "-diff-" in name or "-file-" in name or "-merge_base-" in name
-                    limit = self._immutable_ttl_s if is_artifact else max_mut
-                    if age > limit:
-                        try:
-                            Path(entry.path).unlink(missing_ok=True)
-                            removed += 1
-                        except OSError:
-                            pass
-                if len(remaining) > len(batch):
-                    next_shard = shard_name
-                    next_after = batch[-1].name
-                    break
-                if (
-                    scanned_raw >= PRUNE_RAW_SCAN_PER_PASS
-                    or examined_candidates >= PRUNE_CANDIDATES_PER_PASS
-                ):
-                    next_shard = f"{(int(shard_name, 16) + 1) & 0xFF:02x}"
-                    next_after = ""
-                    break
-            self._write_prune_cursor(next_shard=next_shard, after=next_after, now=now)
+                    pass
+            self._touch_prune_stamp(now=now)
         return removed
 
     def _maybe_prune_expired(self, *, now: float) -> None:
@@ -412,7 +334,7 @@ class PRStateCache:
                 due_by_count = True
         due_by_stamp = False
         if not due_by_count:
-            _, _, stamp_mtime = self._read_prune_cursor()
+            stamp_mtime = self._read_prune_stamp_mtime()
             due_by_stamp = stamp_mtime is None or (now - stamp_mtime) >= PRUNE_INTERVAL_S
         if not due_by_count and not due_by_stamp:
             return
@@ -462,6 +384,7 @@ class PRStateCache:
     ) -> None:
         if self._is_unsafe_record_path(path):
             return
+        cur = time.time() if now is None else now
         try:
             write_private(path, record, replace=True, create_parent=True)
         except (PermissionError, OSError, StateCommitUncertain):
@@ -470,8 +393,16 @@ class PRStateCache:
         # bytes on disk with their own stat() signature (avoiding writer races).
         with self._lock:
             self._mem.pop(mem_key, None)
+        name = path.name
+        is_artifact = "-diff-" in name or "-file-" in name or "-merge_base-" in name
+        ttl_limit = (
+            self._immutable_ttl_s
+            if is_artifact
+            else max(self._effective_mutable_ttl(None), DEFAULT_MUTABLE_TTL_S) * 4.0
+        )
+        self._index_entry(path, expires_at=cur + ttl_limit)
         if prune:
-            self._maybe_prune_expired(now=time.time() if now is None else now)
+            self._maybe_prune_expired(now=cur)
 
     # -- Mutable PR facets (status, checks, threads) -----------------------
 
@@ -623,7 +554,7 @@ class PRStateCache:
         mem_key = f"{key.digest()}:diff:{subkey}"
         self._write_record(mem_key, self._record_path(key, "diff", subkey), record, now=cur)
         hint_path = self._diff_hint_path(key)
-        if not _is_unsafe_path(hint_path):
+        if not self._is_unsafe_record_path(hint_path):
             with suppress(PermissionError, OSError, StateCommitUncertain):
                 write_private(
                     hint_path,
@@ -636,6 +567,7 @@ class PRStateCache:
                     replace=True,
                     create_parent=True,
                 )
+                self._index_entry(hint_path, expires_at=cur + self._immutable_ttl_s)
 
     def has_cached_diff(self, key: PRCacheKey, *, now: float | None = None) -> bool:
         """Return True when a non-expired immutable diff artifact exists for ``key``."""
@@ -721,11 +653,12 @@ class PRStateCache:
         mem_key = f"{key.digest()}:file:{subkey}"
         self._write_record(mem_key, self._record_path(key, "file", subkey), record, now=cur)
         hint_path = self._file_hint_path(key, path)
-        if not _is_unsafe_path(hint_path):
+        if not self._is_unsafe_record_path(hint_path):
             with suppress(PermissionError, OSError, StateCommitUncertain):
                 write_private(
                     hint_path, {"version": 1, "cached_at": cur}, replace=True, create_parent=True,
                 )
+                self._index_entry(hint_path, expires_at=cur + self._immutable_ttl_s)
 
     def has_cached_file(self, key: PRCacheKey, *, path: str, now: float | None = None) -> bool:
         """Return True when a non-expired immutable file artifact exists for ``(key, path)``."""
@@ -799,6 +732,7 @@ class PRStateCache:
         """Invalidate mutable facets for ``key`` from memory and disk, bumping generation."""
         target_facets = facets if facets is not None else tuple(sorted(MUTABLE_FACETS))
         removed = 0
+        removed_rels: list[str] = []
         with self._pr_lock(key) as locked:
             if not locked:
                 return -1
@@ -811,13 +745,18 @@ class PRStateCache:
                     if self._mem.pop(mem_key, None) is not None:
                         removed += 1
                 path = self._record_path(key, facet)
-                if not _is_unsafe_path(path):
+                if not self._is_unsafe_record_path(path):
                     try:
                         if path.exists():
                             path.unlink(missing_ok=True)
                             removed += 1
                     except OSError:
                         pass
+                    rel = self._rel_path(path)
+                    if rel:
+                        removed_rels.append(rel)
+        if removed_rels:
+            self._expiry_index.delete(removed_rels)
         return removed
 
 

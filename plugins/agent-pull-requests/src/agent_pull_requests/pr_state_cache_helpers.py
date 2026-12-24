@@ -6,6 +6,7 @@ import copy
 import hashlib
 import json
 import os
+import sqlite3
 import sys
 import threading
 from contextlib import suppress
@@ -199,11 +200,164 @@ def merge_threads_incremental(
     return merged
 
 
+def _safe_cache_target(cache_dir: Path, rel_path: str) -> Path | None:
+    if (
+        not rel_path
+        or rel_path.startswith("/")
+        or "\\" in rel_path
+        or not rel_path.endswith(".json")
+        or rel_path.endswith("-gen.json")
+    ):
+        return None
+    parts = rel_path.split("/")
+    if any(seg in {"", ".", ".."} for seg in parts):
+        return None
+    if _is_unsafe_path(cache_dir):
+        return None
+    cur = cache_dir
+    for seg in parts:
+        cur = cur / seg
+        try:
+            if cur.is_symlink():
+                return None
+        except OSError:
+            return None
+    return cur
+
+
+class _ExpiryIndex:
+    """Owner-private SQLite-WAL expiry index for O(log N + K) pruning with zero dir scans."""
+
+    def __init__(self, cache_dir: Path) -> None:
+        self._cache_dir = cache_dir
+        self._db_path = cache_dir / "expiry-index.sqlite"
+
+    def _is_safe(self) -> bool:
+        if _is_unsafe_path(self._cache_dir) or _is_unsafe_path(self._db_path):
+            return False
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(f"{self._db_path}{suffix}")
+            try:
+                if sidecar.is_symlink():
+                    return False
+            except OSError:
+                return False
+        return True
+
+    def _harden_permissions(self) -> None:
+        if sys.platform == "win32" or os.name == "nt":
+            return
+        with suppress(OSError):
+            os.chmod(self._cache_dir, 0o700)
+        for cand in (self._db_path, Path(f"{self._db_path}-wal"), Path(f"{self._db_path}-shm")):
+            if cand.is_file():
+                with suppress(OSError):
+                    os.chmod(cand, 0o600)
+
+    def _connect(self, *, create: bool) -> sqlite3.Connection | None:
+        if not self._is_safe():
+            return None
+        if not create and not self._db_path.is_file():
+            return None
+        if create:
+            self._cache_dir.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self._db_path), timeout=1.0)
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA busy_timeout=1000")
+            if create:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS cache_entries ("
+                    "rel_path TEXT PRIMARY KEY, expires_at REAL NOT NULL)"
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_cache_entries_expires "
+                    "ON cache_entries (expires_at)"
+                )
+                conn.commit()
+            self._harden_permissions()
+            return conn
+        except sqlite3.Error:
+            with suppress(sqlite3.Error):
+                conn.close()
+            return None
+
+    def upsert(self, rel_path: str, expires_at: float) -> None:
+        try:
+            conn = self._connect(create=True)
+            if conn is None:
+                return
+            try:
+                conn.execute(
+                    "INSERT OR REPLACE INTO cache_entries (rel_path, expires_at) VALUES (?, ?)",
+                    (rel_path, float(expires_at)),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError):
+            pass
+
+    def delete(self, rel_paths: list[str]) -> None:
+        if not rel_paths:
+            return
+        try:
+            conn = self._connect(create=False)
+            if conn is None:
+                return
+            try:
+                conn.executemany(
+                    "DELETE FROM cache_entries WHERE rel_path = ?",
+                    [(p,) for p in rel_paths],
+                )
+                conn.commit()
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError):
+            pass
+
+    def pop_expired(self, *, now: float, limit: int) -> list[str]:
+        """Claim up to ``limit`` expired relative paths (oldest first) for unlinking."""
+        if limit < 1:
+            return []
+        try:
+            conn = self._connect(create=False)
+            if conn is None:
+                return []
+            try:
+                rows = conn.execute(
+                    "SELECT rel_path FROM cache_entries "
+                    "WHERE expires_at <= ? ORDER BY expires_at ASC LIMIT ?",
+                    (float(now), int(limit)),
+                ).fetchall()
+                if not rows:
+                    return []
+                claimed: list[str] = []
+                for (rel_path,) in rows:
+                    if not isinstance(rel_path, str):
+                        continue
+                    cur = conn.execute(
+                        "DELETE FROM cache_entries WHERE rel_path = ? AND expires_at <= ?",
+                        (rel_path, float(now)),
+                    )
+                    if cur.rowcount == 1:
+                        claimed.append(rel_path)
+                conn.commit()
+                return claimed
+            finally:
+                conn.close()
+        except (sqlite3.Error, OSError):
+            return []
+
+
 __all__ = [
+    "_ExpiryIndex",
     "_close_scandir_holder",
     "_is_unsafe_path",
     "_lock_fd_nonblocking",
     "_normalize_anchor_pos",
+    "_safe_cache_target",
     "_subkey_digest",
     "_thread_fingerprint",
     "_thread_lock_for",
