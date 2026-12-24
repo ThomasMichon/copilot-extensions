@@ -1,0 +1,9 @@
+{
+  "comment": "Re-register local managed worktree ACP sessions with agent-worktrees on ordinary resume so session guidance refreshes",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

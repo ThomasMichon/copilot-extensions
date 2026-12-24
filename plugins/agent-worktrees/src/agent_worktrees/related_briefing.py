@@ -373,6 +373,7 @@ def write_related_briefings(
     cwd: str,
     session_id: str | None,
     plugin_related_anchors: list[str] | None = None,
+    active_report: Any = _NOT_GIVEN,
 ) -> list[str]:
     """Write one generated briefing file per related repo for this session.
 
@@ -396,11 +397,11 @@ def write_related_briefings(
         # per-repo using-skill discovery below -- each is a separate
         # *consumer* of the same scan, not a reason to repeat a resolution
         # that re-verifies every adopted project with Git subprocesses.
-        using_skills_report: Any = None
+        using_skills_report: Any = None if active_report is _NOT_GIVEN else active_report
         using_override = bool(os.environ.get(related.INSTALLED_PLUGINS_ENV))
         if plugin_related_anchors is None:
             scan_failed = False
-            if not using_override:
+            if not using_override and active_report is _NOT_GIVEN:
                 try:
                     from . import config as cfg
 
@@ -409,12 +410,6 @@ def write_related_briefings(
                     )
                 except (OSError, ValueError):
                     scan_failed = True
-            # A failed scan must not be retried via installed_plugin_related
-            # _anchors' own "resolve if report is None" fallback -- that
-            # would repeat the same expensive, just-failed resolution. Under
-            # the filesystem-override env var, both this function and
-            # _find_using_skills ignore any report anyway -- skip resolving
-            # one at all rather than computing a value neither consumes.
             plugin_anchors = (
                 []
                 if scan_failed
@@ -525,6 +520,7 @@ def augment_session_message(
     cwd: str,
     session_id: str | None,
     plugin_related_anchors: list[str] | None = None,
+    active_report: Any = _NOT_GIVEN,
 ) -> str:
     """Append agenda guidance and a generated-briefings pointer to a session message.
 
@@ -543,6 +539,7 @@ def augment_session_message(
         names = write_related_briefings(
             config, record, cwd=cwd, session_id=session_id,
             plugin_related_anchors=plugin_related_anchors,
+            active_report=active_report,
         )
         pointer = pointer_line(names)
     except Exception:
