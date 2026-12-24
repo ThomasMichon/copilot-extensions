@@ -121,6 +121,8 @@ or changing conversations:
    `agent-bridge --project <repo> send <bridge-session-id> --key <key> "<prompt>"`.
 3. Only if strict `--no-resume` primary turn admission is required, first
    confirm the inner elevated conversation independently, then pass the
-   primary session's relay `acp_session_id` from `show` (or `resume`) to
-   `--expected-native-session-id` with the same `--key`. Never drop `--key`,
-   pass `--force`, or start a replacement conversation to bypass a mismatch.
+   primary session's relay ID to `--expected-native-session-id` with the same
+   `--key` (`bridge.session_id` in `show --json` — distinct from
+   `bridge.managed_session_id` — or `acp_session_id` in `resume --json`).
+   Never drop `--key`, pass `--force`, or start a replacement conversation to
+   bypass a mismatch.
