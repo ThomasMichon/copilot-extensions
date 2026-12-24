@@ -116,6 +116,9 @@ def test_executable_policy_extension_sanitizes_env_and_merges_barriers(
             "import json, os, sys",
             "doc = json.loads(sys.stdin.read())",
             "assert 'GH_TOKEN' not in os.environ",
+            "assert 'GH_ENTERPRISE_TOKEN' not in os.environ",
+            "assert 'GITHUB_TOKEN' not in os.environ",
+            "assert 'GITHUB_ENTERPRISE_TOKEN' not in os.environ",
             "assert 'AZURE_DEVOPS_EXT_PAT' not in os.environ",
             "print(json.dumps({",
             "    'gates': [{'id': 'latest-iter-approval', 'kind': 'approval', 'satisfied': True}],",
@@ -126,6 +129,9 @@ def test_executable_policy_extension_sanitizes_env_and_merges_barriers(
         encoding="utf-8",
     )
     monkeypatch.setenv("GH_TOKEN", "should-not-leak")
+    monkeypatch.setenv("GH_ENTERPRISE_TOKEN", "should-not-leak-ghe")
+    monkeypatch.setenv("GITHUB_TOKEN", "should-not-leak-gh")
+    monkeypatch.setenv("GITHUB_ENTERPRISE_TOKEN", "should-not-leak-ghe2")
     monkeypatch.setenv("AZURE_DEVOPS_EXT_PAT", "should-not-leak-either")
 
     cfg = PolicyObservationConfig(
@@ -486,6 +492,9 @@ def test_shared_checks_boundary_evaluates_once_with_status_and_reviewers_for_che
             "p.write_text(str(n + 1))",
             "assert isinstance(doc.get('status'), dict), f'missing status: {doc.get(\"status\")!r}'",
             "assert doc['status'].get('author') == 'alice', doc['status']",
+            "assert doc['status'].get('mergeable') == 'MERGEABLE', doc['status']",
+            "assert 'ready' in (doc['status'].get('labels') or []), doc['status']",
+            f"if {provider!r} == 'azure-devops': assert doc['status'].get('iteration_id') == 7, doc['status']",
             "assert isinstance(doc.get('reviewers'), list) and len(doc['reviewers']) == 1, doc.get('reviewers')",
             "print(json.dumps({",
             "    'gates': [{'id': 'approval-gate', 'kind': 'approval', 'satisfied': False, 'summary': 'Awaiting approval'}],",
@@ -522,9 +531,11 @@ def test_shared_checks_boundary_evaluates_once_with_status_and_reviewers_for_che
         fake_pr = {
             "pullRequestId": 55,
             "status": "active",
+            "mergeStatus": "succeeded",
             "isDraft": False,
             "title": "Demo PR",
             "description": "",
+            "labels": [{"name": "ready"}],
             "sourceRefName": "refs/heads/feature/demo",
             "targetRefName": "refs/heads/main",
             "lastMergeSourceCommit": {"commitId": "a" * 40},
@@ -544,7 +555,7 @@ def test_shared_checks_boundary_evaluates_once_with_status_and_reviewers_for_che
         )
         monkeypatch.setattr(
             "agent_pull_requests.protocol_azure_devops._fetch_ado_pr_lineage",
-            lambda *_a, **_kw: {"iteration_id": 1, "common_commit": "", "target_sha": "b" * 40},
+            lambda *_a, **_kw: {"iteration_id": 7, "common_commit": "", "target_sha": "b" * 40},
         )
         driver = ado_driver
     else:
@@ -558,6 +569,8 @@ def test_shared_checks_boundary_evaluates_once_with_status_and_reviewers_for_che
                     "number": n,
                     "state": "OPEN",
                     "isDraft": False,
+                    "mergeable": "MERGEABLE",
+                    "labels": ["ready"],
                     "author": "alice",
                     "reviewDecision": "",
                     "reviewers": [{"login": "bob", "state": "PENDING"}],
@@ -619,5 +632,136 @@ def test_shared_checks_boundary_evaluates_once_with_status_and_reviewers_for_che
     assert len(summary["extension_gates"]) == 1
     assert summary["extension_gates"][0]["id"] == "approval-gate"
     assert summary["only_human_gates_remaining"] is False
+
+
+def test_policy_extension_cleans_up_descendant_inheriting_pipes_within_deadline(
+    tmp_path: Path,
+) -> None:
+    # Child spawns a sleeping descendant inheriting stdout/stderr, then exits immediately.
+    spawner = tmp_path / "spawn_leaker.py"
+    spawner.write_text(
+        "\n".join([
+            "import subprocess, sys",
+            "_ = sys.stdin.read()",
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])",
+            "print('{}', flush=True)",
+        ]),
+        encoding="utf-8",
+    )
+    cfg = PolicyObservationConfig(
+        extensions=(
+            PolicyExtensionSpec(
+                name="pipe-leaker",
+                command=(sys.executable, str(spawner)),
+                timeout_s=0.6,
+                trusted=True,
+            ),
+        ),
+    )
+    start = time.monotonic()
+    ev = evaluate_pr_policies(
+        {"repo": "example-org/example-app", "number": 44, "checks": [], "policy_evaluations_available": True},
+        policy_config=cfg,
+    )
+    elapsed = time.monotonic() - start
+    assert elapsed < 4.5, f"inherited-pipe descendant hung cleanup ({elapsed:.2f}s)"
+    # Whether the platform reaps the group on root exit (POSIX) or times out and kills the Job (Windows),
+    # execution MUST settle within the deadline without hanging.
+    assert "policy_summary" in ev
+
+
+def test_explicit_blocking_classification_overrides_non_blocking_native_flag() -> None:
+    cfg = PolicyObservationConfig(
+        rules=(
+            PolicyRule(kind="blocking", name="Optional Policy Promoted"),
+            PolicyRule(kind="human", name="Human Sign-Off"),
+        ),
+    )
+    ev = evaluate_pr_policies(
+        {
+            "repo": "ExampleProj/example-app",
+            "number": 61,
+            "head_sha": "a" * 40,
+            "state": "pending",
+            "policy_evaluations_available": True,
+            "provider": "azure-devops",
+            "checks": [
+                {
+                    "name": "Status: Optional Policy Promoted",
+                    "settings_name": "Optional Policy Promoted",
+                    "status": "rejected",
+                    "conclusion": "rejected",
+                    "is_blocking": False,
+                    "kind": "ado_policy",
+                },
+                {
+                    "name": "Status: Human Sign-Off",
+                    "settings_name": "Human Sign-Off",
+                    "status": "running",
+                    "conclusion": "running",
+                    "is_blocking": True,
+                    "kind": "ado_policy",
+                },
+            ],
+        },
+        policy_config=cfg,
+    )
+    summary = ev["policy_summary"]
+    assert [c["name"] for c in summary["actionable_blocking"]] == ["Status: Optional Policy Promoted"]
+    assert summary["actionable_blocking"][0]["is_blocking"] is True
+    assert summary["only_human_gates_remaining"] is False
+
+
+def test_extension_gate_is_blocking_overrides_applied_consistently(tmp_path: Path) -> None:
+    base_checks: dict[str, Any] = {
+        "repo": "example-org/example-app",
+        "number": 62,
+        "head_sha": "b" * 40,
+        "state": "pending",
+        "policy_evaluations_available": True,
+        "provider": "github",
+        "checks": [
+            {"name": "Human Sign-Off", "status": "in_progress", "conclusion": "", "kind": "check_run"},
+        ],
+    }
+
+    # (a) Advisory gate explicitly marked is_blocking=True blocks only_human_gates_remaining AND row.
+    adv_blocking = tmp_path / "adv_blocking.py"
+    adv_blocking.write_text(
+        "import json, sys; sys.stdin.read(); "
+        "print(json.dumps({'gates': [{'id': 'adv-hard', 'kind': 'advisory', 'satisfied': False, 'is_blocking': True}]}))\n",
+        encoding="utf-8",
+    )
+    ev_a = evaluate_pr_policies(
+        base_checks,
+        policy_config=PolicyObservationConfig(
+            rules=(PolicyRule(kind="human", name="Human Sign-Off"),),
+            extensions=(PolicyExtensionSpec(name="ext-a", command=(sys.executable, str(adv_blocking)), trusted=True),),
+        ),
+    )
+    assert ev_a["policy_summary"]["only_human_gates_remaining"] is False
+    rows_a = [r for r in normalize_check_rows("example-org/example-app", 62, ev_a) if r["kind"] == "policy_gate"]
+    assert len(rows_a) == 1 and rows_a[0]["is_blocking"] is True
+
+    # (b) Approval gate explicitly marked is_blocking=False does NOT block only_human_gates_remaining OR row.
+    appr_nonblocking = tmp_path / "appr_nonblocking.py"
+    appr_nonblocking.write_text(
+        "import json, sys; sys.stdin.read(); "
+        "print(json.dumps({'gates': [{'id': 'soft-appr', 'kind': 'approval', 'satisfied': False, 'is_blocking': False}]}))\n",
+        encoding="utf-8",
+    )
+    ev_b = evaluate_pr_policies(
+        base_checks,
+        policy_config=PolicyObservationConfig(
+            rules=(PolicyRule(kind="human", name="Human Sign-Off"),),
+            extensions=(
+                PolicyExtensionSpec(name="ext-b", command=(sys.executable, str(appr_nonblocking)), trusted=True),
+            ),
+        ),
+    )
+    assert ev_b["policy_summary"]["only_human_gates_remaining"] is True
+    rows_b = [r for r in normalize_check_rows("example-org/example-app", 62, ev_b) if r["kind"] == "policy_gate"]
+    assert len(rows_b) == 1 and rows_b[0]["is_blocking"] is False
+
 
 

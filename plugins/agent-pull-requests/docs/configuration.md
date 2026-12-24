@@ -72,7 +72,7 @@ Worktrees PR configuration without embedding proprietary rules in
 | Key | Type | Default | Meaning |
 |---|---|---|---|
 | `pr.observation.requirements` | mapping | `{}` | Arbitrary secret-free policy parameters forwarded to extensions and echoed in `policy_summary.requirements`. |
-| `pr.observation.policy_rules` | list[object] | `[]` | Declarative check/policy classifiers evaluated in order (first match wins). Each rule requires `kind` (`human` \| `composite` \| `informational` \| `advisory` \| `blocking`) and at least one selector (`name`, `context_name`, `context_genre`, `policy_type`), plus optional `label`. |
+| `pr.observation.policy_rules` | list[object] | `[]` | Declarative check/policy classifiers evaluated in order (first match wins). Each rule requires `kind` (`human` \| `composite` \| `informational` \| `advisory` \| `blocking`, plus Worktrees' `agent`) and at least one selector (`name`, `policy_id`, `context_name`, `context_genre`, `policy_type`), plus optional `label`. |
 | `pr.observation.policy_extensions` | list[object] | `[]` | Executable policy extensions. Each entry accepts `name` (string, defaults to `extension-N`), `command` (required non-empty list of non-empty argv strings executed directly without a shell), `timeout_s` (number, default `10.0`, clamped to `[0.5, 60.0]`), and `required` (bool, default `false`). |
 
 ### Precedence, provenance, and command trust
@@ -98,12 +98,15 @@ layer:
 
 ### Runtime isolation and fail-closed guarantees
 
-- **Single deadline:** One wall-clock deadline (`timeout_s`) covers both stdin
-  snapshot delivery and process completion. On expiration, the child process is
-  terminated and cleaned up.
+- **Single deadline and process-tree containment:** Extensions execute through
+  `agent_procutil`'s caller-owned process-tree runner. One wall-clock deadline
+  (`timeout_s`) covers stdin delivery and process completion, and the full
+  process tree (including descendants that inherit stdout/stderr pipes) is
+  terminated and cleaned up within a bounded reserve.
 - **Bounded output:** Stdout is capped at `524288` bytes (512 KiB) and stderr
   at `65536` bytes (64 KiB).
-- **Sanitized environment:** Credential variables (`GH_TOKEN`, `GITHUB_TOKEN`,
+- **Sanitized environment:** Credential variables (`GH_TOKEN`,
+  `GH_ENTERPRISE_TOKEN`, `GITHUB_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`,
   `GITEA_TOKEN`, `AZURE_DEVOPS_EXT_PAT`, `SYSTEM_ACCESSTOKEN`,
   `AGENT_VAULT_PASSWORD`, `AGENT_VAULT_TOKEN`, their `_*` prefixed variants,
   and any repository-configured `pr.token_env`) are stripped before launching

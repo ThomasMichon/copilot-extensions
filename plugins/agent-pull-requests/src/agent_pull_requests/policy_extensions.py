@@ -27,13 +27,17 @@ import json
 import math
 import os
 import subprocess
-import threading
-import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from agent_procutil import no_window_kwargs
+from agent_procutil import SyncProcessLaunchError
+from agent_procutil.owned_budget import OwnedExecutionBudget
+from agent_procutil.owned_process import (
+    OutputLimitExceeded,
+    OwnedCleanupError,
+    run_caller_owned,
+)
 
 PolicyKind = Literal["human", "composite", "informational", "advisory", "blocking"]
 
@@ -68,7 +72,9 @@ _DEFAULT_BLOCKING_KINDS: frozenset[str] = frozenset({
 })
 _SECRET_ENV_PREFIXES: tuple[str, ...] = (
     "GH_TOKEN",
+    "GH_ENTERPRISE_TOKEN",
     "GITHUB_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN",
     "GITEA_TOKEN",
     "AZURE_DEVOPS_EXT_PAT",
     "SYSTEM_ACCESSTOKEN",
@@ -92,6 +98,7 @@ class PolicyRule:
 
     kind: PolicyKind
     name: str = ""
+    policy_id: str = ""
     context_name: str = ""
     context_genre: str = ""
     policy_type: str = ""
@@ -99,9 +106,12 @@ class PolicyRule:
 
     def matches(self, check: Mapping[str, Any]) -> bool:
         """Return True iff ``check`` matches all non-empty selectors on this rule."""
-        if not any((self.name, self.context_name, self.context_genre, self.policy_type)):
+        if not any((
+            self.name, self.policy_id, self.context_name, self.context_genre, self.policy_type,
+        )):
             return False
         chk_name = str(check.get("name") or "").strip().casefold()
+        chk_id = str(check.get("policy_id") or check.get("id") or "").strip().casefold()
         chk_settings = str(check.get("settings_name") or "").strip().casefold()
         chk_ctx_name = str(check.get("context_name") or "").strip().casefold()
         chk_ctx_genre = str(check.get("context_genre") or "").strip().casefold()
@@ -113,6 +123,9 @@ class PolicyRule:
             if target not in name_candidates and not any(
                 c.endswith(f": {target}") or c.endswith(f"/{target}") for c in name_candidates
             ):
+                return False
+        if self.policy_id:
+            if chk_id != self.policy_id.strip().casefold():
                 return False
         if self.context_name:
             target_cn = self.context_name.strip().casefold()
@@ -215,12 +228,15 @@ def extract_policy_observation_config(
             rule = PolicyRule(
                 kind=kind,
                 name=str(item.get("name") or "").strip(),
+                policy_id=str(item.get("policy_id") or "").strip(),
                 context_name=str(item.get("context_name") or "").strip(),
                 context_genre=str(item.get("context_genre") or "").strip(),
                 policy_type=str(item.get("policy_type") or "").strip(),
                 label=str(item.get("label") or "").strip(),
             )
-            if any((rule.name, rule.context_name, rule.context_genre, rule.policy_type)):
+            if any((
+                rule.name, rule.policy_id, rule.context_name, rule.context_genre, rule.policy_type,
+            )):
                 rules.append(rule)
 
     has_explicit_ext_provenance = bool(policy_extensions_source.strip())
@@ -306,22 +322,6 @@ def _sanitized_extension_env(extra_secret_envs: Sequence[str] = ()) -> dict[str,
     return cleaned
 
 
-def _read_bounded(stream: Any, limit: int) -> tuple[bytes, bool]:
-    chunks: list[bytes] = []
-    total = 0
-    truncated = False
-    while True:
-        chunk = stream.read(min(16_384, limit + 1 - total))
-        if not chunk:
-            break
-        chunks.append(chunk)
-        total += len(chunk)
-        if total > limit:
-            truncated = True
-            break
-    return b"".join(chunks)[:limit], truncated
-
-
 def _run_policy_extension(
     spec: PolicyExtensionSpec,
     request_doc: Mapping[str, Any],
@@ -334,99 +334,37 @@ def _run_policy_extension(
             f"requires trusted config or {ALLOW_INREPO_EXTENSIONS_ENV}=1"
         )
     encoded_in = json.dumps(request_doc, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    cleanup_reserve = min(2.0, max(0.5, spec.timeout_s * 0.25))
+    budget = OwnedExecutionBudget.from_timeout(
+        spec.timeout_s + cleanup_reserve,
+        cleanup_reserve=cleanup_reserve,
+    )
     try:
-        proc = subprocess.Popen(  # noqa: S603 - explicit operator/plugin-configured policy extension command
+        completed = run_caller_owned(
             list(spec.command),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            timeout=spec.timeout_s,
+            max_stdout_bytes=MAX_EXTENSION_OUTPUT_BYTES,
+            max_stderr_bytes=65_536,
+            input_bytes=encoded_in,
+            binary=True,
             env=_sanitized_extension_env(extra_secret_envs),
-            **no_window_kwargs(),
+            budget=budget,
         )
-    except OSError as exc:
+    except subprocess.TimeoutExpired:
+        return None, f"policy extension {spec.name!r} timed out after {spec.timeout_s}s"
+    except OutputLimitExceeded as exc:
+        return None, f"policy extension {spec.name!r} {exc.stream} exceeded {exc.limit} bytes"
+    except OwnedCleanupError as exc:
+        return None, f"policy extension {spec.name!r} cleanup did not complete: {exc}"
+    except (OSError, SyncProcessLaunchError, ValueError) as exc:
         return None, f"policy extension {spec.name!r} failed to launch: {exc}"
 
-    deadline = time.monotonic() + spec.timeout_s
-    out_holder: list[tuple[bytes, bool]] = []
-    err_holder: list[tuple[bytes, bool]] = []
-
-    def _feed_in() -> None:
-        stdin_stream = proc.stdin
-        if stdin_stream is None:
-            return
-        try:
-            view = memoryview(encoded_in)
-            offset = 0
-            while offset < len(view):
-                stdin_stream.write(view[offset : offset + 16_384])
-                offset += 16_384
-            stdin_stream.flush()
-        except (BrokenPipeError, OSError, ValueError):
-            pass
-        finally:
-            try:
-                stdin_stream.close()
-            except (BrokenPipeError, OSError, ValueError):
-                pass
-
-    def _drain_out() -> None:
-        stdout_stream = proc.stdout
-        if stdout_stream is None:
-            out_holder.append((b"", False))
-            return
-        try:
-            out_holder.append(_read_bounded(stdout_stream, MAX_EXTENSION_OUTPUT_BYTES))
-        except (OSError, ValueError):
-            out_holder.append((b"", False))
-
-    def _drain_err() -> None:
-        stderr_stream = proc.stderr
-        if stderr_stream is None:
-            err_holder.append((b"", False))
-            return
-        try:
-            err_holder.append(_read_bounded(stderr_stream, 65_536))
-        except (OSError, ValueError):
-            err_holder.append((b"", False))
-
-    t_in = threading.Thread(target=_feed_in, daemon=True)
-    t_out = threading.Thread(target=_drain_out, daemon=True)
-    t_err = threading.Thread(target=_drain_err, daemon=True)
-    t_in.start()
-    t_out.start()
-    t_err.start()
-    timed_out = False
-    try:
-        remaining = max(0.0, deadline - time.monotonic())
-        proc.wait(timeout=remaining)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        proc.kill()
-        try:
-            proc.wait(timeout=5.0)
-        except subprocess.TimeoutExpired:
-            pass
-    finally:
-        t_in.join(timeout=2.0)
-        t_out.join(timeout=2.0)
-        t_err.join(timeout=2.0)
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
-    if timed_out:
-        return None, f"policy extension {spec.name!r} timed out after {spec.timeout_s}s"
-
-    stdout_bytes, stdout_truncated = out_holder[0] if out_holder else (b"", False)
-    stderr_bytes, _ = err_holder[0] if err_holder else (b"", False)
-    if stdout_truncated:
-        return None, f"policy extension {spec.name!r} output exceeded {MAX_EXTENSION_OUTPUT_BYTES} bytes"
-    if proc.returncode != 0:
+    stdout_bytes = completed.stdout if isinstance(completed.stdout, bytes) else b""
+    stderr_bytes = completed.stderr if isinstance(completed.stderr, bytes) else b""
+    if completed.returncode != 0:
         err_tail = stderr_bytes.decode("utf-8", errors="replace").strip().splitlines()
-        detail = err_tail[-1][:200] if err_tail else f"exit code {proc.returncode}"
-        return None, f"policy extension {spec.name!r} exited {proc.returncode}: {detail}"
+        detail = err_tail[-1][:200] if err_tail else f"exit code {completed.returncode}"
+        return None, f"policy extension {spec.name!r} exited {completed.returncode}: {detail}"
     try:
         parsed = json.loads(stdout_bytes.decode("utf-8"))
     except (UnicodeDecodeError, ValueError) as exc:
@@ -491,6 +429,15 @@ def _check_is_satisfied(check: Mapping[str, Any]) -> bool:
     return raw in _SATISFIED_STATES
 
 
+def _extension_gate_is_blocking(gate: Mapping[str, Any]) -> bool:
+    """Return effective blocking status for an extension gate, honoring explicit bool overrides."""
+    raw = gate.get("is_blocking")
+    if type(raw) is bool:
+        return raw
+    gate_kind = str(gate.get("kind") or "").strip().lower()
+    return gate_kind not in {"informational", "advisory"}
+
+
 def _partition_classified_checks(
     classified_checks: Sequence[Mapping[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
@@ -500,7 +447,11 @@ def _partition_classified_checks(
     for row in classified_checks:
         pkind = str(row.get("policy_kind") or "")
         satisfied = _check_is_satisfied(row)
-        is_blocking = bool(row.get("is_blocking", row.get("kind") in _DEFAULT_BLOCKING_KINDS))
+        is_blocking = (
+            True
+            if pkind == "blocking"
+            else bool(row.get("is_blocking", row.get("kind") in _DEFAULT_BLOCKING_KINDS))
+        )
         entry = {
             "name": str(row.get("name") or ""),
             "status": str(row.get("status") or ""),
@@ -593,11 +544,15 @@ def evaluate_pr_policies(
     )
 
     unsatisfied_human_gates = [g for g in human_gates if not g["satisfied"]] + [
-        g for g in ext_gates if str(g.get("kind") or "").lower() == "human" and not bool(g.get("satisfied", False))
+        g for g in ext_gates
+        if str(g.get("kind") or "").strip().lower() == "human"
+        and _extension_gate_is_blocking(g)
+        and not bool(g.get("satisfied", False))
     ]
     unsatisfied_non_human_ext_gates = [
         g for g in ext_gates
-        if str(g.get("kind") or "").lower() not in {"human", "informational", "advisory"}
+        if str(g.get("kind") or "").strip().lower() != "human"
+        and _extension_gate_is_blocking(g)
         and not bool(g.get("satisfied", False))
     ]
     active_barriers = [b for b in ext_barriers if bool(b.get("active", False))]
@@ -656,11 +611,7 @@ def policy_summary_check_rows(
             continue
         satisfied = bool(gate.get("satisfied", False))
         gate_kind = str(gate.get("kind") or "").strip().lower() or "blocking"
-        is_blocking = (
-            bool(gate["is_blocking"])
-            if "is_blocking" in gate and gate["is_blocking"] is not None
-            else gate_kind not in {"informational", "advisory"}
-        )
+        is_blocking = _extension_gate_is_blocking(gate)
         desc = str(
             gate.get("summary")
             or gate.get("reason")

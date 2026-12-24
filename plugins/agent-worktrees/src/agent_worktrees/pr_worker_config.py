@@ -27,18 +27,33 @@ def _publication(policy: PublicationChecksConfig) -> dict:
 def _observation(policy: ObservationConfig | None) -> dict | None:
     if policy is None:
         return None
-    return {
+    requirements = {
+        key: getattr(policy, key) for key in (
+            "minimum_approvals", "non_author", "approval_after_push", "required_reviewers",
+            "resolved_comments", "no_blocking_votes",
+        )
+    }
+    for key, val in policy.extra_requirements:
+        requirements[key] = val
+    out: dict = {
         "enabled": policy.enabled,
         "features": {key: getattr(policy, key) for key in ("reviews", "comments", "policies", "builds")},
-        "requirements": {
-            key: getattr(policy, key) for key in (
-                "minimum_approvals", "non_author", "approval_after_push", "required_reviewers",
-                "resolved_comments", "no_blocking_votes",
-            )
-        },
+        "requirements": requirements,
         "policy_rules": [asdict(rule) for rule in policy.policy_rules],
         "guidance": policy.guidance,
     }
+    if policy.policy_extensions:
+        out["policy_extensions"] = [
+            {
+                "name": ext.name,
+                "command": list(ext.command),
+                **({"timeout_s": ext.timeout_s} if ext.timeout_s is not None else {}),
+                "required": ext.required,
+                **({"env": dict(ext.env)} if ext.env else {}),
+            }
+            for ext in policy.policy_extensions
+        ]
+    return out
 
 
 def matches_remote(remote: str, repository: str, pr, workspace: str) -> bool:

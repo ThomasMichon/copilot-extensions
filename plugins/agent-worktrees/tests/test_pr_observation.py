@@ -138,3 +138,73 @@ def test_draft_or_hold_cannot_be_mistaken_for_only_human_work():
     driver.draft, driver.labels = False, ("HOLD",)
     result = configured_snapshot(driver, "P/r", 7, prcfg=Config())
     assert not result.observation.to_dict()["ready_for_human"]
+
+
+def test_parse_observation_accepts_policy_extensions_extended_kinds_and_custom_requirements():
+    from agent_worktrees.config import _parse_pr
+    from agent_worktrees.pr_worker_config import _observation
+
+    raw_observation = {
+        "requirements": {
+            "minimum_approvals": 2,
+            "non_author": True,
+            "require_security_signoff": True,
+            "max_changed_files": 50,
+            "release_ring": "prod",
+        },
+        "policy_rules": [
+            {"policy_id": "42", "kind": "blocking", "label": "Security Gate"},
+            {"name": "Human Sign-Off", "kind": "human"},
+            {"context_genre": "example-policy-service", "context_name": "Aggregator", "kind": "composite"},
+            {"policy_type": "Build", "kind": "informational"},
+            {"name": "Advisory Size Check", "kind": "advisory"},
+            {"name": "Agent Check", "kind": "agent"},
+        ],
+        "policy_extensions": [
+            {
+                "name": "approval-gate",
+                "command": ["python3", "/path/to/approval_gate.py"],
+                "timeout_s": 10,
+                "required": True,
+                "env": {"POLICY_MODE": "strict"},
+            }
+        ],
+    }
+
+    parsed = parse_observation(raw_observation)
+    assert parsed is not None
+    assert parsed.minimum_approvals == 2
+    assert dict(parsed.extra_requirements) == {
+        "max_changed_files": 50,
+        "release_ring": "prod",
+        "require_security_signoff": True,
+    }
+    assert [rule.kind for rule in parsed.policy_rules] == [
+        "blocking", "human", "composite", "informational", "advisory", "agent",
+    ]
+    assert parsed.policy_rules[0].matches({"id": 42})
+    assert parsed.policy_rules[3].matches({"policy_type": "build"})
+    assert len(parsed.policy_extensions) == 1
+    assert parsed.policy_extensions[0].name == "approval-gate"
+    assert parsed.policy_extensions[0].command == ("python3", "/path/to/approval_gate.py")
+    assert parsed.policy_extensions[0].timeout_s == 10.0
+    assert parsed.policy_extensions[0].required is True
+    assert parsed.policy_extensions[0].env == (("POLICY_MODE", "strict"),)
+
+    # Full Worktrees PR config parsing and worker-config serialization round-trip cleanly.
+    pr_cfg = _parse_pr({"provider": "azure-devops", "observation": raw_observation})
+    assert pr_cfg.observation == parsed
+    assert parse_observation(_observation(parsed)) == parsed
+
+    # Malformed policy_extensions and bad requirement values still fail closed.
+    for bad in (
+        {"policy_extensions": "not-a-list"},
+        {"policy_extensions": [{"name": "x", "command": []}]},
+        {"policy_extensions": [{"name": "x", "command": ["py"], "timeout_s": -1}]},
+        {"policy_extensions": [{"name": "x", "command": ["py"], "timeout_s": True}]},
+        {"policy_extensions": [{"name": "x", "command": ["py"], "unknown": 1}]},
+        {"requirements": {"bad_nested": {"a": 1}}},
+    ):
+        with pytest.raises(ValueError):
+            parse_observation(bad)
+
