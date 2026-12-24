@@ -938,35 +938,8 @@ complete current readback and separate source judgments remain outstanding.
   declaration change, test, service operation, rollout or source disposition
   occurs here. Actual reviewed delivery/readback remains outstanding.
 
-### 2026-10-14 - Container packaging merged; managed serving remains open
-
-- #6433 merged as `094f274783dbd0884bb207f1044862ce842d0514` after exact-head
-  Copilot approval, all review threads resolved and required CI passing.
-- The relocated service's contained artifact/image portfolio passed 457 tests
-  with four explicit skips, preserving existing process deadlines. Short
-  contained fixture roots fixed Windows build-path exhaustion without relaxing
-  metadata or provenance assertions.
-- Earlier real Linux first-touch ingestion, restart and graceful-stop evidence
-  remains the two-chunk inference-fixture proof, not the operator's corpus.
-  No incumbent database was copied or deployment cutover performed.
-- This closes packaging and generic image-definition items only. Normal release
-  promotion, fleet/engine artifact closure, renewed source credentials, real
-  model ingestion and actual managed Gateway serving remain open. The next
-  stretch wires explicit worker-local credential refresh and dedicated remote
-  source materialization before live deployment and parity measurement.
-
-### 2026-10-14 - Cold indexing implementation merged, rollout still open
-- #6650 squash-merged into `dev` at `2026-10-14T20:35:15Z`, commit
-  `e7b1cfb82a191c4f4f34aff9c71b203a52643364`. Current-head owner-authored
-  Comment had zero open findings and all check contexts were complete without
-  failure. The parent #6383 remains open.
-- Re-read Phase 3a/Validation Plan and advanced the clean source worktree onto
-  current `dev`, retaining the reviewed tip in a backup. The initial generic
-  sync aborted conflicts replaying already-squashed commits; explicit
-  pull-forward dropped only the fully merged history, not new local work.
-- Release promotion, image packaging, real model/credentials, authenticated
-  Gateway transport, Komodo deployment and source/chunk parity remain open.
-  No incumbent data migration or live activation follows from the source merge.
+- [2026-10-14 - Container packaging merged; managed serving remains open](journal/2026/10.14-container-packaging-merged.md)
+- [2026-10-14 - Cold indexing implementation merged, rollout still open](journal/2026/10.14-cold-indexing-merged.md)
 
 ### 2026-10-13 - Fresh autonomous store implementation prepared
 - Implemented explicit `source-aware-v1` cold initialization, canonical
