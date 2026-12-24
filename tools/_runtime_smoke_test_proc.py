@@ -556,7 +556,11 @@ def _has_runtime_metadata(home: Path, cmd: str) -> bool:
     if cmd == "agent-worktrees" and (root / "projects.yaml").is_file():
         return True
     plugin_dir = home / ".copilot" / "installed-plugins" / "copilot-extensions" / cmd
-    if plugin_dir.is_dir():
+    if cmd == "agent-ssh" and _new_application_footprint(home):
+        # A promoted plugin can ship the protected carrier without installing its CLI.
+        if (home / ".copilot-extensions" / "apps" / cmd / "current-version").is_file():
+            return True
+    elif plugin_dir.is_dir():
         return True
     if os.name != "nt":
         systemd_user = home / ".config" / "systemd" / "user"
@@ -565,6 +569,14 @@ def _has_runtime_metadata(home: Path, cmd: str) -> bool:
             if unit_link.exists() or unit_link.is_symlink():
                 return True
     return False
+
+
+def _new_application_footprint(home: Path) -> bool:
+    try:
+        with (home / ".copilot-extensions" / "install-footprint").open("rb") as selector:
+            return selector.read(9) in (b"new", b"new\n", b"new\r\n")
+    except OSError:
+        return False
 
 
 def discover_expected_suite_commands(home: Path, env: Mapping[str, str]) -> list[str]:

@@ -780,6 +780,36 @@ else:
     assert by_name_missing["vault_continuity"]["status"] == "fail"
 
 
+def test_new_footprint_ssh_payload_is_not_an_installed_runtime(tmp_path: Path) -> None:
+    ssh_payload = tmp_path / ".copilot" / "installed-plugins" / "copilot-extensions" / "agent-ssh"
+    ssh_payload.mkdir(parents=True)
+    suite_root = tmp_path / ".copilot-extensions"
+    suite_root.mkdir()
+    selector = suite_root / "install-footprint"
+    env = _test_env(tmp_path, tmp_path / "bin")
+    env["PATH"] = str(tmp_path / "bin")
+    discover = mod.discover_expected_suite_commands
+
+    assert "agent-ssh" in discover(tmp_path, env)
+    selector.write_bytes(b"new\r\n")
+    assert "agent-ssh" not in discover(tmp_path, env)
+
+    for root in (tmp_path / ".agent-ssh", suite_root / "apps" / "agent-ssh"):
+        root.mkdir(parents=True)
+        marker = root / "current-version"
+        marker.write_text("1.0.0\n", encoding="utf-8")
+        observed = mod.check_aliases_and_contexts(
+            env=env,
+            project=None,
+            commands=discover(tmp_path, env),
+            worktree_cwd=None,
+            deadline=time.monotonic() + 10,
+        )
+        assert observed.status == "fail"
+        assert observed.details["missing"] == ["agent-ssh"]
+        marker.unlink()
+
+
 def test_missing_project_alias_is_detected_unless_knowledge_only(
     tmp_path: Path, monkeypatch: Any,
 ) -> None:
