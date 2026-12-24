@@ -60,9 +60,6 @@ def test_full_publication_covers_all_commands_and_neutral_setup(
 def test_windows_profile_frontdoors_do_not_inherit_the_default_descriptor(
     application: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, spelling: str,
 ) -> None:
-    import ctypes as c
-    from ctypes import wintypes as w
-
     from agent_procutil import _daemon_instance_owner as owner
     from worktree_manager._windows_paths import strip_extended_prefix
 
@@ -107,6 +104,17 @@ def test_windows_profile_frontdoors_do_not_inherit_the_default_descriptor(
         )
     assert {path: path.read_bytes() for path in outputs} == before
 
+    user = owner._current_sids(os.getpid())[0]
+    app_bin = slot.parent.parent / "bin"
+    for path in (global_bin, app_bin, registry.parent, registry, *outputs):
+        assert owner._path_owner_sid(path) == user
+        assert _protected_dacl(path), f"{path} inherited its DACL"
+
+
+def _protected_dacl(path: Path) -> bool:
+    import ctypes as c
+    from ctypes import wintypes as w
+
     native: Any = c
     security = native.WinDLL("advapi32", use_last_error=True)
     kernel = native.WinDLL("kernel32", use_last_error=True)
@@ -118,17 +126,32 @@ def test_windows_profile_frontdoors_do_not_inherit_the_default_descriptor(
     security.GetSecurityDescriptorControl.restype = w.BOOL
     kernel.LocalFree.argtypes = [w.LPVOID]
     kernel.LocalFree.restype = w.LPVOID
-    user = owner._current_sids(os.getpid())[0]
-    app_bin = slot.parent.parent / "bin"
-    for path in (global_bin, app_bin, registry.parent, registry, *outputs):
-        assert owner._path_owner_sid(path) == user
-        descriptor, control, revision = w.LPVOID(), w.USHORT(), w.DWORD()
-        assert security.GetNamedSecurityInfoW(str(path), 1, 4, None, None, None, None, c.byref(descriptor)) == 0
-        try:
-            assert security.GetSecurityDescriptorControl(descriptor, c.byref(control), c.byref(revision))
-            assert control.value & 0x1000, f"{path} inherited its DACL"
-        finally:
-            kernel.LocalFree(descriptor)
+    descriptor, control, revision = w.LPVOID(), w.USHORT(), w.DWORD()
+    assert security.GetNamedSecurityInfoW(str(path), 1, 4, None, None, None, None, c.byref(descriptor)) == 0
+    try:
+        assert security.GetSecurityDescriptorControl(descriptor, c.byref(control), c.byref(revision))
+        return bool(control.value & 0x1000)
+    finally:
+        kernel.LocalFree(descriptor)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows profile ACLs")
+def test_windows_external_card_and_root_local_launchers_keep_inherited_access(
+    application: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    slot, _ = application
+    profile = tmp_path / "profile"
+    profile.mkdir()
+    global_bin = profile / "bin"
+    monkeypatch.setenv("USERPROFILE", str(profile))
+    monkeypatch.setattr(install, "local_bin", lambda: global_bin)
+    monkeypatch.setenv(install.CONTROL_PLANE_PROVIDERS_DIR_ENV, str(tmp_path / "shared-registry"))
+
+    install._deploy_binstubs(application_slot=slot)
+    card = install._write_control_plane_provider_manifest(root=slot.parent.parent)
+    for path in install._expected_frontdoor_contents(slot):
+        assert _protected_dacl(path) == path.is_relative_to(profile)
+    assert not _protected_dacl(card)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows profile ACLs")

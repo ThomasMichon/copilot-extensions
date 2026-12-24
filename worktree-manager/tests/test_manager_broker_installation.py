@@ -52,7 +52,10 @@ def test_publication_and_transactional_callback_need_no_task_adoption(
     events: list[str] = []
     monkeypatch.setattr(self_install, "payload_version", lambda payload: "1.2.3")
     monkeypatch.setattr(self_install, "clean_legacy_artifacts", lambda root: [])
-    monkeypatch.setattr(self_install, "_deploy_binstubs", lambda: ())
+    commands = state.root / "fixture-bin"
+    commands.mkdir()
+    monkeypatch.setattr(self_install, "local_bin", lambda: commands)
+    monkeypatch.setattr(self_install, "_deploy_binstubs", lambda **_: [])
     monkeypatch.setattr(self_install, "_write_control_plane_provider_manifest", lambda *a, **k: None)
     adopt = Mock(side_effect=AssertionError("normal construction must not adopt a Task"))
     monkeypatch.setattr(state.adapter, "adopt_broker", adopt)
@@ -70,12 +73,14 @@ def test_publication_and_transactional_callback_need_no_task_adoption(
 
     def publish(
         root: Path, version: str, *, expected: Any,
-        before_publish: Callable[[], Any], forward_only: Callable[[], bool],
+        before_publish: Callable[[], Any], forward_only: Callable[[], bool], after_publish: Callable[[], None],
+        **_custody: object,
     ) -> None:
         assert events == ["validate"]
         events.append("publication-lease")
         before_publish()
         assert forward_only() is True
+        after_publish()
 
     def callback(slot: Path) -> None:
         assert events == [

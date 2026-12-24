@@ -9,17 +9,22 @@ lane exercises real governed construction and installed-origin health.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import shutil
 import subprocess
+import sys
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from typing import Any
 
 import pytest
 from _conftest_sandbox import _apply_sandbox
 
+import worktree_manager
 import worktree_manager.self_install as si
 from _manager_constructor_fixture import apply_constructor_fixture
 from worktree_manager.__main__ import main
@@ -34,8 +39,13 @@ from worktree_manager.self_install import (
 
 
 @pytest.fixture(autouse=True)
-def _unit_constructor(monkeypatch):
+def _unit_constructor(monkeypatch: pytest.MonkeyPatch) -> None:
     apply_constructor_fixture(monkeypatch)
+
+
+def _result_slot(result: si.SelfInstallResult) -> Path:
+    assert result.slot is not None
+    return Path(result.slot)
 
 
 def _fake_payload(tmp: Path, version: str) -> Path:
@@ -48,31 +58,31 @@ def _fake_payload(tmp: Path, version: str) -> Path:
     return pd
 
 
-def _patch_local_bin(monkeypatch, tmp: Path) -> Path:
+def _patch_local_bin(monkeypatch: pytest.MonkeyPatch, tmp: Path) -> Path:
     lb = tmp / ".local" / "bin"
     monkeypatch.setattr(si, "local_bin", lambda: lb)
     return lb
 
 
-def _patch_provider_registry(monkeypatch, tmp: Path) -> Path:
+def _patch_provider_registry(monkeypatch: pytest.MonkeyPatch, tmp: Path) -> Path:
     registry = tmp / ".agent-worktrees" / "control-plane-providers.d"
     monkeypatch.setattr(si, "control_plane_providers_dir", lambda: registry)
     return registry
 
 
-def test_payload_version_reads_init(tmp_path):
+def test_payload_version_reads_init(tmp_path: Path) -> None:
     pd = _fake_payload(tmp_path, "9.9.9-dev1")
     assert payload_version(pd) == "9.9.9-dev1"
 
 
 @pytest.mark.parametrize("nested", [False, True])
-def test_running_payload_uses_outer_slot_source(tmp_path, monkeypatch, nested):
+def test_running_payload_uses_outer_slot_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, nested: bool) -> None:
     slot = tmp_path / "versions" / "1.2.3"
     payload = _fake_payload(slot, "1.2.3")
     prefix = slot / ".venv" if nested else slot
     package = prefix / "Lib" / "site-packages" / "worktree_manager" / "__init__.py"
-    monkeypatch.setattr(si.sys, "prefix", str(prefix))
-    monkeypatch.setattr(si.worktree_manager, "__file__", str(package))
+    monkeypatch.setattr(sys, "prefix", str(prefix))
+    monkeypatch.setattr(worktree_manager, "__file__", str(package))
     assert si.running_payload_dir() == payload
     assert si.payload_version() == "1.2.3"
 
@@ -88,8 +98,8 @@ def test_running_payload_uses_outer_slot_source(tmp_path, monkeypatch, nested):
     ),
 ])
 def test_app_only_self_install_qualifies_and_transactionally_activates_without_source(
-    tmp_path, monkeypatch, failure, alias,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None, alias: str | None,
+) -> None:
     from worktree_manager import runtime_stage
 
     installer = si._runtime_installer()
@@ -103,34 +113,34 @@ def test_app_only_self_install_qualifies_and_transactionally_activates_without_s
         ("runtime_application_binstubs.py", "runtime_application_binstubs.py"),
     ):
         shutil.copyfile(scripts / name, slot / target)
-    monkeypatch.setattr(si.sys, "prefix", str(slot / ".venv"))
+    monkeypatch.setattr(sys, "prefix", str(slot / ".venv"))
     monkeypatch.setattr(
-        si.worktree_manager, "__file__",
+        worktree_manager, "__file__",
         str(slot / ".venv" / "Lib" / "site-packages" / "worktree_manager" / "__init__.py"),
     )
-    references = Path(si.worktree_manager.__file__).parent / "_runtime_assets" / "references"
+    references = Path(worktree_manager.__file__).parent / "_runtime_assets" / "references"
     references.mkdir(parents=True)
     shutil.copyfile(
         Path(__file__).resolve().parents[1] / "references" / "control-plane-provider.json",
         references / "control-plane-provider.json",
     )
     if failure == "wrong-package":
-        monkeypatch.setattr(si.worktree_manager, "__file__", str(tmp_path / "foreign-package" / "__init__.py"))
+        monkeypatch.setattr(worktree_manager, "__file__", str(tmp_path / "foreign-package" / "__init__.py"))
     if alias == "prefix":
-        monkeypatch.setattr(si.sys, "prefix", "\\\\?\\" + str(slot / ".venv"))
+        monkeypatch.setattr(sys, "prefix", "\\\\?\\" + str(slot / ".venv"))
     elif alias == "package":
-        monkeypatch.setattr(si.worktree_manager, "__file__", "\\\\?\\" + si.worktree_manager.__file__)
-    monkeypatch.setattr(si.worktree_manager, "__version__", "1.2.3")
+        monkeypatch.setattr(worktree_manager, "__file__", "\\\\?\\" + worktree_manager.__file__)
+    monkeypatch.setattr(worktree_manager, "__version__", "1.2.3")
     _patch_local_bin(monkeypatch, tmp_path)
     _patch_provider_registry(monkeypatch, tmp_path)
     monkeypatch.setattr(si, "_runtime_installer", lambda: installer)
     events = []
 
-    def forbidden(*args, **kwargs):
+    def forbidden(*args: Any, **kwargs: Any) -> None:
         pytest.fail("an installed application must not be used as source")
 
     @contextmanager
-    def qualified(candidate, record):
+    def qualified(candidate: Path, record: dict[str, Any]) -> Iterator[tuple[None, Any]]:
         assert candidate.samefile(slot) and record["name"] == "worktree-manager"
         events.append("qualified")
         if failure in {"qualification", "stage-qualification"}:
@@ -140,35 +150,36 @@ def test_app_only_self_install_qualifies_and_transactionally_activates_without_s
         finally:
             events.append("released")
 
-    original = si.importlib.util.spec_from_file_location
+    original = importlib.util.spec_from_file_location
 
-    def application_spec(name, path):
+    def application_spec(name: str, path: Any) -> importlib.machinery.ModuleSpec | None:
         spec = original(name, path)
         if name == "_manager_application_install":
+            assert spec is not None and spec.loader is not None
             execute = spec.loader.exec_module
 
-            def load(module):
+            def load(module: ModuleType) -> None:
                 execute(module)
                 monkeypatch.setattr(module, "_application", lambda _slot: {"name": "worktree-manager"})
                 monkeypatch.setattr(module, "_qualified", qualified)
 
-            spec.loader.exec_module = load
+            monkeypatch.setattr(spec.loader, "exec_module", load)
         return spec
 
-    def activate(_root, _version, **options):
+    def activate(_root: Path, _version: str, **options: Any) -> None:
         assert events[0] == "qualified"
         options["before_publish"]()
         assert options["forward_only"]()
         events.append("published")
 
-    def startup(_root, candidate, *, start_if_missing):
+    def startup(_root: Path, candidate: Path, *, start_if_missing: bool) -> None:
         assert candidate.samefile(slot)
         assert start_if_missing is True
         events.append("started")
         if failure == "activation":
             raise RuntimeError("injected activation failure")
 
-    def readiness(actual_root):
+    def readiness(actual_root: Path) -> None:
         assert actual_root.samefile(root)
         assert events == ["qualified"]
         events.append("readiness")
@@ -180,7 +191,7 @@ def test_app_only_self_install_qualifies_and_transactionally_activates_without_s
     monkeypatch.setattr(installer, "activate", activate)
     monkeypatch.setattr(installer, "_activate_after_bootstrap_update", startup)
     monkeypatch.setattr(runtime_stage, "probe", readiness)
-    monkeypatch.setattr(si.importlib.util, "spec_from_file_location", application_spec)
+    monkeypatch.setattr(importlib.util, "spec_from_file_location", application_spec)
     if failure == "edited-frontdoor":
         si.local_bin().mkdir(parents=True)
         for name in si._expected_binstub_contents(application_slot=slot):
@@ -198,12 +209,12 @@ def test_app_only_self_install_qualifies_and_transactionally_activates_without_s
     )
     if failure in {None, "edited-frontdoor", "malformed-selector"}:
         assert result.action == "installed", result.reason
-        assert result.version == "1.2.3" and Path(result.slot).samefile(slot)
+        assert result.version == "1.2.3" and _result_slot(result).samefile(slot)
         assert events.index("started") < events.index("published") < events.index("released")
         assert not si._binstubs_are_stale(application_slot=slot)
     elif failure == "stage-only":
         assert result.action == "staged", result.reason
-        assert result.version == "1.2.3" and Path(result.slot).samefile(slot)
+        assert result.version == "1.2.3" and _result_slot(result).samefile(slot)
         assert events == ["qualified", "readiness", "unchanged", "released"]
         assert not si.local_bin().exists()
         assert not si.control_plane_providers_dir().exists()
@@ -213,32 +224,32 @@ def test_app_only_self_install_qualifies_and_transactionally_activates_without_s
         assert result.action == "error", result
         assert not si.local_bin().exists() or not any(path.is_file() for path in si.local_bin().iterdir())
         if failure in {"wrong-root", "wrong-package"}:
-            assert "another installation" in result.reason
+            assert result.reason is not None and "another installation" in result.reason
             assert events == []
         if failure == "stage-qualification":
-            assert "qualification failure" in result.reason
+            assert result.reason is not None and "qualification failure" in result.reason
             assert events == ["qualified"]
         if failure == "stage-readiness":
-            assert "readiness failure" in result.reason
+            assert result.reason is not None and "readiness failure" in result.reason
             assert events == ["qualified", "readiness", "released"]
     assert not (slot / "payload").exists()
 
 
-def test_copy_payload_preserves_bundled_dbus_next_wheel(tmp_path):
+def test_copy_payload_preserves_bundled_dbus_next_wheel(tmp_path: Path) -> None:
     source = Path(__file__).resolve().parents[1]
     payload = _fake_payload(tmp_path, "1.2.3")
     wheel = Path("vendor") / "dbus_next-0.2.3-py3-none-any.whl"
     (payload / "vendor").mkdir()
     shutil.copyfile(source / wheel, payload / wheel)
     slot = tmp_path / "slot"
-    si._copy_payload(payload, slot)
+    getattr(si, "_copy_payload")(payload, slot)
     assert (slot / wheel).read_bytes() == (source / wheel).read_bytes()
     assert (slot / si._SLOT_COMPLETE_MARKER).is_file()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows extended-length payload paths")
 @pytest.mark.parametrize("with_progress", [False, True])
-def test_copy_payload_preserves_long_windows_members(tmp_path, with_progress):
+def test_copy_payload_preserves_long_windows_members(tmp_path: Path, with_progress: bool) -> None:
     payload = _fake_payload(tmp_path, "1.2.3")
     native = si._runtime_installer().engine._native_retained_path
     member = Path("resources") / ("nested-" * 12) / ("retained-" * 12) / "data.bin"
@@ -250,7 +261,7 @@ def test_copy_payload_preserves_long_windows_members(tmp_path, with_progress):
     assert len(str(slot / member)) > 260
     progress = []
 
-    si._copy_payload(
+    getattr(si, "_copy_payload")(
         Path(native(payload)), slot,
         on_progress=(lambda: progress.append(True)) if with_progress else None,
     )
@@ -261,14 +272,14 @@ def test_copy_payload_preserves_long_windows_members(tmp_path, with_progress):
 
 
 @pytest.mark.parametrize("failed_sink", [False, True])
-def test_completed_copy_progress_preserves_atomic_payload_publication(tmp_path, failed_sink):
+def test_completed_copy_progress_preserves_atomic_payload_publication(tmp_path: Path, failed_sink: bool) -> None:
     payload = _fake_payload(tmp_path, "1.2.3")
     slot = tmp_path / "slot"
     slot.mkdir()
     (slot / "old").write_bytes(b"retained")
     completed = []
 
-    def progress():
+    def progress() -> None:
         staging, = tmp_path.glob("slot.staging.*")
         copied = [path for path in staging.rglob("*") if path.is_file()]
         assert copied
@@ -282,18 +293,18 @@ def test_completed_copy_progress_preserves_atomic_payload_publication(tmp_path, 
 
     if failed_sink:
         with pytest.raises(RuntimeError, match="progress sink failed"):
-            si._copy_payload(payload, slot, on_progress=progress)
+            getattr(si, "_copy_payload")(payload, slot, on_progress=progress)
         assert (slot / "old").read_bytes() == b"retained"
         assert not (slot / si._SLOT_COMPLETE_MARKER).exists()
     else:
-        si._copy_payload(payload, slot, on_progress=progress)
+        getattr(si, "_copy_payload")(payload, slot, on_progress=progress)
         assert completed == [1, 2, 3]
         assert (slot / si._SLOT_COMPLETE_MARKER).is_file()
         assert not (slot / "old").exists()
     assert not list(tmp_path.glob("slot.staging.*"))
 
 
-def test_dry_run_writes_nothing(tmp_path, monkeypatch):
+def test_dry_run_writes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pd = _fake_payload(tmp_path, "1.2.3")
     root = tmp_path / "root"
     _patch_local_bin(monkeypatch, tmp_path)
@@ -305,7 +316,7 @@ def test_dry_run_writes_nothing(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("generation", ["1.2.3", "1.2.3+repair.unit"])
-def test_application_publication_never_runs_legacy_cleanup(tmp_path, monkeypatch, generation):
+def test_application_publication_never_runs_legacy_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, generation: str) -> None:
     payload = _fake_payload(tmp_path, "1.2.3")
     root = tmp_path / "root"
     slot = root / "versions" / generation
@@ -318,10 +329,10 @@ def test_application_publication_never_runs_legacy_cleanup(tmp_path, monkeypatch
     _patch_local_bin(monkeypatch, tmp_path)
     _patch_provider_registry(monkeypatch, tmp_path)
 
-    def forbidden(_root):
+    def forbidden(_root: Path) -> None:
         raise AssertionError("ordinary/Repair app publication cannot clean old artifacts")
 
-    def activate(_root, _version, **options):
+    def activate(_root: Path, _version: str, **options: Any) -> None:
         options["before_publish"]()
 
     monkeypatch.setattr(si, "clean_legacy_artifacts", forbidden)
@@ -339,7 +350,7 @@ def test_application_publication_never_runs_legacy_cleanup(tmp_path, monkeypatch
 
 
 @pytest.fixture
-def application_frontdoors(tmp_path, monkeypatch):
+def application_frontdoors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
     root = tmp_path / "root"
     slot = root / "versions" / "1.2.3"
     slot.mkdir(parents=True)
@@ -354,8 +365,8 @@ def application_frontdoors(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("incumbent", ["legacy", "edited"])
 def test_application_frontdoors_replace_declared_outputs_without_old_byte_admission(
-    application_frontdoors, incumbent,
-):
+    application_frontdoors: tuple[Path, Path], incumbent: str,
+) -> None:
     slot, local_bin = application_frontdoors
     primary = local_bin / ("worktree-manager.cmd" if os.name == "nt" else "worktree-manager")
     if incumbent == "edited":
@@ -370,17 +381,17 @@ def test_application_frontdoors_replace_declared_outputs_without_old_byte_admiss
 
 
 def test_application_frontdoor_write_failure_is_the_original_io_error(
-    application_frontdoors, monkeypatch,
-):
+    application_frontdoors: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
     slot, local_bin = application_frontdoors
     target = local_bin / next(iter(si._expected_binstub_contents(application_slot=slot)))
     target.write_bytes(b"edited historical launcher\n")
     before = {path: path.read_bytes() for path in local_bin.iterdir()}
     denied = PermissionError(13, "fixture command write denied", str(target))
-    published = {}
+    published: dict[Path, Any] = {}
     attempts = []
 
-    def replace(source, destination):
+    def replace(source: Path, destination: Path) -> None:
         assert destination == target
         attempts.append(destination)
         raise denied
@@ -394,7 +405,7 @@ def test_application_frontdoor_write_failure_is_the_original_io_error(
 
 
 @pytest.mark.skipif(os.name != "nt", reason="native Windows no-delete-share I/O")
-def test_application_frontdoor_native_lock_reports_io_not_metadata_refusal(application_frontdoors):
+def test_application_frontdoor_native_lock_reports_io_not_metadata_refusal(application_frontdoors: tuple[Path, Path]) -> None:
     import ctypes
     from ctypes import wintypes
 
@@ -402,7 +413,7 @@ def test_application_frontdoor_native_lock_reports_io_not_metadata_refusal(appli
     target = local_bin / next(iter(si._expected_binstub_contents(application_slot=slot)))
     target.write_bytes(b"edited historical launcher\n")
     before = {path: path.read_bytes() for path in local_bin.iterdir()}
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
     kernel.CreateFileW.argtypes = [
         wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
         wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
@@ -412,17 +423,17 @@ def test_application_frontdoor_native_lock_reports_io_not_metadata_refusal(appli
     kernel.CloseHandle.restype = wintypes.BOOL
     handle = kernel.CreateFileW(str(target), 0x80000000, 1, None, 3, 0x80, None)
     if handle == ctypes.c_void_p(-1).value:
-        raise ctypes.WinError(ctypes.get_last_error())
+        raise getattr(ctypes, "WinError")(getattr(ctypes, "get_last_error")())
     try:
         with pytest.raises(PermissionError) as raised:
             si._deploy_binstubs(application_slot=slot)
-        assert raised.value.winerror in {5, 32}
+        assert getattr(raised.value, "winerror", None) in {5, 32}
         assert {path: path.read_bytes() for path in local_bin.iterdir()} == before
     finally:
         assert kernel.CloseHandle(handle)
 
 
-def test_application_status_checks_qualified_slot_not_a_source_payload(tmp_path, monkeypatch):
+def test_application_status_checks_qualified_slot_not_a_source_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = tmp_path / "root"
     slot = root / "versions" / "1.2.3"
     slot.mkdir(parents=True)
@@ -443,8 +454,8 @@ def test_application_status_checks_qualified_slot_not_a_source_payload(tmp_path,
 @pytest.mark.parametrize("incumbent", [False, True])
 @pytest.mark.parametrize("failure", ["frontdoor", "activation", "foreign-after"])
 def test_uncommitted_application_publication_recovers_only_its_created_frontdoors(
-    tmp_path, monkeypatch, incumbent, failure,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, incumbent: bool, failure: str | None,
+) -> None:
     payload = _fake_payload(tmp_path, "1.2.3")
     root = tmp_path / "root"
     slot = root / "versions" / "1.2.3"
@@ -463,17 +474,17 @@ def test_uncommitted_application_publication_recovers_only_its_created_frontdoor
               if directory.exists() for path in directory.iterdir() if path.is_file()}
     primary = local_bin / "worktree-manager"
 
-    def activate(_root, _version, **options):
+    def activate(_root: Path, _version: str, **options: Any) -> None:
         options["before_publish"]()
 
-    def fail_activation(_slot):
+    def fail_activation(_slot: Path) -> None:
         if failure == "foreign-after":
             primary.write_bytes(b"foreign after publication\n")
         raise RuntimeError("injected activation failure")
 
     replace = si._replace_with_retry
 
-    def fail_frontdoor(source, target):
+    def fail_frontdoor(source: Path, target: Path) -> None:
         if target.name == "worktree-manager.ps1" and source.suffix == ".tmp":
             raise RuntimeError("injected frontdoor failure")
         replace(source, target)
@@ -499,8 +510,8 @@ def test_uncommitted_application_publication_recovers_only_its_created_frontdoor
 @pytest.mark.parametrize("incumbent", [False, True])
 @pytest.mark.parametrize("failure", ["frontdoor", "foreign-provider"])
 def test_acknowledged_application_publication_failure_never_restores_frontdoors(
-    tmp_path, monkeypatch, incumbent, failure,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, incumbent: bool, failure: str | None,
+) -> None:
     payload = _fake_payload(tmp_path, "1.2.3")
     root = tmp_path / "root"
     slot = root / "versions" / "1.2.3"
@@ -518,19 +529,19 @@ def test_acknowledged_application_publication_failure_never_restores_frontdoors(
     primary = local_bin / "worktree-manager"
     previous = primary.read_bytes() if primary.exists() else None
     expected = si._expected_binstub_contents(application_slot=slot)["worktree-manager"]
-    starts = []
+    starts: list[Path] = []
 
-    def activate(_root, _version, **options):
+    def activate(_root: Path, _version: str, **options: Any) -> None:
         options["before_publish"]()
 
     replace, provider = si._replace_with_retry, si._write_control_plane_provider_manifest
 
-    def fail_frontdoor(source, target):
+    def fail_frontdoor(source: Path, target: Path) -> None:
         if target.name == "worktree-manager.ps1" and source.suffix == ".tmp":
             raise RuntimeError("injected post-start publication failure")
         replace(source, target)
 
-    def fail_provider(*args, **kwargs):
+    def fail_provider(*args: Any, **kwargs: Any) -> None:
         provider(*args, **kwargs)
         primary.write_bytes(b"foreign after acknowledged startup\n")
         raise RuntimeError("injected post-start publication failure")
@@ -555,7 +566,7 @@ def test_acknowledged_application_publication_failure_never_restores_frontdoors(
 
 
 @pytest.mark.parametrize("marker", [None, "", "../outside"])
-def test_completed_slot_without_valid_selection_is_not_already_current(tmp_path, monkeypatch, marker):
+def test_completed_slot_without_valid_selection_is_not_already_current(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, marker: str | None) -> None:
     pd = _fake_payload(tmp_path, "1.2.3")
     root = tmp_path / "root"
     _patch_local_bin(monkeypatch, tmp_path)
@@ -572,7 +583,7 @@ def test_completed_slot_without_valid_selection_is_not_already_current(tmp_path,
 
 
 @pytest.mark.parametrize("kind", ["repair", "source"])
-def test_valid_qualified_selection_keeps_package_equivalence(tmp_path, monkeypatch, kind):
+def test_valid_qualified_selection_keeps_package_equivalence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
     pd = _fake_payload(tmp_path, "1.2.3")
     root = tmp_path / "root"
     _patch_local_bin(monkeypatch, tmp_path)
@@ -594,7 +605,7 @@ def test_valid_qualified_selection_keeps_package_equivalence(tmp_path, monkeypat
     assert si._core_install_satisfied_gaps("1.2.3", root) == []
 
 
-def test_apply_installs_marker_slot_and_binstub(tmp_path, monkeypatch):
+def test_apply_installs_marker_slot_and_binstub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pd = _fake_payload(tmp_path, "1.2.3")
     root = tmp_path / "root"
     lb = _patch_local_bin(monkeypatch, tmp_path)
@@ -620,7 +631,7 @@ def test_apply_installs_marker_slot_and_binstub(tmp_path, monkeypatch):
     assert payload["provider_root"] == str(root.resolve())
 
 
-def test_windows_binstubs_force_utf8_mode():
+def test_windows_binstubs_force_utf8_mode() -> None:
     """``worktree-manager.cmd``/``.ps1`` must set ``PYTHONUTF8=1`` so the
     launched interpreter's stdout/stderr are UTF-8 regardless of the active
     console codepage (#5218) -- a Windows console defaults to the system ANSI
@@ -634,7 +645,7 @@ def test_windows_binstubs_force_utf8_mode():
     assert '"-X", "utf8"' in si._ps1_binstub()
 
 
-def test_apply_retains_stranded_passive_and_constructs_a_distinct_slot(tmp_path, monkeypatch):
+def test_apply_retains_stranded_passive_and_constructs_a_distinct_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Immutable construction preserves occupied old slots and their evidence."""
     from zdd import breadcrumb, diagnostics, routing
 
@@ -669,7 +680,7 @@ def test_apply_retains_stranded_passive_and_constructs_a_distinct_slot(tmp_path,
     monkeypatch.setattr(diagnostics, "process_start_time", lambda _: "12345")
     monkeypatch.setattr(mdc, "_iter_mux_daemon_pids", lambda: set(live))
 
-    def terminate(pid, *, root, expected_start_time=None):
+    def terminate(pid: int, *, root: Path, expected_start_time: str | None=None) -> bool:
         assert expected_start_time == "12345"
         reaped.append(pid)
         live.remove(pid)
@@ -686,9 +697,9 @@ def test_apply_retains_stranded_passive_and_constructs_a_distinct_slot(tmp_path,
     assert reaped == [], "immutable construction must not terminate an old passive"
     assert stranded_pid in live
     assert (slot / "stale-marker.txt").exists()
-    assert Path(res.slot) != slot
-    assert (Path(res.slot) / "payload" / "src" / "worktree_manager" / "__init__.py").exists()
-    assert current_version(root) == Path(res.slot).name
+    assert _result_slot(res) != slot
+    assert (_result_slot(res) / "payload" / "src" / "worktree_manager" / "__init__.py").exists()
+    assert current_version(root) == _result_slot(res).name
     # The breadcrumb must be left ALONE (not cleared, not rewritten): it may
     # still name an "old" endpoint that a later, full activate_after_update()
     # -> recover_stale_cutover() needs to undrain. A later real cutover
@@ -701,7 +712,7 @@ def test_apply_retains_stranded_passive_and_constructs_a_distinct_slot(tmp_path,
 
 
 @pytest.mark.parametrize("refusal", ["missing-witness", "promoted", "unknown-state", "exception"])
-def test_apply_retains_slot_when_native_passive_custody_is_unavailable(tmp_path, monkeypatch, refusal):
+def test_apply_retains_slot_when_native_passive_custody_is_unavailable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal: str) -> None:
     from zdd import breadcrumb, diagnostics, routing
     import worktree_manager.mux_daemon_cutover as mdc
 
@@ -723,8 +734,8 @@ def test_apply_retains_slot_when_native_passive_custody_is_unavailable(tmp_path,
     monkeypatch.setattr(diagnostics, "process_start_time", lambda _: "12345")
     monkeypatch.setattr(mdc, "_iter_mux_daemon_pids", lambda: {999999})
     monkeypatch.setattr(mdc, "_terminate_mux_daemon_pid", lambda *_a, **_k: pytest.fail("unsafe kill"))
-    copy = si._copy_payload
-    def copy_new_payload(source, destination):
+    copy = getattr(si, "_copy_payload")
+    def copy_new_payload(source: Path, destination: Path) -> Any:
         assert not destination.is_relative_to(slot), "unsafe occupied-slot replacement"
         return copy(source, destination)
     monkeypatch.setattr(si, "_copy_payload", copy_new_payload)
@@ -736,22 +747,22 @@ def test_apply_retains_slot_when_native_passive_custody_is_unavailable(tmp_path,
     elif refusal == "unknown-state":
         breadcrumb.breadcrumb_path(route).write_text('{"state":"unknown"}')
     elif refusal == "exception":
-        def unavailable(*_):
+        def unavailable(*_: Any) -> None:
             raise OSError("fixture error")
         monkeypatch.setattr(mdc, "_reap_abandoned_passive", unavailable)
     before = breadcrumb.breadcrumb_path(route).read_bytes()
     result = self_install(pd, root=root, dry_run=False)
-    assert result.action == "installed" and Path(result.slot) != slot
+    assert result.action == "installed" and _result_slot(result) != slot
     assert marker.read_text() == "retained"
-    assert current_version(root) == Path(result.slot).name
+    assert current_version(root) == _result_slot(result).name
     assert breadcrumb.breadcrumb_path(route).read_bytes() == before
 
 
 @pytest.mark.parametrize("platform", ["posix", "nt"])
 @pytest.mark.parametrize("failure_phase", ["passive-reap", "follow-up"])
 def test_failed_native_census_retains_occupied_slot(
-    tmp_path, monkeypatch, platform, failure_phase,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, failure_phase: str,
+) -> None:
     from zdd import breadcrumb, routing
     import worktree_manager.mux_daemon_cutover as mdc
 
@@ -773,28 +784,28 @@ def test_failed_native_census_retains_occupied_slot(
     monkeypatch.setattr(mdc, "os", SimpleNamespace(name=platform, environ=os.environ))
     calls = []
 
-    def census(argv, **kwargs):
+    def census(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls.append(argv)
         if platform == "nt":
             assert "-ErrorAction Stop" in argv[-1]
         code = 0 if failure_phase == "follow-up" and len(calls) == 1 else 1
         return subprocess.CompletedProcess(argv, code, stdout="", stderr="fixture census failure")
 
-    monkeypatch.setattr(mdc.subprocess, "run", census)
-    copy = si._copy_payload
-    def copy_new_payload(source, destination):
+    monkeypatch.setattr(subprocess, "run", census)
+    copy = getattr(si, "_copy_payload")
+    def copy_new_payload(source: Path, destination: Path) -> Any:
         assert not destination.is_relative_to(slot), "unsafe occupied-slot replacement"
         return copy(source, destination)
     monkeypatch.setattr(si, "_copy_payload", copy_new_payload)
     result = self_install(pd, root=root, dry_run=False)
-    assert result.action == "installed" and Path(result.slot) != slot
+    assert result.action == "installed" and _result_slot(result) != slot
     assert calls == [], "distinct immutable construction must not census the old slot"
     assert marker.read_text() == "retained"
-    assert current_version(root) == Path(result.slot).name
+    assert current_version(root) == _result_slot(result).name
     assert breadcrumb.breadcrumb_path(route).read_bytes() == before
 
 
-def test_apply_new_slot_does_not_retire_or_block_on_a_promoted_old_slot(tmp_path, monkeypatch):
+def test_apply_new_slot_does_not_retire_or_block_on_a_promoted_old_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from zdd import breadcrumb, routing
     import worktree_manager.mux_daemon_cutover as mdc
 
@@ -817,7 +828,7 @@ def test_apply_new_slot_does_not_retire_or_block_on_a_promoted_old_slot(tmp_path
     assert breadcrumb.breadcrumb_path(route).read_bytes() == before
 
 
-def test_apply_rechecks_selection_before_publication(tmp_path, monkeypatch):
+def test_apply_rechecks_selection_before_publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A concurrent selector change refuses publication without rewriting it."""
     from contextlib import contextmanager
     pd = _fake_payload(tmp_path, "7.8.9")
@@ -828,7 +839,7 @@ def test_apply_rechecks_selection_before_publication(tmp_path, monkeypatch):
     installer = si._runtime_installer()
     construct = installer.candidate
     @contextmanager
-    def concurrent_selection(*args, **kwargs):
+    def concurrent_selection(*args: Any, **kwargs: Any) -> Iterator[Any]:
         with construct(*args, **kwargs) as ready:
             slot = version_slot("concurrent", root)
             slot.mkdir()
@@ -839,7 +850,7 @@ def test_apply_rechecks_selection_before_publication(tmp_path, monkeypatch):
 
     res = self_install(pd, root=root, dry_run=False)
 
-    assert res.action == "error" and "selection changed" in res.reason
+    assert res.action == "error" and res.reason is not None and "selection changed" in res.reason
     # The concurrently-installed slot must be left completely untouched --
     # not rmtree'd and not recopied over.
     slot = version_slot("concurrent", root)
@@ -848,7 +859,7 @@ def test_apply_rechecks_selection_before_publication(tmp_path, monkeypatch):
     assert current_version(root) == "concurrent"
 
 
-def test_distinct_construction_does_not_require_the_mux_cutover_lock(tmp_path, monkeypatch):
+def test_distinct_construction_does_not_require_the_mux_cutover_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Construction does not replace files held by a concurrent cutover."""
     import worktree_manager.mux_daemon_cutover as mdc
 
@@ -857,7 +868,7 @@ def test_distinct_construction_does_not_require_the_mux_cutover_lock(tmp_path, m
     _patch_local_bin(monkeypatch, tmp_path)
     _patch_provider_registry(monkeypatch, tmp_path)
 
-    def _always_busy(root_arg, *, timeout_s=5.0, poll_s=0.2):
+    def _always_busy(root_arg: Path, *, timeout_s: float=5.0, poll_s: float=0.2) -> None:
         raise TimeoutError("mux-daemon cutover lock busy")
 
     monkeypatch.setattr(mdc, "_acquire_cutover_lock", _always_busy)
@@ -866,10 +877,10 @@ def test_distinct_construction_does_not_require_the_mux_cutover_lock(tmp_path, m
 
     assert res.action == "installed"
     assert current_version(root) == "4.5.6"
-    assert si._slot_is_complete(Path(res.slot))
+    assert si._slot_is_complete(_result_slot(res))
 
 
-def test_apply_is_idempotent_and_version_gated(tmp_path, monkeypatch):
+def test_apply_is_idempotent_and_version_gated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pd = _fake_payload(tmp_path, "1.2.3")
     root = tmp_path / "root"
     _patch_local_bin(monkeypatch, tmp_path)
@@ -880,7 +891,7 @@ def test_apply_is_idempotent_and_version_gated(tmp_path, monkeypatch):
     assert again.action == "already-current"
 
 
-def test_stale_legacy_binstub_content_forces_redeploy(tmp_path, monkeypatch):
+def test_stale_legacy_binstub_content_forces_redeploy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Regression: a version-current marker + slot must not mask a stale or
     legacy binstub. copilot-extensions#2788-adjacent report -- a prior
     cutover left an old/incompatible ``worktree-manager`` file occupying the
@@ -910,7 +921,7 @@ def test_stale_legacy_binstub_content_forces_redeploy(tmp_path, monkeypatch):
     assert needs_install("1.2.3", root) is False
 
 
-def test_needs_install_rejects_an_empty_broken_slot(tmp_path, monkeypatch):
+def test_needs_install_rejects_an_empty_broken_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Regression: a slot that exists but is EMPTY must not be mistaken for
     a valid, already-current install just because ``current-version``
     already names it and the directory exists. ``needs_install()`` must
@@ -938,11 +949,11 @@ def test_needs_install_rejects_an_empty_broken_slot(tmp_path, monkeypatch):
     res = self_install(pd, root=root, dry_run=False)
     assert res.action == "installed"
     assert not any(slot.iterdir()), "the damaged prior generation remains untouched"
-    assert (Path(res.slot) / "payload" / "src" / "worktree_manager" / "__init__.py").exists()
+    assert (_result_slot(res) / "payload" / "src" / "worktree_manager" / "__init__.py").exists()
     assert needs_install("1.2.3", root) is False
 
 
-def test_needs_install_rejects_a_slot_missing_the_module_launch_target(tmp_path, monkeypatch):
+def test_needs_install_rejects_a_slot_missing_the_module_launch_target(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A slot can retain ``src/worktree_manager/__init__.py`` while still
     missing another file the shipped binstubs need to launch (``uv run
     --project <slot> python -m worktree_manager``, which also requires
@@ -969,7 +980,7 @@ def test_needs_install_rejects_a_slot_missing_the_module_launch_target(tmp_path,
     assert needs_install("1.2.3", root) is False
 
 
-def test_self_install_refuses_to_mark_complete_a_payload_missing_a_key_file(tmp_path, monkeypatch):
+def test_self_install_refuses_to_mark_complete_a_payload_missing_a_key_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A payload missing ``__main__.py`` (not caught by ``payload_version()``,
     which only reads ``__init__.py``, nor by the ``pyproject.toml``-only
     check ``self_update()`` performs on the fetched payload) must not be
@@ -991,7 +1002,7 @@ def test_self_install_refuses_to_mark_complete_a_payload_missing_a_key_file(tmp_
     assert not version_slot("1.2.3", root).exists()
 
 
-def test_copy_payload_oserror_is_normalized_to_a_clean_error_result(tmp_path, monkeypatch):
+def test_copy_payload_oserror_is_normalized_to_a_clean_error_result(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A bare ``OSError`` raised by ``shutil.rmtree``/``shutil.copytree``
     inside ``_copy_payload`` (most notably a Windows ``PermissionError``/
     WinError 32 -- copilot-extensions#4999) must be normalized to the one
@@ -1009,13 +1020,13 @@ def test_copy_payload_oserror_is_normalized_to_a_clean_error_result(tmp_path, mo
 
     real_copytree = _shutil.copytree
 
-    def _boom(*args, **kwargs):
+    def _boom(*args: Any, **kwargs: Any) -> None:
         raise PermissionError(
             "[WinError 32] The process cannot access the file because it "
             "is being used by another process"
         )
 
-    monkeypatch.setattr(si.shutil, "copytree", _boom)
+    monkeypatch.setattr(shutil, "copytree", _boom)
 
     res = self_install(pd, root=root, dry_run=False)
 
@@ -1027,13 +1038,13 @@ def test_copy_payload_oserror_is_normalized_to_a_clean_error_result(tmp_path, mo
     )
 
     # And a retry with the real implementation restored succeeds cleanly.
-    monkeypatch.setattr(si.shutil, "copytree", real_copytree)
+    monkeypatch.setattr(shutil, "copytree", real_copytree)
     res2 = self_install(pd, root=root, dry_run=False)
     assert res2.action == "installed"
     assert current_version(root) == "1.2.3"
 
 
-def test_stale_binstub_does_not_recopy_a_completed_runtime(tmp_path, monkeypatch):
+def test_stale_binstub_does_not_recopy_a_completed_runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Binstub repair must not attempt a filesystem swap of a healthy slot."""
     pd = _fake_payload(tmp_path, "1.2.3")
     root = tmp_path / "root"
@@ -1042,20 +1053,17 @@ def test_stale_binstub_does_not_recopy_a_completed_runtime(tmp_path, monkeypatch
     self_install(pd, root=root, dry_run=False)
     assert current_version(root) == "1.2.3"
 
-    # Request binstub repair without changing the completed package identity.
-    monkeypatch.setattr(si, "_binstubs_are_stale", lambda: True)
-
-    real_replace_with_retry = si._replace_with_retry
+    stub = si.local_bin() / si._primary_binstub_name()
+    stub.write_bytes(b"stale launcher")
+    publication = si._runtime_installer().runtime._runtime_component("versioned_runtime_publication")
+    real_replace = publication.replace_selector
     calls: list[tuple[Path, Path]] = []
 
-    def _flaky_replace(src, dst, **kwargs):
+    def observe(src: Path, dst: Path) -> None:
         calls.append((src, dst))
-        # Any attempted multi-step runtime swap would hit this failure.
-        if len(calls) == 2:
-            raise PermissionError(5, "Access is denied")
-        return real_replace_with_retry(src, dst, **kwargs)
+        real_replace(src, dst)
 
-    monkeypatch.setattr(si, "_replace_with_retry", _flaky_replace)
+    monkeypatch.setattr(publication, "replace_selector", observe)
 
     slot = version_slot("1.2.3", root)
     original_init = (slot / "payload" / "src" / "worktree_manager" / "__init__.py").read_text()
@@ -1063,7 +1071,8 @@ def test_stale_binstub_does_not_recopy_a_completed_runtime(tmp_path, monkeypatch
     res = self_install(pd, root=root, dry_run=False)
 
     assert res.action == "installed"
-    assert calls
+    assert any(dst == stub for _, dst in calls)
+    assert stub.read_bytes() != b"stale launcher"
     assert all(not src.is_relative_to(slot) and not dst.is_relative_to(slot) for src, dst in calls)
     # The previously-good slot must be restored exactly as it was -- never
     # left half-replaced or stripped.
@@ -1072,7 +1081,7 @@ def test_stale_binstub_does_not_recopy_a_completed_runtime(tmp_path, monkeypatch
     assert current_version(root) == "1.2.3"
 
 
-def test_self_install_refuses_to_overwrite_the_currently_running_slot(tmp_path, monkeypatch):
+def test_self_install_refuses_to_overwrite_the_currently_running_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """#5219: when ``slot`` is the directory this process's own interpreter
     is running from, self-install must refuse the destructive full-reinstall
     path instead of attempting a self-overwrite -- a ``shutil.rmtree``/copy
@@ -1098,7 +1107,7 @@ def test_self_install_refuses_to_overwrite_the_currently_running_slot(tmp_path, 
     fake_exe = slot / ".venv" / "Scripts" / "python.exe"
     fake_exe.parent.mkdir(parents=True)
     fake_exe.write_text("not a real interpreter")
-    monkeypatch.setattr(si.sys, "executable", str(fake_exe))
+    monkeypatch.setattr(sys, "executable", str(fake_exe))
 
     copied: list[int] = []
     monkeypatch.setattr(si, "_copy_payload", lambda *a, **k: copied.append(1))
@@ -1107,13 +1116,13 @@ def test_self_install_refuses_to_overwrite_the_currently_running_slot(tmp_path, 
 
     assert copied == [], "must never attempt to overwrite the currently-running slot"
     assert res.action == "installed"
-    assert Path(res.slot) == slot
+    assert _result_slot(res) == slot
     # The slot -- and the "python.exe" the process is running from -- must
     # still exist, completely untouched.
     assert fake_exe.exists()
 
 
-def test_core_install_satisfied_gaps_names_each_failing_check(tmp_path, monkeypatch):
+def test_core_install_satisfied_gaps_names_each_failing_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """#5219's requested fix 2: a fall-through to a full reinstall must
     never be silent about why ``_core_install_satisfied`` returned False --
     this is what let a narrow (manifest-only) gap silently escalate to "full
@@ -1133,7 +1142,7 @@ def test_core_install_satisfied_gaps_names_each_failing_check(tmp_path, monkeypa
     ]
 
 
-def test_stale_provider_manifest_forces_repair(tmp_path, monkeypatch):
+def test_stale_provider_manifest_forces_repair(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pd = _fake_payload(tmp_path, "1.2.3")
     root = tmp_path / "root"
     lb = _patch_local_bin(monkeypatch, tmp_path)
@@ -1155,7 +1164,7 @@ def test_stale_provider_manifest_forces_repair(tmp_path, monkeypatch):
     assert payload["provider_root"] == str(root.resolve())
 
 
-def test_stale_provider_manifest_repair_never_touches_the_payload_slot(tmp_path, monkeypatch):
+def test_stale_provider_manifest_repair_never_touches_the_payload_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Regression: a manifest-only repair (marker/slot/binstubs already
     correct -- only the control-plane provider manifest is stale) must not
     go through ``_copy_payload``. That path rmtrees the existing version
@@ -1177,7 +1186,7 @@ def test_stale_provider_manifest_repair_never_touches_the_payload_slot(tmp_path,
         encoding="utf-8",
     )
 
-    def _boom(*a, **k):
+    def _boom(*a: Any, **k: Any) -> None:
         raise AssertionError("_copy_payload must not run for a manifest-only repair")
 
     monkeypatch.setattr(si, "_copy_payload", _boom)
@@ -1190,7 +1199,7 @@ def test_stale_provider_manifest_repair_never_touches_the_payload_slot(tmp_path,
     assert needs_install("1.2.3", root) is False
 
 
-def test_concurrent_manifest_repairs_do_not_race(tmp_path, monkeypatch):
+def test_concurrent_manifest_repairs_do_not_race(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Regression: two writers racing _write_control_plane_provider_manifest
     must not share a temp filename -- the loser used to raise
     FileNotFoundError when os.replace() found the winner had already moved
@@ -1206,7 +1215,7 @@ def test_concurrent_manifest_repairs_do_not_race(tmp_path, monkeypatch):
     errors: list[BaseException] = []
     start = threading.Barrier(2)
 
-    def _writer():
+    def _writer() -> None:
         start.wait()
         try:
             si._write_control_plane_provider_manifest(pd, root=root)
@@ -1225,7 +1234,7 @@ def test_concurrent_manifest_repairs_do_not_race(tmp_path, monkeypatch):
     assert not si._control_plane_provider_manifest_is_stale(pd, root=root)
 
 
-def test_replace_with_retry_recovers_from_a_transient_permission_error(tmp_path, monkeypatch):
+def test_replace_with_retry_recovers_from_a_transient_permission_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Deterministic coverage for ``_replace_with_retry``'s own retry loop:
     a transient Windows ``PermissionError`` from ``os.replace()`` (the
     exact failure mode ``test_concurrent_manifest_repairs_do_not_race``
@@ -1239,13 +1248,13 @@ def test_replace_with_retry_recovers_from_a_transient_permission_error(tmp_path,
     real_replace = os.replace
     calls: list[int] = []
 
-    def _flaky_replace(s, d):
+    def _flaky_replace(s: Path, d: Path) -> None:
         calls.append(1)
         if len(calls) == 1:
             raise PermissionError(13, "Access is denied")
         return real_replace(s, d)
 
-    monkeypatch.setattr(si.os, "replace", _flaky_replace)
+    monkeypatch.setattr(os, "replace", _flaky_replace)
 
     si._replace_with_retry(src, dst)
 
@@ -1254,7 +1263,7 @@ def test_replace_with_retry_recovers_from_a_transient_permission_error(tmp_path,
     assert not src.exists()
 
 
-def test_replace_with_retry_reraises_after_exhausting_attempts(tmp_path, monkeypatch):
+def test_replace_with_retry_reraises_after_exhausting_attempts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A PermissionError that never clears must still surface to the caller
     -- not be swallowed indefinitely -- once the bounded retry budget is
     spent.
@@ -1263,16 +1272,16 @@ def test_replace_with_retry_reraises_after_exhausting_attempts(tmp_path, monkeyp
     dst = tmp_path / "dst"
     src.write_text("content", encoding="utf-8")
 
-    def _always_fails(s, d):
+    def _always_fails(s: Path, d: Path) -> None:
         raise PermissionError(13, "Access is denied")
 
-    monkeypatch.setattr(si.os, "replace", _always_fails)
+    monkeypatch.setattr(os, "replace", _always_fails)
 
     with pytest.raises(PermissionError):
         si._replace_with_retry(src, dst, attempts=3, delay_s=0.0)
 
 
-def test_install_replaces_frontdoors_without_removing_recognized_legacy_code(tmp_path, monkeypatch):
+def test_install_replaces_frontdoors_without_removing_recognized_legacy_code(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pd = _fake_payload(tmp_path, "1.2.3")
     root = tmp_path / "root"
     lb = _patch_local_bin(monkeypatch, tmp_path)
@@ -1308,7 +1317,7 @@ def test_install_replaces_frontdoors_without_removing_recognized_legacy_code(tmp
     assert (lb / "worktree-manager").read_text() != si._LEGACY_PRERENAME_SH
 
 
-def test_unrecognized_binstub_content_is_never_attributed_as_legacy(tmp_path, monkeypatch):
+def test_unrecognized_binstub_content_is_never_attributed_as_legacy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Only the byte-exact known prototype signature is auto-attributed as
     legacy and named in ``cleaned`` -- an operator's own unrelated file at
     the same path is still replaced (the general staleness fix), but never
@@ -1326,7 +1335,7 @@ def test_unrecognized_binstub_content_is_never_attributed_as_legacy(tmp_path, mo
     assert res.cleaned == ()
 
 
-def test_new_version_publishes_new_slot(tmp_path, monkeypatch):
+def test_new_version_publishes_new_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = tmp_path / "root"
     _patch_local_bin(monkeypatch, tmp_path)
     _patch_provider_registry(monkeypatch, tmp_path)
@@ -1340,7 +1349,7 @@ def test_new_version_publishes_new_slot(tmp_path, monkeypatch):
     assert version_slot("2.0.0", root).is_dir()
 
 
-def test_status_reports_marker_and_binstub(tmp_path, monkeypatch):
+def test_status_reports_marker_and_binstub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pd = _fake_payload(tmp_path, "3.3.3")
     root = tmp_path / "root"
     _patch_local_bin(monkeypatch, tmp_path)
@@ -1353,7 +1362,7 @@ def test_status_reports_marker_and_binstub(tmp_path, monkeypatch):
     assert st.installed is True
 
 
-def test_public_status_rejects_damaged_slot_and_stale_binstub(tmp_path, monkeypatch):
+def test_public_status_rejects_damaged_slot_and_stale_binstub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     pd = _fake_payload(tmp_path, "3.3.3")
     root = tmp_path / "root"
     lb = _patch_local_bin(monkeypatch, tmp_path)
@@ -1371,7 +1380,7 @@ def test_public_status_rejects_damaged_slot_and_stale_binstub(tmp_path, monkeypa
     stub.write_text("stale", encoding="ascii")
     stale = status(root)
     assert stale.installed_version == current_version(root)
-    assert stale.installed_version.startswith("3.3.3")
+    assert stale.installed_version is not None and stale.installed_version.startswith("3.3.3")
     assert stale.binstub is not None
     assert stale.installed is False
 
@@ -1408,7 +1417,7 @@ def _fake_monorepo_with_pointer(tmp: Path, version: str) -> Path:
     return pd
 
 
-def test_self_install_materializes_a_vendor_pointer_from_a_live_monorepo(tmp_path, monkeypatch):
+def test_self_install_materializes_a_vendor_pointer_from_a_live_monorepo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A self-installed slot has no libs/+plugins/ monorepo ancestor of its
     own, so a src-passthrough pointer's runtime import would be permanently
     broken there -- self_install must expand any pointer copy into real,
@@ -1429,8 +1438,8 @@ def test_self_install_materializes_a_vendor_pointer_from_a_live_monorepo(tmp_pat
 
 
 def test_self_install_never_requires_a_monorepo_ancestor_when_there_are_no_pointers(
-    tmp_path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Round-18 review finding: when slot/libs exists but contains no
     VENDOR_POINTER.json at all, a normal payload with real libs must not
     even inspect (let alone require) a monorepo ancestor -- there is
@@ -1457,7 +1466,7 @@ def test_self_install_never_requires_a_monorepo_ancestor_when_there_are_no_point
     )
 
 
-def test_self_install_raises_when_pointer_present_without_monorepo_ancestor(tmp_path, monkeypatch):
+def test_self_install_raises_when_pointer_present_without_monorepo_ancestor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The dependency-free, no-ancestor case: a pointer copy with no
     reachable canonical source would install successfully but be permanently
     unimportable at runtime -- self_install must report an error (rather
@@ -1520,7 +1529,7 @@ def _fake_monorepo_with_uv_editable_ref(tmp: Path, version: str) -> Path:
     return pd
 
 
-def test_self_install_materializes_a_uv_editable_ref_from_a_live_monorepo(tmp_path, monkeypatch):
+def test_self_install_materializes_a_uv_editable_ref_from_a_live_monorepo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The `uv`-editable counterpart of
     ``test_self_install_materializes_a_vendor_pointer_from_a_live_monorepo``
     above (review finding on PR #4331: `_materialize_payload_pointers`
@@ -1546,8 +1555,8 @@ def test_self_install_materializes_a_uv_editable_ref_from_a_live_monorepo(tmp_pa
 
 
 def test_self_install_raises_when_uv_editable_ref_present_without_monorepo_ancestor(
-    tmp_path, monkeypatch,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The `uv`-editable counterpart of
     ``test_self_install_raises_when_pointer_present_without_monorepo_ancestor``
     above: an escaping ``[tool.uv.sources]`` entry with no reachable
@@ -1573,7 +1582,7 @@ def test_self_install_raises_when_uv_editable_ref_present_without_monorepo_ances
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlink creation needs elevation on Windows")
-def test_self_install_refuses_a_symlink_anywhere_in_the_payload(tmp_path, monkeypatch):
+def test_self_install_refuses_a_symlink_anywhere_in_the_payload(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Round-9 review finding: symlinks=True on the copytree PRESERVES a
     symlink instead of dereferencing it, but preservation alone doesn't
     make it safe to publish -- a symlink anywhere in the payload (not
@@ -1597,7 +1606,7 @@ def test_self_install_refuses_a_symlink_anywhere_in_the_payload(tmp_path, monkey
 
 
 @pytest.mark.skipif(os.name == "nt", reason="symlink creation needs elevation on Windows")
-def test_self_install_refuses_a_symlinked_payload_root(tmp_path, monkeypatch):
+def test_self_install_refuses_a_symlinked_payload_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Round-16 review finding: symlinks=True on the copytree only
     protects symlinks encountered DURING the walk of payload_dir's own
     tree -- it cannot protect payload_dir being a symlink ITSELF
@@ -1622,7 +1631,7 @@ def test_self_install_refuses_a_symlinked_payload_root(tmp_path, monkeypatch):
     assert not version_slot("10.10.10", root).exists()
 
 
-def test_bin_directory_is_deployed_into_the_slot(tmp_path, monkeypatch):
+def test_bin_directory_is_deployed_into_the_slot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Phase 3b Slice 2 (Mux relocation): the versioned self-install copies the
     WHOLE payload directory (``_copy_payload`` -> ``shutil.copytree``), so a
     sibling ``bin/`` directory of launcher scripts -- like
@@ -1643,7 +1652,7 @@ def test_bin_directory_is_deployed_into_the_slot(tmp_path, monkeypatch):
     assert deployed.read_bytes() == (pd / "bin" / "pane-launch.ps1").read_bytes()
 
 
-def test_relocated_launchers_resolve_pane_wrappers_from_their_own_bin():
+def test_relocated_launchers_resolve_pane_wrappers_from_their_own_bin() -> None:
     root = Path(__file__).resolve().parents[1] / "bin"
     sh = (root / "launch-session.sh").read_text(encoding="utf-8")
     ps1 = (root / "launch-session.ps1").read_text(encoding="utf-8")
@@ -1655,7 +1664,7 @@ def test_relocated_launchers_resolve_pane_wrappers_from_their_own_bin():
     assert '$RuntimeDir = $env:AGENT_WORKTREES_LAUNCH_RUNTIME_ROOT' in ps1
 
 
-def test_relocated_launchers_resume_existing_ahp_legs_without_ensuring_new_ones():
+def test_relocated_launchers_resume_existing_ahp_legs_without_ensuring_new_ones() -> None:
     root = Path(__file__).resolve().parents[1] / "bin"
     sh = (root / "launch-session.sh").read_text(encoding="utf-8")
     ps1 = (root / "launch-session.ps1").read_text(encoding="utf-8")
@@ -1669,7 +1678,7 @@ def test_relocated_launchers_resume_existing_ahp_legs_without_ensuring_new_ones(
     assert "launching via the Worktree Manager Picker" in ps1
 
 
-def test_relocated_launcher_ships_the_mux_status_bar_scripts_it_needs():
+def test_relocated_launcher_ships_the_mux_status_bar_scripts_it_needs() -> None:
     """``launch-session.ps1`` dot-sources ``session-options.ps1`` and
     ``psmux-path.ps1`` (and ``session-options.ps1`` in turn resolves
     ``psmux-passthrough.conf``) via ``$PSScriptRoot``-relative paths, so all
@@ -1695,7 +1704,7 @@ def test_relocated_launcher_ships_the_mux_status_bar_scripts_it_needs():
     assert '$env:AGENT_WORKTREES_LAUNCH_RECOVERY_ANCHOR' in ps1
 
 
-def test_copied_psmux_path_helper_matches_its_canonical_source():
+def test_copied_psmux_path_helper_matches_its_canonical_source() -> None:
     """Phase 3b Sub-slice 2a Step 2 completed the mux-launch cutover:
     ``session-options.*``/``apply-mux-keybinds.*``/``psmux-passthrough.conf``
     were deleted from agent-worktrees along with ``launch-session.*``/
@@ -1717,7 +1726,7 @@ def test_copied_psmux_path_helper_matches_its_canonical_source():
     )
 
 
-def test_self_install_command_dry_run(capsys):
+def test_self_install_command_dry_run(capsys: pytest.CaptureFixture[str]) -> None:
     rc = main(["self-install"])
     out = capsys.readouterr().out
     assert "self-install" in out.lower()
@@ -1725,15 +1734,15 @@ def test_self_install_command_dry_run(capsys):
     assert rc in (0, 1)
 
 
-def test_doctor_shows_self_section(monkeypatch, capsys):
-    from worktree_manager import doctor_cli
+def test_doctor_shows_self_section(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    from worktree_manager import daemon_health
 
-    monkeypatch.setattr(doctor_cli.daemon_health, "doctor_report", lambda apply=False: {"findings": []})
+    monkeypatch.setattr(daemon_health, "doctor_report", lambda apply=False: {"findings": []})
     main(["doctor"])
     assert "worktree-manager (self)" in capsys.readouterr().out
 
 
-def test_self_install_normalizes_a_malformed_pointer_failure_to_runtimeerror(tmp_path, monkeypatch):
+def test_self_install_normalizes_a_malformed_pointer_failure_to_runtimeerror(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Round-9 review finding: a malformed pointer file (bad JSON) can make
     materialize_libs_dir() raise JSONDecodeError instead of returning a
     SKIP line -- self_install() only translates RuntimeError, so this must
@@ -1785,7 +1794,7 @@ def test_self_install_normalizes_a_malformed_pointer_failure_to_runtimeerror(tmp
     # cover, silently losing coverage for any module quietly removed from it.
     ["test_e2e_delivery", "test_self_install", "test_update"],
 )
-def test_apply_sandbox_activates_for_every_selected_module(module_name, tmp_path, monkeypatch):
+def test_apply_sandbox_activates_for_every_selected_module(module_name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The fixture activates (sets USERPROFILE/HOME under the tmp sandbox)
     for all three selected modules -- not just whichever one a prior test
     happened to exercise.
@@ -1805,7 +1814,7 @@ def test_apply_sandbox_activates_for_every_selected_module(module_name, tmp_path
     assert fake_home.is_dir()
 
 
-def test_apply_sandbox_is_a_noop_for_an_unrelated_module(tmp_path, monkeypatch):
+def test_apply_sandbox_is_a_noop_for_an_unrelated_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A module not in the selected set must be left completely untouched --
     confirms the overhead/behavior really is scoped, not accidentally global.
 
@@ -1825,7 +1834,7 @@ def test_apply_sandbox_is_a_noop_for_an_unrelated_module(tmp_path, monkeypatch):
     assert not (unrelated / "fake-home").exists()
 
 
-def test_apply_sandbox_removes_a_preexisting_root_override(tmp_path, monkeypatch):
+def test_apply_sandbox_removes_a_preexisting_root_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A WORKTREE_MANAGER_ROOT/AGENT_WORKTREES_CONTROL_PLANE_PROVIDERS_DIR
     override a prior test/session left set (the exact production incident
     this whole fixture exists to prevent, #5122) must be cleared, not merely
@@ -1842,7 +1851,7 @@ def test_apply_sandbox_removes_a_preexisting_root_override(tmp_path, monkeypatch
     assert "AGENT_WORKTREES_CONTROL_PLANE_PROVIDERS_DIR" not in os.environ
 
 
-def test_autouse_fixture_resolves_unpatched_default_paths_under_the_sandbox():
+def test_autouse_fixture_resolves_unpatched_default_paths_under_the_sandbox() -> None:
     """With NO explicit ``_apply_sandbox`` call at all -- relying purely on
     automatic fixture setup -- the real, unpatched ``default_root()``/
     ``local_bin()``/``control_plane_providers_dir()`` must resolve under the
@@ -1861,7 +1870,7 @@ def test_autouse_fixture_resolves_unpatched_default_paths_under_the_sandbox():
     )
 
 
-def test_autouse_fixture_activates_automatically_for_this_module():
+def test_autouse_fixture_activates_automatically_for_this_module() -> None:
     """Unlike every test above (which calls ``_apply_sandbox`` directly), this
     one makes NO such call -- it asserts purely on ambient state, proving the
     REAL ``conftest.py`` autouse fixture (not the plain function it delegates
@@ -1877,7 +1886,7 @@ def test_autouse_fixture_activates_automatically_for_this_module():
     assert Path(os.environ["USERPROFILE"]).is_dir()
 
 
-def test_autouse_fixture_leaves_an_unrelated_module_untouched(pytester):
+def test_autouse_fixture_leaves_an_unrelated_module_untouched(pytester: pytest.Pytester) -> None:
     """End-to-end integration check, via a real nested pytest run: a test in
     a module NOT in ``_SELF_INSTALL_TEST_MODULES`` must see the real
     USERPROFILE/HOME untouched, AND must not have a ``tmp_path`` directory

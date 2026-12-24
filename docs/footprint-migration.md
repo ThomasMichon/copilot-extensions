@@ -58,6 +58,21 @@ slot or directory disposable. The native installation and GC owners must
 recheck current, rollback, and live references before any retirement. Do not
 rerun `footprint migrate --apply` merely to clear these findings.
 
+Add `--plan-retirement` to list exact numbered runtime slots for review:
+
+```shell
+worktree-manager doctor --footprint-convergence --plan-retirement --json
+```
+
+The optional `retirement.slot_review` report combines current and rollback
+selectors, durable runtime references from the existing versioned-runtime
+reader, and positive process observations. Incomplete or malformed evidence
+is reported separately. `retain` means a protection was observed;
+`owner-review-required` never means eligible for deletion. No cleanup locks
+are acquired, no GC is invoked, and neither legacy directories nor runtime
+slots are changed. The native GC owner must establish custody and recheck
+all protections for any eventual retirement.
+
 ## Step 1 — Update Worktree Manager and legacy applications
 
 Run from a fresh terminal, or clear inherited legacy Manager environment pins

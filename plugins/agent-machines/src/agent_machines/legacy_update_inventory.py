@@ -62,7 +62,9 @@ def inventory_legacy_updates(
                 )
             identity += ".timer"
             lock_pid = lock_pid or live_tier_lock_owner(kind, "sweep", home)
-            observed = read_linux_scheduler_presence(kind, "sweep", home=home)
+            observed = read_linux_scheduler_presence(
+                kind, "sweep", home=home, legacy_inventory=True,
+            )
             present = observed.definition_present or observed.loaded or observed.activation_present
             if (
                 kind == "self" and external_handoff

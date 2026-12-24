@@ -119,10 +119,13 @@ conflicting ownership, competing fleet trigger, or in-flight or unverified
 handoff blocks the write. A retained Linux daily self-sweep does not block the
 declaration when the installed Agent Machines inventory verifies its guarded
 action, idle state, and inherited policy-root settings without loading or
-modifying the units. A conflicting user-manager environment blocks apply.
-On the next
-sweep, Agent Machines skips the suite phase and retains repository and
-maintenance-safe machine reconciliation. Absent ownership retains the
+modifying the units. Legacy inventory does not scan stock OS unit directories
+or aliases such as `/etc/xdg/systemd/user` when the link and its path are
+root-owned and the directories cannot be written by other users. A link
+escaping those locations, an unsafe owner or directory mode, or a conflicting
+user-manager environment blocks apply. On the next sweep, Agent Machines
+skips the suite phase and retains repository and maintenance-safe machine
+reconciliation. Absent ownership retains the
 standalone sweep behavior. The update receiver's admission and origin rules
 are unchanged.
 

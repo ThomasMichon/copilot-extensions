@@ -1670,6 +1670,10 @@ Without that registration, only exact published launcher bytes, including the
 current generated CMD, PowerShell and POSIX launchers, are recognized. Edited or
 unrelated commands remain protected rather than adopted by filename. Package,
 ordinary-path and selected-provider checks remain.
+Without a project controller, the native Worktrees update entries route to the
+profile's selected layout or an explicit Manager root, not the card's root.
+Legacy publications distinguish roots in their launcher bytes even if a stale
+advisory card cannot be refreshed.
 Repair-child launches explicitly forward standard input, output and error to
 the existing caller handles while retaining hidden native children and their
 completion custody. Redirected diagnostics must reach the durable request log,
@@ -3099,8 +3103,12 @@ deleted. Added ordinary CPython bytecode caches are removable only beside an
 unchanged inventory-owned Python source, with canonical cache names and matching
 timestamp/size or source-hash headers. Their observed identities join the
 in-memory removal plan; the sealed inventory is never rewritten. Unknown cache
-contents, links and changes to sealed entries still refuse. Generic frontdoor bytes alone do not establish ownership: removing
-shared commands requires the matching current Manager registration.
+contents, links and changes to sealed entries still refuse. Removing shared
+commands requires the root-local publication proof for the selected generation
+and exact files, even when launcher bytes are identical. A discovery card is
+not proof and may be absent, stale, or foreign. For a sealed legacy install
+that still has shared commands, republish them through the updated installer
+before retrying removal. Older uninstallers do not enforce this proof.
 An interpreter or installer inside the target refuses apply before effects,
 including on Windows; use the external invocation above instead of delayed
 self-deletion. Missing capability metadata is unsupported uninstall, not

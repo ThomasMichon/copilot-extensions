@@ -60,9 +60,11 @@ import sys
 import threading
 import time
 import weakref
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Iterator
 
 from agent_procutil import no_window_kwargs
@@ -680,6 +682,83 @@ def _terminate(pid: int, birth: str | None, *, exit_timeout: float) -> dict[str,
     if sys.platform == "darwin":
         return _terminate_darwin(pid, birth, exit_timeout=exit_timeout)
     return terminate_pid_if_identity(pid, birth, exit_timeout=exit_timeout)
+
+
+def stop_unready_publication_daemon(
+    root: Path, endpoint: routing.Endpoint, *, can_stop: Callable[[], bool], authorize: Callable[[], None],
+) -> bool:
+    """Under cutover custody, stop only the installed incoming bootstrap's exact native process."""
+    pid, birth, generation = endpoint.pid, endpoint.process_start_time, endpoint.version
+    if (
+        endpoint.bind != "127.0.0.1" or not 0 < endpoint.port < 65536 or endpoint.generation <= 0
+        or pid is None or pid <= 0 or not birth or not generation
+    ):
+        return False
+    launcher = root / "versions" / generation / ".runtime-bootstrap" / "runtime_launcher.py"
+    try:
+        if process_start_time(pid) != birth:
+            return observe_original_exit(pid, birth)
+        argv = _command_line(pid, timeout=3.0)
+        if not (
+            argv[1:6] == ["-I", "-S", "-B", "-X", "utf8"] and len(argv) >= 12
+            and Path(argv[6]) == launcher
+            and argv[7:12] == ["-m", "worktree_manager", "mux-daemon", "run", f"--root={root}"]
+            and argv[12:] in ([], [f"--listen-port={endpoint.port}", "--passive"])
+        ):
+            return observe_original_exit(pid, birth)
+        authorize()
+        if process_start_time(pid) != birth or not can_stop():
+            return False
+        result = _terminate(pid, birth, exit_timeout=5.0)
+        return (
+            result.get("identity_verified") is True and result.get("exit_confirmed") is True
+            or observe_original_exit(pid, birth)
+        )
+    except (OSError, ValueError, NotImplementedError, subprocess.SubprocessError):
+        return False
+
+
+def archive_ready_publication(
+    root: Path, endpoint: routing.Endpoint, table: dict[str, Any], publication: ModuleType, *,
+    still_owned: Callable[[], bool], authorize: Callable[[], None],
+) -> bool:
+    """Archive only an exited, bound cutover's record; keep unknown writer custody untouched."""
+    from zdd import breadcrumb
+    from .mux_serving_observation import probe_publication_health
+
+    directory = mux_daemon_cutover.routing_dir(root)
+    path = breadcrumb.breadcrumb_path(directory)
+    snapshot = publication.state_path(path, private=True, max_bytes=8192)
+    if snapshot is None or endpoint.pid is None or not endpoint.process_start_time:
+        return False
+    record = json.loads(publication.CopyPublication._bytes(path, snapshot))
+    if (
+        not isinstance(record, dict)
+        or record.get("state") not in ("flipped", "draining", "committed", "publication-uncertain")
+        or record.get("requires_writer_reconciliation", False) is not False
+        or record.get("predecessor_drain_requested", record.get("old") is not None) is not False
+        or type(record.get("new_pid")) is not int or record["new_pid"] != endpoint.pid
+        or type(record.get("new_port")) is not int or record["new_port"] != endpoint.port
+        or record.get("new_process_start_time") != endpoint.process_start_time
+        or record.get("old") is not None and record["old"] != table.get("previous")
+        or breadcrumb.owner_exited(record) is not True
+    ):
+        return False
+    authorize()
+    if probe_publication_health(root, table) != "ready":
+        return False
+    with routing.routing_lock(directory, deadline=time.monotonic() + 1):
+        if not still_owned() or publication.state_path(path, private=True, max_bytes=8192) != snapshot:
+            return False
+        archive = path.with_name(f"cutover.manager-settled-{snapshot.digest}.json")
+        publication._publish_receipt(path, archive)
+        if os.name != "nt":
+            parent_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(parent_fd)
+            finally:
+                os.close(parent_fd)
+    return True
 
 
 def _terminate_darwin(pid: int, birth: str | None, *, exit_timeout: float) -> dict[str, Any]:
