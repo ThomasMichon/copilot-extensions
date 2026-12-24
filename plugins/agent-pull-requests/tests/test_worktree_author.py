@@ -249,6 +249,29 @@ def test_worktree_push_update_ready_nudge_complete_abandon_and_simple_verbs(
         "pr-review", "--approve", "--expected-head", "a" * 40, "--body", "lgtm", "--json",
     ]
 
+    # Mixed-version compatibility: an older agent-worktrees runtime rejecting
+    # --expected-head must fail closed with update guidance without retrying
+    # without the guard.
+    mixed_calls: list[list[str]] = []
+
+    def older_aw_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        mixed_calls.append(argv)
+        return subprocess.CompletedProcess(
+            argv, 2, stdout="", stderr="agent-worktrees pr-review: error: unrecognized arguments: --expected-head",
+        )
+
+    monkeypatch.setattr(worktree_author, "run_command", older_aw_run)
+    capsys.readouterr()
+    assert cli.main([
+        "review", "--worktrees-command", str(aw), "--approve",
+        "--expected-head", "b" * 40, "--json",
+    ]) == 2
+    assert len(mixed_calls) == 1
+    mixed_err = json.loads(capsys.readouterr().out)["error"]
+    assert "update agent-worktrees" in mixed_err
+    assert "refusing to drop" in mixed_err
+    monkeypatch.setattr(worktree_author, "run_command", fake_run)
+
     assert cli.main(["research", "--worktrees-command", str(aw), "--repo", "org/app", "--json"]) == 0
     assert seen[-1][1:] == ["pr-research", "org/app", "--json"]
 
