@@ -504,6 +504,9 @@ def cmd_copilot(
     if getattr(args, "keep_claim", False) and not getattr(args, "stop", False):
         print("[FAIL] --keep-claim requires --stop", file=sys.stderr)
         return 2
+    if getattr(args, "dry_run", False) and not getattr(args, "detach", False):
+        print("[FAIL] --dry-run requires --detach", file=sys.stderr)
+        return 2
     if getattr(args, "stop", False) or getattr(args, "detach", False):
         from . import copilot_detach
 
