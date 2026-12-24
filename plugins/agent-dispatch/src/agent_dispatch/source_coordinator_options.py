@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import math
 import sys
 from pathlib import Path
@@ -15,6 +16,20 @@ from .windows_coordinator_owner import CoordinatorTokenContextError, require_rou
 _DEFAULT_CUTOVER_LOCK_WAIT_S = 30.0
 _WINDOWS_RECONCILE_LOCK_WAIT_S = 120.0
 _MAX_CUTOVER_LOCK_WAIT_S = 180.0
+
+
+class ExplicitHealthTimeoutAction(argparse.Action):
+    """Preserve the 60s ``--health-timeout`` default while recording explicit flags."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: Any,
+        option_string: str | None = None,
+    ) -> None:
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "_health_timeout_explicit", True)
 
 
 def _positive_finite(value: object, fallback: float) -> float:
@@ -54,6 +69,8 @@ def cutover_lock_wait_budget(
     if source_replacement:
         drain_timeout = _positive_finite(getattr(args, "drain_timeout", 0.0), 0.0)
         return min(_MAX_CUTOVER_LOCK_WAIT_S, health_timeout + drain_timeout)
+    if not getattr(args, "_health_timeout_explicit", False):
+        return _DEFAULT_CUTOVER_LOCK_WAIT_S
     return min(_MAX_CUTOVER_LOCK_WAIT_S, max(_DEFAULT_CUTOVER_LOCK_WAIT_S, health_timeout))
 
 

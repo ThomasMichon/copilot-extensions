@@ -407,10 +407,13 @@ def _reap_abandoned_passive(
 
 def _add_cutover_flags(p: argparse.ArgumentParser) -> None:
     """Flags shared by the ``deploy`` and ``_cutover`` subparsers."""
+    from .source_coordinator_options import ExplicitHealthTimeoutAction
+
     p.add_argument(
         "--health-timeout",
         type=float,
         default=60.0,
+        action=ExplicitHealthTimeoutAction,
         help="seconds to wait for the new coordinator's /health to "
         "report ready before rolling back",
     )

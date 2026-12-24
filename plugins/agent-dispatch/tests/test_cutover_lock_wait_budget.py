@@ -32,21 +32,23 @@ pytestmark = pytest.mark.usefixtures("isolated_service_environment")
         "reconcile_existing",
         "health_timeout",
         "drain_timeout",
+        "explicit",
         "expected",
     ),
     [
-        ("win32", True, False, 60.0, 60.0, 120.0),
-        ("linux", True, False, 60.0, 60.0, 120.0),
-        ("win32", True, False, 1.0, 1.0, 2.0),
-        ("win32", True, False, 120.0, 120.0, 180.0),
-        ("win32", False, True, 90.0, 90.0, 90.0),
-        ("win32", False, True, 200.0, 200.0, 120.0),
-        ("win32", False, True, 0.3, 0.3, 0.3),
-        ("linux", False, True, 90.0, 90.0, 30.0),
-        ("linux", False, True, 0.3, 0.3, 0.3),
-        ("win32", False, False, 10.0, 30.0, 30.0),
-        ("win32", False, False, 90.0, 30.0, 90.0),
-        ("linux", False, False, 250.0, 30.0, 180.0),
+        ("win32", True, False, 60.0, 60.0, False, 120.0),
+        ("linux", True, False, 60.0, 60.0, False, 120.0),
+        ("win32", True, False, 1.0, 1.0, False, 2.0),
+        ("win32", True, False, 120.0, 120.0, False, 180.0),
+        ("win32", False, True, 90.0, 90.0, False, 90.0),
+        ("win32", False, True, 200.0, 200.0, False, 120.0),
+        ("win32", False, True, 0.3, 0.3, False, 0.3),
+        ("linux", False, True, 90.0, 90.0, False, 30.0),
+        ("linux", False, True, 0.3, 0.3, False, 0.3),
+        ("win32", False, False, 60.0, 300.0, False, 30.0),
+        ("win32", False, False, 10.0, 30.0, True, 30.0),
+        ("win32", False, False, 90.0, 30.0, True, 90.0),
+        ("linux", False, False, 250.0, 30.0, True, 180.0),
     ],
 )
 def test_cutover_lock_wait_budget_respects_mode_and_platform(
@@ -56,13 +58,41 @@ def test_cutover_lock_wait_budget_respects_mode_and_platform(
     reconcile_existing: bool,
     health_timeout: float,
     drain_timeout: float,
+    explicit: bool,
     expected: float,
 ) -> None:
     monkeypatch.setattr(sys, "platform", platform_name)
-    args = argparse.Namespace(health_timeout=health_timeout, drain_timeout=drain_timeout)
+    args = argparse.Namespace(
+        health_timeout=health_timeout,
+        drain_timeout=drain_timeout,
+        _health_timeout_explicit=explicit,
+    )
     assert cutover_lock_wait_budget(
         args, source_replacement=source_replacement, reconcile_existing=reconcile_existing,
     ) == expected
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected_health_timeout", "expected_lock_wait"),
+    [
+        (["deploy"], 60.0, 30.0),
+        (["deploy", "--health-timeout", "10"], 10.0, 30.0),
+        (["deploy", "--health-timeout", "90"], 90.0, 90.0),
+        (["deploy", "--health-timeout", "250"], 250.0, 180.0),
+    ],
+)
+def test_deploy_parser_preserves_30s_lock_wait_unless_health_timeout_explicit(
+    argv: list[str],
+    expected_health_timeout: float,
+    expected_lock_wait: float,
+) -> None:
+    from agent_dispatch.__main__ import build_parser
+
+    parsed = build_parser().parse_args(argv)
+    assert parsed.health_timeout == expected_health_timeout
+    assert cutover_lock_wait_budget(
+        parsed, source_replacement=False, reconcile_existing=False,
+    ) == expected_lock_wait
 
 
 def test_source_replacement_waits_past_30s_for_concurrent_cutover_lock(
