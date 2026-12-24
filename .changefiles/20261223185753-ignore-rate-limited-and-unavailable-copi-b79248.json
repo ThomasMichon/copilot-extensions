@@ -1,0 +1,9 @@
+{
+  "comment": "Ignore rate-limited and unavailable Copilot placeholder reviews in pr bar and pr rounds",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
