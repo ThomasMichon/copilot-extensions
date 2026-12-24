@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import re
 from types import ModuleType
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
 
@@ -143,7 +143,7 @@ def open_attempt(
 
 
 @contextmanager
-def open_staging(root: Path, evidence: Path, token: str, publication: ModuleType) -> Iterator[None]:
+def open_staging(root: Path, evidence: Path, token: str, publication: ModuleType) -> Iterator[Callable[[], None]]:
     inputs = root / ".installer-inputs"
     workspace = inputs / "manager-project-release-stage"
     if re.fullmatch(r"[0-9a-f]{32}", token) is None or evidence != workspace / "adoption.json":
@@ -158,6 +158,17 @@ def open_staging(root: Path, evidence: Path, token: str, publication: ModuleType
         ):
             raise ValueError("Manager staging custody has changed")
         attempt.claim("stager.json", "worktree-manager.project-release-stager", revision=2)
-        attempt._write("staging-started.json", {**attempt.binding, "schema": "worktree-manager.project-release-staging-started"})
-        yield
-        attempt._write("staging-settled.json", {**attempt.binding, "schema": "worktree-manager.project-release-staging-settled"})
+        started = False
+
+        def begin() -> None:
+            nonlocal started
+            attempt._write("staging-started.json", {
+                **attempt.binding, "schema": "worktree-manager.project-release-staging-started",
+            })
+            started = True
+
+        yield begin
+        if started:
+            attempt._write("staging-settled.json", {
+                **attempt.binding, "schema": "worktree-manager.project-release-staging-settled",
+            })

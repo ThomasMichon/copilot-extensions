@@ -155,6 +155,66 @@ def test_bootstrap_repair_obeys_configured_authority(tmp_path, monkeypatch, mode
         assert "--no-project-controller" in request.runner.argv
 
 
+@pytest.mark.parametrize("state", ["healthy", "foreign", "incomplete"])
+def test_bootstrap_update_routes_a_verified_application_to_its_own_updater(tmp_path, monkeypatch, state):
+        import runtime_install
+        import runtime_install_inputs
+        import update_entry
+        import versioned_runtime
+
+        root = tmp_path / "manager"
+        slot = root / "versions" / "1.2.3"
+        python = slot / "python"
+        payload = tmp_path / "source"
+        command = ["update", "--no-project-controller"]
+        args = SimpleNamespace(
+            root=root, payload=payload, command=["--", *command], source_digest=None,
+            repair_update=True, install_only=False, install_source=None,
+            update_participant=True, skip_instance_reconcile=False,
+        )
+        observed = []
+        monkeypatch.setattr(update_entry, "_manager_installation", lambda _root, **_: (slot, slot, True, True))
+        monkeypatch.setattr(versioned_runtime, "_validate_dev_previous_version", lambda _name: None)
+        monkeypatch.setattr(versioned_runtime, "is_complete", lambda _root, _slot: state != "incomplete")
+        monkeypatch.setattr(versioned_runtime, "resolve_python", lambda _root: python)
+        monkeypatch.setattr(runtime_install_inputs, "settle_repair_publication",
+                            lambda _args, *, application: observed.append(("settle", application)))
+
+        def ownership(_root, _payload, *, prepared_application):
+            observed.append(("ownership", prepared_application))
+            if state == "foreign":
+                raise RuntimeError("foreign launcher preserved")
+
+        def raw_route(_payload):
+            raise RuntimeError("not a verified reusable application")
+
+        def dispatch(argv, **_options):
+            assert argv[-2:] == command
+            assert argv[0] == str(python)
+            return 23
+
+        monkeypatch.setattr(update_entry, "validate_manager_ownership", ownership)
+        monkeypatch.setattr(runtime_install, "_admit_repair_engine_source", raw_route)
+        monkeypatch.setattr(runtime_install.runtime, "slot_python", lambda *_: python)
+        monkeypatch.setattr(runtime_install.runtime, "retention_lease", lambda *_: nullcontext())
+        monkeypatch.setattr(update_driver_cli, "handoff_environment", lambda _argv: {})
+        monkeypatch.setattr(update_driver_cli, "request_source_anchor", lambda: str(tmp_path))
+        monkeypatch.setattr(runtime_install, "_dispatch_manager", dispatch)
+
+        if state == "incomplete":
+            with pytest.raises(RuntimeError, match="not a verified reusable application"):
+                runtime_install._install_payload(args)
+            assert observed == []
+        elif state == "foreign":
+            with pytest.raises(RuntimeError, match="foreign launcher preserved"):
+                runtime_install._install_payload(args)
+            assert observed == [("settle", slot), ("ownership", slot)]
+        else:
+            selected = runtime_install._install_payload(args)
+            assert selected == slot and observed == [("settle", slot), ("ownership", slot)]
+            assert runtime_install._finish(args, selected, command) == 23
+
+
 @pytest.mark.parametrize("state", ["interrupted", "blocked"])
 def test_bootstrap_update_does_not_report_unfinished_work_as_success(tmp_path, monkeypatch, state):
     execute = runpy.run_path(str(SCRIPT))["execute"]

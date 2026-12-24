@@ -149,26 +149,34 @@ _aw_update_entry() (
     fi
     _registry="${AGENT_WORKTREES_CONTROL_PLANE_PROVIDERS_DIR:-$HOME/.agent-worktrees/control-plane-providers.d}"
     _registrations=0
-    _manager_seen=0
+    _manager_alias=0
+    _manager_card=0
     for _manifest in "$_registry"/*.json; do
-        [ -e "$_manifest" ] || continue
+        [ -e "$_manifest" ] || [ -L "$_manifest" ] || continue
+        [ -f "$_manifest" ] && [ ! -L "$_manifest" ] || exit 126
         _registrations=$((_registrations + 1))
         _query="$_aw_update_entry_dir/agent-worktrees-update-json.awk"
         [ -f "$_query" ] || _query="$_aw_update_entry_dir/../scripts/installation-context/json-query.awk"
         [ -f "$_query" ] || { printf '%s\n' '[agent-worktrees] update source reader is unavailable.' >&2; exit 126; }
+        if [ "${_manifest##*/}" = worktree-manager.json ]; then
+            # The installer admits ownership; a damaged discovery card is not an alternate provider.
+            _provider="$(LC_ALL=C awk -v mode=get -v query_path=provider -f "$_query" "$_manifest")" || _provider=
+            case "$_provider" in
+                ''|worktree-manager) _manager_card=1 ;;
+                *) printf '%s\n' '[agent-worktrees] another provider occupies the Manager registration.' >&2; exit 126 ;;
+            esac
+            continue
+        fi
         _provider="$(LC_ALL=C awk -v mode=get -v query_path=provider -f "$_query" "$_manifest")" || exit 126
         if [ "$_provider" = worktree-manager ]; then
-            [ "$_manager_seen" = 0 ] || { printf '%s\n' '[agent-worktrees] duplicate Manager registration.' >&2; exit 126; }
-            _manager_seen=1
-        elif [ "${_manifest##*/}" = worktree-manager.json ]; then
-            printf '%s\n' '[agent-worktrees] another provider occupies the Manager registration.' >&2
-            exit 126
+            [ "$_manager_alias" = 0 ] || { printf '%s\n' '[agent-worktrees] duplicate Manager registration.' >&2; exit 126; }
+            _manager_alias=1
         elif [ -z "${AGENT_WORKTREES_CONTROL_PLANE_PROVIDER:-}" ]; then
             printf '%s\n' '[agent-worktrees] select the Manager provider explicitly; provider preserved.' >&2
             exit 126
         fi
     done
-    if [ "$_manager_seen" = 0 ] &&
+    if [ "$_manager_alias$_manager_card" = 00 ] &&
        { [ "$_registrations" -gt 0 ] || [ -n "${AGENT_WORKTREES_CONTROL_PLANE_PROVIDER:-}" ]; }; then
         printf '%s\n' '[agent-worktrees] selected Manager is not registered.' >&2
         exit 126

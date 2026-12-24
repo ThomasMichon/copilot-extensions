@@ -484,19 +484,32 @@ $_updateRegistrations = @()
 if (Test-Path -LiteralPath $_updateRegistry) {
     $_updateRegistrations = @(Get-ChildItem -LiteralPath $_updateRegistry -Filter '*.json' -File)
 }
-$_managerSeen = $false
+$_managerAlias = $false
+$_managerCard = $false
 foreach ($_registration in $_updateRegistrations) {
-    $_provider = [IO.File]::ReadAllText($_registration.FullName) | ConvertFrom-Json
-    if ($_provider.provider -ceq 'worktree-manager') {
-        if ($_managerSeen) { throw 'Duplicate Manager registration.' }
-        $_managerSeen = $true
-    } elseif ($_registration.Name -ieq 'worktree-manager.json') {
-        throw 'Another provider occupies the Manager registration.'
+    if ($_registration.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw 'Control-plane provider registration is indirect.'
+    }
+    $_canonical = $_registration.Name -ieq 'worktree-manager.json'
+    $_registrationText = [IO.File]::ReadAllText($_registration.FullName)
+    $_provider = $null
+    try { $_provider = $_registrationText | ConvertFrom-Json -ErrorAction Stop }
+    catch { if (-not $_canonical) { throw } }
+    $_name = if ($_provider -and $_provider.PSObject.Properties['provider']) { $_provider.provider } else { '' }
+    if ($_canonical) {
+        # The installer admits ownership; a damaged discovery card is not an alternate provider.
+        if ($_name -and $_name -cne 'worktree-manager') {
+            throw 'Another provider occupies the Manager registration.'
+        }
+        $_managerCard = $true
+    } elseif ($_name -ceq 'worktree-manager') {
+        if ($_managerAlias) { throw 'Duplicate Manager registration.' }
+        $_managerAlias = $true
     } elseif (-not $env:AGENT_WORKTREES_CONTROL_PLANE_PROVIDER) {
         throw 'Select the Manager provider explicitly; provider preserved.'
     }
 }
-if (-not $_managerSeen -and ($_updateRegistrations.Count -or $env:AGENT_WORKTREES_CONTROL_PLANE_PROVIDER)) {
+if (-not ($_managerAlias -or $_managerCard) -and ($_updateRegistrations.Count -or $env:AGENT_WORKTREES_CONTROL_PLANE_PROVIDER)) {
     throw 'Selected Manager is not registered.'
 }
 # Bootstrap transport is independent of the runtime source read by bootstrap.

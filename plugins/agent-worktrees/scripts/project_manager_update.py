@@ -213,7 +213,7 @@ def _stage_receipt(root: Path, slot: Path | None, reused: bool = False) -> None:
     }), flush=True)
 
 
-def stage(root: Path, evidence: Path) -> None:
+def stage(root: Path, evidence: Path, begin_construction: Callable[[], None]) -> None:
     from worktree_manager import self_install, update_auth
     from worktree_manager.runtime_identity import running_slot
     from worktree_manager.self_install_payload import _copy_payload
@@ -246,6 +246,7 @@ def stage(root: Path, evidence: Path) -> None:
             if os.name == "nt" and os.environ.get("COPILOT_EXTENSIONS_TEST_CONTAINED") != "1":
                 if custody.enter_context(installer._installation_custody()) is None:
                     raise RuntimeError("Manager release construction requires live installation custody")
+            begin_construction()
             ready = custody.enter_context(installer.candidate(
                 payload, root, assemble=_copy_payload,
                 wheel_inputs=options["_wheel_inputs"], local_packages=options["_local_packages"],
@@ -262,8 +263,8 @@ def _stage_command(root: Path, evidence: Path) -> None:
 
     publication = self_install._runtime_installer().runtime._runtime_component("versioned_runtime_publication")
     token = os.environ.get("WORKTREE_MANAGER_STAGE_ATTEMPT", "")
-    with _attempt_protocol().open_staging(root, evidence, token, publication):
-        stage(root, evidence)
+    with _attempt_protocol().open_staging(root, evidence, token, publication) as begin:
+        stage(root, evidence, begin)
 
 
 if __name__ == "__main__":

@@ -306,7 +306,7 @@ def _write_control_plane_provider_manifest(
 def _publish_provider_card(path: Path, payload_dir: Path | None, root: Path | None) -> None:
     _require_manager_card_destination(path)
     body = json.dumps(_expected_control_plane_provider_manifest(payload_dir, root=root), indent=2, sort_keys=True)
-    with staged_output(path, (body + "\n").replace("\n", os.linesep).encode("utf-8"), private_on_windows=True) as staged:
+    with staged_output(path, (body + "\n").replace("\n", os.linesep).encode("utf-8")) as staged:
         _require_manager_card_destination(path)
         _replace_with_retry(staged, path)
 

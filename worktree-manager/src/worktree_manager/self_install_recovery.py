@@ -19,6 +19,7 @@ from types import ModuleType
 from typing import TYPE_CHECKING, Any
 import uuid
 
+from .self_install_frontdoor_files import open_transaction_stage
 from .self_install_selector_recovery import Disposition, SELECTORS, selector_disposition
 
 if TYPE_CHECKING:
@@ -746,9 +747,9 @@ def publish_frontdoor(
         if record_replacement is not None:
             record_replacement(path, existing)
         return
-    stage = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    stage, stream = open_transaction_stage(path, publication._created_file, publication._plain_parents)
     try:
-        with os.fdopen(publication._created_file(stage), "wb") as stream:
+        with stream:
             stream.write(body.encode("utf-8"))
             stream.flush()
             os.fsync(stream.fileno())

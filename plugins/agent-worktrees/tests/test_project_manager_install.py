@@ -157,11 +157,11 @@ def test_incoming_installer_publishes_verified_release_with_an_unreadable_card(
     incoming_owner._complete_candidate.side_effect = complete
     incoming_owner._complete_candidate.__signature__ = inspect.signature(complete)
     entry = runpy.run_path(str(wrapper))
-    entry["stage"](root, evidence)
+    entry["stage"](root, evidence, lambda: events.append("construction-start"))
     receipt = json.loads(capsys.readouterr().out)
     assert receipt["schema"] == "worktree-manager.project-release-stage" and receipt["slot"] == str(incoming)
     assert receipt["completion"] and receipt["reused"] is True
-    assert events == ["admitted", "candidate-held", "candidate-released", "released"]
+    assert events == ["admitted", "construction-start", "candidate-held", "candidate-released", "released"]
     chosen, unused = (packaged_verify, recovery.verify_adoption) if packaged_verification else (
         recovery.verify_adoption, packaged_verify,
     )
@@ -227,8 +227,9 @@ def test_incoming_publication_refuses_a_slot_from_another_installation(
     owner._complete_candidate.assert_not_called()
 
 
+@pytest.mark.parametrize("stage_outcome", ("refused", "interrupted", "settled"))
 def test_native_attempt_registers_before_effects_and_reopens_only_its_receipt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stage_outcome: str,
 ) -> None:
     from agent_worktrees import manager_release_custody
     from zdd import process_exit
@@ -252,10 +253,19 @@ def test_native_attempt_registers_before_effects_and_reopens_only_its_receipt(
     evidence = workspace / "adoption.json"
     evidence.touch()
     stage_token = stage.start_staging({})["WORKTREE_MANAGER_STAGE_ATTEMPT"]
-    with protocol["open_staging"](root, evidence, stage_token, publication):
-        assert json.loads((workspace / "stager.json").read_bytes())["stage_token"] == stage_token
-        assert not (workspace / "staging-settled.json").exists()
-    assert json.loads((workspace / "staging-settled.json").read_bytes())["stage_token"] == stage_token
+    with pytest.raises(RuntimeError, match="fixture refusal") if stage_outcome != "settled" else nullcontext():
+        with protocol["open_staging"](root, evidence, stage_token, publication) as begin:
+            assert json.loads((workspace / "stager.json").read_bytes())["stage_token"] == stage_token
+            assert not (workspace / "staging-started.json").exists()
+            if stage_outcome != "refused":
+                begin()
+                assert json.loads((workspace / "staging-started.json").read_bytes())["stage_token"] == stage_token
+            if stage_outcome != "settled":
+                raise RuntimeError("fixture refusal")
+    assert (workspace / "staging-settled.json").exists() == (stage_outcome == "settled")
+    assert manager_release_custody._staging_settled(
+        workspace, stage_token, publication, lambda pid, identity: (pid, identity) == (os.getpid(), birth),
+    ) == (stage_outcome != "interrupted")
     with pytest.raises(ValueError, match="staging custody has changed"):
         with protocol["open_staging"](root, evidence, stage_token, publication):
             pytest.fail("the staging claim is single-use")

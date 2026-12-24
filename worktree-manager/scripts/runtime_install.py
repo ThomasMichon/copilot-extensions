@@ -39,7 +39,7 @@ from runtime_install_environment import (  # noqa: E402
     installation_child_options as _installation_child_options,
     windows_console_stream as _windows_console_stream,
 )
-from runtime_install_inputs import settle_repair_publication, validate_update_request as _validate_update_request  # noqa: E402
+from runtime_install_inputs import reuse_application_for_update, settle_repair_publication, validate_update_request as _validate_update_request  # noqa: E402
 from runtime_install_selection import (  # noqa: E402
     _source_profile_reuse,
     admit_repair_engine_source as _admit_repair_engine_source,
@@ -627,12 +627,14 @@ def _install_payload(
 ) -> Path | int:
     _validate_update_request(args)
     reconcile = not args.skip_instance_reconcile
+    if args.source_digest is not None and _source_digest(args.payload) != args.source_digest:
+        raise RuntimeError("Manager installation source changed after driver admission")
     if args.repair_update:
         from update_entry import validate_manager_ownership
 
+        if application is None and native_wheel_inputs is None and (selected_app := reuse_application_for_update(args)):
+            return selected_app
         _, prior_repair_engine = _admit_repair_engine_source(args.payload)
-    if args.source_digest is not None and _source_digest(args.payload) != args.source_digest:
-        raise RuntimeError("Manager installation source changed after driver admission")
 
     with ExitStack() as source_custody:
         install_payload = args.payload
@@ -787,7 +789,7 @@ def _finish(args: argparse.Namespace, slot: Path | int, command: list[str]) -> i
             "root": str(args.root.resolve()), "source": args.source_digest, "slot": str(slot),
         }), flush=True)
         return 0
-    if args.repair_update:
+    if args.repair_update and not getattr(args, "selected_application_update", False):
         command = ["update", "--repair-engine", str(_admit_repair_engine_source(args.payload)[0]), *command[1:]]
     python = runtime.slot_python(args.root, slot.name)
     if python is None:

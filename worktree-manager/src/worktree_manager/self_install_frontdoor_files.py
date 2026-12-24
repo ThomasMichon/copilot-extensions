@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 import os
 from pathlib import Path
 import stat
+from typing import BinaryIO
 import uuid
 
 from agent_procutil._daemon_instance_owner import mkdir_private, open_private
@@ -72,12 +73,23 @@ def ensure_output_directory(path: Path) -> None:
             raise PermissionError(f"Manager output directory is not an ordinary directory: {directory}")
 
 
+def open_transaction_stage(
+    target: Path, create_private: Callable[[Path], int], verify_parents: Callable[[Path], None],
+) -> tuple[Path, BinaryIO]:
+    stage = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    if os.name == "nt" and not is_windows_profile_output(target):
+        verify_parents(target)
+        stage = _native_windows_path(stage)
+        return stage, stage.open("xb")
+    return stage, os.fdopen(create_private(stage), "wb")
+
+
 @contextmanager
 def staged_output(
-    target: Path, data: bytes, *, mode: int | None = None, suffix: str = ".tmp", private_on_windows: bool = False,
+    target: Path, data: bytes, *, mode: int | None = None, suffix: str = ".tmp",
 ) -> Iterator[Path]:
     temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}{suffix}")
-    if os.name == "nt" and (private_on_windows or is_windows_profile_output(target)):
+    if is_windows_profile_output(target):
         temporary = _native_windows_path(temporary)
         stream = os.fdopen(open_private(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY), "wb")
     else:

@@ -222,9 +222,13 @@ def test_update_entry_native_local_git(
     manifest["provider_root"] = str(home / ".worktree-manager")
     manifest["command"] = [str(local_bin / ("worktree-manager.cmd" if windows else "worktree-manager"))]
     stale_card = registry / "worktree-manager.json"
-    stale_card.write_text(json.dumps(manifest), encoding="utf-8")
+    stale_contents = json.dumps(manifest) if runtime == "failing" else "{damaged"
+    stale_card.write_text(stale_contents, encoding="utf-8")
+    legacy_alias = registry / "legacy-manager.json"
+    alias_data = json.dumps({**manifest, "provider_root": str(manager)})
     if runtime == "failing":
         env["WORKTREE_MANAGER_ROOT"] = str(manager)
+        legacy_alias.write_text(alias_data, encoding="utf-8")
     for name in (
         "agent-worktrees", "agent-worktrees.cmd", "agent-worktrees.ps1",
         "agent-worktrees-update-entry.sh", "agent-worktrees-update-entry.ps1",
@@ -311,7 +315,9 @@ def test_update_entry_native_local_git(
     result = _run(command, env=env, cwd=root)
     assert result.returncode == EXIT, result.stderr.decode(errors="replace")
     assert Path((root / "fresh.root").read_text(encoding="utf-8")) == manager
-    assert json.loads(stale_card.read_text(encoding="utf-8")) == manifest
+    assert stale_card.read_text(encoding="utf-8") == stale_contents
+    if runtime == "failing":
+        assert legacy_alias.read_text(encoding="utf-8") == alias_data
     assert (root / "fresh.git").read_text(encoding="utf-8").strip() == "true"
     if windows:
         args = json.loads((root / "fresh.args").read_text(encoding="utf-8"))

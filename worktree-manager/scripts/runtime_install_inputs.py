@@ -61,6 +61,30 @@ def settle_repair_publication(args: argparse.Namespace, *, application: Path | N
         settle_pending_manager_publication(root, authorize_cold_takeover=reassert if explicit else None)
 
 
+def reuse_application_for_update(args: argparse.Namespace) -> Path | None:
+    """Hand a healthy app to its own prepared-input updater, never to raw repair."""
+    from update_entry import _manager_installation, validate_manager_ownership
+    import versioned_runtime as runtime
+
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if args.install_only or getattr(args, "install_source", None) is not None or command[:1] != ["update"]:
+        return None
+    root = args.root
+    slot, named, application, package_bound = _manager_installation(root, require_package=False)
+    if (
+        not application or not package_bound or slot is None or slot != named
+        or not runtime.is_complete(root, slot.name) or runtime.resolve_python(root) is None
+    ):
+        return None
+    settle_repair_publication(args, application=slot)
+    if _manager_installation(root) != (slot, named, True, True) or not runtime.is_complete(root, slot.name):
+        raise RuntimeError("Manager application changed before bootstrap handoff")
+    validate_update_request(args)
+    validate_manager_ownership(root, args.payload, prepared_application=slot)
+    args.selected_application_update = True
+    return slot
+
+
 def describe_source_inputs(args: argparse.Namespace, parser: argparse.ArgumentParser) -> bool:
     if not args.describe_source_inputs:
         return False

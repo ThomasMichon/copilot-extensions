@@ -115,6 +115,12 @@ are not replaced.
 An application Manager is repaired through the Manager application update
 owner with prepared inputs. Worktrees refuses raw-payload recovery for a
 selected application instead of replacing its frontdoor with a legacy one.
+When bootstrap can still verify the selected application and its launchers,
+it hands the ordinary update to that application rather than installing the
+raw bootstrap payload. Unverified application repair still requires prepared
+inputs. Native frontdoors leave final admission and discovery-card repair to
+that installer; they do not treat a damaged canonical card as an alternate
+provider or count it as a second legacy alias.
 An explicit bootstrap repair with live Update Driver custody can settle an
 unresponsive incoming mux daemon from an interrupted publication. It checks
 the recorded route, slot, launch arguments and native process identity under
