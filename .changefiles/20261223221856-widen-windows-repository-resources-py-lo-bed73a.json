@@ -1,0 +1,9 @@
+{
+  "comment": "Widen Windows repository_resources.py lookup timeout (45s) and shared snapshot budget (60s) for cold-venv startup under heavy CPU load",
+  "changes": [
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

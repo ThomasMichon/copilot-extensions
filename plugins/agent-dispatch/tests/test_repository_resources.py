@@ -59,7 +59,7 @@ def test_same_named_resource_uses_changed_registered_root(tmp_path: Path, monkey
         calls = _registry(monkeypatch, root)
         assert resources.resolve_repository_resource("repo:tools:worker.py") == script
         assert calls == [(("repos", "find", "tools", "--registered-only", "--json"),
-                          {"timeout": 15})]
+                          {"timeout": resources.default_lookup_timeout()})]
 
 
 @pytest.mark.parametrize("value", [
@@ -265,14 +265,15 @@ def test_relative_executable_cannot_normalize_away_read_only_admission(
 def test_distinct_repository_lookups_share_one_bounded_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / "worker.py").write_text("print('ok')", encoding="utf-8")
     calls = _registry(monkeypatch, tmp_path)
-    times = iter([0, 0, 26])
+    budget = resources.default_snapshot_budget()
+    times = iter([0.0, 0.0, budget + 1.0])
     monkeypatch.setattr(resources, "monotonic", lambda: next(times))
-    with pytest.raises(RegistrarError, match="shared 25s budget"):
+    with pytest.raises(RegistrarError, match=f"shared {budget:g}s budget"):
         resources.resolve_execution_resources(
             ["repo:tools:worker.py", "repo:other:worker.py"], None,
         )
     assert len(calls) == 1
-    assert calls[0][1] == {"timeout": 25}
+    assert calls[0][1] == {"timeout": budget}
 
 
 def test_slow_first_repository_leaves_only_remaining_shared_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -286,14 +287,56 @@ def test_slow_first_repository_leaves_only_remaining_shared_budget(tmp_path: Pat
             "path": str(tmp_path),
         }), "")
 
-    times = iter([0, 0, 20])
+    budget = resources.default_snapshot_budget()
+    elapsed = budget - 5.0
+    times = iter([0.0, 0.0, elapsed])
     monkeypatch.setattr(resources, "monotonic", lambda: next(times))
     monkeypatch.setattr(resources, "run_agent_worktrees_capture", run)
     argv, _ = resources.resolve_execution_resources(
         ["repo:tools:worker.py", "repo:other:worker.py"], None,
     )
     assert argv == [str(tmp_path / "worker.py")] * 2
-    assert calls == [25, 5]
+    assert calls == [budget, 5.0]
+
+
+@pytest.mark.parametrize(
+    ("platform_name", "expected_lookup", "expected_budget"),
+    [("win32", 45.0, 60.0), ("linux", 15.0, 25.0)],
+)
+def test_platform_default_lookup_timeout_and_snapshot_budget(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    platform_name: str,
+    expected_lookup: float,
+    expected_budget: float,
+) -> None:
+    (tmp_path / "worker.py").write_text("print('ok')", encoding="utf-8")
+    monkeypatch.setattr(sys, "platform", platform_name)
+    assert resources.default_lookup_timeout() == expected_lookup
+    assert resources.default_snapshot_budget() == expected_budget
+
+    calls = _registry(monkeypatch, tmp_path)
+    assert resources.registered_repository_root("tools") == tmp_path
+    assert calls[-1][1] == {"timeout": expected_lookup}
+
+    # Explicit timeout override still governs on both platforms.
+    assert resources.registered_repository_root("tools", timeout=12.5) == tmp_path
+    assert calls[-1][1] == {"timeout": 12.5}
+
+    times = iter([100.0, 100.0, 100.0 + expected_budget + 0.5])
+    monkeypatch.setattr(resources, "monotonic", lambda: next(times))
+    snapshot = resources.RepositoryResourceSnapshot(execution=False)
+    assert snapshot.root("tools") == tmp_path
+    assert calls[-1][1] == {"timeout": expected_budget}
+    with pytest.raises(RegistrarError, match=f"shared {expected_budget:g}s budget"):
+        snapshot.root("other")
+
+    # Explicit budget override still governs on both platforms.
+    override_times = iter([200.0, 200.0])
+    monkeypatch.setattr(resources, "monotonic", lambda: next(override_times))
+    custom = resources.RepositoryResourceSnapshot(execution=False, budget=19.0)
+    assert custom.root("tools") == tmp_path
+    assert calls[-1][1] == {"timeout": 19.0}
 
 
 def test_ordinary_argv_does_not_require_registry(monkeypatch: pytest.MonkeyPatch) -> None:

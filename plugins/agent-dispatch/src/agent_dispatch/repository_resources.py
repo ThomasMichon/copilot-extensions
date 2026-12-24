@@ -6,6 +6,7 @@ import json
 import os
 import posixpath
 import re
+import sys
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from time import monotonic
@@ -16,6 +17,20 @@ from .registrar import RegistrarError
 
 _PREFIX = "repo:"
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+_POSIX_LOOKUP_TIMEOUT_S = 15.0
+_WINDOWS_LOOKUP_TIMEOUT_S = 45.0
+_POSIX_SNAPSHOT_BUDGET_S = 25.0
+_WINDOWS_SNAPSHOT_BUDGET_S = 60.0
+
+
+def default_lookup_timeout() -> float:
+    """Allow Windows cold-venv subprocess startup under concurrent CPU load."""
+    return _WINDOWS_LOOKUP_TIMEOUT_S if sys.platform == "win32" else _POSIX_LOOKUP_TIMEOUT_S
+
+
+def default_snapshot_budget() -> float:
+    """Shared per-operation lookup budget; wider on Windows for cold venvs."""
+    return _WINDOWS_SNAPSHOT_BUDGET_S if sys.platform == "win32" else _POSIX_SNAPSHOT_BUDGET_S
 
 
 def is_repository_resource(value: object) -> TypeGuard[str]:
@@ -46,9 +61,10 @@ def validate_resource_arguments(values: Sequence[object]) -> None:
 
 
 def registered_repository_root(
-    name: str, *, execution: bool = False, timeout: float = 15,
+    name: str, *, execution: bool = False, timeout: float | None = None,
 ) -> Path:
-    root, repo_class = _registered_repository(name, timeout=timeout)
+    effective_timeout = default_lookup_timeout() if timeout is None else timeout
+    root, repo_class = _registered_repository(name, timeout=effective_timeout)
     _check_execution_class(name, repo_class, execution=execution)
     return root
 
@@ -141,15 +157,16 @@ def resolve_resource_argument(
 class RepositoryResourceSnapshot:
     """One operation's transient roots and shared registry lookup deadline."""
 
-    def __init__(self, *, execution: bool = True):
+    def __init__(self, *, execution: bool = True, budget: float | None = None):
         self._execution = execution
         self._roots: dict[str, tuple[Path, str]] = {}
         self._errors: dict[str, str] = {}
-        self._deadline = monotonic() + 25
+        self._budget = default_snapshot_budget() if budget is None else budget
+        self._deadline = monotonic() + self._budget
 
     def with_execution(self, *, execution: bool) -> RepositoryResourceSnapshot:
         """Share this operation's cache/deadline, not its admission mode."""
-        view = RepositoryResourceSnapshot(execution=execution)
+        view = RepositoryResourceSnapshot(execution=execution, budget=self._budget)
         view._roots = self._roots
         view._errors = self._errors
         view._deadline = self._deadline
@@ -161,7 +178,9 @@ class RepositoryResourceSnapshot:
         if name not in self._roots:
             remaining = self._deadline - monotonic()
             if remaining <= 0:
-                raise RegistrarError("repository resource resolution exceeded its shared 25s budget")
+                raise RegistrarError(
+                    f"repository resource resolution exceeded its shared {self._budget:g}s budget"
+                )
             try:
                 self._roots[name] = _registered_repository(name, timeout=remaining)
             except RegistrarError as exc:
