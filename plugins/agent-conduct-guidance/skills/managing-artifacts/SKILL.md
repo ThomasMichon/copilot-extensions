@@ -12,22 +12,24 @@ Read the [artifact lifecycle guide](../../docs/artifact-lifecycle.md) for the
 current task. It is the single guide for classification, configurable defaults,
 custody/disposition, user-delivery receipts and finalization versus cleanup.
 
-1. Identify who needs the result, in which sessions and on which machines.
-   Discover and resolve the owner's effective artifact-storage preferences
-   before falling back to a generic default: check an explicit request
-   destination first, then any authoritative storage/organization profile
-   declared in the bound knowledge repository's `AGENTS.md` (for example, a
-   user-maintained OneDrive organization profile such as
-   `<OneDrive>/Apps/Copilot/OneDrive.md`), then
+1. **Follow space organization preferences.** When creating, renaming, or
+   organizing files into or within a space, follow the organization preferences
+   pertaining to or provided by that space. Identify who needs the result, in
+   which sessions and on which machines, and resolve preferences in order
+   before falling back to a generic default: (a) an explicit request
+   destination; (b) organization preferences provided directly by the target
+   space itself (for example, `<OneDrive>/Apps/Copilot/OneDrive.md` with
+   optional frontmatter, or a library's `ORGANIZATION.MD`) or pointed to by the
+   bound knowledge repository's `AGENTS.md`; (c)
    `<knowledge-worktree>/.copilot-extensions/artifact-storage.json` for target
-   preference or layout when no organization profile governs placement. When
-   a supported `agent-worktrees` runtime and local owning worktree ledger are
-   available, query that policy inertly via
+   preference or layout when no space-level organization profile governs
+   placement. When a supported `agent-worktrees` runtime and local owning
+   worktree ledger are available, query that policy inertly via
    `agent-worktrees resource-producer output-resolve --json` with verified
    `owner_roots`; in standalone sessions without native Worktrees integration,
    read the applicable `.copilot-extensions/artifact-storage.json` document
    directly. Do not invent a parallel folder convention that conflicts with an
-   authoritative organization profile. Never duplicate into a second home for
+   authoritative space profile. Never duplicate into a second home for
    convenience or put private state in a shared harness.
 2. Confirm account, authorized provider, content scope and retention.
    Register custody through the existing owner; disclose missing enforcement
@@ -37,7 +39,10 @@ custody/disposition, user-delivery receipts and finalization versus cleanup.
    `<iframe sandbox="allow-scripts">`** — all CSS, JS, SVG, and media inline;
    zero external network/CDN requests; zero `localStorage`, `sessionStorage`,
    `document.cookie`, `history.pushState`/`replaceState`, popups, or top-level
-   navigation; and a static-readable fallback when scripts do not execute.
+   navigation; no live fetches from sidecar JSON files unless the destination
+   space's preferences explicitly allow them; and a static-readable fallback
+   when scripts do not execute. Markdown fits basic note-taking, and JSON fits
+   raw structured data.
 3. For user output, [stage, deliver and verify](../../docs/artifact-lifecycle.md#stage-deliver-verify).
    For a configured local OneDrive sync folder, copy the finished file
    normally without overwriting, then verify the destination. Choose this
