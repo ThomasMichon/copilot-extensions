@@ -67,7 +67,7 @@ _ADO_THREAD_RESOLUTION_STATUSES: dict[str, str] = {
 
 
 def lookup_ado_vote_code(event: Any) -> int | None:
-    """Return the ADO native vote code for ``event`` (for fail-closed shadow_only checks)."""
+    """Return the ADO native vote code for ``event``."""
     if not isinstance(event, str):
         return None
     key = event.strip().upper().replace("-", "_")

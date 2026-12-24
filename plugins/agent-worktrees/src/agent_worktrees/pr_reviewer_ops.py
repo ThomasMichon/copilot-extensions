@@ -88,65 +88,6 @@ def pr_diff(worktree_id: str, *, config: Config | None = None) -> dict[str, Any]
     return out
 
 
-def _shadow_only_preflight_error(
-    worktree_id: str,
-    config: Config | None,
-    *,
-    action: str,
-    event: str | None = None,
-) -> dict[str, Any] | None:
-    """Refuse ADO mutations in shadow_only mode before reconciliation acquires credentials."""
-    from .providers.azure_owned_review import (
-        ADO_VERDICT_VOTES,
-        ShadowOnlyMutationBlockedError,
-        enforce_ado_mutation_allowed,
-        is_shadow_only_enabled,
-    )
-
-    if not is_shadow_only_enabled():
-        return None
-    try:
-        record = pr_ops._load_record_or_none(worktree_id)
-    except Exception:
-        return None
-    if record is None:
-        return None
-    active = record.active_pr()
-    live_active = active if active is not None and not tracking._pr_is_terminal(active) else None
-    effective_provider = (
-        live_active.provider if live_active is not None and live_active.provider else ""
-    )
-    if not effective_provider:
-        try:
-            local_cfg = config if config is not None else cfg.load_config()
-        except Exception:
-            return None
-        effective_provider = local_cfg.default_repo.pr.provider
-    if effective_provider != "azure-devops":
-        return None
-    canonical_event = event.upper() if event is not None else None
-    vote = (
-        None
-        if canonical_event is None
-        else (0 if canonical_event == "COMMENTED" else ADO_VERDICT_VOTES.get(canonical_event))
-    )
-    try:
-        enforce_ado_mutation_allowed(action, vote=vote)
-    except ShadowOnlyMutationBlockedError as exc:
-        out: dict[str, Any] = {"worktree_id": worktree_id}
-        if live_active is not None and live_active.number is not None:
-            out["has_pr"] = True
-            out["number"] = live_active.number
-            out["repo"] = live_active.repo or (record.repo or "")
-        else:
-            out["has_pr"] = False
-        if canonical_event is not None:
-            out["event"] = canonical_event
-        out["error"] = str(exc)
-        return out
-    return None
-
-
 def pr_comment(
     worktree_id: str, body: str, *, config: Config | None = None,
     publication: Publication | None = None,
@@ -158,9 +99,6 @@ def pr_comment(
         return publish(
             worktree_id, publication=publication, command="pr-comment", body=body, config=config,
         )
-    preflight_err = _shadow_only_preflight_error(worktree_id, config, action="pr_comment")
-    if preflight_err is not None:
-        return preflight_err
     base, active, provider_name, target_repo, api_base, config, err = (
         _resolve_active_pr(worktree_id, config)
     )
@@ -171,10 +109,6 @@ def pr_comment(
     try:
         from . import providers
 
-        if provider_name == "azure-devops":
-            from .providers.azure_owned_review import enforce_ado_mutation_allowed
-
-            enforce_ado_mutation_allowed("pr_comment")
         provider = providers.get_provider(provider_name)
         token = providers.account_token_for_slug(target_repo, config.default_repo.pr)
         error = provider.post_comment(
@@ -199,11 +133,6 @@ def pr_review(
             worktree_id, publication=publication, command="pr-review",
             body=body, event=event, config=config,
         )
-    preflight_err = _shadow_only_preflight_error(
-        worktree_id, config, action="pr_review", event=event,
-    )
-    if preflight_err is not None:
-        return preflight_err
     base, active, provider_name, target_repo, api_base, config, err = (
         _resolve_active_pr(worktree_id, config)
     )
@@ -215,17 +144,6 @@ def pr_review(
     try:
         from . import providers
 
-        if provider_name == "azure-devops":
-            from .providers.azure_owned_review import (
-                ADO_VERDICT_VOTES,
-                enforce_ado_mutation_allowed,
-            )
-
-            canonical_event = event.upper()
-            enforce_ado_mutation_allowed(
-                "pr_review",
-                vote=0 if canonical_event == "COMMENTED" else ADO_VERDICT_VOTES.get(canonical_event),
-            )
         provider = providers.get_provider(provider_name)
         token = providers.account_token_for_slug(target_repo, config.default_repo.pr)
         error = provider.submit_review(
