@@ -308,9 +308,9 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     parser.add_argument(
         "--bridge",
         action="store_true",
-        help="With --new: mark the worktree as agent-bridge-owned "
-        "(kind=bridge: hidden from the Picker by default, exempt "
-        "from routine cleanup)",
+        help="Mark an agent-bridge ACP launch (with --new: mark the worktree "
+        "as kind=bridge, hidden from the Picker by default and exempt from "
+        "routine cleanup; with --worktree-id: declare ACP launch intent)",
     )
     parser.add_argument("--profile", help="Copilot backend profile name (skips Tab toggle)")
     parser.add_argument(
@@ -754,6 +754,7 @@ def _resolve_json_mode(state: ResolveCommandState) -> int:
                 defer_projections=getattr(state.args, "defer_projections", False),
                 identity_mode="tuple-v1",
                 copilot_args=getattr(state.args, "copilot_args", None) or None,
+                **({"acp_launch": True} if getattr(state.args, "bridge", False) else {}),
             )
         except getattr(_core(), "CoordinationReadinessFailure") as exc:
             return cast(int, _core()._emit_coordination_rejection(exc.readiness, json_out=True))
