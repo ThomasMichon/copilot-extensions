@@ -33,21 +33,50 @@ def _install_forbidden_seams(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("venue_copilot.deregister_live_session", _forbidden)
 
 
+@pytest.mark.parametrize("gh_available", [True, False])
 @pytest.mark.parametrize(
     "argv",
     [
         ["copilot", "cs-1", "--stop", "--keep-claim", "--dry-run"],
+        ["copilot", "cs-1", "--dry-run", "--stop", "--keep-claim"],
         ["copilot", "cs-1", "--stop", "--dry-run"],
         ["copilot", "cs-1", "--dry-run"],
     ],
 )
-def test_cli_copilot_dry_run_without_detach_fails_before_side_effects(
+def test_cli_copilot_dry_run_without_detach_fails_before_gh_and_side_effects(
+    gh_available: bool,
     argv: list[str],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     _install_forbidden_seams(monkeypatch)
-    rc = cli.main(argv)
+    monkeypatch.setattr(cli, "_gh_binary_available", lambda: gh_available)
+    monkeypatch.setattr(cli, "_balk_missing_gh", _forbidden)
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(argv)
+    captured = capsys.readouterr()
+    assert exc_info.value.code == 2
+    assert "--dry-run requires --detach" in captured.err
+    assert captured.out == ""
+
+
+@pytest.mark.parametrize("stop_flag", [True, False])
+def test_cmd_copilot_direct_rejects_dry_run_without_detach_before_side_effects(
+    stop_flag: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _install_forbidden_seams(monkeypatch)
+    args = argparse.Namespace(
+        name="cs-1",
+        worktree_id=None,
+        effort="task-1",
+        stop=stop_flag,
+        detach=False,
+        keep_claim=stop_flag,
+        dry_run=True,
+    )
+    rc = copilot_venue.cmd_copilot(args, interactive_ssh=_forbidden, ssh_session=_forbidden)
     captured = capsys.readouterr()
     assert rc == 2
     assert "[FAIL] --dry-run requires --detach" in captured.err
@@ -137,7 +166,15 @@ def test_cli_copilot_stop_without_dry_run_preserves_authorized_stop(
     assert deregistered == ["sid-1"]
 
 
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["copilot", "cs-1", "--detach", "--dry-run"],
+        ["copilot", "cs-1", "--dry-run", "--detach"],
+    ],
+)
 def test_cli_copilot_detach_dry_run_still_routes_to_cmd_detach(
+    argv: list[str],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     routed: list[tuple[bool, bool]] = []
@@ -149,6 +186,6 @@ def test_cli_copilot_detach_dry_run_still_routes_to_cmd_detach(
 
     monkeypatch.setattr(cli, "_gh_binary_available", lambda: True)
     monkeypatch.setattr(copilot_detach, "cmd_detach", fake_detach)
-    rc = cli.main(["copilot", "cs-1", "--detach", "--dry-run"])
+    rc = cli.main(argv)
     assert rc == 0
     assert routed == [(True, True)]
