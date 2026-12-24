@@ -387,6 +387,15 @@ non-degraded native read closes the circuit, while a failed or passive-fallback
 probe reopens the full 60-second cooldown. Exact-ID worktree probes and native
 execution timeouts remain unchanged.
 
+On Windows, passive Worktrees inventory uses the existing caller-owned
+process boundary. Discovery and archived inventory share one slot per local
+project. Returning rows or a native timeout requires confirmed settlement
+of the original Job and its captured streams; cancelling a caller cannot
+release the worker early. Unconfirmed cleanup suppresses replacement and
+completed-cache capture. A later read can retry cleanup of the same retained
+receipt, without launching a replacement on that attempt. This does not
+change POSIX inventory, exact action probes, or termination targets.
+
 ### Session Management
 
 ```

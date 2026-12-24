@@ -54,17 +54,14 @@ async def test_inventory_crawl_uses_the_attributable_owner_not_a_project_path_co
         assert kwargs == {"allow_path_fallback": False}
         return ["selected-owner"] if owner_available else None
 
-    async def spawn(*args: str, **kwargs: Any) -> Any:
+    def run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
         calls.append((args, kwargs))
-        async def communicate() -> tuple[bytes, bytes]:
-            return b'[{"id":"workspace","path":"/source"}]', b""
-        return SimpleNamespace(communicate=communicate, returncode=0), SimpleNamespace(
-            close=lambda: calls.append("closed"),
-        )
+        kwargs["on_settled"]()
+        return subprocess.CompletedProcess(args, 0, b'[{"id":"workspace","path":"/source"}]', b"")
 
     monkeypatch.setattr(session_lifecycle_cli, "_agent_worktrees_launch_prefix", prefix)
     monkeypatch.setattr(session_lifecycle_cli, "_agent_worktrees_environment", lambda: {"OWNER": "selected"})
-    monkeypatch.setattr(worktree_inventory, "spawn_in_kill_on_close_job", spawn)
+    monkeypatch.setattr(worktree_inventory, "run_caller_owned", run)
     monkeypatch.setattr(worktrees, "_resolve_local_binstub", lambda project: pytest.fail("project PATH lookup"))
     cache = worktrees.WorktreeDiscoveryCache()
     if not owner_available:
@@ -74,40 +71,32 @@ async def test_inventory_crawl_uses_the_attributable_owner_not_a_project_path_co
         return
     (row,) = await cache._crawl_agent(key, config, resolver)
     assert row.id == "workspace"
-    assert calls[0][0] == ("selected-owner", "--project", "source", "list", "--json", "--passive")
+    assert calls[0][0] == ["selected-owner", "--project", "source", "list", "--json", "--passive"]
     assert calls[0][1]["env"] == {"OWNER": "selected"}
-    assert calls[0][1]["require_job"] is True and calls[-1] == "closed"
+    assert calls[0][1]["binary"] is True
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cancelled", [False, True])
-async def test_passive_inventory_timeout_and_cancellation_settle_the_owned_child(
-    monkeypatch: pytest.MonkeyPatch, cancelled: bool,
+@pytest.mark.parametrize("settled", [False, True])
+async def test_passive_inventory_timeout_requires_confirmed_settlement(
+    monkeypatch: pytest.MonkeyPatch, settled: bool,
 ) -> None:
     from agent_bridge import session_lifecycle_cli
 
     monkeypatch.setattr(worktree_inventory, "os", SimpleNamespace(name="nt"))
-    calls: list[Any] = []
-    async def communicate() -> tuple[bytes, bytes]:
-        if calls:
-            return b"", b""
-        raise asyncio.CancelledError() if cancelled else asyncio.TimeoutError()
-    proc = SimpleNamespace(communicate=communicate)
-    async def spawn(*args: str, **kwargs: Any) -> Any:
-        return proc, SimpleNamespace(close=lambda: calls.append("job-closed"))
+    monkeypatch.setattr(worktree_inventory, "_windows_slots", {})
+
+    def run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        if settled:
+            kwargs["on_settled"]()
+        raise subprocess.TimeoutExpired(args, 1)
 
     monkeypatch.setattr(session_lifecycle_cli, "_agent_worktrees_launch_prefix", lambda **kwargs: ["owner"])
     monkeypatch.setattr(session_lifecycle_cli, "_agent_worktrees_environment", lambda: {})
-    monkeypatch.setattr(worktree_inventory, "spawn_in_kill_on_close_job", spawn)
-    monkeypatch.setattr(worktrees, "_kill_process_tree", lambda owned: calls.append(owned))
-    if cancelled:
-        with pytest.raises(asyncio.CancelledError):
-            await worktree_inventory.read("source", ["list", "--json", "--passive"], timeout=1)
-    else:
-        assert await worktree_inventory.read("source", ["list"], timeout=1) == (
-            None, "worktree_owner_timeout",
-        )
-    assert calls == ["job-closed", proc]
+    monkeypatch.setattr(worktree_inventory, "run_caller_owned", run)
+    assert await worktree_inventory.read("source", ["list"], timeout=1) == (
+        None, "worktree_owner_timeout" if settled else "worktree_owner_cleanup_unconfirmed",
+    )
 
 
 @pytest.mark.asyncio
@@ -164,6 +153,12 @@ async def test_inventory_only_startup_snapshot_and_forwarded_catalog_preserve_ro
         observed={key: time.monotonic()}, valid_until={key: expiry},
     )
     resolver_payload = capture_resolver(resolver)
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    with monkeypatch.context() as native:
+        native.setattr(worktree_inventory, "_windows_slots", {"example": OwnedCleanupError(None)})
+        with pytest.raises(PrivateIPCError):
+            capture_worktrees(cache, resolver, governance)
     payload: Any = capture_worktrees(cache, resolver, governance)
     restored = restore_resolver(resolver_payload)
     frozen = restore_worktrees(payload, restored)
