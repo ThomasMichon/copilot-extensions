@@ -73,9 +73,22 @@ comments, all native forge verdict/vote levels, and thread status updates.
 
 Routine PR reads from the local CLI pass through the local service and, when
 federated, the fleet-level cache so concurrent sessions share observed state and
-respect forge rate limits. If the federated master or local service is
-unreachable, degraded, or does not cover a target, reads degrade seamlessly to
-direct forge requests rather than blocking agent work.
+respect forge rate limits. The service caches learned PR data across every read
+facet (`status`, `checks`, `threads`, `diff`, `file`, and `bundle`):
+
+- **Immutable revision artifacts** (`diff` keyed by `(head_sha, base_sha, paths)`
+  and `file` blobs keyed by exact commit SHA and bounds) are reused directly on
+  repeat reads of the same revision without refetching blobs from the forge.
+- **Mutable PR facets** (`status`, `checks`, `threads`) are cached with observed
+  revision metadata (`head_sha`, `iteration_id`, `updated_at`) and bounded TTLs,
+  invalidated immediately on local writes, and refreshed incrementally with
+  thread-level delta tracking rather than forcing redundant full-PR fetches.
+
+If the federated master or local service is unreachable, degraded, or does not
+cover a target, reads degrade seamlessly to direct forge requests rather than
+blocking agent work. See
+[PR state caching configuration](../../../plugins/agent-pull-requests/docs/configuration.md#pr-state-caching)
+for runtime TTL, persistence, forced-refresh flags, and invalidation semantics.
 
 ### Direct session-scoped writes with cache refresh hints
 
