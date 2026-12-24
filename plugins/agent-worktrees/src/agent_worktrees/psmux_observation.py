@@ -33,6 +33,9 @@ class _SweepDisplayCache:
 _SWEEP_DISPLAY: contextvars.ContextVar[_SweepDisplayCache | None] = contextvars.ContextVar(
     "psmux_sweep_display_cache", default=None,
 )
+_LAST_UNKNOWN_REASONS: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
+    "psmux_last_unknown_reasons", default=None,
+)
 
 
 @contextlib.contextmanager
@@ -132,10 +135,14 @@ def observe(*, timeout: float = 5) -> dict[str, int]:
 
 
 def display_status(worktree_ids: list[str], *, timeout: float = 5) -> dict[str, MuxInfo]:
-    from agent_remote_driver.mux_observation import _data_dir, _namespace, observe_psmux_many
+    from agent_remote_driver.mux_observation import (
+        _data_dir, _namespace, last_inventory_error, observe_psmux_many,
+    )
 
     from .sessions import MuxInfo, mux_session_name
 
+    _LAST_UNKNOWN_REASONS.set(None)
+    unknown_reasons: dict[str, str] = {}
     cache = _SWEEP_DISPLAY.get()
     if cache is not None:
         cache.last_reuse_collected_at = None
@@ -171,6 +178,7 @@ def display_status(worktree_ids: list[str], *, timeout: float = 5) -> dict[str, 
                     session = mux_session_name(wt_id)
                     if not _valid_session_name(session):
                         result[wt_id] = MuxInfo(observed=False)
+                        unknown_reasons[wt_id] = "unsupported-target"
                         continue
                     base = prefix + session
                     entry = memberships.get(base)
@@ -178,21 +186,31 @@ def display_status(worktree_ids: list[str], *, timeout: float = 5) -> dict[str, 
                         result[wt_id] = MuxInfo(exists=True, clients=entry[1])
                     elif other_ns_names is not None and session in other_ns_names:
                         result[wt_id] = MuxInfo(observed=False)
+                        unknown_reasons[wt_id] = "other-namespace"
                     else:
                         result[wt_id] = MuxInfo(exists=False, clients=0)
+                if unknown_reasons:
+                    _LAST_UNKNOWN_REASONS.set(unknown_reasons)
                 return result
 
     observations = observe_psmux_many([mux_session_name(wt_id) for wt_id in worktree_ids], timeout=timeout)
+    inventory_error = last_inventory_error()
     result = {}
     for wt_id in worktree_ids:
         observed = observations[mux_session_name(wt_id)]
         if observed.status not in {"present", "absent"}:
             result[wt_id] = MuxInfo(observed=False)
+            reason = observed.reason or "unknown"
+            if reason == "native-query-unavailable" and inventory_error:
+                reason = f"{reason}: {inventory_error}"
+            unknown_reasons[wt_id] = reason
         else:
             result[wt_id] = MuxInfo(
                 exists=observed.status == "present",
                 clients=observed.clients if observed.status == "present" else 0,
             )
+    if unknown_reasons:
+        _LAST_UNKNOWN_REASONS.set(unknown_reasons)
     return result
 
 
@@ -204,6 +222,7 @@ def session_status(
 
     deadline = time.monotonic() + min(timeout, 5)
     display_budget = min(timeout, 1) if strict else min(timeout, 5)
+    _LAST_UNKNOWN_REASONS.set(None)
     with bypass_sweep_display_scope():
         result = display_status(worktree_ids, timeout=display_budget)
     if strict and any(not info.observed for info in result.values()):
@@ -215,8 +234,18 @@ def session_status(
             if not info.observed:
                 name = mux_session_name(wt_id)
                 result[wt_id] = MuxInfo(exists=name in inventory, clients=inventory.get(name, 0))
-    if any(not info.observed for info in result.values()):
-        raise MuxObservationUnavailable("Native mux presence observation is unavailable")
+    unobserved = [wt_id for wt_id, info in result.items() if not info.observed]
+    if unobserved:
+        reasons = _LAST_UNKNOWN_REASONS.get() or {}
+        details = [
+            f"{wt_id}={reasons[wt_id]}" if wt_id in reasons else wt_id
+            for wt_id in unobserved[:5]
+        ]
+        if len(unobserved) > 5:
+            details.append(f"+{len(unobserved) - 5} more")
+        raise MuxObservationUnavailable(
+            f"Native mux presence observation is unavailable ({'; '.join(details)})"
+        )
     return result
 
 
