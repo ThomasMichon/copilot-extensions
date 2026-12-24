@@ -257,3 +257,48 @@ def test_expired_same_owner_reacquire_honors_preflight_rejection(
     with pytest.raises(lease_mod.CoordinationRejected, match="knowledge_binding_required"):
         lease_mod.claim("cs-one", "/wt/a", holder_ref="m/p/w")
     assert lease_mod._read_leases()["cs-one"].lease_token == TOKEN_A
+
+
+@pytest.mark.parametrize(
+    "acquire_stdout",
+    [
+        "",
+        "not-json",
+        json.dumps({}),
+        json.dumps({"token": ""}),
+        json.dumps({"token": "not-a-valid-hex-token"}),
+    ],
+)
+def test_expired_same_owner_reacquire_rejects_tokenless_or_malformed_success(
+    acquire_stdout: str,
+    isolated_leases: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del isolated_leases
+    _seed_local_claim(monkeypatch, TOKEN_A)
+    before = lease_mod.LEASE_FILE.read_bytes()
+
+    def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        del kwargs
+        if args[:2] == ["lease", "renew"]:
+            return subprocess.CompletedProcess(args, 3, "", "cannot renew a released or expired lease")
+        if args[:2] == ["lease", "inspect"]:
+            return subprocess.CompletedProcess(
+                args,
+                0,
+                json.dumps({"state": "leased", "holder": "m/p/w", "token": TOKEN_A, "live": False}),
+                "",
+            )
+        if args[:2] == ["lease", "acquire"]:
+            return subprocess.CompletedProcess(args, 0, acquire_stdout, "")
+        raise AssertionError(f"unexpected coordination command: {args!r}")
+
+    monkeypatch.setattr(coord, "inspect", REAL_INSPECT)
+    monkeypatch.setattr(coord, "renew", REAL_RENEW)
+    monkeypatch.setattr(coord, "acquire", REAL_ACQUIRE)
+    monkeypatch.setattr(coord, "_run", fake_run)
+
+    with pytest.raises(lease_mod.ClaimAdmissionRejected, match="did not confirm a valid fencing token"):
+        lease_mod.claim("cs-one", "/wt/a", holder_ref="m/p/w")
+    assert lease_mod.LEASE_FILE.read_bytes() == before
+    assert lease_mod._read_leases()["cs-one"].lease_token == TOKEN_A

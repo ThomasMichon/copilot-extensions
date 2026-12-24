@@ -24,6 +24,13 @@ def _held_error(codespace: str, hold: lease.DeployHold) -> lease.ClaimAdmissionR
     )
 
 
+def _valid_fencing_token(token: str) -> bool:
+    return (
+        len(token) in (40, 64)
+        and all(character in "0123456789abcdef" for character in token)
+    )
+
+
 def _own_claim_conflict_detail(
     codespace: str, res: coordination.L2Result, holder_ref: str,
 ) -> str:
@@ -154,6 +161,12 @@ def _admit_claim(
                 raise lease.CoordinationRejected(f"{readiness.code}: {readiness.detail}")
             res = coordination.acquire(codespace, holder_ref)
         if res.ok:
+            if reacquired_expired and not _valid_fencing_token(res.token):
+                raise lease.ClaimAdmissionRejected(
+                    f"Shared lease for '{codespace}' expired and re-acquisition did not "
+                    f"confirm a valid fencing token; inspect "
+                    f"`agent-worktrees lease inspect codespace {codespace}` before reconciling"
+                )
             lease_token = res.token
             acquired_here = not renewing
         elif res.rejected:
