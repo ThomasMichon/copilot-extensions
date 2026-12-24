@@ -146,7 +146,16 @@ plan|install|status|which`.
    outcome within the caller's deadline, then re-plan so a completed
    equivalent install is reused. Interrupted or fenced work is reported for
    recovery, never replayed.
-9. **`which <command>`** resolves the installed neutral command or reports
+9. **CLI contract** (per the mutating-command invariant). `install` accepts
+   `--dry-run`/`-n`: it runs the planner, warm-path qualification and
+   namespace reservation checks read-only and reports the exact actions it
+   would take (reuse, produce, stage, activate) without invoking the
+   producer, writing slots, reservations or receipts. The qualified
+   installable id plus its pinned commit is the natural idempotency key, so a
+   repeated `install` of an already-active generation reports `reused`.
+   Unknown flags or subcommands exit `2`. P2 tests prove a dry run leaves the
+   isolated install root byte-identical.
+10. **`which <command>`** resolves the installed neutral command or reports
    absence plus the exact `supplementary install <id>` action. It never
    installs and never falls back to source.
 
