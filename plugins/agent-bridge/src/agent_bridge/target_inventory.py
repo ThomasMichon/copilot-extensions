@@ -472,13 +472,24 @@ async def inventory(
     finish("session_host")
 
     start("extension")
+    raw_registrations: dict[str, dict[str, Any]] = {}
+    observed_process_map: dict[str, Any] = {}
     try:
         registrations = manager.db.list_live_sessions(include_dead=False)
+        raw_registrations = {row["session_id"]: row for row in registrations}
         delivery_state = getattr(request.app.state, "live_delivery_state", None)
-        observed_processes = (
-            await delivery_state.observe_native_processes(registrations, local_machine(resolver))
-            if delivery_state is not None else set()
-        )
+        if delivery_state is not None:
+            if hasattr(delivery_state, "observe_native_process_map"):
+                observed_process_map = await delivery_state.observe_native_process_map(
+                    registrations, local_machine(resolver),
+                )
+                observed_processes = set(observed_process_map.keys())
+            else:
+                observed_processes = await delivery_state.observe_native_processes(
+                    registrations, local_machine(resolver),
+                )
+        else:
+            observed_processes = set()
         for row in registrations:
             targets.append({
                 "kind": "live", "handle": row["session_id"], "sources": ["extension"],
@@ -541,6 +552,14 @@ async def inventory(
                 "worktree": entry,
                 "observation": sources["worktrees"].get("sources", {}).get(owner, sources["worktrees"]),
             })
+    mux_observer = getattr(request.app.state, "mux_hosting_observer", None)
+    if mux_observer is not None:
+        await mux_observer.observe(
+            targets,
+            local_host=local_machine(resolver),
+            raw_registrations=raw_registrations,
+            native_processes=observed_process_map,
+        )
     if include_archived:
         history, sources["archived_history"] = await _archived_history_targets(
             resolver, local_only=local_only, project=archive_project,
