@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 from types import SimpleNamespace
 from typing import Any, cast
@@ -18,6 +19,7 @@ import pytest
 from agent_machines import automatic_update_ownership as ownership
 from agent_machines import cli_fleet_update, fleet_update_state, fleet_update_tasks
 from agent_machines import legacy_update_inventory as inventory
+from agent_machines import linux_scheduler_os_paths as os_paths
 from agent_machines import linux_scheduler_preflight as preflight
 from agent_machines import linux_sweep_handoff as handoff
 from agent_machines import scheduler_retirement as retirement
@@ -183,6 +185,76 @@ def test_complete_fleet_inventory_is_not_permission_to_adopt(
     assert result["ok"] and not result["adoption_ready"]
     item = result["legacy_artifacts"][0]
     assert item["inspection_complete"] and item["retirement_required"]
+
+
+@pytest.mark.parametrize("unsafe", ["", "escape", "foreign-owner", "writable-parent", "interior-dotdot"])
+def test_external_inventory_excludes_only_trusted_os_unit_paths(
+    tmp_path: Path, reader: AsyncMock, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], unsafe: str,
+) -> None:
+    for name in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(name, str(tmp_path))
+    for name in ("CONFIG", "CACHE", "DATA", "STATE"):
+        monkeypatch.setenv(f"XDG_{name}_HOME", str(tmp_path / f".{name.lower()}"))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "runtime"))
+    for name in ("TMP", "TEMP", "TMPDIR"):
+        monkeypatch.setenv(name, str(tmp_path / "temp"))
+    os_tree = tmp_path / "os"
+    alias, target, lib_alias, lib_target = (
+        os_tree / path for path in (
+            "etc/xdg/systemd/user", "etc/systemd/user", "lib/systemd/user", "usr/lib/systemd/user",
+        )
+    )
+    monkeypatch.setattr(os_paths, "_OS_UNIT_PATHS", frozenset(
+        os_tree.joinpath(*path.parts[1:]) for path in os_paths._OS_UNIT_PATHS
+    ))
+    links = {alias: Path("../../systemd/user"), os_tree / "lib": Path("usr/lib")}
+    if unsafe == "escape":
+        links[alias] = tmp_path / ".config/systemd/user"
+    elif unsafe == "interior-dotdot":
+        links[alias] = Path("../../systemd/other/../user")
+    dirs = set(alias.parents) | {target, *target.parents, lib_target, *lib_target.parents}
+    original_lstat = Path.lstat
+
+    def fixture_lstat(path: Path) -> os.stat_result:
+        if path in links:
+            return os.stat_result((stat.S_IFLNK | 0o777, 0, 0, 1, 0, 0, 0, 0, 0, 0))
+        if path in dirs:
+            uid = 1234 if unsafe == "foreign-owner" and path == target else 0
+            mode = 0o775 if unsafe == "writable-parent" and path == target.parent else 0o755
+            return os.stat_result(
+                (stat.S_IFDIR | mode, 0, 0, 1, uid, 0, 0, 0, 0, 0),
+                {"st_file_attributes": 0},
+            )
+        assert not path.is_relative_to(os_tree), f"inventory probed an OS unit entry: {path}"
+        return original_lstat(path)
+
+    original_iterdir, original_readlink = Path.iterdir, Path.readlink
+
+    def fixture_iterdir(path: Path) -> Iterator[Path]:
+        assert not path.is_relative_to(os_tree), f"inventory scanned OS units: {path}"
+        return original_iterdir(path)
+
+    monkeypatch.setattr(Path, "lstat", fixture_lstat)
+    monkeypatch.setattr(Path, "readlink", lambda path: links[path] if path in links
+                        else original_readlink(path))
+    monkeypatch.setattr(Path, "iterdir", fixture_iterdir)
+    original = cast(Callable[..., Awaitable[ManagerObservation]], reader.side_effect)
+
+    async def with_os_paths(*args: Any, **kwargs: Any) -> ManagerObservation:
+        result = await original(*args, **kwargs)
+        return replace(result, unit_path=(str(alias), *result.unit_path, str(lib_alias), str(target)))
+
+    reader.side_effect = with_os_paths
+    assert command("--external-handoff", "--json") == (2 if unsafe else 0)
+    result = json.loads(capsys.readouterr().out)
+    assert result["adoption_ready"] is (not unsafe)
+    for item in result["legacy_artifacts"]:
+        assert item["inspection_complete"] is (not unsafe)
+        assert item["blocks_adoption"] is bool(unsafe)
+        assert item["present"] is (None if unsafe else False)
+        if unsafe:
+            assert "OS unit path" in item["detail"]
 
 
 @pytest.mark.parametrize("case", [
