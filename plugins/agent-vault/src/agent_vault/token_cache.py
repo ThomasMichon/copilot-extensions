@@ -487,11 +487,7 @@ class TokenCacheStore:
     def _current_rev(self, key: str) -> int:
         disk_rev = self._read_disk_rev(key)
         with self._guard:
-            mem_rev = self._invalidation_gen.get(key, 0)
-            eff = max(mem_rev, disk_rev)
-            if eff > mem_rev:
-                self._invalidation_gen[key] = eff
-            return eff
+            return max(self._invalidation_gen.get(key, 0), disk_rev)
 
     def _bump_rev_locked(self, key: str) -> tuple[int, bool]:
         """Increment and persist ``.rev`` while caller holds ``_key_file_lock(key)``."""
@@ -573,7 +569,7 @@ class TokenCacheStore:
             if self._current_rev(key) != rev_before:
                 return None
             with self._guard:
-                if self._invalidation_gen.get(key, 0) != rev_before:
+                if self._invalidation_gen.get(key, 0) > rev_before:
                     return None
                 self._mem[key] = (prov, res, disk_entry[0], disk_entry[1], disk_entry[2])
             return disk_entry
@@ -660,7 +656,7 @@ class TokenCacheStore:
                         self._entry_path(key).unlink(missing_ok=True)
                     return None
                 with self._guard:
-                    if self._invalidation_gen.get(key, 0) != current_rev:
+                    if self._invalidation_gen.get(key, 0) > current_rev:
                         return None
                     self._invalidation_gen[key] = next_rev
                     self._mem[key] = (prov, res, cleaned_tok, capped, next_rev)

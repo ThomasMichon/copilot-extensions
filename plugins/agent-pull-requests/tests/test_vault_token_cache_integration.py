@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,12 @@ import pytest
 
 from agent_pull_requests import protocol_ado_auth_cache as auth_cache
 from agent_pull_requests.protocol_base import ResolvedToken
+
+
+def _write_rev_fixture(path: Path, rev: int) -> None:
+    path.write_text(f"{rev}\n", encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(path, 0o600)
 
 
 def test_vault_revision_fast_path_skips_subprocess_and_misses_on_invalidation(
@@ -64,7 +71,7 @@ def test_vault_revision_fast_path_skips_subprocess_and_misses_on_invalidation(
                 argv, 0, stdout=json.dumps(vault_responses.pop(0)), stderr="",
             )
         if argv[1:3] == ["token-cache", "invalidate"]:
-            rev_file.write_text("2", encoding="utf-8")
+            _write_rev_fixture(rev_file, 2)
             return subprocess.CompletedProcess(
                 argv, 0, stdout='{"ok":true,"removed":true}', stderr="",
             )
@@ -96,7 +103,7 @@ def test_vault_revision_fast_path_skips_subprocess_and_misses_on_invalidation(
         assert len(invocations) == 1
 
     # Another process invalidates via Vault (bumping .rev to 1) -> immediate miss & re-query!
-    rev_file.write_text("1", encoding="utf-8")
+    _write_rev_fixture(rev_file, 1)
     assert auth_cache.get_or_mint_ado_aad_token(resource) == "vault-tok-2"
     assert len(invocations) == 2
     assert invocations[1][1:3] == ["token-cache", "get"]
@@ -200,7 +207,7 @@ def test_vault_fast_path_isolates_vault_token_cache_dir_and_timeout_headroom(
                 "rev": 1,
                 "rev_path": str(rev_ha),
             }
-            rev_ha.write_text("1", encoding="utf-8")
+            _write_rev_fixture(rev_ha, 1)
         else:
             payload = {
                 "ok": True,
@@ -209,7 +216,7 @@ def test_vault_fast_path_isolates_vault_token_cache_dir_and_timeout_headroom(
                 "rev": 1,
                 "rev_path": str(rev_hb),
             }
-            rev_hb.write_text("1", encoding="utf-8")
+            _write_rev_fixture(rev_hb, 1)
         return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
 
     monkeypatch.setattr(subprocess, "run", fake_home_run)
@@ -231,7 +238,7 @@ def test_vault_fast_path_isolates_vault_token_cache_dir_and_timeout_headroom(
     assert calls == 4
 
     # Vault put() replacement bumps .rev (1 -> 2), so fast path holding A misses and fetches B.
-    rev_hb.write_text("2", encoding="utf-8")
+    _write_rev_fixture(rev_hb, 2)
 
     def fake_replaced_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         nonlocal calls

@@ -43,6 +43,8 @@ _ERROR_IO_PENDING = 997
 _ERROR_SEM_TIMEOUT = 121
 _WAIT_OBJECT_0 = 0x00000000
 _WAIT_TIMEOUT = 0x00000102
+_INFINITE = 0xFFFFFFFF
+_DEFAULT_CONNECT_TIMEOUT_S = 5.0
 _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 _SE_KERNEL_OBJECT = 6
 _LABEL_SECURITY_INFORMATION = 0x00000010
@@ -140,15 +142,18 @@ def _wait_overlapped(
     event: Any,
     overlapped: _OVERLAPPED,
     transferred: ctypes.c_uint32,
-    deadline: float,
+    deadline: float | None,
 ) -> tuple[bool, int | None]:
     import time
 
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        _cancel_overlapped(k32, handle, overlapped, transferred)
-        return False, _ERROR_SEM_TIMEOUT
-    wait_ms = max(1, int(remaining * 1000))
+    if deadline is None:
+        wait_ms = _INFINITE
+    else:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _cancel_overlapped(k32, handle, overlapped, transferred)
+            return False, _ERROR_SEM_TIMEOUT
+        wait_ms = max(1, int(remaining * 1000))
     rc = k32.WaitForSingleObject(event, wait_ms)
     if rc == _WAIT_OBJECT_0:
         if k32.GetOverlappedResult(handle, ctypes.byref(overlapped), ctypes.byref(transferred), 0):
@@ -177,10 +182,11 @@ def pipe_send(
 ) -> dict[str, Any] | None:
     """Send a newline-framed JSON request over a Windows named pipe; parse reply.
 
-    Enforces ``timeout`` across the entire open + write + read exchange using
-    overlapped I/O. Returns the decoded response dict, or ``None`` on any
-    failure (unreachable pipe, timeout, protocol error) so callers can fall
-    through to another transport. Off Windows this always returns ``None``.
+    When ``timeout`` is provided, enforces it across the entire open + write +
+    read exchange using overlapped I/O. When ``timeout is None``, keeps the
+    default connect-open timeout while allowing unbounded response waits (e.g.
+    interactive unlock prompts). Returns the decoded response dict, or ``None``
+    on any failure. Off Windows this always returns ``None``.
     """
     _pipe_state.error = None
     if not IS_WINDOWS:
@@ -188,7 +194,9 @@ def pipe_send(
     import time
 
     k32 = _kernel32()
-    deadline = time.monotonic() + (timeout if timeout is not None else 5.0)
+    now = time.monotonic()
+    connect_deadline = now + (timeout if timeout is not None else _DEFAULT_CONNECT_TIMEOUT_S)
+    io_deadline: float | None = (now + float(timeout)) if timeout is not None else None
     handle = None
     event = None
     try:
@@ -205,12 +213,12 @@ def pipe_send(
             if handle and handle != _INVALID_HANDLE_VALUE:
                 break
             err = k32.GetLastError()
-            remaining = deadline - time.monotonic()
+            remaining = connect_deadline - time.monotonic()
             if err == _ERROR_PIPE_BUSY and remaining > 0:
                 if k32.WaitNamedPipeW(pipe_path, min(200, max(1, int(remaining * 1000)))):
                     continue
                 err = k32.GetLastError()
-                if err == _ERROR_SEM_TIMEOUT and time.monotonic() < deadline:
+                if err == _ERROR_SEM_TIMEOUT and time.monotonic() < connect_deadline:
                     continue
             _pipe_state.error = classify_pipe_error(err)
             return None
@@ -223,7 +231,7 @@ def pipe_send(
         data = (json.dumps(request) + "\n").encode()
         offset = 0
         while offset < len(data):
-            if time.monotonic() >= deadline:
+            if io_deadline is not None and time.monotonic() >= io_deadline:
                 _pipe_state.error = "timeout"
                 return None
             k32.ResetEvent(event)
@@ -237,7 +245,7 @@ def pipe_send(
             if not ok:
                 err = int(k32.GetLastError())
                 if err == _ERROR_IO_PENDING:
-                    ok, err = _wait_overlapped(k32, handle, event, ov, written, deadline)
+                    ok, err = _wait_overlapped(k32, handle, event, ov, written, io_deadline)
                 if not ok:
                     _pipe_state.error = classify_pipe_error(err)
                     return None
@@ -249,7 +257,7 @@ def pipe_send(
         buf = ctypes.create_string_buffer(4096)
         out = b""
         while b"\n" not in out:
-            if time.monotonic() >= deadline:
+            if io_deadline is not None and time.monotonic() >= io_deadline:
                 _pipe_state.error = "timeout"
                 return None
             k32.ResetEvent(event)
@@ -260,7 +268,7 @@ def pipe_send(
             if not ok:
                 err = int(k32.GetLastError())
                 if err == _ERROR_IO_PENDING:
-                    ok, err = _wait_overlapped(k32, handle, event, ov, read, deadline)
+                    ok, err = _wait_overlapped(k32, handle, event, ov, read, io_deadline)
                 if not ok:
                     _pipe_state.error = classify_pipe_error(err)
                     if _pipe_state.error == "timeout":

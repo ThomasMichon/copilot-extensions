@@ -193,3 +193,63 @@ def test_pipe_send_times_out_when_connected_peer_stalls() -> None:
         if loop_holder:
             with contextlib.suppress(Exception):
                 loop_holder[0].close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="named pipes are Windows-only")
+def test_pipe_send_timeout_none_allows_delayed_response_past_connect_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(winpipe, "_DEFAULT_CONNECT_TIMEOUT_S", 0.1)
+    pipe = _unique_pipe()
+    ready = threading.Event()
+    done_handler = threading.Event()
+    loop_holder: list[asyncio.AbstractEventLoop] = []
+    servers: list[Any] = []
+
+    def _run() -> None:
+        if sys.platform != "win32":
+            return
+        loop = asyncio.ProactorEventLoop()
+        loop_holder.append(loop)
+        asyncio.set_event_loop(loop)
+
+        async def handle(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter,
+        ) -> None:
+            try:
+                await reader.readline()
+                await asyncio.sleep(0.25)
+                writer.write((json.dumps({"ok": True, "delayed": True}) + "\n").encode())
+                await writer.drain()
+            finally:
+                with contextlib.suppress(Exception):
+                    writer.close()
+                done_handler.set()
+
+        async def _start() -> None:
+            servers.extend(await winpipe.start_pipe_server(pipe, handle))
+            ready.set()
+
+        loop.run_until_complete(_start())
+        loop.run_forever()
+
+    thread = threading.Thread(target=_run, daemon=True)
+    thread.start()
+    assert ready.wait(5)
+    try:
+        resp = winpipe.pipe_send(pipe, {"action": "unlock"}, timeout=None)
+        assert resp == {"ok": True, "delayed": True}
+    finally:
+        done_handler.wait(timeout=2.0)
+        if loop_holder:
+            def _shutdown() -> None:
+                for s in servers:
+                    with contextlib.suppress(Exception):
+                        s.close()
+                loop_holder[0].stop()
+
+            loop_holder[0].call_soon_threadsafe(_shutdown)
+        thread.join(timeout=3)
+        if loop_holder:
+            with contextlib.suppress(Exception):
+                loop_holder[0].close()
