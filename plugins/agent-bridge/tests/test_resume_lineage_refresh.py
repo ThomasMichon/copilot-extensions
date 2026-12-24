@@ -225,7 +225,10 @@ async def test_local_acp_resume_registration_does_not_block_event_loop(
         progressed = True
         release.set()
 
-    resume_task = asyncio.create_task(session_manager.resume_session(session.session_id, drain=False))
+    async def _run_resume() -> Session:
+        return await session_manager.resume_session(session.session_id, drain=False)
+
+    resume_task: asyncio.Task[Session] = asyncio.create_task(_run_resume())
     peer_task = asyncio.create_task(_concurrent_peer())
     await asyncio.gather(resume_task, peer_task)
     assert progressed is True
@@ -275,7 +278,10 @@ async def test_local_acp_resume_settles_registration_on_cancellation(
         AsyncMock(side_effect=_attach_client),
     )
 
-    resume_task = asyncio.create_task(session_manager.resume_session(session.session_id, drain=False))
+    async def _run_resume() -> Session:
+        return await session_manager.resume_session(session.session_id, drain=False)
+
+    resume_task: asyncio.Task[Session] = asyncio.create_task(_run_resume())
     while not entered.is_set():
         await asyncio.sleep(0.01)
     resume_task.cancel()
