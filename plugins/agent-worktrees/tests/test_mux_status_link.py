@@ -61,7 +61,7 @@ def _connected_payload(path: Path) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize("binding", [
-    "unset", "explicit", "legacy-default", "app-default", "legacy-dotdot", "legacy-extended",
+    "unset", "explicit", "legacy-default", "app-default", "app-canary", "legacy-dotdot", "legacy-extended",
 ])
 def test_stale_app_card_cannot_route_status_or_discovery(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, binding: str,
@@ -84,8 +84,10 @@ def test_stale_app_card_cannot_route_status_or_discovery(
         root = layout
         if binding.startswith("legacy-"):
             stale = tmp_path / ".worktree-manager"
-        elif binding == "app-default":
+        elif binding in ("app-default", "app-canary"):
             stale = tmp_path / ".copilot-extensions" / "apps" / "old-manager"
+            if binding == "app-canary":
+                write_application_binstub(stub, stale, monkeypatch)
         if binding == "unset":
             monkeypatch.delenv("WORKTREE_MANAGER_ROOT")
         else:
@@ -118,10 +120,8 @@ def test_stale_app_card_cannot_route_status_or_discovery(
         project="project", worktree_id="one", values={"@aw_seg": "status"},
         rendered_at="2026-10-22T12:00:00Z",
     )) == {"applied": True}
-    assert seen == [
-        ("mux-discover-v1", 10002, "test-10002"),
-        ("mux-status-v1", 10002, "test-10002"),
-    ]
+    port = 10001 if binding == "app-canary" else 10002
+    assert seen == [("mux-discover-v1", port, f"test-{port}"), ("mux-status-v1", port, f"test-{port}")]
 
 
 @pytest.mark.parametrize("alternate", [False, True])

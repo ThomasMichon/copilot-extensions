@@ -707,6 +707,32 @@ def test_manager_cutover_breadcrumb_is_private_even_with_permissive_umask(tmp_pa
     assert state is not None and state.mode & 0o777 == 0o600
 
 
+@pytest.mark.parametrize("original_present", [True, False])
+def test_uncommitted_same_generation_staged_launcher_can_retire_its_journal(
+    tmp_path: Path, original_present: bool,
+) -> None:
+    from worktree_manager import self_install_recovery as recovery
+
+    root = tmp_path / "manager"
+    slot = fixture_slot(root)
+    target = si.local_bin() / si._primary_binstub_name()
+    before = target.read_bytes() if original_present else None
+    if not original_present:
+        target.unlink()
+    candidate = target.with_name(".fixture-staged-launcher")
+    publication = runtime._runtime_component("versioned_runtime_publication")
+    with runtime._publication_lease(root), publication.target_leases(root, [target]):
+        transaction = recovery.FrontdoorTransaction(publication, root, slot.name)
+        transaction.retain(target)
+        with os.fdopen(publication._created_file(candidate), "wb") as stream:
+            stream.write(b"not yet published")
+        transaction.record_replacement(target, publication.state_path(candidate))
+
+    assert recovery.settle_pending_manager_publication(root) == (slot.name, slot.name)
+    assert (target.read_bytes() if target.exists() else None) == before
+    assert not recovery._journal(target).exists()
+
+
 @pytest.mark.parametrize("failure", ["adoption", "selector", "launcher", "journal"])
 def test_project_installer_proves_no_effect_on_prepublication_refusal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,

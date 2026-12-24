@@ -29,9 +29,13 @@ def selector_disposition(
         or "replacement" not in record
     ):
         raise ValueError(f"Manager frontdoor replacement has no attributable selector outcome: {path}")
-    replacement = publication.PhysicalState.parse(record["replacement"])
-    if publication.state_path(path) != (None if unpublished else replacement):
-        raise ValueError(f"Manager frontdoor replacement changed before recovery: {path}")
+    def validate_replacement() -> None:
+        replacement = publication.PhysicalState.parse(record["replacement"])
+        if publication.state_path(path) != (None if unpublished else replacement):
+            raise ValueError(f"Manager frontdoor replacement changed before recovery: {path}")
+
+    if not commit_only:
+        validate_replacement()
     before = {name: publication.PhysicalState.parse(value) if value is not None else None
               for name, value in selectors.items()}
     current = {name: publication.state_path(root / name) for name in SELECTORS}
@@ -52,12 +56,17 @@ def selector_disposition(
         except FileNotFoundError:
             pass
         else:
-            return _recover_selector_receipts(
+            disposition = _recover_selector_receipts(
                 root, workspace, before, current, digest, publication,
                 lambda: resume_cutover(root, generation, record, publication),
                 commit_only=commit_only,
             )
+            if commit_only:
+                validate_replacement()
+            return disposition
     if "context" not in record and committed:
+        if commit_only:
+            validate_replacement()
         return "commit"
     raise ValueError(f"Manager selector outcome is ambiguous; frontdoor rollback preserved: {path}")
 

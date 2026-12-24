@@ -122,7 +122,7 @@ def _manager_root_override(root: Path | None) -> Path | None:
             continue
         home = normalized(Path(profile))
         apps = home / ".copilot-extensions" / "apps"
-        if override == home / ".worktree-manager" or override.is_relative_to(apps):
+        if override in (home / ".worktree-manager", apps / _MANAGER):
             return None
     return root
 

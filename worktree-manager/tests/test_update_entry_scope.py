@@ -65,8 +65,8 @@ def test_bootstrap_update_routes_a_verified_application_to_its_own_updater(
     monkeypatch.setattr(runtime_install_inputs, "settle_repair_publication", settle)
     monkeypatch.setattr(update_entry, "validate_manager_ownership", ownership)
     monkeypatch.setattr(runtime_install, "_admit_repair_engine_source", raw_route)
-    monkeypatch.setattr(runtime_install.runtime, "slot_python", lambda *_: python)
-    monkeypatch.setattr(runtime_install.runtime, "retention_lease", lambda *_: nullcontext())
+    monkeypatch.setattr(versioned_runtime, "slot_python", lambda *_: python)
+    monkeypatch.setattr(versioned_runtime, "retention_lease", lambda *_: nullcontext())
     monkeypatch.setattr(update_driver_cli, "handoff_environment", lambda _argv: {})
     monkeypatch.setattr(update_driver_cli, "request_source_anchor", lambda: str(tmp_path))
     monkeypatch.setattr(runtime_install, "_dispatch_manager", dispatch)
@@ -321,6 +321,7 @@ def test_raw_repair_refuses_application_last_known_good_without_a_runnable_slot(
     scripts = Path(__file__).resolve().parents[1] / "scripts"
     monkeypatch.syspath_prepend(str(scripts))
     import runtime_install_selection
+    import versioned_runtime
 
     slot = tmp_path / "versions" / "1.2.3"
     slot.mkdir(parents=True)
@@ -328,7 +329,7 @@ def test_raw_repair_refuses_application_last_known_good_without_a_runnable_slot(
     (tmp_path / "last-known-good").write_text(slot.name + "\n", encoding="utf-8")
     if current is not None:
         (tmp_path / "current-version").write_bytes(current)
-    assert runtime_install_selection.runtime.resolve_python(tmp_path) is None
+    assert versioned_runtime.resolve_python(tmp_path) is None
     with pytest.raises(RuntimeError, match="requires prepared application inputs"):
         runtime_install_selection.require_legacy_repair_target(tmp_path)
 

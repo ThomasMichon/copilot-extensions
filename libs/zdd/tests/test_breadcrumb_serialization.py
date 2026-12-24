@@ -1,7 +1,6 @@
 """Overlapping installer/child writes retain one bound, crash-durable witness."""
 
 import json
-import os
 import subprocess
 import sys
 import threading
@@ -77,7 +76,7 @@ def test_parent_waits_for_overlapping_child_registration(
     child = subprocess.Popen(
         [sys.executable, "-B", "-c", _REGISTER_CHILD, str(tmp_path), child_lock],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     thread = None
     try:
