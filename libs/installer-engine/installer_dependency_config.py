@@ -32,6 +32,7 @@ if TYPE_CHECKING:
         merge_config as merge_config,
         package_cutoffs as package_cutoffs,
         resolver_configuration as resolver_configuration,
+        run_uv_settings_probe as run_uv_settings_probe,
         working_directory as working_directory,
     )
 
@@ -173,6 +174,7 @@ if not TYPE_CHECKING:
     merge_config = _arguments.merge_config
     package_cutoffs = _arguments.package_cutoffs
     resolver_configuration = _arguments.resolver_configuration
+    run_uv_settings_probe = _arguments.run_uv_settings_probe
     working_directory = _arguments.working_directory
 
 _WINDOWS = os.name == "nt"
@@ -202,7 +204,8 @@ def require_system_config_provider(
     try:
         result = subprocess.run(
             [uv, "--version"], env=dict(environment),
-            cwd=_arguments.uv_process_cwd(cwd, windows=_WINDOWS), capture_output=True, text=True,
+            cwd=_arguments.uv_process_cwd(cwd, windows=_WINDOWS), stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=remaining_timeout(deadline, error_type=error_type, cap=30),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if _WINDOWS else 0,
         )
@@ -299,17 +302,13 @@ def prepare_uv_install(
         operation=native_operation, windows=os.name == "nt", argument_pairs=argument_pairs,
         value_options=value_options,
     )
-    try:
-        result = subprocess.run(
-            command, capture_output=True, text=True, env=environment, cwd=probe_cwd,
-            timeout=remaining_timeout(deadline, error_type=error_type, cap=settings_timeout),
-            creationflags=headless,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise error_type("UV seasoning configuration probe failed or timed out") from exc
+    result = run_uv_settings_probe(
+        command, environment=environment, cwd=cwd, probe_cwd=probe_cwd,
+        operation=native_operation,
+        timeout=remaining_timeout(deadline, error_type=error_type, cap=settings_timeout),
+        headless=headless, error_type=error_type, run=subprocess.run, monotonic=clock.monotonic,
+    )
     remaining_timeout(deadline, error_type=error_type)
-    if result.returncode:
-        raise error_type("UV seasoning configuration probe failed")
     admitted = cutoff(result.stdout, now=now, _operation=native_operation)
     if native_operation == "compile":
         check_compile_projection(

@@ -2,17 +2,36 @@
 
 from __future__ import annotations
 
-import os
 import json
+import os
 import re
+import subprocess
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import cast
+from typing import Literal, Protocol, cast
 
 _Error = type[Exception]
 _Balanced = Callable[[str, int, str, str], tuple[str, int]]
 _Pairs = Callable[[list[str]], Iterable[tuple[str, str]]]
+
+
+class _SubprocessRunner(Protocol):
+    def __call__(
+        self,
+        args: list[str],
+        /,
+        *,
+        stdin: int,
+        capture_output: bool,
+        text: Literal[True],
+        encoding: str,
+        errors: str,
+        env: Mapping[str, str],
+        cwd: Path | None,
+        timeout: float,
+        creationflags: int,
+    ) -> subprocess.CompletedProcess[str]: ...
 
 
 def working_directory(
@@ -421,3 +440,152 @@ def resolver_configuration(
         value, _ = balanced(projection, projection.index("{", global_settings.start()), "{", "}")
         body += value
     return "\n".join(line.strip() for line in body.splitlines() if line.strip())
+
+
+_DIAGNOSTIC_ENV_KEYS = frozenset({
+    "ALL_PROXY",
+    "APPDATA",
+    "CONDA_PREFIX",
+    "CURL_CA_BUNDLE",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "KEYRING_BACKEND",
+    "LOCALAPPDATA",
+    "NO_PROXY",
+    "PROGRAMDATA",
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "PYTHON_KEYRING_BACKEND",
+    "REQUESTS_CA_BUNDLE",
+    "SSL_CERT_DIR",
+    "SSL_CERT_FILE",
+    "SYSTEMDRIVE",
+    "VIRTUAL_ENV",
+    "XDG_CACHE_HOME",
+    "XDG_CONFIG_DIRS",
+    "XDG_CONFIG_HOME",
+})
+_INDEX_CREDENTIAL_KEY = re.compile(r"^UV_INDEX_.+_(USERNAME|PASSWORD|TOKEN)$")
+_MAX_DIAGNOSTIC_ENV_KEYS = 24
+
+
+def diagnostic_environment_keys(environment: Mapping[str, str]) -> tuple[str, ...]:
+    """Return sorted, value-free, privacy-safe probe environment key names."""
+    names: set[str] = set()
+    for raw_key in environment:
+        key = raw_key.upper()
+        if key.startswith("UV_"):
+            if key.startswith("UV_INDEX_") and key not in ("UV_INDEX_URL", "UV_INDEX_STRATEGY"):
+                masked = _INDEX_CREDENTIAL_KEY.fullmatch(key)
+                key = f"UV_INDEX_*_{masked.group(1)}" if masked is not None else "UV_INDEX_*"
+            names.add(key)
+        elif key in _DIAGNOSTIC_ENV_KEYS:
+            names.add(key)
+    ordered = sorted(names)
+    if len(ordered) > _MAX_DIAGNOSTIC_ENV_KEYS:
+        overflow = len(ordered) - _MAX_DIAGNOSTIC_ENV_KEYS
+        return (*ordered[:_MAX_DIAGNOSTIC_ENV_KEYS], f"+{overflow}more")
+    return tuple(ordered)
+
+
+def _output_byte_count(data: object) -> int:
+    if isinstance(data, bytes):
+        return len(data)
+    if isinstance(data, str):
+        return len(data.encode("utf-8", errors="replace"))
+    return 0
+
+
+def probe_failure_message(
+    *,
+    operation: str,
+    timeout: float,
+    elapsed: float,
+    arg_count: int,
+    cwd_relocated: bool,
+    environment: Mapping[str, str],
+    returncode: int | None = None,
+    timed_out: bool = False,
+    os_error: OSError | None = None,
+    stdout: object = None,
+    stderr: object = None,
+) -> str:
+    """Build a credential-free diagnostic error message for a UV settings probe."""
+    keys = diagnostic_environment_keys(environment)
+    details = [
+        f"operation={operation}",
+        f"elapsed={max(0.0, elapsed):.2f}s",
+        f"timeout={timeout:.2f}s",
+    ]
+    if returncode is not None:
+        details.append(f"returncode={returncode}")
+    if os_error is not None:
+        details.append(f"error_type={type(os_error).__name__}")
+        if os_error.errno is not None:
+            details.append(f"errno={os_error.errno}")
+        winerror = getattr(os_error, "winerror", None)
+        if winerror is not None:
+            details.append(f"winerror={winerror}")
+    if timed_out or returncode is not None:
+        details.append(f"stdout_bytes={_output_byte_count(stdout)}")
+        details.append(f"stderr_bytes={_output_byte_count(stderr)}")
+    details.append(f"args={arg_count}")
+    details.append(f"cwd_relocated={'true' if cwd_relocated else 'false'}")
+    details.append("env_keys=" + (",".join(keys) if keys else "none"))
+    suffix = " (" + ", ".join(details) + ")"
+    if timed_out:
+        return "UV seasoning configuration probe failed: timed out" + suffix
+    if os_error is not None:
+        return "UV seasoning configuration probe failed: OSError" + suffix
+    return "UV seasoning configuration probe failed" + suffix
+
+
+def run_uv_settings_probe(
+    command: list[str],
+    *,
+    environment: Mapping[str, str],
+    cwd: Path | None,
+    probe_cwd: Path | None,
+    operation: str,
+    timeout: float,
+    headless: int,
+    error_type: _Error,
+    run: _SubprocessRunner,
+    monotonic: Callable[[], float],
+) -> subprocess.CompletedProcess[str]:
+    """Run the bounded UV settings probe with closed stdin and credential-safe diagnostics."""
+    started = monotonic()
+    try:
+        result = run(
+            command,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=environment,
+            cwd=probe_cwd,
+            timeout=timeout,
+            creationflags=headless,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise error_type(probe_failure_message(
+            operation=operation, timeout=timeout, elapsed=monotonic() - started,
+            arg_count=len(command), cwd_relocated=probe_cwd != cwd, environment=environment,
+            timed_out=True, stdout=getattr(exc, "stdout", None), stderr=getattr(exc, "stderr", None),
+        )) from exc
+    except OSError as exc:
+        raise error_type(probe_failure_message(
+            operation=operation, timeout=timeout, elapsed=monotonic() - started,
+            arg_count=len(command), cwd_relocated=probe_cwd != cwd, environment=environment,
+            os_error=exc,
+        )) from exc
+    if result.returncode:
+        raise error_type(probe_failure_message(
+            operation=operation, timeout=timeout, elapsed=monotonic() - started,
+            arg_count=len(command), cwd_relocated=probe_cwd != cwd, environment=environment,
+            returncode=result.returncode,
+            stdout=getattr(result, "stdout", None),
+            stderr=getattr(result, "stderr", None),
+        ))
+    return result
