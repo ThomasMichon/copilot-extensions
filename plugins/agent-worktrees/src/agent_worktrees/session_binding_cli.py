@@ -321,6 +321,8 @@ def cmd_register_session(args: argparse.Namespace) -> int:
             )
             if result.get("ok") is not True:
                 raise ValueError(result.get("message") or "Hosted activation was not registered")
+            from . import session_guidance_refresh
+            session_guidance_refresh.refresh_after_register(path, args.session_id, source="resume")
             return 0
         except Exception as exc:
             output.err(f"Failed to register hosted activation: {exc}")
@@ -417,6 +419,8 @@ def cmd_register_session(args: argparse.Namespace) -> int:
     linked_handoff = None
     native_witness = native_lifecycle_source.witness(payload, resident=resident_environment)
     source_identity = native_lifecycle_source.start_identity(session_id, native_witness)
+    if source_identity is None and payload is None and not resident_environment and isinstance(pid, int) and pid > 0:
+        source_identity = native_lifecycle_source.retained_start_identity(session_id, pid)
     try:
         linked_handoff = getattr(tracking, "register_session")(
             wt_id,
@@ -581,6 +585,12 @@ def cmd_register_session(args: argparse.Namespace) -> int:
                 "acknowledges the handoff."
             )
         _emit_register_session_result(args, {"additionalContext": message})
+    elif getattr(args, "hook_payload", None) is None and not getattr(args, "stdin", False):
+        from . import session_guidance_refresh
+        session_guidance_refresh.refresh_after_register(
+            record, session_id, pane_id=pane_id,
+            mux_session=(recovered_mux.get("session_name") if recovered_mux else None),
+        )
     return 0
 
 
