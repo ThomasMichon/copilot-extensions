@@ -203,6 +203,101 @@ def _source_complete(value: object) -> bool:
     return bool(value.get("completeness") == "complete" and value.get("freshness") == "fresh")
 
 
+_MUX_HOSTING_PRIORITY = {"orphaned": 3, "dead": 3, "unknown": 2, "live": 1}
+
+
+def _select_mux_hosting(
+    group: list[dict[str, Any]], registration: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Pick the strictest verified mux-hosting observation for this projected group."""
+    reg_obs: dict[str, Any] | None = None
+    worktree_observations: list[dict[str, Any]] = []
+    for item in group:
+        kind = item.get("kind")
+        obs = item.get("mux_hosting")
+        if not (isinstance(obs, dict) and obs.get("state") in _MUX_HOSTING_PRIORITY):
+            continue
+        if kind == "live":
+            if item.get("registration") is registration:
+                reg_obs = obs
+        elif kind == "worktree":
+            worktree_observations.append(obs)
+    if reg_obs is not None:
+        selected_mux = reg_obs.get("mux_session")
+        observations = [
+            reg_obs,
+            *(
+                obs for obs in worktree_observations
+                if not selected_mux or obs.get("mux_session") == selected_mux
+            ),
+        ]
+    elif not registration:
+        observations = worktree_observations
+    else:
+        venue = registration.get("venue")
+        if isinstance(venue, dict):
+            if venue.get("kind") not in (None, "", "local"):
+                return None
+            explicit_mux = _text(venue.get("mux_session_name"))
+            if explicit_mux is not None:
+                worktree_observations = [
+                    obs for obs in worktree_observations
+                    if obs.get("mux_session") == explicit_mux
+                ]
+        if not worktree_observations:
+            return None
+        chosen = max(
+            worktree_observations,
+            key=lambda obs: _MUX_HOSTING_PRIORITY.get(str(obs.get("state") or ""), 0),
+        )
+        if chosen.get("state") == "live":
+            return {
+                "state": "unknown",
+                "reason": "mux_host_process_unverified",
+                "mux_session": chosen.get("mux_session"),
+            }
+        return chosen
+    if not observations:
+        return None
+    return max(
+        observations,
+        key=lambda obs: _MUX_HOSTING_PRIORITY.get(str(obs.get("state") or ""), 0),
+    )
+
+
+def _resolve_hosting(
+    mode_session: dict[str, Any],
+    host: dict[str, Any],
+    metadata: dict[str, Any],
+    registration: dict[str, Any],
+    mux_obs: dict[str, Any] | None,
+    *,
+    is_live: bool | None,
+) -> tuple[str, str | None]:
+    mode = _text(mode_session.get("mode"))
+    if mode and mode != "cli":
+        return mode, None
+    if host:
+        return "session_host", None
+    if mux_obs is not None:
+        state = mux_obs.get("state")
+        reason = _text(mux_obs.get("reason"))
+        if state == "live":
+            return "mux", None
+        if state in {"orphaned", "dead"}:
+            if is_live is True or bool(registration):
+                return "cli", reason or "mux_server_dead"
+            return "unknown", reason or "mux_server_dead"
+        return "unknown", reason or "mux_verification_unavailable"
+    if mode:
+        return mode, None
+    if metadata.get("mux_session") is True:
+        return "mux", None
+    if registration:
+        return "cli", None
+    return "unknown", None
+
+
 def _project(
     group: list[dict[str, Any]], *, owner_current: bool, include_retained_managed: bool = False,
     include_archived: bool = False,
@@ -380,6 +475,10 @@ def _project(
             for item in live if item.get("kind") == "live"
         ),
     )
+    mux_obs = _select_mux_hosting(group, registration)
+    hosting, hosting_reason = _resolve_hosting(
+        mode_session, host, metadata, registration, mux_obs, is_live=is_live,
+    )
     return {
         "handle": handle,
         "session_id": None if ambiguous else native,
@@ -410,16 +509,8 @@ def _project(
         "live": is_live,
         "active": active,
         "activity_reason": activity_reason,
-        "hosting": _text(mode_session.get("mode"))
-        or (
-            "session_host"
-            if host
-            else "mux"
-            if metadata.get("mux_session") is True
-            else "cli"
-            if registration
-            else "unknown"
-        ),
+        "hosting": hosting,
+        "hosting_reason": hosting_reason,
         "transport": transport,
         "transport_host": _text(mode_session.get("target_host")),
         "control": "registered" if controlled else "unavailable",

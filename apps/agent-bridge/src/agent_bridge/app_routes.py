@@ -16,6 +16,7 @@ from .live_representation import LiveEventStore
 from .live_inbox_runtime import LiveInboxRuntime
 from .live_questions import LiveQuestions
 from .live_delivery_state import LiveDeliveryState
+from .mux_hosting_observation import LocalMuxHostingObserver
 from .mux_questions import MuxQuestions
 from .models import ServiceConfig
 from .routes import (
@@ -52,6 +53,7 @@ def configure_serving_app(
     app.state.live_inbox_runtime = LiveInboxRuntime()
     app.state.live_questions = LiveQuestions()
     app.state.live_delivery_state = LiveDeliveryState()
+    app.state.mux_hosting_observer = LocalMuxHostingObserver()
     app.state.mux_questions = MuxQuestions()
     from .status_runtime import StatusRuntime
     app.state.status_runtime = cast(Callable[[FastAPI], Any], StatusRuntime)(app)
