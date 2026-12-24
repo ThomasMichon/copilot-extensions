@@ -293,7 +293,35 @@ class _SessionResumeMixin:
             async def register_retained_native() -> None:
                 from . import worktree_lineage
 
+                child_copilot_home = (session.target.env or {}).get("COPILOT_HOME")
                 if current() is None:
+                    if (
+                        session.target.type == "local"
+                        and session.target.worktree_id
+                        and session.acp_session_id
+                    ):
+                        reg_task = asyncio.create_task(
+                            asyncio.to_thread(
+                                worktree_lineage.register_session,
+                                session.target.worktree_id,
+                                session.acp_session_id,
+                                pid=session.pid,
+                                worktree_dir=session.target.cwd,
+                                copilot_home=child_copilot_home,
+                            )
+                        )
+                        try:
+                            await asyncio.shield(reg_task)
+                        except asyncio.CancelledError:
+                            with contextlib.suppress(Exception):
+                                await reg_task
+                            raise
+                        except Exception:
+                            log.debug(
+                                "Ordinary local resume lineage registration failed for %s",
+                                session.session_id,
+                                exc_info=True,
+                            )
                     return
                 try:
                     if session.target.worktree_id is None or session.acp_session_id is None:
@@ -308,6 +336,7 @@ class _SessionResumeMixin:
                         pid=hosted["child"]["pid"] if hosted is not None else session.pid,
                         worktree_dir=session.target.cwd,
                         hosted_activation=hosted,
+                        copilot_home=child_copilot_home,
                     ):
                         raise ValueError("Retained native registration was not confirmed")
                 except Exception:
