@@ -561,13 +561,27 @@ def test_bash_forwarding_template_without_command_name_preserves_acp_arguments(
     assert inner == ["bash", "-c", 'exec copilot "$@"', "copilot", "--acp", "--stdio", "--experimental"]
 
 
+@pytest.mark.parametrize(
+    ("template", "expected_prefix"),
+    [
+        (
+            ["bash", "-lc", 'export EXAMPLE=1; exec copilot "$@"', "custom-name"],
+            ["bash", "-lc", 'export EXAMPLE=1; exec copilot "$@"', "custom-name"],
+        ),
+        (
+            ["bash", "-lc", 'export EXAMPLE=1; exec copilot "$@"'],
+            ["bash", "-lc", 'export EXAMPLE=1; exec copilot "$@"', "copilot"],
+        ),
+    ],
+)
 def test_custom_bash_acp_template_with_command_name_is_preserved_unchanged(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    template: list[str],
+    expected_prefix: list[str],
 ) -> None:
     _write_fusion_settings(tmp_path, monkeypatch)
     monkeypatch.setattr(m.platform, "system", lambda: "Linux")
-    template = ["bash", "-lc", 'export EXAMPLE=1; exec copilot "$@"', "copilot"]
     config = _normalized_config(tmp_path, "Linux")
     config.repos["example"] = dataclasses.replace(
         config.default_repo, launch={"linux": template},
@@ -575,4 +589,4 @@ def test_custom_bash_acp_template_with_command_name_is_preserved_unchanged(
     args = argparse.Namespace(copilot_args=["--acp", "--stdio"], recovery=False, bridge=True, json=False)
     cmd = m._build_launch_cmd(config, args, str(tmp_path / "worktrees" / "wt-custom"), preflight=LaunchPreflight())
     inner = cmd[cmd.index("--") + 1:]
-    assert inner == [*template, "--acp", "--stdio", "--experimental"]
+    assert inner == [*expected_prefix, "--acp", "--stdio", "--experimental"]

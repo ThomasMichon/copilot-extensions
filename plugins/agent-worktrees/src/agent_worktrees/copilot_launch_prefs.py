@@ -258,8 +258,6 @@ def normalize_bash_forwarding(command: list[str], passthrough_start: int) -> lis
     if script_index is None or script_index >= passthrough_start:
         return list(command)
     script = command[script_index].strip()
-    if script not in {"copilot", "exec copilot", 'copilot "$@"', 'exec copilot "$@"'}:
-        return list(command)
     normalized = (
         [*command[:script_index], 'exec copilot "$@"', *command[script_index + 1:]]
         if script in {"copilot", "exec copilot"}
