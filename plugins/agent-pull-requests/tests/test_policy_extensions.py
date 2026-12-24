@@ -764,4 +764,216 @@ def test_extension_gate_is_blocking_overrides_applied_consistently(tmp_path: Pat
     assert len(rows_b) == 1 and rows_b[0]["is_blocking"] is False
 
 
+def test_owned_cleanup_error_propagates_and_halts_subsequent_extensions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_procutil.owned_process import OwnedCleanupError
+    from agent_pull_requests import policy_extensions
+
+    launched: list[list[str]] = []
+
+    def fake_run_caller_owned(argv: list[str], **_kw: Any) -> Any:
+        launched.append(argv)
+        raise OwnedCleanupError(None, phase="job-retire")
+
+    monkeypatch.setattr(policy_extensions, "run_caller_owned", fake_run_caller_owned)
+
+    cfg = PolicyObservationConfig(
+        extensions=(
+            PolicyExtensionSpec(name="first", command=("ext-one",), timeout_s=1.0, trusted=True),
+            PolicyExtensionSpec(name="second", command=("ext-two",), timeout_s=1.0, trusted=True),
+        ),
+    )
+    with pytest.raises(OwnedCleanupError):
+        evaluate_pr_policies(
+            {"repo": "example-org/example-app", "number": 71, "checks": []},
+            policy_config=cfg,
+        )
+    assert launched == [["ext-one"]]
+
+
+def test_policy_extension_env_overrides_applied_and_sanitized(tmp_path: Path) -> None:
+    ext_script = tmp_path / "check_env.py"
+    ext_script.write_text(
+        "\n".join([
+            "import json, os, sys",
+            "_ = sys.stdin.read()",
+            "assert os.environ.get('POLICY_MODE') == 'strict', os.environ.get('POLICY_MODE')",
+            "assert 'GH_TOKEN' not in os.environ",
+            "assert 'GH_ENTERPRISE_TOKEN' not in os.environ",
+            "print(json.dumps({'warnings': [os.environ['POLICY_MODE']]}))",
+        ]),
+        encoding="utf-8",
+    )
+    cfg = extract_policy_observation_config(
+        {
+            "observation": {
+                "policy_extensions": [
+                    {
+                        "name": "env-ext",
+                        "command": [sys.executable, str(ext_script)],
+                        "env": {
+                            "POLICY_MODE": "strict",
+                            "GH_TOKEN": "smuggled-secret",
+                            "GH_ENTERPRISE_TOKEN": "smuggled-ghe-secret",
+                        },
+                    }
+                ],
+            }
+        },
+        source="project",
+    )
+    assert cfg is not None and cfg.config_errors == ()
+    ev = evaluate_pr_policies(
+        {"repo": "example-org/example-app", "number": 72, "checks": [], "policy_evaluations_available": True},
+        policy_config=cfg,
+    )
+    assert ev["policy_summary"]["extension_errors"] == []
+    assert ev["policy_summary"]["warnings"] == ["[env-ext] strict"]
+
+    bad_env_cfg = extract_policy_observation_config(
+        {"observation": {"policy_extensions": [{"name": "bad", "command": [sys.executable], "env": "nope"}]}},
+        source="project",
+    )
+    assert bad_env_cfg is not None and len(bad_env_cfg.config_errors) == 1
+
+
+def test_supplemental_get_status_failure_retains_native_checks_and_fails_closed(
+    tmp_path: Path,
+) -> None:
+    from agent_pull_requests.policy_extensions import read_checks_with_policies
+
+    marker = tmp_path / "should_not_run.txt"
+    ext_script = tmp_path / "never_run.py"
+    ext_script.write_text(
+        f"import pathlib; pathlib.Path({str(marker)!r}).write_text('ran'); print('{{}}')\n",
+        encoding="utf-8",
+    )
+    cfg = ResolvedRepoConfig(
+        repo="example-org/example-app",
+        protocol="github",
+        perspective="reviewer",
+        policy_config=PolicyObservationConfig(
+            rules=(PolicyRule(kind="human", name="Human Sign-Off"),),
+            extensions=(
+                PolicyExtensionSpec(
+                    name="approval-ext", command=(sys.executable, str(ext_script)), trusted=True,
+                ),
+            ),
+        ),
+    )
+
+    class _StatusFailingDriver:
+        def get_checks(self, repo: str, number: int, *, config: ResolvedRepoConfig) -> dict[str, Any]:
+            return {
+                "repo": repo,
+                "number": number,
+                "head_sha": "c" * 40,
+                "state": "pending",
+                "checks": [
+                    {"name": "ci/unit", "status": "completed", "conclusion": "success", "kind": "check_run"},
+                    {"name": "Human Sign-Off", "status": "in_progress", "conclusion": "", "kind": "check_run"},
+                ],
+                "provider": "github",
+            }
+
+        def get_status(self, repo: str, number: int, *, config: ResolvedRepoConfig) -> dict[str, Any]:
+            raise RuntimeError("transient status 503")
+
+    evaluated = read_checks_with_policies(_StatusFailingDriver(), "example-org/example-app", 73, config=cfg)
+    assert len(evaluated["checks"]) == 2
+    by_name = {c["name"]: c for c in evaluated["checks"]}
+    assert by_name["Human Sign-Off"]["policy_kind"] == "human"
+    assert not marker.exists()
+    summary = evaluated["policy_summary"]
+    assert any(
+        err["extension"] == "status-snapshot" and "transient status 503" in err["error"]
+        for err in summary["extension_errors"]
+    )
+    assert summary["only_human_gates_remaining"] is False
+
+
+def test_normalize_ado_policy_evaluations_preserves_policy_id_type_and_status_context() -> None:
+    from agent_pull_requests.protocol_azure_devops_helpers import normalize_ado_policy_evaluations
+
+    _, rows = normalize_ado_policy_evaluations(
+        [
+            {
+                "evaluationId": "ev-1",
+                "status": "running",
+                "configuration": {
+                    "id": 42,
+                    "isEnabled": True,
+                    "isDeleted": False,
+                    "isBlocking": False,
+                    "type": {"id": "type-status-guid", "displayName": "Status"},
+                    "settings": {
+                        "displayName": "Compliance Gate",
+                        "statusName": "Compliance Aggregator",
+                        "statusGenre": "example-policy-service",
+                    },
+                },
+                "context": {},
+            },
+            {
+                "evaluationId": "ev-2",
+                "status": "approved",
+                "configuration": {
+                    "id": 99,
+                    "isEnabled": True,
+                    "isDeleted": False,
+                    "isBlocking": True,
+                    "type": {"id": "type-build-guid", "displayName": "Build"},
+                    "settings": {"displayName": "Main CI"},
+                },
+                "context": {"buildId": 101},
+            },
+        ],
+        org_base="https://dev.azure.com/exampleorg",
+        project="ExampleProj",
+    )
+    assert rows[0]["policy_id"] == "42"
+    assert rows[0]["context_name"] == "Compliance Aggregator"
+    assert rows[0]["context_genre"] == "example-policy-service"
+    assert rows[0]["policy_type"] == "Status"
+    assert PolicyRule(kind="composite", policy_id="42").matches(rows[0])
+    assert PolicyRule(
+        kind="composite", context_name="Compliance Aggregator", context_genre="example-policy-service",
+    ).matches(rows[0])
+    assert PolicyRule(kind="informational", policy_type="Build").matches(rows[1])
+    assert PolicyRule(kind="informational", policy_type="type-build-guid").matches(rows[1])
+
+
+def test_normalize_check_rows_emits_effective_is_blocking_after_classification() -> None:
+    cfg = PolicyObservationConfig(
+        rules=(
+            PolicyRule(kind="blocking", name="Optional Promoted"),
+            PolicyRule(kind="advisory", name="Required Advisory"),
+            PolicyRule(kind="informational", name="Required Info"),
+        ),
+    )
+    evaluated = evaluate_pr_policies(
+        {
+            "repo": "ExampleProj/example-app",
+            "number": 74,
+            "head_sha": "d" * 40,
+            "state": "pending",
+            "provider": "azure-devops",
+            "checks": [
+                {"name": "Optional Promoted", "status": "rejected", "is_blocking": False, "kind": "ado_policy"},
+                {"name": "Required Advisory", "status": "rejected", "is_blocking": True, "kind": "ado_policy"},
+                {"name": "Required Info", "status": "rejected", "is_blocking": True, "kind": "ado_policy"},
+            ],
+        },
+        policy_config=cfg,
+    )
+    rows_by_name = {
+        r["name"]: r for r in normalize_check_rows("ExampleProj/example-app", 74, evaluated)
+    }
+    assert rows_by_name["Optional Promoted"]["is_blocking"] is True
+    assert rows_by_name["Required Advisory"]["is_blocking"] is False
+    assert rows_by_name["Required Info"]["is_blocking"] is False
+
+
+
 

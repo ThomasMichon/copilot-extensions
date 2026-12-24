@@ -73,7 +73,7 @@ Worktrees PR configuration without embedding proprietary rules in
 |---|---|---|---|
 | `pr.observation.requirements` | mapping | `{}` | Arbitrary secret-free policy parameters forwarded to extensions and echoed in `policy_summary.requirements`. |
 | `pr.observation.policy_rules` | list[object] | `[]` | Declarative check/policy classifiers evaluated in order (first match wins). Each rule requires `kind` (`human` \| `composite` \| `informational` \| `advisory` \| `blocking`, plus Worktrees' `agent`) and at least one selector (`name`, `policy_id`, `context_name`, `context_genre`, `policy_type`), plus optional `label`. |
-| `pr.observation.policy_extensions` | list[object] | `[]` | Executable policy extensions. Each entry accepts `name` (string, defaults to `extension-N`), `command` (required non-empty list of non-empty argv strings executed directly without a shell), `timeout_s` (number, default `10.0`, clamped to `[0.5, 60.0]`), and `required` (bool, default `false`). |
+| `pr.observation.policy_extensions` | list[object] | `[]` | Executable policy extensions. Each entry accepts `name` (string, defaults to `extension-N`), `command` (required non-empty list of non-empty argv strings executed directly without a shell), `timeout_s` (number, default `10.0`, clamped to `[0.5, 60.0]`), `required` (bool, default `false`), and optional `env` (bounded string-to-string mapping merged before secret stripping). |
 
 ### Precedence, provenance, and command trust
 

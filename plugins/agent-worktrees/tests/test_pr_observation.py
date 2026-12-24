@@ -218,3 +218,72 @@ def test_parse_observation_accepts_policy_extensions_extended_kinds_and_custom_r
         with pytest.raises(ValueError):
             parse_observation(bad)
 
+
+def test_azure_observation_policy_type_matching_and_effective_blocking_semantics() -> None:
+    from agent_worktrees.providers.azure_observation import (
+        policies_from_evaluations,
+        policy_gates,
+    )
+
+    obs_cfg = parse_observation({
+        "policy_rules": [
+            {"policy_id": "99", "kind": "blocking"},
+            {"policy_type": "Build", "kind": "informational"},
+            {"name": "Size Advisory", "kind": "advisory"},
+        ],
+    })
+    assert obs_cfg is not None
+    evaluations = [
+        {
+            "startedDate": "2026-12-23T01:00:00Z",
+            "status": "rejected",
+            "configuration": {
+                "id": 99,
+                "isEnabled": True,
+                "isDeleted": False,
+                "isBlocking": False,
+                "type": {"id": "type-status", "displayName": "Status"},
+                "settings": {"displayName": "Promoted Security Gate"},
+            },
+            "context": {},
+        },
+        {
+            "startedDate": "2026-12-23T01:00:00Z",
+            "status": "rejected",
+            "configuration": {
+                "id": 100,
+                "isEnabled": True,
+                "isDeleted": False,
+                "isBlocking": True,
+                "type": {"id": "type-build", "displayName": "Build"},
+                "settings": {"displayName": "Info Build"},
+            },
+            "context": {},
+        },
+        {
+            "startedDate": "2026-12-23T01:00:00Z",
+            "status": "rejected",
+            "configuration": {
+                "id": 101,
+                "isEnabled": True,
+                "isDeleted": False,
+                "isBlocking": True,
+                "type": {"id": "type-status", "displayName": "Status"},
+                "settings": {"displayName": "Size Advisory"},
+            },
+            "context": {},
+        },
+    ]
+    policies = policies_from_evaluations(evaluations, [], obs_cfg, head="head-sha", iteration=1)
+    by_id = {p.id: p for p in policies}
+    assert by_id["99"].kind == "blocking"
+    assert by_id["100"].kind == "informational"
+    assert by_id["101"].kind == "advisory"
+
+    gates = policy_gates(policies, known=True, existing=())
+    gates_by_id = {g.id: g for g in gates}
+    assert gates_by_id["policy:99"].required is True
+    assert gates_by_id["policy:100"].required is False
+    assert gates_by_id["policy:101"].required is False
+
+

@@ -503,14 +503,16 @@ def normalize_check_rows(repo: str, number: int, payload: dict[str, Any]) -> lis
                 "conclusion": str(item.get("conclusion") or "").upper(),
                 "details_url": str(item.get("details_url") or item.get("url") or ""),
             }
-            if "is_blocking" in item:
-                row["is_blocking"] = bool(item["is_blocking"])
             if item.get("evaluation_id"):
                 row["evaluation_id"] = str(item["evaluation_id"])
             if item.get("description"):
                 row["description"] = str(item["description"])
             if item.get("policy_kind"):
+                from .policy_extensions import effective_check_is_blocking
                 row["policy_kind"] = str(item["policy_kind"])
+                row["is_blocking"] = effective_check_is_blocking(item)
+            elif "is_blocking" in item:
+                row["is_blocking"] = bool(item["is_blocking"])
             rows.append(row)
     else:
         rows.append({

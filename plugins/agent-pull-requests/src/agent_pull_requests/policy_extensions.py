@@ -27,6 +27,7 @@ import json
 import math
 import os
 import subprocess
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -140,7 +141,8 @@ class PolicyRule:
                 return False
         if self.policy_type:
             target_pt = self.policy_type.strip().casefold()
-            if chk_ptype != target_pt:
+            chk_ptype_id = str(check.get("policy_type_id") or "").strip().casefold()
+            if target_pt not in {c for c in (chk_ptype, chk_ptype_id) if c}:
                 return False
         return True
 
@@ -154,6 +156,7 @@ class PolicyExtensionSpec:
     timeout_s: float = DEFAULT_EXTENSION_TIMEOUT_S
     required: bool = False
     trusted: bool = True
+    env: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -281,6 +284,30 @@ def extract_policy_observation_config(
                 timeout_s = DEFAULT_EXTENSION_TIMEOUT_S
                 if isinstance(raw_timeout, (int, float)) and type(raw_timeout) is not bool and math.isfinite(float(raw_timeout)):
                     timeout_s = max(MIN_EXTENSION_TIMEOUT_S, min(MAX_EXTENSION_TIMEOUT_S, float(raw_timeout)))
+                raw_env = item.get("env")
+                env_pairs: list[tuple[str, str]] = []
+                if raw_env is not None:
+                    if not isinstance(raw_env, Mapping) or len(raw_env) > 64:
+                        config_errors.append({
+                            "extension": ext_name,
+                            "error": "malformed policy_extension env (expected a bounded mapping of strings)",
+                        })
+                        continue
+                    env_invalid = False
+                    for env_key, env_val in sorted(raw_env.items()):
+                        if (
+                            not isinstance(env_key, str) or not env_key.strip() or len(env_key) > 128
+                            or not isinstance(env_val, str) or len(env_val) > 1024
+                        ):
+                            env_invalid = True
+                            break
+                        env_pairs.append((env_key.strip(), env_val))
+                    if env_invalid:
+                        config_errors.append({
+                            "extension": ext_name,
+                            "error": "malformed policy_extension env (keys and values must be bounded strings)",
+                        })
+                        continue
                 is_trusted = layer_trusted and (cmd not in untrusted_inrepo_cmds)
                 extensions.append(
                     PolicyExtensionSpec(
@@ -289,6 +316,7 @@ def extract_policy_observation_config(
                         timeout_s=timeout_s,
                         required=bool(item.get("required", False)),
                         trusted=is_trusted,
+                        env=tuple(env_pairs),
                     )
                 )
 
@@ -309,10 +337,16 @@ def extract_policy_observation_config(
     )
 
 
-def _sanitized_extension_env(extra_secret_envs: Sequence[str] = ()) -> dict[str, str]:
+def _sanitized_extension_env(
+    extra_secret_envs: Sequence[str] = (),
+    overrides: Sequence[tuple[str, str]] = (),
+) -> dict[str, str]:
     explicit_strip = {s.strip().upper() for s in extra_secret_envs if isinstance(s, str) and s.strip()}
+    merged = dict(os.environ)
+    for key, value in overrides:
+        merged[key] = value
     cleaned: dict[str, str] = {}
-    for key, value in os.environ.items():
+    for key, value in merged.items():
         upper = key.upper()
         if upper in explicit_strip:
             continue
@@ -347,7 +381,7 @@ def _run_policy_extension(
             max_stderr_bytes=65_536,
             input_bytes=encoded_in,
             binary=True,
-            env=_sanitized_extension_env(extra_secret_envs),
+            env=_sanitized_extension_env(extra_secret_envs, overrides=spec.env),
             budget=budget,
         )
     except subprocess.TimeoutExpired:
@@ -355,7 +389,16 @@ def _run_policy_extension(
     except OutputLimitExceeded as exc:
         return None, f"policy extension {spec.name!r} {exc.stream} exceeded {exc.limit} bytes"
     except OwnedCleanupError as exc:
-        return None, f"policy extension {spec.name!r} cleanup did not complete: {exc}"
+        # Preserve native process/Job/worker custody per agent_procutil contract:
+        # attempt bounded settlement within the existing budget, and re-raise if unsettled
+        # so no subsequent extensions launch while cleanup remains unconfirmed.
+        if time.monotonic() < budget.deadline:
+            try:
+                exc.retry_cleanup(deadline=budget.deadline)
+            except BaseException:
+                raise exc from None
+            return None, f"policy extension {spec.name!r} failed and required cleanup settlement"
+        raise
     except (OSError, SyncProcessLaunchError, ValueError) as exc:
         return None, f"policy extension {spec.name!r} failed to launch: {exc}"
 
@@ -438,6 +481,16 @@ def _extension_gate_is_blocking(gate: Mapping[str, Any]) -> bool:
     return gate_kind not in {"informational", "advisory"}
 
 
+def effective_check_is_blocking(check: Mapping[str, Any]) -> bool:
+    """Compute effective blocking status after applying any ``policy_kind`` classification."""
+    pkind = str(check.get("policy_kind") or "").strip().lower()
+    if pkind == "blocking":
+        return True
+    if pkind in {"informational", "advisory", "composite"}:
+        return False
+    return bool(check.get("is_blocking", check.get("kind") in _DEFAULT_BLOCKING_KINDS))
+
+
 def _partition_classified_checks(
     classified_checks: Sequence[Mapping[str, Any]],
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
@@ -447,11 +500,7 @@ def _partition_classified_checks(
     for row in classified_checks:
         pkind = str(row.get("policy_kind") or "")
         satisfied = _check_is_satisfied(row)
-        is_blocking = (
-            True
-            if pkind == "blocking"
-            else bool(row.get("is_blocking", row.get("kind") in _DEFAULT_BLOCKING_KINDS))
-        )
+        is_blocking = effective_check_is_blocking(row)
         entry = {
             "name": str(row.get("name") or ""),
             "status": str(row.get("status") or ""),
@@ -686,15 +735,39 @@ def ensure_checks_policy_evaluated(
     if policy_config is None or "policy_summary" in payload:
         return payload
     resolved_status: Mapping[str, Any] | None = status
+    status_error = ""
     if resolved_status is None and policy_config.extensions and driver is not None:
         get_status = getattr(driver, "get_status", None)
         if callable(get_status):
             tok_kwargs: dict[str, Any] = {"token": token} if token is not None else {}
-            candidate = get_status(repo, number, config=config, **tok_kwargs)
-            if isinstance(candidate, Mapping):
-                resolved_status = candidate
+            try:
+                candidate = get_status(repo, number, config=config, **tok_kwargs)
+            except Exception as exc:
+                status_error = f"status unavailable: {exc}"
+            else:
+                if isinstance(candidate, Mapping):
+                    resolved_status = candidate
+                else:
+                    status_error = "status unavailable: provider returned non-mapping status"
     status_doc, reviewers = normalize_policy_status_and_reviewers(resolved_status)
     token_env = str(getattr(config, "token_env", "") or "").strip()
+    if status_error:
+        evaluated = evaluate_pr_policies(
+            payload,
+            policy_config=policy_config,
+            status=None,
+            reviewers=(),
+            extra_secret_envs=(token_env,) if token_env else (),
+            allow_exec=False,
+        )
+        summary = evaluated.get("policy_summary")
+        if isinstance(summary, dict):
+            summary["extension_errors"] = [
+                *list(summary.get("extension_errors") or ()),
+                {"extension": "status-snapshot", "error": status_error},
+            ]
+            summary["only_human_gates_remaining"] = False
+        return evaluated
     return evaluate_pr_policies(
         payload,
         policy_config=policy_config,
@@ -742,6 +815,7 @@ __all__ = [
     "PolicyKind",
     "PolicyObservationConfig",
     "PolicyRule",
+    "effective_check_is_blocking",
     "ensure_checks_policy_evaluated",
     "evaluate_pr_policies",
     "extract_policy_observation_config",
