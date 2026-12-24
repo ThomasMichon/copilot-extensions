@@ -8,6 +8,7 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import time
 from typing import cast
@@ -24,6 +25,50 @@ class NativeCommandNotStarted(ValueError):
     """This invocation refused locally before entering the native process owner."""
 
 
+_APP_EXECUTION_ALIAS = 0x8000001B  # IO_REPARSE_TAG_APPEXECLINK
+
+
+def _native_executable(path: Path) -> str | None:
+    if path.suffix.casefold() != ".exe":
+        return None
+    try:
+        path = path.absolute()
+        info = path.lstat()
+        if getattr(info, "st_reparse_tag", 0) == _APP_EXECUTION_ALIAS:
+            return None
+        if stat.S_ISLNK(info.st_mode):
+            path = path.resolve(strict=True)
+            info = path.lstat()
+        if any(part.casefold() == "windowsapps" for part in path.parts[:-1]):
+            return None
+        if stat.S_ISREG(info.st_mode) and not getattr(info, "st_file_attributes", 0) & 0x400:
+            return str(path)
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
+def _windows_powershell() -> str | None:
+    selected = shutil.which("pwsh")
+    if selected is None:
+        return None
+    candidate = _native_executable(Path(selected))
+    if candidate is not None:
+        return candidate
+
+    # Store aliases and package images cannot run through this native Job boundary.
+    directories = [Path(item.strip('"')) for item in os.get_exec_path() if item]
+    for variable in ("ProgramW6432", "ProgramFiles"):
+        root = os.environ.get(variable)
+        if root:
+            directories.append(Path(root) / "PowerShell" / "7")
+    for directory in dict.fromkeys(directories):
+        candidate = _native_executable(directory / "pwsh.exe")
+        if candidate is not None:
+            return candidate
+    return None
+
+
 def run_command(
     argv: list[str],
     *,
@@ -36,10 +81,11 @@ def run_command(
     original_argv = list(argv)
     input_text = None
     if os.name == "nt" and Path(argv[0]).suffix.lower() == ".ps1":
-        interpreter = shutil.which("pwsh")
+        interpreter = _windows_powershell()
         if not interpreter:
             raise NativeCommandNotStarted(
-                "the attributed Worktrees PowerShell command requires PowerShell 7.3 or newer"
+                "the attributed Worktrees PowerShell command requires a native PowerShell "
+                "7.3 or newer executable (Store packages and App Execution Aliases are not supported)"
             )
         script = (
             "$ErrorActionPreference = 'Stop'; "

@@ -302,6 +302,52 @@ package. The executing runtime advertises `native-unlock-broker-v1` in
 
 ## Runtime activation
 
+On Unix, the installer creates missing Vault home components (including for a
+custom `--install-dir`) with mode `0700` before opening the transaction lock.
+Relative marketplace `--install-dir` values are resolved from `$HOME`, including
+for commands that do not stage. Source-checkout commands use the caller's directory.
+The marketplace installer also verifies the default Vault home and creates
+a private directory for each payload copy under `.install-stage`. A protected
+legacy `.install-stage` directory can be used without changing its mode.
+Service-enabled install, update and provision prepare a private rendezvous
+directory before selecting a runtime; `start` checks it before starting a
+service. Client-only (`--no-service`) install, update and provision do not
+require a rendezvous directory.
+
+The installer checks from the filesystem root and refuses redirected paths,
+untrusted ownership, unverifiable ACLs, and paths that allow another user to
+replace components. Linux uses
+one native access and default ACL walk per checked directory. It uses the
+prepared Python for setup, or the same external interpreter as runtime
+removal for uninstall. Marketplace `status` and `stop` do not stage the
+payload or require a prepared interpreter. `uninstall --dry-run` also skips
+staging and uses the existing read-only removal and service checks, including
+on legacy directories that would not pass write admission. These maintenance
+commands preserve absolute path spelling to select existing systemd unit names.
+After routing, the marketplace watchdog covers setup and execution and returns
+exit code `124` on timeout without waiting to write a diagnostic. Its anonymous
+pipes require no temporary files. A relative alarm limits the dispatcher's
+lifeline, so either expiry or dispatcher loss triggers group cleanup. Normal
+completion reaps workers without signaling them; cancellation gives them time
+to exit before the live group leader kills any remaining members. A separate
+guardian outside the command group reaps its leader even on escalation.
+On Linux, this watchdog shares one pre-stage deadline across activation,
+payload identity validation, and the Python and ACL checks that admit the
+marketplace staging directory. An inactive configuration skips before
+requiring the payload manifest or installer engine. A separate watchdog
+bounds the staged child.
+A non-positive deadline disables the timer, not cancellation. The watchdog
+does not use the calling shell's `TMOUT` as an installer deadline. On macOS,
+the standard non-inheriting `everyone deny delete` ACL is allowed on ancestors.
+The final Vault home, staging and rendezvous directories must be readable,
+writable and searchable by their owner. The installer leaves existing
+directories unchanged.
+If a Vault directory was group- or world-writable, inspect and recover its
+state before reusing it: tightening permissions alone cannot establish that
+existing contents are intact. Manual and automatic invocations apply the same
+checks; a refused path does not replace the selected runtime or restart the
+incumbent service.
+
 `enabled` is an optional strict boolean, default **false**. Plugin enablement
 loads the capability; only effective `enabled: true` opts this repository into
 runtime bootstrap, installation/update participation and ordinary command
