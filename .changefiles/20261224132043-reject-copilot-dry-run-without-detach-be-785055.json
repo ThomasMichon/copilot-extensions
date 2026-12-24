@@ -1,0 +1,9 @@
+{
+  "comment": "Reject copilot --dry-run without --detach before stop or attach side effects",
+  "changes": [
+    {
+      "plugin": "agent-codespaces",
+      "type": "patch"
+    }
+  ]
+}
