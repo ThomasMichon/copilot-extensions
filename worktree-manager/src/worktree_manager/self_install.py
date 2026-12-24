@@ -27,7 +27,6 @@ import shutil
 import subprocess
 import sys
 import time
-import uuid
 from contextlib import ExitStack
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -36,11 +35,16 @@ from types import ModuleType
 from typing import Any, cast
 
 import worktree_manager
-from agent_procutil._daemon_instance_owner import _current_sids, _path_owner_sid, open_private
+from agent_procutil._daemon_instance_owner import _current_sids, _path_owner_sid
 
 from .runtime_identity import (
     running_payload_dir as running_payload_dir,
     runtime_scripts as _runtime_resource_scripts,
+)
+from .self_install_frontdoor_files import (
+    ensure_output_directory,
+    is_windows_profile_output,
+    staged_output,
 )
 from .self_install_runtime import (
     load_runtime_installer as _load_runtime_installer,
@@ -289,7 +293,7 @@ def _write_control_plane_provider_manifest(
     if not _control_plane_provider_manifest_is_stale(payload_dir, root=root):
         return path
     _check_provider_registry_parents(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    ensure_output_directory(path.parent)
     _check_provider_registry_parents(path)
     owner_root = root or default_root()
     publication = _runtime_installer().runtime._runtime_component("versioned_runtime_publication")
@@ -301,27 +305,10 @@ def _write_control_plane_provider_manifest(
 
 def _publish_provider_card(path: Path, payload_dir: Path | None, root: Path | None) -> None:
     _require_manager_card_destination(path)
-    # A unique per-writer temp name -- a concurrent repair (two
-    # worktree-manager instances independently detecting and fixing the
-    # same stale manifest) must not race on one shared ``.tmp`` file, where
-    # the loser's os.replace() would raise FileNotFoundError after the
-    # winner already moved it.
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
-    body = json.dumps(
-        _expected_control_plane_provider_manifest(payload_dir, root=root),
-        indent=2, sort_keys=True,
-    )
-    if os.name == "nt":
-        stream = os.fdopen(open_private(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY), "w", encoding="utf-8")
-    else:
-        stream = tmp.open("x", encoding="utf-8")
-    try:
-        with stream:
-            stream.write(body + "\n")
+    body = json.dumps(_expected_control_plane_provider_manifest(payload_dir, root=root), indent=2, sort_keys=True)
+    with staged_output(path, (body + "\n").replace("\n", os.linesep).encode("utf-8"), private_on_windows=True) as staged:
         _require_manager_card_destination(path)
-        _replace_with_retry(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
+        _replace_with_retry(staged, path)
 
 
 def _reconcile_control_plane_provider_manifest(payload: Path, root: Path) -> None:
@@ -573,7 +560,8 @@ def _deploy_binstubs(
     _resume_legacy: bool = False,
 ) -> list[Path]:
     lb = local_bin()
-    lb.mkdir(parents=True, exist_ok=True)
+    ensure_output_directory(lb)
+    directories = {lb}
     written: list[Path] = []
     contents = _expected_frontdoor_contents(application_slot, root=root)
     historical = legacy_binstubs(None) if _resume_legacy else {}
@@ -583,11 +571,17 @@ def _deploy_binstubs(
                 raise RuntimeError(f"Foreign Manager command preserved: {path}")
     # Explicit installation owns these named outputs, not their historical byte template.
     for p, body in contents.items():
-        p.parent.mkdir(parents=True, exist_ok=True)
+        if p.parent not in directories:
+            ensure_output_directory(p.parent)
+            directories.add(p.parent)
         if application_slot is None and _published is None:
-            p.write_text(body, encoding="utf-8", newline="")
-            if os.name != "nt":
-                p.chmod(0o755)
+            if is_windows_profile_output(p):
+                with staged_output(p, body.encode("utf-8")) as temporary:
+                    _replace_with_retry(temporary, p)
+            else:
+                p.write_text(body, encoding="utf-8", newline="")
+                if os.name != "nt":
+                    p.chmod(0o755)
         else:
             publication = _runtime_installer().runtime._runtime_component("versioned_runtime_publication")
             replace = publication.replace_selector if application_slot is None else _replace_with_retry
@@ -885,6 +879,9 @@ def _complete_slot(
     def publish_frontdoors() -> None:
         nonlocal started, leased, interrupted
         if not leased:
+            for parent in sorted({path.parent for path in targets}):
+                if is_windows_profile_output(parent):
+                    ensure_output_directory(parent)
             publication_custody.enter_context(publication.target_leases(root, targets))
             frontdoors.reconcile(targets)
             leased = True

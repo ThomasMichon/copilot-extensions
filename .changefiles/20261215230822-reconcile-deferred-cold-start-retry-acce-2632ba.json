@@ -1,9 +1,0 @@
-{
-  "comment": "Reconcile deferred cold-start retry acceptance test with atomic placement admission and add Core V2 deferred reservation coverage; runtime behavior is unchanged.",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

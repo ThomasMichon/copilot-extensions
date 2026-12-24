@@ -1,9 +1,0 @@
-{
-  "comment": "Treat optional-incomplete installation-repair result with requiredSatisfied=true as a non-fatal warning in driver-dependencies",
-  "changes": [
-    {
-      "plugin": "agent-ssh",
-      "type": "patch"
-    }
-  ]
-}

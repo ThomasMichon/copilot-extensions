@@ -1,9 +1,0 @@
-{
-  "comment": "Admit actively leased promoted-footprint overrides in project_command_migration.same_lineage when incumbent installed-plugins directory has been removed by live marketplace loading",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Add native fleet-manager init-gateway, render-worker-periphery, and enroll-komodo-server CLI subcommands for unified Gateway PKI/policy v4 bootstrap and multi-node worker Periphery onboarding",
-  "changes": [
-    {
-      "plugin": "fleet-manager",
-      "type": "minor"
-    }
-  ]
-}

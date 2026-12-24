@@ -21,6 +21,7 @@ from .cache_observation_client import command as cmd_cache_inspect, register as 
 from .cache_targets import command_entries as command_entries, command_plan, status_command as cmd_cache_status
 from .cli_diagnostics import register as register_diagnostics
 from .gateway_token_client import register as register_gateway_token
+from .token_cache_cli import register as register_token_cache
 from .cli_status import (
     _TRANSPORT_LABELS as _TRANSPORT_LABELS,
     _vault_status_label as _vault_status_label,
@@ -329,7 +330,7 @@ def _runtime_active() -> bool:
     return True
 
 
-def start_service(tcp_port: int | None = None) -> bool:
+def start_service(tcp_port: int | None = None, *, quiet: bool = False) -> bool:
     """Start the vault service in the background."""
     if tcp_port is not None and tcp_port != 0:
         raise ValueError(
@@ -354,11 +355,12 @@ def start_service(tcp_port: int | None = None) -> bool:
     try:
         return launch.start_serialized(bound_port, ping=_startup_ping, ready=_ready_for_work)
     except ServingContextError as error:
-        print(f"Vault launch refused ({error.code}): {error}", file=sys.stderr)
+        if not quiet:
+            print(f"Vault launch refused ({error.code}): {error}", file=sys.stderr)
         return False
 
 
-def ensure_service(tcp_port: int | None = None) -> bool:
+def ensure_service(tcp_port: int | None = None, *, quiet: bool = False) -> bool:
     """Ensure the service is running, starting it if needed.
 
     On WSL, when the daemon we must reach is the cross-boundary **Windows**
@@ -388,7 +390,7 @@ def ensure_service(tcp_port: int | None = None) -> bool:
         discovered = _discover_endpoint(config.resolve_context())
         if discovered is not None and discovered.source == "windows":
             return False
-    return start_service(tcp_port)
+    return start_service(tcp_port, quiet=True) if quiet else start_service(tcp_port)
 
 
 # ---------------------------------------------------------------------------
@@ -842,48 +844,9 @@ def cmd_move(args: Any) -> int:
 
 
 def cmd_git_credential(args: Any) -> int:
-    """git credential helper: delegate an allowlisted host's credential to GCM.
+    from .git_credential_cli import command
 
-    Reads the git-credential protocol (key=value lines, blank-line terminated)
-    on stdin. Only ``get`` resolves a credential (via the daemon's
-    ``git-credential`` action); ``store``/``erase`` are no-ops because the vault
-    is the source of truth and GCM manages its own cache.
-    """
-    if args.op != "get":
-        return 0
-
-    fields: dict[str, str] = {}
-    for line in sys.stdin:
-        line = line.rstrip("\n")
-        if not line:
-            break
-        key, _, value = line.partition("=")
-        if key:
-            fields[key.strip()] = value.strip()
-
-    host = fields.get("host", "")
-    if not host:
-        return 0
-
-    if not ensure_service():
-        return 0  # helper: stay silent so git falls through to other helpers
-
-    request = {
-        "action": "git-credential",
-        "protocol": fields.get("protocol", "https"),
-        "host": host,
-    }
-    if fields.get("path"):
-        request["path"] = fields["path"]
-    if fields.get("username"):
-        request["username"] = fields["username"]
-    resp = send_command(request, timeout=None)
-    if resp and resp.get("ok"):
-        print(f"protocol={resp.get('protocol', request['protocol'])}")
-        print(f"host={resp.get('host', host)}")
-        print(f"username={resp.get('username', '')}")
-        print(f"password={resp.get('password', '')}")
-    return 0
+    return command(args.op)
 
 
 def cmd_import_key(args: Any) -> int:
@@ -1030,8 +993,8 @@ def cmd_cache_populate(args: Any) -> int:
 
     verb = "Verifying" if args.verify else "Populating"
     print(f"{verb} cache for {len(pairs)} entr{'y' if len(pairs) == 1 else 'ies'}...")
-
     from .cache import get_cache
+    from .cache_write import format_local_failure
 
     cache = get_cache()
     if not args.verify:
@@ -1088,7 +1051,7 @@ def cmd_cache_populate(args: Any) -> int:
                         generation if cache._recovery or generation is None else int(generation),
                     ):
                         present = False
-                        failure = f"cache update failed: {entry} [{field}]"
+                        failure = format_local_failure(cache, entry, field)
         except (OSError, RuntimeError, ValueError):
             present, failure = False, f"cache update failed: {entry} [{field}]"
         if present:
@@ -1419,6 +1382,7 @@ def _main(argv: list[str] | None = None) -> int | None:
     register_inspect(sub)
     register_diagnostics(sub)
     register_gateway_token(sub)
+    register_token_cache(sub)
     register_prepare(sub)
     register_verify(sub)
     register_password_policy(sub)

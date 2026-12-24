@@ -1,9 +1,0 @@
-{
-  "comment": "Surface rotation-ready and required_wait round-robin candidates above the fold in fleet_steward_tick.py and document full inactive pool, login-shell embody, and per-host capacity independence.",
-  "changes": [
-    {
-      "plugin": "agent-roles",
-      "type": "patch"
-    }
-  ]
-}

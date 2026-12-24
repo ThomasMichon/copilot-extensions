@@ -5,10 +5,14 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import stat
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+
+import pytest
 
 _MODULE_PATH = Path(__file__).resolve().parent / "runtime_smoke_test.py"
 _SPEC = importlib.util.spec_from_file_location("runtime_smoke_test", _MODULE_PATH)
@@ -778,6 +782,68 @@ else:
     by_name_missing = {c["name"]: c for c in payload_missing["checks"]}
     assert "agent-vault" in by_name_missing["aliases_and_contexts"]["details"]["missing"]
     assert by_name_missing["vault_continuity"]["status"] == "fail"
+
+
+def test_new_footprint_ssh_payload_is_not_an_installed_runtime(tmp_path: Path) -> None:
+    ssh_payload = tmp_path / ".copilot" / "installed-plugins" / "copilot-extensions" / "agent-ssh"
+    ssh_payload.mkdir(parents=True)
+    suite_root = tmp_path / ".copilot-extensions"
+    suite_root.mkdir()
+    selector = suite_root / "install-footprint"
+    env = _test_env(tmp_path, tmp_path / "bin")
+    env["PATH"] = str(tmp_path / "bin")
+    discover = mod.discover_expected_suite_commands
+
+    assert "agent-ssh" in discover(tmp_path, env)
+    selector.write_bytes(b"new\r\n")
+    assert "agent-ssh" not in discover(tmp_path, env)
+
+    for root in (tmp_path / ".agent-ssh", suite_root / "apps" / "agent-ssh"):
+        root.mkdir(parents=True)
+        marker = root / "current-version"
+        marker.write_text("1.0.0\n", encoding="utf-8")
+        observed = mod.check_aliases_and_contexts(
+            env=env,
+            project=None,
+            commands=discover(tmp_path, env),
+            worktree_cwd=None,
+            deadline=time.monotonic() + 10,
+        )
+        assert observed.status == "fail"
+        assert observed.details["missing"] == ["agent-ssh"]
+        marker.unlink()
+
+
+@pytest.mark.parametrize(
+    ("is_parent", "mode", "attributes", "tag"),
+    [
+        (False, stat.S_IFLNK, 0, 0),
+        (False, stat.S_IFREG, 0x400, 0),
+        (False, stat.S_IFREG, 0, 0xA000000C),
+        (True, stat.S_IFDIR, 0x400, 0),
+    ],
+)
+def test_linked_footprint_selector_preserves_legacy_ssh_discovery(
+    tmp_path: Path, monkeypatch: Any, is_parent: bool, mode: int, attributes: int, tag: int,
+) -> None:
+    ssh_payload = tmp_path / ".copilot" / "installed-plugins" / "copilot-extensions" / "agent-ssh"
+    ssh_payload.mkdir(parents=True)
+    suite_root = tmp_path / ".copilot-extensions"
+    suite_root.mkdir()
+    selector = suite_root / "install-footprint"
+    selector.write_bytes(b"new")
+    env = _test_env(tmp_path, tmp_path / "bin")
+    env["PATH"] = str(tmp_path / "bin")
+    original_lstat = Path.lstat
+    linked_path = suite_root if is_parent else selector
+
+    def lstat(candidate: Path) -> os.stat_result | SimpleNamespace:
+        if candidate == linked_path:
+            return SimpleNamespace(st_mode=mode, st_file_attributes=attributes, st_reparse_tag=tag)
+        return original_lstat(candidate)
+
+    monkeypatch.setattr(Path, "lstat", lstat)
+    assert "agent-ssh" in mod.discover_expected_suite_commands(tmp_path, env)
 
 
 def test_missing_project_alias_is_detected_unless_knowledge_only(

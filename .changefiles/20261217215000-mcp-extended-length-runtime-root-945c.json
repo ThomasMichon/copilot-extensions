@@ -1,9 +1,0 @@
-{
-  "comment": "Accept Windows extended-length \\\\?\\ installation-root spellings across agent-mcp serving, incoming, and custody admission checks",
-  "changes": [
-    {
-      "plugin": "agent-mcp",
-      "type": "patch"
-    }
-  ]
-}

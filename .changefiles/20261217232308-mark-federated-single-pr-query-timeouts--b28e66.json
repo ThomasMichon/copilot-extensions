@@ -1,9 +1,0 @@
-{
-  "comment": "Mark federated single-PR query timeouts retryable without replaying requests, and document the direct status read.",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

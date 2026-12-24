@@ -1,9 +1,0 @@
-{
-  "comment": "Pass --persistent on managed start_service(), serialize ensure_service()/start_service() with a single-flight startup lock, clear Env:AGENT_VAULT_BIND_PORT in service.ps1, and recognize/migrate legacy -Command scheduled tasks",
-  "changes": [
-    {
-      "plugin": "agent-vault",
-      "type": "patch"
-    }
-  ]
-}

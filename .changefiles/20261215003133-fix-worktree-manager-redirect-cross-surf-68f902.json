@@ -1,9 +1,0 @@
-{
-  "comment": "fix(worktree-manager): redirect cross-surface parity test's dangling _apply_tracking_override monkeypatch to worktree_git_facts.apply_tracking_override (compatibility-root-decoupling)",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "dev"
-    }
-  ]
-}

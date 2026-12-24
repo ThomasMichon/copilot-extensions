@@ -1,9 +1,0 @@
-{
-  "comment": "Check steady-state native receiver listener attribution without 1-Hz SSH banner probes",
-  "changes": [
-    {
-      "plugin": "agent-ssh",
-      "type": "patch"
-    }
-  ]
-}

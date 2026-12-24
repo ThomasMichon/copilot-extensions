@@ -1,0 +1,13 @@
+{
+  "comment": "Add pluggable PR policy-rules and policy-extension seam for repository-specific status policies",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

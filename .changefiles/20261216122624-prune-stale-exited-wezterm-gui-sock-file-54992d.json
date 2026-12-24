@@ -1,9 +1,0 @@
-{
-  "comment": "Prune stale exited WezTerm gui-sock-* files, keep cold-launch --no-auto-start, and report focused_pane_id from list-clients",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

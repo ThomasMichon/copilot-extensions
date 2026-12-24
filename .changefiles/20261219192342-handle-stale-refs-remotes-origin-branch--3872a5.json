@@ -1,9 +1,0 @@
-{
-  "comment": "Handle stale refs/remotes/origin/<branch>.lock in create-pr and finalize via verified FETCH_HEAD fallback and fail-closed diagnostics (#16932)",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

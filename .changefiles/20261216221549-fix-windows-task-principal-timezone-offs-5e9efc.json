@@ -1,9 +1,0 @@
-{
-  "comment": "Fix Windows task principal/timezone-offset ownership matching and CWD-independent --all-projects restore",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

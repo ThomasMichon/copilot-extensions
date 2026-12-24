@@ -1,9 +1,0 @@
-{
-  "comment": "Repackage updated ai-attribution scripts honoring explicit COPILOT_HOME",
-  "changes": [
-    {
-      "plugin": "services/pr",
-      "type": "patch"
-    }
-  ]
-}

@@ -18,7 +18,8 @@ Canonical author-side and cross-repository pull-request CLI for Copilot CLI
 sessions — covering both local worktree PRs (via `agent-pull-requests <verb>`
 or `<repo> pull-requests <verb>`) and checkout-free `--repo owner/repo` targets.
 
-Configuration: [canonical owner reference](docs/configuration.md). PR/provider
+Configuration: [canonical owner reference](docs/configuration.md) (including
+[PR state caching](docs/configuration.md#pr-state-caching)). PR/provider
 preferences remain delegated to Worktrees; this plugin has no independent YAML.
 
 This plugin replaces the author-side PR command surface formerly housed under
@@ -297,8 +298,11 @@ PowerShell command arguments travel as JSON data over stdin. PowerShell 7.3
 or newer with standard native argument passing is required through the final
 Python invocation, preserving empty arguments, multiline bodies and quotes.
 Older PowerShell hosts and batch command shims are refused before the target
-command executes; use the catalog's PowerShell command or a validated same-cell
-native peer. An empty selector is invalid, never a request for GitHub fallback.
+command executes. If lookup returns a Microsoft Store alias or package image,
+the adapter selects an unpackaged `pwsh.exe` from `PATH` or the standard
+PowerShell 7 installation directory; it does not change `PATH` or retry a launch
+outside caller-owned process containment. An empty selector is invalid, never
+a request for GitHub fallback.
 Native watch snapshots use this same command adapter and shared 60-second read
 budget. A longer deadline does not make incomplete policy evidence complete.
 

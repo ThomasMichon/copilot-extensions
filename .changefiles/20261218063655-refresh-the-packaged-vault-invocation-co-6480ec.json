@@ -1,9 +1,0 @@
-{
-  "comment": "Refresh the packaged Vault invocation contract with its HTTP method capability.",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

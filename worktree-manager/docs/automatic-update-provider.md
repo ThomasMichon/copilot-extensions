@@ -8,9 +8,10 @@ explicit automatic intent. Explicit `fleet-update run` negotiates that receiver
 before emitting its automatic origin; scheduled direct invocations do not yet
 use that consumer boundary. Setup and schedulers do not enroll the
 worker. The public `worktree-manager automatic-updates`
-command retains read-only capability and ownership observations, and on Windows
-exposes native read-only status, guarded startup and explicit enrollment receivers. Setup callers,
-scheduler migration and native lifetime qualification remain separate integration.
+command retains read-only capability and ownership observations, exposes
+explicit external ownership declaration on Linux, and on Windows exposes
+native read-only status, guarded startup and Manager enrollment. Setup callers,
+scheduler migration and native lifetime qualification remain separate.
 
 ## Boundaries
 
@@ -20,7 +21,7 @@ scheduler migration and native lifetime qualification remain separate integratio
 | `automatic_updates_legacy` | Consume installed Machines inventory/support and selected Engine capabilities before enrollment; use the bounded absence-only fallback when that optional peer is genuinely absent. Incomplete or unavailable evidence refuses handover. |
 | `automatic_updates_absence` | Same-generation, caller-contained Linux absence observation; never load, stop, reload or remove scheduler units. Unqualified platforms refuse. |
 | `automatic_updates_cli` | Shared enrollment/admission owner. Previews and ownership reads do not write state; mutations require explicit apply intent. |
-| `automatic_updates_enrollment_cli` | Strict public Windows enable/enroll/disable routing with versioned finite results; no implicit setup migration. |
+| `automatic_updates_enrollment_cli` | Strict public Linux external declaration and Windows enable/enroll/disable routing with versioned finite results. |
 | `automatic_updates_support` | Bounded observation of the actual selected Manager's startup receiver before Windows Manager consent. |
 | `automatic_updates_observation_cli` | Strict public parser; capability and policy observations remain effect-free. |
 | `automatic_updates_worker_cli` | Windows-only public status and startup receivers with account-root admission; status never acquires lifecycle locks. |
@@ -74,9 +75,9 @@ The capabilities are `ownership-v1`, `automatic-trigger-receiver-v1`,
 These declare the installed update receiver's syntax and admission behavior,
 not policy consent, worker readiness, enrollment, fresh-bootstrap support or
 native lifetime qualification. Observations do not acquire locks, register
-startup, start workers, submit updates or change policy. Mutation and lifecycle
-verb `external` and non-Windows native `status` remain private. Windows status,
-worker startup and explicit enrollment receivers are the separate expansions below.
+startup, start workers, submit updates or change policy. Non-Windows native `status`
+remains private. Ownership declarations and Windows lifecycle receivers are
+separate capabilities.
 
 `queued-automatic-ownership/v1` projects the executing Manager's shared update
 driver support: raw automatic engine work rechecks ownership under the queue
@@ -93,6 +94,54 @@ capability explicitly. A missing command, malformed declaration or unsupported
 version is unknown support: keep a documented equivalent legacy baseline or
 refuse before effects. This provider-only expansion changes no existing caller,
 removes no legacy form and introduces no effectful probe/fallback retry.
+
+## Public Linux external ownership declaration
+
+The executing Linux Manager advertises `linux-external-automatic-owner-v1`:
+
+```text
+worktree-manager automatic-updates external --controller NAME --provenance SOURCE [--after-disable] [--root PATH] [--apply] [--json]
+worktree-manager automatic-updates disable [--root PATH] [--apply] [--json]
+worktree-manager automatic-updates ownership [--root PATH] --json
+```
+
+Omit `--apply` to preview the named controller and operator-supplied source.
+The preview validates the policy and account-root binding without locks,
+worker probes, scheduler access or writes. The result uses
+`copilot-extensions.automatic-update-enrollment` version 1. `--apply` records
+`owner: external`, `external_controller: NAME`, and `provenance: user:SOURCE`
+in the existing policy at the selected user-local Manager root. Check the
+result with the read-only `ownership` action at the same root.
+
+This declares an **already operating** suite controller; it does not install
+or start it, submit an update, or change any schedule. A local disable,
+conflicting ownership, competing fleet trigger, or in-flight or unverified
+handoff blocks the write. A retained Linux daily self-sweep does not block the
+declaration when the installed Agent Machines inventory verifies its guarded
+action, idle state, and inherited policy-root settings without loading or
+modifying the units. A conflicting user-manager environment blocks apply.
+On the next
+sweep, Agent Machines skips the suite phase and retains repository and
+maintenance-safe machine reconciliation. Absent ownership retains the
+standalone sweep behavior. The update receiver's admission and origin rules
+are unchanged.
+
+On Linux, `disable` previews revocation of a previously declared external
+controller and records an explicit disabled policy only with `--apply`.
+It does not stop or uninstall the controller. To record a replacement after
+that revocation, use `external --after-disable` with the new controller and
+provenance, plus `--apply` to commit. This flag cannot clear any other explicit
+disable or replace a still-declared owner. Other Linux Manager enrollment
+controls remain unavailable.
+
+The selected Agent Machines runtime must correspond to the daily timer's
+launcher; a stale or unrecognized launcher refuses without trying
+first-use provisioning. The qualified runtime must support
+`fleet-update inventory --external-handoff --json` and return version-1
+inventory with `purpose: external-handoff` for the same policy root. An older
+installed peer or unknown evidence cannot authorize the declaration. Older
+Manager generations retain read-only `ownership`; no legacy command is
+removed.
 
 ## Public Windows status
 

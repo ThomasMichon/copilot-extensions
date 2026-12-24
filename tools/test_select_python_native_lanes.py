@@ -72,6 +72,33 @@ def test_rename_into_darwin_test_keeps_old_subsystem(tmp_path: Path) -> None:
     assert not selected["all"] and selected["mcp"] and selected["darwin_caller_owned"]
 
 
+@pytest.mark.parametrize(("filename", "job_name", "evidence_step"), [
+    ("test_daemon_instances_linux.py", "linux-admission-core", "Require actual Linux cleanup control"),
+    (
+        "test_daemon_python_selection.py",
+        "windows-mixed-python",
+        "Require all six actual-interpreter controls without prerequisite skips",
+    ),
+])
+def test_daemon_test_edits_admit_command_bootstrap_and_keep_native_evidence(
+    filename: str, job_name: str, evidence_step: str,
+) -> None:
+    workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    path = f"libs/agent-procutil/tests/{filename}"
+    assert path in workflow.get("on", workflow.get(True))["pull_request"]["paths"]
+    selection = lanes.classify_paths([path, "docs/pipelines.md"])
+    jobs = workflow["jobs"]
+    assert {name for name, job in jobs.items() if name != "changes" and admits(job["if"], selection)} == {
+        "linux-admission-core", "windows-core", "windows-command-runtime", "windows-mixed-python",
+    }
+    steps = jobs[job_name]["steps"]
+    assert admits(next(step["if"] for step in steps if filename in step.get("run", "")), selection)
+    assert admits(next(step["if"] for step in steps if step.get("name") == evidence_step), selection)
+
+    shared = lanes.classify_paths([path, "libs/agent-procutil/src/agent_procutil/daemon_instances.sh"])
+    assert all(shared.values())
+
+
 @pytest.mark.parametrize("event", ["workflow_dispatch", "pull_request"])
 def test_unavailable_diff_retains_full_native_selection(event: str, tmp_path: Path) -> None:
     selected = lanes.classify_paths(lanes.changed_files_from_git(event, "unavailable", "HEAD", tmp_path) or [])

@@ -1,0 +1,13 @@
+{
+  "comment": "Propagate ACP launch intent before preference flag generation and omit incompatible --fusion-tier on local ACP launches and resumes",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "comment": "Add cross-process short-lived provider token cache (agent-vault token-cache) and VaultService IPC handler",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "patch"
+    }
+  ]
+}

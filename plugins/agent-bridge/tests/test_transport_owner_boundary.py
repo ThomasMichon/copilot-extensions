@@ -114,7 +114,7 @@ async def test_real_managed_launch_uses_owner_not_bridge_interpreter(
     assert environment["FIXTURE_OWNER"] == "worktrees"
     argv = json.loads(call_log.read_text())
     expected = ["--project", "project-a", "resolve", "--json", "--no-resume"]
-    expected += (["--worktree-id", "workspace-a"] if resume else [
+    expected += (["--worktree-id", "workspace-a", "--bridge"] if resume else [
         "--new", "--bridge", "--caller-worktree", "caller-a",
         "--owner-ref", "host/project/caller-a",
     ])

@@ -1,9 +1,0 @@
-{
-  "comment": "Make the POSIX agent-worktrees binstub fail closed (exit 126) on a stale or unreadable payload-dir and fail fast with bootstrap guidance (exit 127) when no installer exists, instead of falling through to PATH python",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

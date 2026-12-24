@@ -44,6 +44,7 @@ def test_disabled_start_never_sets_up_or_launches_owner(monkeypatch: pytest.Monk
 @pytest.mark.parametrize("state", [
     "ready", "failed-ensure", "unselected", "foreign-package",
     "missing-proof", "refused-selection", "legacy-binding",
+    "delayed-windows", "delayed-posix",
 ])
 def test_start_admits_only_selected_installed_generation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
@@ -82,8 +83,13 @@ def test_start_admits_only_selected_installed_generation(
     monkeypatch.setattr(connection_owner, "_PROCESS_SELECTION", (
         None if state == "legacy-binding" else selection
     ))
-    def ensure_owner_running(actual: Any) -> bool:
+    if state.startswith("delayed-"):
+        monkeypatch.setattr(sys, "platform", "win32" if state == "delayed-windows" else "linux")
+
+    def ensure_owner_running(actual: Any, *, spawn_timeout: float = 30.0) -> bool:
         calls.append(actual)
+        if state.startswith("delayed-"):
+            return spawn_timeout >= 33.0
         return state == "ready"
 
     monkeypatch.setattr("agent_codespaces.connection_owner.ensure_owner_running",
@@ -101,7 +107,7 @@ def test_start_admits_only_selected_installed_generation(
         assert expected in message
         assert not calls
     else:
-        assert cli.main(["__source-start"]) == (0 if state == "ready" else 1)
+        assert cli.main(["__source-start"]) == (0 if state in {"ready", "delayed-windows"} else 1)
         assert calls == [resolved]
 
 

@@ -1,9 +1,0 @@
-{
-  "comment": "Declare sparse_mode and sparse_paths in worktrees_projection ROW_FIELDS so sparse worktrees publish in the current roster",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

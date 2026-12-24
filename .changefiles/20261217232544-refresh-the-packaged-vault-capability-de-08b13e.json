@@ -1,9 +1,0 @@
-{
-  "comment": "Refresh the packaged Vault capability declaration",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

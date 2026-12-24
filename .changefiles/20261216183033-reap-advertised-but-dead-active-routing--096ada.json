@@ -1,9 +1,0 @@
-{
-  "comment": "Reap advertised-but-dead active routing entries before spawning in _ensure_daemon and _service_start",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

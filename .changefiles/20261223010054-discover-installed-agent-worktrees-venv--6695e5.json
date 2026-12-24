@@ -1,9 +1,0 @@
-{
-  "comment": "Discover installed agent-worktrees venv Python in Windows tool-hook.cmd to avoid 4s PowerShell fallback on uv-managed hosts.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

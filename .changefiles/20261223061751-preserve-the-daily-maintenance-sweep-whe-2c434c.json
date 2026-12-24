@@ -1,0 +1,9 @@
+{
+  "comment": "Preserve the daily maintenance sweep when suite updates belong to an external controller.",
+  "changes": [
+    {
+      "plugin": "agent-machines",
+      "type": "patch"
+    }
+  ]
+}

@@ -33,6 +33,7 @@ def is_subagent_event(event: dict[str, Any]) -> bool:
 
 _TURN_ACTIVITY_TYPES = frozenset({
     "user.message",
+    "assistant.turn_start",
     "assistant.message",
     "assistant.reasoning",
     "tool.execution_start",
@@ -40,6 +41,8 @@ _TURN_ACTIVITY_TYPES = frozenset({
     "permission.requested",
 })
 _TURN_END_TYPE = "assistant.turn_end"
+_TURN_IDLE_TYPES = frozenset({"assistant.idle", "session.idle"})
+_TURN_SETTLE_TYPES = _TURN_IDLE_TYPES | {_TURN_END_TYPE}
 
 
 def derive_turn_state(
@@ -66,7 +69,7 @@ def derive_turn_state(
         if is_subagent_event(event):
             continue
         etype = event.get("type")
-        if etype == _TURN_END_TYPE:
+        if etype in _TURN_SETTLE_TYPES:
             state = "idle"
         elif etype in _TURN_ACTIVITY_TYPES:
             state = "running"
@@ -132,7 +135,7 @@ def last_root_activity_timestamp(raw_events: list[dict[str, Any]]) -> float | No
         if is_subagent_event(event):
             continue
         etype = event.get("type")
-        if etype != _TURN_END_TYPE and etype not in _TURN_ACTIVITY_TYPES:
+        if etype not in _TURN_SETTLE_TYPES and etype not in _TURN_ACTIVITY_TYPES:
             continue
         ts = event.get("timestamp")
         if isinstance(ts, (int, float)) and math.isfinite(ts):

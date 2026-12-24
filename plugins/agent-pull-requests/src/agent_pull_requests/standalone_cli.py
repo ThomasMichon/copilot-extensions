@@ -108,14 +108,14 @@ def emit_error(
         print(f"agent-pull-requests: {message}", file=sys.stderr)
 
 
-def resolve_target(
+def resolve_target_with_master(
     args: argparse.Namespace,
     *,
     verb: str,
     require_number: bool = True,
     state_root: Path | None = None,
-) -> tuple[str, int | None, ResolvedRepoConfig]:
-    """Resolve ``(repo, number, config)`` directly from args, local tracking YAML, and repo config."""
+) -> tuple[str, int | None, ResolvedRepoConfig, Any]:
+    """Resolve ``(repo, number, config, master_client)`` reusing one master client per command."""
     cwd = resolve_cwd(args)
     project = resolve_project(args)
     explicit_repo = getattr(args, "repo", None)
@@ -177,9 +177,39 @@ def resolve_target(
         verb=verb,
         cwd=cwd,
     )
+    master_client: Any = None
     if state_root is not None and not getattr(args, "local_only", False):
-        config, _ = _refine_config_from_master(args, config.repo, config, state_root=state_root)
-    return config.repo, resolved_number, config
+        config, master_client = _refine_config_from_master(args, config.repo, config, state_root=state_root)
+    return config.repo, resolved_number, config, master_client
+
+
+def resolve_target(
+    args: argparse.Namespace,
+    *,
+    verb: str,
+    require_number: bool = True,
+    state_root: Path | None = None,
+) -> tuple[str, int | None, ResolvedRepoConfig]:
+    """Resolve ``(repo, number, config)`` directly from args, local tracking YAML, and repo config."""
+    repo, number, config, _ = resolve_target_with_master(
+        args, verb=verb, require_number=require_number, state_root=state_root,
+    )
+    return repo, number, config
+
+
+def resolve_pr_target_with_master(
+    args: argparse.Namespace,
+    *,
+    verb: str,
+    state_root: Path | None = None,
+) -> tuple[str, int, ResolvedRepoConfig, Any]:
+    """Resolve a required ``(repo, number, config, master_client)`` tuple."""
+    repo, number, config, mc = resolve_target_with_master(
+        args, verb=verb, require_number=True, state_root=state_root,
+    )
+    if number is None or number < 1:
+        raise ValueError("--number must be positive")
+    return repo, number, config, mc
 
 
 def resolve_pr_target(
@@ -189,11 +219,7 @@ def resolve_pr_target(
     state_root: Path | None = None,
 ) -> tuple[str, int, ResolvedRepoConfig]:
     """Resolve a required ``(repo, number, config)`` triple."""
-    repo, number, config = resolve_target(
-        args, verb=verb, require_number=True, state_root=state_root,
-    )
-    if number is None or number < 1:
-        raise ValueError("--number must be positive")
+    repo, number, config, _ = resolve_pr_target_with_master(args, verb=verb, state_root=state_root)
     return repo, number, config
 
 
@@ -477,25 +503,32 @@ def normalize_check_rows(repo: str, number: int, payload: dict[str, Any]) -> lis
                 "conclusion": str(item.get("conclusion") or "").upper(),
                 "details_url": str(item.get("details_url") or item.get("url") or ""),
             }
-            if "is_blocking" in item:
-                row["is_blocking"] = bool(item["is_blocking"])
             if item.get("evaluation_id"):
                 row["evaluation_id"] = str(item["evaluation_id"])
             if item.get("description"):
                 row["description"] = str(item["description"])
+            if item.get("policy_kind"):
+                from .policy_extensions import effective_check_is_blocking
+                row["policy_kind"] = str(item["policy_kind"])
+                row["is_blocking"] = effective_check_is_blocking(item)
+            elif "is_blocking" in item:
+                row["is_blocking"] = bool(item["is_blocking"])
             rows.append(row)
-        return rows
-    rows.append({
-        "repo": repo,
-        "number": number,
-        "head_sha": head_sha,
-        "rollup_state": rollup_state,
-        "name": "checks_rollup",
-        "kind": "rollup",
-        "status": "COMPLETED" if rollup_state in {"success", "failure", "error"} else "PENDING",
-        "conclusion": rollup_state.upper() if rollup_state else "UNKNOWN",
-        "details_url": "",
-    })
+    else:
+        rows.append({
+            "repo": repo,
+            "number": number,
+            "head_sha": head_sha,
+            "rollup_state": rollup_state,
+            "name": "checks_rollup",
+            "kind": "rollup",
+            "status": "COMPLETED" if rollup_state in {"success", "failure", "error"} else "PENDING",
+            "conclusion": rollup_state.upper() if rollup_state else "UNKNOWN",
+            "details_url": "",
+        })
+    if isinstance(payload.get("policy_summary"), dict):
+        from .policy_extensions import policy_summary_check_rows
+        rows.extend(policy_summary_check_rows(repo, number, head_sha, rollup_state, payload))
     return rows
 
 
@@ -655,49 +688,36 @@ def run_status(
                 if status_override is not None:
                     status = status_override(repo, number)
                 else:
+                    from .pr_state_cache_ops import cached_read_status_with_threads
+
                     driver = get_protocol_driver(config.protocol)
-                    status = driver.get_status(repo, number, config=config)
-                    if want_threads:
-                        thread_data = driver.get_threads(repo, number, config=config)
-                        status["threads"] = thread_data.get("threads", [])
-                        for key in (
-                            "issue_comments",
-                            "reviews",
-                            "threads_truncated",
-                            "issue_comments_truncated",
-                            "reviews_truncated",
-                        ):
-                            if key in thread_data:
-                                status[key] = thread_data[key]
-                        if getattr(args, "resolve_threads", False):
-                            resolved_ids: list[str] = []
-                            for thread in status["threads"]:
-                                if isinstance(thread, dict) and not thread.get("is_resolved") and thread.get("id"):
-                                    tid = str(thread["id"])
-                                    driver.set_thread_resolved(
-                                        repo, number, tid, resolved=True, config=config,
-                                    )
-                                    resolved_ids.append(tid)
-                            status["resolved_thread_ids"] = resolved_ids
+                    status = cached_read_status_with_threads(
+                        driver, repo, number, config=config,
+                        want_threads=want_threads,
+                        resolve_threads=bool(getattr(args, "resolve_threads", False)),
+                        force_refresh=bool(getattr(args, "direct", False) or getattr(args, "refresh", False)),
+                        watch_request=watch_request, state_root=root,
+                    )
                 if master_fallback_reason is not None:
                     status = dict(status)
                     status.setdefault("transport", f"direct-{config.protocol}")
                     status["master_fallback_reason"] = master_fallback_reason
-                observed_head = str(status.get("headRefOid") or status.get("headSha") or status.get("head_sha") or "")
-                prior_checks = _cached_checks_state(
-                    repo,
-                    number,
-                    expected_head_sha=observed_head,
-                    config=config,
-                    watch_request=watch_request,
-                    state_root=root,
-                )
-                observe_snapshot(
-                    repo, number,
-                    snapshot_from_status(status, provider=config.protocol, fallback_checks_state=prior_checks),
-                    config=config, watch_request=watch_request, state_root=root,
-                    master_config=m_cfg, master_client=master_client,
-                )
+                if not status.get("cache_hit"):
+                    observed_head = str(status.get("headRefOid") or status.get("headSha") or status.get("head_sha") or "")
+                    prior_checks = _cached_checks_state(
+                        repo,
+                        number,
+                        expected_head_sha=observed_head,
+                        config=config,
+                        watch_request=watch_request,
+                        state_root=root,
+                    )
+                    observe_snapshot(
+                        repo, number,
+                        snapshot_from_status(status, provider=config.protocol, fallback_checks_state=prior_checks),
+                        config=config, watch_request=watch_request, state_root=root,
+                        master_config=m_cfg, master_client=master_client,
+                    )
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
         emit_error(str(exc), json_mode=want_json, repo=getattr(args, "repo", None), number=getattr(args, "number", None), exc=exc)
         return 2 if isinstance(exc, ValueError) else 1
@@ -718,8 +738,9 @@ def run_list(
     want_json = fmt in {"json", "jsonl"}
     root = resolve_state_root(explicit=state_root)
     try:
-        repo, _, config = resolve_target(args, verb="list", require_number=False, state_root=root)
-        enroll_for_read(repo, None, config=config, watch_request=watch_request, state_root=root)
+        repo, _, config, mc = resolve_target_with_master(args, verb="list", require_number=False, state_root=root)
+        m_cfg = getattr(args, "master_config", None)
+        enroll_for_read(repo, None, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg, master_client=mc)
         driver = get_protocol_driver(config.protocol)
         raw_items = driver.list_pulls(repo, state=args.state, limit=args.limit, config=config)
         rows = [normalize_list_row(repo, item) for item in raw_items]
@@ -744,10 +765,16 @@ def run_checks(
     want_json = fmt in {"json", "jsonl"}
     root = resolve_state_root(explicit=state_root)
     try:
-        repo, number, config = resolve_pr_target(args, verb="checks", state_root=root)
-        enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root)
+        repo, number, config, mc = resolve_pr_target_with_master(args, verb="checks", state_root=root)
+        m_cfg = getattr(args, "master_config", None)
+        enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg, master_client=mc)
+        from .pr_state_cache_ops import cached_read_checks_with_policies
+
         driver = get_protocol_driver(config.protocol)
-        payload = driver.get_checks(repo, number, config=config)
+        payload = cached_read_checks_with_policies(
+            driver, repo, number, config=config, watch_request=watch_request, state_root=root,
+            force_refresh=bool(getattr(args, "direct", False) or getattr(args, "refresh", False)),
+        )
         rows = normalize_check_rows(repo, number, payload)
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
         emit_error(str(exc), json_mode=want_json, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
@@ -808,7 +835,7 @@ def run_wait(
         while True:
             master_result = None
             wait_fallback_reason: str | None = None
-            if master_client is not None:
+            if master_client is not None and not getattr(args, "direct", False):
                 try:
                     master_result = _fetch_from_master_if_covered(
                         args, repo, number, config, state_root=root, client=master_client,
@@ -827,9 +854,10 @@ def run_wait(
                 snap = snapshot_from_status(status, provider=config.protocol)
             else:
                 needs_obs = bool(until_tokens & _OBSERVATION_TRANSITIONS) or "any" in until_tokens
-                # Bypass local daemon cache during master fallback so a stale cached snapshot
-                # cannot mask a live transition and starve direct forge reads.
-                daemon_cached = None if (needs_obs or wait_fallback_reason is not None) else _try_daemon(
+                # Bypass local daemon cache during master fallback or explicit --direct waits
+                # so a stale cached snapshot cannot mask a live forge transition.
+                bypass_daemon = needs_obs or wait_fallback_reason is not None or bool(getattr(args, "direct", False))
+                daemon_cached = None if bypass_daemon else _try_daemon(
                     watch_request,
                     "cached_snapshot",
                     {
@@ -938,8 +966,9 @@ def run_cursor(
 ) -> int:
     root = resolve_state_root(explicit=state_root)
     try:
-        repo, number, config = resolve_pr_target(args, verb="cursor", state_root=root)
-        enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root)
+        repo, number, config, mc = resolve_pr_target_with_master(args, verb="cursor", state_root=root)
+        m_cfg = getattr(args, "master_config", None)
+        enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg, master_client=mc)
         cached = read_cached_snapshot(
             repo, number, config=config, ensure_temp=True, fetch_on_miss=False,
             watch_request=watch_request, state_root=root,
@@ -953,6 +982,7 @@ def run_cursor(
             snap = driver.get_snapshot(repo, number, config=config)
             observe_snapshot(
                 repo, number, snap, config=config, watch_request=watch_request, state_root=root,
+                master_config=m_cfg, master_client=mc,
             )
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
         emit_error(str(exc), json_mode=False, repo=getattr(args, "repo", None), number=getattr(args, "number", None))

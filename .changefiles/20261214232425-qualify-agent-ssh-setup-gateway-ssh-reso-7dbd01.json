@@ -1,9 +1,0 @@
-{
-  "comment": "Qualify agent-ssh setup Gateway SSH resolution from harness and bound config checkouts",
-  "changes": [
-    {
-      "plugin": "agent-ssh",
-      "type": "dev"
-    }
-  ]
-}

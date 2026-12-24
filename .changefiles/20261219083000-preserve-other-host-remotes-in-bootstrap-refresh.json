@@ -1,9 +1,0 @@
-{
-  "comment": "Preserve existing local checkouts for secondary registered projects with non-GitHub/non-Azure Repos remotes (e.g. self-hosted Git forges or SSH origins) in bootstrap_harness.refresh_registrations and bootstrap_pairing.select",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

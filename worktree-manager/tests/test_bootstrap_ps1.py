@@ -336,6 +336,12 @@ def _run(
     handoff: bool = False,
     shadow_uv: str | None = None,
     uv_contract: str | None = "1",
+    fresh_uv_profile: bool = False,
+    custom_uv_install: str | None = None,
+    default_uv_alias: str | None = None,
+    uv_path_separator: bool = False,
+    relative_uv_install: bool = False,
+    cargo_home_conflict: bool = False,
     bootstrap_args: tuple[str, ...] = ("--version",),
 ) -> subprocess.CompletedProcess[str]:
     repo = _source_repo(tmp_path, long_path=long_path, uv_contract=uv_contract)
@@ -381,6 +387,8 @@ def _run(
         env["BOOTSTRAP_PYTHON_HANDOFF"] = str(tmp_path / "python-handoff")
         env["BOOTSTRAP_ARGUMENT_HANDOFF"] = str(tmp_path / "argument-handoff")
     installer_mock = ""
+    process_cwd = None
+    shell_preamble = ""
     if shadow_uv:
         shadow = tmp_path / "shadow-tools"
         shadow.mkdir()
@@ -414,10 +422,61 @@ def _run(
         env["BOOTSTRAP_UV_VERSION_TRACE"] = str(tmp_path / "uv-versions")
         installer_mock = "function Invoke-RestMethod { throw 'Unexpected UV acquisition' }\n"
     if uv_version == "0.7.0":
-        _fake_tools(Path(env["USERPROFILE"]) / ".local" / "bin", uv_exit, python_exit)
+        profile = Path(env["USERPROFILE"])
+        destination = profile / ".local" / "bin"
+        for key in ("UV_INSTALL_DIR", "UV_UNMANAGED_INSTALL", "CARGO_DIST_FORCE_INSTALL_DIR",
+                    "XDG_BIN_HOME", "XDG_DATA_HOME"):
+            env.pop(key, None)
+        if default_uv_alias is not None:
+            env["UV_INSTALL_DIR"] = (
+                str(destination).upper() if default_uv_alias == "case" else str(destination) + "\\"
+            )
+        if custom_uv_install is not None:
+            profile.mkdir()
+            (profile / ".local").write_text("default path must not be used", encoding="utf-8")
+            destination = tmp_path / ("custom;uv" if uv_path_separator else "custom-uv") / "bin"
+            env[custom_uv_install] = str(
+                destination.with_name("data") if custom_uv_install == "XDG_DATA_HOME" else destination
+            )
+            if relative_uv_install:
+                shell_location = tmp_path / "shell-location"
+                shell_location.mkdir()
+                process_cwd = tmp_path / "process-location"
+                process_cwd.mkdir()
+                destination = shell_location / "custom-uv" / "bin"
+                env[custom_uv_install] = r"custom-uv\bin"
+                shell_preamble = f"Set-Location -LiteralPath {_quote(shell_location)}; "
+        if cargo_home_conflict:
+            env["CARGO_HOME"] = str(destination)
+        seed = tmp_path / "downloaded-uv" if fresh_uv_profile or custom_uv_install else destination
+        _fake_tools(seed, uv_exit, python_exit)
+        if fresh_uv_profile:
+            profile.mkdir()
+        requirement = (
+            f"if ([IO.Path]::GetFullPath($env:UV_INSTALL_DIR).TrimEnd([char[]]'\\/') -ine "
+            f"{_quote(destination)}) {{ throw 'vendor destination was not pinned to the prepared profile bin' }}\n"
+            f"foreach ($path in @({_quote(destination.parent)}, {_quote(destination)})) {{\n"
+            "  $dir = [IO.DirectoryInfo]::new($path)\n"
+            "  $acl = if ($PSVersionTable.PSEdition -eq 'Core') "
+            "{ [IO.FileSystemAclExtensions]::GetAccessControl($dir) } else { $dir.GetAccessControl() }\n"
+            "  $user = [Security.Principal.WindowsIdentity]::GetCurrent().User\n"
+            "  if (-not $acl.AreAccessRulesProtected -or "
+            "$acl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne $user.Value) "
+            "{ throw 'uv destination was not protected for the profile user before acquisition' }\n"
+            "}\n"
+            f"Copy-Item -Path (Join-Path {_quote(seed)} '*') -Destination {_quote(destination)}\n"
+        ) if fresh_uv_profile else ""
+        if custom_uv_install is not None:
+            requirement = (
+                f"[void][IO.Directory]::CreateDirectory({_quote(destination)})\n"
+                f"Copy-Item -Path (Join-Path {_quote(seed)} '*') -Destination {_quote(destination)}\n"
+            )
+        if cargo_home_conflict:
+            requirement += "if ($env:CARGO_HOME) { throw 'uv would choose the Cargo layout' }\n"
         installer_mock = (
             "function Invoke-RestMethod { param([string]$Uri)\n"
             "if ($Uri -cne 'https://astral.sh/uv/install.ps1') { throw 'Unexpected download' }\n"
+            + requirement +
             f"[IO.File]::WriteAllText({_quote(tmp_path / 'uv-prepared')}, 'prepared')\n"
             "'$null = 0'\n}\n"
         )
@@ -441,7 +500,7 @@ def _run(
     command = [host or PWSH, "-NoProfile", "-NonInteractive"]
     if encoded or installer_mock or handoff:
         script = str(BOOTSTRAP).replace("'", "''")
-        text = installer_mock + (
+        text = installer_mock + shell_preamble + (
             "[Threading.Thread]::CurrentThread.CurrentCulture = "
             "[Globalization.CultureInfo]::GetCultureInfo('de-DE'); "
             f"& '{script}' {' '.join(_quote(arg) for arg in bootstrap_args)}; $code = $LASTEXITCODE; "
@@ -450,6 +509,10 @@ def _run(
                 "$env:COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON); "
                 if handoff else ""
             )
+            + (
+                f"[IO.File]::WriteAllText({_quote(tmp_path / 'restored-cargo-home')}, $env:CARGO_HOME); "
+                if cargo_home_conflict else ""
+            )
             + "exit $code"
         )
         command += ["-EncodedCommand", base64.b64encode(text.encode("utf-16le")).decode("ascii")]
@@ -457,7 +520,7 @@ def _run(
         command += ["-File", str(BOOTSTRAP), *bootstrap_args]
     return subprocess.run(
         command,
-        capture_output=True, text=True, env=env, timeout=120, check=False,
+        capture_output=True, text=True, env=env, cwd=process_cwd, timeout=120, check=False,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
 
@@ -596,6 +659,64 @@ def test_bootstrap_prepares_compatible_uv_before_managed_python(tmp_path: Path) 
     assert result.returncode == 0, result.stdout + result.stderr
     assert (tmp_path / "uv-prepared").read_text(encoding="utf-8") == "prepared"
     assert "uv 0.8.0+ required" in result.stderr
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows profile ACLs")
+@pytest.mark.parametrize("host_name", ("pwsh", "powershell"))
+def test_bootstrap_prepares_compatible_uv_with_private_profile_directories(
+    tmp_path: Path, host_name: str,
+) -> None:
+    host = shutil.which(host_name)
+    if host is None:
+        pytest.skip(f"{host_name} unavailable")
+    result = _run(tmp_path, uv_exit=0, uv_version="0.7.0", fresh_uv_profile=True, host=host)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / "uv-prepared").read_text(encoding="utf-8") == "prepared"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows custom uv destination")
+@pytest.mark.parametrize("setting", ("UV_INSTALL_DIR", "UV_UNMANAGED_INSTALL", "XDG_BIN_HOME", "XDG_DATA_HOME"))
+def test_bootstrap_prepares_compatible_uv_at_custom_destination(
+    tmp_path: Path, setting: str,
+) -> None:
+    result = _run(tmp_path, uv_exit=0, uv_version="0.7.0", custom_uv_install=setting)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / "uv-prepared").read_text(encoding="utf-8") == "prepared"
+    assert (tmp_path / "profile" / ".local").read_text(encoding="utf-8") == "default path must not be used"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows default uv destination aliases")
+@pytest.mark.parametrize("spelling", ("case", "trailing-separator"))
+def test_bootstrap_prepares_compatible_uv_under_default_alias(tmp_path: Path, spelling: str) -> None:
+    result = _run(tmp_path, uv_exit=0, uv_version="0.7.0", fresh_uv_profile=True, default_uv_alias=spelling)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / "uv-prepared").read_text(encoding="utf-8") == "prepared"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows PATH separator")
+def test_bootstrap_prepares_compatible_uv_refuses_unrepresentable_path(tmp_path: Path) -> None:
+    result = _run(tmp_path, uv_exit=0, uv_version="0.7.0", custom_uv_install="UV_INSTALL_DIR",
+                  uv_path_separator=True)
+    assert result.returncode != 0
+    assert "cannot be represented safely on PATH" in result.stderr
+    assert not (tmp_path / "uv-prepared").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows filesystem location")
+def test_bootstrap_prepares_compatible_uv_relative_to_shell_location(tmp_path: Path) -> None:
+    result = _run(tmp_path, uv_exit=0, uv_version="0.7.0", custom_uv_install="UV_UNMANAGED_INSTALL",
+                  relative_uv_install=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (tmp_path / "uv-prepared").is_file()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows uv install layout")
+def test_bootstrap_prepares_compatible_uv_without_leaking_cargo_override(tmp_path: Path) -> None:
+    result = _run(tmp_path, uv_exit=0, uv_version="0.7.0", fresh_uv_profile=True, cargo_home_conflict=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert Path((tmp_path / "restored-cargo-home").read_text(encoding="utf-8-sig")) == (
+        tmp_path / "profile" / ".local" / "bin"
+    )
 
 
 @pytest.mark.parametrize("host_name", ["pwsh", "powershell"])

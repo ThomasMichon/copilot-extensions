@@ -6,6 +6,7 @@ import argparse
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
@@ -18,12 +19,16 @@ from agent_machines import automatic_update_ownership as ownership
 from agent_machines import cli_fleet_update, fleet_update_state, fleet_update_tasks
 from agent_machines import legacy_update_inventory as inventory
 from agent_machines import linux_scheduler_preflight as preflight
+from agent_machines import linux_sweep_handoff as handoff
 from agent_machines import scheduler_retirement as retirement
 from agent_machines import self_update_tasks
 from agent_machines.legacy_fleet_definitions import historical_linux_bodies
+from agent_machines.linux_scheduler_effective import _execution
 from agent_machines.systemd_manager_reader import (
     LoadedUnit, ManagerObservation, ManagerReadError, UnloadedUnit,
 )
+from agent_machines.systemd_referenced_reader import FrozenVariant, ReferencedUnit
+from agent_machines.systemd_service_controls import _COMMAND_PHASES
 
 
 @pytest.fixture
@@ -57,7 +62,7 @@ def reader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncMock:
     )
     monkeypatch.setattr(
         cli_fleet_update, "inventory_legacy_updates",
-        lambda: inventory.inventory_legacy_updates(home=tmp_path),
+        lambda **kwargs: inventory.inventory_legacy_updates(home=tmp_path, **kwargs),
     )
     return result
 
@@ -178,6 +183,99 @@ def test_complete_fleet_inventory_is_not_permission_to_adopt(
     assert result["ok"] and not result["adoption_ready"]
     item = result["legacy_artifacts"][0]
     assert item["inspection_complete"] and item["retirement_required"]
+
+
+@pytest.mark.parametrize("case", [
+    "waiting", "foreign", "active", "bad-timer", "fleet", "wrong-root", "no-follow",
+])
+def test_external_handoff_verifies_loaded_units_without_changing_normal_admission(
+    tmp_path: Path, reader: AsyncMock, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str], case: str,
+) -> None:
+    if os.name == "nt":
+        def fixture_snapshot(path: Path) -> retirement.UnitFileSnapshot:
+            try:
+                return retirement.UnitFileSnapshot(path.read_bytes(), None)
+            except FileNotFoundError:
+                return retirement.UnitFileSnapshot(None, None)
+
+        monkeypatch.setattr(retirement, "_unit_file_snapshot", fixture_snapshot)
+    paths = put_units(tmp_path, "self")
+    before = tuple(path.read_bytes() for path in paths)
+    original = cast(Callable[..., Awaitable[ManagerObservation]], reader.side_effect)
+
+    async def loaded(*args: Any, **kwargs: Any) -> ManagerObservation:
+        result = await original(*args, **kwargs)
+        if result.units[0].name == paths[0].name or case == "fleet":
+            return replace(result, units=tuple(
+                LoadedUnit(unit.name, f"/org/freedesktop/systemd1/unit/fixture_{index}")
+                for index, unit in enumerate(result.units)
+            ))
+        return result
+
+    def details(expected: ManagerObservation) -> tuple[tuple[ReferencedUnit, ...], dict[str, str]]:
+        units: list[ReferencedUnit] = []
+        argv, cwd, environment = _execution(
+            "self", self_update_tasks, "sweep", tmp_path, before[0].decode(),
+        )
+        for unit in expected.units:
+            assert isinstance(unit, LoadedUnit)
+            service = unit.name.endswith(".service")
+            active = "active" if not service or case == "active" else "failed"
+            sub = "waiting" if not service else ("running" if case == "active" else "failed")
+            common = {
+                "Id": FrozenVariant("s", unit.name), "Names": FrozenVariant("as", (unit.name,)),
+                "LoadState": FrozenVariant("s", "loaded"), "FragmentPath": FrozenVariant(
+                    "s", str(paths[0].parent / unit.name),
+                ),
+                "SourcePath": FrozenVariant("s", ""), "Following": FrozenVariant("s", ""),
+                "DropInPaths": FrozenVariant("as", ()), "Transient": FrozenVariant("b", False),
+                "Job": FrozenVariant("(uo)", (0, "/")), "NeedDaemonReload": FrozenVariant("b", False),
+                "ActiveState": FrozenVariant("s", active), "SubState": FrozenVariant("s", sub),
+                "OnSuccess": FrozenVariant("as", ()), "OnFailure": FrozenVariant("as", ()),
+            }
+            values = {
+                "Unit": FrozenVariant("s", "other.service" if case == "bad-timer" else paths[0].name),
+            }
+            if service:
+                values = {
+                    "MainPID": FrozenVariant("u", 0), "ControlPID": FrozenVariant("u", 0),
+                    "ControlGroup": FrozenVariant("s", ""), "WorkingDirectory": FrozenVariant("s", cwd),
+                    "Environment": FrozenVariant("as", environment),
+                    "EnvironmentFiles": FrozenVariant("a(sb)", ()), "UnsetEnvironment": FrozenVariant("as", ()),
+                    "RootDirectory": FrozenVariant("s", ""), "RootImage": FrozenVariant("s", ""),
+                }
+                for phase in _COMMAND_PHASES:
+                    command = ("other",) if case == "foreign" else argv
+                    for extension, signature, flags in (
+                        ("", "a(sasbttttuii)", False), ("Ex", "a(sasasttttuii)", ()),
+                    ):
+                        values[phase + extension] = FrozenVariant(
+                            signature, ((command[0], command, flags, 0, 0, 0, 0, 0, 0, 0),)
+                            if phase == "ExecStart" else (),
+                        )
+            units.append(ReferencedUnit(unit, tuple(common.items()), tuple(values.items())))
+        environment_binding = {
+            "HOME": str(tmp_path),
+            "WORKTREE_MANAGER_ROOT": str(tmp_path / ("legacy" if case == "wrong-root" else "manager")),
+        }
+        if case == "no-follow":
+            environment_binding["AGENT_RT_FOLLOW"] = "0"
+        return tuple(units), environment_binding
+
+    reader.side_effect = loaded
+    monkeypatch.setattr(handoff, "_read_loaded", details)
+    assert command("--json") == 2
+    assert not json.loads(capsys.readouterr().out)["adoption_ready"]
+    assert command("--json", "--external-handoff") == (0 if case == "waiting" else 2)
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["purpose"] == "external-handoff"
+    assert payload["adoption_ready"] is (case == "waiting")
+    if case == "wrong-root":
+        assert "conflicting WORKTREE_MANAGER_ROOT" in payload["legacy_artifacts"][1]["detail"]
+    if case == "no-follow":
+        assert "runtime override: AGENT_RT_FOLLOW" in payload["legacy_artifacts"][1]["detail"]
+    assert tuple(path.read_bytes() for path in paths) == before
 
 
 @pytest.mark.parametrize("record", ['{"pid":123}', '{"pid":true}', '{"pid":123,"pid":456}'])

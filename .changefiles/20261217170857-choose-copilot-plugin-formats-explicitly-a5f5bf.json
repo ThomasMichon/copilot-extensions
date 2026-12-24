@@ -1,9 +1,0 @@
-{
-  "comment": "Choose Copilot plugin formats explicitly and prefer task-driven skills, compact rules and on-demand owner queries.",
-  "changes": [
-    {
-      "plugin": "customizing-copilot",
-      "type": "patch"
-    }
-  ]
-}

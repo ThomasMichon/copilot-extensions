@@ -1,9 +1,0 @@
-{
-  "comment": "Codify bounded round-robin throughput, vision-aligned legacy worktree triage, five-step counter-course closeout, and launch-time model/effort enforcement in monitor-agent-fleet",
-  "changes": [
-    {
-      "plugin": "agent-roles",
-      "type": "minor"
-    }
-  ]
-}

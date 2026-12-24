@@ -1,9 +1,0 @@
-{
-  "comment": "Update performing-machine-maintenance skill with carrier-backed mechanical maintenance queue and operator-authority / console-reliability guidance (#16619).",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

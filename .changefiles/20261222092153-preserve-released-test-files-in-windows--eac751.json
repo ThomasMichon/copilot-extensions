@@ -1,9 +1,0 @@
-{
-  "comment": "Preserve released test files in Windows legacy stamps so unchanged payloads reuse completed runtime slots. Report both payload hashes when an immutable slot refuses changed content.",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

@@ -39,6 +39,8 @@ if TYPE_CHECKING:
 def creation_fact_options(options: dict[str, Any]) -> dict[str, Any]:
     facts = {name: value for name, value in options.items()
              if name not in {"caller_id", "caller_session_id"}}
+    if facts.get("no_pair") is False:
+        facts.pop("no_pair", None)
     owner_ref = facts.get("caller_owner_ref")
     if isinstance(owner_ref, str):
         owner_scope = owner_ref.partition("#")[0]
@@ -57,11 +59,14 @@ def creation_facts(target: SpawnTarget, prompt: str | None, options: dict[str, A
 
 async def allocate_workspace(
     target: SpawnTarget, key: str, owner_ref: str | None, *,
+    no_pair: bool = False,
     before_spawn: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """The existing allocation command; selected custody fences its actual spawn."""
     args = ["create", "--creation-key", key, "--no-owner",
             "--interface", "acp", "--origin", "delegate", "--json"]
+    if no_pair:
+        args.append("--no-pair")
     if owner_ref:
         args += ["--owner-ref", owner_ref]
     allocation = (
@@ -90,6 +95,8 @@ async def start_request(
             raise HTTPException(status_code=422, detail="provider_instance requires creation_key")
         if request.creation_prompt is not None:
             raise HTTPException(status_code=422, detail="creation_prompt requires creation_key")
+        if request.no_pair:
+            raise HTTPException(status_code=422, detail="no_pair requires creation_key")
         return None
     if request.parity_fault:
         raise HTTPException(status_code=422, detail="keyed creation cannot inject a parity fault")
@@ -107,10 +114,28 @@ async def start_request(
         start_keyed_v2 = getattr(manager, "start_keyed_v2_session", None)
         has_key_v2 = getattr(manager, "has_core_v2_create_key", None)
         existing_v2_key = callable(has_key_v2) and bool(has_key_v2(request.creation_key))
+        if existing_v2_key and request.no_pair:
+            raise AcquisitionRefused(
+                "creation_conflict", "creation key is bound to different embodiment facts",
+            )
+        legacy_digest = (
+            hashlib.sha256(json.dumps([target.project, request.creation_key]).encode()).hexdigest()
+            if target.project else None
+        )
+        existing_legacy_key = bool(
+            legacy_digest is not None
+            and hasattr(manager, "db")
+            and manager.db.execute_read(
+                "SELECT 1 FROM workspace_embodiments WHERE key_digest=? LIMIT 1",
+                (legacy_digest,),
+            )
+        )
         if (
             callable(start_keyed_v2)
             and (existing_v2_key or getattr(manager, "core_v2_enabled", False))
+            and not existing_legacy_key
             and not request.provider_instance
+            and not request.no_pair
             and request.worktree_writer is None
             and request.dispatch_origin is None
             and (existing_v2_key or supports_core_v2_target(target))
@@ -141,6 +166,7 @@ async def start_request(
             session, creation = await start(
                 manager, target, key=request.creation_key, prompt=request.creation_prompt,
                 provider_instance=request.provider_instance,
+                no_pair=request.no_pair,
                 worktree_writer=request.worktree_writer,
                 agent_name=agent_name, caller_id=request.caller_id,
                 caller_session_id=request.caller_session_id, mcp_servers=request.mcp_servers,
@@ -231,10 +257,16 @@ def _sessionless(
 async def start(
     manager: SessionManager, target: SpawnTarget, *, key: str,
     prompt: str | None = None, provider_instance: bool = False,
+    no_pair: bool = False,
     worktree_writer: WorktreeWriterRequirement | None = None, **options: Any,
 ) -> tuple[Session, dict[str, Any]]:
     """Persist intent before effects; replay never allocates or starts twice."""
     if provider_instance:
+        if no_pair:
+            raise AcquisitionRefused(
+                "creation_venue_unsupported", "no_pair requires keyed local workspace allocation",
+                effect="not_started",
+            )
         from .provider_creation import start as start_provider
 
         return await start_provider(manager, target, key=key, prompt=prompt, **options)
@@ -248,6 +280,11 @@ async def start(
             "creation_venue_unsupported", "keyed creation requires a local worktree-backed target",
             effect="not_started",
         )
+    if no_pair and (target.worktree_id or worktree_writer is not None):
+        raise AcquisitionRefused(
+            "creation_venue_unsupported", "no_pair requires keyed local workspace allocation",
+            effect="not_started",
+        )
     project = target.project
     if manager.is_draining:
         raise AcquisitionRefused("creation_draining", "bridge is draining", effect="not_started")
@@ -258,7 +295,9 @@ async def start(
     store = AcquisitionStore(db)
     digest = hashlib.sha256(json.dumps([target.project, key]).encode()).hexdigest()
     facts = creation_facts(target, prompt, {
-        **options, **({"worktree_writer": worktree_writer.model_dump()} if worktree_writer else {}),
+        **options,
+        **({"no_pair": True} if no_pair else {}),
+        **({"worktree_writer": worktree_writer.model_dump()} if worktree_writer else {}),
     })
     raw_digest = raw_creation_facts_digest(facts)
     normalized_digest = None if creation_plugin_drift_killed() else normalized_creation_facts_digest(facts)
@@ -285,7 +324,9 @@ async def start(
             if target.worktree_id:
                 saved, _ = await _workspace(target.project, target.worktree_id)
             else:
-                saved = await allocate_workspace(target, key, options.get("caller_owner_ref"))
+                saved = await allocate_workspace(
+                    target, key, options.get("caller_owner_ref"), no_pair=no_pair,
+                )
         if (
             not isinstance(saved.get("id"), str) or not saved["id"]
             or saved.get("repo") != target.project or not saved.get("path")

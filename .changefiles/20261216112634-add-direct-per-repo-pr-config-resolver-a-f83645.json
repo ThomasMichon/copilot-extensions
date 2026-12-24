@@ -1,9 +1,0 @@
-{
-  "comment": "Add direct per-repo PR config resolver and unified 3-tier dynamic subscription ledger/CLI (temp one-off, single-PR Author/Reviewer lifetime, whole-repo filter-intent)",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "minor"
-    }
-  ]
-}

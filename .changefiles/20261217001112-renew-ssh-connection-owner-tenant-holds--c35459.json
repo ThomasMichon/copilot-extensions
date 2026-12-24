@@ -1,9 +1,0 @@
-{
-  "comment": "Renew SSH Connection Owner tenant holds periodically during long-running remote commands, surface renewal failures explicitly, and stop renewal on all exit/error paths.",
-  "changes": [
-    {
-      "plugin": "agent-codespaces",
-      "type": "patch"
-    }
-  ]
-}

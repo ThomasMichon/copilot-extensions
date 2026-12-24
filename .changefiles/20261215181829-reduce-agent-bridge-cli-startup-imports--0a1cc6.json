@@ -1,9 +1,0 @@
-{
-  "comment": "Reduce agent-bridge CLI startup imports and offload synchronous worktree crawl selection off the event loop",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

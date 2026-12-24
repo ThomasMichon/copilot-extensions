@@ -110,12 +110,14 @@ def _build_launch_cmd(
     fallback_copilot_path: str | None = None,
     resume_session: str | None = None,
     session_model: object = None,
+    acp: bool = False,
 ) -> list[str]:
     return _core_helper("_build_launch_cmd", _build_launch_cmd)(
         config, args, work_dir, profile, preflight=preflight,
         fallback_copilot_path=fallback_copilot_path,
         resume_session=resume_session,
         session_model=session_model,
+        **({"acp": True} if acp else {}),
     )
 
 
@@ -306,8 +308,11 @@ def _launch_profile_selection(
         getattr(args, "native_resume_session", None),
         getattr(args, "bridge_acquisition", None),
     }
+    bridge_acp = bool(getattr(args, "bridge", False)) and bool(getattr(args, "json", False))
     if not native_replay and (
-        "--acp" in copilot_args or getattr(record, "resolved_interface", "cli") != "cli"
+        "--acp" in copilot_args
+        or bridge_acp
+        or getattr(record, "resolved_interface", "cli") != "cli"
     ):
         return profile_assignment.LaunchProfileSelection(profile=ordinary_profile)
     if (
@@ -930,12 +935,19 @@ def _resolve_new_context(context: ResolveLaunchContext) -> int:
         _emit_plan({"action": "none", "exit_code": 0})
         return 0
 
+    from .copilot_launch_prefs import non_json_bridge_interface
+
+    bridge_flag = bool(getattr(args, "bridge", False))
+    copilot_args = getattr(args, "copilot_args", None) or []
+    bridge_interface = non_json_bridge_interface(config, args, context.profile) if bridge_flag else None
     try:
         result = _create_worktree_core(
             config,
             profile=context.profile,
             profile_is_explicit=context.profile_is_explicit,
             no_mux=getattr(args, "no_mux", False),
+            kind="bridge" if bridge_flag else "session",
+            interface=bridge_interface,
             parent_session=getattr(args, "parent_session", None),
             caller_worktree=getattr(args, "caller_worktree", None),
             owner_ref=getattr(args, "owner_ref", None),
@@ -944,7 +956,7 @@ def _resolve_new_context(context: ResolveLaunchContext) -> int:
             pending_seed=getattr(args, "seed", None),
             defer_projections=getattr(args, "defer_projections", False),
             identity_mode="tuple-v1",
-            copilot_args=getattr(args, "copilot_args", None) or None,
+            copilot_args=copilot_args or None,
         )
     except LaunchSeedStagingFailure as exc:
         output.err(str(exc))

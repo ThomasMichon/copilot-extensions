@@ -1,9 +1,0 @@
-{
-  "comment": "Reconcile stale registrar.d drop-in plugin_root entries to active footprint and supersede single stale-root identity-mismatch findings during live plugin discovery",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

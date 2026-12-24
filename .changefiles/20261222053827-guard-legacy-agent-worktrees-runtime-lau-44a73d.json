@@ -1,9 +1,0 @@
-{
-  "comment": "Guard legacy agent-worktrees runtime_launcher.py against status-monitor respawn when install-footprint=new",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

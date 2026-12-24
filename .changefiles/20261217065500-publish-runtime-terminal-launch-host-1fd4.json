@@ -1,9 +1,0 @@
-{
-  "comment": "Publish bin/terminal-launch.ps1 into the agent-worktrees runtime bin directory and fall back to it from Get-AwTerminalHost when an external payload root is absent",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

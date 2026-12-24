@@ -46,6 +46,27 @@ Before any destructive action:
 Do not run diagnostic SSH against an active dispatch when lifecycle guidance
 says it could disrupt the session.
 
+## Mismatched ownership records (diverged fencing tokens)
+
+If `claim_return` retains a local claim because the local claim and shared lease
+disagree on their fencing token (even when holder and `lease_id` match):
+
+1. **Keep the fencing check intact:** do not run `delete --force`, clear
+   `leases.json`, or hand-edit fencing tokens. Matching holder/lease names do
+   not establish permission to release or reuse a generation whose token
+   diverged.
+2. **Inspect read-only:** run `agent-worktrees lease inspect codespace <name>`
+   and `agent-codespaces list --json`, and read `leases.json` directly without
+   modifying it (avoid `agent-codespaces leases`, which prunes expired local
+   claims that lack pending return progress), to distinguish a same-holder
+   unpersisted renewal (live or expired) from a different holder or an
+   already-released shared lease.
+3. **Preserve work and check liveness:** confirm remote agent/session liveness
+   and off-box git/conversation safety before tearing down any connection.
+4. **Require explicit owner action:** when authority cannot be re-established
+   through the owning worktree, keep the CodeSpace, source, conversations, and
+   local claim retained and report the exact owner decision required.
+
 ## Gated rebuild
 
 Parameterize the procedure with `<name>`, `<owner/repo>`, `<branch>`,

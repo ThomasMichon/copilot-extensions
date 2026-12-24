@@ -145,6 +145,19 @@ journals. That receipt can finish a later retry after journal removal but
 before workspace archival. Unconfirmed exit or missing outcome evidence fences
 staging rather than authorizing another publication.
 
+On Windows, Manager frontdoor publication creates new user-profile command
+and provider directories with the token user as owner and a protected
+DACL. File staging uses the same policy for forward publication and
+transaction restoration, without inheriting the elevated token's default
+owner or the parent DACL. This applies only to declared frontdoor outputs;
+existing directory permissions and machine-scope destinations are not
+rewritten. Existing ownership proof and real access failures still apply.
+When Windows bootstrap needs to acquire `uv` at its default user-profile
+bin path, it prepares missing directories with that ownership policy
+and pins that destination for the vendor installer. Custom install locations
+do not require or modify the default bin path. Bootstrap refuses destinations
+that cannot be represented on Windows PATH before running the installer.
+
 **Preparing the Manager footprint.**
 
 The repository tooling entry `tools/application_footprint.py` prepares the
@@ -2571,6 +2584,11 @@ that read-only report; it does not update payloads, install runtimes, write
 telemetry, or change saved credentials. `--json` returns the sanitized report.
 Sources and account mappings come from effective user/repository settings and
 the repository registry, not an updater-specific credential configuration.
+When credential fill fails, the report distinguishes helper selection and
+timeouts from provider denial or an account mismatch. For a Vault helper it
+can also report whether the caller could reach the selected owner and what
+that owner reported about its protected cache at startup. These details use
+fixed labels rather than helper commands, child errors, or credentials.
 User `settings.local.json` overrides `settings.json` before repository overrides;
 an exact registered repository keeps its own account override, not a sibling's.
 Repository-account matching retains the remote host and port across HTTPS, SSH
@@ -2750,7 +2768,11 @@ A later worker archives prior evidence only after the recorded owner exits
 and a durable phase proves staging never started or already settled.
 After staging, the worker revalidates and retains the candidate and waits for
 the publisher itself, not for output handles inherited by its descendants. It
-does not cancel publication on inactivity or foreground detachment. Candidates
+does not cancel publication on inactivity or foreground detachment. The
+ordinary foreground update observes the durable request; interrupting that
+wait, or submitting with `--detach`, leaves the worker and its custody intact.
+On Windows, publication and reconciliation launch from the volume root, with
+absolute arguments binding them to the Manager installation. Candidates
 without the adopted publication contract refuse before activation. If the
 settled outcome cannot prove publication, the worker reports it as unknown
 rather than authorizing a retry. Prepared application repair checks every

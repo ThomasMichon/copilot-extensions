@@ -1,9 +1,0 @@
-{
-  "comment": "Prevent supervisor cutover readiness timeouts by running self-update after failed reconcile cycles, reconnecting on coordinator demotion 503, bounding handoff polling intervals, proactively spawning candidates, and accepting verified prepared handoffs with diagnostics",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

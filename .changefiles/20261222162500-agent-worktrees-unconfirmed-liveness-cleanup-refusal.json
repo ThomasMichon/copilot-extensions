@@ -1,9 +1,0 @@
-{
-  "comment": "Distinguish unconfirmed bound-session liveness from observed active use during cleanup and surface unavailable liveness observations in status bundles",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Forward container runtime_proxy.provider_environment on exec launches, fingerprint-cache --fleet-repository qualification across requests, and avoid redundant container namespace-target-repo and double-resolve calls",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

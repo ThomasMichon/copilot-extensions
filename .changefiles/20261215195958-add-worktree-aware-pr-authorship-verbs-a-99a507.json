@@ -1,9 +1,0 @@
-{
-  "comment": "Add worktree-aware PR authorship verbs and automatic Worktrees peer resolution",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "minor"
-    }
-  ]
-}

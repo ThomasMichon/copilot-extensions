@@ -1,9 +1,0 @@
-{
-  "comment": "Persist rotated L2 fencing token to leases.json when mirroring CodeSpace disposition",
-  "changes": [
-    {
-      "plugin": "agent-codespaces",
-      "type": "patch"
-    }
-  ]
-}

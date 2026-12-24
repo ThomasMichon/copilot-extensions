@@ -1,9 +1,0 @@
-{
-  "comment": "Add capability-advertised 202 refresh-hint endpoint for prioritized serialized PR observation",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

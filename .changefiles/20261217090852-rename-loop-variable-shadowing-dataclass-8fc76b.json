@@ -1,9 +1,0 @@
-{
-  "comment": "Rename loop variable shadowing dataclasses.field in review_comment_observation.py for Ruff 0.17.7 F402.",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

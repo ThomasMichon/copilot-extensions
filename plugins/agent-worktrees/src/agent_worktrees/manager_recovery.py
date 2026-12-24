@@ -115,7 +115,7 @@ def _reconcile_prior_release(root: Path, project: str, inputs: Path, env: dict[s
         with runtime.retention_lease(root, attempt.generation):
             command = [*_publisher_invocation(root, attempt.generation, attempt.completion, entry, runtime),
                        "--reconcile", str(root), attempt.generation, project, attempt.token]
-            result = _await_durable_publication(command, cwd=root, env=env, timeout=1800)
+            result = _await_durable_publication(command, cwd=Path(root.anchor) if os.name == "nt" else root, env=env, timeout=1800)
         if not publication_receipt(result, root, attempt.generation, "reconciled", exit_code=0, token=attempt.token):
             raise RecoveryPublicationUnconfirmed("Manager publication recovery was not confirmed; staging remains fenced")
 

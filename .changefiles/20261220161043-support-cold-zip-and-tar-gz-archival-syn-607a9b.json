@@ -1,9 +1,0 @@
-{
-  "comment": "Support cold ZIP and tar.gz archival (sync.compact and compact-hub) with sync.session_files: essential and optional redact_secrets",
-  "changes": [
-    {
-      "plugin": "agent-logger",
-      "type": "patch"
-    }
-  ]
-}

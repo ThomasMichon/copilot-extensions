@@ -1,0 +1,13 @@
+{
+  "comment": "Carry no_pair as immutable request data through Agent Bridge keyed workspace creation (--no-pair, HTTP protocol v53 fail-closed gate, conflict rejection on replay) and wire Agent Dispatch ordinary headless local startup to pass --no-pair and --min-daemon-protocol 53",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    },
+    {
+      "plugin": "agent-dispatch",
+      "type": "patch"
+    }
+  ]
+}

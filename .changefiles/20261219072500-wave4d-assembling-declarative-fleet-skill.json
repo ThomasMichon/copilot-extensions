@@ -1,9 +1,0 @@
-{
-  "comment": "Add turnkey assembling-declarative-fleet skill to agent-machines guiding agents through Linux fleet requisition, rootless Podman/Komodo/Gateway bootstrap, worker onboarding, and workstation opt-in",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

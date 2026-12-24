@@ -1,9 +1,0 @@
-{
-  "comment": "Add declarative fleet manifest compiler, built-in service loadout templates, and standing-policy admission",
-  "changes": [
-    {
-      "plugin": "fleet-manager",
-      "type": "minor"
-    }
-  ]
-}

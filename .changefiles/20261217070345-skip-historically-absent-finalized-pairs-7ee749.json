@@ -1,9 +1,0 @@
-{
-  "comment": "Skip historically absent finalized pairs in bulk paired cleanup and fast-fail absent-companion reap_pair before locks",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "dev"
-    }
-  ]
-}

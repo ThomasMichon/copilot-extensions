@@ -1,9 +1,0 @@
-{
-  "comment": "Resolve application-footprint root on cold new-footprint-only hosts across runtime resolvers, launch-command.sh, hook-facts.ps1, nudge_status.py, and invoke-payload-runtime",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

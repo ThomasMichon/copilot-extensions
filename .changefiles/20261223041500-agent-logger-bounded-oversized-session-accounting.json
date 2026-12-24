@@ -1,9 +1,0 @@
-{
-  "comment": "Make bounded accounting progress for oversized single SQLite sessions via single-transaction rowid paging and content-addressed v2 usage-evidence shards.",
-  "changes": [
-    {
-      "plugin": "agent-logger",
-      "type": "dev"
-    }
-  ]
-}

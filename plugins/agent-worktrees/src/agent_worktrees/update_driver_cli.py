@@ -50,6 +50,19 @@ PROMOTED_FOOTPRINT_REQUEST_CONTEXT = {
 }
 RUNTIME_BACKEND_INTENT_CAPABILITY = update_options.RUNTIME_BACKEND_INTENT_CAPABILITY
 BORROWED_AUTOMATIC_OWNERSHIP_CAPABILITY = "borrowed-engine-automatic-ownership/v1"
+TARGETED_RUNNER_TIMEOUT_S = 7200.0
+# Matches worktree_manager.runtime_source_update.SUITE_RUNNER_TIMEOUT_S (prep + self-update + engine/closeout).
+SUITE_RUNNER_TIMEOUT_S = 12000.0
+
+
+def _update_runner_timeout(args: argparse.Namespace) -> float:
+    if (
+        getattr(args, "no_manager", False)
+        or getattr(args, "target", None) is not None
+        or getattr(args, "phase", None) is not None
+    ):
+        return TARGETED_RUNNER_TIMEOUT_S
+    return SUITE_RUNNER_TIMEOUT_S
 
 
 def automatic_update_capabilities() -> list[str]:
@@ -469,7 +482,9 @@ def cmd_update_request(args: argparse.Namespace) -> int:
         )
         request = driver.enqueue(
             spec, runner=driver.TrustedRunner(
-                argv, str(cwd), env=tuple(environment.items()),
+                argv, str(cwd),
+                timeout=_update_runner_timeout(args),
+                env=tuple(environment.items()),
                 context_keys=_execution_context_keys(dict(spec.context)),
             ),
         )

@@ -1,9 +1,0 @@
-{
-  "comment": "Add opt-in continuous admission_gate and Windows WTS interactive session gate to agent-ssh NativeReceiver",
-  "changes": [
-    {
-      "plugin": "agent-ssh",
-      "type": "minor"
-    }
-  ]
-}

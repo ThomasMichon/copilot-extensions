@@ -7,7 +7,7 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkstemp
@@ -465,6 +465,45 @@ def test_interrupted_worker_archives_only_never_started_or_reconciled_attempts(t
     archive = list(inputs.glob("manager-project-release-stage-retired-*"))
     assert not workspace.exists() and len(archive) == 1
     assert (archive[0] / evidence.name).read_bytes() == b"fixture publication evidence"
+
+
+def test_prior_publication_recovery_launches_from_the_native_volume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "installed" / "manager"
+    inputs = root / ".installer-inputs"
+    inputs.mkdir(parents=True)
+    attempt = manager_release_custody.PublicationAttempt("2.0.0", "b" * 64, "c" * 32)
+    runtime = ModuleType("test_retained_runtime")
+    lease = Mock(return_value=nullcontext())
+    monkeypatch.setattr(runtime, "retention_lease", lease, raising=False)
+    monkeypatch.setattr(runtime, "_runtime_component", lambda _: _staging_publication(), raising=False)
+    monkeypatch.setattr(manager_recovery, "_runtime_api", lambda: runtime)
+    monkeypatch.setattr(manager_recovery, "_project_release_scripts", lambda: tmp_path)
+    monkeypatch.setattr(manager_recovery, "explicit_publication_retry", lambda *_: True)
+    monkeypatch.setattr(manager_recovery, "_publisher_invocation", lambda *_: ["native-publisher"])
+
+    def retry(
+        _inputs: Path, _publication: ModuleType, reconcile: Callable[[manager_release_custody.PublicationAttempt], None],
+        authorize: Callable[[], None],
+    ) -> None:
+        authorize()
+        reconcile(attempt)
+
+    def publish(argv: list[str], *, cwd: Path, env: dict[str, str], timeout: float) -> subprocess.CompletedProcess[str]:
+        assert cwd == (Path(root.anchor) if os.name == "nt" else root)
+        assert argv == ["native-publisher", "--reconcile", str(root), attempt.generation, "example", attempt.token]
+        return subprocess.CompletedProcess(argv, 0, json.dumps({
+            "schema": "worktree-manager.project-release-reconciled", "root": str(root),
+            "generation": attempt.generation, "attempt": attempt.token,
+        }), "")
+
+    monkeypatch.setattr(manager_recovery, "reconcile_previous_publication", retry)
+    execute = Mock(side_effect=publish)
+    monkeypatch.setattr(manager_recovery, "_await_durable_publication", execute)
+    manager_recovery._reconcile_prior_release(root, "example", inputs, {})
+    execute.assert_called_once()
+    lease.assert_called_once_with(root, attempt.generation)
 
 
 @pytest.mark.parametrize("outcome", [

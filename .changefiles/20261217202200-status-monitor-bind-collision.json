@@ -1,9 +1,0 @@
-{
-  "comment": "Retry a Linux status-monitor cutover after a confirmed successor bind collision, within the original startup deadline",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

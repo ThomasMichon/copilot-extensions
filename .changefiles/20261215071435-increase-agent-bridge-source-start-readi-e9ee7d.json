@@ -1,9 +1,0 @@
-{
-  "comment": "Increase agent-bridge source_start readiness timeout to 90s, fail fast on early exit, and emit stderr diagnostics (#16447)",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

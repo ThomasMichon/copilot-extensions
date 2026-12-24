@@ -32,7 +32,7 @@ from .result_tokens import (  # noqa: F401 (ResultTokenError/ResultHistoryChange
     _turn_ref,
 )
 from .live_message_receipts import project_inbox
-from .represented_pending import represented_pending_events
+from .represented_pending import represented_pending_events, represented_usage_model
 
 if TYPE_CHECKING:
     from .db import Database
@@ -840,7 +840,7 @@ def build_represented_result_snapshot(
             at_rest=at_rest,
             liveness=None if at_rest else registration.get("liveness"),
             context_pct=None,
-            usage_model=None,
+            usage_model=represented_usage_model(tail[1]),
             attention=attention,
             active_work=active_work,
             pending_input=pending_input,

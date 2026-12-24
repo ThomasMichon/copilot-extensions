@@ -1,9 +1,0 @@
-{
-  "comment": "Route '<repo> pull-requests <verb>' to agent-pull-requests and deprecate legacy agent-worktrees PR authorship commands (with internal peer suppression)",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "minor"
-    }
-  ]
-}

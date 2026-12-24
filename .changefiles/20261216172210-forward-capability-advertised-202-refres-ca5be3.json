@@ -1,9 +1,0 @@
-{
-  "comment": "Forward capability-advertised 202 refresh-hint through LocalClient and HttpMasterServer",
-  "changes": [
-    {
-      "plugin": "services/pr",
-      "type": "patch"
-    }
-  ]
-}

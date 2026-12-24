@@ -1,9 +1,0 @@
-{
-  "comment": "Bind optional private runtime capture, adoption and attestation to the retained SQLite connection and represented legacy manager; preserve ordinary Core V2 launch defaults.",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

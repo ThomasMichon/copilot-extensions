@@ -23,6 +23,7 @@ class StartSessionRequest(PreferenceRequestFields):
     worktree_id: str | None = None  # agent-worktrees worktree ID for session roll
     creation_key: str | None = Field(default=None, min_length=1, max_length=1024)
     creation_prompt: str | None = None
+    no_pair: bool = False  # skip paired-knowledge worktree creation during keyed allocation
     provider_instance: bool = False  # explicit keyed provider-native creation, never a worktree
     worktree_writer: WorktreeWriterRequirement | None = None
     dispatch_origin: DispatchSessionOrigin | None = None
@@ -47,6 +48,13 @@ class StartSessionRequest(PreferenceRequestFields):
             raise ValueError("dispatch origin requires keyed creation into a prepared local worktree")
         if self.provider_instance and self.creation_key is None:
             raise ValueError("provider_instance requires creation_key")
+        if self.no_pair and (
+            self.creation_key is None or self.provider_instance
+            or self.worktree_id is not None or self.target_dir is not None
+            or self.remote_session_id is not None or self.anchor_direct
+            or self.worktree_writer is not None or self.dispatch_origin is not None
+        ):
+            raise ValueError("no_pair requires keyed local workspace allocation")
         if self.worktree_writer is not None and (
             self.creation_key is None or not self.worktree_id or self.provider_instance
             or self.target_dir is not None or self.remote_session_id is not None

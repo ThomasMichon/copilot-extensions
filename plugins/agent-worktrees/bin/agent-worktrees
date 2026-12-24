@@ -63,10 +63,10 @@ sys.stdout.buffer.write("\n".join(arguments).encode("utf-8"))
   case "$_aw_selected_cache" in
     '-X
 pycache_prefix='*)
-      exec "$AW_PY" -X "${_aw_selected_cache#*
+      exec "$AW_PY" -I -X utf8 -X "${_aw_selected_cache#*
 }" -m agent_worktrees "$@" ;;
   esac
-  exec "$AW_PY" -B -m agent_worktrees "$@"
+  exec "$AW_PY" -I -X utf8 -B -m agent_worktrees "$@"
 }
 _aw_exec_resolved "$@"
 if [ -n "${AGENT_WORKTREES_INTERNAL_REQUIRE_RUNTIME:-}" ]; then exit 127; fi

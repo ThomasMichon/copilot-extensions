@@ -1,9 +1,0 @@
-{
-  "comment": "Harden claims sweep against owned-child aborts, unbounded legacy lease scans, and pruned finalized children",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

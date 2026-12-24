@@ -1,9 +1,0 @@
-{
-  "comment": "Support exclude_authors on repository queries, worklists, next-actions, and subscriptions, plus MasterClient subscription operations",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

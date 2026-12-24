@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import contextvars
 from dataclasses import asdict, replace
 import json
 import os
@@ -70,13 +71,24 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
+class _ConnectUnavailable(OSError):
+    """Loopback TCP connect to a rendezvous port was refused or never accepted."""
+
+
 def _exchange(port: int, key: str, deadline: float) -> str:
     scheme = "AU" + "TH "
     output = bytearray()
     # Older providers accept only one command on each authenticated connection.
-    for query in _QUERIES:
+    for index, query in enumerate(_QUERIES):
         request = (scheme + key + "\n").encode("utf-8") + query
-        with socket.create_connection(("127.0.0.1", port), timeout=_remaining(deadline)) as stream:
+        connect_timeout = min(_remaining(deadline), 0.5) if index == 0 else _remaining(deadline)
+        try:
+            stream = socket.create_connection(("127.0.0.1", port), timeout=connect_timeout)
+        except (ConnectionRefusedError, TimeoutError) as exc:
+            if index == 0:
+                raise _ConnectUnavailable(str(exc)) from exc
+            raise
+        with stream:
             stream.settimeout(_remaining(deadline))
             stream.sendall(request)
             chunks = bytearray()
@@ -205,7 +217,19 @@ def observe_psmux(
             raise ValueError("Invalid native port")
         if not key or any(c in key for c in "\r\n\0"):
             raise ValueError("Invalid native authentication")
-        result = _parse(_exchange(int(port_text), key, deadline), session)
+        try:
+            result = _parse(_exchange(int(port_text), key, deadline), session)
+        except _ConnectUnavailable:
+            if expected_incarnation is not None:
+                return Observation("unknown", "native-query-unavailable")
+            inventory = (
+                _inventory() if _inventory is not None
+                else _settled_inventory(root, deadline)
+            )
+            return (
+                Observation("absent") if base not in inventory
+                else Observation("unknown", "native-query-unavailable")
+            )
         if _read(paths["port"]) != port_raw or _read(paths["key"]) != key_raw:
             return Observation("unknown", "changed-rendezvous")
         if expected_incarnation is not None and result.incarnation != expected_incarnation:
@@ -215,38 +239,94 @@ def observe_psmux(
         return Observation("unknown", "native-query-unavailable")
 
 
+_LAST_INVENTORY_ERROR: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "mux_last_inventory_error", default="",
+)
+_LAST_INVENTORY_ERRORS: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
+    "mux_last_inventory_errors", default=None,
+)
+
+
+def last_inventory_error() -> str:
+    """Return the most recent native inventory error recorded by observe_psmux_many."""
+    return _LAST_INVENTORY_ERROR.get()
+
+
+def last_inventory_errors() -> dict[str, str]:
+    """Return per-session inventory errors for rows that hit a failed inventory scan."""
+    return dict(_LAST_INVENTORY_ERRORS.get() or {})
+
+
 def observe_psmux_many(sessions: list[str], *, timeout: float = 1.0) -> dict[str, Observation]:
     """Share one finite budget across a listing, including unresponsive rows."""
+    _LAST_INVENTORY_ERROR.set("")
+    _LAST_INVENTORY_ERRORS.set(None)
     deadline = time.monotonic() + timeout
     from concurrent.futures import ThreadPoolExecutor
     import threading
 
     lock = threading.Lock()
     snapshot: list[dict[str, tuple[str, int]] | None] = []
+    snapshot_error: list[str] = []
+    failed_sessions: dict[str, str] = {}
 
-    def inventory() -> dict[str, tuple[str, int]]:
+    def _load_inventory() -> dict[str, tuple[str, int]] | None:
         from agent_remote_driver import mux_inventory
 
+        retry_until = min(deadline, time.monotonic() + 0.3)
+        try:
+            return mux_inventory.observe_registrations(
+                timeout=_remaining(deadline), data_dir=_data_dir(),
+            )
+        except ObservationUnavailable as exc:
+            last_error = str(exc)
+        except (OSError, ValueError, TimeoutError) as exc:
+            snapshot_error.append(str(exc))
+            return None
+
+        for _ in range(2):
+            now = time.monotonic()
+            if now >= retry_until:
+                break
+            time.sleep(min(0.05, retry_until - now))
+            retry_budget = retry_until - time.monotonic()
+            if retry_budget <= 0:
+                break
+            try:
+                remaining = _remaining(deadline)
+                return mux_inventory.observe_registrations(
+                    timeout=min(remaining, retry_budget), data_dir=_data_dir(),
+                )
+            except ObservationUnavailable as exc:
+                last_error = str(exc)
+            except (OSError, ValueError, TimeoutError) as exc:
+                last_error = str(exc)
+                break
+        snapshot_error.append(last_error)
+        return None
+
+    def inventory_for(session: str) -> dict[str, tuple[str, int]]:
         with lock:
             if not snapshot:
-                try:
-                    snapshot.append(mux_inventory.observe_registrations(
-                        timeout=_remaining(deadline), data_dir=_data_dir(),
-                    ))
-                except (OSError, ValueError, ObservationUnavailable):
-                    snapshot.append(None)
+                snapshot.append(_load_inventory())
             known = snapshot[0]
             if known is None:
-                raise ObservationUnavailable("Native coverage unavailable")
+                detail = snapshot_error[0] if snapshot_error else "Native coverage unavailable"
+                failed_sessions[session] = detail
+                raise ObservationUnavailable(detail)
             return known
 
     def observe(session: str) -> Observation:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return Observation("unknown", "listing-budget")
-        observed = observe_psmux(session, timeout=min(remaining, 5), _inventory=inventory)
+
+        def session_inventory() -> dict[str, tuple[str, int]]:
+            return inventory_for(session)
+
+        observed = observe_psmux(session, timeout=min(remaining, 5), _inventory=session_inventory)
         if observed.status == "absent" and not _namespace():
-            if any(name == session for name, _clients in inventory().values()):
+            if any(name == session for name, _clients in session_inventory().values()):
                 return Observation("unknown", "other-namespace")
         return observed
 
@@ -254,7 +334,12 @@ def observe_psmux_many(sessions: list[str], *, timeout: float = 1.0) -> dict[str
     if not names:
         return {}
     with ThreadPoolExecutor(max_workers=min(8, len(names))) as pool:
-        return dict(zip(names, pool.map(observe, names)))
+        results = dict(zip(names, pool.map(observe, names)))
+    if snapshot_error:
+        _LAST_INVENTORY_ERROR.set(snapshot_error[0])
+    if failed_sessions:
+        _LAST_INVENTORY_ERRORS.set(dict(failed_sessions))
+    return results
 
 
 def list_psmux(*, timeout: float = 5.0) -> dict[str, Observation] | None:

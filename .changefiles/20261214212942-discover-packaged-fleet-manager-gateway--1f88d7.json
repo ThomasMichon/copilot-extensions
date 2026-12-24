@@ -1,9 +1,0 @@
-{
-  "comment": "Discover packaged fleet-manager:gateway-ssh driver module (with gateway-ssh:topology compatibility alias)",
-  "changes": [
-    {
-      "plugin": "agent-ssh",
-      "type": "minor"
-    }
-  ]
-}

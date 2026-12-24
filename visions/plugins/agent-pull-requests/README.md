@@ -73,9 +73,22 @@ comments, all native forge verdict/vote levels, and thread status updates.
 
 Routine PR reads from the local CLI pass through the local service and, when
 federated, the fleet-level cache so concurrent sessions share observed state and
-respect forge rate limits. If the federated master or local service is
-unreachable, degraded, or does not cover a target, reads degrade seamlessly to
-direct forge requests rather than blocking agent work.
+respect forge rate limits. The service caches learned PR data across every read
+facet (`status`, `checks`, `threads`, `diff`, `file`, and `bundle`):
+
+- **Immutable revision artifacts** (`diff` keyed by `(head_sha, base_sha, paths)`
+  and `file` blobs keyed by exact commit SHA and bounds) are reused directly on
+  repeat reads of the same revision without refetching blobs from the forge.
+- **Mutable PR facets** (`status`, `checks`, `threads`) are cached with observed
+  revision metadata (`head_sha`, `iteration_id`, `updated_at`) and bounded TTLs,
+  invalidated immediately on local writes, and refreshed incrementally with
+  thread-level delta tracking rather than forcing redundant full-PR fetches.
+
+If the federated master or local service is unreachable, degraded, or does not
+cover a target, reads degrade seamlessly to direct forge requests rather than
+blocking agent work. See
+[PR state caching configuration](../../../plugins/agent-pull-requests/docs/configuration.md#pr-state-caching)
+for runtime TTL, persistence, forced-refresh flags, and invalidation semantics.
 
 ### Direct session-scoped writes with cache refresh hints
 
@@ -84,6 +97,29 @@ credentials through the federated read service. The local CLI performs the write
 directly against the forge, verifies expected head/candidate guards where
 requested, and notifies the cache service so cached snapshots and active
 subscriptions refresh promptly.
+
+### Pluggable repository policy rules and extensions
+
+Core forge drivers (`github`, `gitea`, and `azure-devops`) stay generic and
+provider-neutral inside `agent-pull-requests`, while repositories and downstream
+harness plugins supply organization- or repository-specific status-policy
+semantics through a clean policy-extension seam:
+
+- **Declarative `pr.observation.policy_rules`** classify native status and
+  branch-policy contexts as `human`, `composite`, `informational`, `advisory`,
+  or `blocking`, separating human-only completion gates and composite
+  aggregators from code-actionable blockers.
+- **Executable `pr.observation.policy_extensions`** (configured in trusted
+  control-plane, plugin, or machine-local configuration) receive a secret-free
+  normalized JSON snapshot of PR status, checks, requirements, and reviewers on
+  stdin and emit structured `classifications`, `gates`, `barriers`, and
+  `warnings` without embedding proprietary compliance rules in
+  `agent-pull-requests`. Extension failures remain explicit and fail closed.
+
+See the authoritative
+[configuration and policy-extension protocol reference](../../../plugins/agent-pull-requests/docs/configuration.md#pluggable-pr-policy-rules-and-extensions-probservation)
+for field schemas, layer provenance/trust rules, timeout defaults, and JSON
+request/response contracts.
 
 ### Native stale-PR reminders owned by the fleet-level daemon
 

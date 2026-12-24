@@ -159,6 +159,11 @@ def register_core_parsers(
     wait.add_argument("--since", default=None, help="baseline watch cursor (worktree pr-watch mode)")
     wait.add_argument("--interval", type=float, default=15.0, help="poll interval in seconds")
     wait.add_argument("--timeout", type=float, default=600.0, help="give up after this many seconds")
+    wait.add_argument(
+        "--direct",
+        action="store_true",
+        help="poll the forge directly (bypass federated master cache)",
+    )
     wait.add_argument("--claimant-dir", default=None, help="absolute path to tracked claimant worktree")
     wait.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     wait.set_defaults(handler=wait_handler)
@@ -275,6 +280,7 @@ def register_worktree_author_parsers(
         help="maximum file size in bytes (default: 262144, max: 1048576)",
     )
     file_read.add_argument("--claimant-dir", default=None, help="absolute path to tracked claimant worktree")
+    file_read.add_argument("--refresh", action="store_true", help="bypass cached PR state and fetch fresh content from the forge")
     add_binding_arguments(file_read)
     file_read.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     file_read.set_defaults(handler=simple_handler)
@@ -296,6 +302,7 @@ def register_worktree_author_parsers(
     bundle.add_argument("--no-checks", action="store_true", dest="no_checks", help="omit checks/policy fetch")
     bundle.add_argument("--no-threads", action="store_true", dest="no_threads", help="omit discussion threads fetch")
     bundle.add_argument("--no-diff", action="store_true", dest="no_diff", help="omit unified diff fetch")
+    bundle.add_argument("--refresh", action="store_true", help="bypass cached PR state and fetch every requested section live from the forge")
     bundle.add_argument("--claimant-dir", default=None, help="absolute path to tracked claimant worktree")
     add_binding_arguments(bundle)
     bundle.add_argument("--json", action="store_true", help="emit machine-readable JSON")

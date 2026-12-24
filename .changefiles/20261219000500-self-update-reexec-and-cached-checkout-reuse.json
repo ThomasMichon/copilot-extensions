@@ -1,9 +1,0 @@
-{
-  "comment": "Recover from suite preparation failures on an incumbent worktree-manager by self-updating and re-executing the updated Manager slot, and reuse a validated cached runtime-sources checkout during application-footprint Manager self-update",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Bound client drain/close timeouts during shutdown and report unmet ensure-selected readiness reasons",
-  "changes": [
-    {
-      "plugin": "agent-vault",
-      "type": "patch"
-    }
-  ]
-}

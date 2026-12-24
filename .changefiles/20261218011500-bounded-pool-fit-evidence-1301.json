@@ -1,9 +1,0 @@
-{
-  "comment": "Expose bounded read-only compatibility evidence for manual tasks and configured pools",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

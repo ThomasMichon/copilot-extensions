@@ -1,9 +1,0 @@
-{
-  "comment": "Harden FINAL worktree cleanup against stale ignored files, nested .git dirs, Windows sharing violations, and partial git worktree remove",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

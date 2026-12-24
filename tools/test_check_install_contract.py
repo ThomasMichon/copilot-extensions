@@ -59,7 +59,7 @@ def _gate_source(tmp_path: Path) -> Path:
     source = REPO / "plugins" / "agent-worktrees" / "src" / "agent_worktrees"
     for name in (
         "reconcile.py", "update_gate.py", "update_runtime.py", "update_runtime_plan.py",
-        "update_runtime_application.py",
+        "update_runtime_application.py", "excluded_runtime_units.py",
     ):
         shutil.copyfile(source / name, tmp_path / name)
     return tmp_path
@@ -142,8 +142,9 @@ def test_install_guard_runs_monitor_outcome_contract(monkeypatch: pytest.MonkeyP
     ("update_gate.py", "gate_manifest_present(repo_dir)", "gate_manifest_present(Path('other'))"),
     ("update_gate.py", "value=config.configured_machine", "value=None"),
     ("update_runtime.py", "if step.status:", "if False:"),
-    ("update_gate.py", "return machine in allowed", "return True"),
-    ("update_gate.py", "or physical_machine in allowed", "or False"),
+    ("update_gate.py", "return allows_runtime(scope, name, identities, gate, present=gate_present)", "return True"),
+    ("update_gate.py", "identities.append(runtime_policy_physical_machine(machine, repo_dir, config=config))",
+     "identities.append(machine)"),
     ("update_gate.py", "repo_dir=repo_dir", "repo_dir=None"),
     ("update_gate.py", "config=config", "config=None"),
 ])
@@ -158,12 +159,14 @@ def test_machine_gate_contract_rejects_actual_source_regressions(
     assert checker.check_machine_gate(source)
 
 
-@pytest.mark.parametrize("function", ["plan_registered", "plan_module"])
+@pytest.mark.parametrize("function", ["_plan_registered_scoped", "plan_module"])
 @pytest.mark.parametrize("before,after", [
-    ("if not multi_index and runtime._machine_gate_blocks(name, scope, gate_context):", "if False:"),
-    ("if not multi_index and runtime._machine_gate_blocks(name, scope, gate_context):",
-     "if not force and not multi_index and runtime._machine_gate_blocks(name, scope, gate_context):"),
-    ("status=runtime.MACHINE_GATED_SKIP, eligible=False", 'status="SKIPPED (current)"'),
+    ("if not _multi_repository(name, repository_contexts) and _machine_gate_blocks(name, scope, gate_context):",
+     "if False:"),
+    ("if not _multi_repository(name, repository_contexts) and _machine_gate_blocks(name, scope, gate_context):",
+     "if not force and not _multi_repository(name, repository_contexts) and _machine_gate_blocks(name, scope, gate_context):"),
+    ("_plan_machine_excluded_step(step, platform_name, source=source)",
+     'dataclasses.replace(step, status="SKIPPED (current)")'),
 ])
 def test_machine_gate_contract_rejects_each_planner_bypass(
     tmp_path: Path, function: str, before: str, after: str,

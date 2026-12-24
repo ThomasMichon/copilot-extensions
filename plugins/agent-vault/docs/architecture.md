@@ -195,6 +195,9 @@ The daemon supports the actions registered in `VaultService.handle_request`:
 - Protected-cache metadata: `cache-maintenance`, with running support advertised
   by full `ping`; [provider-first contract](cache-maintenance.md).
 - Git HTTPS credential helper: `git-credential`, delegated to local Git Credential Manager for `VAULT_GCM_HOSTS` (default GitHub and Azure DevOps hosts), independent of KeePass unlock state.
+  A noninteractive Windows helper only contacts a running owner and never
+  prompts or starts a service. `CE_UPDATE_AUTH_DIAGNOSTICS=1` opts in to a
+  credential-free failure marker on stderr.
 - Envelope KEK: `seal`, `unseal`, `kek-list`, independent of KeePass unlock state.
 - Extension actions registered with `register_action`.
 

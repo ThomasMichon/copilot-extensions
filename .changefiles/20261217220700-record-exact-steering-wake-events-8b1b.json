@@ -1,9 +1,0 @@
-{
-  "comment": "Retain exact standing wake events from explicitly armed worktree steering cards",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

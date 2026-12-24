@@ -1,9 +1,0 @@
-{
-  "comment": "Trigger bounded refresh-hint cold post-create recovery and preserve fresh single-PR facts across transient inventory blips (#16687)",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

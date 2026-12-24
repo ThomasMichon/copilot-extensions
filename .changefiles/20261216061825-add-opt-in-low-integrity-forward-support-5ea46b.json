@@ -1,9 +1,0 @@
-{
-  "comment": "Add opt-in low_integrity_forward support on NativeReceiver via ssh-manager and agent-procutil (#16571).",
-  "changes": [
-    {
-      "plugin": "agent-ssh",
-      "type": "minor"
-    }
-  ]
-}

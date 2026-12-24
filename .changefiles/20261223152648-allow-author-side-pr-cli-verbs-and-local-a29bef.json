@@ -1,0 +1,9 @@
+{
+  "comment": "Allow author-side PR CLI verbs and local on-demand watch daemon polling to fall back directly to the forge with bounded outage backoff when the federated master is unavailable or returning 503",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}

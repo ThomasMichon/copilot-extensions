@@ -95,7 +95,8 @@ UNLOCK_REQUIRED_ACTIONS = frozenset({
     "move", "mv", "copy", "cp", "identity-key-setup", "ssh-key-prepare", "ssh-key-read",
 })
 _DISPATCH_WITHOUT_CREDENTIAL_LOCK = frozenset({
-    "ping", "stop", "handoff-export", "git-credential", "seal", "unseal", "kek-list",
+    "ping", "stop", "handoff-export", "git-credential", "token-cache",
+    "seal", "unseal", "kek-list",
     "set-password", "identity-key-setup", "ssh-key-prepare", "ssh-key-read",
     "cache-observation", "diagnostics",
 })
@@ -123,6 +124,9 @@ class VaultService:
         self._attachment_import_owner = uuid4().hex
         self._cache_observation_receiver = uuid4().hex
         self._default_kpdb: str | None = None
+        from .token_cache import TokenCacheStore
+
+        self._token_cache = TokenCacheStore()
         self.ttl_override: int | None = None  # 0 = persistent (never expire)
         self.password_ttl = PASSWORD_TTL
         self._unlock_lock = threading.Lock()  # prevents concurrent GUI prompts
@@ -648,10 +652,14 @@ class VaultService:
             )
         if action == "git-credential":
             return git_credential_action({**request, "allow_prompt": bool(request.get("allow_prompt", False))})
+        if action == "token-cache":
+            from .token_cache import handle_service_request
+
+            return handle_service_request(self._token_cache, request, transport=transport)
         client = request.get("_client", "")
         kpdb: Any = request.get("kpdb") or (self._default_kpdb if action == "ping" else resolve_kpdb(required=False))
         kpdb = canonical_kpdb(kpdb) if isinstance(kpdb, str) and kpdb else kpdb
-        group = "" if ("group" in request and request["group"] is None and action not in ("ping", "unlock")) else request.get("group")
+        group = "" if ("group" in request and request["group"] is None and action not in ("ping", "unlock", "cache-maintenance")) else request.get("group")
         vault_name = request.get("vault", "") or ""
 
         reason_parts = [f"action={action}"]

@@ -1,9 +1,0 @@
-{
-  "comment": "Add conflict-safe KeePassXC local backup snapshots and keepassxc-cli merge reconciliation (vault backup, vault merge-conflicts)",
-  "changes": [
-    {
-      "plugin": "agent-vault",
-      "type": "minor"
-    }
-  ]
-}

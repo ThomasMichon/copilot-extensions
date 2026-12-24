@@ -1,0 +1,9 @@
+{
+  "comment": "Isolate Worktrees state root and ambient env vars in standalone PR CLI and GitHub peer test fixtures",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "dev"
+    }
+  ]
+}

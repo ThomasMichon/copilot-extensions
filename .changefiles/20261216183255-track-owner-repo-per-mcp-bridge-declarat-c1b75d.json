@@ -1,9 +1,0 @@
-{
-  "comment": "Track owner_repo per MCP bridge declaration with per-repo adapter duplication, propagate sanitized Copilot launch PATH into bridge and auth commands, and run machine-hoisted bridges repository-independently for default-vault resolution",
-  "changes": [
-    {
-      "plugin": "agent-mcp",
-      "type": "minor"
-    }
-  ]
-}

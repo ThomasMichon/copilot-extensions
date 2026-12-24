@@ -16,6 +16,7 @@ from .self_install import default_root
 SCHEMA = "copilot-extensions.automatic-update-observation"
 WORKER_CAPABILITY = "windows-automatic-worker-receiver-v1"
 ENROLLMENT_CAPABILITY = "windows-automatic-enrollment-receiver-v1"
+EXTERNAL_CAPABILITY = "linux-external-automatic-owner-v1"
 STATUS_CAPABILITY = "windows-automatic-status-receiver-v1"
 
 
@@ -28,6 +29,7 @@ def capabilities() -> dict[str, object]:
             QUEUED_AUTOMATIC_OWNERSHIP_CAPABILITY,
             *([WORKER_CAPABILITY, ENROLLMENT_CAPABILITY, STATUS_CAPABILITY]
               if sys.platform == "win32" else []),
+            *([EXTERNAL_CAPABILITY] if sys.platform == "linux" else []),
         ],
         "automatic_triggers": ["manager", "external", "legacy-agent-machines"],
     }
@@ -46,16 +48,21 @@ def main(argv: list[str]) -> int:
     status = commands.add_parser("status", allow_abbrev=False)
     status.add_argument("--root", type=Path)
     status.add_argument("--json", action="store_true")
-    for action in ("enable", "enroll", "disable"):
+    for action in ("enable", "enroll", "disable", "external"):
         control = commands.add_parser(action, allow_abbrev=False)
         control.add_argument("--root", type=Path)
         control.add_argument("--json", action="store_true")
         control.add_argument("--apply", action="store_true")
-        if action != "disable":
+        if action in ("enable", "enroll"):
             control.add_argument("--project", required=True)
             control.add_argument("--interval-seconds", type=int, default=3600)
         if action == "enroll":
             control.add_argument("--harness", required=True)
+        if action == "external":
+            control.add_argument("--controller", required=True)
+            control.add_argument("--provenance", required=True)
+            control.add_argument("--after-disable", action="store_true",
+                                 help="declare a new owner after explicitly revoking an external owner")
     for action in ("ensure", "run"):
         worker = commands.add_parser(action, allow_abbrev=False)
         worker.add_argument("--root", type=Path)
@@ -63,7 +70,7 @@ def main(argv: list[str]) -> int:
         if action == "run":
             worker.add_argument("--standby", type=_standby, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    if args.action in ("enable", "enroll", "disable"):
+    if args.action in ("enable", "enroll", "disable", "external"):
         from .automatic_updates_enrollment_cli import execute as enroll
 
         return enroll(argv, args)

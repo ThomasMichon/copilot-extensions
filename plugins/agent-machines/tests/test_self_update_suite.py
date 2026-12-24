@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import shutil
@@ -14,13 +15,14 @@ from typing import Any
 import pytest
 from agent_procutil.owned_process import OwnedCleanupError
 
+from agent_machines import __main__ as machines_cli
 from agent_machines import automatic_update_ownership as ownership
 from agent_machines import runtime_repair, self_update, self_update_state, self_update_suite
 from agent_machines import self_update_types
 from agent_machines import reconcile, resources
 from agent_machines.manifest import RequirementPackage
 from agent_machines.discover import USER_SCOPE_NAME, user_package_root
-from agent_machines.self_update_types import CommandResult, StepResult
+from agent_machines.self_update_types import CommandResult, RunResult, StepResult
 from agent_machines.self_update import sweep_repo_paths as real_sweep_repo_paths
 
 
@@ -68,6 +70,68 @@ def test_sweep_keeps_sync_and_restore_independent(
         assert step.status == ("error" if owner == "refused" else "skipped")
     if owner == "refused":
         assert result.success_at is None
+
+
+@pytest.mark.parametrize("case", ["undeclared", "external", "malformed-selector"])
+def test_daily_sweep_cli_preserves_maintenance_with_application_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], case: str,
+) -> None:
+    suite = tmp_path / ".copilot-extensions"
+    root = suite / "apps" / "worktree-manager"
+    root.mkdir(parents=True)
+    selector = suite / "install-footprint"
+    selector.write_text("unknown\n" if case == "malformed-selector" else "new\n", encoding="utf-8")
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    if case != "undeclared":
+        monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(root))
+        _write_policy(tmp_path, "external")
+    monkeypatch.delenv("WORKTREE_MANAGER_ROOT", raising=False)
+    calls: list[list[str]] = []
+
+    def runner(argv: list[str], **kwargs: object) -> CommandResult:
+        calls.append(argv)
+        return CommandResult(argv, 0, "0\t1" if argv[:2] == ["git", "rev-list"] else "")
+
+    original = self_update.run_tier
+
+    def run(
+        tier: str, *, opted_in: bool, machine: str, discovered_repos: list[object],
+    ) -> RunResult:
+        return original(
+            tier, opted_in=opted_in, machine=machine, discovered_repos=discovered_repos,
+            runner=runner, home=tmp_path,
+        )
+
+    identity = SimpleNamespace(accepted=("example-host",))
+    monkeypatch.setattr(
+        machines_cli, "_resolve_self_update_resources", lambda args: (identity, "example-host", {}),
+    )
+    repo = SimpleNamespace(name="example", path=tmp_path / "example")
+    monkeypatch.setattr(machines_cli._discover, "discover", lambda *args, **kwargs: [repo])
+    monkeypatch.setattr(self_update_state, "tier_enabled", lambda resource: True)
+    monkeypatch.setattr(self_update, "sweep_repo_paths", real_sweep_repo_paths)
+    monkeypatch.setattr(self_update, "run_tier", run)
+    code = machines_cli._cmd_self_update_run(argparse.Namespace(tier="sweep", json=True))
+    assert code == (2 if case == "malformed-selector" else 0)
+    result = json.loads(capsys.readouterr().out)
+    assert (result["steps"][0]["name"], result["steps"][0]["status"]) == ("git-pull", "changed")
+    assert calls[5] == ["git", "pull", "--ff-only", "--no-rebase", "--quiet"]
+    calls = calls[6:]
+    if case != "undeclared":
+        step = result["steps"][1]
+        refused = case == "malformed-selector"
+        assert (step["name"], step["status"]) == (
+            "suite-update-ownership", "error" if refused else "skipped",
+        )
+        assert step["path"] == str(selector if refused else root / "automatic-updates.json")
+    else:
+        assert calls.pop(0) == [
+            "agent-worktrees", "-p", "example", "update", "--auto", "--no-manager",
+        ]
+    assert calls == [[
+        "agent-machines", "restore", "--apply", "--all-projects", "--maintenance-safe",
+        "--machine", "example-host",
+    ]]
 
 
 @pytest.mark.parametrize("restore_code", [0, 5, 2])

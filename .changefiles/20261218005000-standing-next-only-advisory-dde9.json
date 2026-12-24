@@ -1,9 +1,0 @@
-{
-  "comment": "Suggest one next finite task only after validating and rereading exact standing evidence",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

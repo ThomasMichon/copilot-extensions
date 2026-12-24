@@ -15,6 +15,15 @@ test("extension fallback port matches the canonical Python client default", () =
   assert.doesNotMatch(source, /9281/);
 });
 
+test("extension REPRESENT_TYPES forwards assistant.turn_start and idle signals", () => {
+  const source = readFileSync(join(here, "../../../libs/copilot-driver-core/src/agent_remote_driver/bridge_extension/extension.mjs"), "utf-8");
+  const match = source.match(/const REPRESENT_TYPES = new Set\(\[([\s\S]*?)\]\);/);
+  assert.ok(match, "REPRESENT_TYPES definition not found");
+  for (const eventType of ["assistant.turn_start", "assistant.turn_end", "assistant.idle", "session.idle"]) {
+    assert.ok(match[1].includes(`"${eventType}"`), `REPRESENT_TYPES must include ${eventType}`);
+  }
+});
+
 test("activateBridgeExtension skips live registration inside Bridge-owned ACP children", async () => {
   const { activateBridgeExtension } = await import(
     "../../../libs/copilot-driver-core/src/agent_remote_driver/bridge_extension/extension.mjs"

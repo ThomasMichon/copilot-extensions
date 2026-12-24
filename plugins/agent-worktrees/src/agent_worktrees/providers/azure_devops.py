@@ -16,7 +16,6 @@ import os
 import shutil
 from typing import TYPE_CHECKING, Any
 
-from .azure_owned_review import ADO_VERDICT_VOTES, enforce_ado_mutation_allowed
 from .base import ProviderError, PRScope, PullResult, run_cli
 from .pr_source import azure_source, pull_payload, source_object, source_text
 
@@ -99,7 +98,6 @@ class AzureDevOpsProvider:
         return project, name
 
     def create_pull(self, scope: PRScope, *, token: str | None = None) -> PullResult:
-        enforce_ado_mutation_allowed("create_pull")
         if not scope.api_base:
             raise ProviderError(
                 "Azure DevOps provider needs 'pr.api_base' (the org URL, "
@@ -157,7 +155,6 @@ class AzureDevOpsProvider:
 
     def update_pull_metadata(self, repo: str, number: int, **kwargs: Any) -> dict[str, Any]:
         """Verify author metadata on an existing PR, preserving partial outcomes."""
-        enforce_ado_mutation_allowed("update_pull_metadata")
         from ..pr_metadata_azure import update
 
         return update(self, repo, number, **kwargs)
@@ -211,7 +208,6 @@ class AzureDevOpsProvider:
         self, repo: str, number: int, labels: tuple[str, ...], *, api_base: str = "",
         token: str | None = None,
     ) -> None:
-        enforce_ado_mutation_allowed("add_publication_labels")
         for label in labels:
             self._publication_labels_request(
                 "POST", repo, number, api_base, token, json.dumps({"name": label}),
@@ -290,7 +286,6 @@ class AzureDevOpsProvider:
         api_base: str = "",
         token: str | None = None,
     ) -> str:
-        enforce_ado_mutation_allowed("publish_source_marker")
         if not api_base:
             return "Azure DevOps provider needs the org URL (api_base)."
         auth_header, auth_error = self._auth_header(token)
@@ -342,20 +337,17 @@ class AzureDevOpsProvider:
 
     def resolve_selected_thread(self, repo: str, number: int, thread: int, **kwargs: Any) -> dict[str, Any]:
         """Close one fingerprint-pinned native thread; never use the bulk resolver."""
-        enforce_ado_mutation_allowed("resolve_selected_thread")
         from .azure_thread_resolution import resolve
         return resolve(self, repo, number, thread, **kwargs)
 
     def reopen_selected_thread(self, repo: str, number: int, thread: int, **kwargs: Any) -> dict[str, Any]:
         """Reopen one fingerprint-pinned native thread through the same status owner."""
-        enforce_ado_mutation_allowed("reopen_selected_thread")
         from .azure_thread_resolution import resolve
         return resolve(self, repo, number, thread, reopening=True, **kwargs)
 
     def ready_pull(self, repo: str, number: int, *, api_base: str = "",
                    token: str | None = None) -> dict[str, Any]:
         """Perform the optional explicit-target draft-only author transition."""
-        enforce_ado_mutation_allowed("ready_pull")
         from .azure_readiness import ready
         return ready(self, repo, number, api_base=api_base, token=token)
 
@@ -524,7 +516,6 @@ class AzureDevOpsProvider:
         Either way applies the squash / delete-source-branch completion options.
         """
         _ = automerge_label  # ADO has no consent label; completion is native
-        enforce_ado_mutation_allowed("request_auto_complete")
         if not api_base:
             return "Azure DevOps provider needs the org URL (api_base)."
         args = [
@@ -763,8 +754,6 @@ class AzureDevOpsProvider:
         self, method: str, url: str, auth_header: str, payload: str | None = None,
         *, content_type: str = "application/json",
     ) -> tuple[int, str]:
-        if method.upper() != "GET":
-            enforce_ado_mutation_allowed(f"rest_{method.lower()}")
         args = [
             "curl", "-sS", "-X", method, url,
             "-w", "\n%{http_code}",
@@ -847,7 +836,6 @@ class AzureDevOpsProvider:
         thread_ids: tuple[int, ...] = (),
     ) -> str:
         """Mark active threads ``closed`` (all active, or the given ``thread_ids``)."""
-        enforce_ado_mutation_allowed("resolve_threads")
         if not api_base:
             return "Azure DevOps provider needs the org URL (api_base)."
         auth_header, auth_err = self._auth_header(token)
@@ -898,7 +886,6 @@ class AzureDevOpsProvider:
         token: str | None = None,
     ) -> str:
         """Post a general PR comment as a new (status-1 "active") thread."""
-        enforce_ado_mutation_allowed("post_comment")
         if not api_base:
             return "Azure DevOps provider needs the org URL (api_base)."
         auth_header, auth_error = self._auth_header(token)
@@ -935,7 +922,7 @@ class AzureDevOpsProvider:
 
     def submit_review(
         self, repo: str, number: int, *, event: str, body: str = "",
-        api_base: str = "", token: str | None = None,
+        api_base: str = "", token: str | None = None, expected_head: str = "",
     ) -> str:
         """Publish a review verdict: ``az repos pr set-vote`` for the vote
         (``APPROVED``/``CHANGES_REQUESTED``), plus ``body`` as a comment
@@ -943,15 +930,23 @@ class AzureDevOpsProvider:
         ``COMMENTED`` casts no vote -- it only posts ``body``.
         """
         canonical = event.upper()
-        enforce_ado_mutation_allowed(
-            "submit_review",
-            vote=0 if canonical == "COMMENTED" else ADO_VERDICT_VOTES.get(canonical),
-        )
         if canonical not in ("APPROVED", "CHANGES_REQUESTED", "COMMENTED"):
             return (
                 f"azure-devops: unknown review event {event!r} (expected one "
                 "of 'APPROVED', 'CHANGES_REQUESTED', 'COMMENTED')."
             )
+        if expected_head.strip():
+            if not api_base:
+                return "Azure DevOps provider needs the org URL (api_base)."
+            snap = self.get_snapshot(
+                repo, number, api_base=api_base, token=token, verify_target=True,
+            )
+            live_head = (snap.head_sha or "").strip() if snap is not None else ""
+            if not live_head or live_head.casefold() != expected_head.strip().casefold():
+                return (
+                    f"azure-devops: PR {repo}#{number} head moved: expected "
+                    f"{expected_head.strip()!r}, observed {live_head!r}; refusing review submission."
+                )
         if body:
             comment_err = self.post_comment(
                 repo, number, body, api_base=api_base, token=token

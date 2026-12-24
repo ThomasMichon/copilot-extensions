@@ -1,9 +1,0 @@
-{
-  "comment": "Support azure-devops provider, spaced Project/repo slugs, and explicit ADO scope pinning in pr_service_reviewer",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

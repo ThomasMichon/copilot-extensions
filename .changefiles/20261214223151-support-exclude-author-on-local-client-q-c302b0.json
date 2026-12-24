@@ -1,9 +1,0 @@
-{
-  "comment": "Support --exclude-author on local client queries, worklists, next-actions, and subscriptions",
-  "changes": [
-    {
-      "plugin": "services/pr",
-      "type": "patch"
-    }
-  ]
-}

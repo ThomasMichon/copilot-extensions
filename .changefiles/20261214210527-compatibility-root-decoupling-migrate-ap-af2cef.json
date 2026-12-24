@@ -1,9 +1,0 @@
-{
-  "comment": "compatibility-root-decoupling: migrate _apply_tracking_override's remaining callers off the __main__ compat root onto the already-canonical worktree_git_facts.apply_tracking_override",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "dev"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Keep existing plaintext source comments on verified private Gitea metadata edits under raw policy.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

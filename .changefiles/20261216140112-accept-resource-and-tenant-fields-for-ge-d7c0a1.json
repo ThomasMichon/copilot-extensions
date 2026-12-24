@@ -1,9 +1,0 @@
-{
-  "comment": "Accept resource and tenant fields for get-azure-token grants in federated-relay config (#16601)",
-  "changes": [
-    {
-      "plugin": "agent-vault",
-      "type": "patch"
-    }
-  ]
-}

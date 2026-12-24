@@ -1,9 +1,0 @@
-{
-  "comment": "Advertise capabilities.driver_exec_subdir and support validated AGENT_CONTAINERS_EXEC_SUBDIR targeting in exec",
-  "changes": [
-    {
-      "plugin": "agent-containers",
-      "type": "patch"
-    }
-  ]
-}

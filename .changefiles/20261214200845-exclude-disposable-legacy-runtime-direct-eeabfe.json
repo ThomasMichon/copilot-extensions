@@ -1,9 +1,0 @@
-{
-  "comment": "Exclude disposable legacy runtime directories from footprint migration and surface preparer stderr on stage failure",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

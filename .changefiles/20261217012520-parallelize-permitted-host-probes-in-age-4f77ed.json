@@ -1,9 +1,0 @@
-{
-  "comment": "Parallelize permitted host probes in agent-ssh verify with bounded ThreadPoolExecutor while preserving deterministic output order",
-  "changes": [
-    {
-      "plugin": "agent-ssh",
-      "type": "patch"
-    }
-  ]
-}

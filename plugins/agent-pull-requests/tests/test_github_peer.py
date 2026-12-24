@@ -402,6 +402,9 @@ def test_create_with_claimant_dir_operates_from_arbitrary_cwd_and_journals_claim
         encoding="utf-8",
     )
     monkeypatch.setenv("AGENT_HOME", str(home))
+    monkeypatch.setenv("AGENT_WORKTREES_HOME", str(home / ".agent-worktrees"))
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_DURABLE_HOME", raising=False)
     monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(state_root))
     monkeypatch.chdir(outside)
     monkeypatch.setattr(cli, "_WATCH_INVOCATION", None)

@@ -1,9 +1,0 @@
-{
-  "comment": "Add Gitea PR merge resolution to claims sweep and repository PR inventory support to GiteaProvider",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

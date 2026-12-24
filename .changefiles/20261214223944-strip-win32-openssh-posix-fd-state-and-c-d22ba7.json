@@ -1,9 +1,0 @@
-{
-  "comment": "Strip Win32-OpenSSH POSIX_FD_STATE and close stdin in openssh_syntax_error (ssh -G) so doctor and emit-profile do not hang inside remote SSH sessions.",
-  "changes": [
-    {
-      "plugin": "agent-ssh",
-      "type": "patch"
-    }
-  ]
-}

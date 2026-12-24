@@ -1,9 +1,0 @@
-{
-  "comment": "Add worktree-level slow-chat steering cards (at-most-one active card per worktree, suspended_idle/background_working posture, CAS-fenced drafts/submit, HTTP API, client, and CLI)",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "minor"
-    }
-  ]
-}

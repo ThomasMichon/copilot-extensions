@@ -1,9 +1,0 @@
-{
-  "comment": "Handle POSIX heredocs and PowerShell here-strings in pr_supersede_guard and anchor_shell_parser (#16689)",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,0 +1,9 @@
+{
+  "comment": "Allow Windows source updates more time to verify a cold Connection Owner without changing on-demand startup.",
+  "changes": [
+    {
+      "plugin": "agent-codespaces",
+      "type": "patch"
+    }
+  ]
+}

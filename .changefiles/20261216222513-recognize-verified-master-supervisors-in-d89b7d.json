@@ -1,9 +1,0 @@
-{
-  "comment": "Recognize verified master supervisors in incumbent checks and wait through master self-update handoff",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

@@ -228,7 +228,7 @@ def _check_receipt_judgment(source: Path) -> None:
         })
         execute = _function(source / "update_runtime.py", "_execute_runtime_step", execute.__globals__)
         step = SimpleNamespace(
-            status="", name="agent-example", source=None, runtime_root=root, project_root=None,
+            status="", phase="runtime_reconcile", name="agent-example", source=None, runtime_root=root, project_root=None,
             payload=Path("receipt-contract-payload"), source_target=None, artifact=Path("receipt-contract-payload"),
             environment={}, deadline_s=60, target_version="2", argv=("installer",), fallback_argv=(),
         )
@@ -305,6 +305,7 @@ def _check_machine_gate(source: Path) -> None:
             "__name__": application.__name__, "__package__": package_name,
             "dataclasses": dataclasses,
         })
+        _module(source / "excluded_runtime_units.py", f"{package_name}.excluded_runtime_units")
         planner = _module(source / "update_runtime_plan.py", f"{package_name}.update_runtime_plan")
         planner.__dict__["shutil"] = SimpleNamespace(which=lambda name: name)
         namespace = {
@@ -314,8 +315,9 @@ def _check_machine_gate(source: Path) -> None:
         }
         _function(source / "update_runtime.py", "_execute_runtime_installer_step", namespace)
         execute = _function(source / "update_runtime.py", "_execute_runtime_step", namespace)
-        name = "agent-example"
+        name = "agent-codespaces"
         reconcile.__dict__.update(
+            _home=lambda: root,
             core_installed_payload_dir=lambda name: payload, payload_version=lambda path: "2",
             runtime_deployed_version=lambda *args, **kwargs: "1",
             _versions_equal=lambda first, second: first == second, _zero_downtime_update=lambda path: False,

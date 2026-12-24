@@ -1,9 +1,0 @@
-{
-  "comment": "Support directional (outbound-only/client-only with reverse_port=None and inbound-only) bindings in NativeRelay without widening forwarding (#16555).",
-  "changes": [
-    {
-      "plugin": "services/ssh",
-      "type": "minor"
-    }
-  ]
-}

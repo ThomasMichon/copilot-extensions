@@ -1,9 +1,0 @@
-{
-  "comment": "Add central fleet-cache sync, dependency-graph solver, non-FINAL cycle-out, and 4h guidance freshness enforcement to fleet steward ledger and roles",
-  "changes": [
-    {
-      "plugin": "agent-roles",
-      "type": "minor"
-    }
-  ]
-}

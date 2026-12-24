@@ -219,11 +219,21 @@ def _is_worktree_native_fallback(args: argparse.Namespace) -> bool:
         )
     if cmd in ("ready", "nudge"):
         return args.repo is None or args.number is None
-    if cmd in ("comment", "review"):
+    if cmd == "comment":
         return (
             getattr(args, "expected_head", None) is None
             and getattr(args, "operation_id", None) is None
         )
+    if cmd == "review":
+        if getattr(args, "operation_id", None) is not None:
+            return False
+        has_target = (
+            getattr(args, "repo", None) is not None
+            or getattr(args, "number", None) is not None
+        )
+        if has_target and getattr(args, "expected_head", None) is not None:
+            return False
+        return True
     return False
 
 

@@ -1,0 +1,9 @@
+{
+  "comment": "Refresh exact-session guidance after knowledge repair-pair and direct session registration on resume",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

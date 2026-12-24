@@ -227,6 +227,53 @@ def test_population_reports_writer_stage_and_retains_the_primary(
 
 
 @pytest.mark.parametrize(
+    ("failure_kind", "expected_reason"),
+    [
+        ("acl-mismatch", "replica-acl-mismatch"),
+        ("sddl-unavailable", "replica-unreadable"),
+        ("path-unreadable", "replica-unreadable"),
+    ],
+)
+def test_population_reports_replica_failure_reason_without_leaking_details(
+    cached_service: ServiceFixture, monkeypatch: pytest.MonkeyPatch,
+    failure_kind: str, expected_reason: str,
+) -> None:
+    from agent_vault.ssh_key_files import (
+        SecurityDescriptorError,
+        SecurityDescriptorUnavailableError,
+    )
+
+    vault, persistent, _kpdb, _clock = cached_service
+    assert maintain(vault, operation="populate")["present"]
+    before = persistent._cache_file.read_bytes()
+    replica_dir = persistent._base_dir / cache_machine.DIRECTORY
+    replica_dir.mkdir(exist_ok=True)
+
+    class FailingSecurity:
+        def require(self, _path: Path, *, directory: bool) -> None:
+            if failure_kind == "acl-mismatch":
+                raise SecurityDescriptorError("fixture-private-sddl-mismatch")
+            if failure_kind == "sddl-unavailable":
+                raise SecurityDescriptorUnavailableError("fixture-private-get-security")
+            raise PermissionError("fixture-private-unreadable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cache_machine, "enabled", lambda _cache: True)
+        patch.setattr(cache_machine, "_security", lambda: FailingSecurity())
+        result = maintain(vault, operation="populate", entry="new-entry")
+        assert result == {
+            "ok": False, "code": "cache_write_failed",
+            "error": "selected service could not verify its protected cache write",
+            "write_stage": "replica",
+            "write_reason": expected_reason,
+        }
+        assert "fixture-private-" not in json.dumps(result)
+        assert persistent._cache_file.read_bytes() == before
+    replica_dir.rmdir()
+    assert maintain(vault, operation="populate", entry="new-entry")["present"]
+
+
+@pytest.mark.parametrize(
     ("unreadable", "replica", "code"),
     [
         (False, None, "cache_write_failed"),

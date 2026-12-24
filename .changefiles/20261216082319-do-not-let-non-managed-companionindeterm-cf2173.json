@@ -1,9 +1,0 @@
-{
-  "comment": "Do not let non-managed CompanionIndeterminate or stale _managed_uncertain across coordinator 503 demotion stall supervisor cutover handoff",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

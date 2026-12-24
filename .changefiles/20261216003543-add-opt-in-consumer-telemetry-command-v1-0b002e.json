@@ -1,9 +1,0 @@
-{
-  "comment": "Add opt-in consumer-telemetry-command v1 (pull_requests.lifecycle.v1) instrumentation and contract metadata for finite agent-pull-requests CLI invocations",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "minor"
-    }
-  ]
-}

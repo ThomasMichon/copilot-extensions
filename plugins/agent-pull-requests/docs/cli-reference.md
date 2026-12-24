@@ -46,10 +46,10 @@ configuration option.
 agent-pull-requests [-p <project>] create   [--title <t>] [--body <b> | --body-file <f>] [--draft] [--new] [--no-open] [--repo <owner/repo> --head <branch>] [--dry-run] [--key <k>] [--json]
 agent-pull-requests [-p <project>] push     [--title <t>] [--dry-run] [--json]
 agent-pull-requests [-p <project>] update   [--title <t>] [--body <b> | --body-file <f>] [--push] [--json]
-agent-pull-requests [-p <project>] status   [--repo <owner/repo> --number <n>] [--all] [--no-live] [--threads] [--resolve-threads] [--format table|json|jsonl] [--json]
+agent-pull-requests [-p <project>] status   [--repo <owner/repo> --number <n>] [--all] [--no-live] [--direct] [--threads] [--resolve-threads] [--format table|json|jsonl] [--json]
 agent-pull-requests [-p <project>] checks   [--repo <owner/repo> --number <n>] [--format table|json|jsonl] [--json]
 agent-pull-requests [-p <project>] list     --repo <owner/repo> [--state open|closed|merged|all] [--limit <1..100>] [--format table|json|jsonl] [--json]
-agent-pull-requests [-p <project>] wait     [--repo <owner/repo> --number <n>] [--until <list>] [--since <cursor>] [--interval <s>] [--timeout <s>] [--json]
+agent-pull-requests [-p <project>] wait     [--repo <owner/repo> --number <n>] [--until <list>] [--since <cursor>] [--interval <s>] [--timeout <s>] [--direct] [--json]
 agent-pull-requests [-p <project>] cursor   [--repo <owner/repo> --number <n>]
 agent-pull-requests [-p <project>] merge    [--repo <owner/repo> --number <n>] [--now] [--squash|--merge|--rebase] [--auto] [--delete-branch] [--key <k>] [--json]
 agent-pull-requests [-p <project>] ready    [--repo <owner/repo> --number <n>] [--json]
@@ -298,13 +298,23 @@ is passed.
 ## `wait`
 
 ```text
-agent-pull-requests wait --repo <owner/repo> --number <n> [--interval <s>] [--timeout <s>] [--json]
+agent-pull-requests wait --repo <owner/repo> --number <n> [--interval <s>] [--timeout <s>] [--direct] [--json]
 ```
 
 Polls `status` (default 15s interval, 600s timeout) until the pull request
 reaches a terminal state (`MERGED` or `CLOSED`). Exit codes: `0` merged,
 `1` closed without merging (or a status error), `3` timed out while still
-open.
+open. Pass `--direct` to bypass the federated master cache and poll the forge
+directly.
+
+When a federated master (`master.json`) is unreachable, times out, or returns
+`503` / availability errors, concretely bound author-side CLI verbs (`create`,
+`status`, `wait`, `update`, `ready`, `nudge`, `comment`, `threads`,
+`resolve-thread`, `merge`, `abandon`) and local on-demand single-PR `WatchDaemon`
+polling reuse a single master client with bounded outage backoff and fall back
+directly to the forge. Security and integrity errors (such as identity mismatch
+or invalid responses) and unbound targets without local or explicit provider
+configuration continue to fail closed.
 
 ## `watch subscribe`, `watch health`, `watch status`, `watch unsubscribe`
 

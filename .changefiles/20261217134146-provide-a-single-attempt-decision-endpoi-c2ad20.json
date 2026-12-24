@@ -1,9 +1,0 @@
-{
-  "comment": "Provide a single-attempt decision endpoint for bounded advisory consumers",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

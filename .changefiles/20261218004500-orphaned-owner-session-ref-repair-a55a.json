@@ -1,9 +1,0 @@
-{
-  "comment": "Allow doctor --repair-orphaned-owner to repair finalized and active children with session-qualified owner_ref when the parent record is gone and the owner session is proven dead",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

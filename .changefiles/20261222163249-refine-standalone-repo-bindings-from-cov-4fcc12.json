@@ -1,9 +1,0 @@
-{
-  "comment": "Refine standalone repo bindings from covering federated master (including spaced ADO Project/repo slugs), add ADO sign-in page guard, and fall back to direct forge reads on master availability errors",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}
