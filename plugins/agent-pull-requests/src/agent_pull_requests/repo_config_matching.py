@@ -157,7 +157,14 @@ def merge_pr_section(
         merged.pop("token_env", None)
     for key, value in overlay.items():
         if value is not None:
-            merged[key] = value
+            if (
+                key == "observation"
+                and isinstance(merged.get("observation"), dict)
+                and isinstance(value, dict)
+            ):
+                merged[key] = _deep_merge_plain(merged["observation"], value)
+            else:
+                merged[key] = value
     return merged
 
 
@@ -278,6 +285,18 @@ def _layer_endpoint(
     return proto, api
 
 
+def _layer_sets_policy_extensions(layer_obj: object) -> bool:
+    """Return True when ``layer_obj`` defines or replaces ``observation.policy_extensions``."""
+    if not isinstance(layer_obj, dict) or "observation" not in layer_obj:
+        return False
+    obs = layer_obj["observation"]
+    if obs is None:
+        return False
+    if not isinstance(obs, dict):
+        return True
+    return "policy_extensions" in obs and obs["policy_extensions"] is not None
+
+
 def layer_pr_sections(
     *,
     global_cfg: dict[str, Any],
@@ -290,17 +309,20 @@ def layer_pr_sections(
     inferred_api: str,
     gitea_hosts: frozenset[str],
     inrepo_remote: str = "",
-) -> tuple[dict[str, Any], str]:
+) -> tuple[dict[str, Any], str, str]:
     """Layer PR config sections in canonical precedence while isolating credentials per binding."""
     from . import repo_config as rc
 
     merged_pr: dict[str, Any] = {}
     source = "inferred"
+    policy_extensions_source = ""
     cred_bindings: dict[str, tuple[str | None, str]] = {}
 
     if isinstance(global_cfg.get("pr"), dict):
         merged_pr = rc._merge_pr_section(merged_pr, global_cfg["pr"])
         source = "global"
+        if _layer_sets_policy_extensions(global_cfg["pr"]):
+            policy_extensions_source = "global"
         g_proto = rc.normalize_protocol(merged_pr.get("provider")) or "github"
         g_api_raw = str(merged_pr.get("api_base") or "").strip()
         g_api = _effective_endpoint(g_proto, g_api_raw, rc._validate_api_base)
@@ -358,7 +380,7 @@ def layer_pr_sections(
         layer_r_proto: str | None,
         layer_r_api: str,
     ) -> None:
-        nonlocal merged_pr, source, repo_explicit_proto, repo_explicit_api
+        nonlocal merged_pr, source, policy_extensions_source, repo_explicit_proto, repo_explicit_api
         if not isinstance(layer_obj, dict):
             return
         active_binding = cred_bindings.get("token_command") or cred_bindings.get("token_env")
@@ -377,6 +399,8 @@ def layer_pr_sections(
             overlay_default_api=layer_r_api,
         )
         source = next_source
+        if _layer_sets_policy_extensions(layer_obj):
+            policy_extensions_source = next_source
         if "provider" in layer_obj and layer_obj["provider"] is not None:
             repo_explicit_proto = rc.normalize_protocol(layer_obj["provider"])
         if "api_base" in layer_obj and layer_obj["api_base"] is not None:
@@ -449,7 +473,7 @@ def layer_pr_sections(
 
     if source == "inferred" and matched.project and (inferred_proto is not None or bool(inferred_api)):
         source = "registry"
-    return merged_pr, source
+    return merged_pr, source, policy_extensions_source
 
 
 @dataclass(frozen=True)
