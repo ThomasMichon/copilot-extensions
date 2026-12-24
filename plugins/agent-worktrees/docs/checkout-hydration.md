@@ -1,13 +1,15 @@
 # Reversible checkout dehydration
 
-> **Status.** Manual commands, hydrate-before-entry and opt-in automatic
-> post-exit dehydration are implemented. Automatic dehydration is **off** unless
-> the machine-local project config enables it (see
-> [Automatic dehydration and entry hydration](#automatic-dehydration-and-entry-hydration)).
-> Manager UI, `(D)` suffixes and a Manager auto/manual control (Phase 5) are
-> not implemented yet. `agent-worktrees dehydrate --capabilities` reports
-> `"trigger": ["manual", "automatic-post-exit"]`, `"automatic": true`,
-> `"automatic_policy"` (key and default) and `"entry_hydration": true`.
+> **Status.** Manual commands, hydrate-before-entry, opt-in automatic
+> post-exit dehydration, per-worktree holds, machine-local mode control and
+> read-only `list --json` hydration projection are implemented. Automatic
+> dehydration is **off** unless the machine-local project config enables it
+> (see [Automatic dehydration and entry hydration](#automatic-dehydration-and-entry-hydration)).
+> Manager UI rendering (`(D)` suffixes, actions and configuration controls) is
+> the remaining Phase 5 consumer slice. `agent-worktrees dehydrate --capabilities`
+> reports `"trigger": ["manual", "automatic-post-exit"]`, `"automatic": true`,
+> `"automatic_policy"` (key and default), `"entry_hydration": true`,
+> `"holds": true`, `"policy_control": true` and `"list_projection": true`.
 
 Dehydration removes the files of a **clean** managed linked checkout to save
 disk, and keeps everything else: the worktree ID, the local branch and its
@@ -26,6 +28,10 @@ never deletes the branch, unpairs, releases claims or changes lifecycle status.
 | `hydration --recover [--apply] [--json]` | Report (and with `--apply`, rebuild) tracking from catalog entries. |
 | `hydration --release-recovery-hold <id> [--json]` | Clear a recovery hold after relationships are reconciled. |
 | `hydration --run-pending [--json]` | Run one bounded automatic pass (reconcile, then queued candidates). The resident status monitor runs this. |
+| `hydration --hold <id> --reason <text> [--json]` | Persist a per-worktree dehydration hold; blocks manual and automatic dehydration. |
+| `hydration --clear-hold <id> [--json]` | Remove a per-worktree dehydration hold. |
+| `hydration --policy [--json]` | Report the machine-local `checkout_dehydration.mode` setting. |
+| `hydration --set-mode manual\|automatic [--json]` | Update machine-local `checkout_dehydration.mode` in the project `config.yaml`. |
 | `dehydrate --capabilities` | The `agent-worktrees.checkout-hydration.v1` contract. |
 
 Exit codes: `0` success, `2` a hold that needs inspection, `1` a structured

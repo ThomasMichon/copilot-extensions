@@ -1574,6 +1574,12 @@ def _worktree_to_dict(
     # when true, to keep the dict lean.
     if bridge_live_wts and rec.worktree_id in bridge_live_wts:
         d["session_bridge_live"] = True
+    from . import checkout_hydration_controls
+    hydration_info = checkout_hydration_controls.project_hydration(
+        rec, turn_count=int(d.get("turn_count", 0)),
+    )
+    if hydration_info is not None:
+        d["hydration"] = hydration_info
     return d
 
 
