@@ -26,8 +26,95 @@ from .watch_storage import StateCommitUncertain
 
 AAD_CACHE_DISABLE_ENV = "AGENT_PULL_REQUESTS_DISABLE_AAD_CACHE"
 AAD_CACHE_DIR_ENV = "AGENT_PULL_REQUESTS_AAD_CACHE_DIR"
+AAD_VAULT_CACHE_DISABLE_ENV = "AGENT_PULL_REQUESTS_DISABLE_VAULT_TOKEN_CACHE"
 DEFAULT_AAD_CACHE_MAX_TTL_S = 900.0  # 15 minutes hard ceiling
 DEFAULT_AAD_EXPIRY_MARGIN_S = 300.0  # refresh 5 minutes before token expiry
+
+
+def is_vault_token_cache_disabled() -> bool:
+    raw = os.environ.get(AAD_VAULT_CACHE_DISABLE_ENV, "").strip().lower()
+    return raw not in {"", "0", "false", "no", "off"}
+
+
+def _try_vault_acquire_ado_token(
+    resource: str, *, force_refresh: bool = False,
+) -> tuple[str | None, float]:
+    """Acquire an Azure CLI AAD token through ``agent-vault``'s cross-process token cache."""
+    if is_aad_cache_disabled() or is_vault_token_cache_disabled():
+        return None, 0.0
+    vault_bin = shutil.which("agent-vault")
+    if not vault_bin:
+        return None, 0.0
+    argv = [
+        vault_bin,
+        "token-cache",
+        "get",
+        "--provider",
+        "az",
+        "--resource",
+        resource,
+        "--json",
+    ]
+    if force_refresh:
+        argv.append("--refresh")
+    try:
+        proc = subprocess.run(  # noqa: S603 - fixed agent-vault token-cache invocation
+            argv,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=35.0,
+            **no_window_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None, 0.0
+    if proc.returncode != 0:
+        return None, 0.0
+    try:
+        parsed: Any = json.loads(proc.stdout)
+    except ValueError:
+        return None, 0.0
+    if not isinstance(parsed, dict) or parsed.get("ok") is not True:
+        return None, 0.0
+    token = str(parsed.get("access_token") or "").strip()
+    raw_valid = parsed.get("valid_until")
+    valid_until = float(raw_valid) if isinstance(raw_valid, (int, float)) else 0.0
+    if not token or valid_until <= time.time():
+        return None, 0.0
+    return token, valid_until
+
+
+def _try_vault_invalidate_ado_token(resource: str) -> None:
+    if is_vault_token_cache_disabled():
+        return
+    vault_bin = shutil.which("agent-vault")
+    if not vault_bin:
+        return
+    argv = [
+        vault_bin,
+        "token-cache",
+        "invalidate",
+        "--provider",
+        "az",
+        "--resource",
+        resource,
+        "--json",
+    ]
+    try:
+        subprocess.run(  # noqa: S603 - fixed agent-vault token-cache invalidation
+            argv,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=5.0,
+            **no_window_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return
 
 
 def is_aad_cache_disabled() -> bool:
@@ -198,14 +285,15 @@ def write_cached_ado_aad_token(
 def invalidate_cached_ado_aad_token(
     resource: str, *, cache_dir: Path | None = None,
 ) -> None:
-    """Delete the cached AAD token for ``resource`` (e.g., after HTTP 401/203)."""
+    """Delete the cached AAD token for ``resource`` (local cache and ``agent-vault``)."""
     path = _cache_file_path(resource, cache_dir=cache_dir)
-    if _is_unsafe_path(path):
-        return
-    try:
-        path.unlink(missing_ok=True)
-    except OSError:
-        pass
+    if not _is_unsafe_path(path):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    if cache_dir is None:
+        _try_vault_invalidate_ado_token(resource)
 
 
 def invalidate_ado_aad_on_auth_rejection(
@@ -229,13 +317,23 @@ def get_or_mint_ado_aad_token(
     cache_dir: Path | None = None,
     force_refresh: bool = False,
 ) -> str | None:
-    """Return a cached Azure CLI AAD access token or mint a fresh one via ``az``."""
+    """Return a cached Azure CLI AAD access token or mint a fresh one via ``agent-vault`` / ``az``."""
     az_dir = _azure_config_dir()
     fp_before = _azure_profile_fingerprint(az_dir)
     if not force_refresh:
         cached = read_cached_ado_aad_token(resource, cache_dir=cache_dir)
         if cached:
             return cached
+    if cache_dir is None:
+        vault_tok, vault_valid = _try_vault_acquire_ado_token(
+            resource, force_refresh=force_refresh,
+        )
+        if vault_tok:
+            if _azure_profile_fingerprint(az_dir) == fp_before:
+                write_cached_ado_aad_token(
+                    resource, vault_tok, vault_valid, cache_dir=cache_dir, profile_fp=fp_before,
+                )
+            return vault_tok
     az_bin = shutil.which("az")
     if not az_bin:
         return None

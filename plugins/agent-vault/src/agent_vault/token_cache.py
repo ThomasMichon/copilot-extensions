@@ -1,0 +1,552 @@
+"""Cross-process short-lived provider token cache for ``agent-vault``.
+
+Provides bounded, encrypted/owner-private caching of short-lived minted tokens
+(such as Azure CLI AAD access tokens from ``az account get-access-token``)
+without requiring a KeePassXC database or unlock ceremony.
+
+Security properties:
+- Refuses symlinked directories and cache files.
+- On Windows, protects serialized cache payloads with user-scoped DPAPI
+  (``DpapiCacheCipher``); on POSIX, enforces ``0o700`` dir and ``0o600``
+  same-UID file permissions before trusting cached contents.
+- Keys entries by ``(provider, resource, profile_fingerprint)`` so switching
+  accounts/subscriptions (e.g. ``az login`` / ``az account set``) invalidates
+  prior entries automatically.
+- Caps lifetime at ``min(token_exp - margin, now + max_ttl)`` and never logs
+  raw token values.
+- Coordinates concurrent callers in-process with per-key single-flight locks so
+  parallel processes talking to the resident service share one mint operation.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from agent_procutil import no_window_kwargs
+
+from . import config
+
+TOKEN_CACHE_DIR_ENV = "AGENT_VAULT_TOKEN_CACHE_DIR"
+TOKEN_CACHE_DISABLE_ENV = "AGENT_VAULT_DISABLE_TOKEN_CACHE"
+DEFAULT_MAX_TTL_S = 900.0
+DEFAULT_EXPIRY_MARGIN_S = 300.0
+SUPPORTED_MINT_PROVIDERS: frozenset[str] = frozenset({"az"})
+
+_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+def is_token_cache_disabled() -> bool:
+    """Return True when short-lived token caching is explicitly disabled."""
+    raw = os.environ.get(TOKEN_CACHE_DISABLE_ENV, "").strip().lower()
+    return raw in _TRUTHY
+
+
+def resolve_token_cache_dir(explicit: Path | None = None) -> Path:
+    """Resolve the footprint-aware directory for short-lived token cache files."""
+    if explicit is not None:
+        return explicit
+    override = os.environ.get(TOKEN_CACHE_DIR_ENV, "").strip()
+    if override:
+        return Path(override)
+    return config.home_dir() / "token-cache"
+
+
+def azure_config_dir(explicit: Path | None = None) -> Path:
+    if explicit is not None:
+        return explicit
+    raw = os.environ.get("AZURE_CONFIG_DIR", "").strip()
+    return Path(raw) if raw else Path.home() / ".azure"
+
+
+def azure_profile_fingerprint(az_dir: Path | None = None) -> str:
+    """Return a cheap mtime/size fingerprint of Azure CLI profile & MSAL cache files."""
+    target = azure_config_dir(az_dir)
+    parts: list[str] = [str(target)]
+    for name in ("azureProfile.json", "msal_token_cache.json", "msal_token_cache.bin"):
+        candidate = target / name
+        try:
+            st = candidate.stat()
+            parts.append(f"{name}:{st.st_mtime_ns}:{st.st_size}")
+        except OSError:
+            parts.append(f"{name}:absent")
+    return "|".join(parts)
+
+
+def _normalize_identifier(value: object, *, label: str, max_len: int = 512) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a non-empty string")
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > max_len or any(ord(ch) < 32 for ch in cleaned):
+        raise ValueError(f"invalid {label}")
+    return cleaned
+
+
+def _default_profile_fingerprint(provider: str, *, az_dir: Path | None = None) -> str:
+    if provider == "az":
+        return azure_profile_fingerprint(az_dir)
+    return ""
+
+
+def _cache_key(provider: str, resource: str, profile_fp: str) -> str:
+    raw = f"{provider}|{resource}|{profile_fp}".encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:32]
+
+
+def _is_unsafe_path(path: Path) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        if path.parent.is_symlink():
+            return True
+    except OSError:
+        return True
+    return False
+
+
+def _jwt_expiry_epoch(token: str) -> float | None:
+    parts = token.split(".")
+    if len(parts) < 2:
+        return None
+    payload_b64 = parts[1]
+    pad = "=" * (-len(payload_b64) % 4)
+    try:
+        raw = base64.urlsafe_b64decode((payload_b64 + pad).encode("ascii"))
+        obj = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    exp = obj.get("exp") if isinstance(obj, dict) else None
+    if isinstance(exp, (int, float)) and exp > 0:
+        return float(exp)
+    return None
+
+
+def parse_az_token_json(
+    stdout: str,
+    *,
+    now: float,
+    max_ttl_s: float = DEFAULT_MAX_TTL_S,
+    expiry_margin_s: float = DEFAULT_EXPIRY_MARGIN_S,
+) -> tuple[str | None, float]:
+    """Parse ``az account get-access-token --output json`` -> ``(token, valid_until)``."""
+    try:
+        data: Any = json.loads(stdout)
+    except ValueError:
+        return None, 0.0
+    if not isinstance(data, dict):
+        return None, 0.0
+    token = str(data.get("accessToken") or "").strip()
+    if not token:
+        return None, 0.0
+    raw_exp = data.get("expires_on")
+    exp_epoch: float | None = None
+    if isinstance(raw_exp, (int, float)) and raw_exp > 0:
+        exp_epoch = float(raw_exp)
+    elif isinstance(raw_exp, str) and raw_exp.strip().isdigit():
+        exp_epoch = float(int(raw_exp.strip()))
+    if exp_epoch is None:
+        exp_epoch = _jwt_expiry_epoch(token)
+    if exp_epoch is None:
+        exp_epoch = now + max_ttl_s
+    valid_until = min(exp_epoch - expiry_margin_s, now + max_ttl_s)
+    return token, valid_until
+
+
+def _encode_payload(payload: dict[str, Any]) -> bytes:
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    if config.IS_WINDOWS:
+        from .cache_dpapi import DpapiCacheCipher
+
+        return DpapiCacheCipher().encrypt(raw)
+    return raw
+
+
+def _decode_payload(blob: bytes) -> dict[str, Any] | None:
+    try:
+        if config.IS_WINDOWS:
+            from .cache_dpapi import DpapiCacheCipher
+
+            raw = DpapiCacheCipher().decrypt(blob)
+        else:
+            raw = blob
+        decoded = json.loads(raw.decode("utf-8"))
+    except (OSError, RuntimeError, UnicodeDecodeError, ValueError):
+        return None
+    return decoded if isinstance(decoded, dict) else None
+
+
+def _ensure_private_dir(base: Path) -> bool:
+    if base.is_symlink():
+        return False
+    try:
+        base.mkdir(parents=True, exist_ok=True)
+        if not config.IS_WINDOWS:
+            os.chmod(base, 0o700)
+    except OSError:
+        return False
+    return not base.is_symlink()
+
+
+def _verify_posix_private(path: Path) -> bool:
+    if config.IS_WINDOWS:
+        return True
+    try:
+        st = path.lstat()
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return False
+    getuid = getattr(os, "getuid", None)
+    if callable(getuid) and st.st_uid != getuid():
+        return False
+    return (st.st_mode & 0o077) == 0
+
+
+def _atomic_write_private(path: Path, blob: bytes) -> bool:
+    if _is_unsafe_path(path) or not _ensure_private_dir(path.parent):
+        return False
+    tmp_path: Path | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".tok-", suffix=".tmp", dir=str(path.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            if not config.IS_WINDOWS:
+                fchmod = getattr(os, "fchmod", None)
+                if callable(fchmod):
+                    fchmod(fd, 0o600)
+            os.write(fd, blob)
+        finally:
+            os.close(fd)
+        if _is_unsafe_path(path):
+            tmp_path.unlink(missing_ok=True)
+            return False
+        os.replace(tmp_path, path)
+        return True
+    except OSError:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        return False
+
+
+def _mint_az_access_token(
+    resource: str,
+    *,
+    now: float,
+    max_ttl_s: float = DEFAULT_MAX_TTL_S,
+    expiry_margin_s: float = DEFAULT_EXPIRY_MARGIN_S,
+) -> tuple[str | None, float, str]:
+    az_bin = shutil.which("az")
+    if not az_bin:
+        return None, 0.0, "az CLI not found on PATH"
+    argv = [
+        az_bin,
+        "account",
+        "get-access-token",
+        "--resource",
+        resource,
+        "--output",
+        "json",
+    ]
+    try:
+        proc = subprocess.run(  # noqa: S603 - fixed az account get-access-token invocation
+            argv,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=30.0,
+            **no_window_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, 0.0, f"az token acquisition failed: {exc}"
+    if proc.returncode != 0:
+        detail = (proc.stderr or "").strip().splitlines()
+        msg = detail[-1][:200] if detail else f"exit code {proc.returncode}"
+        return None, 0.0, f"az account get-access-token failed: {msg}"
+    token, valid_until = parse_az_token_json(
+        proc.stdout, now=now, max_ttl_s=max_ttl_s, expiry_margin_s=expiry_margin_s,
+    )
+    if not token:
+        return None, 0.0, "az account get-access-token returned no usable accessToken"
+    return token, valid_until, ""
+
+
+class TokenCacheStore:
+    """In-memory + protected on-disk cross-process short-lived token cache."""
+
+    def __init__(
+        self,
+        cache_dir: Path | None = None,
+        *,
+        max_ttl_s: float = DEFAULT_MAX_TTL_S,
+        expiry_margin_s: float = DEFAULT_EXPIRY_MARGIN_S,
+    ) -> None:
+        self._explicit_dir = cache_dir
+        self._max_ttl_s = max_ttl_s
+        self._expiry_margin_s = expiry_margin_s
+        self._guard = threading.Lock()
+        self._mem: dict[str, tuple[str, float]] = {}
+        self._key_locks: dict[str, threading.Lock] = {}
+
+    @property
+    def cache_dir(self) -> Path:
+        return resolve_token_cache_dir(self._explicit_dir)
+
+    def _lock_for(self, key: str) -> threading.Lock:
+        with self._guard:
+            lock = self._key_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._key_locks[key] = lock
+            return lock
+
+    def _entry_path(self, key: str) -> Path:
+        ext = ".dpapi" if config.IS_WINDOWS else ".json"
+        return self.cache_dir / f"tok-{key}{ext}"
+
+    def _read_disk(self, provider: str, resource: str, key: str, *, now: float) -> tuple[str, float] | None:
+        path = self._entry_path(key)
+        if _is_unsafe_path(path) or not path.is_file() or not _verify_posix_private(path):
+            return None
+        try:
+            blob = path.read_bytes()
+        except OSError:
+            return None
+        data = _decode_payload(blob)
+        if not isinstance(data, dict):
+            return None
+        if data.get("provider") != provider or data.get("resource") != resource:
+            return None
+        token = data.get("access_token")
+        valid_until = data.get("valid_until")
+        if not isinstance(token, str) or not token.strip() or not isinstance(valid_until, (int, float)):
+            return None
+        if now >= float(valid_until):
+            return None
+        return token.strip(), float(valid_until)
+
+    def get(
+        self,
+        provider: str,
+        resource: str,
+        *,
+        profile_fp: str | None = None,
+        az_dir: Path | None = None,
+        now: float | None = None,
+    ) -> tuple[str, float] | None:
+        """Return ``(access_token, valid_until)`` from memory or protected disk, or ``None``."""
+        if is_token_cache_disabled():
+            return None
+        prov = _normalize_identifier(provider, label="provider", max_len=64).lower()
+        res = _normalize_identifier(resource, label="resource")
+        fp = _default_profile_fingerprint(prov, az_dir=az_dir) if profile_fp is None else profile_fp
+        key = _cache_key(prov, res, fp)
+        cur = time.time() if now is None else now
+        with self._guard:
+            mem_entry = self._mem.get(key)
+            if mem_entry is not None:
+                if cur < mem_entry[1]:
+                    return mem_entry
+                self._mem.pop(key, None)
+        disk_entry = self._read_disk(prov, res, key, now=cur)
+        if disk_entry is not None:
+            with self._guard:
+                self._mem[key] = disk_entry
+            return disk_entry
+        return None
+
+    def put(
+        self,
+        provider: str,
+        resource: str,
+        token: str,
+        valid_until: float,
+        *,
+        profile_fp: str | None = None,
+        az_dir: Path | None = None,
+        now: float | None = None,
+    ) -> float | None:
+        """Store a short-lived token in memory and protected disk cache."""
+        if is_token_cache_disabled():
+            return None
+        prov = _normalize_identifier(provider, label="provider", max_len=64).lower()
+        res = _normalize_identifier(resource, label="resource")
+        cleaned_tok = token.strip()
+        if not cleaned_tok:
+            return None
+        cur = time.time() if now is None else now
+        capped = min(float(valid_until), cur + self._max_ttl_s)
+        if capped <= cur:
+            return None
+        fp = _default_profile_fingerprint(prov, az_dir=az_dir) if profile_fp is None else profile_fp
+        key = _cache_key(prov, res, fp)
+        with self._guard:
+            self._mem[key] = (cleaned_tok, capped)
+        payload: dict[str, Any] = {
+            "version": 1,
+            "provider": prov,
+            "resource": res,
+            "access_token": cleaned_tok,
+            "valid_until": capped,
+        }
+        try:
+            blob = _encode_payload(payload)
+        except (OSError, RuntimeError, ValueError):
+            return capped
+        _atomic_write_private(self._entry_path(key), blob)
+        return capped
+
+    def invalidate(
+        self,
+        provider: str,
+        resource: str,
+        *,
+        profile_fp: str | None = None,
+        az_dir: Path | None = None,
+    ) -> bool:
+        """Remove a cached token from both memory and protected disk storage."""
+        prov = _normalize_identifier(provider, label="provider", max_len=64).lower()
+        res = _normalize_identifier(resource, label="resource")
+        fp = _default_profile_fingerprint(prov, az_dir=az_dir) if profile_fp is None else profile_fp
+        key = _cache_key(prov, res, fp)
+        removed = False
+        with self._guard:
+            if self._mem.pop(key, None) is not None:
+                removed = True
+        path = self._entry_path(key)
+        if not _is_unsafe_path(path):
+            try:
+                if path.exists():
+                    path.unlink(missing_ok=True)
+                    removed = True
+            except OSError:
+                pass
+        return removed
+
+    def get_or_mint(
+        self,
+        provider: str,
+        resource: str,
+        *,
+        force_refresh: bool = False,
+        profile_fp: str | None = None,
+        az_dir: Path | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Return a cached token or mint a fresh one for supported providers (single-flight)."""
+        prov = _normalize_identifier(provider, label="provider", max_len=64).lower()
+        res = _normalize_identifier(resource, label="resource")
+        fp_before = _default_profile_fingerprint(prov, az_dir=az_dir) if profile_fp is None else profile_fp
+        key = _cache_key(prov, res, fp_before)
+        with self._lock_for(key):
+            cur = time.time() if now is None else now
+            if not force_refresh:
+                hit = self.get(prov, res, profile_fp=fp_before, now=cur)
+                if hit is not None:
+                    return {
+                        "ok": True,
+                        "provider": prov,
+                        "resource": res,
+                        "access_token": hit[0],
+                        "valid_until": hit[1],
+                        "cached": True,
+                    }
+            if prov != "az":
+                return {
+                    "ok": False,
+                    "provider": prov,
+                    "resource": res,
+                    "error": f"cache miss for provider {prov!r} (no built-in minter)",
+                }
+            token, valid_until, err = _mint_az_access_token(
+                res,
+                now=cur,
+                max_ttl_s=self._max_ttl_s,
+                expiry_margin_s=self._expiry_margin_s,
+            )
+            if not token:
+                return {
+                    "ok": False,
+                    "provider": prov,
+                    "resource": res,
+                    "error": err or "failed to mint Azure CLI access token",
+                }
+            fp_after = _default_profile_fingerprint(prov, az_dir=az_dir) if profile_fp is None else profile_fp
+            effective_valid = valid_until
+            if fp_after == fp_before and not is_token_cache_disabled():
+                stored = self.put(prov, res, token, valid_until, profile_fp=fp_before, now=cur)
+                if stored is not None:
+                    effective_valid = stored
+            return {
+                "ok": True,
+                "provider": prov,
+                "resource": res,
+                "access_token": token,
+                "valid_until": effective_valid,
+                "cached": False,
+            }
+
+
+def handle_service_request(store: TokenCacheStore, request: dict[str, Any]) -> dict[str, Any]:
+    """Handle one ``action == 'token-cache'`` IPC request inside ``VaultService``."""
+    op = str(request.get("op") or "get").strip().lower()
+    try:
+        provider = _normalize_identifier(request.get("provider"), label="provider", max_len=64).lower()
+        resource = _normalize_identifier(request.get("resource"), label="resource")
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    raw_fp = request.get("profile_fp")
+    profile_fp = raw_fp if isinstance(raw_fp, str) else None
+    if op == "get":
+        force_refresh = bool(request.get("refresh", False))
+        return store.get_or_mint(
+            provider, resource, force_refresh=force_refresh, profile_fp=profile_fp,
+        )
+    if op == "put":
+        raw_tok = request.get("access_token")
+        raw_ttl = request.get("ttl_seconds")
+        raw_valid = request.get("valid_until")
+        if not isinstance(raw_tok, str) or not raw_tok.strip():
+            return {"ok": False, "error": "access_token must be a non-empty string"}
+        now = time.time()
+        if isinstance(raw_valid, (int, float)):
+            valid_until = float(raw_valid)
+        elif isinstance(raw_ttl, (int, float)) and raw_ttl > 0:
+            valid_until = now + float(raw_ttl)
+        else:
+            valid_until = now + DEFAULT_MAX_TTL_S
+        stored = store.put(provider, resource, raw_tok, valid_until, profile_fp=profile_fp, now=now)
+        if stored is None:
+            return {"ok": False, "error": "token cache disabled or token already expired"}
+        return {"ok": True, "provider": provider, "resource": resource, "valid_until": stored}
+    if op == "invalidate":
+        removed = store.invalidate(provider, resource, profile_fp=profile_fp)
+        return {"ok": True, "provider": provider, "resource": resource, "removed": removed}
+    return {"ok": False, "error": f"unsupported token-cache op {op!r}"}
+
+
+__all__ = [
+    "DEFAULT_EXPIRY_MARGIN_S",
+    "DEFAULT_MAX_TTL_S",
+    "SUPPORTED_MINT_PROVIDERS",
+    "TOKEN_CACHE_DIR_ENV",
+    "TOKEN_CACHE_DISABLE_ENV",
+    "TokenCacheStore",
+    "azure_config_dir",
+    "azure_profile_fingerprint",
+    "handle_service_request",
+    "is_token_cache_disabled",
+    "parse_az_token_json",
+    "resolve_token_cache_dir",
+]

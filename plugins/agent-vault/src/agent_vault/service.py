@@ -95,7 +95,8 @@ UNLOCK_REQUIRED_ACTIONS = frozenset({
     "move", "mv", "copy", "cp", "identity-key-setup", "ssh-key-prepare", "ssh-key-read",
 })
 _DISPATCH_WITHOUT_CREDENTIAL_LOCK = frozenset({
-    "ping", "stop", "handoff-export", "git-credential", "seal", "unseal", "kek-list",
+    "ping", "stop", "handoff-export", "git-credential", "token-cache",
+    "seal", "unseal", "kek-list",
     "set-password", "identity-key-setup", "ssh-key-prepare", "ssh-key-read",
     "cache-observation", "diagnostics",
 })
@@ -648,6 +649,14 @@ class VaultService:
             )
         if action == "git-credential":
             return git_credential_action({**request, "allow_prompt": bool(request.get("allow_prompt", False))})
+        if action == "token-cache":
+            from .token_cache import TokenCacheStore, handle_service_request
+
+            store = getattr(self, "_token_cache", None)
+            if store is None:
+                store = TokenCacheStore()
+                self._token_cache = store
+            return handle_service_request(store, request)
         client = request.get("_client", "")
         kpdb: Any = request.get("kpdb") or (self._default_kpdb if action == "ping" else resolve_kpdb(required=False))
         kpdb = canonical_kpdb(kpdb) if isinstance(kpdb, str) and kpdb else kpdb
