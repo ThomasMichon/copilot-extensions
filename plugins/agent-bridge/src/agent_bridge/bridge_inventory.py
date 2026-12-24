@@ -231,8 +231,10 @@ def _select_mux_hosting(
                 if not selected_mux or obs.get("mux_session") == selected_mux
             ),
         ]
-    else:
+    elif not registration:
         observations = worktree_observations
+    else:
+        return None
     if not observations:
         return None
     return max(

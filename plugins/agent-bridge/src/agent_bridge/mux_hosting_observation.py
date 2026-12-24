@@ -14,7 +14,7 @@ import psutil
 
 from .live_delivery_state import NativeProcess, local_copilot_process
 
-MuxServerPaneState = Literal["live", "dead", "unknown"]
+MuxServerPaneState = Literal["live", "dead_pane", "dead", "unknown"]
 MuxAncestorState = Literal["live", "orphaned", "unknown"]
 MuxHostingState = Literal["live", "orphaned", "dead", "unknown"]
 
@@ -74,7 +74,7 @@ def local_mux_ancestor_state(
             return "orphaned"
         except (OSError, psutil.Error):
             return "unknown"
-        if parent_created > child_created + _PROCESS_START_TOLERANCE:
+        if parent_created > child_created:
             return "orphaned"
         try:
             image = PurePath(parent.exe()).name.casefold()
@@ -113,7 +113,7 @@ def observe_psmux_hosting(
             result[name] = "unknown"
         elif obs.status == "present":
             has_live_pane = any(not pane.dead for pane in obs.panes)
-            result[name] = "live" if has_live_pane else "dead"
+            result[name] = "live" if has_live_pane else "dead_pane"
         elif obs.status == "absent":
             result[name] = "dead"
         else:
@@ -134,6 +134,12 @@ def classify_mux_hosting(
         return {
             "state": "orphaned" if is_live_registration else "dead",
             "reason": "mux_server_dead",
+            "mux_session": mux_session,
+        }
+    if server_pane == "dead_pane":
+        return {
+            "state": "orphaned" if is_live_registration else "dead",
+            "reason": "mux_pane_dead",
             "mux_session": mux_session,
         }
     if ancestor == "orphaned":

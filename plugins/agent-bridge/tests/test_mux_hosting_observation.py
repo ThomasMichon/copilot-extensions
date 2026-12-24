@@ -135,10 +135,10 @@ def test_local_mux_ancestor_state_distinguishes_live_orphaned_recycled_and_denie
 ) -> None:
     # Healthy chain: copilot.exe -> python.exe -> pwsh.exe -> psmux.exe
     healthy = {
-        200: _FakeProc(200, 150, "C:\\bin\\copilot.exe", 50.0),
-        150: _FakeProc(150, 120, "C:\\bin\\python.exe", 45.0),
-        120: _FakeProc(120, 100, "C:\\bin\\pwsh.exe", 40.0),
-        100: _FakeProc(100, 50, "C:\\bin\\psmux.exe", 10.0),
+        200: _FakeProc(200, 150, "copilot.exe", 50.0),
+        150: _FakeProc(150, 120, "python.exe", 45.0),
+        120: _FakeProc(120, 100, "pwsh.exe", 40.0),
+        100: _FakeProc(100, 50, "psmux.exe", 10.0),
     }
 
     def lookup(table: dict[int, _FakeProc]) -> Any:
@@ -153,22 +153,22 @@ def test_local_mux_ancestor_state_distinguishes_live_orphaned_recycled_and_denie
     assert local_mux_ancestor_state(200, 50.0) == "live"
 
     # Dead parent PID after hibernate-resume: copilot.exe survives, parent 150 is gone.
-    orphaned = {200: _FakeProc(200, 150, "C:\\bin\\copilot.exe", 50.0)}
+    orphaned = {200: _FakeProc(200, 150, "copilot.exe", 50.0)}
     monkeypatch.setattr(psutil, "Process", lookup(orphaned))
     assert local_mux_ancestor_state(200, 50.0) == "orphaned"
 
-    # Recycled parent PID started AFTER copilot.exe.
+    # Recycled parent PID started AFTER copilot.exe (even within 2s tolerance with psmux.exe).
     recycled = {
-        200: _FakeProc(200, 150, "C:\\bin\\copilot.exe", 50.0),
-        150: _FakeProc(150, 10, "C:\\bin\\other.exe", 90.0),
+        200: _FakeProc(200, 150, "copilot.exe", 50.0),
+        150: _FakeProc(150, 10, "psmux.exe", 51.0),
     }
     monkeypatch.setattr(psutil, "Process", lookup(recycled))
     assert local_mux_ancestor_state(200, 50.0) == "orphaned"
 
     # AccessDenied on parent exe -> fail closed to unknown.
     denied = {
-        200: _FakeProc(200, 150, "C:\\bin\\copilot.exe", 50.0),
-        150: _FakeProc(150, 10, "C:\\bin\\elevated.exe", 40.0, exe_error=psutil.AccessDenied(150)),
+        200: _FakeProc(200, 150, "copilot.exe", 50.0),
+        150: _FakeProc(150, 10, "elevated.exe", 40.0, exe_error=psutil.AccessDenied(150)),
     }
     monkeypatch.setattr(psutil, "Process", lookup(denied))
     assert local_mux_ancestor_state(200, 50.0) == "unknown"
@@ -193,7 +193,7 @@ def test_observe_psmux_hosting_requires_live_non_dead_pane(
     states = observe_psmux_hosting(["wt-live", "wt-dead-pane", "wt-gone", "wt-unknown"])
     assert states == {
         "wt-live": "live",
-        "wt-dead-pane": "dead",
+        "wt-dead-pane": "dead_pane",
         "wt-gone": "dead",
         "wt-unknown": "unknown",
     }
@@ -240,6 +240,7 @@ async def test_orphaned_psmux_cli_head_reports_running_without_mux_and_preserves
         ("unknown", "orphaned", "cli", "mux_host_process_missing"),
         ("unknown", "unknown", "unknown", "mux_verification_unavailable"),
         ("unknown", "live", "unknown", "mux_verification_unavailable"),
+        ("dead_pane", "live", "cli", "mux_pane_dead"),
         ("dead", "live", "cli", "mux_server_dead"),
     ],
 )
@@ -678,5 +679,29 @@ async def test_observer_caches_coalesces_inflight_backs_off_unknown_and_invalida
     await observer.observe(t7, local_host="host-win", native_processes=proc)
     assert len(mux_calls) == 3
     assert t7[1]["mux_hosting"]["state"] == "live"
+
+
+@pytest.mark.asyncio
+async def test_joined_remote_venue_registration_does_not_inherit_local_worktree_dead_mux() -> None:
+    """When a selected registration has a remote venue (e.g. codespace), the local
+    observer skips it; a joined local worktree's dead canonical mux observation must
+    not project mux_server_dead onto that remote registration."""
+    ws = _workspace("wt-cs", machine="host-win", mux_session=True, live=True)
+    remote_reg = _live_registration(
+        "wt-cs",
+        machine="host-win",
+        venue={"kind": "codespace", "target": "cs-1", "mux_session_name": "wt-cs"},
+    )
+    observer = LocalMuxHostingObserver(
+        mux_probe=lambda names: {name: "dead" for name in names},
+        enabled=True,
+    )
+    targets = [ws, remote_reg]
+    await observer.observe(targets, local_host="host-win")
+    assert ws["mux_hosting"]["state"] == "dead"
+    assert "mux_hosting" not in remote_reg
+    (row,) = project_bridges(targets, _sources(), project="demo")["bridges"]
+    assert row["hosting"] == "mux"
+    assert row["hosting_reason"] is None
 
 
