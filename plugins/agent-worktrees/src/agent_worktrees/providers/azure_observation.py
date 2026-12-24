@@ -518,7 +518,7 @@ def get_snapshot(
                 approved_candidates[str(row["configuration"]["id"])] = context["lastMergeCommitId"]
     enriched: list[Policy] = []
     for policy in policies:
-        if policy.build_id and policy.required and config.builds and not policy.stale:
+        if policy.build_id and _effective_policy_required(policy) and config.builds and not policy.stale:
             try:
                 build = reader.build(policy.build_id)
                 source = str(build.get("sourceVersion") or "")

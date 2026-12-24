@@ -287,3 +287,110 @@ def test_azure_observation_policy_type_matching_and_effective_blocking_semantics
     assert gates_by_id["policy:101"].required is False
 
 
+def test_azure_observation_build_evidence_uses_effective_policy_required() -> None:
+    from agent_worktrees.providers.azure_devops import AzureDevOpsProvider
+    from agent_worktrees.providers.azure_observation import get_snapshot
+    from agent_worktrees.providers.azure_observation_reads import Collection
+
+    obs_cfg = parse_observation({
+        "features": {"reviews": False, "comments": False, "policies": True, "builds": True},
+        "policy_rules": [
+            {"policy_id": "201", "kind": "blocking"},
+            {"policy_id": "202", "kind": "informational"},
+        ],
+    })
+    assert obs_cfg is not None
+
+    fetched_build_ids: list[int] = []
+    pr_doc: dict[str, Any] = {
+        "pullRequestId": 7,
+        "status": "active",
+        "isDraft": False,
+        "mergeStatus": "succeeded",
+        "targetRefName": "refs/heads/main",
+        "lastMergeSourceCommit": {"commitId": "head-sha"},
+        "lastMergeTargetCommit": {"commitId": "base-sha"},
+        "lastMergeCommit": {"commitId": "merge-sha"},
+        "createdBy": {"id": "author-1"},
+        "reviewers": [],
+        "repository": {"id": "repo-1", "name": "repo", "project": {"id": "proj-1", "name": "Project"}},
+    }
+    eval_docs: list[dict[str, Any]] = [
+        {
+            "startedDate": "2026-12-23T01:00:00Z",
+            "status": "approved",
+            "configuration": {
+                "id": 201,
+                "isEnabled": True,
+                "isDeleted": False,
+                "isBlocking": False,
+                "type": {"id": "0609b952-1397-4640-95ec-e00a01b2c241", "displayName": "Build"},
+                "settings": {"displayName": "Promoted Optional Build"},
+            },
+            "context": {"buildId": 501},
+        },
+        {
+            "startedDate": "2026-12-23T01:00:00Z",
+            "status": "approved",
+            "configuration": {
+                "id": 202,
+                "isEnabled": True,
+                "isDeleted": False,
+                "isBlocking": True,
+                "type": {"id": "0609b952-1397-4640-95ec-e00a01b2c241", "displayName": "Build"},
+                "settings": {"displayName": "Demoted Info Build"},
+            },
+            "context": {"buildId": 502},
+        },
+    ]
+
+    class _FakeReader:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def pr(self) -> dict[str, Any]:
+            return pr_doc
+
+        def iterations(self) -> Collection:
+            return Collection(records=(
+                {"id": 1, "createdDate": "2026-12-23T00:30:00Z", "sourceRefCommit": {"commitId": "head-sha"}},
+            ))
+
+        def threads(self) -> Collection:
+            return Collection(records=())
+
+        def statuses(self) -> Collection:
+            return Collection(records=())
+
+        def configurations(self, _repo_id: Any, _target_ref: Any) -> Collection:
+            return Collection(records=tuple(e["configuration"] for e in eval_docs))
+
+        def evaluations(self, _proj_id: Any, _num: int) -> Collection:
+            return Collection(records=tuple(eval_docs))
+
+        def build(self, build_id: int) -> dict[str, Any]:
+            fetched_build_ids.append(build_id)
+            if build_id == 501:
+                return {"sourceVersion": "older-sha"}
+            raise AssertionError(f"unexpected build fetch for informational policy {build_id}")
+
+        def failed_tasks(self, _build_id: int) -> tuple[str, ...]:
+            return ()
+
+    snap = get_snapshot(
+        AzureDevOpsProvider(),
+        "Project/repo",
+        7,
+        api_base="https://dev.azure.com/example",
+        token="pat",
+        observation=obs_cfg,
+        reader_factory=_FakeReader,
+    )
+    assert fetched_build_ids == [501]
+    assert snap.observation is not None
+    by_id = {p.id: p for p in snap.observation.policies}
+    assert by_id["201"].stale is True
+    assert by_id["202"].stale is False
+
+
+

@@ -218,6 +218,8 @@ def extract_policy_observation_config(
     raw_obs = merged_pr.get("observation")
     if not isinstance(raw_obs, Mapping):
         return None
+    if raw_obs.get("enabled") is False:
+        return None
     rules: list[PolicyRule] = []
     raw_rules = raw_obs.get("policy_rules")
     if isinstance(raw_rules, Sequence) and not isinstance(raw_rules, (str, bytes)):
@@ -486,7 +488,7 @@ def effective_check_is_blocking(check: Mapping[str, Any]) -> bool:
     pkind = str(check.get("policy_kind") or "").strip().lower()
     if pkind == "blocking":
         return True
-    if pkind in {"informational", "advisory", "composite"}:
+    if pkind in {"informational", "advisory"}:
         return False
     return bool(check.get("is_blocking", check.get("kind") in _DEFAULT_BLOCKING_KINDS))
 
@@ -750,6 +752,18 @@ def ensure_checks_policy_evaluated(
                 else:
                     status_error = "status unavailable: provider returned non-mapping status"
     status_doc, reviewers = normalize_policy_status_and_reviewers(resolved_status)
+    if not status_error and policy_config.extensions and resolved_status is not None:
+        if bool(resolved_status.get("reviewers_truncated")):
+            status_error = "reviewer roster is truncated"
+        else:
+            checks_head = str(payload.get("head_sha") or "").strip().casefold()
+            status_head = str(
+                (status_doc or {}).get("headRefOid")
+                or resolved_status.get("head_sha")
+                or ""
+            ).strip().casefold()
+            if checks_head and status_head and checks_head != status_head:
+                status_error = f"head mismatch: checks={checks_head} vs status={status_head}"
     token_env = str(getattr(config, "token_env", "") or "").strip()
     if status_error:
         evaluated = evaluate_pr_policies(
