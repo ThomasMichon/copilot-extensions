@@ -108,8 +108,8 @@ def write(path: Path, data: dict[str, Any], *, private: bool = False) -> None:
         handle = tmp.open("w", encoding="utf-8")
     try:
         with handle:
-            if private and os.name != "nt":
-                os.fchmod(handle.fileno(), 0o600)
+            if private:
+                getattr(os, "fchmod")(handle.fileno(), 0o600)
             json.dump(data, handle, indent=2, sort_keys=False)
             handle.flush()
             os.fsync(handle.fileno())

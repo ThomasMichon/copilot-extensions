@@ -61,9 +61,9 @@ def _connected_payload(path: Path) -> dict[str, Any]:
 
 
 @pytest.mark.parametrize("binding", [
-    "unset", "explicit", "legacy-default", "app-default", "app-canary", "legacy-dotdot", "legacy-extended",
+    "unset", "explicit", "legacy-default", "app-explicit", "app-canary", "app-offline", "legacy-dotdot", "legacy-extended",
 ])
-def test_stale_app_card_cannot_route_status_or_discovery(
+def test_stale_app_card_cannot_route_status_or_discovery_to_an_unselected_root(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, binding: str,
 ) -> None:
     stale, _ = _selected_provider(monkeypatch, tmp_path)
@@ -84,7 +84,7 @@ def test_stale_app_card_cannot_route_status_or_discovery(
         root = layout
         if binding.startswith("legacy-"):
             stale = tmp_path / ".worktree-manager"
-        elif binding in ("app-default", "app-canary"):
+        elif binding.startswith("app-"):
             stale = tmp_path / ".copilot-extensions" / "apps" / "old-manager"
             if binding == "app-canary":
                 write_application_binstub(stub, stale, monkeypatch)
@@ -102,6 +102,8 @@ def test_stale_app_card_cannot_route_status_or_discovery(
             monkeypatch.setenv("WORKTREE_MANAGER_ROOT", override)
     root.mkdir()
     for candidate, port in [(stale, 10001), (root, 10002)]:
+        if binding == "app-offline" and candidate == stale:
+            continue
         mux_status_link.lock_path(candidate).write_text(json.dumps({
             "manager_mux_endpoint": f"127.0.0.1:{port}",
             "manager_mux_token": f"test-{port}",
@@ -115,12 +117,17 @@ def test_stale_app_card_cannot_route_status_or_discovery(
     monkeypatch.setattr(wcs_client, "subscribe", lambda *args, **kwargs: None)
     monkeypatch.setattr(wcs_client, "release", lambda *args, **kwargs: None)
     monkeypatch.setattr(wcs_client, "request", request)
-    assert mux_status_link.push_discovery_via_daemon(_connected_payload(tmp_path)) == {"applied": True}
-    assert mux_status_link.push_status_via_daemon(dict(
+    discovery = mux_status_link.push_discovery_via_daemon(_connected_payload(tmp_path))
+    status = mux_status_link.push_status_via_daemon(dict(
         project="project", worktree_id="one", values={"@aw_seg": "status"},
         rendered_at="2026-10-22T12:00:00Z",
-    )) == {"applied": True}
-    port = 10001 if binding == "app-canary" else 10002
+    ))
+    if binding == "app-offline":
+        assert discovery == status == {"applied": False, "reason": "daemon-unavailable"}
+        assert not seen
+        return
+    assert discovery == status == {"applied": True}
+    port = 10001 if binding.startswith("app-") else 10002
     assert seen == [("mux-discover-v1", port, f"test-{port}"), ("mux-status-v1", port, f"test-{port}")]
 
 

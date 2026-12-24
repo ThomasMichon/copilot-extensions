@@ -90,23 +90,6 @@ def _default_root() -> Path:
     return control_plane_providers._registered_manager_root()
 
 
-def _bound_profile_endpoint(root: Path, manifest: control_plane_providers._ControlPlaneProviderManifest) -> Path:
-    from .manager_launcher_ownership import require_application_binstub
-
-    layout = control_plane_providers._manager_layout_root()
-    if layout == root or not (
-        manifest.layout_bound and manifest.binding_unavailable
-        and control_plane_providers._application_layout_selected()
-        and control_plane_providers._binstub_ignores_application_pin(root)
-    ):
-        return root
-    try:
-        require_application_binstub(control_plane_providers._application_binstub_path(), (layout,))
-    except (OSError, ValueError):
-        return root
-    return layout if _manager_endpoint(layout) is not None else root
-
-
 @contextmanager
 def manager_mux_scan() -> Iterator[None]:
     token = _scan_selection.set([])
@@ -154,9 +137,6 @@ def _mux_selection() -> _ManagerSelection:
         result = recent[2]
     else:
         manifest, diagnostic = _selected_manager(root)
-        if manifest is not None and not diagnostic and (bound := _bound_profile_endpoint(root, manifest)) != root:
-            # The live endpoint does not authorize starting a different Manager.
-            root, manifest = bound, None
         result = (root, manifest, diagnostic)
         if stamp is not None:
             _serving_selection = (
