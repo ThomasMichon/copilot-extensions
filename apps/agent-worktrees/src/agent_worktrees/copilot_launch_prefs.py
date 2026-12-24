@@ -29,9 +29,13 @@ from __future__ import annotations
 
 import json
 from pathlib import Path as Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
+    import argparse
+
+    from . import config as cfg
+    from . import tracking
     from .session_model_state import SessionModelSelection
 
 # Maps each persisted settings.json key to the CLI flag that carries the
@@ -108,6 +112,7 @@ def resolve_launch_pref_flags(
     resuming: bool = False,
     resume_session: str | None = None,
     persisted_selection: SessionModelSelection | None = None,
+    acp: bool = False,
 ) -> list[str]:
     """Return the CLI flags needed to carry the persisted model/effort/
     Fusion/context preference through to this launch.
@@ -133,6 +138,29 @@ def resolve_launch_pref_flags(
 
     settings = _user_copilot_settings()
     flags: list[str] = []
+    if acp:
+        # ACP sessions carry model/effort through ACP configuration and
+        # reject `--fusion-tier` at CLI startup; keep only context tier.
+        context_val: str | None = None
+        if resuming:
+            target_session = (
+                resume_session or session_model_state.extract_resume_session_id(passthrough)
+            )
+            selection = session_model_state.resolve_resume_selection(
+                target_session, persisted=persisted_selection,
+            )
+            context_val = selection.context_tier
+        elif persisted_selection is not None:
+            context_val = persisted_selection.context_tier
+        if context_val not in session_model_state.VALID_CONTEXT_TIERS:
+            context_val = session_model_state._clean(settings.get("contextTier"))
+        if (
+            context_val in session_model_state.VALID_CONTEXT_TIERS
+            and not _flag_already_present(passthrough, "--context")
+        ):
+            flags.extend(["--context", context_val])
+        return flags
+
     if resuming:
         target_session = (
             resume_session or session_model_state.extract_resume_session_id(passthrough)
@@ -197,3 +225,44 @@ def resolve_launch_pref_flags(
         flags.extend(["--context", context_val])
 
     return flags
+
+
+def non_json_bridge_interface(
+    config: cfg.Config,
+    args: argparse.Namespace,
+    profile: cfg.CopilotProfile | None,
+) -> tracking.WorktreeInterface:
+    """Derive stored interface from the same assembled options as ``_build_launch_cmd``."""
+    from .process_launcher import native_option_tokens
+
+    recovery = bool(getattr(args, "recovery", False))
+    repo = config.default_repo
+    plat_key = config.platform if config.platform != "wsl" else "linux"
+    launch_map = repo.launch_recovery if recovery else repo.launch
+    prefix = list(launch_map.get(plat_key, ())) or ["copilot"]
+    copilot_args = list(getattr(args, "copilot_args", None) or ())
+    profile_args = list(profile.copilot_args) if profile and profile.copilot_args else []
+    assembled = [*prefix, *copilot_args, *profile_args]
+    return "acp" if "--acp" in native_option_tokens(assembled, passthrough_start=len(prefix)) else "cli"
+
+
+def normalize_bash_forwarding(command: list[str], passthrough_start: int) -> list[str]:
+    """Ensure recognized Bash ``-c`` Copilot templates forward arguments after ``$0``."""
+    from pathlib import PureWindowsPath
+
+    from .native_arguments import bash_command_index
+
+    if not command or PureWindowsPath(command[0]).stem.casefold() != "bash":
+        return list(command)
+    script_index = cast(int | None, cast(Any, bash_command_index)(command, limit=passthrough_start))
+    if script_index is None or script_index >= passthrough_start:
+        return list(command)
+    script = command[script_index].strip()
+    normalized = (
+        [*command[:script_index], 'exec copilot "$@"', *command[script_index + 1:]]
+        if script in {"copilot", "exec copilot"}
+        else list(command)
+    )
+    if passthrough_start == script_index + 1 and "$0" not in script and "${0" not in script:
+        normalized = [*normalized[:passthrough_start], "copilot", *normalized[passthrough_start:]]
+    return normalized
