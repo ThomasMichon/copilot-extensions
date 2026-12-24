@@ -991,5 +991,7 @@ def resolve_repo_config(
         anchor=anchor,
         source=source,
         binding_concrete=binding_concrete,
-        policy_config=extract_policy_observation_config(merged_pr, source=source),
+        policy_config=extract_policy_observation_config(
+            merged_pr, source=source, inrepo_pr=inrepo_cfg.get("pr") if isinstance(inrepo_cfg, dict) else None,
+        ),
     )

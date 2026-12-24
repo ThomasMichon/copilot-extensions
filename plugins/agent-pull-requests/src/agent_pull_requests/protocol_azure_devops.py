@@ -476,6 +476,7 @@ class AzureDevOpsProtocolDriver:
                 result,
                 policy_config=config.policy_config,
                 reviewers=revs,
+                extra_secret_envs=(config.token_env,) if config.token_env else (),
                 status={
                     "state": str(pr.get("status") or ""),
                     "isDraft": bool(pr.get("isDraft", False)),

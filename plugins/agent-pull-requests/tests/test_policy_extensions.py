@@ -187,3 +187,62 @@ def test_untrusted_inrepo_policy_extension_refuses_fail_closed(
     assert len(summary["extension_errors"]) == 1
     assert "untrusted_inrepo_policy_extension_refused" in summary["extension_errors"][0]["error"]
     assert summary["only_human_gates_remaining"] is False
+
+
+def test_custom_token_env_stripped_reclassification_recomputed_and_malformed_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ext_script = tmp_path / "reclassify.py"
+    ext_script.write_text(
+        "\n".join([
+            "import json, os, sys",
+            "_ = sys.stdin.read()",
+            "assert 'MY_CUSTOM_FORGE_PAT' not in os.environ",
+            "print(json.dumps({'classifications': [{'name': 'Custom Gate', 'kind': 'human'}]}))",
+        ]),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("MY_CUSTOM_FORGE_PAT", "top-secret")
+
+    # Even when merged source is machine-local, an extension originating from inrepo_pr stays untrusted.
+    inrepo_cfg = extract_policy_observation_config(
+        {"observation": {"policy_extensions": [{"name": "inrepo-ext", "command": [sys.executable, str(ext_script)]}]}},
+        source="machine-local",
+        inrepo_pr={"observation": {"policy_extensions": [{"name": "inrepo-ext", "command": [sys.executable, str(ext_script)]}]}},
+    )
+    assert inrepo_cfg is not None and inrepo_cfg.extensions[0].trusted is False
+
+    # Reclassifying an unsatisfied blocking check to human recomputes human_gates and actionable_blocking.
+    cfg = PolicyObservationConfig(
+        extensions=(PolicyExtensionSpec(name="recls", command=(sys.executable, str(ext_script)), trusted=True),),
+    )
+    ev = evaluate_pr_policies(
+        {
+            "repo": "octo/demo",
+            "number": 12,
+            "head_sha": "d" * 40,
+            "state": "pending",
+            "policy_evaluations_available": True,
+            "provider": "github",
+            "checks": [{"name": "Custom Gate", "status": "pending", "is_blocking": True, "kind": "check_run"}],
+        },
+        policy_config=cfg,
+        extra_secret_envs=("MY_CUSTOM_FORGE_PAT",),
+    )
+    assert ev["policy_summary"]["actionable_blocking"] == []
+    assert len(ev["policy_summary"]["human_gates"]) == 1
+    assert ev["policy_summary"]["only_human_gates_remaining"] is True
+
+    # Malformed config records explicit extension_errors and prevents only_human_gates_remaining.
+    bad_cfg = extract_policy_observation_config(
+        {"observation": {"policy_extensions": [{"name": "broken", "command": "not-a-list", "required": True}]}},
+        source="related",
+    )
+    assert bad_cfg is not None and len(bad_cfg.config_errors) == 1
+    ev_bad = evaluate_pr_policies(
+        {"repo": "octo/demo", "number": 12, "checks": [], "policy_evaluations_available": True},
+        policy_config=bad_cfg,
+    )
+    assert len(ev_bad["policy_summary"]["extension_errors"]) == 1
+    assert ev_bad["policy_summary"]["only_human_gates_remaining"] is False
+
