@@ -273,16 +273,17 @@ class PRStateCache:
         while len(self._mem) > MAX_MEM_ENTRIES:
             self._mem.popitem(last=False)
 
-    def _read_prune_cursor(self) -> tuple[str, float | None]:
+    def _read_prune_cursor(self) -> tuple[str, str, float | None]:
         stamp = self._prune_stamp_path()
         if _is_unsafe_path(self._cache_dir) or _is_unsafe_path(stamp):
-            return "00", None
+            return "00", "", None
         try:
             st = stamp.stat(follow_symlinks=False)
             mtime: float | None = float(st.st_mtime)
         except OSError:
-            return "00", None
+            return "00", "", None
         shard = "00"
+        after = ""
         try:
             require_private(stamp)
             loaded = json.loads(stamp.read_text(encoding="utf-8"))
@@ -290,18 +291,21 @@ class PRStateCache:
                 raw = str(loaded.get("shard") or "").strip().lower()
                 if len(raw) == 2 and all(ch in "0123456789abcdef" for ch in raw):
                     shard = raw
+                raw_after = loaded.get("after")
+                if isinstance(raw_after, str):
+                    after = raw_after
         except (PermissionError, OSError, UnicodeDecodeError, ValueError):
             pass
-        return shard, mtime
+        return shard, after, mtime
 
-    def _write_prune_cursor(self, *, next_shard: str, now: float) -> None:
+    def _write_prune_cursor(self, *, next_shard: str, after: str, now: float) -> None:
         stamp = self._prune_stamp_path()
         if _is_unsafe_path(self._cache_dir) or _is_unsafe_path(stamp):
             return
         try:
             write_private(
                 stamp,
-                {"version": 1, "shard": next_shard, "ts": now},
+                {"version": 1, "shard": next_shard, "after": after, "ts": now},
                 replace=True,
                 create_parent=True,
             )
@@ -341,57 +345,62 @@ class PRStateCache:
         with self._prune_lock:
             shards = self._list_existing_shards()
             if not shards:
-                self._write_prune_cursor(next_shard="00", now=now)
+                self._write_prune_cursor(next_shard="00", after="", now=now)
                 return 0
-            cursor_shard, _ = self._read_prune_cursor()
+            cursor_shard, cursor_after, _ = self._read_prune_cursor()
             start_idx = next((i for i, s in enumerate(shards) if s >= cursor_shard), 0)
             next_shard = "00"
-            hit_budget = False
+            next_after = ""
             for offset in range(len(shards)):
                 shard_name = shards[(start_idx + offset) % len(shards)]
                 shard_path = self._shards_dir / shard_name
                 if _is_unsafe_path(shard_path):
                     continue
+                shard_after = cursor_after if (offset == 0 and shard_name == cursor_shard) else ""
                 try:
                     with os.scandir(shard_path) as it:
-                        for entry in it:
-                            if (
-                                scanned_raw >= PRUNE_RAW_SCAN_PER_PASS
-                                or examined_candidates >= PRUNE_CANDIDATES_PER_PASS
-                            ):
-                                hit_budget = True
-                                break
-                            scanned_raw += 1
-                            name = entry.name
-                            if not name.endswith(".json"):
-                                continue
-                            try:
-                                if entry.is_symlink():
-                                    continue
-                                st = entry.stat(follow_symlinks=False)
-                            except OSError:
-                                continue
-                            examined_candidates += 1
-                            age = now - st.st_mtime
-                            is_artifact = (
-                                "-diff-" in name or "-file-" in name or "-merge_base-" in name
-                            )
-                            limit = self._immutable_ttl_s if is_artifact else max_mut
-                            if age > limit:
-                                try:
-                                    Path(entry.path).unlink(missing_ok=True)
-                                    removed += 1
-                                except OSError:
-                                    pass
+                        json_entries = [e for e in it if e.name.endswith(".json")]
                 except OSError:
                     continue
-                if hit_budget or (
+                scanned_raw += len(json_entries)
+                json_entries.sort(key=lambda e: e.name)
+                remaining = (
+                    [e for e in json_entries if e.name > shard_after]
+                    if shard_after
+                    else json_entries
+                )
+                budget = max(1, PRUNE_CANDIDATES_PER_PASS - examined_candidates)
+                batch = remaining[:budget]
+                for entry in batch:
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    examined_candidates += 1
+                    age = now - st.st_mtime
+                    name = entry.name
+                    is_artifact = "-diff-" in name or "-file-" in name or "-merge_base-" in name
+                    limit = self._immutable_ttl_s if is_artifact else max_mut
+                    if age > limit:
+                        try:
+                            Path(entry.path).unlink(missing_ok=True)
+                            removed += 1
+                        except OSError:
+                            pass
+                if len(remaining) > len(batch):
+                    next_shard = shard_name
+                    next_after = batch[-1].name
+                    break
+                if (
                     scanned_raw >= PRUNE_RAW_SCAN_PER_PASS
                     or examined_candidates >= PRUNE_CANDIDATES_PER_PASS
                 ):
                     next_shard = f"{(int(shard_name, 16) + 1) & 0xFF:02x}"
+                    next_after = ""
                     break
-            self._write_prune_cursor(next_shard=next_shard, now=now)
+            self._write_prune_cursor(next_shard=next_shard, after=next_after, now=now)
         return removed
 
     def _maybe_prune_expired(self, *, now: float) -> None:
@@ -403,7 +412,7 @@ class PRStateCache:
                 due_by_count = True
         due_by_stamp = False
         if not due_by_count:
-            _, stamp_mtime = self._read_prune_cursor()
+            _, _, stamp_mtime = self._read_prune_cursor()
             due_by_stamp = stamp_mtime is None or (now - stamp_mtime) >= PRUNE_INTERVAL_S
         if not due_by_count and not due_by_stamp:
             return

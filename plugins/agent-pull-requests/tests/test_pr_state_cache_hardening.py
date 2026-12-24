@@ -221,8 +221,8 @@ def test_pruning_resumes_scandir_iterator_with_strict_per_pass_bound(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv(PR_CACHE_DISABLE_ENV, raising=False)
-    per_pass_limit = 64
-    monkeypatch.setattr(pr_state_cache, "PRUNE_RAW_SCAN_PER_PASS", per_pass_limit)
+    per_pass_limit = 40
+    monkeypatch.setattr(pr_state_cache, "PRUNE_CANDIDATES_PER_PASS", per_pass_limit)
 
     cache = PRStateCache(state_root=tmp_path, immutable_ttl_s=60.0)
     cache.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -248,14 +248,30 @@ def test_pruning_resumes_scandir_iterator_with_strict_per_pass_bound(
         art.write_text('{"version":1}', encoding="utf-8")
         os.utime(art, (expired_mtime, expired_mtime))
 
-    pass_entry_counts: list[int] = []
-    cur_count = {"n": 0}
+    pass_stat_counts: list[int] = []
+    cur_stats = {"n": 0}
     real_scandir = os.scandir
 
-    class _CountingIter:
-        def __init__(self, inner: Any, count_entries: bool) -> None:
+    class _TrackingEntry:
+        def __init__(self, inner: os.DirEntry[str]) -> None:
             self._inner = inner
-            self._count = count_entries
+            self.name = inner.name
+            self.path = inner.path
+
+        def is_symlink(self) -> bool:
+            return self._inner.is_symlink()
+
+        def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+            return self._inner.is_dir(follow_symlinks=follow_symlinks)
+
+        def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+            cur_stats["n"] += 1
+            return self._inner.stat(follow_symlinks=follow_symlinks)
+
+    class _CountingIter:
+        def __init__(self, inner: Any, track_stats: bool) -> None:
+            self._inner = inner
+            self._track = track_stats
             self.closed = False
 
         def __iter__(self) -> _CountingIter:
@@ -263,9 +279,7 @@ def test_pruning_resumes_scandir_iterator_with_strict_per_pass_bound(
 
         def __next__(self) -> Any:
             item = next(self._inner)
-            if self._count:
-                cur_count["n"] += 1
-            return item
+            return _TrackingEntry(item) if self._track else item
 
         def close(self) -> None:
             self.closed = True
@@ -281,7 +295,7 @@ def test_pruning_resumes_scandir_iterator_with_strict_per_pass_bound(
 
     def _wrapped_scandir(path: Any) -> Any:
         is_shard_dir = Path(path).parent == cache.shards_dir
-        wrapped = _CountingIter(real_scandir(path), count_entries=is_shard_dir)
+        wrapped = _CountingIter(real_scandir(path), track_stats=is_shard_dir)
         holders.append(wrapped)
         return wrapped
 
@@ -289,9 +303,9 @@ def test_pruning_resumes_scandir_iterator_with_strict_per_pass_bound(
 
     total_removed = 0
     for _ in range(10):
-        cur_count["n"] = 0
+        cur_stats["n"] = 0
         total_removed += cache._prune_expired_pass(now=now)
-        pass_entry_counts.append(cur_count["n"])
+        pass_stat_counts.append(cur_stats["n"])
         if all(not art.exists() for art in expired):
             break
     monkeypatch.setattr(os, "scandir", real_scandir)
@@ -300,8 +314,9 @@ def test_pruning_resumes_scandir_iterator_with_strict_per_pass_bound(
     assert all(not art.exists() for art in expired)
     assert len(list(cache.cache_dir.glob("*-gen.json"))) == gen_count
     assert all(h.closed for h in holders)
-    # Every pass stayed strictly bounded at per_pass_limit (+1 for StopIteration boundary check).
-    assert all(c <= per_pass_limit + 1 for c in pass_entry_counts)
+    # Every pass stayed strictly bounded at per_pass_limit candidate stat calls.
+    assert all(c <= per_pass_limit for c in pass_stat_counts)
+    assert len(pass_stat_counts) >= 3
     cache.close()
 
 
