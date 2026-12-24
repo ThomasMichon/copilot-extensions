@@ -1,0 +1,9 @@
+{
+  "comment": "Add universal space organization-preferences directive and recognize space-provided preference profiles and HTML sidecar JSON defaults",
+  "changes": [
+    {
+      "plugin": "agent-conduct-guidance",
+      "type": "patch"
+    }
+  ]
+}
