@@ -32,7 +32,7 @@ from .repo_config import ResolvedRepoConfig
 from .standalone_cli import (
     emit_error,
     resolve_cwd,
-    resolve_pr_target,
+    resolve_pr_target_with_master,
     resolve_project,
     resolve_target,
     run_author_capabilities,
@@ -339,7 +339,8 @@ def run_update(
             raise ValueError("update requires at least one of --push, --title, --body, --body-file, or --reviewer")
 
         # Validate target PR, checkout remote binding, and metadata inputs BEFORE pushing.
-        repo, number, config = resolve_pr_target(args, verb="update", state_root=root)
+        repo, number, config, mc = resolve_pr_target_with_master(args, verb="update", state_root=root)
+        m_cfg = getattr(args, "master_config", None)
         driver = get_protocol_driver(config.protocol)
         allow_mentions = bool(getattr(args, "allow_mentions", False))
         raw_title = getattr(args, "title", None)
@@ -392,7 +393,7 @@ def run_update(
         if not has_metadata:
             if push_result is None:
                 raise RuntimeError("update --push did not produce a push result")
-            notify_master_refresh_hint(repo, number, config=config, state_root=root)
+            notify_master_refresh_hint(repo, number, config=config, state_root=root, master_config=m_cfg, master_client=mc)
             out = {"ok": True, "repo": repo, "number": number, "push": push_result}
             if json_mode:
                 print(json.dumps(out, indent=2, sort_keys=True))
@@ -421,8 +422,8 @@ def run_update(
                 result["error"] = "; ".join(errors)
         if push_result is not None:
             result["push"] = push_result
-        enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root)
-        notify_master_refresh_hint(repo, number, config=config, state_root=root)
+        enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg, master_client=mc)
+        notify_master_refresh_hint(repo, number, config=config, state_root=root, master_config=m_cfg, master_client=mc)
         if reviewer_failed:
             if json_mode:
                 print(json.dumps(result, indent=2, sort_keys=True))
@@ -463,14 +464,15 @@ def run_ready(
                 raise ValueError("--dry-run is disabled for ready")
             print(json.dumps(build_mutation_dry_run(args).to_dict(), indent=2, sort_keys=True))
             return 0
-        repo, number, config = resolve_pr_target(args, verb="ready", state_root=root)
+        repo, number, config, mc = resolve_pr_target_with_master(args, verb="ready", state_root=root)
+        m_cfg = getattr(args, "master_config", None)
         driver = get_protocol_driver(config.protocol)
         result = driver.mark_ready(repo, number, config=config)
         result.setdefault("ok", True)
         sub_res = enroll_for_author_lifecycle(
-            repo, number, config=config, watch_request=watch_request, state_root=root,
+            repo, number, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg, master_client=mc,
         )
-        notify_master_refresh_hint(repo, number, config=config, state_root=root)
+        notify_master_refresh_hint(repo, number, config=config, state_root=root, master_config=m_cfg, master_client=mc)
         sub_obj = sub_res.get("subscription") if isinstance(sub_res, dict) else None
         if isinstance(sub_obj, dict):
             result["subscription_id"] = sub_obj.get("subscription_id")
@@ -498,16 +500,17 @@ def run_nudge(
                 raise ValueError("--dry-run is disabled for nudge")
             print(json.dumps(build_mutation_dry_run(args).to_dict(), indent=2, sort_keys=True))
             return 0
-        repo, number, config = resolve_pr_target(args, verb="nudge", state_root=root)
+        repo, number, config, mc = resolve_pr_target_with_master(args, verb="nudge", state_root=root)
+        m_cfg = getattr(args, "master_config", None)
         driver = get_protocol_driver(config.protocol)
         result = driver.request_review(repo, number, reviewer=config.reviewer, config=config)
         nudge_failed = result.get("supported") is False or result.get("requested") is False
         result["ok"] = not nudge_failed
         if not nudge_failed:
             sub_res = enroll_for_author_lifecycle(
-                repo, number, config=config, watch_request=watch_request, state_root=root,
+                repo, number, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg, master_client=mc,
             )
-            notify_master_refresh_hint(repo, number, config=config, state_root=root)
+            notify_master_refresh_hint(repo, number, config=config, state_root=root, master_config=m_cfg, master_client=mc)
             sub_obj = sub_res.get("subscription") if isinstance(sub_res, dict) else None
             if isinstance(sub_obj, dict):
                 result["subscription_id"] = sub_obj.get("subscription_id")
@@ -549,7 +552,8 @@ def run_comment(
             side=getattr(args, "side", None),
             thread_id=getattr(args, "thread", None),
         )
-        repo, number, config = resolve_pr_target(args, verb="comment", state_root=root)
+        repo, number, config, mc = resolve_pr_target_with_master(args, verb="comment", state_root=root)
+        m_cfg = getattr(args, "master_config", None)
         driver = get_protocol_driver(config.protocol)
         if is_dry:
             return execute_comment_dry_run(
@@ -584,8 +588,8 @@ def run_comment(
                 post_kwargs["commit_sha"] = observed_head
         result = driver.post_comment(repo, number, body, config=config, **post_kwargs)
         result.setdefault("ok", True)
-        enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root)
-        notify_master_refresh_hint(repo, number, config=config, state_root=root)
+        enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg, master_client=mc)
+        notify_master_refresh_hint(repo, number, config=config, state_root=root, master_config=m_cfg, master_client=mc)
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
         emit_create_or_merge_error(
             str(exc), json_mode=json_mode, is_dry=is_dry,
@@ -637,7 +641,8 @@ def run_review(
             if comments_file is not None
             else ()
         )
-        repo, number, config = resolve_pr_target(args, verb="review", state_root=root)
+        repo, number, config, mc = resolve_pr_target_with_master(args, verb="review", state_root=root)
+        m_cfg = getattr(args, "master_config", None)
         driver = get_protocol_driver(config.protocol)
         if is_dry:
             return execute_review_dry_run(
@@ -664,9 +669,9 @@ def run_review(
         result.setdefault("ok", True)
         # Automatically enroll single-PR reviewer lifetime subscription until merge/close/abandon.
         sub_res = enroll_for_review_lifecycle(
-            repo, number, config=config, watch_request=watch_request, state_root=root,
+            repo, number, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg, master_client=mc,
         )
-        notify_master_refresh_hint(repo, number, config=config, state_root=root)
+        notify_master_refresh_hint(repo, number, config=config, state_root=root, master_config=m_cfg, master_client=mc)
         sub_obj = sub_res.get("subscription") if isinstance(sub_res, dict) else None
         if isinstance(sub_obj, dict):
             result["subscription_id"] = sub_obj.get("subscription_id")
@@ -708,7 +713,8 @@ def run_thread_resolution(
                 "requires an explicit --worktrees-command"
             )
         raw_status = getattr(args, "status", None)
-        repo, number, config = resolve_pr_target(args, verb=str(args.command), state_root=root)
+        repo, number, config, mc = resolve_pr_target_with_master(args, verb=str(args.command), state_root=root)
+        m_cfg = getattr(args, "master_config", None)
         driver = get_protocol_driver(config.protocol)
         if is_dry:
             return execute_thread_resolution_dry_run(
@@ -741,9 +747,9 @@ def run_thread_resolution(
         )
         result.setdefault("ok", True)
         sub_res = enroll_for_review_lifecycle(
-            repo, number, config=config, watch_request=watch_request, state_root=root,
+            repo, number, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg, master_client=mc,
         )
-        notify_master_refresh_hint(repo, number, config=config, state_root=root)
+        notify_master_refresh_hint(repo, number, config=config, state_root=root, master_config=m_cfg, master_client=mc)
         sub_obj = sub_res.get("subscription") if isinstance(sub_res, dict) else None
         if isinstance(sub_obj, dict):
             result["subscription_id"] = sub_obj.get("subscription_id")
@@ -793,7 +799,8 @@ def run_close_or_abandon(
             raise ValueError(
                 f"{args.command} requires explicit --confirm to close the pull request without merging"
             )
-        repo, number, config = resolve_pr_target(args, verb=str(args.command), state_root=root)
+        repo, number, config, mc = resolve_pr_target_with_master(args, verb=str(args.command), state_root=root)
+        m_cfg = getattr(args, "master_config", None)
         driver = get_protocol_driver(config.protocol)
         _verify_expected_head(driver, repo, number, getattr(args, "expected_head", None), config=config)
         if is_abandon:
@@ -810,8 +817,8 @@ def run_close_or_abandon(
         result.setdefault("ok", True)
         result.setdefault("repo", repo)
         result.setdefault("number", number)
-        retired = retire_for_pr(repo, number, config=config, watch_request=watch_request, state_root=root)
-        notify_master_refresh_hint(repo, number, config=config, state_root=root)
+        retired = retire_for_pr(repo, number, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg, master_client=mc)
+        notify_master_refresh_hint(repo, number, config=config, state_root=root, master_config=m_cfg, master_client=mc)
         result["retired_subscriptions"] = retired
         if mark_local_tracked_pr_closed(
             resolve_cwd(args),
