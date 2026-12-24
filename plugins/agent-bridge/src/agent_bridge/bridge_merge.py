@@ -80,7 +80,7 @@ def merge_rows(rows: list[dict[str, Any]]) -> tuple[dict[str, Any], bool]:
             managed,
             key=lambda row: (bool(row.get("managed_session_id")), row.get("live") is True),
         )
-        for field in ("hosting", "transport", "transport_host"):
+        for field in ("hosting", "hosting_reason", "transport", "transport_host"):
             if field in execution:
                 merged[field] = execution[field]
     ambiguous = conflict or (not active and len(retained_ids) > 1)
