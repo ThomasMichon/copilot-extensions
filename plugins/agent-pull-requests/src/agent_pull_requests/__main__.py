@@ -536,11 +536,11 @@ def _watch_request(
             result["ambiguous_cancellation"] = True
         return result
 
-    if kind in ("register", "unregister", "ensure_subscription", "retire_subscription") or (
+    if kind in ("register", "unregister", "ensure_subscription", "retire_subscription", "pr_cache_put", "pr_cache_invalidate") or (
         kind == "cached_snapshot" and payload.get("ensure_temp")
     ) or kind == "qualify_target":
         req_key = uuid.uuid4().hex
-    elif kind in ("list_subscriptions", "cached_snapshot"):
+    elif kind in ("list_subscriptions", "cached_snapshot", "pr_cache_get"):
         req_key = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     else:
         req_key = f"{payload.get('repo', '')}#{payload.get('number', '')}"
