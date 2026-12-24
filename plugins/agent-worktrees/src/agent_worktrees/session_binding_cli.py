@@ -321,6 +321,8 @@ def cmd_register_session(args: argparse.Namespace) -> int:
             )
             if result.get("ok") is not True:
                 raise ValueError(result.get("message") or "Hosted activation was not registered")
+            from . import session_guidance_refresh
+            session_guidance_refresh.refresh_after_register(path, args.session_id, source="resume")
             return 0
         except Exception as exc:
             output.err(f"Failed to register hosted activation: {exc}")
@@ -581,6 +583,12 @@ def cmd_register_session(args: argparse.Namespace) -> int:
                 "acknowledges the handoff."
             )
         _emit_register_session_result(args, {"additionalContext": message})
+    elif getattr(args, "hook_payload", None) is None and not getattr(args, "stdin", False):
+        from . import session_guidance_refresh
+        session_guidance_refresh.refresh_after_register(
+            record, session_id, pane_id=pane_id,
+            mux_session=(recovered_mux.get("session_name") if recovered_mux else None),
+        )
     return 0
 
 

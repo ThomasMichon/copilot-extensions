@@ -294,6 +294,17 @@ class _SessionResumeMixin:
                 from . import worktree_lineage
 
                 if current() is None:
+                    if (
+                        session.target.type == "local"
+                        and session.target.worktree_id
+                        and session.acp_session_id
+                    ):
+                        worktree_lineage.register_session(
+                            session.target.worktree_id,
+                            session.acp_session_id,
+                            pid=session.pid,
+                            worktree_dir=session.target.cwd,
+                        )
                     return
                 try:
                     if session.target.worktree_id is None or session.acp_session_id is None:
