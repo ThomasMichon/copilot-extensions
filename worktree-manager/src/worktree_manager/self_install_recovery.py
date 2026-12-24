@@ -851,7 +851,7 @@ def settle_pending_manager_publication(
 ) -> tuple[str | None, str | None] | None:
     """Settle an attributable older Manager publication before admitting fresh inputs."""
     from . import self_install as owner
-    from .self_install_recovery_targets import check_local_journal_bindings, launcher_names, local_pending_targets
+    from .self_install_recovery_targets import check_local_journal_bindings, launcher_names, local_pending_targets, restore_committed_frontdoor_proof
 
     if project_attempt is None:
         if record_settlement is not None or settlement_known:
@@ -902,6 +902,7 @@ def settle_pending_manager_publication(
             if before_reconcile is not None:
                 before_reconcile()
             before = runtime.current_version(bound_root, _tolerate_slot_error=True)
+            restore_committed_frontdoor_proof(bound_root, targets, all_records, runtime, publication)
             if settlement_known:
                 pending.reconciled.update(all_records)
                 pending.discard()

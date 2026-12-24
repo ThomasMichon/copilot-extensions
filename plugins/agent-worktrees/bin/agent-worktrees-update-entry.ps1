@@ -491,9 +491,8 @@ foreach ($_registration in $_updateRegistrations) {
         throw 'Control-plane provider registration is indirect.'
     }
     $_canonical = $_registration.Name -ieq 'worktree-manager.json'
-    $_registrationText = [IO.File]::ReadAllText($_registration.FullName)
     $_provider = $null
-    try { $_provider = $_registrationText | ConvertFrom-Json -ErrorAction Stop }
+    try { $_provider = [IO.File]::ReadAllText($_registration.FullName) | ConvertFrom-Json -ErrorAction Stop }
     catch { if (-not $_canonical) { throw } }
     $_name = if ($_provider -and $_provider.PSObject.Properties['provider']) { $_provider.provider } else { '' }
     if ($_canonical) {

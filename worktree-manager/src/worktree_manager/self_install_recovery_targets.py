@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import importlib
 import os
 from collections.abc import Callable
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 MANAGER_COMMANDS = ("worktree-manager", "worktree-manager-install")
@@ -45,3 +48,68 @@ def check_local_journal_bindings(
             for other in peers
         ):
             raise ValueError(f"Manager root-local journal belongs to another transaction: {path}")
+
+
+def restore_committed_frontdoor_proof(
+    root: Path, targets: list[Path], records: dict[Path, dict[str, Any]], runtime: ModuleType, publication: ModuleType,
+) -> None:
+    """Rebuild lost ownership before the launcher journals are retired."""
+    from .self_install_recovery import _verified_recovery_slot
+    from .self_install_selector_recovery import SelectorsNotCommitted, selector_disposition
+
+    generation = runtime.current_version(root, _tolerate_slot_error=True)
+    if not generation or runtime.read_last_known_good(root) != generation:
+        return
+    shared = {
+        path: records[path] for path in targets if path in records
+        and records[path].get("generation") == generation and "replacement" in records[path]
+    }
+    if not shared:
+        return
+    ownership = importlib.import_module("runtime_uninstall")
+    try:
+        _, prior = ownership._read_frontdoor_proof(root, publication)
+    except (OSError, ValueError):
+        prior = {}
+    if prior.get("generation") == generation and all(
+        prior["frontdoors"].get(path.name) == record["replacement"]
+        and publication.state_path(path) == publication.PhysicalState.parse(record["replacement"])
+        for path, record in shared.items()
+    ):
+        return
+
+    def committed(path: Path, record: dict[str, Any]) -> bool:
+        try:
+            selector_disposition(
+                path, root, record, publication, unpublished=False,
+                resume_cutover=lambda *_: False, commit_only=True,
+            )
+        except SelectorsNotCommitted:
+            return False
+        return True
+
+    observed = [committed(path, record) for path, record in shared.items()]
+    if not any(observed):
+        return
+    if not all(observed):
+        raise ValueError("Manager launcher journals disagree on selector commit")
+    slot = _verified_recovery_slot(runtime, root, generation)
+    created = {path: publication.PhysicalState.parse(record["replacement"]) for path, record in shared.items()}
+    expected_names = ownership._shared_frontdoor_names(slot)
+    if prior.get("generation") == generation:
+        for path in targets:
+            if path not in created and path.name in expected_names and path.name in prior["frontdoors"]:
+                created[path] = publication.PhysicalState.parse(prior["frontdoors"][path.name])
+    if {path.name for path in created} != expected_names:
+        raise ValueError("Committed Manager launcher journals do not prove the complete ownership set")
+    previous = prior.get("generation")
+    if isinstance(previous, str):
+        digest = hashlib.sha256((previous + "\n").encode()).hexdigest()
+        if any((record["selectors"].get("current-version") or {}).get("digest") != digest for record in shared.values()):
+            previous = None
+    ownership.record_frontdoor_publication(root, generation, created, previous=previous)
+    _, proof = ownership._read_frontdoor_proof(root, publication)
+    if proof.get("generation") != generation or {
+        name: publication.PhysicalState.parse(state) for name, state in proof["frontdoors"].items()
+    } != {path.name: state for path, state in created.items()}:
+        raise ValueError("Committed Manager launcher ownership was not recorded; journals retained")

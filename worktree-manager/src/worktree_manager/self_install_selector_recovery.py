@@ -14,9 +14,13 @@ SELECTORS = ("current-version", "last-known-good")
 Disposition = Literal["commit", "rollback", "resume"]
 
 
+class SelectorsNotCommitted(ValueError):
+    """A read-only check did not establish completed selector publication."""
+
+
 def selector_disposition(
     path: Path, root: Path | None, record: dict[str, Any], publication: ModuleType, *,
-    unpublished: bool, resume_cutover: Callable[[Path, str, dict[str, Any], ModuleType], bool],
+    unpublished: bool, resume_cutover: Callable[[Path, str, dict[str, Any], ModuleType], bool], commit_only: bool = False,
 ) -> Disposition:
     selectors, generation = record.get("selectors"), record.get("generation")
     if (
@@ -32,10 +36,14 @@ def selector_disposition(
               for name, value in selectors.items()}
     current = {name: publication.state_path(root / name) for name in SELECTORS}
     if current == before:
+        if commit_only:
+            raise SelectorsNotCommitted()
         return "resume" if resume_cutover(root, generation, record, publication) else "rollback"
     digest = hashlib.sha256((generation + "\n").encode()).hexdigest()
     committed = all(state is not None and state != before[name] and state.digest == digest
                     for name, state in current.items())
+    if commit_only and not committed:
+        raise SelectorsNotCommitted()
     context = record.get("context")
     if isinstance(context, str) and re.fullmatch(r"manager-selection-[a-zA-Z0-9_-]+", context):
         workspace = root / ".installer-inputs" / context
@@ -47,6 +55,7 @@ def selector_disposition(
             return _recover_selector_receipts(
                 root, workspace, before, current, digest, publication,
                 lambda: resume_cutover(root, generation, record, publication),
+                commit_only=commit_only,
             )
     if "context" not in record and committed:
         return "commit"
@@ -55,7 +64,7 @@ def selector_disposition(
 
 def _recover_selector_receipts(
     root: Path, workspace: Path, before: dict[str, Any], current: dict[str, Any], digest: str,
-    publication: ModuleType, resume_cutover: Callable[[], bool],
+    publication: ModuleType, resume_cutover: Callable[[], bool], *, commit_only: bool,
 ) -> Disposition:
     bound, entries = publication.read_context(workspace / "context.json")
     paths = {name: root / name for name in SELECTORS}
@@ -88,6 +97,8 @@ def _recover_selector_receipts(
             if all(current[name] is not None and current[name].digest == digest
                    and current[name] in written.get(target, ()) for name, target in paths.items()):
                 return "commit"
+    if commit_only:
+        raise SelectorsNotCommitted()
     baseline = {}
     for name, target in paths.items():
         old, live = before[name], current[name]

@@ -641,6 +641,58 @@ def test_project_settlement_survives_interruption_before_journal_discard(
     ) is None
 
 
+@pytest.mark.parametrize("changed", [False, True])
+def test_committed_selector_recovery_restores_only_proven_launcher_ownership(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: bool,
+) -> None:
+    from worktree_manager import self_install_recovery as recovery
+
+    root = tmp_path / "manager"
+    prior = fixture_slot(root)
+    proof = root / removal.FRONTDOOR_PROOF
+    prior_proof = proof.read_bytes()
+    incoming = fixture_slot(root, "2.0.0")
+    for selector in ("current-version", "last-known-good"):
+        (root / selector).write_text(prior.name + "\n", encoding="utf-8")
+    proof.write_bytes(prior_proof)
+    token = "b" * 32
+    outcomes: list[str] = []
+    journals = {
+        si.local_bin() / name: recovery._journal(si.local_bin() / name)
+        for name in si._expected_binstub_contents(root=root)
+    }
+
+    def interrupt(*_args: object, **_kwargs: object) -> None:
+        assert si.current_version(root) == incoming.name
+        assert runtime.read_last_known_good(root) == incoming.name
+        assert proof.read_bytes() == prior_proof
+        raise RuntimeError("interrupted before recording frontdoor ownership")
+
+    with monkeypatch.context() as interrupted:
+        interrupted.setattr(removal, "record_frontdoor_publication", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted before recording"):
+            si._complete_slot(
+                incoming, incoming / "payload", incoming.name, root, previous=prior.name,
+                was_current=False, reused=True, project_attempt=token, record_settlement=outcomes.append,
+            )
+    expected = {path.name: json.loads(journal.read_bytes())["replacement"] for path, journal in journals.items()}
+    if changed:
+        next(iter(journals)).write_text("another publisher", encoding="utf-8")
+        with pytest.raises(ValueError, match="replacement changed"):
+            recovery.settle_pending_manager_publication(
+                root, recover_generation=incoming.name, project_attempt=token, record_settlement=outcomes.append,
+            )
+        assert all(path.exists() for path in journals.values())
+        assert proof.read_bytes() == prior_proof and not outcomes
+        return
+    assert recovery.settle_pending_manager_publication(
+        root, recover_generation=incoming.name, project_attempt=token, record_settlement=outcomes.append,
+    ) == (incoming.name, incoming.name)
+    recovered = json.loads(proof.read_bytes())
+    assert recovered["generation"] == incoming.name and recovered["frontdoors"] == expected
+    assert outcomes == ["reconciled"] and not any(path.exists() for path in journals.values())
+
+
 @pytest.mark.parametrize("failure", ["adoption", "selector", "launcher", "journal"])
 def test_project_installer_proves_no_effect_on_prepublication_refusal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,

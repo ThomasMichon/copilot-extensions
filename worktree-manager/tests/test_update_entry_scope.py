@@ -8,14 +8,101 @@ from argparse import Namespace
 from contextlib import nullcontext
 from pathlib import Path
 import runpy
+import sys
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 
 from worktree_manager import runtime_launchers
 
 _Admission = tuple[dict[str, Any], Path, Path, Path]
+
+
+@pytest.mark.parametrize("state", ["healthy", "foreign", "incomplete", "broken-launcher"])
+def test_bootstrap_update_routes_a_verified_application_to_its_own_updater(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str,
+) -> None:
+    from worktree_manager import update_driver_cli
+
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    import runtime_install
+    import runtime_install_inputs
+    import update_entry
+    import versioned_runtime
+
+    root = tmp_path / "manager"
+    slot = root / "versions" / "1.2.3"
+    python = slot / "python"
+    command = ["update", "--no-project-controller"]
+    args = Namespace(
+        root=root, payload=tmp_path / "source", command=["--", *command], source_digest=None,
+        repair_update=True, install_only=False, install_source=None,
+        update_participant=True, skip_instance_reconcile=False,
+    )
+    observed: list[tuple[str, Path]] = []
+    monkeypatch.setattr(update_entry, "_manager_installation", lambda _root, **_: (slot, slot, True, True))
+    monkeypatch.setattr(versioned_runtime, "is_complete", lambda *_: state != "incomplete")
+    monkeypatch.setattr(runtime_install_inputs, "application_updater_ready", lambda *_: state != "broken-launcher")
+
+    def settle(_args: Namespace, *, application: Path) -> None:
+        observed.append(("settle", application))
+
+    def ownership(_root: Path, _payload: Path, *, prepared_application: Path) -> None:
+        observed.append(("ownership", prepared_application))
+        if state == "foreign":
+            raise RuntimeError("foreign launcher preserved")
+
+    def raw_route(_payload: Path) -> NoReturn:
+        pytest.fail("application update entered raw repair")
+
+    def dispatch(argv: list[str], **_options: object) -> int:
+        assert argv[-2:] == command
+        assert argv[0] == str(python)
+        return 23
+
+    monkeypatch.setattr(runtime_install_inputs, "settle_repair_publication", settle)
+    monkeypatch.setattr(update_entry, "validate_manager_ownership", ownership)
+    monkeypatch.setattr(runtime_install, "_admit_repair_engine_source", raw_route)
+    monkeypatch.setattr(runtime_install.runtime, "slot_python", lambda *_: python)
+    monkeypatch.setattr(runtime_install.runtime, "retention_lease", lambda *_: nullcontext())
+    monkeypatch.setattr(update_driver_cli, "handoff_environment", lambda _argv: {})
+    monkeypatch.setattr(update_driver_cli, "request_source_anchor", lambda: str(tmp_path))
+    monkeypatch.setattr(runtime_install, "_dispatch_manager", dispatch)
+
+    if state == "healthy":
+        selected = runtime_install._install_payload(args)
+        assert selected == slot
+        assert runtime_install._finish(args, selected, command) == 23
+    else:
+        with pytest.raises(RuntimeError, match="foreign launcher" if state == "foreign" else "prepared application inputs"):
+            runtime_install._install_payload(args)
+    assert observed == ([] if state == "incomplete" else [("settle", slot), ("ownership", slot)])
+
+
+@pytest.mark.parametrize("launcher_state", ["missing", "fails-to-start", "ready"])
+def test_application_handoff_probes_the_selected_native_launcher(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launcher_state: str,
+) -> None:
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    import runtime_install_inputs
+    import versioned_runtime
+
+    root = tmp_path / "manager"
+    slot = root / "versions" / "1.2.3"
+    launcher = slot / ".runtime-bootstrap" / "runtime_launcher.py"
+    launcher.parent.mkdir(parents=True)
+    if launcher_state != "missing":
+        launcher.write_text(
+            "import sys\nassert sys.argv[1:] == ['-m', 'worktree_manager', '--version']\n"
+            f"raise SystemExit({int(launcher_state != 'ready')})\n",
+            encoding="utf-8",
+        )
+    monkeypatch.setattr(versioned_runtime, "slot_python", lambda *_: Path(sys.executable))
+    monkeypatch.setattr(versioned_runtime, "retention_lease", lambda *_: nullcontext())
+    assert runtime_install_inputs.application_updater_ready(root, slot) == (launcher_state == "ready")
 
 
 @pytest.fixture(params=[
@@ -225,6 +312,25 @@ def test_incompatible_repairs_refuse_before_pending_publication_is_touched(
         prepared = case in ("prepared-app", "incomplete")
         settle(args, application=tmp_path / "prepared" if prepared else None)
         assert observed == (["recovery"] if prepared else ["target", "recovery"])
+
+
+@pytest.mark.parametrize("current", [None, b"\xff\n", b"missing-slot\n"])
+def test_raw_repair_refuses_application_last_known_good_without_a_runnable_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, current: bytes | None,
+) -> None:
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    import runtime_install_selection
+
+    slot = tmp_path / "versions" / "1.2.3"
+    slot.mkdir(parents=True)
+    (slot / "application.json").write_text('{"name":"worktree-manager"}', encoding="utf-8")
+    (tmp_path / "last-known-good").write_text(slot.name + "\n", encoding="utf-8")
+    if current is not None:
+        (tmp_path / "current-version").write_bytes(current)
+    assert runtime_install_selection.runtime.resolve_python(tmp_path) is None
+    with pytest.raises(RuntimeError, match="requires prepared application inputs"):
+        runtime_install_selection.require_legacy_repair_target(tmp_path)
 
 
 @pytest.mark.parametrize("selection", [None, b"\xff\n", "invalid../version", "deleted-slot", "broken-interpreter"])

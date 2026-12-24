@@ -62,6 +62,11 @@ def _selected_manager(
         directory=control_plane_providers._machine_control_plane_providers_dir(),
         allow_unavailable_application=True,
     )
+    if (
+        manifest is None and diagnostic == "Selected control-plane provider 'worktree-manager' is not registered."
+        and not control_plane_providers._application_layout_selected() and _manager_endpoint(root) is not None
+    ):
+        return None, ""
     if manifest is not None and manifest.provider != "worktree-manager":
         return None, "selected-provider-does-not-own-manager-mux"
     if not diagnostic and (

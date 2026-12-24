@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 
 
@@ -71,18 +72,46 @@ def reuse_application_for_update(args: argparse.Namespace) -> Path | None:
         return None
     root = args.root
     slot, named, application, package_bound = _manager_installation(root, require_package=False)
-    if (
-        not application or not package_bound or slot is None or slot != named
-        or not runtime.is_complete(root, slot.name) or runtime.resolve_python(root) is None
-    ):
+    if not application:
+        from runtime_install_selection import require_legacy_repair_target
+
+        require_legacy_repair_target(root)
         return None
+    if not package_bound or slot is None or slot != named or not runtime.is_complete(root, slot.name):
+        raise RuntimeError("Manager application recovery requires prepared application inputs")
     settle_repair_publication(args, application=slot)
     if _manager_installation(root) != (slot, named, True, True) or not runtime.is_complete(root, slot.name):
         raise RuntimeError("Manager application changed before bootstrap handoff")
     validate_update_request(args)
     validate_manager_ownership(root, args.payload, prepared_application=slot)
+    if not application_updater_ready(root, slot):
+        raise RuntimeError("Manager application updater is unavailable; repair requires prepared application inputs")
     args.selected_application_update = True
     return slot
+
+
+def application_updater_ready(root: Path, slot: Path) -> bool:
+    from agent_procutil.owned_process import run_caller_owned
+    from update_entry import _ordinary_within
+    import versioned_runtime as runtime
+
+    launcher = slot / ".runtime-bootstrap" / "runtime_launcher.py"
+    python = runtime.slot_python(root, slot.name)
+    if python is None:
+        return False
+    try:
+        _ordinary_within(launcher, slot)
+        if not launcher.is_file():
+            return False
+        with runtime.retention_lease(root, slot.name):
+            probe = run_caller_owned(
+                [str(python), "-I", "-S", "-B", "-X", "utf8", str(launcher), "-m", "worktree_manager", "--version"],
+                cwd=Path(root.anchor) if os.name == "nt" else root, env=dict(os.environ),
+                timeout=20, max_stdout_bytes=8192, max_stderr_bytes=8192,
+            )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return probe.returncode == 0
 
 
 def describe_source_inputs(args: argparse.Namespace, parser: argparse.ArgumentParser) -> bool:

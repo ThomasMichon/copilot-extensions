@@ -66,10 +66,13 @@ def base_python() -> Path:
     return Path(getattr(sys, "_base_executable", sys.executable)).resolve(strict=True)
 
 
-def selected_version(root: Path) -> str | None:
+def selected_version(root: Path, marker: str = "current-version") -> str | None:
     """Read ordinary old selection, never follow an unsafe historical name."""
+    selector = root / marker
+    if runtime._is_link(selector):
+        raise ValueError(f"Manager selector is indirect: {selector}")
     try:
-        selected = (root / "current-version").read_text(encoding="utf-8").strip()
+        selected = selector.read_text(encoding="utf-8").strip()
         runtime._validate_dev_previous_version(selected)
     except (OSError, ValueError):
         return None
@@ -80,9 +83,12 @@ def selected_version(root: Path) -> str | None:
 def require_legacy_repair_target(root: Path) -> None:
     from update_entry import manager_slot_is_application, manager_slot_package
 
-    versions = {selected_version(root)}
-    if python := runtime.resolve_python(root):
-        versions.add(python.relative_to(root / "versions").parts[0])
+    current = selected_version(root)
+    python = runtime.resolve_python(root)
+    effective = python.relative_to(root / "versions").parts[0] if python is not None else None
+    versions = {current, effective}
+    if effective is None or effective != current:
+        versions.add(selected_version(root, "last-known-good"))
     for version in filter(None, versions):
         slot = runtime.version_dir(root, version)
         if manager_slot_is_application(slot, manager_slot_package(slot)):

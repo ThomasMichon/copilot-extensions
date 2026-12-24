@@ -284,10 +284,14 @@ def test_missing_card_does_not_authorize_standalone_discovery_for_an_installed_m
     }
 
 
+@pytest.mark.parametrize("explicit", [False, True])
 def test_discovery_uses_existing_authenticated_endpoint(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, explicit: bool,
 ) -> None:
     monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(tmp_path))
+    if explicit:
+        monkeypatch.setenv("AGENT_WORKTREES_CONTROL_PLANE_PROVIDER", "worktree-manager")
+    monkeypatch.setattr(control_plane_providers, "_application_layout_selected", lambda: False)
     seen: list[tuple[str, dict[str, Any]]] = []
     def incumbent(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
         seen.append((kind, payload))
