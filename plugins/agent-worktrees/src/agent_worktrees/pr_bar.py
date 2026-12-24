@@ -43,6 +43,7 @@ from datetime import datetime, timezone
 from html.parser import HTMLParser
 from typing import Any
 
+from .pr_bypass_note import BYPASS_APPROVAL_LABEL, is_copilot_login
 from .pr_review_policy import latest_effective_reviews, outstanding_change_requests
 
 #: The login GitHub gives Copilot's pull-request reviewer.
@@ -134,6 +135,47 @@ def _ci(snap: Snapshot) -> Clause:
 
 #: Review states that are in effect: a dismissed or still-pending review isn't.
 _EFFECTIVE = ("APPROVED", "CHANGES_REQUESTED", "COMMENTED")
+#: Copilot placeholder bodies posted when review execution failed or was rate-limited.
+_COPILOT_UNAVAILABLE_PATTERNS = (
+    re.compile(
+        r"^Copilot was unable to review this pull request due to rate limiting\."
+        r"(?: Please try again later\.)?"
+        r"(?: (?:See|Learn more(?: at)?)\s+\[[^\]]+\]\(https://docs\.github\.com/[^\s)]+\)(?: for details)?\.)?$",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"^Copilot encountered an error and was unable to review this pull request\."
+        r"(?: You can try again by re-requesting a review\.)?$",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _matches_reviewer(author: object, reviewer: str) -> bool:
+    if is_copilot_login(reviewer):
+        return is_copilot_login(author)
+    return isinstance(author, str) and author.lower() == reviewer.lower()
+
+
+def is_copilot_placeholder_review(review: dict[str, Any]) -> bool:
+    """True when *review* is a Copilot unavailable/rate-limited placeholder, not a completed review."""
+    if not is_copilot_login(review.get("author")):
+        return False
+    if review.get("state") not in ("COMMENTED", "APPROVED"):
+        return False
+    raw_body = review.get("body")
+    if not isinstance(raw_body, str):
+        return False
+    body = " ".join(raw_body.split())
+    return bool(body) and any(pattern.fullmatch(body) for pattern in _COPILOT_UNAVAILABLE_PATTERNS)
+
+
+def _is_effective_reviewer_review(review: dict[str, Any], reviewer: str) -> bool:
+    return (
+        _matches_reviewer(review.get("author"), reviewer)
+        and review.get("state") in _EFFECTIVE
+        and not is_copilot_placeholder_review(review)
+    )
 
 
 def _order(review: dict[str, Any]) -> tuple[str, int]:
@@ -144,22 +186,47 @@ def _order(review: dict[str, Any]) -> tuple[str, int]:
 
 
 def _latest_by(snap: Snapshot, login: str) -> dict[str, Any] | None:
-    mine = [r for r in snap.reviews if (r.get("author") or "").lower() == login.lower()
-            and r.get("state") in _EFFECTIVE]
+    mine = [r for r in snap.reviews if _is_effective_reviewer_review(r, login)]
     return max(mine, key=_order) if mine else None
+
+
+def _latest_placeholder_on_head(snap: Snapshot, reviewer: str) -> dict[str, Any] | None:
+    placeholders = [
+        r for r in snap.reviews
+        if _matches_reviewer(r.get("author"), reviewer)
+        and r.get("commit") == snap.head
+        and is_copilot_placeholder_review(r)
+    ]
+    return max(placeholders, key=_order) if placeholders else None
 
 
 def _review_on_head(snap: Snapshot, reviewer: str) -> Clause:
     if "reviews" in snap.errors:
         return Clause("review_on_head", "unknown", error=snap.errors["reviews"])
     latest = _latest_by(snap, reviewer)
+    if latest is not None and latest.get("commit") == snap.head:
+        return Clause("review_on_head", "met", f"{reviewer} reviewed {_short(snap.head)} at {latest.get('at')}")
+    placeholder = _latest_placeholder_on_head(snap, reviewer)
+    if placeholder is not None:
+        if latest is None:
+            return Clause(
+                "review_on_head",
+                "pending",
+                f"{reviewer} was unable to review {_short(snap.head)} at {placeholder.get('at')} "
+                "(placeholder review ignored; request a new review)",
+            )
+        return Clause(
+            "review_on_head",
+            "pending",
+            f"{reviewer} was unable to review {_short(snap.head)} at {placeholder.get('at')} "
+            f"(placeholder review ignored; latest completed review is on {_short(latest.get('commit', ''))}; "
+            "request a new review)",
+        )
     if latest is None:
         return Clause("review_on_head", "pending", f"no review by {reviewer} yet")
-    if latest.get("commit") != snap.head:
-        return Clause("review_on_head", "pending",
-                      f"{reviewer}'s latest review ({latest.get('at')}) is on "
-                      f"{_short(latest.get('commit', ''))}; the head is {_short(snap.head)}")
-    return Clause("review_on_head", "met", f"{reviewer} reviewed {_short(snap.head)} at {latest.get('at')}")
+    return Clause("review_on_head", "pending",
+                  f"{reviewer}'s latest review ({latest.get('at')}) is on "
+                  f"{_short(latest.get('commit', ''))}; the head is {_short(snap.head)}")
 
 
 _OPEN_COUNT = re.compile(r"\b(?:(\d+)|no)\s+open\s+(?:findings?|issues?)\b", re.IGNORECASE)
@@ -379,7 +446,7 @@ def _is_human(review: dict[str, Any], snap: Snapshot, reviewer: str) -> bool:
     reviewer of record still counts: their change request is a human one."""
     low = (review.get("author") or "").lower()
     return bool(low) and not review.get("bot") and not low.endswith("[bot]") \
-        and low not in (COPILOT_REVIEWER, (snap.author or "").lower())
+        and not is_copilot_login(low) and low != (snap.author or "").lower()
 
 
 def _humans(snap: Snapshot, reviewer: str) -> Clause:
@@ -416,7 +483,7 @@ def _open(thread: dict[str, Any]) -> bool:
 
 
 def _reviewer_open(snap: Snapshot, reviewer: str) -> int:
-    return sum(1 for t in snap.threads if _open(t) and (t.get("author") or "").lower() == reviewer.lower())
+    return sum(1 for t in snap.threads if _open(t) and _matches_reviewer(t.get("author"), reviewer))
 
 
 def _outstanding_change_requests(snap: Snapshot) -> list[str]:
@@ -437,7 +504,8 @@ def _policy(snap: Snapshot, policy: dict[str, Any] | None) -> Clause:
         Review(id=int(r.get("id") or i + 1), state=r.get("state") or "", user=r.get("author") or "",
                submitted_at=r.get("at") or "", commit_id=r.get("commit") or "",
                dismissed=r.get("state") == "DISMISSED")
-        for i, r in enumerate(snap.reviews))
+        for i, r in enumerate(snap.reviews)
+        if not is_copilot_placeholder_review(r))
     state = classify_state(
         PRSnapshot(pr_state="closed" if snap.state in ("CLOSED", "MERGED") else "open",
                    merged=snap.state == "MERGED", head_sha=snap.head, reviews=reviews,
@@ -486,7 +554,6 @@ def _bypass_review_basis(snap: Snapshot, policy: dict[str, Any]) -> str:
     """The self-merge approval basis: the provider affirmed this actor may bypass
     the unmet required review, the repo's configured reviewer is Copilot, and
     Copilot's latest review is on the head. Never for a demoted actor."""
-    from .pr_bypass_note import BYPASS_APPROVAL_LABEL, is_copilot_login
     if policy.get("review_bypass") is not True or policy.get("human_approval_required"):
         return ""
     reviewer = policy.get("bypass_reviewer") or ""
