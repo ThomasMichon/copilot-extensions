@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -12,6 +13,7 @@ from typing import Any
 from .token_cache import (
     DEFAULT_MAX_TTL_S,
     TokenCacheStore,
+    azure_config_dir,
     azure_profile_fingerprint,
     is_token_cache_disabled,
 )
@@ -45,22 +47,26 @@ def acquire_token(
 ) -> dict[str, Any]:
     """Acquire a short-lived token across processes via VaultService or protected disk cache."""
     prov = provider.strip().lower()
-    profile_fp = azure_profile_fingerprint() if prov == "az" else ""
+    az_dir = azure_config_dir() if prov == "az" else None
+    profile_fp = azure_profile_fingerprint(az_dir) if prov == "az" else ""
     if use_service and cache_dir is None and not is_token_cache_disabled():
-        resp = _try_service(
-            {
-                "action": "token-cache",
-                "op": "get",
-                "provider": prov,
-                "resource": resource,
-                "refresh": bool(force_refresh),
-                "profile_fp": profile_fp,
-            }
-        )
-        if resp is not None:
+        req: dict[str, Any] = {
+            "action": "token-cache",
+            "op": "get",
+            "provider": prov,
+            "resource": resource,
+            "refresh": bool(force_refresh),
+            "profile_fp": profile_fp,
+        }
+        if az_dir is not None:
+            req["az_config_dir"] = str(az_dir)
+        resp = _try_service(req)
+        if resp is not None and resp.get("code") != "az_profile_mismatch":
             return {**resp, "transport": "service"}
     store = TokenCacheStore(cache_dir=cache_dir)
-    result = store.get_or_mint(prov, resource, force_refresh=force_refresh, profile_fp=profile_fp)
+    result = store.get_or_mint(
+        prov, resource, force_refresh=force_refresh, profile_fp=profile_fp, az_dir=az_dir,
+    )
     return {**result, "transport": "disk"}
 
 
@@ -75,31 +81,49 @@ def store_token(
 ) -> dict[str, Any]:
     """Store a caller-supplied short-lived token in the cross-process cache."""
     prov = provider.strip().lower()
-    profile_fp = azure_profile_fingerprint() if prov == "az" else ""
+    if type(ttl_seconds) is bool or not math.isfinite(float(ttl_seconds)) or float(ttl_seconds) <= 0:
+        return {
+            "ok": False,
+            "provider": prov,
+            "resource": resource,
+            "error": "ttl_seconds must be a finite positive number",
+            "transport": "none",
+        }
+    az_dir = azure_config_dir() if prov == "az" else None
+    profile_fp = azure_profile_fingerprint(az_dir) if prov == "az" else ""
     if use_service and cache_dir is None and not is_token_cache_disabled():
-        resp = _try_service(
-            {
-                "action": "token-cache",
-                "op": "put",
-                "provider": prov,
-                "resource": resource,
-                "access_token": token,
-                "ttl_seconds": float(ttl_seconds),
-                "profile_fp": profile_fp,
-            },
-            timeout=5.0,
-        )
+        req: dict[str, Any] = {
+            "action": "token-cache",
+            "op": "put",
+            "provider": prov,
+            "resource": resource,
+            "access_token": token,
+            "ttl_seconds": float(ttl_seconds),
+            "profile_fp": profile_fp,
+        }
+        if az_dir is not None:
+            req["az_config_dir"] = str(az_dir)
+        resp = _try_service(req, timeout=5.0)
         if resp is not None:
             return {**resp, "transport": "service"}
     store = TokenCacheStore(cache_dir=cache_dir)
     now = time.time()
-    stored = store.put(prov, resource, token, now + float(ttl_seconds), profile_fp=profile_fp, now=now)
+    stored = store.put(
+        prov,
+        resource,
+        token,
+        now + float(ttl_seconds),
+        profile_fp=profile_fp,
+        az_dir=az_dir,
+        now=now,
+        require_persist=True,
+    )
     if stored is None:
         return {
             "ok": False,
             "provider": prov,
             "resource": resource,
-            "error": "token cache disabled or token already expired",
+            "error": "token cache disabled, unwritable, or token already expired",
             "transport": "disk",
         }
     return {
@@ -118,24 +142,29 @@ def invalidate_token(
     use_service: bool = True,
     cache_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """Invalidate a cached short-lived token across both VaultService and disk storage."""
+    """Invalidate a cached short-lived token (disk first, then running VaultService)."""
     prov = provider.strip().lower()
-    profile_fp = azure_profile_fingerprint() if prov == "az" else ""
+    az_dir = azure_config_dir() if prov == "az" else None
+    profile_fp = azure_profile_fingerprint(az_dir) if prov == "az" else ""
+    # Always delete the protected disk entry before waiting on service IPC so a
+    # slow/wedged daemon can never leave a rejected token behind on disk.
+    disk_removed = TokenCacheStore(cache_dir=cache_dir).invalidate(
+        prov, resource, profile_fp=profile_fp, az_dir=az_dir,
+    )
     service_removed = False
     if use_service and cache_dir is None:
-        resp = _try_service(
-            {
-                "action": "token-cache",
-                "op": "invalidate",
-                "provider": prov,
-                "resource": resource,
-                "profile_fp": profile_fp,
-            },
-            timeout=5.0,
-        )
+        req: dict[str, Any] = {
+            "action": "token-cache",
+            "op": "invalidate",
+            "provider": prov,
+            "resource": resource,
+            "profile_fp": profile_fp,
+        }
+        if az_dir is not None:
+            req["az_config_dir"] = str(az_dir)
+        resp = _try_service(req, timeout=2.0)
         if resp is not None and resp.get("ok"):
             service_removed = bool(resp.get("removed", False))
-    disk_removed = TokenCacheStore(cache_dir=cache_dir).invalidate(prov, resource, profile_fp=profile_fp)
     return {
         "ok": True,
         "provider": prov,

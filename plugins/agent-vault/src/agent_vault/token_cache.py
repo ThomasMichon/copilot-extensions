@@ -23,6 +23,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import os
 import shutil
 import stat
@@ -31,7 +32,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeGuard
 
 from agent_procutil import no_window_kwargs
 
@@ -98,8 +99,12 @@ def _default_profile_fingerprint(provider: str, *, az_dir: Path | None = None) -
     return ""
 
 
+def _is_finite_number(value: object) -> TypeGuard[int | float]:
+    return isinstance(value, (int, float)) and type(value) is not bool and math.isfinite(float(value))
+
+
 def _cache_key(provider: str, resource: str, profile_fp: str) -> str:
-    raw = f"{provider}|{resource}|{profile_fp}".encode("utf-8")
+    raw = json.dumps([provider, resource, profile_fp], separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:32]
 
 
@@ -242,6 +247,7 @@ def _mint_az_access_token(
     resource: str,
     *,
     now: float,
+    az_dir: Path | None = None,
     max_ttl_s: float = DEFAULT_MAX_TTL_S,
     expiry_margin_s: float = DEFAULT_EXPIRY_MARGIN_S,
 ) -> tuple[str | None, float, str]:
@@ -257,6 +263,10 @@ def _mint_az_access_token(
         "--output",
         "json",
     ]
+    run_env: dict[str, str] | None = None
+    if az_dir is not None:
+        run_env = dict(os.environ)
+        run_env["AZURE_CONFIG_DIR"] = str(az_dir)
     try:
         proc = subprocess.run(  # noqa: S603 - fixed az account get-access-token invocation
             argv,
@@ -266,6 +276,7 @@ def _mint_az_access_token(
             errors="replace",
             check=False,
             timeout=30.0,
+            env=run_env,
             **no_window_kwargs(),
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -296,8 +307,9 @@ class TokenCacheStore:
         self._max_ttl_s = max_ttl_s
         self._expiry_margin_s = expiry_margin_s
         self._guard = threading.Lock()
-        self._mem: dict[str, tuple[str, float]] = {}
+        self._mem: dict[str, tuple[str, str, str, float]] = {}
         self._key_locks: dict[str, threading.Lock] = {}
+        self._invalidation_gen: dict[str, int] = {}
 
     @property
     def cache_dir(self) -> Path:
@@ -310,6 +322,10 @@ class TokenCacheStore:
                 lock = threading.Lock()
                 self._key_locks[key] = lock
             return lock
+
+    def _gen_for(self, key: str) -> int:
+        with self._guard:
+            return self._invalidation_gen.get(key, 0)
 
     def _entry_path(self, key: str) -> Path:
         ext = ".dpapi" if config.IS_WINDOWS else ".json"
@@ -330,11 +346,12 @@ class TokenCacheStore:
             return None
         token = data.get("access_token")
         valid_until = data.get("valid_until")
-        if not isinstance(token, str) or not token.strip() or not isinstance(valid_until, (int, float)):
+        if not isinstance(token, str) or not token.strip() or not _is_finite_number(valid_until):
             return None
-        if now >= float(valid_until):
+        deadline = float(valid_until)
+        if not _is_finite_number(now) or now >= deadline:
             return None
-        return token.strip(), float(valid_until)
+        return token.strip(), deadline
 
     def get(
         self,
@@ -353,16 +370,22 @@ class TokenCacheStore:
         fp = _default_profile_fingerprint(prov, az_dir=az_dir) if profile_fp is None else profile_fp
         key = _cache_key(prov, res, fp)
         cur = time.time() if now is None else now
+        if not _is_finite_number(cur):
+            return None
         with self._guard:
+            gen_before = self._invalidation_gen.get(key, 0)
             mem_entry = self._mem.get(key)
             if mem_entry is not None:
-                if cur < mem_entry[1]:
-                    return mem_entry
+                m_prov, m_res, m_tok, m_valid = mem_entry
+                if m_prov == prov and m_res == res and _is_finite_number(m_valid) and cur < m_valid:
+                    return m_tok, m_valid
                 self._mem.pop(key, None)
         disk_entry = self._read_disk(prov, res, key, now=cur)
         if disk_entry is not None:
             with self._guard:
-                self._mem[key] = disk_entry
+                if self._invalidation_gen.get(key, 0) != gen_before:
+                    return None
+                self._mem[key] = (prov, res, disk_entry[0], disk_entry[1])
             return disk_entry
         return None
 
@@ -376,6 +399,8 @@ class TokenCacheStore:
         profile_fp: str | None = None,
         az_dir: Path | None = None,
         now: float | None = None,
+        expected_gen: int | None = None,
+        require_persist: bool = False,
     ) -> float | None:
         """Store a short-lived token in memory and protected disk cache."""
         if is_token_cache_disabled():
@@ -383,16 +408,19 @@ class TokenCacheStore:
         prov = _normalize_identifier(provider, label="provider", max_len=64).lower()
         res = _normalize_identifier(resource, label="resource")
         cleaned_tok = token.strip()
-        if not cleaned_tok:
+        if not cleaned_tok or not _is_finite_number(valid_until):
             return None
         cur = time.time() if now is None else now
+        if not _is_finite_number(cur):
+            return None
         capped = min(float(valid_until), cur + self._max_ttl_s)
-        if capped <= cur:
+        jwt_exp = _jwt_expiry_epoch(cleaned_tok)
+        if jwt_exp is not None and _is_finite_number(jwt_exp):
+            capped = min(capped, jwt_exp - self._expiry_margin_s)
+        if not _is_finite_number(capped) or capped <= cur:
             return None
         fp = _default_profile_fingerprint(prov, az_dir=az_dir) if profile_fp is None else profile_fp
         key = _cache_key(prov, res, fp)
-        with self._guard:
-            self._mem[key] = (cleaned_tok, capped)
         payload: dict[str, Any] = {
             "version": 1,
             "provider": prov,
@@ -403,8 +431,20 @@ class TokenCacheStore:
         try:
             blob = _encode_payload(payload)
         except (OSError, RuntimeError, ValueError):
+            if require_persist:
+                return None
+            with self._guard:
+                if expected_gen is not None and self._invalidation_gen.get(key, 0) != expected_gen:
+                    return None
+                self._mem[key] = (prov, res, cleaned_tok, capped)
             return capped
-        _atomic_write_private(self._entry_path(key), blob)
+        with self._guard:
+            if expected_gen is not None and self._invalidation_gen.get(key, 0) != expected_gen:
+                return None
+            persisted = _atomic_write_private(self._entry_path(key), blob)
+            if not persisted and require_persist:
+                return None
+            self._mem[key] = (prov, res, cleaned_tok, capped)
         return capped
 
     def invalidate(
@@ -422,16 +462,17 @@ class TokenCacheStore:
         key = _cache_key(prov, res, fp)
         removed = False
         with self._guard:
+            self._invalidation_gen[key] = self._invalidation_gen.get(key, 0) + 1
             if self._mem.pop(key, None) is not None:
                 removed = True
-        path = self._entry_path(key)
-        if not _is_unsafe_path(path):
-            try:
-                if path.exists():
-                    path.unlink(missing_ok=True)
-                    removed = True
-            except OSError:
-                pass
+            path = self._entry_path(key)
+            if not _is_unsafe_path(path):
+                try:
+                    if path.exists():
+                        path.unlink(missing_ok=True)
+                        removed = True
+                except OSError:
+                    pass
         return removed
 
     def get_or_mint(
@@ -450,6 +491,7 @@ class TokenCacheStore:
         fp_before = _default_profile_fingerprint(prov, az_dir=az_dir) if profile_fp is None else profile_fp
         key = _cache_key(prov, res, fp_before)
         with self._lock_for(key):
+            gen_before = self._gen_for(key)
             cur = time.time() if now is None else now
             if not force_refresh:
                 hit = self.get(prov, res, profile_fp=fp_before, now=cur)
@@ -469,9 +511,22 @@ class TokenCacheStore:
                     "resource": res,
                     "error": f"cache miss for provider {prov!r} (no built-in minter)",
                 }
+            # When an explicit profile_fp was supplied by a caller, verify it matches the
+            # actual fingerprint of az_dir so the daemon never mints under a different account.
+            if profile_fp is not None:
+                local_fp = azure_profile_fingerprint(az_dir)
+                if local_fp != profile_fp:
+                    return {
+                        "ok": False,
+                        "code": "az_profile_mismatch",
+                        "provider": prov,
+                        "resource": res,
+                        "error": "caller Azure profile differs from service environment",
+                    }
             token, valid_until, err = _mint_az_access_token(
                 res,
                 now=cur,
+                az_dir=az_dir,
                 max_ttl_s=self._max_ttl_s,
                 expiry_margin_s=self._expiry_margin_s,
             )
@@ -482,10 +537,18 @@ class TokenCacheStore:
                     "resource": res,
                     "error": err or "failed to mint Azure CLI access token",
                 }
-            fp_after = _default_profile_fingerprint(prov, az_dir=az_dir) if profile_fp is None else profile_fp
+            fp_after = _default_profile_fingerprint(prov, az_dir=az_dir) if profile_fp is None else azure_profile_fingerprint(az_dir)
             effective_valid = valid_until
             if fp_after == fp_before and not is_token_cache_disabled():
-                stored = self.put(prov, res, token, valid_until, profile_fp=fp_before, now=cur)
+                stored = self.put(
+                    prov,
+                    res,
+                    token,
+                    valid_until,
+                    profile_fp=fp_before,
+                    now=cur,
+                    expected_gen=gen_before,
+                )
                 if stored is not None:
                     effective_valid = stored
             return {
@@ -508,10 +571,12 @@ def handle_service_request(store: TokenCacheStore, request: dict[str, Any]) -> d
         return {"ok": False, "error": str(exc)}
     raw_fp = request.get("profile_fp")
     profile_fp = raw_fp if isinstance(raw_fp, str) else None
+    raw_az_dir = request.get("az_config_dir")
+    az_dir = Path(raw_az_dir) if isinstance(raw_az_dir, str) and raw_az_dir.strip() else None
     if op == "get":
         force_refresh = bool(request.get("refresh", False))
         return store.get_or_mint(
-            provider, resource, force_refresh=force_refresh, profile_fp=profile_fp,
+            provider, resource, force_refresh=force_refresh, profile_fp=profile_fp, az_dir=az_dir,
         )
     if op == "put":
         raw_tok = request.get("access_token")
@@ -520,18 +585,24 @@ def handle_service_request(store: TokenCacheStore, request: dict[str, Any]) -> d
         if not isinstance(raw_tok, str) or not raw_tok.strip():
             return {"ok": False, "error": "access_token must be a non-empty string"}
         now = time.time()
-        if isinstance(raw_valid, (int, float)):
+        if raw_valid is not None:
+            if not _is_finite_number(raw_valid):
+                return {"ok": False, "error": "valid_until must be a finite number"}
             valid_until = float(raw_valid)
-        elif isinstance(raw_ttl, (int, float)) and raw_ttl > 0:
+        elif raw_ttl is not None:
+            if not _is_finite_number(raw_ttl) or float(raw_ttl) <= 0:
+                return {"ok": False, "error": "ttl_seconds must be a finite positive number"}
             valid_until = now + float(raw_ttl)
         else:
             valid_until = now + DEFAULT_MAX_TTL_S
-        stored = store.put(provider, resource, raw_tok, valid_until, profile_fp=profile_fp, now=now)
+        stored = store.put(
+            provider, resource, raw_tok, valid_until, profile_fp=profile_fp, az_dir=az_dir, now=now,
+        )
         if stored is None:
-            return {"ok": False, "error": "token cache disabled or token already expired"}
+            return {"ok": False, "error": "token cache disabled, invalid, or token already expired"}
         return {"ok": True, "provider": provider, "resource": resource, "valid_until": stored}
     if op == "invalidate":
-        removed = store.invalidate(provider, resource, profile_fp=profile_fp)
+        removed = store.invalidate(provider, resource, profile_fp=profile_fp, az_dir=az_dir)
         return {"ok": True, "provider": provider, "resource": resource, "removed": removed}
     return {"ok": False, "error": f"unsupported token-cache op {op!r}"}
 

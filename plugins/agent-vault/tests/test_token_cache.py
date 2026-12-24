@@ -180,3 +180,86 @@ def test_parse_az_token_json_caps_ttl_and_applies_margin() -> None:
     )
     assert tok == "abc.def.ghi"
     assert valid == pytest.approx(now + DEFAULT_MAX_TTL_S)
+
+
+def test_unambiguous_keys_nan_rejection_jwt_cap_and_persistence_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+
+    cache_dir = tmp_path / "strict-tok"
+    monkeypatch.setenv(TOKEN_CACHE_DIR_ENV, str(cache_dir))
+    monkeypatch.delenv(TOKEN_CACHE_DISABLE_ENV, raising=False)
+    store = TokenCacheStore(cache_dir=cache_dir)
+    now = 1_800_000_000.0
+
+    # Unambiguous key serialization: ("p", "q|r") must never collide with ("p|q", "r").
+    assert store.put("p", "q|r", "tok-a", now + 600.0, profile_fp="", now=now) is not None
+    assert store.put("p|q", "r", "tok-b", now + 600.0, profile_fp="", now=now) is not None
+    hit_a = store.get("p", "q|r", profile_fp="", now=now + 1.0)
+    hit_b = store.get("p|q", "r", profile_fp="", now=now + 1.0)
+    assert hit_a is not None and hit_a[0] == "tok-a"
+    assert hit_b is not None and hit_b[0] == "tok-b"
+
+    # Non-finite deadlines/TTLs are rejected fail-closed.
+    assert store.put("p", "nan-res", "tok", float("nan"), profile_fp="", now=now) is None
+    assert store.put("p", "inf-res", "tok", float("inf"), profile_fp="", now=now) is None
+    bad_ttl = token_cache_cli.store_token(
+        "p", "nan-res", "tok", ttl_seconds=float("nan"), use_service=False, cache_dir=cache_dir,
+    )
+    assert bad_ttl["ok"] is False
+
+    # JWT exp claim caps put() deadline even when caller specifies a larger TTL.
+    hdr = base64.urlsafe_b64encode(b'{"alg":"none"}').decode("ascii").rstrip("=")
+    body = base64.urlsafe_b64encode(json.dumps({"exp": int(now + 400)}).encode("utf-8")).decode("ascii").rstrip("=")
+    jwt_tok = f"{hdr}.{body}.sig"
+    stored_jwt = store.put("custom", "jwt-res", jwt_tok, now + 900.0, profile_fp="", now=now)
+    assert stored_jwt is not None
+    assert stored_jwt == pytest.approx(now + 100.0)  # exp(400) - margin(300)
+
+    # Disk-only put fails closed when atomic persistence fails.
+    monkeypatch.setattr(token_cache, "_atomic_write_private", lambda *_a, **_k: False)
+    failed_put = token_cache_cli.store_token(
+        "custom", "unwritable", "tok-x", ttl_seconds=120.0, use_service=False, cache_dir=cache_dir,
+    )
+    assert failed_put["ok"] is False
+
+
+def test_invalidation_prevents_in_flight_republication_and_profile_mismatch_falls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache_dir = tmp_path / "race-tok"
+    az_a = tmp_path / "az-a"
+    az_b = tmp_path / "az-b"
+    az_a.mkdir()
+    az_b.mkdir()
+    (az_a / "azureProfile.json").write_text('{"id":"a"}', encoding="utf-8")
+    (az_b / "azureProfile.json").write_text('{"id":"b-different"}', encoding="utf-8")
+    monkeypatch.delenv(TOKEN_CACHE_DISABLE_ENV, raising=False)
+
+    # Service refuses to mint when caller's profile_fp does not match az_dir fingerprint.
+    store = TokenCacheStore(cache_dir=cache_dir)
+    fp_b = token_cache.azure_profile_fingerprint(az_b)
+    mismatch = handle_service_request(
+        store,
+        {
+            "action": "token-cache",
+            "op": "get",
+            "provider": "az",
+            "resource": "res-profile",
+            "profile_fp": fp_b,
+            "az_config_dir": str(az_a),
+        },
+    )
+    assert mismatch["ok"] is False and mismatch["code"] == "az_profile_mismatch"
+
+    # In-flight invalidation during mint prevents republishing the invalidated token.
+    def mint_and_invalidate(resource: str, *, now: float, **_kw: Any) -> tuple[str | None, float, str]:
+        store.invalidate("az", resource, az_dir=az_a)
+        return "stale-after-invalidate", now + 600.0, ""
+
+    monkeypatch.setattr(token_cache, "_mint_az_access_token", mint_and_invalidate)
+    res = store.get_or_mint("az", "res-race", az_dir=az_a)
+    assert res["ok"] is True
+    assert store.get("az", "res-race", az_dir=az_a) is None
+

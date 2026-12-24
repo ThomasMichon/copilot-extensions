@@ -72,7 +72,10 @@ def test_aad_token_cache_hit_invalidation_profile_change_and_disable_env(
     monkeypatch.setenv("AZURE_CONFIG_DIR", str(az_dir))
     monkeypatch.setenv(AAD_CACHE_DIR_ENV, str(cache_dir))
     monkeypatch.delenv(AAD_CACHE_DISABLE_ENV, raising=False)
-    monkeypatch.setattr("agent_pull_requests.protocol_ado_auth_cache.shutil.which", lambda _name: "az")
+    monkeypatch.setattr(
+        "agent_pull_requests.protocol_ado_auth_cache.shutil.which",
+        lambda name: "az" if name == "az" else None,
+    )
 
     mint_count = 0
     future_exp = int(time.time()) + 3600
@@ -127,7 +130,10 @@ def test_aad_cache_skips_publication_when_profile_changes_during_mint_and_reject
     monkeypatch.setenv("AZURE_CONFIG_DIR", str(az_dir))
     monkeypatch.setenv(AAD_CACHE_DIR_ENV, str(cache_dir))
     monkeypatch.delenv(AAD_CACHE_DISABLE_ENV, raising=False)
-    monkeypatch.setattr("agent_pull_requests.protocol_ado_auth_cache.shutil.which", lambda _name: "az")
+    monkeypatch.setattr(
+        "agent_pull_requests.protocol_ado_auth_cache.shutil.which",
+        lambda name: "az" if name == "az" else None,
+    )
 
     calls = 0
     future_exp = int(time.time()) + 3600
