@@ -80,6 +80,19 @@ records the read-only default, new app-root selection and failure boundaries.
 This initial consumer is not complete promotion/Manager-reference adoption;
 the receiving effort retains those pending gates.
 
+On Windows, Manager frontdoor publication creates new user-profile command
+and provider directories with the token user as owner and a protected
+DACL. File staging uses the same policy for forward publication and
+transaction restoration, without inheriting the elevated token's default
+owner or the parent DACL. This applies only to declared frontdoor outputs;
+existing directory permissions and machine-scope destinations are not
+rewritten. Existing ownership proof and real access failures still apply.
+When Windows bootstrap needs to acquire `uv` at its default user-profile
+bin path, it prepares missing directories with that ownership policy
+and pins that destination for the vendor installer. Custom install locations
+do not require or modify the default bin path. Bootstrap refuses destinations
+that cannot be represented on Windows PATH before running the installer.
+
 **Preparing the Manager footprint.**
 
 The repository tooling entry `tools/application_footprint.py` prepares the
@@ -2772,7 +2785,23 @@ Fix — the **`install-contract:v4 self-stage`** prologue (byte-identical, at ea
 installer entry): when running from the marketplace payload, copy the **whole**
 payload into a **unique per-invocation** dir `~/.<name>/.install-stage/<ts>-<pid>/`
 and **re-exec from there**. The singleton payload is then touched only for the fast
-copy, never the whole (possibly-wedged) install. PowerShell copies ordinary files
+copy, never the whole (possibly-wedged) install. A Unix wrapper with a custom
+stage admission hook can supply the fixed staging name using
+`_install_self_stage_plugin_name`. Its `_install_self_stage_directory` hook
+then verifies the payload manifest before any staging write. Vault uses this
+to check Linux activation before touching the manifest, then validates the
+staging ancestry and creates its invocation directory exclusively with mode
+`0700`. An existing invocation path aborts staging without copying or changing
+it. Other Unix installers still derive their staging name from the manifest.
+Vault's pre-stage and stage-free watchdogs use anonymous pipes, with no temp
+directory or FIFO files to create or remove. A relative alarm bounds the
+dispatcher's lifeline without consulting the wall clock. Closing the lifeline
+requests cancellation even when the deadline is disabled. A signaled dispatcher
+waits for group cleanup before returning. The watchdog checks only its known
+child PIDs, bounds each process query independently of the action deadline,
+refuses to launch after expiry, and rejects late results. The separate
+staged-child watchdog keeps its existing deadline.
+PowerShell copies ordinary files
 through the native .NET file API rather than paying provider overhead per file.
 The complete tree is retained, including hidden entries, empty directories and
 bytecode; reparse points retain `Copy-Item` semantics. Copy errors still reach
