@@ -178,6 +178,12 @@ For an exact ACP follow-up, the same command accepts
 Bridge owns the native admission and strict context-preserving resume; callers
 do not supply startup invocation JSON. See the [native follow-up contract](../../../docs/delegation-contract.md#exact-native-follow-ups-through-ordinary-send)
 for support discovery, retry receipts and the current busy/queue limits.
+For a resumed Windows elevated session, the primary Bridge stores the
+sub-daemon's shorter relay ID in `acp_session_id` rather than the inner Copilot
+native UUID: use the default exact Bridge selector
+(`agent-bridge --project <repo> send <bridge-id> --key <key> "<prompt>"`)
+instead of `--legacy-selector --key` or fencing on the inner Copilot UUID; see
+[elevated Windows sessions after resume](../../../docs/session-stop-and-resume.md#elevated-windows-sessions-after-resume).
 
 An authorized original-key adjustment uses explicit `--settle-native-send`,
 not ordinary sending or passive receipt observation. See
