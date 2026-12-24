@@ -43,10 +43,17 @@ def _is_retryable_service_unavailable(resp: dict[str, Any]) -> bool:
     )
 
 
+def _service_ipc_supported() -> bool:
+    """Return True only on platforms with owner-gated service IPC (0600 AF_UNIX)."""
+    return sys.platform != "win32"
+
+
 def _try_service(
     request: dict[str, Any], *, timeout: float = SERVICE_IPC_TIMEOUT_S,
 ) -> dict[str, Any] | None:
-    """Send a token-cache request to a running VaultService over local native owner IPC."""
+    """Send a token-cache request to a running VaultService over owner-gated Unix IPC."""
+    if not _service_ipc_supported():
+        return None
     from . import cli
     from .command_transport import CommandRoute
 

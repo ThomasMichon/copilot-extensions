@@ -786,6 +786,18 @@ class TokenCacheStore:
                     "resource": res,
                     "error": "invalid non-finite current timestamp",
                 }
+            # When an explicit profile_fp was supplied for Azure, verify it still matches
+            # az_dir before returning a warm cache hit or minting under a different account.
+            if prov == "az" and profile_fp is not None:
+                local_fp = azure_profile_fingerprint(az_dir)
+                if local_fp != profile_fp:
+                    return {
+                        "ok": False,
+                        "code": "az_profile_mismatch",
+                        "provider": prov,
+                        "resource": res,
+                        "error": "caller Azure profile differs from service environment",
+                    }
             if not force_refresh:
                 hit = self._get_with_rev(prov, res, profile_fp=fp_before, now=cur)
                 if hit is not None:
@@ -806,18 +818,6 @@ class TokenCacheStore:
                     "resource": res,
                     "error": f"cache miss for provider {prov!r} (no built-in minter)",
                 }
-            # When an explicit profile_fp was supplied by a caller, verify it matches the
-            # actual fingerprint of az_dir so the daemon never mints under a different account.
-            if profile_fp is not None:
-                local_fp = azure_profile_fingerprint(az_dir)
-                if local_fp != profile_fp:
-                    return {
-                        "ok": False,
-                        "code": "az_profile_mismatch",
-                        "provider": prov,
-                        "resource": res,
-                        "error": "caller Azure profile differs from service environment",
-                    }
             token, valid_until, err = _mint_az_access_token(
                 res,
                 now=cur,

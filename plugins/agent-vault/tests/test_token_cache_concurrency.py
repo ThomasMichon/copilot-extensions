@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +65,7 @@ def test_acquire_token_recovers_when_az_profile_changes_during_ipc(
     monkeypatch.delenv(TOKEN_CACHE_DIR_ENV, raising=False)
     monkeypatch.delenv(TOKEN_CACHE_DISABLE_ENV, raising=False)
     monkeypatch.setattr(config, "home_dir", lambda: home)
+    monkeypatch.setattr(token_cache_cli, "_service_ipc_supported", lambda: True)
 
     def ipc_with_profile_change(
         _req: dict[str, Any], *, timeout: float = 0.0, **_kw: Any,
@@ -93,3 +96,67 @@ def test_acquire_token_recovers_when_az_profile_changes_during_ipc(
     store = TokenCacheStore(cache_dir=home / "token-cache")
     hit = store.get("az", "res-switch", az_dir=az_dir)
     assert hit is not None and hit[0] == "fresh-acct2-tok"
+
+
+def test_windows_token_cache_cli_skips_service_ipc_for_all_ops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On Windows, token_cache_cli must never dial the default-DACL named pipe."""
+    home = tmp_path / "vault-home-win"
+    monkeypatch.delenv(TOKEN_CACHE_DIR_ENV, raising=False)
+    monkeypatch.delenv(TOKEN_CACHE_DISABLE_ENV, raising=False)
+    monkeypatch.setattr(config, "home_dir", lambda: home)
+
+    # Confirm the platform predicate disables service IPC on win32 and enables it on linux.
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "platform", "win32")
+        assert token_cache_cli._service_ipc_supported() is False
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "platform", "linux")
+        assert token_cache_cli._service_ipc_supported() is True
+
+    monkeypatch.setattr(token_cache_cli, "_service_ipc_supported", lambda: False)
+
+    def forbid_ipc(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("token_cache_cli must skip service IPC on Windows")
+
+    monkeypatch.setattr(cli, "send_command", forbid_ipc)
+
+    put_res = token_cache_cli.store_token("custom", "res-win", "win-secret-tok", ttl_seconds=300.0)
+    assert put_res["ok"] is True and put_res["transport"] == "disk"
+
+    get_res = token_cache_cli.acquire_token("custom", "res-win")
+    assert get_res["ok"] is True and get_res["transport"] == "disk"
+    assert get_res["access_token"] == "win-secret-tok"
+
+    inv_res = token_cache_cli.invalidate_token("custom", "res-win")
+    assert inv_res["ok"] is True and inv_res["removed"] is True
+
+
+def test_get_or_mint_rejects_warm_cache_hit_when_az_profile_mismatches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit Azure profile_fp must match live az_dir even when a warm entry is cached."""
+    cache_dir = tmp_path / "warm-fp"
+    az_dir = tmp_path / "az-warm"
+    az_dir.mkdir()
+    profile = az_dir / "azureProfile.json"
+    profile.write_text('{"subscriptions":[{"id":"acct-1"}]}', encoding="utf-8")
+    monkeypatch.delenv(TOKEN_CACHE_DISABLE_ENV, raising=False)
+
+    now = time.time()
+    fp_acct1 = token_cache.azure_profile_fingerprint(az_dir)
+    store = TokenCacheStore(cache_dir=cache_dir)
+    assert store.put("az", "res-warm", "acct1-token", now + 600.0, profile_fp=fp_acct1, now=now)
+
+    # While az_dir matches fp_acct1, warm cache hit succeeds.
+    hit = store.get_or_mint("az", "res-warm", profile_fp=fp_acct1, az_dir=az_dir, now=now + 1.0)
+    assert hit["ok"] is True and hit["cached"] is True and hit["access_token"] == "acct1-token"
+
+    # After `az account set` mutates azureProfile.json, stale fp_acct1 must NOT return warm hit!
+    profile.write_text('{"subscriptions":[{"id":"acct-2-changed"}]}', encoding="utf-8")
+    mismatch = store.get_or_mint(
+        "az", "res-warm", profile_fp=fp_acct1, az_dir=az_dir, now=now + 2.0,
+    )
+    assert mismatch["ok"] is False
+    assert mismatch["code"] == "az_profile_mismatch"

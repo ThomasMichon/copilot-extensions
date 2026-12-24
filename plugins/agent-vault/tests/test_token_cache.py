@@ -587,6 +587,7 @@ def test_service_transition_and_ipc_timeout_fall_back_to_disk(
     monkeypatch.delenv(TOKEN_CACHE_DIR_ENV, raising=False)
     monkeypatch.delenv(TOKEN_CACHE_DISABLE_ENV, raising=False)
     monkeypatch.setattr(vault_config, "home_dir", lambda: home)
+    monkeypatch.setattr(token_cache_cli, "_service_ipc_supported", lambda: True)
 
     seeded = TokenCacheStore(cache_dir=disk_dir)
     assert seeded.put("custom", "res-fb", "seeded-disk-tok", time.time() + 600.0, profile_fp="")
@@ -638,6 +639,7 @@ def test_cold_mint_ipc_timeout_budget_and_default_timeouts(
 
     monkeypatch.delenv(TOKEN_CACHE_DIR_ENV, raising=False)
     monkeypatch.delenv(TOKEN_CACHE_DISABLE_ENV, raising=False)
+    monkeypatch.setattr(token_cache_cli, "_service_ipc_supported", lambda: True)
     az_dir = tmp_path / "az"
     az_dir.mkdir()
     monkeypatch.setenv("AZURE_CONFIG_DIR", str(az_dir))
@@ -846,6 +848,7 @@ def test_token_cache_refused_over_loopback_tcp_and_cli_falls_back_to_disk(
     assert ok_resp["ok"] is True and ok_resp["access_token"] == "secret-tok"
 
     # token_cache_cli falls back cleanly to protected disk cache on owner-IPC refusal.
+    monkeypatch.setattr(token_cache_cli, "_service_ipc_supported", lambda: True)
     monkeypatch.setattr(
         cli,
         "send_command",
@@ -945,6 +948,8 @@ def test_nonresponding_named_pipe_peer_times_out_and_falls_back_to_disk(
     srv_thread.start()
     assert ready.wait(timeout=5.0)
     try:
+        # Exercise IPC-timeout fallback end-to-end against a real stalled named pipe.
+        monkeypatch.setattr(token_cache_cli, "_service_ipc_supported", lambda: True)
         monkeypatch.setattr(
             cli,
             "send_command",
