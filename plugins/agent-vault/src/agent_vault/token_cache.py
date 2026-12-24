@@ -249,7 +249,12 @@ def _atomic_write_private(path: Path, blob: bytes) -> bool:
                 fchmod = getattr(os, "fchmod", None)
                 if callable(fchmod):
                     fchmod(fd, 0o600)
-            os.write(fd, blob)
+            view = memoryview(blob)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError("short write while persisting token cache file")
+                view = view[written:]
         finally:
             os.close(fd)
         if _is_unsafe_path(path):
@@ -435,7 +440,7 @@ class TokenCacheStore:
         max_ttl_s: float = DEFAULT_MAX_TTL_S,
         expiry_margin_s: float = DEFAULT_EXPIRY_MARGIN_S,
     ) -> None:
-        self._explicit_dir = cache_dir
+        self._cache_dir = resolve_token_cache_dir(cache_dir).resolve()
         self._max_ttl_s = max_ttl_s
         self._expiry_margin_s = expiry_margin_s
         self._guard = threading.Lock()
@@ -445,7 +450,7 @@ class TokenCacheStore:
 
     @property
     def cache_dir(self) -> Path:
-        return resolve_token_cache_dir(self._explicit_dir)
+        return self._cache_dir
 
     def _lock_for(self, key: str) -> threading.Lock:
         with self._guard:

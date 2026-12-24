@@ -160,3 +160,55 @@ def test_get_or_mint_rejects_warm_cache_hit_when_az_profile_mismatches(
     )
     assert mismatch["ok"] is False
     assert mismatch["code"] == "az_profile_mismatch"
+
+
+def test_atomic_write_private_handles_short_writes_and_rejects_zero_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+
+    real_write = os.write
+    chunks: list[int] = []
+
+    def short_write(fd: int, data: Any) -> int:
+        raw = bytes(data)
+        step = min(3, len(raw))
+        chunks.append(step)
+        return real_write(fd, raw[:step])
+
+    monkeypatch.setattr(os, "write", short_write)
+    target = tmp_path / "private-short.bin"
+    payload = b"0123456789abcdef"
+    assert token_cache._atomic_write_private(target, payload) is True
+    assert target.read_bytes() == payload
+    assert len(chunks) > 1
+
+    monkeypatch.setattr(os, "write", lambda _fd, _data: 0)
+    target2 = tmp_path / "private-zero.bin"
+    assert token_cache._atomic_write_private(target2, payload) is False
+    assert not target2.exists()
+
+
+def test_store_binds_cache_dir_at_construction_across_env_switches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    dir_a = tmp_path / "dir-a"
+    dir_b = tmp_path / "dir-b"
+    monkeypatch.delenv(TOKEN_CACHE_DISABLE_ENV, raising=False)
+    monkeypatch.setenv(TOKEN_CACHE_DIR_ENV, str(dir_a))
+
+    now = time.time()
+    store_a = TokenCacheStore()
+    assert store_a.cache_dir == dir_a.resolve()
+    assert store_a.put("custom", "res-bind", "tok-a", now + 600.0, profile_fp="", now=now)
+
+    # Switching AGENT_VAULT_TOKEN_CACHE_DIR must not redirect an existing store instance.
+    monkeypatch.setenv(TOKEN_CACHE_DIR_ENV, str(dir_b))
+    assert store_a.cache_dir == dir_a.resolve()
+    assert store_a.get("custom", "res-bind", profile_fp="", now=now + 1.0) is not None
+
+    # A new store bound to dir_b sees an empty directory, not dir_a's token.
+    store_b = TokenCacheStore()
+    assert store_b.cache_dir == dir_b.resolve()
+    assert store_b.get("custom", "res-bind", profile_fp="", now=now + 1.0) is None
+
