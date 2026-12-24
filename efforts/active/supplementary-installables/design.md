@@ -1,0 +1,177 @@
+# Supplementary installables — design
+
+[Effort](README.md) | [Vision](../../../visions/installer/supplementary-installables/README.md) |
+[Application contract](../../../docs/patterns/fast-application-install-and-cutover.md)
+
+Agent-proposed design for review. It extends existing owners; every new module
+is a thin Worktree Manager coordinator over them.
+
+## Registration contract
+
+### Plugin-owned registration
+
+A plugin opts an installable in through its existing conventional
+`service.yaml` (`<plugin>/scripts/service.yaml`, or `<plugin>/service.yaml`),
+using the existing `extensions:` namespace so current readers
+(`agent_worktrees.services`, catalog/discovery signals) keep working:
+
+```yaml
+name: example-tool            # existing field; becomes the application name
+type: tool                    # existing field: tool | service | application | ...
+extensions:
+  installable:
+    version: 1
+    project: example-tool     # key in the owning repository's
+                              # [tool.copilot-extensions.python-projects]
+    commands: [example-tool]  # must equal the project's declared entry points
+    dependencies: []          # qualified installable ids (IPC providers)
+    platforms: [windows, linux, darwin]   # optional; omitted = all
+```
+
+- `project` must resolve through the owning repository's committed root
+  `pyproject.toml` `python-projects` table, and the resolved project directory
+  must be inside the registering plugin (plugin-owned) or the repository
+  (repository-owned). Packaging metadata alone never selects anything.
+- Strict v1 parsing: unknown keys, bad names or versions produce a
+  `malformed` outcome for that registration, never an exception that hides
+  peers and never an implicit removal.
+
+### Repository contribution manifest
+
+Repository-owned installables that are not plugins are listed explicitly at
+`.copilot-extensions/worktree-manager/installables.yaml` (following the
+`.copilot-extensions/<owner>/` repository namespace precedent):
+
+```yaml
+schema: copilot-extensions.repository-installables
+version: 1
+registrations:
+  - tools/example-service/service.yaml
+```
+
+Each entry is the same `service.yaml` shape. No directory globbing.
+
+### Qualified identity
+
+- Plugin-owned: `plugin:<plugin>@<marketplace>/<name>`.
+- Repository-owned: `repository:<repository>/<name>`, where `<repository>` is
+  the Manager-registered repository identity of the adopting checkout.
+- The installed application name is `<name>`; it must not collide with a
+  first-party application, another selected installable or a command owner.
+  Collisions are a `conflict` outcome for every participant, not a winner.
+
+## Roster planner
+
+`worktree_manager.supplementary_roster.plan(...)` is a pure function over
+explicit, already-synchronized inputs. It never consults installed inventory.
+
+1. **One composed plugin selection.** Consume the harness checkout's composed
+   settings exactly as `repository_suite_roster` does
+   (`plugin_activation._read_settings(SETTINGS_RELS)`): committed settings,
+   local overrides and the knowledge overlay that
+   `agent_worktrees.knowledge_overlay` already grafts. The knowledge checkout
+   is **not** scanned as an independent plugin selection, so a local disable
+   in the harness cannot be undone by the overlay's source. An indeterminate
+   composition is an `indeterminate` outcome for the whole plan.
+2. **Canonical source binding.** For each enabled `<plugin>@<marketplace>`
+   outside the suite's own marketplace, resolve the marketplace definition to
+   a canonical source: a local directory marketplace resolves to the owning
+   Git repository (registered identity, fetched default-branch ref and exact
+   commit) plus the plugin's repository-relative path. Remote non-suite
+   marketplaces without such a resolution are `source-unavailable`.
+3. **Committed bytes only.** Registrations, the root `python-projects`
+   declaration and repository manifests are read from the captured commit
+   (`git show <commit>:<path>`), never from live checkout files, so local
+   edits cannot change what is installed and the revision cannot move midway.
+4. **Repository manifests** are enumerated separately for each synchronized
+   adopting repository (harness, then bound knowledge).
+5. Explicit `false` enables produce `disabled`; platform mismatch produces
+   `not-applicable`; dependency edges must resolve to selected installables
+   (else `missing-dependency`) and be acyclic; identity, application name,
+   command or root-environment collisions produce `conflict` for every party.
+6. Output (`worktree-manager.supplementary-roster` v1): per-installable
+   `{id, name, state, source:{repository, ref, commit, marketplace, plugin,
+   registration}, project, commands, dependencies}` plus per-source outcomes.
+
+Identity includes the canonical source, so a rebound marketplace alias is a
+different owner, not a silent takeover.
+
+## Install handler
+
+`worktree_manager.supplementary_install` with `worktree-manager supplementary
+plan|install|status|which`.
+
+1. **Warm path first.** The ownership receipt is a lookup, not proof. If it
+   names a generation for the same canonical source/commit and registration,
+   qualify the *selected installed* generation and its app-owned readiness;
+   only a qualified, ready selection reports `reused` without invoking the
+   producer or uv resolution.
+2. **Adopter admission in the canonical producer.** Add an explicit
+   adopter-commit admission mode to `tools/prepare_runtime_source.py` /
+   `local_install_source.py`, separate from suite promotion: exact full
+   commit merged into the adopter's fetched default-branch ref, extracted by
+   `git archive` (bare or worktree anchors), no suite branch/Main-ancestry
+   convention, same governed feeds, wheel/profile owners and sibling-output
+   reuse. Package it in the Manager input provider and prove it from an
+   installed Manager wheel against a fixture adopter.
+3. **Canonical export.** Package and call the existing exporter
+   (`tools/application_footprint.py`) to turn produced snapshots into
+   `footprint.json` + `apps/<name>`, exporting the selected dependency closure
+   in topological order (no dropped IPC edges). Validate that the emitted
+   application name, primary command and project key match the registration
+   before staging. Each attempt uses a fresh owner-private output directory;
+   prepared-input reuse stays with the producer.
+4. **Construct.** `application_footprints` plan -> stage -> activate through
+   the existing explicit-request driver; `select_generation` keeps slot
+   selection/repair. A staged slot is reported `staged`, never `installed`.
+5. **Namespace reservation.** Under the same publication custody, reserve
+   normalized app roots, commands and root-environment bindings against
+   first-party reservations and installed owners before activation.
+6. **Footprint selector.** Supplementary installation targets the new
+   application footprint. A legacy-selected profile gets an explicit refusal
+   naming the selector; the selector is never flipped implicitly.
+7. **Receipt.** Record `{id, name, source, version, generation}` after
+   activation; on restart, recover a missing receipt from the installed
+   generation's declaration rather than replaying activation.
+8. **Concurrency.** Retry only the driver's *busy, no request admitted*
+   outcome within the caller's deadline, then re-plan so a completed
+   equivalent install is reused. Interrupted or fenced work is reported for
+   recovery, never replayed.
+9. **`which <command>`** resolves the installed neutral command or reports
+   absence plus the exact `supplementary install <id>` action. It never
+   installs and never falls back to source.
+
+## Service ownership
+
+A `service.yaml` with `extensions.installable` is Manager-owned: the legacy
+`agent_worktrees.services` deployment sweep must skip it (as it skips
+`auto_update: false`) so there is one installation owner. Starting or
+enabling a service role requires the selected configuration or an explicit
+action; plugin loading or installation alone never starts it.
+
+## Phases
+
+- **P1** contract + strict parser + roster planner (composed selection,
+  canonical source binding, committed bytes), unit-tested; no installation.
+- **P2** adopter admission + canonical export + handler, with isolated-root
+  end-to-end tests (fixture adopter repo with a tiny Python tool and a
+  service fixture), reservations and timing records.
+- **P3** update integration after the managed-anchor phase; receipt-scoped
+  retirement only after authoritative absence/disablement for the recorded
+  owner, using app-owned removal and preserving configuration/data.
+- **P4** packaging-neutral adapter pattern and tool-guidance contract.
+## Packaging-neutral boundary
+
+A non-Python application is carried by a thin Python project whose wheel
+includes the application's prebuilt, content-addressed artifacts as package
+data and whose `[tool.copilot-extensions.application]` setup/start callbacks
+delegate to the application's own lifecycle. The adapter must not rebuild the
+application at install time from mutable source, must declare its native
+runtime prerequisites, and must keep application data outside the slot.
+Native package-manager adapters can later produce the same footprint shape.
+
+## Non-goals
+
+A new builder, resolver, supervisor or updater; implicit installation from
+discovery or session start; source-checkout execution fallback; directory-wide
+installation of every package; default-channel or rollout changes.
