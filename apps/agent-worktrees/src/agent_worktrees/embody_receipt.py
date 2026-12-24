@@ -32,6 +32,7 @@ from . import (
     tracking,
 )
 from . import config as cfg
+from .mux_list_result import MuxObservationUnavailable
 
 _LAUNCH_LOG_TAIL_BYTES = 64 * 1024
 
@@ -666,7 +667,10 @@ def run(args: argparse.Namespace, operation: Callable[[dict[str, Any]], int]) ->
         if (refused := checkout_hydration_auto.embody_error(args)) is not None:
             rc = checkout_hydration_auto.json_refusal(refused)
         else:
-            rc = operation(target)
+            try:
+                rc = operation(target)
+            except MuxObservationUnavailable as exc:
+                rc = output._json_error(str(exc), exit_code=1)
     result = json.loads(captured.getvalue())
     target.pop("launch_exit_observation_id", None)
     result = {**target, **result}
