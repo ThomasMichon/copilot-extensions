@@ -5,7 +5,9 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
+import sys
 import venv
 from pathlib import Path
 
@@ -16,17 +18,25 @@ ENGINE = INSTALLER.parents[3] / "libs" / "installer-engine" / "installer-engine.
 pytestmark = pytest.mark.skipif(os.name == "nt", reason="native POSIX service contract")
 
 
+@pytest.fixture
+def tmp_path(tmp_path: Path) -> Path:
+    return tmp_path.resolve()
+
+
 def _functions() -> str:
     text = INSTALLER.read_text(encoding="utf-8")
     bodies = []
     for name in (
         "_vault_selected_generation", "_publish_service_assets", "_install_service",
-        "_write_askpass", "do_install", "do_update",
-        "do_start",
+        "_prepare_service_installation", "_write_askpass", "do_install", "do_update",
+        "do_start", "_vault_check_path_root", "_vault_unix_directory_owner_mode", "_prepare_vault_directory",
     ):
         match = re.search(rf"^{name}\(\) \{{.*?^\}}", text, re.M | re.S)
         assert match, name
         bodies.append(match.group())
+    directory = re.search(r"^_prepare_vault_directory_macos\(\) \(.*?^\)", text, re.M | re.S)
+    assert directory
+    bodies.append(directory.group())
     return "\n".join(bodies)
 
 
@@ -37,7 +47,13 @@ def _invoke(
     if not bash:
         pytest.skip("native Bash unavailable")
     root = tmp_path / "runtime"
-    root.mkdir()
+    root.mkdir(mode=0o700)
+    if scenario in ("unsafe-rendezvous", "read-only-rendezvous", "no-service"):
+        run = root / "run"
+        run.mkdir()
+        run.chmod(0o500 if scenario == "read-only-rendezvous" else 0o775)
+        (root / "current-version").write_text("incumbent\n", encoding="utf-8")
+    entrypoint = "do_install" if action == "do_provision" else action
     blocker = tmp_path / "blocker"
     blocker.write_text("not a directory", encoding="utf-8")
     units = blocker / "units" if scenario == "mkdir" else tmp_path / "units"
@@ -128,11 +144,13 @@ systemctl() {
 """ if scenario != "missing-systemd" else ""
     script = f"""
 set -euo pipefail
+umask 002
 . {shlex.quote(str(ENGINE))}
 INSTALL_DIR={shlex.quote(str(root))}
 SCRIPT_DIR={shlex.quote(str(INSTALLER.parent))}
 UNIT_DIR={shlex.quote(str(units))}
 RUN_DIR="$INSTALL_DIR/run"
+ACTION={shlex.quote(action.removeprefix('do_'))}
 SYSTEMD_UNIT=agent-vault-fixture.service
 SOCKET_PATH="$RUN_DIR/fixture.sock"
 PIPE_PATH=fixture-pipe
@@ -152,8 +170,10 @@ export RESTARTED={shlex.quote(str(tmp_path / 'restarted'))}
 active_checks=0
 manager_failed=0
 _active_vault_python() {{ printf '%s\\n' "$LINK_PYTHON"; }}
+_vault_acl_python() {{ printf '%s\\n' {shlex.quote(sys.executable)}; }}
 _ensure_runtime() {{
-    if [[ "$SCENARIO" == askpass-* ]]; then _write_askpass; else printf '%s\\n' 'runtime-ready'; fi
+    if [[ "$SCENARIO" == askpass-* ]]; then _write_askpass || return 1; else printf '%s\\n' 'runtime-ready'; fi
+    if [[ "$SCENARIO" == *-rendezvous ]]; then printf '%s\\n' incoming > "$INSTALL_DIR/current-version"; fi
 }}
 _downgrade_guard() {{ :; }}
 _fail() {{ printf 'FAIL: %s\\n' "$1" >&2; }}
@@ -186,9 +206,9 @@ if [[ "$SCENARIO" == handoff-isolation ]]; then
     _vault_selected_generation() {{ [[ "$*" == "$LINK_PYTHON ready" ]]; }}
 fi
 if [[ "$SCENARIO" == retry-* ]]; then
-    if {action}; then printf '%s\\n' 'initial failure was ignored' >&2; exit 31; fi
+    if _prepare_service_installation && {entrypoint}; then printf '%s\\n' 'initial failure was ignored' >&2; exit 31; fi
 fi
-if {action}; then exit 0; else exit 19; fi
+if _prepare_service_installation && {entrypoint}; then exit 0; else exit 19; fi
 """
     env = os.environ.copy()
     env["HOME"] = str(tmp_path / "home")
@@ -207,6 +227,25 @@ if {action}; then exit 0; else exit 19; fi
     )
     commands = calls.read_text().splitlines() if calls.exists() else []
     return result, target, commands
+
+
+@pytest.mark.parametrize("action", ["do_install", "do_update", "do_provision", "do_start"])
+@pytest.mark.parametrize(("scenario", "mode"), [("unsafe-rendezvous", 0o775), ("read-only-rendezvous", 0o500)])
+def test_unsafe_rendezvous_preserves_incumbent(tmp_path: Path, action: str, scenario: str, mode: int) -> None:
+    result, target, commands = _invoke(tmp_path, action, scenario)
+    assert result.returncode == 19, result.stdout + result.stderr
+    assert "inspect and recover it explicitly" in result.stderr
+    assert not commands
+    assert target.read_bytes() == b"previous healthy unit"
+    assert (tmp_path / "runtime/current-version").read_text() == "incumbent\n"
+    assert stat.S_IMODE((tmp_path / "runtime/run").stat().st_mode) == mode
+
+
+def test_client_only_provision_does_not_prepare_rendezvous(tmp_path: Path) -> None:
+    result, _, commands = _invoke(tmp_path, "do_provision", "no-service")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not commands
+    assert stat.S_IMODE((tmp_path / "runtime/run").stat().st_mode) == 0o775
 
 
 @pytest.mark.parametrize("action", ["do_install", "do_update"])
@@ -243,10 +282,12 @@ def test_conditional_service_publication_reports_actual_generation_readiness(
         assert not (tmp_path / "runtime/bin").exists()
         if scenario == "no-service":
             assert "SKIP:" in result.stdout
+            assert stat.S_IMODE((tmp_path / "runtime/run").stat().st_mode) == 0o775
         else:
             assert "systemd is unavailable" in result.stderr
         assert target.read_bytes() == b"previous healthy unit"
     else:
+        assert stat.S_IMODE((tmp_path / "runtime/run").stat().st_mode) == 0o700
         assert "--user daemon-reload" in commands
         assert ("--user enable agent-vault-fixture.service" in commands) is (scenario == "fresh")
         assert ("--user restart agent-vault-fixture.service" in commands) is (scenario != "unsupported-manager")

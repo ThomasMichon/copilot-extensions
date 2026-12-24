@@ -1,0 +1,9 @@
+{
+  "comment": "Create private Unix Vault directories before installer use and refuse unsafe ownership.",
+  "changes": [
+    {
+      "plugin": "agent-vault",
+      "type": "patch"
+    }
+  ]
+}
