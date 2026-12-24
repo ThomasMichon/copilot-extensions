@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -9,6 +10,14 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from agent_procutil.owned_process import OwnedCleanupError
+
+
+_unsettled_probes: dict[Path, tuple[ExitStack, "OwnedCleanupError"]] = {}
 
 
 def validate_update_request(args: argparse.Namespace) -> None:
@@ -91,10 +100,15 @@ def reuse_application_for_update(args: argparse.Namespace) -> Path | None:
 
 
 def application_updater_ready(root: Path, slot: Path) -> bool:
-    from agent_procutil.owned_process import run_caller_owned
+    from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
     from update_entry import _ordinary_within
     import versioned_runtime as runtime
 
+    if pending := _unsettled_probes.get(slot):
+        held, error = pending
+        error.retry_cleanup(deadline=time.monotonic() + 5)
+        held.close()
+        del _unsettled_probes[slot]
     launcher = slot / ".runtime-bootstrap" / "runtime_launcher.py"
     python = runtime.slot_python(root, slot.name)
     if python is None:
@@ -103,15 +117,28 @@ def application_updater_ready(root: Path, slot: Path) -> bool:
         _ordinary_within(launcher, slot)
         if not launcher.is_file():
             return False
-        with runtime.retention_lease(root, slot.name):
-            probe = run_caller_owned(
-                [str(python), "-I", "-S", "-B", "-X", "utf8", str(launcher), "-m", "worktree_manager", "--version"],
-                cwd=Path(root.anchor) if os.name == "nt" else root, env=dict(os.environ),
-                timeout=20, max_stdout_bytes=8192, max_stderr_bytes=8192,
-            )
+        with ExitStack() as held:
+            held.enter_context(runtime.retention_lease(root, slot.name))
+            try:
+                probe = run_caller_owned(
+                    [str(python), "-I", "-S", "-B", "-X", "utf8", str(launcher), "-m", "worktree_manager", "--version"],
+                    cwd=Path(root.anchor) if os.name == "nt" else root, env=dict(os.environ),
+                    timeout=20, max_stdout_bytes=8192, max_stderr_bytes=8192,
+                )
+            except OwnedCleanupError as error:
+                try:
+                    error.retry_cleanup(deadline=time.monotonic() + 5)
+                except BaseException as cleanup:
+                    # Preserve in-process retention; propagate through driver custody without settling the request.
+                    _unsettled_probes[slot] = (held.pop_all(), error)
+                    raise error from cleanup
+                return False
     except (OSError, subprocess.TimeoutExpired):
         return False
-    return probe.returncode == 0
+    return (
+        probe.returncode == 0 and isinstance(probe.stdout, str)
+        and probe.stdout.strip() == f"worktree-manager {runtime.package_version(slot.name)}"
+    )
 
 
 def describe_source_inputs(args: argparse.Namespace, parser: argparse.ArgumentParser) -> bool:

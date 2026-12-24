@@ -5,10 +5,12 @@ import hashlib
 import json
 import os
 from argparse import Namespace
-from contextlib import nullcontext
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 import runpy
 import sys
+import time
 from types import SimpleNamespace
 from typing import Any, NoReturn
 
@@ -81,7 +83,7 @@ def test_bootstrap_update_routes_a_verified_application_to_its_own_updater(
     assert observed == ([] if state == "incomplete" else [("settle", slot), ("ownership", slot)])
 
 
-@pytest.mark.parametrize("launcher_state", ["missing", "fails-to-start", "ready"])
+@pytest.mark.parametrize("launcher_state", ["missing", "fails-to-start", "silent", "wrong-version", "ready"])
 def test_application_handoff_probes_the_selected_native_launcher(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, launcher_state: str,
 ) -> None:
@@ -95,14 +97,79 @@ def test_application_handoff_probes_the_selected_native_launcher(
     launcher = slot / ".runtime-bootstrap" / "runtime_launcher.py"
     launcher.parent.mkdir(parents=True)
     if launcher_state != "missing":
+        version = "1.2.3" if launcher_state == "ready" else "0.0.1"
+        report = "" if launcher_state == "silent" else f"print('worktree-manager {version}')\n"
         launcher.write_text(
             "import sys\nassert sys.argv[1:] == ['-m', 'worktree_manager', '--version']\n"
-            f"raise SystemExit({int(launcher_state != 'ready')})\n",
+            + report + f"raise SystemExit({int(launcher_state == 'fails-to-start')})\n",
             encoding="utf-8",
         )
     monkeypatch.setattr(versioned_runtime, "slot_python", lambda *_: Path(sys.executable))
     monkeypatch.setattr(versioned_runtime, "retention_lease", lambda *_: nullcontext())
     assert runtime_install_inputs.application_updater_ready(root, slot) == (launcher_state == "ready")
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_application_handoff_retains_the_slot_until_native_probe_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, confirmed: bool,
+) -> None:
+    from agent_procutil import owned_process
+
+    scripts = Path(__file__).resolve().parents[1] / "scripts"
+    monkeypatch.syspath_prepend(str(scripts))
+    import runtime_install_inputs
+    import versioned_runtime
+
+    root = tmp_path / "manager"
+    slot = root / "versions" / "1.2.3"
+    launcher = slot / ".runtime-bootstrap" / "runtime_launcher.py"
+    launcher.parent.mkdir(parents=True)
+    launcher.touch()
+    events: list[str] = []
+    ready = confirmed
+
+    @contextmanager
+    def retain(_root: Path, _version: str) -> Iterator[None]:
+        events.append("lease")
+        try:
+            yield
+        finally:
+            events.append("released")
+
+    def cleanup(deadline: float) -> None:
+        assert time.monotonic() < deadline <= time.monotonic() + 5
+        assert "released" not in events
+        events.append("cleanup")
+        if not ready:
+            raise TimeoutError("test cleanup remains unconfirmed")
+
+    error = owned_process.OwnedCleanupError(None, cleanup_retry=cleanup)
+
+    def probe(*_args: object, **_kwargs: object) -> NoReturn:
+        events.append("probe")
+        raise error
+
+    monkeypatch.setattr(versioned_runtime, "slot_python", lambda *_: Path(sys.executable))
+    monkeypatch.setattr(versioned_runtime, "retention_lease", retain)
+    monkeypatch.setattr(owned_process, "run_caller_owned", probe)
+    if confirmed:
+        assert not runtime_install_inputs.application_updater_ready(root, slot)
+        assert events == ["lease", "probe", "cleanup", "released"]
+    else:
+        try:
+            with pytest.raises(owned_process.OwnedCleanupError) as failure:
+                runtime_install_inputs.application_updater_ready(root, slot)
+            assert failure.value is error and events == ["lease", "probe", "cleanup"]
+            with pytest.raises(TimeoutError, match="test cleanup remains unconfirmed"):
+                runtime_install_inputs.application_updater_ready(root, slot)
+            assert events.count("probe") == 1 and "released" not in events
+            ready = True
+            error.retry_cleanup(deadline=time.monotonic() + 5)
+        finally:
+            retained, original = runtime_install_inputs._unsettled_probes.pop(slot)
+            assert original is error
+            retained.close()
+        assert events[-1] == "released"
 
 
 @pytest.fixture(params=[
