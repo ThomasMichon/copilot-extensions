@@ -308,8 +308,11 @@ def _launch_profile_selection(
         getattr(args, "native_resume_session", None),
         getattr(args, "bridge_acquisition", None),
     }
+    bridge_acp = bool(getattr(args, "bridge", False)) and bool(getattr(args, "json", False))
     if not native_replay and (
-        "--acp" in copilot_args or getattr(record, "resolved_interface", "cli") != "cli"
+        "--acp" in copilot_args
+        or bridge_acp
+        or getattr(record, "resolved_interface", "cli") != "cli"
     ):
         return profile_assignment.LaunchProfileSelection(profile=ordinary_profile)
     if (

@@ -572,6 +572,14 @@ def test_bash_forwarding_template_without_command_name_preserves_acp_arguments(
             ["bash", "-lc", 'export EXAMPLE=1; exec copilot "$@"'],
             ["bash", "-lc", 'export EXAMPLE=1; exec copilot "$@"', "copilot"],
         ),
+        (
+            ["bash", "-lc", 'exec copilot "$0" "$@"'],
+            ["bash", "-lc", 'exec copilot "$0" "$@"'],
+        ),
+        (
+            ["bash", "-lc", 'exec copilot "${{0}}" "$@"'],
+            ["bash", "-lc", 'exec copilot "${0}" "$@"'],
+        ),
     ],
 )
 def test_custom_bash_acp_template_with_command_name_is_preserved_unchanged(
@@ -590,3 +598,77 @@ def test_custom_bash_acp_template_with_command_name_is_preserved_unchanged(
     cmd = m._build_launch_cmd(config, args, str(tmp_path / "worktrees" / "wt-custom"), preflight=LaunchPreflight())
     inner = cmd[cmd.index("--") + 1:]
     assert inner == [*expected_prefix, "--acp", "--stdio", "--experimental"]
+
+
+def test_json_bridge_existing_cli_worktree_skips_automatic_profile_assignment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import profile_assignment, resolve_launch_cli
+
+    profile = cfg.CopilotProfile(
+        name="fusion-profile",
+        label="Fusion",
+        copilot_args=["--model", "auto", "--fusion-tier", "high"],
+    )
+    policy = cfg.ProfileAssignmentPolicy(
+        name="default",
+        profiles=("fusion-profile",),
+        eligible_lanes=("new",),
+        armed=True,
+    )
+    config = dataclasses.replace(
+        _normalized_config(tmp_path, "Linux"),
+        copilot_profiles=[profile],
+        profile_assignment=policy,
+    )
+    record = tracking.WorktreeRecord(
+        worktree_id="wt-cli",
+        branch="worktree/wt-cli",
+        worktree_path=str(tmp_path / "worktrees" / "wt-cli"),
+        repo="example",
+        machine="test",
+        platform="linux",
+        started_at="2026-12-01T00:00:00Z",
+        last_resumed_at="2026-12-01T00:00:00Z",
+        resume_count=1,
+        title="",
+        status="active",
+        completed_at=None,
+    )
+    allocate_called = False
+
+    def fail_allocate(*_a: Any, **_kw: Any) -> Any:
+        nonlocal allocate_called
+        allocate_called = True
+        raise AssertionError("fresh --json --bridge launch must not allocate an automatic profile")
+
+    monkeypatch.setattr(profile_assignment, "allocate_best_effort", fail_allocate)
+
+    args = argparse.Namespace(
+        json=True,
+        bridge=True,
+        profile=None,
+        recovery=False,
+        emergency=False,
+        dry_run=False,
+        copilot_args=[],
+        native_resume_session=None,
+        bridge_acquisition=None,
+    )
+    selection = resolve_launch_cli._launch_profile_selection(
+        config, args, record, lane="new", generation_key="new:wt-cli",
+    )
+    assert selection.profile is None
+    assert not allocate_called
+
+    # Explicit profile selection still works even for --json --bridge.
+    explicit = resolve_launch_cli._launch_profile_selection(
+        config,
+        args,
+        record,
+        lane="new",
+        generation_key="new:wt-cli",
+        explicit_profile=profile,
+    )
+    assert explicit.profile == profile

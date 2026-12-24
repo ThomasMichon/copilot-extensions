@@ -263,6 +263,6 @@ def normalize_bash_forwarding(command: list[str], passthrough_start: int) -> lis
         if script in {"copilot", "exec copilot"}
         else list(command)
     )
-    if passthrough_start == script_index + 1:
+    if passthrough_start == script_index + 1 and "$0" not in script and "${0" not in script:
         normalized = [*normalized[:passthrough_start], "copilot", *normalized[passthrough_start:]]
     return normalized
