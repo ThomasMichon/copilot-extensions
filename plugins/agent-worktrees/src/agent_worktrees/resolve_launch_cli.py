@@ -932,11 +932,11 @@ def _resolve_new_context(context: ResolveLaunchContext) -> int:
         _emit_plan({"action": "none", "exit_code": 0})
         return 0
 
-    from . import session_model_state
+    from .copilot_launch_prefs import non_json_bridge_interface
 
     bridge_flag = bool(getattr(args, "bridge", False))
     copilot_args = getattr(args, "copilot_args", None) or []
-    has_acp_arg = session_model_state.flag_present(copilot_args, "--acp")
+    bridge_interface = non_json_bridge_interface(config, args, context.profile) if bridge_flag else None
     try:
         result = _create_worktree_core(
             config,
@@ -944,7 +944,7 @@ def _resolve_new_context(context: ResolveLaunchContext) -> int:
             profile_is_explicit=context.profile_is_explicit,
             no_mux=getattr(args, "no_mux", False),
             kind="bridge" if bridge_flag else "session",
-            interface=("acp" if has_acp_arg else "cli") if bridge_flag else None,
+            interface=bridge_interface,
             parent_session=getattr(args, "parent_session", None),
             caller_worktree=getattr(args, "caller_worktree", None),
             owner_ref=getattr(args, "owner_ref", None),

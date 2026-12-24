@@ -318,11 +318,14 @@ def test_resolve_noninteractive_native_resume_preview_omits_fusion_flags(
 
 
 @pytest.mark.parametrize(
-    ("bridge", "copilot_args", "expected_kind", "expected_interface"),
+    ("bridge", "copilot_args", "template", "profile_args", "expected_kind", "expected_interface"),
     [
-        (True, [], "bridge", "cli"),
-        (True, ["--acp", "--stdio"], "bridge", "acp"),
-        (False, [], "session", None),
+        (True, [], None, [], "bridge", "cli"),
+        (True, ["--acp", "--stdio"], None, [], "bridge", "acp"),
+        (True, ["--prompt", "--acp"], None, [], "bridge", "cli"),
+        (True, [], ["copilot", "--acp", "--stdio"], [], "bridge", "acp"),
+        (True, [], None, ["--acp", "--stdio"], "bridge", "acp"),
+        (False, [], None, [], "session", None),
     ],
 )
 def test_resolve_non_json_new_forwards_bridge_kind_to_worktree_creation(
@@ -330,12 +333,22 @@ def test_resolve_non_json_new_forwards_bridge_kind_to_worktree_creation(
     monkeypatch: pytest.MonkeyPatch,
     bridge: bool,
     copilot_args: list[str],
+    template: list[str] | None,
+    profile_args: list[str],
     expected_kind: str,
     expected_interface: str | None,
 ) -> None:
     from agent_worktrees import resolve_launch_cli
 
     config = _normalized_config(tmp_path, "Linux")
+    if template is not None:
+        config.repos["example"] = dataclasses.replace(
+            config.default_repo, launch={"linux": template},
+        )
+    profile = (
+        cfg.CopilotProfile(name="acp-profile", label="ACP Profile", copilot_args=profile_args)
+        if profile_args else None
+    )
     captured: list[tuple[str, str | None]] = []
 
     def fake_create(
@@ -373,7 +386,7 @@ def test_resolve_non_json_new_forwards_bridge_kind_to_worktree_creation(
         defer_projections=False,
         copilot_args=copilot_args,
     )
-    assert resolve_launch_cli._resolve_new(config, args) == 0
+    assert resolve_launch_cli._resolve_new(config, args, profile=profile) == 0
     assert captured == [(expected_kind, expected_interface)]
 
 

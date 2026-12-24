@@ -32,6 +32,10 @@ from pathlib import Path as Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    import argparse
+
+    from . import config as cfg
+    from . import tracking
     from .session_model_state import SessionModelSelection
 
 # Maps each persisted settings.json key to the CLI flag that carries the
@@ -221,3 +225,22 @@ def resolve_launch_pref_flags(
         flags.extend(["--context", context_val])
 
     return flags
+
+
+def non_json_bridge_interface(
+    config: cfg.Config,
+    args: argparse.Namespace,
+    profile: cfg.CopilotProfile | None,
+) -> tracking.WorktreeInterface:
+    """Derive stored interface from the same assembled options as ``_build_launch_cmd``."""
+    from .process_launcher import native_option_tokens
+
+    recovery = bool(getattr(args, "recovery", False))
+    repo = config.default_repo
+    plat_key = config.platform if config.platform != "wsl" else "linux"
+    launch_map = repo.launch_recovery if recovery else repo.launch
+    prefix = list(launch_map.get(plat_key, ())) or ["copilot"]
+    copilot_args = list(getattr(args, "copilot_args", None) or ())
+    profile_args = list(profile.copilot_args) if profile and profile.copilot_args else []
+    assembled = [*prefix, *copilot_args, *profile_args]
+    return "acp" if "--acp" in native_option_tokens(assembled, passthrough_start=len(prefix)) else "cli"
