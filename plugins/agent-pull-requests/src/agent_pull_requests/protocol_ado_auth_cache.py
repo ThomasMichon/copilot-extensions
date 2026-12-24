@@ -554,11 +554,23 @@ def get_or_mint_ado_aad_token(
         if not force_refresh:
             fast_hit = _read_vault_fast_path(resource, profile_fp=fp_before)
             if fast_hit:
+                legacy_path = _cache_file_path(resource, cache_dir=cache_dir, profile_fp=fp_before)
+                if not _is_unsafe_path(legacy_path):
+                    try:
+                        legacy_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                 return fast_hit
         vault_tok, vault_valid, vault_rev, vault_rev_path, vault_reachable = (
             _try_vault_acquire_ado_token(resource, force_refresh=force_refresh)
         )
         if vault_tok:
+            legacy_path = _cache_file_path(resource, cache_dir=cache_dir, profile_fp=fp_before)
+            if not _is_unsafe_path(legacy_path):
+                try:
+                    legacy_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             if (
                 vault_rev is not None
                 and vault_rev_path is not None

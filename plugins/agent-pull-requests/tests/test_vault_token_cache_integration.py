@@ -351,3 +351,64 @@ def test_get_or_mint_falls_back_to_az_when_agent_vault_absent(
     assert tok1 == "direct-az-tok"
     assert tok2 == "direct-az-tok"
     assert az_calls == 1
+
+
+def test_vault_lookup_retires_legacy_entry_before_invalidation_and_outage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Successful Vault adoption must unlink pre-existing untagged legacy ado-aad-*.json."""
+    local_cache_dir = tmp_path / "apr-retire"
+    az_dir = tmp_path / "az-retire"
+    az_dir.mkdir()
+    rev_file = tmp_path / "vault-retire.rev"
+    _write_rev_fixture(rev_file, 1)
+    monkeypatch.setenv("AZURE_CONFIG_DIR", str(az_dir))
+    monkeypatch.setenv(auth_cache.AAD_CACHE_DIR_ENV, str(local_cache_dir))
+    monkeypatch.delenv(auth_cache.AAD_CACHE_DISABLE_ENV, raising=False)
+    monkeypatch.delenv(auth_cache.AAD_VAULT_CACHE_DISABLE_ENV, raising=False)
+
+    resource = "499b84ac-1321-427f-aa17-267ca6975798"
+    # Seed a pre-existing untagged legacy entry holding a soon-to-be-invalidated token.
+    auth_cache.write_cached_ado_aad_token(resource, "stale-legacy-tok", time.time() + 1800.0)
+    assert auth_cache.read_cached_ado_aad_token(resource) == "stale-legacy-tok"
+
+    vault_available = {"on": True}
+    az_calls = {"n": 0}
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name: (
+            "/usr/bin/agent-vault"
+            if name == "agent-vault" and vault_available["on"]
+            else ("/usr/bin/az" if name == "az" else None)
+        ),
+    )
+
+    def fake_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        if "agent-vault" in argv[0]:
+            payload = {
+                "ok": True,
+                "access_token": "vault-adopted-tok",
+                "valid_until": time.time() + 1800.0,
+                "rev": 1,
+                "rev_path": str(rev_file),
+            }
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+        az_calls["n"] += 1
+        payload = {"accessToken": "fresh-post-outage-tok", "expires_on": int(time.time() + 1800)}
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    # 1) Vault lookup succeeds and retires the legacy untagged file.
+    assert auth_cache.get_or_mint_ado_aad_token(resource) == "vault-adopted-tok"
+    assert auth_cache.read_cached_ado_aad_token(resource) is None
+
+    # 2) Another process invalidates Vault's token (bumps .rev) and agent-vault goes offline.
+    _write_rev_fixture(rev_file, 2)
+    vault_available["on"] = False
+
+    # 3) Fallback must NOT return stale-legacy-tok; it mints a fresh token via az.
+    assert auth_cache.get_or_mint_ado_aad_token(resource) == "fresh-post-outage-tok"
+    assert az_calls["n"] == 1
+
