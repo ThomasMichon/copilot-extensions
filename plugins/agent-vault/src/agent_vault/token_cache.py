@@ -307,7 +307,7 @@ class TokenCacheStore:
         self._max_ttl_s = max_ttl_s
         self._expiry_margin_s = expiry_margin_s
         self._guard = threading.Lock()
-        self._mem: dict[str, tuple[str, str, str, float]] = {}
+        self._mem: dict[str, tuple[str, str, str, float, int]] = {}
         self._key_locks: dict[str, threading.Lock] = {}
         self._invalidation_gen: dict[str, int] = {}
 
@@ -331,7 +331,39 @@ class TokenCacheStore:
         ext = ".dpapi" if config.IS_WINDOWS else ".json"
         return self.cache_dir / f"tok-{key}{ext}"
 
-    def _read_disk(self, provider: str, resource: str, key: str, *, now: float) -> tuple[str, float] | None:
+    def _rev_path(self, key: str) -> Path:
+        return self.cache_dir / f"tok-{key}.rev"
+
+    def _read_disk_rev(self, key: str) -> int:
+        path = self._rev_path(key)
+        if _is_unsafe_path(path) or not path.is_file() or not _verify_posix_private(path):
+            return 0
+        try:
+            raw = path.read_text(encoding="utf-8").strip()
+            val = int(raw)
+            return val if val >= 0 else 0
+        except (OSError, ValueError):
+            return 0
+
+    def _current_rev(self, key: str) -> int:
+        disk_rev = self._read_disk_rev(key)
+        with self._guard:
+            mem_rev = self._invalidation_gen.get(key, 0)
+            eff = max(mem_rev, disk_rev)
+            if eff > mem_rev:
+                self._invalidation_gen[key] = eff
+            return eff
+
+    def _bump_rev(self, key: str) -> tuple[int, bool]:
+        cur = self._current_rev(key)
+        next_rev = cur + 1
+        with self._guard:
+            next_rev = max(next_rev, self._invalidation_gen.get(key, 0) + 1)
+            self._invalidation_gen[key] = next_rev
+        persisted = _atomic_write_private(self._rev_path(key), str(next_rev).encode("ascii"))
+        return next_rev, persisted
+
+    def _read_disk(self, provider: str, resource: str, key: str, *, now: float, min_rev: int) -> tuple[str, float, int] | None:
         path = self._entry_path(key)
         if _is_unsafe_path(path) or not path.is_file() or not _verify_posix_private(path):
             return None
@@ -344,6 +376,10 @@ class TokenCacheStore:
             return None
         if data.get("provider") != provider or data.get("resource") != resource:
             return None
+        raw_rev = data.get("rev", 0)
+        entry_rev = raw_rev if type(raw_rev) is int and raw_rev >= 0 else 0
+        if entry_rev < min_rev:
+            return None
         token = data.get("access_token")
         valid_until = data.get("valid_until")
         if not isinstance(token, str) or not token.strip() or not _is_finite_number(valid_until):
@@ -351,7 +387,7 @@ class TokenCacheStore:
         deadline = float(valid_until)
         if not _is_finite_number(now) or now >= deadline:
             return None
-        return token.strip(), deadline
+        return token.strip(), deadline, entry_rev
 
     def get(
         self,
@@ -372,21 +408,23 @@ class TokenCacheStore:
         cur = time.time() if now is None else now
         if not _is_finite_number(cur):
             return None
+        rev_before = self._current_rev(key)
         with self._guard:
-            gen_before = self._invalidation_gen.get(key, 0)
             mem_entry = self._mem.get(key)
             if mem_entry is not None:
-                m_prov, m_res, m_tok, m_valid = mem_entry
-                if m_prov == prov and m_res == res and _is_finite_number(m_valid) and cur < m_valid:
+                m_prov, m_res, m_tok, m_valid, m_rev = mem_entry
+                if m_prov == prov and m_res == res and m_rev >= rev_before and _is_finite_number(m_valid) and cur < m_valid:
                     return m_tok, m_valid
                 self._mem.pop(key, None)
-        disk_entry = self._read_disk(prov, res, key, now=cur)
+        disk_entry = self._read_disk(prov, res, key, now=cur, min_rev=rev_before)
         if disk_entry is not None:
+            if self._current_rev(key) != rev_before:
+                return None
             with self._guard:
-                if self._invalidation_gen.get(key, 0) != gen_before:
+                if self._invalidation_gen.get(key, 0) != rev_before:
                     return None
-                self._mem[key] = (prov, res, disk_entry[0], disk_entry[1])
-            return disk_entry
+                self._mem[key] = (prov, res, disk_entry[0], disk_entry[1], disk_entry[2])
+            return disk_entry[0], disk_entry[1]
         return None
 
     def put(
@@ -421,8 +459,12 @@ class TokenCacheStore:
             return None
         fp = _default_profile_fingerprint(prov, az_dir=az_dir) if profile_fp is None else profile_fp
         key = _cache_key(prov, res, fp)
+        rev = self._current_rev(key)
+        if expected_gen is not None and rev != expected_gen:
+            return None
         payload: dict[str, Any] = {
             "version": 1,
+            "rev": rev,
             "provider": prov,
             "resource": res,
             "access_token": cleaned_tok,
@@ -436,16 +478,55 @@ class TokenCacheStore:
             with self._guard:
                 if expected_gen is not None and self._invalidation_gen.get(key, 0) != expected_gen:
                     return None
-                self._mem[key] = (prov, res, cleaned_tok, capped)
+                self._mem[key] = (prov, res, cleaned_tok, capped, rev)
             return capped
+        # Perform disk persistence without holding the store-wide self._guard lock.
+        persisted = _atomic_write_private(self._entry_path(key), blob)
+        if not persisted and require_persist:
+            return None
+        if self._current_rev(key) != rev:
+            # A concurrent invalidation advanced rev during our disk write; clean up and abort.
+            try:
+                self._entry_path(key).unlink(missing_ok=True)
+            except OSError:
+                pass
+            return None
         with self._guard:
-            if expected_gen is not None and self._invalidation_gen.get(key, 0) != expected_gen:
+            if self._invalidation_gen.get(key, 0) != rev:
                 return None
-            persisted = _atomic_write_private(self._entry_path(key), blob)
-            if not persisted and require_persist:
-                return None
-            self._mem[key] = (prov, res, cleaned_tok, capped)
+            self._mem[key] = (prov, res, cleaned_tok, capped, rev)
         return capped
+
+    def invalidate_with_status(
+        self,
+        provider: str,
+        resource: str,
+        *,
+        profile_fp: str | None = None,
+        az_dir: Path | None = None,
+    ) -> tuple[bool, str]:
+        """Revoke a cached token across memory and disk; returns ``(removed, error_detail)``."""
+        prov = _normalize_identifier(provider, label="provider", max_len=64).lower()
+        res = _normalize_identifier(resource, label="resource")
+        fp = _default_profile_fingerprint(prov, az_dir=az_dir) if profile_fp is None else profile_fp
+        key = _cache_key(prov, res, fp)
+        removed = False
+        errors: list[str] = []
+        with self._guard:
+            if self._mem.pop(key, None) is not None:
+                removed = True
+        _next_rev, rev_persisted = self._bump_rev(key)
+        path = self._entry_path(key)
+        if not _is_unsafe_path(path):
+            try:
+                if path.exists():
+                    path.unlink(missing_ok=True)
+                    removed = True
+            except OSError as exc:
+                errors.append(f"failed to delete cached token file: {exc}")
+        if errors and not rev_persisted:
+            errors.append("failed to persist invalidation revision tombstone")
+        return removed, "; ".join(errors)
 
     def invalidate(
         self,
@@ -456,23 +537,9 @@ class TokenCacheStore:
         az_dir: Path | None = None,
     ) -> bool:
         """Remove a cached token from both memory and protected disk storage."""
-        prov = _normalize_identifier(provider, label="provider", max_len=64).lower()
-        res = _normalize_identifier(resource, label="resource")
-        fp = _default_profile_fingerprint(prov, az_dir=az_dir) if profile_fp is None else profile_fp
-        key = _cache_key(prov, res, fp)
-        removed = False
-        with self._guard:
-            self._invalidation_gen[key] = self._invalidation_gen.get(key, 0) + 1
-            if self._mem.pop(key, None) is not None:
-                removed = True
-            path = self._entry_path(key)
-            if not _is_unsafe_path(path):
-                try:
-                    if path.exists():
-                        path.unlink(missing_ok=True)
-                        removed = True
-                except OSError:
-                    pass
+        removed, _err = self.invalidate_with_status(
+            provider, resource, profile_fp=profile_fp, az_dir=az_dir,
+        )
         return removed
 
     def get_or_mint(
@@ -491,7 +558,7 @@ class TokenCacheStore:
         fp_before = _default_profile_fingerprint(prov, az_dir=az_dir) if profile_fp is None else profile_fp
         key = _cache_key(prov, res, fp_before)
         with self._lock_for(key):
-            gen_before = self._gen_for(key)
+            gen_before = self._current_rev(key)
             cur = time.time() if now is None else now
             if not force_refresh:
                 hit = self.get(prov, res, profile_fp=fp_before, now=cur)
@@ -602,7 +669,17 @@ def handle_service_request(store: TokenCacheStore, request: dict[str, Any]) -> d
             return {"ok": False, "error": "token cache disabled, invalid, or token already expired"}
         return {"ok": True, "provider": provider, "resource": resource, "valid_until": stored}
     if op == "invalidate":
-        removed = store.invalidate(provider, resource, profile_fp=profile_fp, az_dir=az_dir)
+        removed, err = store.invalidate_with_status(
+            provider, resource, profile_fp=profile_fp, az_dir=az_dir,
+        )
+        if err:
+            return {
+                "ok": False,
+                "provider": provider,
+                "resource": resource,
+                "removed": removed,
+                "error": err,
+            }
         return {"ok": True, "provider": provider, "resource": resource, "removed": removed}
     return {"ok": False, "error": f"unsupported token-cache op {op!r}"}
 

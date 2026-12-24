@@ -148,10 +148,11 @@ def invalidate_token(
     profile_fp = azure_profile_fingerprint(az_dir) if prov == "az" else ""
     # Always delete the protected disk entry before waiting on service IPC so a
     # slow/wedged daemon can never leave a rejected token behind on disk.
-    disk_removed = TokenCacheStore(cache_dir=cache_dir).invalidate(
+    disk_removed, disk_err = TokenCacheStore(cache_dir=cache_dir).invalidate_with_status(
         prov, resource, profile_fp=profile_fp, az_dir=az_dir,
     )
     service_removed = False
+    service_err = ""
     if use_service and cache_dir is None:
         req: dict[str, Any] = {
             "action": "token-cache",
@@ -163,8 +164,20 @@ def invalidate_token(
         if az_dir is not None:
             req["az_config_dir"] = str(az_dir)
         resp = _try_service(req, timeout=2.0)
-        if resp is not None and resp.get("ok"):
-            service_removed = bool(resp.get("removed", False))
+        if resp is not None:
+            if resp.get("ok"):
+                service_removed = bool(resp.get("removed", False))
+            elif resp.get("error"):
+                service_err = str(resp["error"])
+    combined_err = "; ".join(e for e in (disk_err, service_err) if e)
+    if combined_err:
+        return {
+            "ok": False,
+            "provider": prov,
+            "resource": resource,
+            "removed": service_removed or disk_removed,
+            "error": combined_err,
+        }
     return {
         "ok": True,
         "provider": prov,
