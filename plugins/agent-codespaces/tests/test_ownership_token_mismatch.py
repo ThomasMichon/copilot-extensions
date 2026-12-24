@@ -198,3 +198,40 @@ def test_release_claim_shared_released_without_progress_explains_reconciliation(
     assert f"agent-worktrees lease inspect codespace {NAME}'" in message
     assert "agent-codespaces list --json" in message
     assert T1 not in message
+
+
+def test_release_claim_prepared_return_retry_with_unconfirmed_released_record_reports_pending_return(
+    monkeypatch: pytest.MonkeyPatch, isolated_store: Path,
+) -> None:
+    held = _make_lease(T1)
+    claim_return.write_leases(
+        {NAME: held},
+        {
+            NAME: {
+                "holder": HOLDER,
+                "lease": held.__dict__,
+                "phase": "prepared",
+                "lease_id": GEN,
+            },
+        },
+    )
+    monkeypatch.setattr(
+        coord,
+        "inspect",
+        lambda name: {
+            "state": "released",
+            "holder": HOLDER,
+            "lease_id": GEN,
+            "live": False,
+        },
+    )
+    with pytest.raises(RuntimeError) as exc_info:
+        claim_return.release_claim(NAME, OWNER)
+
+    message = str(exc_info.value)
+    assert message.startswith(f"Shared ownership of '{NAME}' changed; local claim is retained")
+    assert "already released without confirmed return proof for the pending local return" in message
+    assert "without local return progress" not in message
+    assert f"lease_id '{GEN}'" in message
+    assert T1 not in message
+    assert NAME in claim_return.pending_returns()

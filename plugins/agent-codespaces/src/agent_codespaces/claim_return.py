@@ -227,7 +227,8 @@ def _unconfirmed_owner_message(name: str, held: lease.Lease, shared: dict[str, A
 
 
 def _ownership_mismatch_message(
-    name: str, holder: str, held: lease.Lease, shared: dict[str, Any] | None,
+    name: str, holder: str, held: lease.Lease, shared: dict[str, Any] | None, *,
+    has_progress: bool = False,
 ) -> str:
     """Explain why shared ownership no longer matches without exposing fencing tokens."""
     prefix = f"Shared ownership of '{name}' changed; local claim is retained"
@@ -256,8 +257,13 @@ def _ownership_mismatch_message(
             )
     if state == "released":
         gen_text = f" lease_id '{generation}'" if generation else ""
+        detail = (
+            "without confirmed return proof for the pending local return"
+            if has_progress
+            else "without local return progress"
+        )
         return (
-            f"{prefix} (shared lease{gen_text} is already released without local return progress; "
+            f"{prefix} (shared lease{gen_text} is already released {detail}; "
             f"{inspect_hint} and verify remote workspace state before reconciling)"
         )
     return f"{prefix} (shared lease state '{state}' does not match local claim; {inspect_hint})"
@@ -310,7 +316,9 @@ def _release_claim(name: str, owner: str, expected: lease.Lease | None) -> bool:
                     shared.get("state") == "leased" and shared.get("token") == held.lease_token
                     and lease._same_holder_ref(shared.get("holder"), holder)
                 ):
-                    raise RuntimeError(_ownership_mismatch_message(name, holder, held, shared))
+                    raise RuntimeError(_ownership_mismatch_message(
+                        name, holder, held, shared, has_progress=True,
+                    ))
                 if _resource_matches(shared, name) and (generation := _generation(shared)):
                     if progress.get("lease_id") not in (None, generation):
                         raise RuntimeError(f"Shared generation of '{name}' changed; local claim is retained")
