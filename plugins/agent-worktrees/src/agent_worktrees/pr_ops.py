@@ -431,7 +431,6 @@ def create_pr(
     # clears. Both flags mean the same thing now -- open the PR as a draft.
     want_draft = bool(draft or hold)
     upstream = f"{remote}/{repo.default_branch}"
-    worktree_path = tracking.resolve_worktree_path(worktree_id, repo.worktree_root)
     wt_branch = f"worktree/{worktree_id}"
 
     base: dict[str, Any] = {"success": False, "worktree_id": worktree_id}
@@ -442,6 +441,14 @@ def create_pr(
             "the repo config to use create-pr."
         )}
 
+    if not dry_run:
+        from .providers.shadow_only import ShadowOnlyMutationBlockedError, enforce_mutation_allowed
+        try:
+            enforce_mutation_allowed("create_pr", provider=prcfg.provider, shadow_only=prcfg.shadow_only)
+        except ShadowOnlyMutationBlockedError as exc:
+            return {**base, "error": str(exc)}
+
+    worktree_path = tracking.resolve_worktree_path(worktree_id, repo.worktree_root)
     if not Path(worktree_path).exists():
         return {**base, "error": f"Worktree path not found: {worktree_path}"}
 
@@ -2102,7 +2109,9 @@ def pr_ready(
 
     try:
         from . import providers
+        from .providers.shadow_only import enforce_mutation_allowed
 
+        enforce_mutation_allowed("pr_ready", provider=provider_name, shadow_only=prcfg.shadow_only)
         provider = providers.get_provider(provider_name)
         token = providers.account_token_for_slug(repo, prcfg)
         snap = provider.get_snapshot(

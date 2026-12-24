@@ -123,14 +123,19 @@ class CommentWriteConfig:
 
     enabled: bool = False
     dry_run: bool = False
+    shadow_only: bool = False
     credential_command: tuple[str, ...] = ()
     attribution_header: str = DEFAULT_ATTRIBUTION_HEADER
     auth_scheme: str = "auto"
     timeout_seconds: float = 15.0
 
     def __post_init__(self) -> None:
-        if type(self.enabled) is not bool or type(self.dry_run) is not bool:
-            raise ValueError("enabled and dry_run must be booleans")
+        if (
+            type(self.enabled) is not bool
+            or type(self.dry_run) is not bool
+            or type(self.shadow_only) is not bool
+        ):
+            raise ValueError("enabled, dry_run, and shadow_only must be booleans")
         if self.enabled:
             if not self.credential_command:
                 raise ValueError(
@@ -439,6 +444,13 @@ class ForgeCommentClient:
         remaining_budget: Callable[[], float] | None = None,
     ) -> dict[str, Any]:
         """Post one PR conversation comment and verify readback contains the canonical marker."""
+        from .protocol_base import enforce_mutation_allowed
+
+        enforce_mutation_allowed(
+            "stale_reminder_comment",
+            provider=identity.provider,
+            shadow_only=self.config.shadow_only,
+        )
         budget = remaining_budget() if remaining_budget is not None else None
         token = self._token(timeout=budget)
         api_base = resolve_api_base(identity)
@@ -708,7 +720,23 @@ class StaleReminderRunner:
                 next_retry_after: int | None = retry_after if in_backoff else None
 
                 if target_cfg.comments.enabled and comment_status not in ("posted", "already_present"):
-                    if in_backoff:
+                    from .protocol_base import SHADOW_ONLY_ERROR_CODE, is_shadow_only_enabled
+
+                    if (
+                        not target_cfg.comments.dry_run
+                        and is_shadow_only_enabled(shadow_only=target_cfg.comments.shadow_only)
+                    ):
+                        comment_status = "disabled"
+                        comment_error = (
+                            f"{SHADOW_ONLY_ERROR_CODE}: {identity.provider} stale_reminder_comment "
+                            "blocked in shadow_only mode"
+                        )
+                        next_retry_after = now + self._retry_backoff_seconds
+                        LOG.info(
+                            "stale-reminder %s comment skipped in shadow_only mode for %s#%s (%s)",
+                            identity.provider, identity.repo, number, milestone,
+                        )
+                    elif in_backoff:
                         # Honor comment backoff even when the durable event still needs emission.
                         comment_status = "failed"
                         comment_error = str(existing.get("comment_error") or "comment delivery in retry backoff")[:256]

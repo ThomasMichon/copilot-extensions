@@ -22,6 +22,7 @@ also requires the PR to target the repo's default branch.
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import Any
 
 from . import pr_contract as pc
 from .pr_consent import consent_argv, consent_command
@@ -29,7 +30,7 @@ from .pr_occupancy import occupancy_from_readiness, occupancy_from_state
 from .providers import account_token_for_slug, get_provider
 
 
-def _binding(prcfg) -> dict:
+def _binding(prcfg: Any) -> dict[str, Any]:
     """Extract the review-vocabulary binding kwargs from a PRConfig."""
     return {
         "automerge_label": getattr(prcfg, "automerge_label", "") or "",
@@ -43,7 +44,7 @@ def _binding(prcfg) -> dict:
 
 def classify_pr(
     snap: pc.PRSnapshot,
-    prcfg,
+    prcfg: Any,
     *,
     tracked_head_sha: str = "",
     head_observed_at: str = "",
@@ -59,7 +60,7 @@ def classify_pr(
 
 def _decide(
     snap: pc.PRSnapshot,
-    prcfg,
+    prcfg: Any,
     *,
     default_branch: str = "",
     tracked_head_sha: str = "",
@@ -83,7 +84,7 @@ def _decide(
 
 
 def merge_one(
-    prcfg,
+    prcfg: Any,
     repo: str,
     number: int,
     *,
@@ -93,8 +94,8 @@ def merge_one(
     default_branch: str = "",
     tracked_head_sha: str = "",
     head_observed_at: str = "",
-    provider=None,
-) -> dict:
+    provider: Any = None,
+) -> dict[str, Any]:
     """Classify PR ``number`` and, if eligible and ``apply``, apply the label.
 
     Returns a per-PR decision dict: ``{pr, action, reason, title, applied?,
@@ -102,7 +103,16 @@ def merge_one(
     classifier + default-branch guard).  With ``apply=False`` it is a dry-run
     (classification only).
     """
-    provider = provider or get_provider(getattr(prcfg, "provider", "gitea") or "gitea")
+    provider_name = getattr(prcfg, "provider", "gitea") or "gitea"
+    if apply:
+        from .providers.shadow_only import enforce_mutation_allowed
+
+        enforce_mutation_allowed(
+            "pr_merge",
+            provider=provider_name,
+            shadow_only=bool(getattr(prcfg, "shadow_only", False)),
+        )
+    provider = provider or get_provider(provider_name)
     base = (api_base or getattr(prcfg, "api_base", "") or "").strip()
     tok = token if token is not None else account_token_for_slug(repo, prcfg)
 
@@ -114,7 +124,7 @@ def merge_one(
         tracked_head_sha=tracked_head_sha,
         head_observed_at=head_observed_at,
     )
-    row: dict = {
+    row: dict[str, Any] = {
         "pr": number, "action": action, "reason": reason, "title": snap.title,
         "verdict": state.verdict, "merge_state": state.merge_state,
         "approval_stale": state.approval_stale,
@@ -122,7 +132,7 @@ def merge_one(
         "occupancy": occupancy_from_state(state),
     }
 
-    def _result(current: pc.PRSnapshot) -> dict:
+    def _result(current: pc.PRSnapshot) -> dict[str, Any]:
         readiness = pc.merge_readiness(
             current, **_binding(prcfg),
             stale_approval_head_sha=tracked_head_sha,
@@ -205,7 +215,7 @@ def merge_one(
 
 
 def sweep_once(
-    prcfg,
+    prcfg: Any,
     repo: str,
     *,
     api_base: str = "",
@@ -213,8 +223,8 @@ def sweep_once(
     apply: bool = False,
     only: int | None = None,
     default_branch: str = "",
-    provider=None,
-) -> dict:
+    provider: Any = None,
+) -> dict[str, Any]:
     """One classification pass over the open PRs (or a single ``only`` PR).
 
     Returns a summary ``{repo, open, eligible, applied, failed, apply,
@@ -229,7 +239,7 @@ def sweep_once(
     else:
         numbers = provider.list_open_pulls(repo, api_base=base, token=tok)
 
-    decisions: list[dict] = []
+    decisions: list[dict[str, Any]] = []
     applied = failed = eligible = 0
     for number in numbers:
         row = merge_one(
@@ -251,7 +261,7 @@ def sweep_once(
 
 
 def run_sweep(
-    prcfg,
+    prcfg: Any,
     repo: str,
     *,
     api_base: str = "",
@@ -261,10 +271,10 @@ def run_sweep(
     interval: float = 30.0,
     max_passes: int = 0,
     default_branch: str = "",
-    provider=None,
+    provider: Any = None,
     sleep: Callable[[float], None] | None = None,
-    on_pass: Callable[[dict], None] | None = None,
-) -> dict:
+    on_pass: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
     """Run one sweep, or loop until no eligible PRs remain (``loop=True``).
 
     ``max_passes`` (0 = unbounded) caps the loop.  Returns the last pass summary.
@@ -276,7 +286,7 @@ def run_sweep(
     sleep = sleep or _time.sleep
     provider = provider or get_provider(getattr(prcfg, "provider", "gitea") or "gitea")
     passes = 0
-    summary: dict = {}
+    summary: dict[str, Any] = {}
     while True:
         summary = sweep_once(
             prcfg, repo, api_base=api_base, token=token, apply=apply,

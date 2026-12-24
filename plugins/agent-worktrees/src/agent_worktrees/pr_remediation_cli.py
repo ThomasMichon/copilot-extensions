@@ -53,6 +53,10 @@ def dispatch(
         from .pr_read_context import load_read_config, resolve_read_repo_config
         from .providers import account_token_for_slug, get_provider
         from .providers.azure_remediation import Remediator
+        from .providers.shadow_only import (
+            ShadowOnlyMutationBlockedError,
+            enforce_mutation_allowed,
+        )
 
         config = load_read_config(Path(args.config) if args.config else None)
         resolution = resolve_read_repo_config(config, args.repo, explicit=bool(args.config))
@@ -61,6 +65,11 @@ def dispatch(
         binding = resolution.repo_config.pr
         if binding.provider != "azure-devops":
             raise RemediationError("Bounded remediation is unsupported for this provider")
+        enforce_mutation_allowed(
+            f"pr_watch_{verb}",
+            provider=binding.provider,
+            shadow_only=bool(getattr(binding, "shadow_only", False)),
+        )
         provider = get_provider(binding.provider)
         token = account_token_for_slug(args.repo, binding)
         operation = (remediator_factory or Remediator)(
@@ -76,10 +85,10 @@ def dispatch(
                                      idempotency_key=args.idempotency_key, status=args.status)
         print(json.dumps(result))
         return 0 if result["state"] == "verified" else 1
-    except (RemediationError, ProviderError, ValueError, OSError) as exc:
+    except (RemediationError, ProviderError, ShadowOnlyMutationBlockedError, ValueError, OSError) as exc:
         message = (
             str(exc)
-            if isinstance(exc, (ValueError, ProviderError))
+            if isinstance(exc, (ValueError, ProviderError, ShadowOnlyMutationBlockedError))
             else "Local remediation state/input is unavailable"
         )
         if args.json:

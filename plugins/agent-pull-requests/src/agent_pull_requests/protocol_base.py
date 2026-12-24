@@ -25,12 +25,22 @@ from urllib.parse import urlsplit
 
 from agent_procutil import no_window_kwargs
 
+from .protocol_errors import ProtocolError
 from .repo_config import (
     Protocol,
     ResolvedRepoConfig,
     _home_dir,
     _resolve_worktrees_root,
     _validate_api_base,
+)
+from .shadow_only import (
+    SHADOW_ONLY_ENV,
+    SHADOW_ONLY_ERROR_CODE,
+    ShadowOnlyMutationBlockedError,
+    effective_shadow_only,
+    enforce_ado_mutation_allowed,
+    enforce_mutation_allowed,
+    is_shadow_only_enabled,
 )
 from .watch_contract import PRSnapshot
 
@@ -45,26 +55,6 @@ _TRANSIENT_HTTP_STATUSES = frozenset({0, 408, 429, 500, 502, 503, 504})
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 _DISALLOWED_MENTION_RE = re.compile(r"@copilot(?![\w-])", re.IGNORECASE)
 _REVIEW_EVENTS = frozenset({"APPROVED", "CHANGES_REQUESTED", "COMMENTED"})
-
-
-class ProtocolError(RuntimeError):
-    """Failure raised by a standalone protocol driver.
-
-    ``transient`` marks network blips, timeouts, and 408/429/5xx statuses that
-    a background poller may safely retry; 4xx/config/auth errors default to
-    ``transient=False`` so callers fail fast.
-    """
-
-    def __init__(
-        self,
-        message: str,
-        *,
-        transient: bool = False,
-        http_status: int | None = None,
-    ) -> None:
-        super().__init__(message)
-        self.transient = transient
-        self.http_status = http_status
 
 
 @dataclass(frozen=True)
@@ -883,13 +873,20 @@ __all__ = [
     "PRProtocolDriver",
     "ProtocolError",
     "ResolvedToken",
+    "SHADOW_ONLY_ENV",
+    "SHADOW_ONLY_ERROR_CODE",
+    "ShadowOnlyMutationBlockedError",
     "basic_pat_auth_header",
     "bearer_auth_header",
+    "effective_shadow_only",
+    "enforce_ado_mutation_allowed",
+    "enforce_mutation_allowed",
     "ensure_wip_title",
     "gitea_token_auth_header",
     "github_hostname_from_api_base",
     "http_json_request",
     "http_request",
+    "is_shadow_only_enabled",
     "is_transient_status",
     "normalize_review_event",
     "reject_disallowed_mention",

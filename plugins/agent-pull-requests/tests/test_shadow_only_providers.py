@@ -1,0 +1,311 @@
+"""Provider-general opt-in shadow_only tests across GitHub, Gitea, and Azure DevOps."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from agent_pull_requests import (
+    __main__ as cli,
+)
+from agent_pull_requests import (
+    protocol_azure_devops,
+    protocol_gitea,
+    protocol_github,
+)
+from agent_pull_requests.protocol_azure_devops import AzureDevOpsProtocolDriver
+from agent_pull_requests.protocol_base import (
+    SHADOW_ONLY_ENV,
+    SHADOW_ONLY_ERROR_CODE,
+    ResolvedToken,
+    ShadowOnlyMutationBlockedError,
+    is_shadow_only_enabled,
+)
+from agent_pull_requests.protocol_gitea import GiteaProtocolDriver
+from agent_pull_requests.protocol_github import GitHubProtocolDriver
+from agent_pull_requests.repo_config import ResolvedRepoConfig, resolve_repo_config
+from agent_pull_requests.shadow_only import parse_shadow_only_flag
+
+
+def _gh_cfg(*, shadow_only: bool = False) -> ResolvedRepoConfig:
+    return ResolvedRepoConfig(
+        repo="octo/demo",
+        protocol="github",
+        perspective="reviewer",
+        api_base="https://api.github.com",
+        reviewer="reviewer-bot",
+        shadow_only=shadow_only,
+        source="config",
+    )
+
+
+def _gt_cfg(*, shadow_only: bool = False) -> ResolvedRepoConfig:
+    return ResolvedRepoConfig(
+        repo="org/app",
+        protocol="gitea",
+        perspective="reviewer",
+        api_base="https://gitea.example",
+        reviewer="reviewer-bot",
+        shadow_only=shadow_only,
+        source="config",
+    )
+
+
+def _ado_cfg(*, shadow_only: bool = False) -> ResolvedRepoConfig:
+    return ResolvedRepoConfig(
+        repo="Proj/App",
+        protocol="azure-devops",
+        perspective="reviewer",
+        api_base="https://dev.azure.com/example",
+        shadow_only=shadow_only,
+        source="config",
+    )
+
+
+def test_shadow_only_is_default_off_across_all_providers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    assert is_shadow_only_enabled() is False
+    assert _gh_cfg().shadow_only is False
+    assert _gt_cfg().shadow_only is False
+    assert _ado_cfg().shadow_only is False
+
+    gh_calls: list[tuple[str, str]] = []
+
+    def _gh_http(method: str, url: str, **_kw: Any) -> tuple[int, dict[str, Any], dict[str, str]]:
+        gh_calls.append((method, url))
+        return 201, {"id": 11, "html_url": "https://github.com/octo/demo/pull/1#issuecomment-11"}, {}
+
+    monkeypatch.setattr(protocol_github, "http_json_request", _gh_http)
+    gh_res = GitHubProtocolDriver().post_comment(
+        "octo/demo", 1, "live comment", config=_gh_cfg(), token=ResolvedToken("tok"),
+    )
+    assert gh_res["comment_id"] == "11" and len(gh_calls) == 1
+
+    gt_calls: list[tuple[str, str]] = []
+
+    def _gt_http(method: str, url: str, **_kw: Any) -> tuple[int, dict[str, Any], dict[str, str]]:
+        gt_calls.append((method, url))
+        return 201, {"id": 22, "html_url": "https://gitea.example/org/app/pulls/2#issuecomment-22"}, {}
+
+    monkeypatch.setattr(protocol_gitea, "http_json_request", _gt_http)
+    gt_res = GiteaProtocolDriver().post_comment(
+        "org/app", 2, "live comment", config=_gt_cfg(), token=ResolvedToken("tok"),
+    )
+    assert gt_res["comment_id"] == "22" and len(gt_calls) == 1
+
+    ado_calls: list[tuple[str, str]] = []
+
+    def _ado_http(method: str, url: str, **_kw: Any) -> tuple[int, dict[str, Any], dict[str, str]]:
+        ado_calls.append((method, url))
+        return 200, {"id": 33}, {}
+
+    monkeypatch.setattr(protocol_azure_devops, "http_json_request", _ado_http)
+    ado_res = AzureDevOpsProtocolDriver().post_comment(
+        "Proj/App", 3, "live comment", config=_ado_cfg(), token=ResolvedToken("tok"),
+    )
+    assert ado_res["thread_id"] == "33" and len(ado_calls) == 1
+
+
+@pytest.mark.parametrize("mode", ["env", "driver", "config"])
+def test_github_driver_shadow_only_blocks_all_mutations_and_allows_reads(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    if mode == "env":
+        monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+    driver = GitHubProtocolDriver(shadow_only=(mode == "driver"))
+    cfg = _gh_cfg(shadow_only=(mode == "config"))
+
+    def forbidden(*_a: Any, **_k: Any) -> Any:
+        pytest.fail("shadow_only must block GitHub writes before credential lookup or HTTP")
+
+    monkeypatch.setattr(protocol_github, "resolve_driver_token", forbidden)
+    monkeypatch.setattr(protocol_github, "http_json_request", forbidden)
+
+    actions: list[tuple[str, Callable[[], dict[str, Any]]]] = [
+        ("create_pull", lambda: driver.create_pull("octo/demo", head="feat", base="main", title="T", config=cfg)),
+        ("update_pull", lambda: driver.update_pull("octo/demo", 5, title="New", config=cfg)),
+        ("merge_pull", lambda: driver.merge_pull("octo/demo", 5, config=cfg)),
+        ("close_pull", lambda: driver.close_pull("octo/demo", 5, config=cfg)),
+        ("mark_ready", lambda: driver.mark_ready("octo/demo", 5, config=cfg)),
+        ("post_comment", lambda: driver.post_comment("octo/demo", 5, "hi", config=cfg)),
+        ("submit_review", lambda: driver.submit_review("octo/demo", 5, event="APPROVED", config=cfg)),
+        ("set_thread_resolved", lambda: driver.set_thread_resolved("octo/demo", 5, "PRRT_1", resolved=True, config=cfg)),
+        ("request_review", lambda: driver.request_review("octo/demo", 5, reviewer="alice", config=cfg)),
+    ]
+    for action_name, fn in actions:
+        with pytest.raises(ShadowOnlyMutationBlockedError) as exc_info:
+            fn()
+        assert exc_info.value.code == SHADOW_ONLY_ERROR_CODE
+        assert exc_info.value.provider == "github"
+        assert exc_info.value.action == action_name
+
+    # Method-level shadow_only=True also blocks even when driver/config/env are all False.
+    if mode == "driver":
+        live_driver = GitHubProtocolDriver()
+        live_cfg = _gh_cfg()
+        with pytest.raises(ShadowOnlyMutationBlockedError) as m_exc:
+            live_driver.post_comment("octo/demo", 5, "hi", config=live_cfg, shadow_only=True)
+        assert m_exc.value.provider == "github"
+        with pytest.raises(ShadowOnlyMutationBlockedError) as r_exc:
+            live_driver.submit_review("octo/demo", 5, event="COMMENTED", body="note", config=live_cfg, shadow_only=True)
+        assert r_exc.value.provider == "github"
+
+    # Read-only operations continue to succeed while shadow_only is enabled.
+    monkeypatch.setattr(
+        protocol_github,
+        "http_json_request",
+        lambda _m, _u, **_kw: (
+            200,
+            {"data": {"repository": {"pullRequests": {"nodes": []}}}},
+            {},
+        ),
+    )
+    pulls = driver.list_pulls("octo/demo", config=cfg, token=ResolvedToken("tok"))
+    assert pulls == []
+
+
+@pytest.mark.parametrize("mode", ["env", "driver", "config"])
+def test_gitea_driver_shadow_only_blocks_all_mutations_and_allows_reads(
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    if mode == "env":
+        monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+    driver = GiteaProtocolDriver(shadow_only=(mode == "driver"))
+    cfg = _gt_cfg(shadow_only=(mode == "config"))
+
+    def forbidden(*_a: Any, **_k: Any) -> Any:
+        pytest.fail("shadow_only must block Gitea writes before credential lookup or HTTP")
+
+    monkeypatch.setattr(protocol_gitea, "resolve_driver_token", forbidden)
+    monkeypatch.setattr(protocol_gitea, "http_json_request", forbidden)
+
+    actions: list[tuple[str, Callable[[], dict[str, Any]]]] = [
+        ("create_pull", lambda: driver.create_pull("org/app", head="feat", base="main", title="T", config=cfg)),
+        ("update_pull", lambda: driver.update_pull("org/app", 5, title="New", config=cfg)),
+        ("merge_pull", lambda: driver.merge_pull("org/app", 5, config=cfg)),
+        ("close_pull", lambda: driver.close_pull("org/app", 5, config=cfg)),
+        ("mark_ready", lambda: driver.mark_ready("org/app", 5, config=cfg)),
+        ("post_comment", lambda: driver.post_comment("org/app", 5, "hi", config=cfg)),
+        ("submit_review", lambda: driver.submit_review("org/app", 5, event="APPROVED", config=cfg)),
+        ("set_thread_resolved", lambda: driver.set_thread_resolved("org/app", 5, "1", resolved=True, config=cfg)),
+        ("request_review", lambda: driver.request_review("org/app", 5, reviewer="alice", config=cfg)),
+    ]
+    for action_name, fn in actions:
+        with pytest.raises(ShadowOnlyMutationBlockedError) as exc_info:
+            fn()
+        assert exc_info.value.code == SHADOW_ONLY_ERROR_CODE
+        assert exc_info.value.provider == "gitea"
+        assert exc_info.value.action == action_name
+
+    # Read-only list_pulls still works in shadow_only mode.
+    monkeypatch.setattr(
+        protocol_gitea,
+        "http_json_request",
+        lambda _m, _u, **_kw: (200, [], {}),
+    )
+    pulls = driver.list_pulls("org/app", config=cfg, token=ResolvedToken("tok"))
+    assert pulls == []
+
+
+def test_repo_config_parses_per_repo_shadow_only_and_rejects_non_boolean(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    home = tmp_path / "home"
+    wt_home = home / ".agent-worktrees"
+    wt_home.mkdir(parents=True)
+    (wt_home / "repos.yaml").write_text(
+        "repos:\n"
+        "  shadow-gh:\n"
+        "    url: https://github.com/octo/shadow-repo.git\n"
+        "  live-gh:\n"
+        "    url: https://github.com/octo/live-repo.git\n"
+        "  bad-gh:\n"
+        "    url: https://github.com/octo/bad-repo.git\n",
+        encoding="utf-8",
+    )
+    (home / ".shadow-gh").mkdir()
+    (home / ".shadow-gh" / "config.yaml").write_text(
+        "repos:\n"
+        "  shadow-gh:\n"
+        "    pr:\n"
+        "      provider: github\n"
+        "      repository: octo/shadow-repo\n"
+        "      shadow_only: true\n",
+        encoding="utf-8",
+    )
+    (home / ".live-gh").mkdir()
+    (home / ".live-gh" / "config.yaml").write_text(
+        "repos:\n"
+        "  live-gh:\n"
+        "    pr:\n"
+        "      provider: github\n"
+        "      repository: octo/live-repo\n",
+        encoding="utf-8",
+    )
+    (home / ".bad-gh").mkdir()
+    (home / ".bad-gh" / "config.yaml").write_text(
+        "repos:\n"
+        "  bad-gh:\n"
+        "    pr:\n"
+        "      provider: github\n"
+        "      repository: octo/bad-repo\n"
+        "      shadow_only: 'true'\n",
+        encoding="utf-8",
+    )
+
+    shadow_cfg = resolve_repo_config("octo/shadow-repo", home=home, worktrees_home=wt_home)
+    live_cfg = resolve_repo_config("octo/live-repo", home=home, worktrees_home=wt_home)
+    assert shadow_cfg.shadow_only is True
+    assert live_cfg.shadow_only is False
+
+    with pytest.raises(ValueError, match="pr.shadow_only must be a boolean"):
+        resolve_repo_config("octo/bad-repo", home=home, worktrees_home=wt_home)
+    with pytest.raises(ValueError, match="pr.shadow_only must be a boolean"):
+        parse_shadow_only_flag(1)
+
+
+def test_github_and_gitea_review_dry_run_block_in_shadow_only_before_auth(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    state_root = tmp_path / "state"
+    state_root.mkdir()
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_STATE_ROOT", str(state_root))
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_DISABLE_WATCH_AUTOSTART", "1")
+    monkeypatch.setattr(cli, "_state_root", lambda: state_root)
+    monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+
+    def forbidden(*_a: Any, **_k: Any) -> Any:
+        pytest.fail("shadow_only dry-run must never resolve credentials or issue HTTP")
+
+    monkeypatch.setattr(protocol_github, "resolve_driver_token", forbidden)
+    monkeypatch.setattr(protocol_gitea, "resolve_driver_token", forbidden)
+    monkeypatch.setattr(protocol_github, "http_json_request", forbidden)
+    monkeypatch.setattr(protocol_gitea, "http_json_request", forbidden)
+
+    for argv in (
+        ["comment", "--repo", "octo/demo", "--number", "4", "--protocol", "github", "--body", "hi", "--dry-run", "--json"],
+        ["review", "--repo", "octo/demo", "--number", "4", "--protocol", "github", "--approve", "--dry-run", "--json"],
+        ["resolve-thread", "--repo", "octo/demo", "--number", "4", "--protocol", "github", "--thread", "PRRT_1", "--dry-run", "--json"],
+        ["comment", "--repo", "org/app", "--number", "4", "--protocol", "gitea", "--api-base", "https://gitea.example", "--body", "hi", "--dry-run", "--json"],
+        ["review", "--repo", "org/app", "--number", "4", "--protocol", "gitea", "--api-base", "https://gitea.example", "--approve", "--dry-run", "--json"],
+        ["merge", "--repo", "octo/demo", "--number", "4", "--protocol", "github", "--now", "--dry-run", "--json"],
+    ):
+        rc = cli.main(argv)
+        assert rc == 1
+        err = json.loads(capsys.readouterr().out)
+        assert err["ok"] is False and err["dry_run"] is True
+        assert SHADOW_ONLY_ERROR_CODE in err["error"]

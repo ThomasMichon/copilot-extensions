@@ -88,6 +88,77 @@ def pr_diff(worktree_id: str, *, config: Config | None = None) -> dict[str, Any]
     return out
 
 
+def _shadow_only_preflight_error(
+    worktree_id: str,
+    config: Config | None,
+    *,
+    action: str,
+    event: str | None = None,
+) -> dict[str, Any] | None:
+    """Refuse mutations in shadow_only mode before reconciliation acquires credentials."""
+    from .providers.azure_owned_review import ADO_VERDICT_VOTES
+    from .providers.shadow_only import (
+        ShadowOnlyMutationBlockedError,
+        enforce_mutation_allowed,
+        is_shadow_only_enabled,
+    )
+
+    local_cfg = config
+    if local_cfg is None:
+        try:
+            local_cfg = cfg.load_config()
+        except Exception:
+            local_cfg = None
+    repo_shadow = (
+        bool(getattr(local_cfg.default_repo.pr, "shadow_only", False))
+        if local_cfg is not None
+        else False
+    )
+    if not is_shadow_only_enabled(shadow_only=repo_shadow):
+        return None
+    try:
+        record = pr_ops._load_record_or_none(worktree_id)
+    except Exception:
+        return None
+    if record is None:
+        return None
+    active = record.active_pr()
+    live_active = active if active is not None and not tracking._pr_is_terminal(active) else None
+    if live_active is None:
+        return None
+    effective_provider = (
+        live_active.provider
+        or (local_cfg.default_repo.pr.provider if local_cfg is not None else "")
+        or "gitea"
+    )
+    canonical_event = event.upper() if event is not None else None
+    vote = (
+        None
+        if canonical_event is None or effective_provider != "azure-devops"
+        else (0 if canonical_event == "COMMENTED" else ADO_VERDICT_VOTES.get(canonical_event))
+    )
+    try:
+        enforce_mutation_allowed(
+            action,
+            provider=effective_provider,
+            shadow_only=repo_shadow,
+            vote=vote,
+        )
+    except ShadowOnlyMutationBlockedError as exc:
+        out: dict[str, Any] = {"worktree_id": worktree_id}
+        if live_active.number is not None:
+            out["has_pr"] = True
+            out["number"] = live_active.number
+            out["repo"] = live_active.repo or (record.repo or "")
+        else:
+            out["has_pr"] = False
+        if canonical_event is not None:
+            out["event"] = canonical_event
+        out["error"] = str(exc)
+        return out
+    return None
+
+
 def pr_comment(
     worktree_id: str, body: str, *, config: Config | None = None,
     publication: Publication | None = None,
@@ -99,6 +170,9 @@ def pr_comment(
         return publish(
             worktree_id, publication=publication, command="pr-comment", body=body, config=config,
         )
+    preflight_err = _shadow_only_preflight_error(worktree_id, config, action="pr_comment")
+    if preflight_err is not None:
+        return preflight_err
     base, active, provider_name, target_repo, api_base, config, err = (
         _resolve_active_pr(worktree_id, config)
     )
@@ -108,7 +182,13 @@ def pr_comment(
     out: dict[str, Any] = {**base, "has_pr": True, "number": active.number, "repo": target_repo}
     try:
         from . import providers
+        from .providers.shadow_only import enforce_mutation_allowed
 
+        enforce_mutation_allowed(
+            "pr_comment",
+            provider=provider_name,
+            shadow_only=bool(getattr(config.default_repo.pr, "shadow_only", False)),
+        )
         provider = providers.get_provider(provider_name)
         token = providers.account_token_for_slug(target_repo, config.default_repo.pr)
         error = provider.post_comment(
@@ -160,6 +240,11 @@ def pr_review(
             worktree_id, publication=publication, command="pr-review",
             body=body, event=event, config=config, expected_head=expected_head,
         )
+    preflight_err = _shadow_only_preflight_error(
+        worktree_id, config, action="pr_review", event=event,
+    )
+    if preflight_err is not None:
+        return preflight_err
     base, active, provider_name, target_repo, api_base, config, err = (
         _resolve_active_pr(worktree_id, config)
     )
@@ -168,6 +253,23 @@ def pr_review(
     assert active is not None and active.number is not None and config is not None
     out: dict[str, Any] = {**base, "has_pr": True, "number": active.number, "repo": target_repo,
                            "event": event.upper()}
+    try:
+        from .providers.azure_owned_review import ADO_VERDICT_VOTES
+        from .providers.shadow_only import enforce_mutation_allowed
+
+        canonical_event = event.upper()
+        enforce_mutation_allowed(
+            "pr_review",
+            provider=provider_name,
+            shadow_only=bool(getattr(config.default_repo.pr, "shadow_only", False)),
+            vote=(
+                None
+                if provider_name != "azure-devops"
+                else (0 if canonical_event == "COMMENTED" else ADO_VERDICT_VOTES.get(canonical_event))
+            ),
+        )
+    except Exception as exc:
+        return {**out, "error": str(exc)}
     if provider_name == "azure-devops" and not expected_head.strip():
         return {
             **out,

@@ -10,6 +10,7 @@ import argparse
 import re
 import sys
 from pathlib import Path
+from typing import Any
 
 from . import config as cfg
 from . import output
@@ -22,7 +23,7 @@ from .pr_cli import (
 )
 
 
-def _core():
+def _core() -> Any:
     """Lazily resolve ``agent_worktrees.__main__`` -- see ``pr_cli._core``."""
     from . import __main__ as core
 
@@ -63,7 +64,7 @@ def _pr_merge_usage() -> None:
     print("  addresses the target; no local checkout of it is required.", file=out)
 
 
-def _pr_merge_print_human(summary: dict) -> None:
+def _pr_merge_print_human(summary: dict[str, Any]) -> None:
     mode = "APPLY" if summary["apply"] else "preview (dry-run)"
     output_line = (
         f"pr-merge [{mode}] {summary['repo']}: {summary['open']} open, "
@@ -89,14 +90,14 @@ def _pr_merge_print_human(summary: dict) -> None:
 
 
 def _pr_merge_now(
-    args,
-    prcfg,
-    flow,
+    args: Any,
+    prcfg: Any,
+    flow: Any,
     *,
     apply: bool,
     token: str | None = None,
     viewer_permission: str | None = None,
-    config=None,
+    config: Any = None,
 ) -> int:
     """Perform (or preview) a submitter-direct merge -- ``pr-merge --now``.
 
@@ -190,6 +191,21 @@ def _pr_merge_now(
             )
             print(rem.text(), file=sys.stderr)
         return 0
+
+    from .providers.shadow_only import ShadowOnlyMutationBlockedError, enforce_mutation_allowed
+
+    try:
+        enforce_mutation_allowed(
+            "pr_merge_now",
+            provider=provider.name,
+            shadow_only=bool(getattr(prcfg, "shadow_only", False)),
+        )
+    except ShadowOnlyMutationBlockedError as exc:
+        if args.json:
+            print(_json.dumps({"repo": args.repo, "pr": args.pr, "error": str(exc), "applied": False}))
+        else:
+            output.err(f"pr-merge --now: {exc}")
+        return 1
 
     tok = (
         token
@@ -380,7 +396,8 @@ def _pr_merge_now(
     # evidence immediately before any write, and refuse unknown evidence.
     if getattr(provider, "name", "") == "github":
         try:
-            snap = provider.get_snapshot(
+            gh_provider: Any = provider
+            snap = gh_provider.get_snapshot(
                 args.repo, args.pr, api_base=base, token=tok,
                 strict_safety=True,
             )
@@ -718,6 +735,7 @@ def cmd_pr_merge_dispatch(argv: list[str]) -> int:
             )
             return 2
         repo_cfg = resolution.repo_config
+        assert repo_cfg is not None
         default_branch = repo_cfg.default_branch
         actor_flow = pr_config.resolve_actor_pr_flow(
             repo_cfg,

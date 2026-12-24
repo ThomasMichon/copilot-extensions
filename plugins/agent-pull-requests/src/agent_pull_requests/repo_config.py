@@ -40,6 +40,7 @@ from .repo_config_matching import (
     normalize_ado_three_part_repo as _normalize_ado_three_part_repo_impl,
     resolve_project_binding as _resolve_project_binding,
 )
+from .shadow_only import parse_shadow_only_flag
 
 Protocol = Literal["github", "gitea", "azure-devops"]
 Perspective = Literal["author", "reviewer"]
@@ -86,6 +87,7 @@ class ResolvedRepoConfig:
     publication_checks: tuple[str, ...] = ()
     source_attribution: bool | str = "codename"
     auto_open: bool = False
+    shadow_only: bool = False
     project: str = ""
     anchor: Path | None = None
     source: str = "inferred"
@@ -987,6 +989,7 @@ def resolve_repo_config(
         publication_checks=pub_checks,
         source_attribution=source_attribution,
         auto_open=bool(merged_pr.get("auto_open", False)),
+        shadow_only=parse_shadow_only_flag(merged_pr.get("shadow_only")),
         project=matched_project,
         anchor=anchor,
         source=source,

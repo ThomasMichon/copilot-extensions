@@ -194,6 +194,17 @@ def run(args: Namespace, prefix: list[str]) -> tuple[int, dict[str, Any]]:
     operation = "review-submit" if is_review else "comment-post"
     support = capability(args, prefix, operation)
     provider = str(support["provider"])
+    from .protocol_base import ADO_VERDICT_VOTE_CODES, enforce_mutation_allowed
+    enforce_mutation_allowed(
+        operation,
+        provider=provider,
+        shadow_only=bool(support.get("shadow_only", False)),
+        vote=(
+            ADO_VERDICT_VOTE_CODES.get(canonical_event)
+            if is_review and provider == "azure-devops"
+            else None
+        ),
+    )
 
     verb = "pr-author-review" if is_review else "pr-author-comment"
     argv = [
