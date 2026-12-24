@@ -88,65 +88,6 @@ def pr_diff(worktree_id: str, *, config: Config | None = None) -> dict[str, Any]
     return out
 
 
-def _shadow_only_preflight_error(
-    worktree_id: str,
-    config: Config | None,
-    *,
-    action: str,
-    event: str | None = None,
-) -> dict[str, Any] | None:
-    """Refuse ADO mutations in shadow_only mode before reconciliation acquires credentials."""
-    from .providers.azure_owned_review import (
-        ADO_VERDICT_VOTES,
-        ShadowOnlyMutationBlockedError,
-        enforce_ado_mutation_allowed,
-        is_shadow_only_enabled,
-    )
-
-    if not is_shadow_only_enabled():
-        return None
-    try:
-        record = pr_ops._load_record_or_none(worktree_id)
-    except Exception:
-        return None
-    if record is None:
-        return None
-    active = record.active_pr()
-    live_active = active if active is not None and not tracking._pr_is_terminal(active) else None
-    effective_provider = (
-        live_active.provider if live_active is not None and live_active.provider else ""
-    )
-    if not effective_provider:
-        try:
-            local_cfg = config if config is not None else cfg.load_config()
-        except Exception:
-            return None
-        effective_provider = local_cfg.default_repo.pr.provider
-    if effective_provider != "azure-devops":
-        return None
-    canonical_event = event.upper() if event is not None else None
-    vote = (
-        None
-        if canonical_event is None
-        else (0 if canonical_event == "COMMENTED" else ADO_VERDICT_VOTES.get(canonical_event))
-    )
-    try:
-        enforce_ado_mutation_allowed(action, vote=vote)
-    except ShadowOnlyMutationBlockedError as exc:
-        out: dict[str, Any] = {"worktree_id": worktree_id}
-        if live_active is not None and live_active.number is not None:
-            out["has_pr"] = True
-            out["number"] = live_active.number
-            out["repo"] = live_active.repo or (record.repo or "")
-        else:
-            out["has_pr"] = False
-        if canonical_event is not None:
-            out["event"] = canonical_event
-        out["error"] = str(exc)
-        return out
-    return None
-
-
 def pr_comment(
     worktree_id: str, body: str, *, config: Config | None = None,
     publication: Publication | None = None,
@@ -158,9 +99,6 @@ def pr_comment(
         return publish(
             worktree_id, publication=publication, command="pr-comment", body=body, config=config,
         )
-    preflight_err = _shadow_only_preflight_error(worktree_id, config, action="pr_comment")
-    if preflight_err is not None:
-        return preflight_err
     base, active, provider_name, target_repo, api_base, config, err = (
         _resolve_active_pr(worktree_id, config)
     )
@@ -171,10 +109,6 @@ def pr_comment(
     try:
         from . import providers
 
-        if provider_name == "azure-devops":
-            from .providers.azure_owned_review import enforce_ado_mutation_allowed
-
-            enforce_ado_mutation_allowed("pr_comment")
         provider = providers.get_provider(provider_name)
         token = providers.account_token_for_slug(target_repo, config.default_repo.pr)
         error = provider.post_comment(
@@ -187,9 +121,36 @@ def pr_comment(
     return out
 
 
+def _verify_live_head(
+    provider: Any,
+    provider_name: str,
+    repo: str,
+    number: int,
+    *,
+    api_base: str,
+    token: str | None,
+    expected_head: str,
+) -> str:
+    """Verify the provider's live PR head SHA matches ``expected_head``."""
+    expected = expected_head.strip()
+    if not expected:
+        return (
+            f"{provider_name}: PR {repo}#{number} expected_head must not be blank; "
+            "refusing review submission."
+        )
+    pull = provider.get_pull(repo, number, api_base=api_base, token=token)
+    live_head = (pull.head_sha or "").strip() if pull is not None else ""
+    if not live_head or live_head.casefold() != expected.casefold():
+        return (
+            f"{provider_name}: PR {repo}#{number} head moved: expected "
+            f"{expected!r}, observed {live_head!r}; refusing review submission."
+        )
+    return ""
+
+
 def pr_review(
     worktree_id: str, *, event: str, body: str = "", config: Config | None = None,
-    publication: Publication | None = None,
+    publication: Publication | None = None, expected_head: str = "",
 ) -> dict[str, Any]:
     """Publish a review verdict on the active tracked PR."""
     if publication is not None:
@@ -197,13 +158,8 @@ def pr_review(
 
         return publish(
             worktree_id, publication=publication, command="pr-review",
-            body=body, event=event, config=config,
+            body=body, event=event, config=config, expected_head=expected_head,
         )
-    preflight_err = _shadow_only_preflight_error(
-        worktree_id, config, action="pr_review", event=event,
-    )
-    if preflight_err is not None:
-        return preflight_err
     base, active, provider_name, target_repo, api_base, config, err = (
         _resolve_active_pr(worktree_id, config)
     )
@@ -212,26 +168,45 @@ def pr_review(
     assert active is not None and active.number is not None and config is not None
     out: dict[str, Any] = {**base, "has_pr": True, "number": active.number, "repo": target_repo,
                            "event": event.upper()}
+    if provider_name == "azure-devops" and not expected_head.strip():
+        return {
+            **out,
+            "error": (
+                "legacy Azure DevOps pr-review requires expected_head to prevent "
+                "voting on a moved head; use `agent-pull-requests review --expected-head <sha>`"
+            ),
+        }
+    if expected_head and not expected_head.strip():
+        return {
+            **out,
+            "error": (
+                f"{provider_name}: PR {target_repo}#{active.number} expected_head "
+                "must not be blank; refusing review submission."
+            ),
+        }
     try:
         from . import providers
 
-        if provider_name == "azure-devops":
-            from .providers.azure_owned_review import (
-                ADO_VERDICT_VOTES,
-                enforce_ado_mutation_allowed,
-            )
-
-            canonical_event = event.upper()
-            enforce_ado_mutation_allowed(
-                "pr_review",
-                vote=0 if canonical_event == "COMMENTED" else ADO_VERDICT_VOTES.get(canonical_event),
-            )
         provider = providers.get_provider(provider_name)
         token = providers.account_token_for_slug(target_repo, config.default_repo.pr)
-        error = provider.submit_review(
-            target_repo, active.number, event=event, body=body,
-            api_base=api_base, token=token,
-        )
+        if provider_name == "azure-devops":
+            ado_provider: Any = provider
+            error = ado_provider.submit_review(
+                target_repo, active.number, event=event, body=body,
+                api_base=api_base, token=token, expected_head=expected_head,
+            )
+        else:
+            error = ""
+            if expected_head:
+                error = _verify_live_head(
+                    provider, provider_name, target_repo, active.number,
+                    api_base=api_base, token=token, expected_head=expected_head,
+                )
+            if not error:
+                error = provider.submit_review(
+                    target_repo, active.number, event=event, body=body,
+                    api_base=api_base, token=token,
+                )
     except Exception as exc:
         return {**out, "error": str(exc)}
     if error:

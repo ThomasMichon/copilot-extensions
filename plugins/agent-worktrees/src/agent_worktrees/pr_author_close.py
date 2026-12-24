@@ -150,20 +150,6 @@ def close_pull_request(
         except Exception as exc:
             return result(provider=policy.provider, reason="invalid-input", error=str(exc))
 
-    if policy.provider == "azure-devops":
-        from .providers.azure_owned_review import (
-            ShadowOnlyMutationBlockedError,
-            enforce_ado_mutation_allowed,
-        )
-        try:
-            enforce_ado_mutation_allowed("close_pr")
-        except ShadowOnlyMutationBlockedError as exc:
-            return result(
-                provider=policy.provider,
-                reason="preflight-refused",
-                error=str(exc),
-            )
-
     provider = providers.get_provider(policy.provider)
     token: str | None = None
     token_error = ""

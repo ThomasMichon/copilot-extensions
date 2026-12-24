@@ -1,0 +1,9 @@
+{
+  "comment": "Remove temporary shadow_only Azure DevOps write fencing",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}

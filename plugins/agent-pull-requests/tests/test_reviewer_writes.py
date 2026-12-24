@@ -15,16 +15,12 @@ import pytest
 from agent_pull_requests import __main__ as cli
 from agent_pull_requests import (
     protocol_azure_devops,
-    protocol_base,
     standalone_mutations,
 )
 from agent_pull_requests.protocol_azure_devops import AzureDevOpsProtocolDriver
 from agent_pull_requests.protocol_base import (
-    SHADOW_ONLY_ENV,
-    SHADOW_ONLY_ERROR_CODE,
     ProtocolError,
     ResolvedToken,
-    ShadowOnlyMutationBlockedError,
 )
 from agent_pull_requests.protocol_gitea import GiteaProtocolDriver
 from agent_pull_requests.protocol_github import GitHubProtocolDriver
@@ -79,7 +75,6 @@ def _isolate_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     state_root.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("AGENT_PULL_REQUESTS_STATE_ROOT", str(state_root))
     monkeypatch.setenv("AGENT_PULL_REQUESTS_DISABLE_WATCH_AUTOSTART", "1")
-    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
     monkeypatch.setattr(cli, "_state_root", lambda: state_root)
     return state_root
 
@@ -329,7 +324,7 @@ def test_comments_file_validation_sanitization_and_bounds(tmp_path: Path) -> Non
         load_review_comments_file(str(huge))
 
 
-def test_ado_validating_dry_run_and_shadow_only_and_refresh_hints(
+def test_ado_validating_dry_run_and_refresh_hints(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -456,28 +451,7 @@ def test_ado_validating_dry_run_and_shadow_only_and_refresh_hints(
         assert mutating_calls == []
         assert refresh_hints == []
 
-        # 6. shadow_only=1 fails closed on dry-run BEFORE any token lookup or HTTP!
-        monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
-        calls_before_shadow = len(all_calls)
-        monkeypatch.setattr(
-            protocol_azure_devops,
-            "resolve_driver_token",
-            lambda _cfg: pytest.fail("shadow_only dry-run must never resolve credentials"),
-        )
-        for sub_argv in (
-            ["comment", *base_flags, "--body", "hi", "--dry-run", "--json"],
-            ["review", *base_flags, "--reject", "--dry-run", "--json"],
-            ["resolve-thread", *base_flags, "--thread", "77", "--status", "bydesign", "--dry-run", "--json"],
-        ):
-            rc = cli.main(sub_argv)
-            assert rc == 1
-            err = json.loads(capsys.readouterr().out)
-            assert err["ok"] is False and err["dry_run"] is True
-            assert SHADOW_ONLY_ERROR_CODE in err["error"]
-        assert len(all_calls) == calls_before_shadow
-
-        # 7. Live writes invoke notify_master_refresh_hint once per write.
-        monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+        # 6. Live writes invoke notify_master_refresh_hint once per write.
         monkeypatch.setattr(
             protocol_azure_devops,
             "resolve_driver_token",
@@ -643,38 +617,3 @@ def test_github_and_gitea_review_dry_run_emit_provider_wire_events(
     finally:
         gh_srv.close()
         gt_srv.close()
-
-
-def test_ado_shadow_only_blocks_thread_reply_and_hyphenated_votes_before_auth(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
-    monkeypatch.setattr(
-        protocol_azure_devops,
-        "resolve_driver_token",
-        lambda *_a, **_k: pytest.fail("must not resolve credentials in shadow_only"),
-    )
-    monkeypatch.setattr(
-        protocol_base,
-        "_az_aad_access_token",
-        lambda *_a, **_k: pytest.fail("must not call az in shadow_only"),
-    )
-    cfg = ResolvedRepoConfig(
-        repo="Proj/Repo", protocol="azure-devops", perspective="reviewer",
-        api_base="https://dev.azure.com/example",
-    )
-    drv = AzureDevOpsProtocolDriver()
-
-    with pytest.raises(ShadowOnlyMutationBlockedError) as reply_exc:
-        drv.post_comment("Proj/Repo", 15, "reply", thread_id="77", config=cfg)
-    assert reply_exc.value.code == SHADOW_ONLY_ERROR_CODE
-
-    for raw_event, expected_vote in (
-        ("approve-with-suggestions", 5),
-        ("wait-for-author", -5),
-        ("reset-vote", 0),
-        ("reject", -10),
-    ):
-        with pytest.raises(ShadowOnlyMutationBlockedError) as rev_exc:
-            drv.submit_review("Proj/Repo", 15, event=raw_event, config=cfg)
-        assert rev_exc.value.vote == expected_vote

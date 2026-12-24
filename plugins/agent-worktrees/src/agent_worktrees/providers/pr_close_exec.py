@@ -877,21 +877,6 @@ def close_azure_devops(
     state_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Abandon one candidate-fenced Azure DevOps PR with native readback."""
-    from .azure_owned_review import (
-        ShadowOnlyMutationBlockedError,
-        enforce_ado_mutation_allowed,
-    )
-
-    try:
-        enforce_ado_mutation_allowed("close_pr")
-    except ShadowOnlyMutationBlockedError as exc:
-        return outcome(
-            repo, number, expected_head, operation_id,
-            provider="azure-devops",
-            comment_status="skipped" if comment is None else "not-attempted",
-            reason="preflight-refused",
-            error=str(exc),
-        )
     return _run_adapter(
         "azure-devops",
         lambda: _AzureCloseAdapter(
