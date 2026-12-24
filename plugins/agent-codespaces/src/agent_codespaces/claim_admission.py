@@ -24,6 +24,36 @@ def _held_error(codespace: str, hold: lease.DeployHold) -> lease.ClaimAdmissionR
     )
 
 
+def _own_claim_conflict_detail(
+    codespace: str, res: coordination.L2Result, holder_ref: str,
+) -> str:
+    inspect_hint = f"agent-worktrees lease inspect codespace {codespace}"
+    if res.state == "leased" and res.live is False:
+        if lease._same_holder_ref(res.holder, holder_ref):
+            return (
+                f"Shared lease for '{codespace}' expired under the same holder with a "
+                f"mismatched fencing token; inspect `{inspect_hint}` before reconciling"
+            )
+        if res.holder:
+            return (
+                f"Shared lease for '{codespace}' expired under another holder "
+                f"('{res.holder}'); inspect `{inspect_hint}` before reconciling"
+            )
+        return (
+            f"Shared lease for '{codespace}' expired and its owner could not be confirmed; "
+            f"inspect `{inspect_hint}` before reconciling"
+        )
+    if res.state == "released":
+        return (
+            f"Shared lease for '{codespace}' was already released while this local claim "
+            f"remained active; inspect `{inspect_hint}` before reconciling"
+        )
+    return (
+        f"Shared lease renewal for '{codespace}' conflicted and current shared ownership "
+        f"could not be confirmed; inspect `{inspect_hint}` before reconciling"
+    )
+
+
 def _check_owner(
     codespace: str,
     held: lease.Lease | None,
@@ -97,8 +127,27 @@ def _admit_claim(
         prior_token = peek.lease_token if same_owner and peek else ""
         lease_token = prior_token
         renewing = bool(same_owner and prior_token)
+        reacquired_expired = False
         if renewing:
             res = coordination.renew(codespace, prior_token)
+            if (
+                res.conflict
+                and res.state == "leased"
+                and res.live is False
+                and lease._same_holder_ref(res.holder, holder_ref)
+                and res.token == prior_token
+            ):
+                readiness = preflight_result or coordination.preflight(holder_ref)
+                if readiness.rejected:
+                    raise lease.CoordinationRejected(f"{readiness.code}: {readiness.detail}")
+                lease.log.info(
+                    "Shared lease for '%s' held by '%s' expired without replacement; "
+                    "re-acquiring for the matching owner.",
+                    codespace, owner,
+                )
+                res = coordination.acquire(codespace, holder_ref)
+                renewing = False
+                reacquired_expired = True
         else:
             readiness = preflight_result or coordination.preflight(holder_ref)
             if readiness.rejected:
@@ -109,8 +158,14 @@ def _admit_claim(
             acquired_here = not renewing
         elif res.rejected:
             raise lease.CoordinationRejected(res.detail)
+        elif reacquired_expired and res.unavailable:
+            raise lease.ClaimAdmissionRejected(
+                f"Shared lease for '{codespace}' expired and re-acquisition could not be "
+                f"confirmed ({res.detail or 'unavailable'}); inspect "
+                f"`agent-worktrees lease inspect codespace {codespace}` before retrying"
+            )
         elif res.conflict:
-            if lease._same_holder_ref(res.holder, holder_ref):
+            if res.live is not False and lease._same_holder_ref(res.holder, holder_ref):
                 lease.log.info(
                     "Re-entrant claim on '%s' by its own owner '%s'; adopting the existing lease.",
                     codespace, owner,
@@ -118,16 +173,24 @@ def _admit_claim(
                 lease_token = res.token or prior_token
             elif not force:
                 held_local = lease._read_leases().get(codespace)
-                if held_local is not None:
+                if held_local is not None and lease._claim_owner(held_local) != owner:
                     raise lease.ClaimConflict(
                         codespace, lease._claim_owner(held_local), held_local.host, held_local.pid,
+                    )
+                if res.holder and not lease._same_holder_ref(res.holder, holder_ref) and res.live is not False:
+                    raise lease.ClaimConflict(
+                        codespace, res.holder, "(cross-machine)", 0,
+                    )
+                if same_owner:
+                    raise lease.ClaimAdmissionRejected(
+                        _own_claim_conflict_detail(codespace, res, holder_ref),
                     )
                 raise lease.ClaimConflict(
                     codespace, res.holder or "(cross-machine)", "(cross-machine)", 0,
                 )
             else:
                 lease.log.warning(
-                    "Forced claim on '%s' over a live cross-machine lease held by '%s'; "
+                    "Forced claim on '%s' over a cross-machine lease conflict (holder='%s'); "
                     "proceeding without the L2 lease.", codespace, res.holder or "?",
                 )
                 lease_token = ""
