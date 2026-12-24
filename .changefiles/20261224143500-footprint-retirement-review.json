@@ -1,0 +1,9 @@
+{
+  "comment": "Add a read-only Worktree Manager runtime-slot retirement review with exact paths and observed protection reasons.",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "dev"
+    }
+  ]
+}

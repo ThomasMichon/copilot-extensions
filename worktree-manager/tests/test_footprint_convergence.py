@@ -244,7 +244,9 @@ def test_real_cli_preview_does_not_wait_or_write_during_maintenance(
     real_plan = convergence.plan
     monkeypatch.setattr(
         convergence, "plan",
-        lambda home, copilot, checkout: real_plan(home, copilot, checkout, enumerate_processes=list),
+        lambda home, copilot, checkout, **options: real_plan(
+            home, copilot, checkout, enumerate_processes=list, **options,
+        ),
     )
     if recovery:
         _write(tmp_path / ".copilot-extensions/install-footprint", "broken\n")
@@ -263,7 +265,7 @@ def test_doctor_routes_preview_without_admitting_apply(
 ) -> None:
     from worktree_manager import doctor_cli
 
-    def report(*_args: object) -> dict[str, object]:
+    def report(*_args: object, **_options: object) -> dict[str, object]:
         return {"schema": convergence.SCHEMA, "version": 1}
 
     monkeypatch.setattr(convergence, "plan", report)
@@ -272,3 +274,52 @@ def test_doctor_routes_preview_without_admitting_apply(
     with pytest.raises(SystemExit) as exc:
         doctor_cli.cmd_doctor(["--footprint-convergence", "--apply-daemon-health"])
     assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("malformed", [False, True])
+def test_retirement_preview_uses_native_barriers_without_mutating_profile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, malformed: bool,
+) -> None:
+    from worktree_manager import footprint_retirement_plan
+
+    suite = tmp_path / ".copilot-extensions"
+    app = suite / "apps/agent-worktrees"
+    versions = app / "versions"
+    for name in ("1.0", "2.0", "3.0", "4.0", "5.0"):
+        (versions / name).mkdir(parents=True)
+    _write(suite / "install-footprint", "new\n")
+    _write(app / "current-version", "5.0\n")
+    _write(app / "last-known-good", "4.0\n")
+    _write(app / "runtime-references.json", json.dumps({
+        "schema": "copilot-extensions.runtime-references", "version": 2 if malformed else 1,
+        "owners": {"lifecycle/private-owner": ["3.0", "5.0"]},
+        **({"transaction": {"owner": "fixture", "token": "a" * 64}} if malformed else {}),
+    }))
+    _write(versions / "5.0/versioned_runtime_leases.py", "raise AssertionError('untrusted slot helper')")
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setattr(footprint_retirement_plan, "_runtime_scripts", lambda: root / "libs/versioned-runtime")
+    monkeypatch.delenv(promoted_footprint.OVERRIDE_ENV, raising=False)
+    before = _file_inventory(tmp_path)
+    document = convergence.plan(
+        tmp_path, tmp_path / ".copilot", None, plan_retirement=True,
+        enumerate_processes=lambda: [
+            ProcessInfo(-1, None, str(versions / "2.0/bin/run"), None, 500),
+        ],
+    )
+    assert before == _file_inventory(tmp_path)
+    review = document["retirement"]["slot_review"]
+    assert review["state"] == "report-only"
+    assert "process-observation-incomplete" in review["blockers"]
+    [row] = review["applications"]
+    records = {Path(slot["path"]).name: slot for slot in row["slots"]}
+    assert records["1.0"]["disposition"] == "owner-review-required"
+    assert records["2.0"]["observed_protection"] == ["observed-process-reference"]
+    assert records["4.0"]["observed_protection"] == ["rollback-selector"]
+    assert "current-selector" in records["5.0"]["observed_protection"]
+    if malformed:
+        assert "runtime-reference-evidence-unavailable" in row["blockers"]
+        assert records["3.0"]["disposition"] == "owner-review-required"
+    else:
+        assert not row["blockers"]
+        assert records["3.0"]["observed_protection"] == ["durable-runtime-reference"]
+    assert "private-owner" not in json.dumps(document)
