@@ -22,10 +22,23 @@ from zdd.routing import Endpoint
 from .serving_reconcile import ServingReconcileError
 
 log = logging.getLogger("agent-bridge")
-# Fresh Windows .venv slots can take ~35-45s to import FastAPI/uvicorn and
-# publish active.json on cold start; 90s covers cold startup while staying
-# well inside the 180s application start callback budget.
-DEFAULT_SOURCE_START_TIMEOUT_S = 90.0
+# Fresh Windows .venv slots can exceed 90s under heavy concurrent CPU load when
+# importing FastAPI/uvicorn and publishing active.json; 150s covers cold Windows
+# startup while staying cleanly inside the 180s application start callback budget.
+_POSIX_SOURCE_START_TIMEOUT_S = 90.0
+_WINDOWS_SOURCE_START_TIMEOUT_S = 150.0
+
+
+def default_source_start_timeout() -> float:
+    """Return the platform source-start readiness budget inside the 180s callback cap."""
+    return (
+        _WINDOWS_SOURCE_START_TIMEOUT_S
+        if sys.platform == "win32"
+        else _POSIX_SOURCE_START_TIMEOUT_S
+    )
+
+
+DEFAULT_SOURCE_START_TIMEOUT_S = default_source_start_timeout()
 _ENSURE_LOCK_RENEW_INTERVAL_S = 5.0
 
 
@@ -365,7 +378,7 @@ STARTUP_ROLLED_BACK_EXIT_CODE = 78
 
 
 def start_selected_source(
-    *, timeout: float = DEFAULT_SOURCE_START_TIMEOUT_S, selection_root: Path | None = None,
+    *, timeout: float | None = None, selection_root: Path | None = None,
     selection_version: str | None = None,
     definite_exit_holder: list[int] | None = None,
 ) -> bool:
@@ -381,8 +394,9 @@ def start_selected_source(
         return False
     if _healthy_selected(core, __version__):
         return True
+    effective_timeout = default_source_start_timeout() if timeout is None else timeout
     started = time.monotonic()
-    deadline = started + timeout
+    deadline = started + effective_timeout
 
     def wait(
         *,
@@ -430,7 +444,7 @@ def start_selected_source(
         elapsed = max(0.0, time.monotonic() - started)
         print(
             "agent-bridge: selected source generation did not become ready within "
-            f"{timeout:.1f}s (pid={pid}, port={port}, elapsed={elapsed:.1f}s, "
+            f"{effective_timeout:.1f}s (pid={pid}, port={port}, elapsed={elapsed:.1f}s, "
             f"child_exit_code={exit_code})",
             file=sys.stderr,
         )
