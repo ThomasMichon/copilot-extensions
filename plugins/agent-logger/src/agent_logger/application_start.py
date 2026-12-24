@@ -739,4 +739,7 @@ def cmd_source_start(_args: argparse.Namespace) -> int:
     raw_home = os.environ.get("AGENT_LOGGER_HOME")
     home = Path(raw_home) if raw_home else home_dir()
     reconcile_windows_scheduled_task(home)
+    from agent_logger.analytics_schedule import reconcile_analytics_scheduled_task
+
+    reconcile_analytics_scheduled_task(home)
     return 0
