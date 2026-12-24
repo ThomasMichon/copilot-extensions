@@ -26,7 +26,7 @@ from credential_relay.token_store import read_token_store, retry_token_store_io
 from dropin_registry import atomic_write_text
 from single_instance_lease import OperationLock, OperationLockedError
 
-from .config import RUNTIME_DIR, ensure_runtime_dir
+from .config import RUNTIME_DIR
 
 log = logging.getLogger("agent-codespaces.relay")
 
@@ -48,7 +48,7 @@ def _write_tokens(data: dict[str, Any]) -> None:
 @contextmanager
 def _transaction():
     with _lock:
-        ensure_runtime_dir(_TOKENS_FILE.parent)
+        _TOKENS_FILE.parent.mkdir(parents=True, exist_ok=True)
         lock = OperationLock(_TOKENS_FILE.with_suffix(".json.lock").resolve())
         deadline = time.monotonic() + 5.0
         while True:

@@ -10,7 +10,7 @@ import sysconfig
 import time
 import types
 import venv
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -211,10 +211,13 @@ def test_setup_refusal_preserves_application_selection(
     )
 
     @contextmanager
-    def qualified(*_args, **_kwargs):
+    def qualified(*_args: object, **_kwargs: object) -> Iterator[tuple[None, Callable[[], object]]]:
         yield None, lambda: pytest.fail("refused setup proceeded to publication")
 
-    def run(record, command, selected_root, _slot, **_kwargs):
+    def run(
+        record: dict[str, Any], command: list[str], selected_root: Path, _slot: Path,
+        **_kwargs: object,
+    ) -> None:
         assert command == ["__source-setup"]
         monkeypatch.setenv(record["root_environment"], str(selected_root))
         if cli.main(command):

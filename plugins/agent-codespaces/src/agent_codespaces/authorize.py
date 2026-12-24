@@ -41,10 +41,7 @@ def authorize(account: str, progress) -> str:
     if account and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}", account):
         raise ValueError("Invalid GitHub account.")
     root = picker_auth.auth_root()
-    from .config import ensure_runtime_dir
-
-    ensure_runtime_dir(root.parent)
-    root.mkdir(mode=0o700, exist_ok=True)
+    root.mkdir(parents=True, exist_ok=True, mode=0o700)
     if root.is_symlink() or (
         os.name == "posix" and (
             root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077

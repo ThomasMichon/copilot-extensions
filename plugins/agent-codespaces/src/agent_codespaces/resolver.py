@@ -25,7 +25,6 @@ from typing import TYPE_CHECKING
 from ._invoke import dispatch_argv
 from .config import (
     RUNTIME_DIR,
-    ensure_runtime_dir,
     _norm_repo as _config_norm_repo,
     _repo_matches_codespace as _config_repo_matches_codespace,
     load_merged_config,
@@ -153,8 +152,7 @@ def _write_remote_cmd_file(codespace_name: str, acp_command: str) -> str:
     ``spawn_command``, so it must outlive the resolve that wrote it.
     """
     digest = hashlib.sha256(acp_command.encode("utf-8")).hexdigest()[:12]
-    ensure_runtime_dir(_DISPATCH_DIR.parent)
-    _DISPATCH_DIR.mkdir(mode=0o700, exist_ok=True)
+    _DISPATCH_DIR.mkdir(parents=True, exist_ok=True)
     # The payload is a launch command, not a secret, but keep it user-only so a
     # permissive umask can't leave it world-readable on a shared host.
     try:

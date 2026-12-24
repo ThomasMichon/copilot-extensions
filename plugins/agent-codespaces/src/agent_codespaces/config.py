@@ -747,6 +747,7 @@ def scan_active_plugin_config_registry(
     findings: list[Finding] = []
 
     for source, activation_decision in sorted(activation.decisions.items()):
+        decision: EntryDecision[ConfigDropin] | None
         if activation_decision.status is EntryStatus.INDETERMINATE:
             manifest = (
                 activation_decision.value.root / "plugin.json"
@@ -1428,9 +1429,9 @@ def checked_runtime_dir(root: Path, *, create: bool = False) -> Path:
     return root
 
 
-def ensure_runtime_dir(root: Path | None = None) -> None:
+def ensure_runtime_dir() -> None:
     """Create or admit a runtime state directory before writing to it."""
-    checked_runtime_dir(RUNTIME_DIR if root is None else root, create=True)
+    checked_runtime_dir(RUNTIME_DIR, create=True)
 
 
 def _norm_repo(value: str) -> str:
@@ -1713,7 +1714,7 @@ class CodespacesConfig:
     # from installed harness plugins. This is where an operator declares the
     # generic plugins every CodeSpace should get (e.g. agent-worktrees, efforts)
     # WITHOUT baking that choice into a shared or repo-specific plugin.json.
-    codespace_plugins: list[dict] = field(default_factory=list)
+    codespace_plugins: list[dict[str, Any]] = field(default_factory=list)
 
     # Source tracking
     source_paths: list[Path] = field(default_factory=list)
@@ -2300,8 +2301,8 @@ def repo_copilot_settings(source_paths: Iterable[Path]) -> dict[str, Any]:
         repo = read_repo_settings(base)
         for k, v in repo.marketplaces.items():
             ekm.setdefault(k, v)  # first-wins across repos
-        for k, v in repo.enabled.items():
-            ep[k] = v  # last-wins across repos
+        for k, enabled in repo.enabled.items():
+            ep[k] = enabled  # last-wins across repos
     return {"extraKnownMarketplaces": ekm, "enabledPlugins": ep}
 
 

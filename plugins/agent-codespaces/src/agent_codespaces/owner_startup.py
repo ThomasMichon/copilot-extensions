@@ -8,18 +8,20 @@ import sys
 import time
 from collections.abc import Callable
 from pathlib import Path
-from subprocess import Popen
-
-from .config import ensure_runtime_dir
+from typing import Protocol
 
 log = logging.getLogger("agent-codespaces")
 
 DEFAULT_OWNER_STARTUP_TIMEOUT = 30.0
 
 
+class _StartupChild(Protocol):
+    def poll(self) -> int | None: ...
+
+
 def spawn_owner_process(
     root: Path, *, source: str, installed: bool = False,
-) -> tuple[Popen[bytes], Path]:
+) -> tuple[_StartupChild, Path]:
     """Launch the owner with its existing durable cwd, console and log policy."""
     import agent_procutil
     from agent_procutil import spawn_daemon
@@ -27,7 +29,7 @@ def spawn_owner_process(
     python_cache_args = getattr(agent_procutil, "python_cache_policy_args", lambda *a, **k: ["-B"])
 
     root = Path(os.path.abspath(root))
-    ensure_runtime_dir(root)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
     log_path = root / "logs" / "owner-stdio.log"
     child = spawn_daemon(
         [sys.executable, *(["-I"] if installed else []),
@@ -43,7 +45,7 @@ def spawn_owner_process(
 
 
 def wait_for_owner_startup(
-    child: Popen[bytes], is_live: Callable[[], bool], *,
+    child: _StartupChild, is_live: Callable[[], bool], *,
     timeout: float, poll: float, log_path: Path,
 ) -> bool:
     """Observe the identity-checked beacon without changing process ownership."""
