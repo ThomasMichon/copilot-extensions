@@ -932,13 +932,19 @@ def _resolve_new_context(context: ResolveLaunchContext) -> int:
         _emit_plan({"action": "none", "exit_code": 0})
         return 0
 
+    from . import session_model_state
+
+    bridge_flag = bool(getattr(args, "bridge", False))
+    copilot_args = getattr(args, "copilot_args", None) or []
+    has_acp_arg = session_model_state.flag_present(copilot_args, "--acp")
     try:
         result = _create_worktree_core(
             config,
             profile=context.profile,
             profile_is_explicit=context.profile_is_explicit,
             no_mux=getattr(args, "no_mux", False),
-            kind="bridge" if getattr(args, "bridge", False) else "session",
+            kind="bridge" if bridge_flag else "session",
+            interface=("acp" if has_acp_arg else "cli") if bridge_flag else None,
             parent_session=getattr(args, "parent_session", None),
             caller_worktree=getattr(args, "caller_worktree", None),
             owner_ref=getattr(args, "owner_ref", None),
@@ -947,7 +953,7 @@ def _resolve_new_context(context: ResolveLaunchContext) -> int:
             pending_seed=getattr(args, "seed", None),
             defer_projections=getattr(args, "defer_projections", False),
             identity_mode="tuple-v1",
-            copilot_args=getattr(args, "copilot_args", None) or None,
+            copilot_args=copilot_args or None,
         )
     except LaunchSeedStagingFailure as exc:
         output.err(str(exc))

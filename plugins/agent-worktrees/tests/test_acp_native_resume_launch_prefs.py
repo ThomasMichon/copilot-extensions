@@ -317,25 +317,35 @@ def test_resolve_noninteractive_native_resume_preview_omits_fusion_flags(
     assert "--experimental" in native
 
 
-@pytest.mark.parametrize(("bridge", "expected_kind"), [(True, "bridge"), (False, "session")])
+@pytest.mark.parametrize(
+    ("bridge", "copilot_args", "expected_kind", "expected_interface"),
+    [
+        (True, [], "bridge", "cli"),
+        (True, ["--acp", "--stdio"], "bridge", "acp"),
+        (False, [], "session", None),
+    ],
+)
 def test_resolve_non_json_new_forwards_bridge_kind_to_worktree_creation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     bridge: bool,
+    copilot_args: list[str],
     expected_kind: str,
+    expected_interface: str | None,
 ) -> None:
     from agent_worktrees import resolve_launch_cli
 
     config = _normalized_config(tmp_path, "Linux")
-    captured_kinds: list[str] = []
+    captured: list[tuple[str, str | None]] = []
 
     def fake_create(
         _config: cfg.Config,
         *,
         kind: str = "session",
+        interface: str | None = None,
         **_kwargs: Any,
     ) -> dict[str, object]:
-        captured_kinds.append(kind)
+        captured.append((kind, interface))
         return {"launch": {"work_dir": str(tmp_path / "worktrees" / "wt-new"), "cmd": ["copilot"]}}
 
     monkeypatch.setattr(resolve_launch_cli, "_preflight_launch", lambda *_a, **_kw: LaunchPreflight())
@@ -361,10 +371,136 @@ def test_resolve_non_json_new_forwards_bridge_kind_to_worktree_creation(
         owner_ref=None,
         seed=None,
         defer_projections=False,
-        copilot_args=[],
+        copilot_args=copilot_args,
     )
     assert resolve_launch_cli._resolve_new(config, args) == 0
-    assert captured_kinds == [expected_kind]
+    assert captured == [(expected_kind, expected_interface)]
+
+
+def test_resolve_json_new_bridge_plan_excludes_fusion_flags_from_windows_envelope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import worktree_creation
+
+    _write_fusion_settings(tmp_path, monkeypatch)
+    anchor = tmp_path / "anchor"
+    worktrees_root = tmp_path / "worktrees"
+    tracking_dir = tmp_path / "tracking"
+    anchor.mkdir(parents=True)
+    worktrees_root.mkdir(parents=True)
+    tracking_dir.mkdir(parents=True)
+
+    config = dataclasses.replace(_normalized_config(tmp_path, "Windows"), platform="windows")
+    monkeypatch.setattr(m.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(cfg, "load_config", lambda **_kw: config)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: tracking_dir)
+    monkeypatch.setattr(cfg, "peek_base_repo", lambda: False)
+    monkeypatch.setattr(resolve_cli, "_select_target", lambda state, c: (c, True))
+    monkeypatch.setattr(m, "_preflight_launch", lambda *_a, **_kw: LaunchPreflight())
+    monkeypatch.setattr(m, "_paired_knowledge_allocation_preflight", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        m,
+        "_prepare_worktree_source",
+        lambda *_a, **_kw: SimpleNamespace(start_point="HEAD"),
+    )
+    monkeypatch.setattr(m, "_build_env", lambda *_a, **_kw: {})
+    monkeypatch.setattr(m, "_repo_session_env", lambda *_a, **_kw: {})
+    monkeypatch.setattr(
+        "agent_worktrees.creation_identity.new_machine_identity",
+        lambda _cfg, _mode: SimpleNamespace(
+            machine="test", execution_machine="test", environment="windows",
+        ),
+    )
+    monkeypatch.setattr(
+        "agent_worktrees.worktree_creation.require_same_machine_identity",
+        lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr(
+        "agent_worktrees.codename_tracking.check_allocation_policy",
+        lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr(
+        "agent_worktrees.session_id_allocation.codename_for",
+        lambda *_a, **_kw: "steady-anvil",
+    )
+    monkeypatch.setattr(
+        "agent_worktrees.paired_allocation_location.reserve",
+        lambda *_a, **_kw: None,
+    )
+
+    def fake_create_wt(_anchor: str, wt_path: str, *_a: Any, **_kw: Any) -> None:
+        Path(wt_path).mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr("agent_worktrees.git_ops.create_worktree", fake_create_wt)
+    monkeypatch.setattr("agent_worktrees.agent_policy.require", lambda *_a, **_kw: None)
+    monkeypatch.setattr("agent_worktrees.permissions.clone_permissions", lambda *_a, **_kw: False)
+    monkeypatch.setattr("agent_worktrees.permissions.ensure_trusted_folder", lambda *_a, **_kw: False)
+    monkeypatch.setattr(
+        "agent_worktrees.permissions.ensure_extension_permission_approvals",
+        lambda *_a, **_kw: False,
+    )
+    monkeypatch.setattr(
+        "agent_worktrees.promoted_footprint_overlay.sync_checkout_overlay",
+        lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr(
+        "agent_worktrees.local_cache_refresh.prepare_tool_roster",
+        lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr(
+        "agent_worktrees.local_cache_refresh.prepare_admitted_launch",
+        lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr(
+        "agent_worktrees.application_admission.require_received_applications",
+        lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr(worktree_creation, "_complete_created_pair", lambda *_a, **_kw: True)
+    monkeypatch.setattr("agent_worktrees.activity.log_event", lambda *_a, **_kw: None)
+
+    emitted: list[dict[str, Any]] = []
+    monkeypatch.setattr("agent_worktrees.output._json_output", emitted.append)
+
+    args = argparse.Namespace(
+        json=True,
+        dry_run=False,
+        no_resume=True,
+        no_mux=True,
+        new_worktree=True,
+        bridge=True,
+        worktree_id=None,
+        native_resume_session=None,
+        auto=False,
+        base=False,
+        bare_resume=False,
+        restore=False,
+        recovery=True,
+        machine=None,
+        environment=None,
+        profile=None,
+        codename=None,
+        parent_session=None,
+        caller_worktree=None,
+        owner_ref=None,
+        seed=None,
+        seed_id=None,
+        preserve_seed_id=None,
+        defer_projections=True,
+        copilot_args=[],
+    )
+    assert resolve_cli.cmd_resolve(args) == 0
+    assert len(emitted) == 1
+    launch = cast(dict[str, Any], emitted[0]["launch"])
+    cmd = cast(list[str], launch["cmd"])
+    assert "-NativeArgumentsJson" in cmd
+    native = _native_args(cmd)
+    assert "--fusion-tier" not in native
+    assert "--model" not in native
+    assert "--reasoning-effort" not in native
+    assert "--allow-all" not in native
+    assert "--experimental" in native
+    assert native[native.index("--context") + 1] == "long_context"
 
 
 @pytest.mark.parametrize("platform_name", ["Windows", "Linux"])
