@@ -34,7 +34,7 @@ class PolicyRule:
     label: str = ""
     kind: str = "agent"
 
-    def matches(self, policy: dict) -> bool:
+    def matches(self, policy: dict[str, Any]) -> bool:
         selectors = (
             (self.name, policy.get("name")),
             (self.policy_id, str(policy.get("id", ""))),
@@ -74,7 +74,7 @@ class ObservationConfig:
     guidance: str = ""
 
 
-def _mapping(value: object, allowed: set[str], label: str) -> dict:
+def _mapping(value: object, allowed: set[str], label: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError(f"{label} must be a mapping")
     unknown = set(value) - allowed
@@ -83,7 +83,7 @@ def _mapping(value: object, allowed: set[str], label: str) -> dict:
     return value
 
 
-def _boolean(data: dict, key: str, default: bool, label: str) -> bool:
+def _boolean(data: dict[str, Any], key: str, default: bool, label: str) -> bool:
     value = data.get(key, default)
     if type(value) is not bool:
         raise ValueError(f"{label}.{key} must be a boolean")

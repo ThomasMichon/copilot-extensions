@@ -6,15 +6,16 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
+from typing import Any
 from urllib.parse import quote, urlsplit
 
-from .config import RepoConfig
+from .config import PRConfig, RepoConfig
 from .pr_observation_config import ObservationConfig, parse_observation
 from .pr_publication_config import PublicationChecksConfig, _ssh_url, parse_publication_checks
 from .pr_publication_labels import origin_dict
 
 
-def _publication(policy: PublicationChecksConfig) -> dict:
+def _publication(policy: PublicationChecksConfig) -> dict[str, Any]:
     return {
         "features": {"self_review": policy.self_review, "scope_report": policy.scope_report},
         "review_lenses_path": policy.review_lenses_path,
@@ -24,10 +25,10 @@ def _publication(policy: PublicationChecksConfig) -> dict:
     }
 
 
-def _observation(policy: ObservationConfig | None) -> dict | None:
+def _observation(policy: ObservationConfig | None) -> dict[str, Any] | None:
     if policy is None:
         return None
-    requirements = {
+    requirements: dict[str, Any] = {
         key: getattr(policy, key) for key in (
             "minimum_approvals", "non_author", "approval_after_push", "required_reviewers",
             "resolved_comments", "no_blocking_votes",
@@ -35,7 +36,7 @@ def _observation(policy: ObservationConfig | None) -> dict | None:
     }
     for key, val in policy.extra_requirements:
         requirements[key] = val
-    out: dict = {
+    out: dict[str, Any] = {
         "enabled": policy.enabled,
         "features": {key: getattr(policy, key) for key in ("reviews", "comments", "policies", "builds")},
         "requirements": requirements,
@@ -56,7 +57,7 @@ def _observation(policy: ObservationConfig | None) -> dict | None:
     return out
 
 
-def matches_remote(remote: str, repository: str, pr, workspace: str) -> bool:
+def matches_remote(remote: str, repository: str, pr: PRConfig, workspace: str) -> bool:
     """Bind local checks to the selected provider's full publication destination."""
     from . import providers
     from .pr_publish import _identity
@@ -91,7 +92,7 @@ def matches_remote(remote: str, repository: str, pr, workspace: str) -> bool:
     return actual == _identity(policy.ssh_url, workspace)
 
 
-def _export_endpoint(pr) -> str:
+def _export_endpoint(pr: PRConfig) -> str:
     from . import providers
 
     raw = pr.api_base.strip()
@@ -113,7 +114,7 @@ def _export_endpoint(pr) -> str:
 def export_config(
     repository: str, repo: RepoConfig, workspace: str, base: str | None, destination: Path,
     *, include_author: bool = False,
-) -> dict:
+) -> dict[str, Any]:
     """Export effective policy, never credentials, machine identity or merge grants."""
     if (
         not isinstance(workspace, str) or not workspace

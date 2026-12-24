@@ -1,6 +1,9 @@
 """Repository policy and honest readiness on the shared observation boundary."""
 
+from __future__ import annotations
+
 from dataclasses import replace
+from typing import Any
 
 import pytest
 
@@ -8,17 +11,17 @@ from agent_worktrees.pr_observation import Gate, Observation, Vote, configured_s
 from agent_worktrees.pr_observation_config import ObservationConfig, parse_observation
 
 
-def observation(*gates, **kwargs):
+def observation(*gates: Gate, **kwargs: Any) -> Observation:
     return Observation("azure-devops", "Project/repository", 7, "https://dev.azure.com/example",
                        "head", gates=tuple(gates), **kwargs)
 
 
-def test_observation_config_missing_is_distinct_from_explicit_defaults():
+def test_observation_config_missing_is_distinct_from_explicit_defaults() -> None:
     assert parse_observation(None) is None
     assert parse_observation({}) == ObservationConfig()
 
 
-def test_related_configuration_has_independent_features_requirements_and_guidance():
+def test_related_configuration_has_independent_features_requirements_and_guidance() -> None:
     config = parse_observation({
         "features": {"builds": False},
         "requirements": {"minimum_approvals": 2, "approval_after_push": True, "non_author": True},
@@ -26,6 +29,7 @@ def test_related_configuration_has_independent_features_requirements_and_guidanc
                          {"name": "Composite compliance", "kind": "composite"}],
         "guidance": "Keep the source branch; never perform human attestation.",
     })
+    assert config is not None
     assert config.reviews and config.comments and config.policies
     assert not config.builds
     assert config.minimum_approvals == 2 and config.approval_after_push and config.non_author
@@ -45,19 +49,21 @@ def test_related_configuration_has_independent_features_requirements_and_guidanc
     {"policy_rules": [{"name": "A", "unknown": "value"}]},
     {"enabled": "true"}, {"guidance": ["not", "text"]},
 ])
-def test_malformed_policy_never_silently_selects_permissive_defaults(raw):
+def test_malformed_policy_never_silently_selects_permissive_defaults(raw: Any) -> None:
     with pytest.raises(ValueError):
         parse_observation(raw)
 
 
-def test_disabled_observation_is_explicit_not_a_false_ready_result():
-    assert parse_observation({"enabled": False}).enabled is False
+def test_disabled_observation_is_explicit_not_a_false_ready_result() -> None:
+    disabled = parse_observation({"enabled": False})
+    assert disabled is not None
+    assert disabled.enabled is False
     payload = observation().to_dict()
     assert not payload["ready_for_human"]
     assert not payload["all_required_satisfied"]
 
 
-def test_human_checkpoint_requires_complete_nonhuman_evidence():
+def test_human_checkpoint_requires_complete_nonhuman_evidence() -> None:
     human = Gate("latest_push_approval", "review", "blocked", "human", "Fresh approval needed")
     build = Gate("build", "build", "satisfied", "external", "Build passed")
     assert observation(human, build, complete=True).to_dict()["ready_for_human"]
@@ -66,14 +72,14 @@ def test_human_checkpoint_requires_complete_nonhuman_evidence():
         assert not observation(human, replace(build, state=state), complete=True).to_dict()["ready_for_human"]
 
 
-def test_unknown_human_evidence_is_not_a_known_human_checkpoint():
+def test_unknown_human_evidence_is_not_a_known_human_checkpoint() -> None:
     payload = observation(Gate("review", "review", "unknown", "human", "Cannot read votes"),
                           complete=True).to_dict()
     assert payload["unknown"] == ["review"]
     assert not payload["ready_for_human"]
 
 
-def test_composite_may_wait_on_known_human_gates_without_waiving_it():
+def test_composite_may_wait_on_known_human_gates_without_waiving_it() -> None:
     human = Gate("fresh", "review", "blocked", "human", "Fresh approval needed")
     composite = Gate("policy:1", "composite", "waiting", "external", "Waiting for review",
                      waiting_for=("fresh",))
@@ -84,7 +90,7 @@ def test_composite_may_wait_on_known_human_gates_without_waiving_it():
                            complete=True).to_dict()["ready_for_human"]
 
 
-def test_gate_satisfaction_and_action_are_not_an_overall_review_verdict():
+def test_gate_satisfaction_and_action_are_not_an_overall_review_verdict() -> None:
     gate = Gate("comments", "discussion", "blocked", "agent", "Unresolved thread")
     payload = observation(gate, votes=(Vote("r", "Reviewer", 10),), complete=True).to_dict()
     assert payload["agent_actionable"] == ["comments"]
@@ -92,40 +98,42 @@ def test_gate_satisfaction_and_action_are_not_an_overall_review_verdict():
     assert not payload["ready_for_human"]
 
 
-def test_fingerprints_include_vote_changes_and_do_not_depend_on_local_clock():
+def test_fingerprints_include_vote_changes_and_do_not_depend_on_local_clock() -> None:
     first = observation(votes=(Vote("reviewer", "Reviewer", 10),), complete=True)
     assert first.to_dict()["fingerprints"] == first.to_dict()["fingerprints"]
     changed = replace(first, votes=(Vote("reviewer", "Reviewer", -5),))
     assert first.to_dict()["fingerprints"]["votes"] != changed.to_dict()["fingerprints"]["votes"]
 
 
-def test_configured_driver_and_ordinary_provider_use_same_central_dispatch():
+def test_configured_driver_and_ordinary_provider_use_same_central_dispatch() -> None:
     class Config:
         observation = ObservationConfig()
 
     class Driver:
-        def get_configured_snapshot(self, repo, number, **kwargs):
+        def get_configured_snapshot(self, repo: str, number: int, **kwargs: Any) -> tuple[str, int, Any]:
             return repo, number, kwargs["observation"]
 
     class Legacy:
-        def get_snapshot(self, repo, number, **kwargs):
+        def get_snapshot(self, repo: str, number: int, **kwargs: Any) -> tuple[str, int]:
             return repo, number
 
     assert configured_snapshot(Driver(), "P/r", 7, prcfg=Config()) == ("P/r", 7, Config.observation)
     assert configured_snapshot(Legacy(), "o/r", 8, prcfg=Config()) == ("o/r", 8)
 
 
-def test_draft_or_hold_cannot_be_mistaken_for_only_human_work():
+def test_draft_or_hold_cannot_be_mistaken_for_only_human_work() -> None:
     from agent_worktrees.pr_snapshot import PRSnapshot
+
     class Config:
         observation = ObservationConfig()
         hold_labels = ("hold",)
-        wip_title_prefixes = ()
+        wip_title_prefixes: tuple[str, ...] = ()
 
     class Driver:
-        draft = False
-        labels = ()
-        def get_configured_snapshot(self, *args, **kwargs):
+        draft: bool = False
+        labels: tuple[str, ...] = ()
+
+        def get_configured_snapshot(self, *args: Any, **kwargs: Any) -> PRSnapshot:
             evidence = observation(
                 Gate("approval", "review", "blocked", "human", "Needs approval"), complete=True,
             )
@@ -134,13 +142,15 @@ def test_draft_or_hold_cannot_be_mistaken_for_only_human_work():
     driver = Driver()
     driver.draft = True
     result = configured_snapshot(driver, "P/r", 7, prcfg=Config())
+    assert result.observation is not None
     assert not result.observation.to_dict()["ready_for_human"]
     driver.draft, driver.labels = False, ("HOLD",)
     result = configured_snapshot(driver, "P/r", 7, prcfg=Config())
+    assert result.observation is not None
     assert not result.observation.to_dict()["ready_for_human"]
 
 
-def test_parse_observation_accepts_policy_extensions_extended_kinds_and_custom_requirements():
+def test_parse_observation_accepts_policy_extensions_extended_kinds_and_custom_requirements() -> None:
     from agent_worktrees.config import _parse_pr
     from agent_worktrees.pr_worker_config import _observation
 
