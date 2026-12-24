@@ -52,9 +52,10 @@ Connection Owner, borrow a venue, authenticate or issue credentials.
 
 ### Connection Owner state directory
 
-On POSIX (including WSL), Codespaces creates new runtime state directories
-with owner-only permissions, even under a group-writable umask. Application
-setup checks the exact incoming runtime directory and any predecessor-exclusion
+On POSIX (including WSL), new runtime state directories are created with
+owner-only permissions, even under a group-writable umask. The Manager creates
+the same private application root before staging a version. Application setup
+checks the exact incoming runtime directory and any predecessor-exclusion
 record before switching the selected version or global launchers. It refuses a
 group- or other-writable directory, a foreign owner, a redirected path, or
 invalid exclusion evidence. A refusal leaves the prior selection in place.

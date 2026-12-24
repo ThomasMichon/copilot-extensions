@@ -1431,7 +1431,14 @@ def checked_runtime_dir(root: Path, *, create: bool = False) -> Path:
 
 def ensure_runtime_dir() -> None:
     """Create or admit a runtime state directory before writing to it."""
-    checked_runtime_dir(RUNTIME_DIR, create=True)
+    try:
+        checked_runtime_dir(RUNTIME_DIR, create=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise RuntimeError(
+            f"Cannot use Codespaces runtime directory {RUNTIME_DIR} ({exc}); "
+            "verify that it is an ordinary directory owned by the current user "
+            "and review previously writable state before removing group/other write permissions"
+        ) from exc
 
 
 def _norm_repo(value: str) -> str:

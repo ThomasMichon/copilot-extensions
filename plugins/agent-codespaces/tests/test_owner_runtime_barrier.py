@@ -17,6 +17,7 @@ from agent_codespaces import __main__ as cli
 from agent_codespaces import config
 from agent_codespaces import connection_owner
 from agent_codespaces import owner_identity as identity
+from agent_codespaces import status
 from agent_codespaces.config import CodespacesConfig, ConnectionOwnerConfig
 from agent_procutil import _daemon_instance_store as store
 
@@ -104,6 +105,25 @@ def test_setup_preserves_admitted_runtime_and_its_evidence(
 
     assert cli.main(["__source-setup"]) == 0
     assert (runtime_dir.stat().st_mode, evidence.read_bytes(), evidence.stat().st_mtime_ns) == before
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits")
+def test_list_reports_unsafe_runtime_without_a_traceback(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], runtime_dir: Path,
+) -> None:
+    runtime_dir.mkdir()
+    runtime_dir.chmod(0o775)
+    monkeypatch.setattr(cli, "list_codespaces", lambda: [])
+    monkeypatch.setattr(status, "_LOCK_FILE", runtime_dir / "status.lock")
+    monkeypatch.setattr(status, "STATUS_FILE", runtime_dir / "status.json")
+
+    assert cli.main(["list"]) == 1
+    error = capsys.readouterr().err
+    assert str(runtime_dir) in error
+    assert "review previously writable state" in error
+    assert "Traceback" not in error
+    assert stat.S_IMODE(runtime_dir.stat().st_mode) == 0o775
+    assert not list(runtime_dir.iterdir())
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX directory symlinks")

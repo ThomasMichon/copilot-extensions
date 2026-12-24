@@ -551,6 +551,7 @@ def install(
             remaining()
             incoming = _verify_copy(application.source, application)
             _ordinary(application.slot)
+            application.root.mkdir(mode=0o700, parents=True, exist_ok=True)
             application.slot.parent.mkdir(parents=True, exist_ok=True)
 
             def verify_snapshot(
