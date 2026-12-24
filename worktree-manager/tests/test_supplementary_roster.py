@@ -1,0 +1,189 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+
+import pytest
+from agent_procutil import no_window_kwargs
+
+from worktree_manager.supplementary_roster import main, parse_registration, plan, Malformed
+
+TOOL = """name: {name}
+type: tool
+extensions:
+  installable:
+    version: 1
+    project: {project}
+    commands: [{commands}]
+    dependencies: [{dependencies}]
+"""
+
+
+def write(path: Path, text: str | object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text if isinstance(text, str) else json.dumps(text), encoding="utf-8")
+
+
+def git(root: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(root), *args], capture_output=True, check=True, timeout=60, **no_window_kwargs())
+
+
+def commit(root: Path) -> None:
+    git(root, "add", "-A")
+    git(root, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "fixture")
+    git(root, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+
+def tool(root: Path, base: str, name: str, *, project: str | None = None, deps: str = "") -> None:
+    project = project or name
+    write(root / base / "scripts/service.yaml", TOOL.format(name=name, project=project, commands=name, dependencies=deps))
+    write(root / base / "app/pyproject.toml", f'[project]\nname = "{project}"\n[project.scripts]\n{name} = "x:main"\n')
+
+
+@pytest.fixture
+def adopter(tmp_path: Path) -> tuple[Path, Path]:
+    """A harness worktree enabling plugins from a local adopter marketplace with one tool each."""
+    harness, source = tmp_path / "harness", tmp_path / "adopter"
+    git(tmp_path, "init", "-q", str(source))
+    git(source, "remote", "add", "origin", "https://example.invalid/owner/adopter.git")
+    names = ("alpha", "beta", "gamma")
+    write(source / ".github/plugin/marketplace.json", {
+        "name": "adopter-local", "plugins": [{"name": n, "source": f"./plugins/{n}"} for n in names],
+    })
+    projects = []
+    for name in names:
+        write(source / "plugins" / name / "plugin.json", {"name": name})
+        projects.append(f'{name} = "plugins/{name}/app"')
+    tool(source, "plugins/alpha", "alpha")
+    tool(source, "plugins/beta", "beta", deps="plugin:alpha@owner/adopter/alpha")
+    write(source / "pyproject.toml", "[tool.copilot-extensions.python-projects]\n" + "\n".join(projects) + "\n")
+    commit(source)
+    write(harness / ".github/copilot/settings.json", {
+        "extraKnownMarketplaces": {
+            "adopter-local": {"source": {"source": "directory", "path": str(source)}},
+            "copilot-extensions": {"source": {"source": "github", "repo": "owner/suite"}},
+            "remote-market": {"source": {"source": "github", "repo": "owner/remote"}},
+        },
+        "enabledPlugins": {
+            "alpha@adopter-local": True, "beta@adopter-local": True, "gamma@adopter-local": True,
+            "worktree-manager@copilot-extensions": True,
+        },
+    })
+    return harness, source
+
+
+def by_id(result: dict[str, object]) -> dict[str, dict[str, object]]:
+    return {row["id"]: row for row in result["installables"]}  # type: ignore[index,union-attr]
+
+
+def test_composed_selection_and_committed_bytes(adopter: tuple[Path, Path]) -> None:
+    harness, source = adopter
+    # Live, uncommitted edits never change what is planned.
+    write(source / "plugins/gamma/scripts/service.yaml", TOOL.format(name="gamma", project="gamma", commands="gamma", dependencies=""))
+    result = plan(harness, platform="linux")
+    assert result["complete"] is True
+    assert result["required"] == ["plugin:alpha@owner/adopter/alpha", "plugin:beta@owner/adopter/beta"]
+    rows = by_id(result)
+    alpha = rows["plugin:alpha@owner/adopter/alpha"]
+    assert alpha["source"]["registration"] == "plugins/alpha/scripts/service.yaml"  # type: ignore[index]
+    assert alpha["source"]["repository"] == "owner/adopter"  # type: ignore[index]
+    sources = result["sources"]
+    assert sources["worktree-manager@copilot-extensions"]["state"] == "suite-owned"  # type: ignore[index]
+    assert sources["gamma@adopter-local"]["installables"] == 0  # type: ignore[index]
+
+    # A local disable in the composed selection wins and cascades to dependents.
+    write(harness / ".github/copilot/settings.local.json", {"enabledPlugins": {"alpha@adopter-local": False}})
+    rows = by_id(plan(harness, platform="linux"))
+    assert rows["plugin:alpha@owner/adopter/alpha"]["state"] == "disabled"
+    assert rows["plugin:beta@owner/adopter/beta"]["state"] == "missing-dependency"
+
+
+def test_remote_non_suite_source_is_unresolved_not_removed(adopter: tuple[Path, Path]) -> None:
+    harness, _ = adopter
+    write(harness / ".github/copilot/settings.local.json", {"enabledPlugins": {"other@remote-market": True}})
+    result = plan(harness, platform="linux")
+    assert result["complete"] is False
+    assert result["unresolved"] == ["other@remote-market"]
+    assert len(result["required"]) == 2  # type: ignore[arg-type]
+
+
+def test_conflicts_platform_and_cycles(adopter: tuple[Path, Path]) -> None:
+    harness, source = adopter
+    tool(source, "plugins/gamma", "gamma", deps="plugin:beta@owner/adopter/beta")
+    write(source / "plugins/alpha/scripts/service.yaml", TOOL.format(
+        name="alpha", project="alpha", commands="alpha", dependencies="plugin:gamma@owner/adopter/gamma",
+    ))
+    commit(source)
+    rows = by_id(plan(harness, platform="linux"))
+    assert {row["state"] for row in rows.values()} == {"dependency-cycle"}
+    rows = by_id(plan(harness, platform="linux", reserved_commands=["alpha"]))
+    assert rows["plugin:alpha@owner/adopter/alpha"]["state"] == "conflict"
+    assert rows["plugin:gamma@owner/adopter/gamma"]["state"] == "missing-dependency"
+    write(source / "plugins/alpha/scripts/service.yaml", TOOL.format(
+        name="alpha", project="alpha", commands="alpha", dependencies="",
+    ) + "    platforms: [windows]\n")
+    commit(source)
+    rows = by_id(plan(harness, platform="linux"))
+    assert rows["plugin:alpha@owner/adopter/alpha"]["state"] == "not-applicable"
+
+
+def test_first_party_providers_resolve_and_stay_reserved(adopter: tuple[Path, Path]) -> None:
+    harness, source = adopter
+    tool(source, "plugins/gamma", "gamma", deps="first-party:agent-index")
+    commit(source)
+    rows = by_id(plan(harness, platform="linux"))
+    assert rows["plugin:gamma@owner/adopter/gamma"]["state"] == "missing-dependency"
+    rows = by_id(plan(harness, platform="linux", first_party=["agent-index", "alpha"]))
+    assert rows["plugin:gamma@owner/adopter/gamma"]["state"] == "required"
+    assert rows["plugin:alpha@owner/adopter/alpha"]["state"] == "conflict"
+
+
+def test_repository_manifest_and_malformed_peers(adopter: tuple[Path, Path]) -> None:
+    harness, source = adopter
+    tool(source, "tools/svc", "svc")
+    tool(source, "tools/bad", "bad")
+    write(source / "tools/bad/scripts/service.yaml", TOOL.format(name="bad", project="bad", commands="bad", dependencies="") + "    extra: 1\n")
+    projects = (source / "pyproject.toml").read_text(encoding="utf-8")
+    write(source / "pyproject.toml", projects + 'svc = "tools/svc/app"\nbad = "tools/bad/app"\n')
+    write(source / ".copilot-extensions/worktree-manager/installables.yaml", (
+        "schema: copilot-extensions.repository-installables\nversion: 1\nregistrations:\n"
+        "  - tools/svc/scripts/service.yaml\n  - tools/bad/scripts/service.yaml\n"
+    ))
+    commit(source)
+    result = plan(harness, (source,), platform="windows")
+    rows = by_id(result)
+    assert rows["repository:owner/adopter/svc"]["state"] == "required"
+    assert rows["repository:owner/adopter:tools/bad/scripts/service.yaml"]["state"] == "malformed"
+    assert result["complete"] is False
+    assert len(result["required"]) == 3  # type: ignore[arg-type]
+
+
+def test_project_must_match_entry_points_and_plugin(adopter: tuple[Path, Path]) -> None:
+    harness, source = adopter
+    write(source / "plugins/alpha/app/pyproject.toml", '[project]\nname = "alpha"\n[project.scripts]\nother = "x:main"\n')
+    commit(source)
+    rows = by_id(plan(harness, platform="linux"))
+    assert rows["alpha@adopter-local"]["state"] == "malformed"
+    assert "entry points" in rows["alpha@adopter-local"]["error"]  # type: ignore[operator]
+
+
+@pytest.mark.parametrize("text, message", [
+    ("name: x\nextensions:\n  installable: {version: 2, project: x, commands: [x]}\n", "version"),
+    ("name: x\nextensions:\n  installable: {version: 1, project: x, commands: [y]}\n", "include"),
+    ("name: x\nextensions:\n  installable: {version: 1, project: x, commands: [x], dependencies: [x]}\n", "qualified"),
+    ("name: x\nextensions:\n  installable: {version: 1, project: x, commands: [x], platforms: [beos]}\n", "platforms"),
+])
+def test_strict_parser(text: str, message: str) -> None:
+    assert parse_registration(b"name: x\ntype: service\n") is None
+    with pytest.raises(Malformed, match=message):
+        parse_registration(text.encode())
+
+
+def test_cli_exit_codes(adopter: tuple[Path, Path], capsys: pytest.CaptureFixture[str]) -> None:
+    harness, _ = adopter
+    assert main(["--harness", str(harness), "--platform", "linux"]) == 0
+    assert json.loads(capsys.readouterr().out)["complete"] is True
+    (harness / ".github/copilot/settings.json").write_text("{", encoding="utf-8")
+    assert main(["--harness", str(harness)]) == 1
+    assert "indeterminate" in capsys.readouterr().err
