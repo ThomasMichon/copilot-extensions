@@ -201,11 +201,12 @@ def test_workflow_binds_both_checks_and_merge_to_the_verified_listing() -> None:
     assert "max_removals=1000" in run
     assert '[ "$removed" -lt "$max_removals" ] || break' in run
     definition = run.index("verify_cleanup_paths() {")
-    first = run.index('verify_cleanup_paths "$pr_number" >/dev/null')
+    first = run.index('initial_head=$(verify_cleanup_paths "$pr_number")')
     final = run.index('final_head=$(verify_cleanup_paths "$pr_number")')
+    unchanged = run.index('[ "$final_head" != "$initial_head" ]')
     watch = run.index('gh pr checks "$pr_number" --watch --required')
     merge = run.index('--match-head-commit "$final_head"')
-    assert definition < run.index("git push") < first < watch < final < merge
+    assert definition < run.index("git push") < first < watch < final < unchanged < merge
 
 
 REQUIRED_CHECKS = ("workflow-lockdown-guard", "source-attribution", "PR gate (required check)")
@@ -218,21 +219,39 @@ def required_check_wait(deadline_seconds: int) -> str:
     return run[start:end].replace("+ 1200 ))", f"+ {deadline_seconds} ))")
 
 
-def run_required_check_wait(tmp_path: Path, deadline_seconds: int, stages: list[str]) -> Any:
+def run_required_check_wait(
+    tmp_path: Path, deadline_seconds: int, stages: list[str],
+    approval_stages: list[str] | None = None,
+) -> tuple[subprocess.CompletedProcess[str], int]:
     bash = shutil.which("bash")
     if bash is None or (os.name == "nt" and "system32" in bash.lower()):
         pytest.skip("POSIX bash is required to execute the workflow wait loop")
     calls = tmp_path / "calls"
+    if approval_stages is not None:
+        run = run_script()
+        start = run.index("deadline=$(( $(date +%s) + 1200 ))")
+        end = run.index('\nif ! timeout "$remaining" gh pr checks', start)
+        wait = run[start:end].replace("+ 1200 ))", f"+ {deadline_seconds} ))")
+    else:
+        wait = required_check_wait(deadline_seconds)
     script = (
         'pr_number=7\n'
+        f'GITHUB_REPOSITORY={REPOSITORY!r}\ninitial_head={HEAD!r}\n'
         'gh() { n=$(cat "$CALLS" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$CALLS";\n'
+        '  if [ "$1" = api ]; then\n'
+        '    [ "$2" = "repos/$GITHUB_REPOSITORY/commits/$initial_head/status" ] || return 1;\n'
+        '    a=$((n - 3)); i=$((a > ${#APPROVALS[@]} ? ${#APPROVALS[@]} : a));\n'
+        '    printf "%s\\n" "${APPROVALS[$((i - 1))]}"; return;\n'
+        '  fi;\n'
         '  i=$((n > ${#STAGES[@]} ? ${#STAGES[@]} : n)); printf "%b" "${STAGES[$((i - 1))]}"; }\n'
+        'timeout() { shift; "$@"; }\n'
         "sleep() { :; }\n"
-        + required_check_wait(deadline_seconds)
+        + wait
         + "\necho waited\n"
     )
     stage_values = " ".join("'" + stage.replace("'", "'\\''") + "'" for stage in stages)
-    program = f"STAGES=({stage_values})\n{script}"
+    approvals = " ".join(repr(stage) for stage in approval_stages or [])
+    program = f"STAGES=({stage_values})\nAPPROVALS=({approvals})\n{script}"
     result = subprocess.run(
         [bash, "-c", program], env={**os.environ, "CALLS": calls.as_posix()},
         capture_output=True, text=True, timeout=60, check=False,
@@ -260,6 +279,28 @@ def test_a_required_check_that_never_appears_refuses_merge(tmp_path: Path) -> No
     assert result.returncode == 1
     assert "PR gate (required check) never appeared" in result.stderr
     assert "waited" not in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("approval_stages", "returncode", "calls_expected"),
+    [
+        ([
+            "failure:Maintainer-authored PR is waiting for a Copilot review "
+            "(or a Maintainer approval) on the current head (aaaaaaaaaaaa).",
+            "success:Maintainer-authored PR with a completed Copilot review on the current head.",
+        ], 0, 5),
+        (["failure:Approval was rejected."], 1, 4),
+    ],
+)
+def test_approval_must_settle_before_watching_required_checks(
+    tmp_path: Path, approval_stages: list[str], returncode: int, calls_expected: int,
+) -> None:
+    result, calls = run_required_check_wait(
+        tmp_path, 1200, ["\\n".join(REQUIRED_CHECKS) + "\\n"], approval_stages,
+    )
+    assert result.returncode == returncode, result.stderr
+    assert ("waited" in result.stdout) == (returncode == 0)
+    assert calls == calls_expected
 
 
 def test_waited_check_names_match_their_producing_workflows() -> None:

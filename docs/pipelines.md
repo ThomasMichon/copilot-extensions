@@ -1965,9 +1965,12 @@ pipeline itself (the purge is pure housekeeping, never load-bearing for
 promotion correctness: `tools/promote_release.py`'s own bump computation
 already excludes a consumed changefile regardless of whether it still
 physically exists on `dev`). Don't expect one to follow within minutes of
-every promotion -- routine cleanup, not something that needs review, but
-it can take up to a day to appear. Before committing or pushing a new cleanup,
-the trusted workflow completely pages open `dev` PRs. An owner-authored,
+every promotion; it can take up to a day to appear. Cleanup PRs still need
+passing required checks and approval. The workflow waits for approval on the
+verified PR head within the existing check deadline, including when the gate
+reports a temporary failure while a review is pending. A hard failure or a
+head change leaves the PR for manual review. Before committing or pushing a
+new cleanup, the trusted workflow completely pages open `dev` PRs. An owner-authored,
 same-repository `chore/purge-changefiles-<run>` PR with its matching workflow
 origin blocks another publication, including when it is draft or held. The
 job fails visibly with links for the existing cleanup owner; it does not
