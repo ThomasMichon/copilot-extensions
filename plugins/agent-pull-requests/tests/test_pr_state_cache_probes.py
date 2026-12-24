@@ -108,11 +108,14 @@ def test_short_lived_cli_processes_prune_expired_artifacts_via_prune_stamp(
 ) -> None:
     monkeypatch.delenv(PR_CACHE_DISABLE_ENV, raising=False)
     cache_dir = tmp_path / "pr-cache"
-    cache_dir.mkdir(parents=True, exist_ok=True)
+    shard_aa = cache_dir / "shards" / "aa"
+    shard_bb = cache_dir / "shards" / "bb"
+    shard_aa.mkdir(parents=True, exist_ok=True)
+    shard_bb.mkdir(parents=True, exist_ok=True)
     now = time.time()
     old_mtime = now - 600.0
 
-    art1 = cache_dir / "aaaa-diff-old1.json"
+    art1 = shard_aa / "aaaa-diff-old1.json"
     art1.write_text('{"version":1}', encoding="utf-8")
     os.utime(art1, (old_mtime, old_mtime))
 
@@ -124,7 +127,7 @@ def test_short_lived_cli_processes_prune_expired_artifacts_via_prune_stamp(
     assert (cache_dir / ".prune-stamp").is_file()
 
     # Process 2 (fresh .prune-stamp): single write does NOT scan immediately.
-    art2 = cache_dir / "bbbb-diff-old2.json"
+    art2 = shard_bb / "bbbb-diff-old2.json"
     art2.write_text('{"version":1}', encoding="utf-8")
     os.utime(art2, (old_mtime, old_mtime))
     proc2 = PRStateCache(state_root=tmp_path, immutable_ttl_s=60.0)
@@ -137,6 +140,57 @@ def test_short_lived_cli_processes_prune_expired_artifacts_via_prune_stamp(
     proc3 = PRStateCache(state_root=tmp_path, immutable_ttl_s=60.0)
     assert proc3.put_facet(key, "status", {"state": "OPEN"}, head_sha="a" * 40, now=now) is True
     assert not art2.exists()
+
+
+def test_repeated_short_lived_instances_prune_past_permanent_prefix_and_refreshed_shard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests.pr_state_cache import PRUNE_CANDIDATES_PER_PASS
+
+    monkeypatch.delenv(PR_CACHE_DISABLE_ENV, raising=False)
+    cache_dir = tmp_path / "pr-cache"
+    shard_00 = cache_dir / "shards" / "00"
+    shard_ff = cache_dir / "shards" / "ff"
+    shard_00.mkdir(parents=True, exist_ok=True)
+    shard_ff.mkdir(parents=True, exist_ok=True)
+    now = time.time()
+    expired_mtime = now - 600.0
+
+    # 5,000 permanent generation/lock files (> 4,096 raw-scan cap) in cache_dir must NEVER starve pruning.
+    for i in range(2500):
+        (cache_dir / f"{i:06x}-gen.json").write_text('{"version":1,"generation":1}', encoding="utf-8")
+        (cache_dir / f"{i:06x}.lock").write_text("1", encoding="utf-8")
+
+    # > 256 continually refreshed fresh artifacts in prefix shard "00".
+    fresh_prefix: list[Path] = []
+    for i in range(PRUNE_CANDIDATES_PER_PASS + 24):
+        f = shard_00 / f"00{i:04d}-file-fresh.json"
+        f.write_text('{"version":1}', encoding="utf-8")
+        fresh_prefix.append(f)
+
+    # Expired artifacts in later shard "ff".
+    expired_tail = [shard_ff / f"ff{i:04d}-diff-stale.json" for i in range(4)]
+    for art in expired_tail:
+        art.write_text('{"version":1}', encoding="utf-8")
+        os.utime(art, (expired_mtime, expired_mtime))
+
+    key = PRCacheKey(protocol="github", api_base="", repo="octo/demo", number=205)
+
+    # Short-lived CLI run #1: hits 256-candidate cap in shard "00", persists cursor > "00".
+    run1 = PRStateCache(state_root=tmp_path, immutable_ttl_s=60.0)
+    assert run1.put_facet(key, "status", {"state": "OPEN"}, head_sha="a" * 40, now=now) is True
+
+    # Refresh mtimes of all prefix artifacts in shard "00" and advance time past PRUNE_INTERVAL_S.
+    later = now + PRUNE_INTERVAL_S + 5.0
+    for f in fresh_prefix:
+        os.utime(f, (later, later))
+
+    # Short-lived CLI run #2 (brand-new PRStateCache instance): resumes from persisted shard cursor,
+    # skips shard "00", and prunes all expired artifacts in shard "ff"!
+    run2 = PRStateCache(state_root=tmp_path, immutable_ttl_s=60.0)
+    assert run2.put_facet(key, "status", {"state": "OPEN"}, head_sha="a" * 40, now=later) is True
+    assert all(not art.exists() for art in expired_tail)
+    assert all(f.exists() for f in fresh_prefix)
 
 
 def test_cold_cached_get_file_skips_status_lookup_for_head_and_base(

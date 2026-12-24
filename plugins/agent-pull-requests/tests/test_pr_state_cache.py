@@ -443,8 +443,10 @@ def test_pruning_not_starved_by_generation_files_and_advances_across_passes(
         gen_file.write_text('{"version":1,"generation":1}', encoding="utf-8")
         os.utime(gen_file, (expired_mtime, expired_mtime))
 
+    shard_ff = cache.shards_dir / "ff"
+    shard_ff.mkdir(parents=True, exist_ok=True)
     expired_artifacts = [
-        cache.cache_dir / f"zzzz{i:04d}-diff-deadbeef.json"
+        shard_ff / f"zzzz{i:04d}-diff-deadbeef.json"
         for i in range(5)
     ]
     for art in expired_artifacts:
@@ -459,13 +461,16 @@ def test_pruning_not_starved_by_generation_files_and_advances_across_passes(
 
     # Also verify bounded progress across passes when >256 fresh artifacts precede expired ones.
     cache2 = PRStateCache(state_root=tmp_path / "pass2", immutable_ttl_s=60.0)
-    cache2.cache_dir.mkdir(parents=True, exist_ok=True)
+    shard_00 = cache2.shards_dir / "00"
+    shard_00.mkdir(parents=True, exist_ok=True)
+    shard_f0 = cache2.shards_dir / "f0"
+    shard_f0.mkdir(parents=True, exist_ok=True)
     fresh_files: list[Path] = []
     for i in range(PRUNE_CANDIDATES_PER_PASS + 20):
-        f = cache2.cache_dir / f"a{i:04d}-file-fresh.json"
+        f = shard_00 / f"a{i:04d}-file-fresh.json"
         f.write_text('{"version":1}', encoding="utf-8")
         fresh_files.append(f)
-    tail_expired = cache2.cache_dir / "zzzz-file-expired.json"
+    tail_expired = shard_f0 / "zzzz-file-expired.json"
     tail_expired.write_text('{"version":1}', encoding="utf-8")
     os.utime(tail_expired, (expired_mtime, expired_mtime))
 

@@ -235,27 +235,37 @@ def test_pruning_resumes_scandir_iterator_with_strict_per_pass_bound(
         gf.write_text('{"version":1,"generation":1}', encoding="utf-8")
         os.utime(gf, (expired_mtime, expired_mtime))
 
-    expired = [cache.cache_dir / f"zzzz{i:04d}-diff-deadbeef.json" for i in range(5)]
+    # Place fresh artifacts in earlier shards and expired artifacts in a later shard.
+    for shard_hex in ("00", "01", "02"):
+        sd = cache.shards_dir / shard_hex
+        sd.mkdir(parents=True, exist_ok=True)
+        for i in range(30):
+            (sd / f"fresh{i:03d}-diff-ok.json").write_text('{"version":1}', encoding="utf-8")
+    tail_shard = cache.shards_dir / "ff"
+    tail_shard.mkdir(parents=True, exist_ok=True)
+    expired = [tail_shard / f"zzzz{i:04d}-diff-deadbeef.json" for i in range(5)]
     for art in expired:
         art.write_text('{"version":1}', encoding="utf-8")
         os.utime(art, (expired_mtime, expired_mtime))
 
-    scandir_opens = 0
-    pass_next_counts: list[int] = []
+    pass_entry_counts: list[int] = []
     cur_count = {"n": 0}
     real_scandir = os.scandir
 
     class _CountingIter:
-        def __init__(self, inner: Any) -> None:
+        def __init__(self, inner: Any, count_entries: bool) -> None:
             self._inner = inner
+            self._count = count_entries
             self.closed = False
 
         def __iter__(self) -> _CountingIter:
             return self
 
         def __next__(self) -> Any:
-            cur_count["n"] += 1
-            return next(self._inner)
+            item = next(self._inner)
+            if self._count:
+                cur_count["n"] += 1
+            return item
 
         def close(self) -> None:
             self.closed = True
@@ -270,9 +280,8 @@ def test_pruning_resumes_scandir_iterator_with_strict_per_pass_bound(
     holders: list[_CountingIter] = []
 
     def _wrapped_scandir(path: Any) -> Any:
-        nonlocal scandir_opens
-        scandir_opens += 1
-        wrapped = _CountingIter(real_scandir(path))
+        is_shard_dir = Path(path).parent == cache.shards_dir
+        wrapped = _CountingIter(real_scandir(path), count_entries=is_shard_dir)
         holders.append(wrapped)
         return wrapped
 
@@ -282,20 +291,17 @@ def test_pruning_resumes_scandir_iterator_with_strict_per_pass_bound(
     for _ in range(10):
         cur_count["n"] = 0
         total_removed += cache._prune_expired_pass(now=now)
-        pass_next_counts.append(cur_count["n"])
-        if all(not art.exists() for art in expired) and holders[-1].closed:
+        pass_entry_counts.append(cur_count["n"])
+        if all(not art.exists() for art in expired):
             break
     monkeypatch.setattr(os, "scandir", real_scandir)
 
     assert total_removed == len(expired)
     assert all(not art.exists() for art in expired)
     assert len(list(cache.cache_dir.glob("*-gen.json"))) == gen_count
-    # Single scandir iterator resumed across passes (zero prefix re-scanning!).
-    assert scandir_opens == 1
-    assert holders[0].closed is True
-    # Every pass visited at most per_pass_limit entries (+1 for final StopIteration check).
-    assert all(c <= per_pass_limit + 1 for c in pass_next_counts)
-    assert sum(pass_next_counts) == gen_count + len(expired) + 1
+    assert all(h.closed for h in holders)
+    # Every pass stayed strictly bounded at per_pass_limit (+1 for StopIteration boundary check).
+    assert all(c <= per_pass_limit + 1 for c in pass_entry_counts)
     cache.close()
 
 
@@ -936,7 +942,11 @@ def test_non_persistent_watch_daemon_refuses_pr_cache_requests_with_zero_fs_effe
     sentinel_cache = PRStateCache(state_root=sentinel_root)
     key = PRCacheKey(protocol="github", api_base="", repo="octo/demo", number=99)
     assert sentinel_cache.put_facet(key, "status", {"state": "OPEN"}, head_sha="a" * 40) is True
-    before_files = {p.name: p.read_bytes() for p in sentinel_cache.cache_dir.iterdir()}
+    before_files = {
+        str(p.relative_to(sentinel_cache.cache_dir)): p.read_bytes()
+        for p in sentinel_cache.cache_dir.rglob("*")
+        if p.is_file()
+    }
 
     daemon = WatchDaemon(fetch=lambda _r, _n: PRSnapshot(pr_state="open"), persist=False)
     explicit_dir = tmp_path / "non-persist-explicit"
@@ -955,7 +965,11 @@ def test_non_persistent_watch_daemon_refuses_pr_cache_requests_with_zero_fs_effe
         assert r_inv["ok"] is False and "non-persistent" in str(r_inv.get("error", ""))
 
     # Zero filesystem effects on either the default runtime state root or explicit state_root.
-    after_files = {p.name: p.read_bytes() for p in sentinel_cache.cache_dir.iterdir()}
+    after_files = {
+        str(p.relative_to(sentinel_cache.cache_dir)): p.read_bytes()
+        for p in sentinel_cache.cache_dir.rglob("*")
+        if p.is_file()
+    }
     assert after_files == before_files
     assert not explicit_dir.exists()
 
