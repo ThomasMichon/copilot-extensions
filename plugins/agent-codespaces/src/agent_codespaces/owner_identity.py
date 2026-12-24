@@ -9,13 +9,17 @@ creation time from the OS), and readers trust it only while the process now at
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 import json
 import logging
 import os
 from pathlib import Path
+import platform
 import tempfile
 from typing import Any
+
+from .config import checked_runtime_dir
 
 log = logging.getLogger("agent-codespaces")
 _last_barrier: tuple[str, str, int | None, str] | None = None
@@ -94,12 +98,7 @@ def _runtime_dir() -> Path:
 
 
 def _exclusions_path() -> Path:
-    from agent_procutil._daemon_instance_store import _root
-
-    root = _root(_runtime_dir())
-    if os.name != "nt" and root.stat().st_mode & 0o022:
-        raise OSError("Legacy exclusion root permits untrusted writes")
-    return root / _EXCLUSIONS_FILE
+    return checked_runtime_dir(_runtime_dir()) / _EXCLUSIONS_FILE
 
 
 def _exclusions_state(path: Path) -> os.stat_result | None:
@@ -126,7 +125,10 @@ def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 def _read_exclusions() -> list[LegacyExclusion]:
     from . import connection_owner as owner
 
-    path = _exclusions_path()
+    return _load_exclusions(_exclusions_path(), owner._this_host)
+
+
+def _load_exclusions(path: Path, this_host: Callable[[], str]) -> list[LegacyExclusion]:
     before = _exclusions_state(path)
     if before is None:
         return []
@@ -145,7 +147,7 @@ def _read_exclusions() -> list[LegacyExclusion]:
     if (not isinstance(raw, dict)
             or set(raw) != {"schema", "version", "host", "predecessors"}
             or raw["schema"] != _EXCLUSIONS_SCHEMA or type(raw["version"]) is not int
-            or raw["version"] != 1 or raw["host"] != owner._this_host()
+            or raw["version"] != 1 or raw["host"] != this_host()
             or not isinstance(raw["predecessors"], list)):
         raise ValueError("Unknown legacy exclusion evidence")
     entries = []
@@ -221,10 +223,20 @@ def retain_legacy_exclusion(recorded: Any) -> None:
 
 def _barrier_message(root: Path, error: Exception) -> str:
     return (
-        f"Connection Owner runtime barrier failed validation ({error}); ensure "
-        f"the current user owns {root} with private permissions and that "
-        f"{root / _EXCLUSIONS_FILE} is valid or absent, then restart the owner"
+        f"Connection Owner runtime barrier failed validation ({error}); "
+        f"verify {root} is an ordinary directory owned by the current user "
+        "and review previously writable state before removing group/other write "
+        f"permissions. Verify {root / _EXCLUSIONS_FILE} before retrying"
     )
+
+
+def qualify_install_runtime(root: Path) -> None:
+    """Admit incoming Owner state before the installer publishes the selection."""
+    try:
+        checked = checked_runtime_dir(root, create=True)
+        _load_exclusions(checked / _EXCLUSIONS_FILE, platform.node)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise RuntimeError(_barrier_message(root, exc)) from exc
 
 
 def _barrier_key(root: Path, error: Exception) -> tuple[str, str, int | None, str]:

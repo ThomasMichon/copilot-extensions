@@ -10,6 +10,8 @@ from collections.abc import Callable
 from pathlib import Path
 from subprocess import Popen
 
+from .config import ensure_runtime_dir
+
 log = logging.getLogger("agent-codespaces")
 
 DEFAULT_OWNER_STARTUP_TIMEOUT = 30.0
@@ -25,7 +27,7 @@ def spawn_owner_process(
     python_cache_args = getattr(agent_procutil, "python_cache_policy_args", lambda *a, **k: ["-B"])
 
     root = Path(os.path.abspath(root))
-    root.mkdir(parents=True, exist_ok=True)
+    ensure_runtime_dir(root)
     log_path = root / "logs" / "owner-stdio.log"
     child = spawn_daemon(
         [sys.executable, *(["-I"] if installed else []),

@@ -36,7 +36,7 @@ from typing import Any
 
 from venue_copilot import SESSION_SELECTORS
 
-from .config import RUNTIME_DIR
+from .config import RUNTIME_DIR, ensure_runtime_dir
 
 LAUNCHES_DIR = RUNTIME_DIR / "launches"
 #: The driver used when none is given or recalled (``copilot --driver`` defaults to None).
@@ -301,7 +301,7 @@ def _write(path: Path | None, data: dict) -> None:
     # permission flags included, into a later resume), atomic, like lease.py.
     tmp = path.with_name(f".{path.name}.tmp-{uuid.uuid4().hex}")
     try:
-        path.parent.parent.parent.mkdir(parents=True, exist_ok=True)  # the runtime dir
+        ensure_runtime_dir(path.parent.parent.parent)
         if not _record_dir(path, create=True):
             return
         fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)

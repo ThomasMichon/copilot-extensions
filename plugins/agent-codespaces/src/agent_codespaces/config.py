@@ -1418,9 +1418,19 @@ def cwd_repo_root() -> Path | None:
 DOTFILES_DIR = "/workspaces/.codespaces/.persistedshare/dotfiles"
 
 
-def ensure_runtime_dir() -> None:
-    """Create the runtime directory (~/.agent-codespaces) if it is absent."""
-    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+def checked_runtime_dir(root: Path, *, create: bool = False) -> Path:
+    """Require an owned, direct runtime directory; create missing state privately."""
+    from agent_procutil._daemon_instance_store import _root
+
+    root = _root(root, create=create)
+    if os.name != "nt" and root.lstat().st_mode & 0o022:
+        raise OSError(f"Legacy exclusion root permits untrusted writes: {root}")
+    return root
+
+
+def ensure_runtime_dir(root: Path | None = None) -> None:
+    """Create or admit a runtime state directory before writing to it."""
+    checked_runtime_dir(RUNTIME_DIR if root is None else root, create=True)
 
 
 def _norm_repo(value: str) -> str:
@@ -2209,7 +2219,7 @@ def save_adopted_repos(repos: list[AdoptedRepo]) -> None:
             )
         return
 
-    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    ensure_runtime_dir()
     from . import config_migrations
 
     # Stamp the current schema version so the marker round-trips through a
