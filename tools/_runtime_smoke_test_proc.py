@@ -572,9 +572,19 @@ def _has_runtime_metadata(home: Path, cmd: str) -> bool:
 
 
 def _new_application_footprint(home: Path) -> bool:
+    selector = home / ".copilot-extensions" / "install-footprint"
     try:
-        with (home / ".copilot-extensions" / "install-footprint").open("rb") as selector:
-            return selector.read(9) in (b"new", b"new\n", b"new\r\n")
+        for path, is_expected_type in ((selector.parent, stat.S_ISDIR), (selector, stat.S_ISREG)):
+            info = path.lstat()
+            if (
+                not is_expected_type(info.st_mode)
+                or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            ):
+                return False
+        with selector.open("rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return False
+            return stream.read(9) in (b"new", b"new\n", b"new\r\n")
     except OSError:
         return False
 
