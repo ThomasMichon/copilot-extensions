@@ -486,3 +486,197 @@ async def test_app_state_mux_hosting_observer_integrates_with_bridge_inventory(
     finally:
         db.close()
 
+
+@pytest.mark.asyncio
+async def test_live_registration_with_unverifiable_native_process_reports_unknown_not_mux() -> None:
+    """When native-process verification returns None (e.g. access denied or birth
+    mismatch), a live pane alone must not report verified mux hosting for a live
+    registration; only worktree-only rows accept a live server without ancestry."""
+    ws = _workspace("wt-alpha")
+    reg = _live_registration("wt-alpha")
+    observer = LocalMuxHostingObserver(
+        mux_probe=lambda names: {name: "live" for name in names},
+        copilot_probe=lambda _pid, _started: None,
+        ancestor_probe=lambda _pid, _started: pytest.fail("ancestor probe should not run without native process"),
+        enabled=True,
+    )
+    targets = [ws, reg]
+    await observer.observe(
+        targets,
+        local_host="host-win",
+        raw_registrations={"native-1": reg["registration"]},
+        native_processes={},
+    )
+    (row,) = project_bridges(targets, _sources(), project="demo")["bridges"]
+    assert row["hosting"] == "unknown"
+    assert row["hosting_reason"] == "mux_host_process_unverified"
+
+    # Worktree-only observation (no live registration) still accepts a verified live server.
+    ws_only = [_workspace("wt-only")]
+    await observer.observe(ws_only, local_host="host-win")
+    (ws_row,) = project_bridges(ws_only, _sources(), project="demo")["bridges"]
+    assert ws_row["hosting"] == "mux"
+    assert ws_row["hosting_reason"] is None
+
+
+@pytest.mark.asyncio
+async def test_joined_worktree_dead_canonical_session_does_not_override_healthy_custom_venue() -> None:
+    """A registration explicitly naming a healthy wt-custom mux session must not be
+    overridden by its joined worktree's dead canonical wt-<id> observation."""
+    ws = _workspace("wt-alpha", mux_session=True, live=True)
+    reg = _live_registration(
+        "wt-alpha",
+        venue={"kind": "local", "target": "host-win", "mux_session_name": "wt-custom"},
+    )
+    observer = LocalMuxHostingObserver(
+        mux_probe=lambda names: {
+            name: ("live" if name == "wt-custom" else "dead") for name in names
+        },
+        ancestor_probe=lambda _pid, _started: "live",
+        enabled=True,
+    )
+    targets = [ws, reg]
+    await observer.observe(
+        targets,
+        local_host="host-win",
+        raw_registrations={"native-1": reg["registration"]},
+        native_processes={"native-1": NativeProcess(100.0, 4200, 100.0)},
+    )
+    (row,) = project_bridges(targets, _sources(), project="demo")["bridges"]
+    assert row["hosting"] == "mux"
+    assert row["hosting_reason"] is None
+
+
+def test_bridge_merge_clears_stale_hosting_reason_when_older_peer_wins_execution_mode() -> None:
+    primary = {
+        "handle": "wt-alpha",
+        "session_id": "native-1",
+        "registered_session_id": "native-1",
+        "worktree_id": "wt-alpha",
+        "project": "demo",
+        "machine": "host-win",
+        "status": "running",
+        "live": True,
+        "active": True,
+        "activity_reason": None,
+        "hosting": "cli",
+        "hosting_reason": "mux_server_dead",
+        "transport": "local",
+        "control": "registered",
+        "sources": ["extension", "worktrees"],
+        "route": {"host": "host-win", "kind": "live"},
+    }
+    older_peer_managed = {
+        "handle": "wt-alpha",
+        "session_id": "native-1",
+        "managed_session_id": "managed-1",
+        "worktree_id": "wt-alpha",
+        "project": "demo",
+        "machine": "host-win",
+        "status": "running",
+        "live": True,
+        "active": True,
+        "activity_reason": None,
+        "hosting": "acp",  # older peer omits hosting_reason
+        "transport": "local",
+        "control": "registered",
+        "sources": ["managed"],
+        "route": {"host": "host-peer", "kind": "managed"},
+    }
+    merged, conflict = bridge_merge.merge_rows([primary, older_peer_managed])
+    assert not conflict
+    assert merged["hosting"] == "acp"
+    assert merged["hosting_reason"] is None
+
+
+@pytest.mark.asyncio
+async def test_observer_caches_coalesces_inflight_backs_off_unknown_and_invalidates_on_pid_change() -> None:
+    """Repeated inventory calls within TTL and overlapping concurrent requests share
+    one bounded probe; unavailable targets back off while staying unknown; a new
+    process identity invalidates cached ancestry immediately."""
+    import asyncio
+    import threading
+
+    now = 1000.0
+    mux_calls: list[list[str]] = []
+    anc_calls: list[tuple[int, float]] = []
+    entered = threading.Event()
+    release = threading.Event()
+    mux_result: MuxServerPaneState = "live"
+
+    def mux_probe(names: list[str]) -> dict[str, MuxServerPaneState]:
+        mux_calls.append(list(names))
+        entered.set()
+        release.wait(timeout=2.0)
+        return {name: mux_result for name in names}
+
+    def anc_probe(pid: int, started: float) -> MuxAncestorState:
+        anc_calls.append((pid, started))
+        return "live"
+
+    observer = LocalMuxHostingObserver(
+        mux_probe=mux_probe,
+        ancestor_probe=anc_probe,
+        enabled=True,
+        cache_ttl=10.0,
+        unavailable_backoff=15.0,
+        clock=lambda: now,
+    )
+
+    # 1. Two overlapping concurrent requests coalesce onto one probe batch.
+    t1 = [_workspace("wt-alpha"), _live_registration("wt-alpha")]
+    t2 = [_workspace("wt-alpha"), _live_registration("wt-alpha")]
+    proc = {"native-1": NativeProcess(100.0, 4200, 100.0)}
+    task1 = asyncio.create_task(observer.observe(t1, local_host="host-win", native_processes=proc))
+    await asyncio.to_thread(entered.wait, 2.0)
+    task2 = asyncio.create_task(observer.observe(t2, local_host="host-win", native_processes=proc))
+    await asyncio.sleep(0.02)
+    release.set()
+    await asyncio.gather(task1, task2)
+    assert len(mux_calls) == 1
+    assert len(anc_calls) == 1
+    assert t1[1]["mux_hosting"]["state"] == "live"
+    assert t2[1]["mux_hosting"]["state"] == "live"
+
+    # 2. Repeated call within 10s TTL (e.g. 5s coverage tick) performs zero extra probes.
+    now += 5.0
+    t3 = [_workspace("wt-alpha"), _live_registration("wt-alpha")]
+    await observer.observe(t3, local_host="host-win", native_processes=proc)
+    assert len(mux_calls) == 1
+    assert len(anc_calls) == 1
+    assert t3[1]["mux_hosting"]["state"] == "live"
+
+    # 3. Process reincarnation (new PID/start time) immediately re-probes ancestry.
+    t4 = [_workspace("wt-alpha"), _live_registration("wt-alpha", pid=5500, started=250.0)]
+    await observer.observe(
+        t4, local_host="host-win",
+        native_processes={"native-1": NativeProcess(250.0, 5500, 250.0)},
+    )
+    assert len(mux_calls) == 1
+    assert anc_calls == [(4200, 100.0), (5500, 250.0)]
+
+    # 4. After TTL expiry, unavailable target backs off for 15s and never serves stale live.
+    now += 6.0  # past 10s TTL
+    mux_result = "unknown"
+    t5 = [_workspace("wt-alpha"), _live_registration("wt-alpha")]
+    await observer.observe(t5, local_host="host-win", native_processes=proc)
+    assert len(mux_calls) == 2
+    assert t5[1]["mux_hosting"]["state"] == "unknown"
+    assert t5[1]["mux_hosting"]["reason"] == "mux_verification_unavailable"
+
+    # Within 15s backoff window, still unknown with zero extra mux probes.
+    now += 12.0
+    t6 = [_workspace("wt-alpha"), _live_registration("wt-alpha")]
+    await observer.observe(t6, local_host="host-win", native_processes=proc)
+    assert len(mux_calls) == 2
+    assert t6[1]["mux_hosting"]["state"] == "unknown"
+
+    # After 15s backoff expires, retries and recovers.
+    now += 4.0
+    mux_result = "live"
+    t7 = [_workspace("wt-alpha"), _live_registration("wt-alpha")]
+    await observer.observe(t7, local_host="host-win", native_processes=proc)
+    assert len(mux_calls) == 3
+    assert t7[1]["mux_hosting"]["state"] == "live"
+
+

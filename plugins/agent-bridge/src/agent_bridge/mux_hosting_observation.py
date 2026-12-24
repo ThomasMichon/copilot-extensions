@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from collections.abc import Callable
 import os
 from pathlib import PurePath
@@ -22,6 +23,9 @@ _MAX_HOST_ANCESTORS = 12
 _PROCESS_START_TOLERANCE = 2.0
 _MUX_OBSERVE_BUDGET = 1.0
 _ANCESTOR_PROBE_BUDGET = 0.25
+_CACHE_TTL_SECONDS = 10.0
+_UNAVAILABLE_BACKOFF_SECONDS = 15.0
+_MAX_CACHE_ENTRIES = 1024
 
 
 def mux_session_name_for_worktree(worktree_id: str) -> str:
@@ -139,7 +143,7 @@ def classify_mux_hosting(
             "mux_session": mux_session,
         }
     if server_pane == "live":
-        if ancestor == "unknown":
+        if ancestor == "unknown" or (is_live_registration and ancestor is None):
             return {
                 "state": "unknown",
                 "reason": "mux_host_process_unverified",
@@ -207,11 +211,71 @@ class LocalMuxHostingObserver:
         ancestor_probe: Callable[[int, float], MuxAncestorState] | None = None,
         copilot_probe: Callable[[int, float], NativeProcess | None] | None = None,
         enabled: bool | None = None,
+        cache_ttl: float = _CACHE_TTL_SECONDS,
+        unavailable_backoff: float = _UNAVAILABLE_BACKOFF_SECONDS,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         self._mux_probe = mux_probe or observe_psmux_hosting
         self._ancestor_probe = ancestor_probe or local_mux_ancestor_state
         self._copilot_probe = copilot_probe or local_copilot_process
         self._enabled = (os.name == "nt") if enabled is None else enabled
+        self._cache_ttl = max(0.0, cache_ttl)
+        self._unavailable_backoff = max(0.0, unavailable_backoff)
+        self._clock = clock or time.monotonic
+        self._mux_cache: OrderedDict[str, tuple[MuxServerPaneState, float]] = OrderedDict()
+        self._ancestor_cache: OrderedDict[
+            tuple[str, int, float], tuple[MuxAncestorState, float]
+        ] = OrderedDict()
+        self._inflight_mux: dict[str, asyncio.Future[MuxServerPaneState]] = {}
+        self._inflight_ancestor: dict[
+            tuple[str, int, float], asyncio.Future[MuxAncestorState]
+        ] = {}
+
+    def _get_cached_mux(self, name: str, now: float) -> MuxServerPaneState | None:
+        entry = self._mux_cache.get(name)
+        if entry is None:
+            return None
+        state, expires_at = entry
+        if now < expires_at:
+            self._mux_cache.move_to_end(name)
+            return state
+        del self._mux_cache[name]
+        return None
+
+    def _put_cached_mux(self, name: str, state: MuxServerPaneState, now: float) -> None:
+        ttl = self._unavailable_backoff if state == "unknown" else self._cache_ttl
+        if ttl <= 0:
+            self._mux_cache.pop(name, None)
+            return
+        self._mux_cache[name] = (state, now + ttl)
+        self._mux_cache.move_to_end(name)
+        while len(self._mux_cache) > _MAX_CACHE_ENTRIES:
+            self._mux_cache.popitem(last=False)
+
+    def _get_cached_ancestor(
+        self, key: tuple[str, int, float], now: float,
+    ) -> MuxAncestorState | None:
+        entry = self._ancestor_cache.get(key)
+        if entry is None:
+            return None
+        state, expires_at = entry
+        if now < expires_at:
+            self._ancestor_cache.move_to_end(key)
+            return state
+        del self._ancestor_cache[key]
+        return None
+
+    def _put_cached_ancestor(
+        self, key: tuple[str, int, float], state: MuxAncestorState, now: float,
+    ) -> None:
+        ttl = self._unavailable_backoff if state == "unknown" else self._cache_ttl
+        if ttl <= 0:
+            self._ancestor_cache.pop(key, None)
+            return
+        self._ancestor_cache[key] = (state, now + ttl)
+        self._ancestor_cache.move_to_end(key)
+        while len(self._ancestor_cache) > _MAX_CACHE_ENTRIES:
+            self._ancestor_cache.popitem(last=False)
 
     async def observe(
         self,
@@ -247,50 +311,159 @@ class LocalMuxHostingObserver:
         if not matched:
             return
 
+        loop = asyncio.get_running_loop()
+        now = self._clock()
         names = list(dict.fromkeys(mux_name for _, mux_name in matched))
         raw_map = raw_registrations or {}
         proc_map = native_processes or {}
 
-        def _probe_all() -> tuple[dict[str, MuxServerPaneState], dict[str, MuxAncestorState]]:
-            mux_states = self._mux_probe(names)
-            ancestor_states: dict[str, MuxAncestorState] = {}
-            deadline = time.monotonic() + _ANCESTOR_PROBE_BUDGET
-            checked_native: dict[tuple[int, float], NativeProcess | None] = {}
-            checked_ancestor: dict[tuple[int, float], MuxAncestorState] = {}
-            for target, _mux_name in matched:
-                if target.get("kind") != "live":
-                    continue
-                reg = target.get("registration")
-                if not isinstance(reg, dict):
-                    continue
-                sid = reg.get("session_id")
-                if not isinstance(sid, str) or not sid or sid in ancestor_states:
-                    continue
-                native = proc_map.get(sid)
-                if native is None:
-                    raw = raw_map.get(sid, reg)
-                    pid = raw.get("pid")
-                    started = raw.get("process_started_at")
-                    if type(pid) is int and pid > 0 and isinstance(started, (int, float)):
-                        key = (pid, float(started))
-                        if key not in checked_native:
-                            if time.monotonic() >= deadline:
-                                ancestor_states[sid] = "unknown"
-                                continue
-                            checked_native[key] = self._copilot_probe(*key)
-                        native = checked_native[key]
-                if native is None:
-                    continue
-                anc_key = (native.pid, native.started)
-                if anc_key not in checked_ancestor:
-                    if time.monotonic() >= deadline:
-                        ancestor_states[sid] = "unknown"
-                        continue
-                    checked_ancestor[anc_key] = self._ancestor_probe(*anc_key)
-                ancestor_states[sid] = checked_ancestor[anc_key]
-            return mux_states, ancestor_states
+        mux_states: dict[str, MuxServerPaneState] = {}
+        wait_mux: dict[str, asyncio.Future[MuxServerPaneState]] = {}
+        probe_mux: list[str] = []
+        for name in names:
+            cached = self._get_cached_mux(name, now)
+            if cached is not None:
+                mux_states[name] = cached
+                continue
+            existing = self._inflight_mux.get(name)
+            if existing is not None and not existing.done() and existing.get_loop() is loop:
+                wait_mux[name] = existing
+                continue
+            probe_mux.append(name)
 
-        mux_states, ancestor_states = await asyncio.to_thread(_probe_all)
+        # Build exact per-registration identity keys so a restarted/reincarnated
+        # process invalidates cached ancestry immediately.
+        ancestor_states: dict[str, MuxAncestorState] = {}
+        wait_ancestor: dict[str, asyncio.Future[MuxAncestorState]] = {}
+        probe_ancestors: list[
+            tuple[str, tuple[str, int, float], NativeProcess | None, tuple[int, float] | None]
+        ] = []
+        seen_sids: set[str] = set()
+        for target, _mux_name in matched:
+            if target.get("kind") != "live":
+                continue
+            reg = target.get("registration")
+            if not isinstance(reg, dict):
+                continue
+            sid = reg.get("session_id")
+            if not isinstance(sid, str) or not sid or sid in seen_sids:
+                continue
+            seen_sids.add(sid)
+            native = proc_map.get(sid)
+            raw_key: tuple[int, float] | None = None
+            if native is not None:
+                cache_key = (sid, native.pid, native.started)
+            else:
+                raw = raw_map.get(sid, reg)
+                pid = raw.get("pid")
+                started = raw.get("process_started_at")
+                if type(pid) is int and pid > 0 and isinstance(started, (int, float)):
+                    raw_key = (pid, float(started))
+                    cache_key = (sid, pid, float(started))
+                else:
+                    ancestor_states[sid] = "unknown"
+                    continue
+            cached_anc = self._get_cached_ancestor(cache_key, now)
+            if cached_anc is not None:
+                ancestor_states[sid] = cached_anc
+                continue
+            existing_anc = self._inflight_ancestor.get(cache_key)
+            if (
+                existing_anc is not None
+                and not existing_anc.done()
+                and existing_anc.get_loop() is loop
+            ):
+                wait_ancestor[sid] = existing_anc
+                continue
+            probe_ancestors.append((sid, cache_key, native, raw_key))
+
+        if probe_mux or probe_ancestors:
+            owned_mux: dict[str, asyncio.Future[MuxServerPaneState]] = {}
+            owned_anc: dict[tuple[str, int, float], asyncio.Future[MuxAncestorState]] = {}
+            for name in probe_mux:
+                fut: asyncio.Future[MuxServerPaneState] = loop.create_future()
+                self._inflight_mux[name] = fut
+                owned_mux[name] = fut
+            for _sid, cache_key, _native, _raw_key in probe_ancestors:
+                if cache_key not in owned_anc:
+                    afut: asyncio.Future[MuxAncestorState] = loop.create_future()
+                    self._inflight_ancestor[cache_key] = afut
+                    owned_anc[cache_key] = afut
+
+            def _probe_batch() -> tuple[
+                dict[str, MuxServerPaneState], dict[tuple[str, int, float], MuxAncestorState],
+            ]:
+                batch_mux = self._mux_probe(probe_mux) if probe_mux else {}
+                batch_anc: dict[tuple[str, int, float], MuxAncestorState] = {}
+                deadline = time.monotonic() + _ANCESTOR_PROBE_BUDGET
+                checked_native: dict[tuple[int, float], NativeProcess | None] = {}
+                checked_ancestor: dict[tuple[int, float], MuxAncestorState] = {}
+                for _sid, cache_key, native, raw_key in probe_ancestors:
+                    if cache_key in batch_anc:
+                        continue
+                    resolved = native
+                    if resolved is None and raw_key is not None:
+                        if raw_key not in checked_native:
+                            if time.monotonic() >= deadline:
+                                batch_anc[cache_key] = "unknown"
+                                continue
+                            checked_native[raw_key] = self._copilot_probe(*raw_key)
+                        resolved = checked_native[raw_key]
+                    if resolved is None:
+                        batch_anc[cache_key] = "unknown"
+                        continue
+                    anc_key = (resolved.pid, resolved.started)
+                    if anc_key not in checked_ancestor:
+                        if time.monotonic() >= deadline:
+                            batch_anc[cache_key] = "unknown"
+                            continue
+                        checked_ancestor[anc_key] = self._ancestor_probe(*anc_key)
+                    batch_anc[cache_key] = checked_ancestor[anc_key]
+                return batch_mux, batch_anc
+
+            try:
+                batch_mux, batch_anc = await asyncio.to_thread(_probe_batch)
+                done_at = self._clock()
+                for name, fut in owned_mux.items():
+                    state: MuxServerPaneState = batch_mux.get(name, "unknown")
+                    self._put_cached_mux(name, state, done_at)
+                    mux_states[name] = state
+                    if not fut.done():
+                        fut.set_result(state)
+                for sid, cache_key, _native, _raw_key in probe_ancestors:
+                    astate: MuxAncestorState = batch_anc.get(cache_key, "unknown")
+                    self._put_cached_ancestor(cache_key, astate, done_at)
+                    ancestor_states[sid] = astate
+                for cache_key, afut in owned_anc.items():
+                    if not afut.done():
+                        afut.set_result(batch_anc.get(cache_key, "unknown"))
+            except BaseException:
+                for name, fut in owned_mux.items():
+                    if not fut.done():
+                        fut.set_result("unknown")
+                for cache_key, afut in owned_anc.items():
+                    if not afut.done():
+                        afut.set_result("unknown")
+                raise
+            finally:
+                for name, fut in owned_mux.items():
+                    if self._inflight_mux.get(name) is fut:
+                        del self._inflight_mux[name]
+                for cache_key, afut in owned_anc.items():
+                    if self._inflight_ancestor.get(cache_key) is afut:
+                        del self._inflight_ancestor[cache_key]
+
+        for name, fut in wait_mux.items():
+            try:
+                mux_states[name] = await asyncio.shield(fut)
+            except Exception:
+                mux_states[name] = "unknown"
+        for sid, afut in wait_ancestor.items():
+            try:
+                ancestor_states[sid] = await asyncio.shield(afut)
+            except Exception:
+                ancestor_states[sid] = "unknown"
+
         for target, mux_name in matched:
             is_live_reg = target.get("kind") == "live"
             ancestor: MuxAncestorState | None = None
@@ -298,7 +471,7 @@ class LocalMuxHostingObserver:
                 reg = target.get("registration")
                 sid = reg.get("session_id") if isinstance(reg, dict) else None
                 if isinstance(sid, str):
-                    ancestor = ancestor_states.get(sid)
+                    ancestor = ancestor_states.get(sid, "unknown")
             target["mux_hosting"] = classify_mux_hosting(
                 mux_name,
                 mux_states.get(mux_name, "unknown"),

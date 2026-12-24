@@ -210,16 +210,29 @@ def _select_mux_hosting(
     group: list[dict[str, Any]], registration: dict[str, Any],
 ) -> dict[str, Any] | None:
     """Pick the strictest verified mux-hosting observation for this projected group."""
-    observations: list[dict[str, Any]] = []
+    reg_obs: dict[str, Any] | None = None
+    worktree_observations: list[dict[str, Any]] = []
     for item in group:
         kind = item.get("kind")
-        if kind == "live" and item.get("registration") is not registration:
-            continue
-        if kind not in {"live", "worktree"}:
-            continue
         obs = item.get("mux_hosting")
-        if isinstance(obs, dict) and obs.get("state") in _MUX_HOSTING_PRIORITY:
-            observations.append(obs)
+        if not (isinstance(obs, dict) and obs.get("state") in _MUX_HOSTING_PRIORITY):
+            continue
+        if kind == "live":
+            if item.get("registration") is registration:
+                reg_obs = obs
+        elif kind == "worktree":
+            worktree_observations.append(obs)
+    if reg_obs is not None:
+        selected_mux = reg_obs.get("mux_session")
+        observations = [
+            reg_obs,
+            *(
+                obs for obs in worktree_observations
+                if not selected_mux or obs.get("mux_session") == selected_mux
+            ),
+        ]
+    else:
+        observations = worktree_observations
     if not observations:
         return None
     return max(
