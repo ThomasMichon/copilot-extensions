@@ -19,6 +19,7 @@ from typing import Any, Union
 
 SCHEMA = "copilot-extensions.runtime-smoke-test"
 VERSION = 1
+_REPARSE_ATTR: int = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 
 ProcessRow = Union[tuple[int, str], tuple[int, str, int]]
 
@@ -556,7 +557,11 @@ def _has_runtime_metadata(home: Path, cmd: str) -> bool:
     if cmd == "agent-worktrees" and (root / "projects.yaml").is_file():
         return True
     plugin_dir = home / ".copilot" / "installed-plugins" / "copilot-extensions" / cmd
-    if plugin_dir.is_dir():
+    if cmd == "agent-ssh" and _new_application_footprint(home):
+        # A promoted plugin can ship the protected carrier without installing its CLI.
+        if (home / ".copilot-extensions" / "apps" / cmd / "current-version").is_file():
+            return True
+    elif plugin_dir.is_dir():
         return True
     if os.name != "nt":
         systemd_user = home / ".config" / "systemd" / "user"
@@ -565,6 +570,27 @@ def _has_runtime_metadata(home: Path, cmd: str) -> bool:
             if unit_link.exists() or unit_link.is_symlink():
                 return True
     return False
+
+
+def _new_application_footprint(home: Path) -> bool:
+    selector = home / ".copilot-extensions" / "install-footprint"
+    try:
+        for path, is_expected_type in ((selector.parent, stat.S_ISDIR), (selector, stat.S_ISREG)):
+            info = path.lstat()
+            tag: int = getattr(info, "st_reparse_tag", 0)
+            attributes: int = getattr(info, "st_file_attributes", 0)
+            if (
+                not is_expected_type(info.st_mode)
+                or tag
+                or attributes & _REPARSE_ATTR
+            ):
+                return False
+        with selector.open("rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return False
+            return stream.read(9) in (b"new", b"new\n", b"new\r\n")
+    except OSError:
+        return False
 
 
 def discover_expected_suite_commands(home: Path, env: Mapping[str, str]) -> list[str]:
