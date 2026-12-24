@@ -298,7 +298,7 @@ jobs:
           # violating paths" (a false negative), and this safety
           # assertion would fail OPEN, letting the admin-bypass merge
           # below proceed unchecked.
-          if ! verify_cleanup_paths "$pr_number" >/dev/null; then
+          if ! initial_head=$(verify_cleanup_paths "$pr_number"); then
             exit 1
           fi
           # `dev`'s "workflow/CODEOWNERS lockdown" ruleset requires
@@ -322,9 +322,32 @@ jobs:
               sleep 10
             done
           done
+          # The approval gate reports a temporary failure while the review is
+          # still due. The required-check watcher treats that failure as final.
+          # Wait for the approval on this exact head within the same deadline.
+          while :; do
+            remaining=$(( deadline - $(date +%s) ))
+            if [ "$remaining" -lt 1 ]; then
+              echo "::error::Maintainer approval did not pass for PR #$pr_number within the wait window." >&2
+              exit 1
+            fi
+            if ! approval=$(timeout "$remaining" gh api "repos/$GITHUB_REPOSITORY/commits/$initial_head/status" \
+              --jq '.statuses[] | select(.context == "maintainer-approval") | .state + ":" + (.description // "")'); then
+              echo "::error::Could not read maintainer approval for PR #$pr_number." >&2
+              exit 1
+            fi
+            case "$approval" in
+              success:*) break ;;
+              ""|pending:*|"failure:Maintainer-authored PR is waiting for a Copilot review (or a Maintainer approval) on the current head"*) sleep 10 ;;
+              *)
+                echo "::error::Maintainer approval failed for PR #$pr_number -- leaving for manual review." >&2
+                exit 1 ;;
+            esac
+          done
           remaining=$(( deadline - $(date +%s) ))
           if [ "$remaining" -lt 1 ]; then
-            remaining=1
+            echo "::error::Required checks did not settle for PR #$pr_number within the wait window." >&2
+            exit 1
           fi
           if ! timeout "$remaining" gh pr checks "$pr_number" --watch --required --interval 10; then
             echo "::error::Required checks did not report success for PR #$pr_number within the wait window -- leaving for manual review; never force past a required status check." >&2
@@ -341,6 +364,10 @@ jobs:
           # newer, unverified head) if anything changed underneath us
           # between this check and the merge call.
           if ! final_head=$(verify_cleanup_paths "$pr_number"); then
+            exit 1
+          fi
+          if [ "$final_head" != "$initial_head" ]; then
+            echo "::error::PR #$pr_number changed while waiting for checks -- leaving for manual review." >&2
             exit 1
           fi
           gh pr merge "$pr_number" --squash --admin --match-head-commit "$final_head"
