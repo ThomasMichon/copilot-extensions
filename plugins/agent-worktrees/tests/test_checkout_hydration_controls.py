@@ -464,3 +464,32 @@ def test_passive_projection_does_not_retry_busy_hold_files(
     assert shared_calls == 0
     assert projected is not None and projected["state"] == "hydrated"
     assert "sharing violation" in projected["hold_error"]
+
+
+def test_resident_current_row_projection_round_trips_held_and_dehydrated_rows(
+    env: SimpleNamespace, tmp_path: Path,
+) -> None:
+    from agent_worktrees import worktrees_projection
+
+    store = worktrees_projection.WorktreesProjection(tmp_path / "current.sqlite3")
+    try:
+        record = tracking.load_record(env.ledger)
+        controls.set_hold(WT_ID, "keep checkout warm", env.config)
+        held_row = cli_main._worktree_to_dict(record, current_only=True)
+        assert held_row["hydration"]["hold"]["reason"] == "keep checkout warm"
+        store.publish("sample", [held_row], observed_at=100.0)
+        assert store.read("sample")["worktrees"] == [held_row]
+        assert worktrees_projection.read_advisory(tmp_path / "current.sqlite3", "sample")["worktrees"] == [held_row]
+
+        controls.clear_hold(WT_ID, env.config)
+        hydration.dehydrate(WT_ID, env.config)
+        dehydrated_row = cli_main._worktree_to_dict(record, current_only=True)
+        assert dehydrated_row["hydration"]["state"] == "dehydrated"
+        assert dehydrated_row["hydration"]["base_state"] == "wip"
+        store.publish("sample", [dehydrated_row], observed_at=101.0)
+        assert store.read("sample")["worktrees"] == [dehydrated_row]
+        assert worktrees_projection.read_advisory(
+            tmp_path / "current.sqlite3", "sample",
+        )["worktrees"] == [dehydrated_row]
+    finally:
+        store.close()
