@@ -324,6 +324,7 @@ def test_resolve_noninteractive_native_resume_preview_omits_fusion_flags(
         (True, ["--acp", "--stdio"], None, [], "bridge", "acp"),
         (True, ["--prompt", "--acp"], None, [], "bridge", "cli"),
         (True, [], ["copilot", "--acp", "--stdio"], [], "bridge", "acp"),
+        (True, ["--acp", "--stdio"], ["bash", "-c", 'exec copilot "$@"'], [], "bridge", "acp"),
         (True, [], None, ["--acp", "--stdio"], "bridge", "acp"),
         (False, [], None, [], "session", None),
     ],
@@ -540,3 +541,21 @@ def test_non_json_bridge_direct_launch_preserves_normal_cli_preferences(
     assert native[native.index("--reasoning-effort") + 1] == "medium"
     assert native[native.index("--fusion-tier") + 1] == "high"
     assert native[native.index("--context") + 1] == "long_context"
+
+
+@pytest.mark.parametrize("script", ['exec copilot "$@"', "copilot"])
+def test_bash_forwarding_template_without_command_name_preserves_acp_arguments(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    script: str,
+) -> None:
+    _write_fusion_settings(tmp_path, monkeypatch)
+    monkeypatch.setattr(m.platform, "system", lambda: "Linux")
+    config = _normalized_config(tmp_path, "Linux")
+    config.repos["example"] = dataclasses.replace(
+        config.default_repo, launch={"linux": ["bash", "-c", script]},
+    )
+    args = argparse.Namespace(copilot_args=["--acp", "--stdio"], recovery=False, bridge=True, json=False)
+    cmd = m._build_launch_cmd(config, args, str(tmp_path / "worktrees" / "wt-bash"), preflight=LaunchPreflight())
+    inner = cmd[cmd.index("--") + 1:]
+    assert inner == ["bash", "-c", 'exec copilot "$@"', "copilot", "--acp", "--stdio", "--experimental"]

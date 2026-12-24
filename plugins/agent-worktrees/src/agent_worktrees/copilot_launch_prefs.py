@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path as Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     import argparse
@@ -244,3 +244,15 @@ def non_json_bridge_interface(
     profile_args = list(profile.copilot_args) if profile and profile.copilot_args else []
     assembled = [*prefix, *copilot_args, *profile_args]
     return "acp" if "--acp" in native_option_tokens(assembled, passthrough_start=len(prefix)) else "cli"
+
+
+def normalize_bash_forwarding(
+    command: list[str], passthrough_start: int, error_type: type[Exception],
+) -> list[str]:
+    """Ensure Bash ``-c`` command-string launches forward arguments after ``$0``."""
+    from . import process_launcher
+
+    normalized, _ = cast(Any, process_launcher)._bash_argument_boundary(
+        command, passthrough_start, error_type,
+    )
+    return list(cast(list[str], normalized))

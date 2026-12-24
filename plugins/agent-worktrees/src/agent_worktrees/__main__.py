@@ -432,7 +432,7 @@ from . import loop_governance as loop_governance_mod  # noqa: F401 -- compatibil
 from . import services as _svc
 from . import session_context as session_context_mod  # noqa: F401 -- compatibility re-export
 from . import state_root as state_root_mod  # noqa: F401 -- compatibility re-export
-from .copilot_launch_prefs import resolve_launch_pref_flags
+from .copilot_launch_prefs import normalize_bash_forwarding as _normalize_bash_forwarding, resolve_launch_pref_flags
 from .manager_launch_cli import cmd_launch as cmd_launch
 from .process_launcher import (
     apply_process_launcher as _apply_process_launcher, bind_execution_directory as _bind_execution_directory,
@@ -2373,7 +2373,7 @@ def _build_launch_cmd(
         cmd = bind_execution_directory(cmd, work_dir, LaunchPreflightError,
             passthrough_start=passthrough_start, native_suffix=generated)
     else:
-        cmd.extend(generated)
+        cmd = [*_normalize_bash_forwarding(cmd, passthrough_start, LaunchPreflightError), *generated]
 
     # Every resolved session command passes through one installed wrapper.
     # This gives optional sibling integrations a single pre-exec seam even for
