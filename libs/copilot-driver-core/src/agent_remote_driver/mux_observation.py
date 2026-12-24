@@ -242,6 +242,9 @@ def observe_psmux(
 _LAST_INVENTORY_ERROR: contextvars.ContextVar[str] = contextvars.ContextVar(
     "mux_last_inventory_error", default="",
 )
+_LAST_INVENTORY_ERRORS: contextvars.ContextVar[dict[str, str] | None] = contextvars.ContextVar(
+    "mux_last_inventory_errors", default=None,
+)
 
 
 def last_inventory_error() -> str:
@@ -249,9 +252,15 @@ def last_inventory_error() -> str:
     return _LAST_INVENTORY_ERROR.get()
 
 
+def last_inventory_errors() -> dict[str, str]:
+    """Return per-session inventory errors for rows that hit a failed inventory scan."""
+    return dict(_LAST_INVENTORY_ERRORS.get() or {})
+
+
 def observe_psmux_many(sessions: list[str], *, timeout: float = 1.0) -> dict[str, Observation]:
     """Share one finite budget across a listing, including unresponsive rows."""
     _LAST_INVENTORY_ERROR.set("")
+    _LAST_INVENTORY_ERRORS.set(None)
     deadline = time.monotonic() + timeout
     from concurrent.futures import ThreadPoolExecutor
     import threading
@@ -259,36 +268,51 @@ def observe_psmux_many(sessions: list[str], *, timeout: float = 1.0) -> dict[str
     lock = threading.Lock()
     snapshot: list[dict[str, tuple[str, int]] | None] = []
     snapshot_error: list[str] = []
+    failed_sessions: dict[str, str] = {}
 
-    def inventory() -> dict[str, tuple[str, int]]:
+    def _load_inventory() -> dict[str, tuple[str, int]] | None:
         from agent_remote_driver import mux_inventory
 
+        retry_until = min(deadline, time.monotonic() + 0.3)
+        try:
+            return mux_inventory.observe_registrations(
+                timeout=_remaining(deadline), data_dir=_data_dir(),
+            )
+        except ObservationUnavailable as exc:
+            last_error = str(exc)
+        except (OSError, ValueError, TimeoutError) as exc:
+            snapshot_error.append(str(exc))
+            return None
+
+        for _ in range(2):
+            now = time.monotonic()
+            if now >= retry_until:
+                break
+            time.sleep(min(0.05, retry_until - now))
+            retry_budget = retry_until - time.monotonic()
+            if retry_budget <= 0:
+                break
+            try:
+                remaining = _remaining(deadline)
+                return mux_inventory.observe_registrations(
+                    timeout=min(remaining, retry_budget), data_dir=_data_dir(),
+                )
+            except ObservationUnavailable as exc:
+                last_error = str(exc)
+            except (OSError, ValueError, TimeoutError) as exc:
+                last_error = str(exc)
+                break
+        snapshot_error.append(last_error)
+        return None
+
+    def inventory_for(session: str) -> dict[str, tuple[str, int]]:
         with lock:
             if not snapshot:
-                retry_until = min(deadline, time.monotonic() + 0.3)
-                attempts = 0
-                while True:
-                    attempts += 1
-                    try:
-                        snapshot.append(mux_inventory.observe_registrations(
-                            timeout=_remaining(deadline), data_dir=_data_dir(),
-                        ))
-                        break
-                    except ObservationUnavailable as exc:
-                        now = time.monotonic()
-                        if attempts < 3 and now < retry_until:
-                            time.sleep(min(0.05, retry_until - now))
-                            continue
-                        snapshot_error.append(str(exc))
-                        snapshot.append(None)
-                        break
-                    except (OSError, ValueError, TimeoutError) as exc:
-                        snapshot_error.append(str(exc))
-                        snapshot.append(None)
-                        break
+                snapshot.append(_load_inventory())
             known = snapshot[0]
             if known is None:
                 detail = snapshot_error[0] if snapshot_error else "Native coverage unavailable"
+                failed_sessions[session] = detail
                 raise ObservationUnavailable(detail)
             return known
 
@@ -296,9 +320,13 @@ def observe_psmux_many(sessions: list[str], *, timeout: float = 1.0) -> dict[str
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return Observation("unknown", "listing-budget")
-        observed = observe_psmux(session, timeout=min(remaining, 5), _inventory=inventory)
+
+        def session_inventory() -> dict[str, tuple[str, int]]:
+            return inventory_for(session)
+
+        observed = observe_psmux(session, timeout=min(remaining, 5), _inventory=session_inventory)
         if observed.status == "absent" and not _namespace():
-            if any(name == session for name, _clients in inventory().values()):
+            if any(name == session for name, _clients in session_inventory().values()):
                 return Observation("unknown", "other-namespace")
         return observed
 
@@ -309,6 +337,8 @@ def observe_psmux_many(sessions: list[str], *, timeout: float = 1.0) -> dict[str
         results = dict(zip(names, pool.map(observe, names)))
     if snapshot_error:
         _LAST_INVENTORY_ERROR.set(snapshot_error[0])
+    if failed_sessions:
+        _LAST_INVENTORY_ERRORS.set(dict(failed_sessions))
     return results
 
 

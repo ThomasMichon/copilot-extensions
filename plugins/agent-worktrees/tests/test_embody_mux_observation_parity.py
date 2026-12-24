@@ -89,11 +89,56 @@ def test_session_status_includes_other_namespace_reason(
             name: Observation("unknown", "other-namespace") for name in names
         },
     )
-    monkeypatch.setattr(mux_observation, "last_inventory_error", lambda: "")
+    monkeypatch.setattr(mux_observation, "last_inventory_errors", lambda: {})
     with pytest.raises(MuxObservationUnavailable) as exc_info:
         psmux_observation.session_status(["gamma"], strict=False, timeout=0.5)
 
     assert "gamma=other-namespace" in str(exc_info.value)
+
+
+def test_observe_psmux_many_caps_retry_timeouts_to_settlement_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PSMUX_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("COPILOT_DRIVER_PSMUX_NAMESPACE", raising=False)
+    seen_timeouts: list[float] = []
+
+    def failing_registrations(*, timeout: float = 5, data_dir: Path | None = None) -> dict[str, tuple[str, int]]:
+        seen_timeouts.append(timeout)
+        raise ObservationUnavailable(f"attempt-{len(seen_timeouts)}-failed")
+
+    monkeypatch.setattr(mux_inventory, "observe_registrations", failing_registrations)
+    observed = mux_observation.observe_psmux_many(["wt-alpha"], timeout=1.0)
+    assert observed["wt-alpha"].status == "unknown"
+    assert len(seen_timeouts) >= 2
+    assert seen_timeouts[0] > 0.5
+    assert all(value <= 0.3 for value in seen_timeouts[1:])
+    assert mux_observation.last_inventory_errors() == {"wt-alpha": f"attempt-{len(seen_timeouts)}-failed"}
+
+
+def test_session_status_attributes_inventory_error_only_to_rows_that_consulted_inventory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PSMUX_DATA_DIR", str(tmp_path))
+    monkeypatch.delenv("COPILOT_DRIVER_PSMUX_NAMESPACE", raising=False)
+    # 'badkey' has a rendezvous port with a malformed/missing key, so it fails
+    # independently without consulting host inventory; 'missing' consults inventory.
+    (tmp_path / "wt-badkey.port").write_text("12345", encoding="ascii")
+    (tmp_path / "wt-badkey.key").write_text("bad\nkey", encoding="ascii")
+
+    detail = "A live mux server is missing its registration: pid 7777"
+    monkeypatch.setattr(
+        mux_inventory,
+        "observe_registrations",
+        lambda *, timeout=5, data_dir=None: (_ for _ in ()).throw(ObservationUnavailable(detail)),
+    )
+    with pytest.raises(MuxObservationUnavailable) as exc_info:
+        psmux_observation.session_status(["badkey", "missing"], strict=False, timeout=0.5)
+
+    message = str(exc_info.value)
+    assert "badkey=native-query-unavailable;" in message
+    assert f"missing=native-query-unavailable: {detail}" in message
+    assert message.count(detail) == 1
 
 
 def test_embody_receipt_returns_structured_json_error_on_mux_unavailable() -> None:

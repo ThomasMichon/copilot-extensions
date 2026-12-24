@@ -136,7 +136,7 @@ def observe(*, timeout: float = 5) -> dict[str, int]:
 
 def display_status(worktree_ids: list[str], *, timeout: float = 5) -> dict[str, MuxInfo]:
     from agent_remote_driver.mux_observation import (
-        _data_dir, _namespace, last_inventory_error, observe_psmux_many,
+        _data_dir, _namespace, last_inventory_errors, observe_psmux_many,
     )
 
     from .sessions import MuxInfo, mux_session_name
@@ -194,15 +194,17 @@ def display_status(worktree_ids: list[str], *, timeout: float = 5) -> dict[str, 
                 return result
 
     observations = observe_psmux_many([mux_session_name(wt_id) for wt_id in worktree_ids], timeout=timeout)
-    inventory_error = last_inventory_error()
+    inventory_errors = last_inventory_errors()
     result = {}
     for wt_id in worktree_ids:
-        observed = observations[mux_session_name(wt_id)]
+        session_name = mux_session_name(wt_id)
+        observed = observations[session_name]
         if observed.status not in {"present", "absent"}:
             result[wt_id] = MuxInfo(observed=False)
             reason = observed.reason or "unknown"
-            if reason == "native-query-unavailable" and inventory_error:
-                reason = f"{reason}: {inventory_error}"
+            inv_error = inventory_errors.get(session_name, "")
+            if reason == "native-query-unavailable" and inv_error:
+                reason = f"{reason}: {inv_error}"
             unknown_reasons[wt_id] = reason
         else:
             result[wt_id] = MuxInfo(
