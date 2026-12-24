@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import http.client
 import json
+import shlex
 import time
+import uuid
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
@@ -14,6 +16,50 @@ from .send_outcome import SendRefused
 
 if TYPE_CHECKING:
     from .client import BridgeClient
+
+
+def _is_full_uuid(value: str) -> bool:
+    try:
+        return len(value) == 36 and str(uuid.UUID(value)) == value.lower()
+    except ValueError:
+        return False
+
+
+def _native_mismatch_error(
+    target: object, session_id: str, expected_native_session_id: str,
+) -> str:
+    base = "native send target does not match the retained conversation"
+    if not isinstance(target, dict):
+        return base
+    actual = target.get("acp_session_id")
+    if (
+        target.get("elevated") is True
+        and target.get("target_type") == "command"
+        and isinstance(actual, str)
+        and actual
+        and actual != expected_native_session_id
+        and not _is_full_uuid(actual)
+    ):
+        raw_bridge_id = target.get("session_id")
+        bridge_id = raw_bridge_id if isinstance(raw_bridge_id, str) and raw_bridge_id else session_id
+        project = target.get("project")
+        project_flag = (
+            f" --project {shlex.quote(project)}"
+            if isinstance(project, str) and project
+            else " --project <repo>"
+        )
+        quoted_id = shlex.quote(bridge_id)
+        return (
+            f"{base}: elevated relay session {bridge_id} stores sub-daemon relay ID "
+            f"{actual!r} in acp_session_id rather than the underlying Copilot native UUID "
+            f"and cannot verify {expected_native_session_id!r} on the primary Bridge. "
+            f"Keep --key on the same conversation without --legacy-selector: inspect with "
+            f"`agent-bridge{project_flag} show {quoted_id} --json`, then send via exact "
+            f"Bridge selection (`agent-bridge{project_flag} send {quoted_id} --key <key> ...`), "
+            f"or, if strict --no-resume primary turn admission is required after confirming "
+            f"the inner session, pass --expected-native-session-id {actual!r}"
+        )
+    return base
 
 
 class NativeSendNotAttempted(SendRefused):
@@ -96,7 +142,8 @@ def submit_native_bound_prompt(
             ):
                 raise SendRefused(
                     "refused_unavailable", reason="expected_native_mismatch", retryable=False,
-                    target=session_id, error="native send target does not match the retained conversation",
+                    target=session_id,
+                    error=_native_mismatch_error(target, session_id, expected_native_session_id),
                 )
             native_target = target["session_id"]
             if require_exact_owner and native_target != session_id:

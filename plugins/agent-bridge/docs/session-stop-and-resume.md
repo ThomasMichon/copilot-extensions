@@ -74,3 +74,55 @@ For Worktrees registry repair, when that plugin is installed, its
 [stop-and-resume guide](../../agent-worktrees/docs/session-stop-and-resume.md)
 and repairing-worktrees skill add the worktree-specific procedure. They are
 not prerequisites for Bridge-only conversation recovery.
+
+## Elevated Windows sessions after resume
+
+On Windows, the primary (non-elevated) Bridge relays an elevated session over
+ACP-over-WebSocket (`acp-connect`) to the elevated sub-daemon. Inside the
+elevated sub-daemon, the resumed Copilot conversation keeps its original native
+UUID, while the **primary Bridge** stores the sub-daemon's shorter 12-character
+relay session ID in `acp_session_id`.
+
+### Supported keyed follow-up
+
+After resuming an elevated singleton or elevated managed session, address the
+same conversation through the default exact Bridge selector with its explicit
+project scope (omit `--legacy-selector`, `--expected-native-session-id`, and
+`--no-resume`):
+
+```bash
+agent-bridge --project <repo> show <bridge-session-id> --json
+agent-bridge --project <repo> send <bridge-session-id> --key <key> "<prompt>"
+```
+
+This resolves the primary Bridge session and its relay `acp_session_id` and
+submits through durable keyed managed-message acceptance
+(`POST /api/v1/sessions/{id}/messages`), preserving both `--key` deduplication
+and the same resumed elevated conversation.
+
+### Recovering from `unkeyed_admission_target` or `expected_native_mismatch`
+
+- **`--legacy-selector --key` returns `unkeyed_admission_target` (exit 2):**
+  Legacy ACP selection does not forward `--key`. Omit `--legacy-selector` and
+  target the exact Bridge session ID (or handle) with `--project <repo>`.
+- **`--expected-native-session-id <copilot-uuid> --no-resume --key` returns
+  `expected_native_mismatch` (exit 69, `retryable: false`):** The primary
+  Bridge fails closed because it stores the elevated sub-daemon relay ID in
+  `acp_session_id` and cannot independently verify the inner Copilot native
+  UUID on that fence.
+
+Both refusals happen before turn admission and release the uncommitted `--key`
+reservation without changing the turn count. Recover without dropping `--key`
+or changing conversations:
+
+1. Inspect the resumed session on the primary Bridge:
+   `agent-bridge --project <repo> show <bridge-session-id> --json`.
+2. Resend with the **same `--key`** via the default exact Bridge selector:
+   `agent-bridge --project <repo> send <bridge-session-id> --key <key> "<prompt>"`.
+3. Only if strict `--no-resume` primary turn admission is required, first
+   confirm the inner elevated conversation independently, then pass the
+   primary session's relay ID to `--expected-native-session-id` with the same
+   `--key` (`bridge.session_id` in `show --json` — distinct from
+   `bridge.managed_session_id` — or `acp_session_id` in `resume --json`).
+   Never drop `--key`, pass `--force`, or start a replacement conversation to
+   bypass a mismatch.
