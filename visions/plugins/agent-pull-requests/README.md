@@ -85,6 +85,29 @@ directly against the forge, verifies expected head/candidate guards where
 requested, and notifies the cache service so cached snapshots and active
 subscriptions refresh promptly.
 
+### Pluggable repository policy rules and extensions
+
+Core forge drivers (`github`, `gitea`, and `azure-devops`) stay generic and
+provider-neutral inside `agent-pull-requests`, while repositories and downstream
+harness plugins supply organization- or repository-specific status-policy
+semantics through a clean policy-extension seam:
+
+- **Declarative `pr.observation.policy_rules`** classify native status and
+  branch-policy contexts as `human`, `composite`, `informational`, `advisory`,
+  or `blocking`, separating human-only completion gates and composite
+  aggregators from code-actionable blockers.
+- **Executable `pr.observation.policy_extensions`** (configured in trusted
+  control-plane, plugin, or machine-local configuration) receive a secret-free
+  normalized JSON snapshot of PR status, checks, requirements, and reviewers on
+  stdin and emit structured `classifications`, `gates`, `barriers`, and
+  `warnings` without embedding proprietary compliance rules in
+  `agent-pull-requests`. Extension failures remain explicit and fail closed.
+
+See the authoritative
+[configuration and policy-extension protocol reference](../../../plugins/agent-pull-requests/docs/configuration.md#pluggable-pr-policy-rules-and-extensions-probservation)
+for field schemas, layer provenance/trust rules, timeout defaults, and JSON
+request/response contracts.
+
 ### Native stale-PR reminders owned by the fleet-level daemon
 
 As the sole long-running PR daemon, the fleet-level `agent-pull-requests`

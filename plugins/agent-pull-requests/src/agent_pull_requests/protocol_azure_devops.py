@@ -449,7 +449,7 @@ class AzureDevOpsProtocolDriver:
                 checks = [*checks, *pe.get("evaluations", [])]
                 blocking_unmet = list(pe.get("blocking_unmet") or [])
                 state = _combine_ado_checks_and_policy_state(status_state, str(pe.get("policy_state") or ""))
-        return {
+        result: dict[str, Any] = {
             "repo": repo,
             "number": number,
             "head_sha": head_sha,
@@ -460,6 +460,7 @@ class AzureDevOpsProtocolDriver:
             "policy_evaluations_available": policy_available,
             "provider": "azure-devops",
         }
+        return result
 
     def get_policy_evaluations(
         self, repo: str, number: int, *, project_id: str = "",

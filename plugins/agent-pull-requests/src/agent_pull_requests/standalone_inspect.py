@@ -528,6 +528,20 @@ def run_bundle(
             for key, fut in futures.items():
                 results[key] = fut.result()
 
+        if isinstance(results.get("checks"), dict):
+            from .policy_extensions import ensure_checks_policy_evaluated
+
+            raw_status = results.get("status")
+            results["checks"] = ensure_checks_policy_evaluated(
+                results["checks"],
+                config=config,
+                driver=driver,
+                repo=repo,
+                number=number,
+                status=raw_status if isinstance(raw_status, dict) else None,
+                token=resolved_tok,
+            )
+
         enroll_for_review_lifecycle(
             repo, number, config=config, watch_request=watch_request, state_root=root,
         )
