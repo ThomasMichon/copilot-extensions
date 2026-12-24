@@ -939,7 +939,7 @@ class AzureDevOpsProvider:
             if not api_base:
                 return "Azure DevOps provider needs the org URL (api_base)."
             snap = self.get_snapshot(repo, number, api_base=api_base, token=token)
-            live_head = ((snap.head_after or snap.head) if snap is not None else "").strip()
+            live_head = (snap.head_sha or "").strip() if snap is not None else ""
             if not live_head or live_head.casefold() != expected_head.strip().casefold():
                 return (
                     f"azure-devops: PR {repo}#{number} head moved: expected "
