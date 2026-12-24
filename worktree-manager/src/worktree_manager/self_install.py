@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import importlib.util
+import logging
 import os
 import re
 import shutil
@@ -34,6 +35,7 @@ from types import ModuleType
 from typing import Any, cast
 
 import worktree_manager
+from agent_procutil._daemon_instance_owner import _current_sids, _path_owner_sid
 
 from .runtime_identity import (
     running_payload_dir as running_payload_dir,
@@ -61,6 +63,7 @@ STAGING_DIR = "staging"
 CONTROL_PLANE_PROVIDERS_SUBDIR = "control-plane-providers.d"
 CONTROL_PLANE_PROVIDERS_DIR_ENV = "AGENT_WORKTREES_CONTROL_PLANE_PROVIDERS_DIR"
 _VERSION_RE = re.compile(r'__version__\s*=\s*"([^"]+)"')
+_LOG = logging.getLogger(__name__)
 
 
 def manager_repo(root: Path | None = None) -> str:
@@ -241,22 +244,26 @@ def _expected_control_plane_provider_manifest(
     template = json.loads(
         _provider_manifest_template_path(payload_dir).read_text(encoding="utf-8")
     )
-    template["command"] = [str((local_bin() / _primary_binstub_name()).resolve())]
-    template["resident_picker"] = {
-        "version": 1, "command": [*template["command"], "--resident-picker"],
-        "session": {"version": 1, "root": str((root or default_root()).resolve())},
+    binstub = str((local_bin() / _primary_binstub_name()).absolute())
+    installation = str((root or default_root()).absolute())
+    return {
+        "schema_version": template["schema_version"],
+        "provider": "worktree-manager",
+        "description": template.get("description", "copilot-extensions Worktree Manager"),
+        "minimum_version": template["minimum_version"],
+        "command": [binstub],
+        "resident_picker": {
+            "version": 1, "command": [binstub, "--resident-picker"],
+            "session": {"version": 1, "root": installation},
+        },
+        "provider_root": installation,
     }
-    template["provider_root"] = str((root or default_root()).resolve())
-    return cast(dict[str, object], template)
 
 
 def _control_plane_provider_manifest_path(
     payload_dir: Path | None = None, *, root: Path | None = None
 ) -> Path:
-    provider = str(
-        _expected_control_plane_provider_manifest(payload_dir, root=root).get("provider") or ""
-    ).strip()
-    return control_plane_providers_dir() / f"{provider}.json"
+    return control_plane_providers_dir() / "worktree-manager.json"
 
 
 def _control_plane_provider_manifest_is_stale(
@@ -264,25 +271,51 @@ def _control_plane_provider_manifest_is_stale(
 ) -> bool:
     path = _control_plane_provider_manifest_path(payload_dir, root=root)
     try:
-        current = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        _check_provider_registry_parents(path)
+        if path.is_symlink() or not path.is_file():
+            return True
+        if sys.platform == "win32":
+            if _path_owner_sid(path) != _current_sids(os.getpid())[0]:
+                return True
+        elif path.stat().st_uid != os.getuid():
+            return True
+        current = json.loads(path.read_bytes())
+        expected = _expected_control_plane_provider_manifest(payload_dir, root=root)
+        return json.dumps(current, sort_keys=True) != json.dumps(expected, sort_keys=True)
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return True
-    return bool(current != _expected_control_plane_provider_manifest(payload_dir, root=root))
 
 
 def _write_control_plane_provider_manifest(
     payload_dir: Path | None = None, *, root: Path | None = None
 ) -> Path:
     path = _control_plane_provider_manifest_path(payload_dir, root=root)
+    if not _control_plane_provider_manifest_is_stale(payload_dir, root=root):
+        return path
+    _check_provider_registry_parents(path)
     ensure_output_directory(path.parent)
-    body = json.dumps(
-        _expected_control_plane_provider_manifest(payload_dir, root=root),
-        indent=2,
-        sort_keys=True,
-    )
-    with staged_output(path, (body + "\n").replace("\n", os.linesep).encode("utf-8")) as temporary:
-        _replace_with_retry(temporary, path)
+    _check_provider_registry_parents(path)
+    owner_root = root or default_root()
+    publication = _runtime_installer().runtime._runtime_component("versioned_runtime_publication")
+    with advisory_card_lease(path, owner_root, publication):
+        if _control_plane_provider_manifest_is_stale(payload_dir, root=root):
+            _publish_provider_card(path, payload_dir, root)
     return path
+
+
+def _publish_provider_card(path: Path, payload_dir: Path | None, root: Path | None) -> None:
+    _require_manager_card_destination(path)
+    body = json.dumps(_expected_control_plane_provider_manifest(payload_dir, root=root), indent=2, sort_keys=True)
+    with staged_output(path, (body + "\n").replace("\n", os.linesep).encode("utf-8")) as staged:
+        _require_manager_card_destination(path)
+        _replace_with_retry(staged, path)
+
+
+def _reconcile_control_plane_provider_manifest(payload: Path, root: Path) -> None:
+    try:
+        _write_control_plane_provider_manifest(payload, root=root)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        _LOG.warning("Manager activated; could not refresh the provider registration: %s", error)
 
 
 def _replace_with_retry(src: Path, dst: Path, *, attempts: int = 10, delay_s: float = 0.01) -> None:
@@ -322,59 +355,26 @@ def binstub_present() -> Path | None:
     return None
 
 
-def _application_launchers(slot: Path) -> ModuleType:
-    script = slot / "runtime_application_binstubs.py"
-    spec = importlib.util.spec_from_file_location("_manager_application_binstubs", script)
-    if spec is None or spec.loader is None:
-        raise RuntimeError("Manager application launchers are unavailable")
-    launchers = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(launchers)
-    return launchers
-
-
-def _expected_binstub_contents(*, application_slot: Path | None = None) -> dict[str, str]:
+def _expected_binstub_contents(
+    *, application_slot: Path | None = None, root: Path | None = None,
+) -> dict[str, str]:
     """The exact binstub file contents this version would (re)deploy.
 
     Factored out of :func:`_deploy_binstubs` so :func:`_binstubs_are_stale`
     can compare against the same expectation without writing anything.
     """
-    if application_slot is not None:
-        launchers = _application_launchers(application_slot)
-        declaration = application_slot / "application.json"
-        record = json.loads(declaration.read_text(encoding="utf-8")) if declaration.exists() else {}
-        if not isinstance(record, dict):
-            raise ValueError("Manager application declaration must be an object")
-        commands = record.get("commands", ["worktree-manager"])
-        if (
-            not isinstance(commands, list) or not commands
-            or any(not isinstance(command, str) for command in commands)
-            or "worktree-manager" not in commands or len(set(commands)) != len(commands)
-        ):
-            raise ValueError("Manager application commands must be unique and include Manager")
-        contents: dict[str, str] = {}
-        for command in commands:
-            contents.update(launchers.global_binstubs(
-                command, "WORKTREE_MANAGER_ROOT", ".worktree-manager",
-                root=application_slot.parent.parent,
-            ))
-        return contents
-    contents = {"worktree-manager": _sh_binstub()}
-    if os.name == "nt":
-        contents = {
-            "worktree-manager.cmd": _cmd_binstub(),
-            "worktree-manager.ps1": _ps1_binstub(),
-            "worktree-manager": _sh_binstub(),  # for git-bash on Windows
-        }
-    return contents
+    return application_binstubs(application_slot) if application_slot is not None else legacy_binstubs(root or default_root())
 
 
-def _expected_frontdoor_contents(application_slot: Path | None) -> dict[Path, str]:
-    globals_text = _expected_binstub_contents(application_slot=application_slot)
+def _expected_frontdoor_contents(application_slot: Path | None, *, root: Path | None = None) -> dict[Path, str]:
+    globals_text = _expected_binstub_contents(application_slot=application_slot, root=root)
     result = {local_bin() / name: body for name, body in globals_text.items()}
     if application_slot is not None:
         root = application_slot.parent.parent
+        if root / "bin" == local_bin():
+            raise ValueError("Manager root-local and shared command directories must be distinct")
         result.update({root / "bin" / name: body for name, body in globals_text.items()})
-        setup = _application_launchers(application_slot).global_binstubs(
+        setup = application_renderer(application_slot).global_binstubs(
             "setup", "WORKTREE_MANAGER_ROOT", ".worktree-manager", root=root,
             slot_directory="bin",
         )
@@ -382,7 +382,7 @@ def _expected_frontdoor_contents(application_slot: Path | None) -> dict[Path, st
     return result
 
 
-def _binstubs_are_stale(*, application_slot: Path | None = None) -> bool:
+def _binstubs_are_stale(*, application_slot: Path | None = None, root: Path | None = None) -> bool:
     """True when a deployed binstub is missing or its content doesn't match.
 
     ``binstub_present()`` only proves *some* file with an expected name
@@ -398,7 +398,9 @@ def _binstubs_are_stale(*, application_slot: Path | None = None) -> bool:
     mismatch (or absence) means the binstub needs (re)deploying.
     """
     try:
-        contents = _expected_frontdoor_contents(application_slot)
+        contents = _expected_frontdoor_contents(application_slot, root=root) if root is not None else (
+            _expected_frontdoor_contents(application_slot)
+        )
     except Exception:
         # Unreadable selected inputs and older rendering APIs are replacement gaps.
         return True
@@ -464,7 +466,7 @@ def _core_install_satisfied(version: str, root: Path | None = None) -> bool:
         and binstub_present() is not None
         and not (
             _binstubs_are_stale(application_slot=slot)
-            if (slot / "application.json").is_file() else _binstubs_are_stale()
+            if (slot / "application.json").is_file() else _binstubs_are_stale(root=r)
         )
     )
 
@@ -501,7 +503,7 @@ def _core_install_satisfied_gaps(version: str, root: Path | None = None) -> list
         gaps.append("no binstub found in ~/.local/bin")
     elif (
         _binstubs_are_stale(application_slot=selected)
-        if (selected / "application.json").is_file() else _binstubs_are_stale()
+        if (selected / "application.json").is_file() else _binstubs_are_stale(root=r)
     ):
         gaps.append(f"binstub {stub} content does not match this version's template")
     return gaps
@@ -544,6 +546,7 @@ def needs_install(version: str, root: Path | None = None) -> bool:
 from .runtime_launchers import _cmd_binstub as _cmd_binstub
 from .runtime_launchers import _ps1_binstub as _ps1_binstub
 from .runtime_launchers import _sh_binstub as _sh_binstub
+from .runtime_launchers import application_binstubs, application_renderer, legacy_binstubs
 
 
 def _slot_package_version(slot: Path) -> str | None:
@@ -551,14 +554,18 @@ def _slot_package_version(slot: Path) -> str | None:
 
 
 def _deploy_binstubs(
-    *, application_slot: Path | None = None, _published: dict[Path, Any] | None = None,
+    *, application_slot: Path | None = None, root: Path | None = None, _published: dict[Path, Any] | None = None,
+    _retain: Callable[[Path], None] | None = None,
+    _record_replacement: Callable[[Path, Any], None] | None = None,
+    _resume_legacy: bool = False,
 ) -> list[Path]:
     lb = local_bin()
     ensure_output_directory(lb)
     directories = {lb}
     written: list[Path] = []
-    contents = _expected_frontdoor_contents(application_slot)
-    if application_slot is not None:
+    contents = _expected_frontdoor_contents(application_slot, root=root)
+    historical = legacy_binstubs(None) if _resume_legacy else {}
+    if application_slot is not None or _published is not None:
         for path in contents:
             if path.is_symlink() or (path.exists() and not path.is_file()):
                 raise RuntimeError(f"Foreign Manager command preserved: {path}")
@@ -567,22 +574,19 @@ def _deploy_binstubs(
         if p.parent not in directories:
             ensure_output_directory(p.parent)
             directories.add(p.parent)
-        if application_slot is None and not is_windows_profile_output(p):
-            p.write_text(body, encoding="utf-8", newline="")
-            if os.name != "nt":
-                p.chmod(0o755)
+        if application_slot is None and _published is None:
+            if is_windows_profile_output(p):
+                with staged_output(p, body.encode("utf-8")) as temporary:
+                    _replace_with_retry(temporary, p)
+            else:
+                p.write_text(body, encoding="utf-8", newline="")
+                if os.name != "nt":
+                    p.chmod(0o755)
         else:
-            with staged_output(p, body.encode("utf-8"), mode=None if os.name == "nt" else 0o755) as temporary:
-                publication = (
-                    _runtime_installer().runtime._runtime_component("versioned_runtime_publication")
-                    if application_slot is not None else None
-                )
-                created = publication.state_path(temporary) if publication is not None else None
-                _replace_with_retry(temporary, p)
-                if publication is not None and _published is not None:
-                    _published[p] = created
-                if publication is not None and publication.state_path(p) != created:
-                    raise RuntimeError(f"Manager command changed during publication: {p}")
+            publication = _runtime_installer().runtime._runtime_component("versioned_runtime_publication")
+            replace = publication.replace_selector if application_slot is None else _replace_with_retry
+            publish_frontdoor(p, body, publication, replace, _published, _retain, _record_replacement,
+                              historical=historical.get(p.name))
         if p.parent == lb:
             written.append(p)
     return written
@@ -646,7 +650,11 @@ def _acquire_install_cutover_lease(root: Path) -> tuple[Any, ModuleType]:
 
 
 from .self_install_recovery import reap_stranded_cutover_passive as _reap_stranded_cutover_passive  # noqa: F401 -- compatibility test seam
-from .self_install_recovery import recover_frontdoors
+from .self_install_recovery import (
+    FrontdoorTransaction, advisory_card_lease, publish_frontdoor, settle_frontdoors, settle_pending_manager_publication,
+)
+from .self_install_recovery import check_provider_registry_parents as _check_provider_registry_parents
+from .self_install_recovery import require_manager_card_destination as _require_manager_card_destination
 
 
 # ── legacy artifact recognition + cleanup ────────────────────────────────
@@ -813,87 +821,131 @@ class SelfInstallResult:
 
 def _complete_candidate(
     ready: Any, payload: Path, root: Path, *, previous: str | None,
-    was_current: bool, before_publish: Callable[[], None] | None = None,
+    was_current: bool, before_publish: Callable[[], dict[Path, bytes | None] | None] | None = None,
     after_activate: Callable[[Path], object] | None = None,
     transactional_activation: bool = False,
+    on_rollback: Callable[[], None] | None = None,
+    project_attempt: str | None = None,
+    record_settlement: Callable[[str], None] | None = None,
+    begin_effects: Callable[[], None] | None = None,
 ) -> SelfInstallResult:
     return _complete_slot(
         ready.slot, payload, payload_version(payload), root, previous=previous,
         was_current=was_current, reused=ready.reused, before_publish=before_publish,
-        after_activate=after_activate, transactional_activation=transactional_activation,
+        after_activate=after_activate, transactional_activation=transactional_activation, on_rollback=on_rollback,
+        project_attempt=project_attempt, record_settlement=record_settlement, begin_effects=begin_effects,
     )
 
 
 def _complete_slot(
     slot: Path, payload: Path, version: str | None, root: Path, *,
     previous: str | None, was_current: bool, reused: bool,
-    before_publish: Callable[[], None] | None = None,
+    before_publish: Callable[[], dict[Path, bytes | None] | None] | None = None,
     after_activate: Callable[[Path], object] | None = None, transactional_activation: bool = False,
+    _resume_required: bool = False,
+    on_rollback: Callable[[], None] | None = None,
+    project_attempt: str | None = None,
+    record_settlement: Callable[[str], None] | None = None,
+    begin_effects: Callable[[], None] | None = None,
 ) -> SelfInstallResult:
-    stubs: list[Path] = []
+    if (project_attempt is None) != (record_settlement is None):
+        raise ValueError("Manager project publication requires attempt-bound settlement")
+    prior_effects = False
+
+    def mark_prior_effects() -> None:
+        nonlocal prior_effects
+        if begin_effects is not None:
+            begin_effects()
+        prior_effects = True
+
+    if not _resume_required and (
+        settled := settle_pending_manager_publication(root, slot.name, before_reconcile=mark_prior_effects)
+    ) is not None:
+        if settled[0] == previous:
+            previous = settled[1]
     application_slot = slot if (slot / "application.json").is_file() else None
-    baseline: dict[Path, Any] = {}
-    contents: dict[Path, bytes | None] = {}
-    published: dict[Path, Any] = {}
-    started, leased = False, False
+    local = local_bin()
+    legacy_root = root if application_slot is None else None
+    stubs = [local / name for name in _expected_binstub_contents(application_slot=application_slot, root=legacy_root)]
+    targets = list(_expected_frontdoor_contents(application_slot) if application_slot is not None else
+                   _expected_frontdoor_contents(None, root=legacy_root))
+    installer = _runtime_installer()
+    publication = installer.runtime._runtime_component("versioned_runtime_publication")
+    frontdoors = FrontdoorTransaction(publication, root, slot.name, project_attempt=project_attempt, begin_effects=begin_effects)
+    frontdoors.effects_possible = prior_effects
+    started = leased = selected = False
     interrupted: BaseException | None = None
 
     def publish_frontdoors() -> None:
-        nonlocal stubs, started, leased, interrupted
-        publication = installer.runtime._runtime_component("versioned_runtime_publication")
-        targets = [*(
-            _expected_frontdoor_contents(application_slot)
-            if application_slot is not None else (local_bin() / name for name in _binstub_files())
-        ),
-                   _control_plane_provider_manifest_path(payload, root=root)]
+        nonlocal started, leased, interrupted
         if not leased:
             for parent in sorted({path.parent for path in targets}):
                 if is_windows_profile_output(parent):
                     ensure_output_directory(parent)
             publication_custody.enter_context(publication.target_leases(root, targets))
+            frontdoors.reconcile(targets)
             leased = True
-        if application_slot is not None and not baseline:
-            for path in targets:
-                baseline[path] = publication.state_path(path)
-                contents[path] = (
-                    publication.CopyPublication._bytes(path, baseline[path])
-                    if baseline[path] is not None else None
-                )
+        if _resume_required and not frontdoors.resumed:
+            raise ValueError("Manager resume lost its durable serving evidence")
         if not started:
             if before_publish is not None:
-                before_publish()
+                frontdoors.admit_incumbents(before_publish())
             if transactional_activation and after_activate is not None:
-                try:
-                    after_activate(slot)
-                except installer.ActivationStarted as committed:
-                    interrupted = committed.interruption
+                for path in targets:
+                    frontdoors.retain(path)
+                if not frontdoors.resumed:
+                    frontdoors.before_cutover()
+                    try:
+                        after_activate(slot)
+                    except installer.ActivationStarted as committed:
+                        interrupted = committed.interruption
                 started = True
-        stubs = (
-            _deploy_binstubs(application_slot=application_slot, _published=published)
-            if application_slot is not None else _deploy_binstubs()
+        _deploy_binstubs(
+            application_slot=application_slot, root=legacy_root, _published=frontdoors.created,
+            _retain=frontdoors.retain, _record_replacement=frontdoors.record_replacement,
+            _resume_legacy=application_slot is None and frontdoors.resumed and project_attempt is None,
         )
-        provider = _write_control_plane_provider_manifest(payload, root=root)
-        if application_slot is not None:
-            published[provider] = publication.state_path(provider)
+        frontdoors.mark_effects()
+        frontdoors.verify_resume()
 
-    installer = _runtime_installer()
-    if before_publish is not None:
-        before_publish()
-    try:
-        with ExitStack() as publication_custody:
-            installer.activate(
-                root, slot.name, expected=previous, before_publish=publish_frontdoors,
-                forward_only=lambda: started,
-            )
-        if interrupted is not None:
-            raise interrupted
+    def mark_selected() -> None:
+        nonlocal selected
         if after_activate is not None and not transactional_activation:
             after_activate(slot)
-    except BaseException:
-        if application_slot is not None and published and not started:
-            publication = installer.runtime._runtime_component("versioned_runtime_publication")
-            recover_frontdoors(publication, root, baseline, contents, published, _replace_with_retry)
-        raise
+        selected = True
+
+    def finish_publication() -> None:
+        if frontdoors.created:
+            ownership = importlib.import_module("runtime_uninstall")
+            ownership.record_frontdoor_publication(root, slot.name, {p: frontdoors.created[p] for p in stubs}, previous=previous)
+        _reconcile_control_plane_provider_manifest(payload, root)
+
+    def reconcile_selection() -> None:
+        if frontdoors.has_rollback(targets):
+            with publication.target_leases(root, targets):
+                frontdoors.reconcile(targets)
+
+    def activate() -> None:
+        if before_publish is not None and not frontdoors.has_rollback(targets):
+            before_publish()
+        installer.activate(
+            root, slot.name, expected=previous, before_publish=publish_frontdoors,
+            after_publish=mark_selected, forward_only=lambda: started or frontdoors.resumed,
+            reconcile_selection=reconcile_selection, bind_selection=frontdoors.bind_selection,
+            selection_owner=publication_custody, release_selection=lambda: not frontdoors.has_rollback(targets),
+            on_unsettled=frontdoors.mark_selector_unsettled,
+        )
+
+    with ExitStack() as publication_custody:
+        settle_frontdoors(
+            frontdoors, activate,
+            finish_publication, selected=lambda: selected, started=lambda: started or frontdoors.resumed,
+            after_activation=after_activate if not transactional_activation else None, slot=slot,
+            on_rollback=on_rollback,
+            record_settlement=record_settlement, rollback_exists=lambda: frontdoors.has_rollback(targets),
+        )
+    if interrupted is not None:
+        raise interrupted
     return SelfInstallResult(
         version=version, action="already-current"
         if was_current and reused and previous == slot.name else "installed",
@@ -909,7 +961,7 @@ def self_install(
     dry_run: bool = True,
     stage_only: bool = False,
     _after_activate: Callable[[Path], object] | None = None,
-    _before_publish: Callable[[], None] | None = None,
+    _before_publish: Callable[[], dict[Path, bytes | None] | None] | None = None,
     _transactional_activation: bool = False, _reconcile_instances: bool = True,
     _wheel_inputs: Any = None, _local_packages: tuple[str, ...] | None = None,
     _validate_candidate: Callable[..., Any] | None = None,
@@ -991,10 +1043,9 @@ def self_install(
                 if stage_only:
                     return cast(SelfInstallResult, installer.stage_application(r, slot, version, unchanged))
 
-                def before_publish() -> None:
+                def before_publish() -> dict[Path, bytes | None] | None:
                     unchanged()
-                    if _before_publish is not None:
-                        _before_publish()
+                    return _before_publish() if _before_publish is not None else None
 
                 return _complete_slot(
                     slot, slot, version, r, previous=previous,

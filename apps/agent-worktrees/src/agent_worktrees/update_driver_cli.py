@@ -159,35 +159,56 @@ def _request_context(
         if root is not None and not root.is_absolute():
             root = directory / root
         if controller:
-            from . import control_plane_providers, manager_launch_cli
+            from . import control_plane_providers, manager_launch_cli, manager_recovery
 
+            cell = bool(context.get("COPILOT_EXTENSIONS_CONTEXT"))
+            if not cell and root is not None:
+                root = control_plane_providers._manager_root_override(root)
+                if root is None:
+                    context.pop("WORKTREE_MANAGER_ROOT", None)
             registry = control_plane_providers._machine_control_plane_providers_dir()
             if not registry.is_absolute():
                 registry = directory / registry
-            provider, error = manager_launch_cli._control_plane_provider_selection(directory=registry)
-            if error:
-                raise ValueError(error)
+            provider = None
+            if not control_plane_providers._application_layout_selected():
+                # Preserve valid legacy registration; stale built-in cards
+                # use the recovery owner instead of the launch parser.
+                provider, _diagnostic = manager_launch_cli._control_plane_provider_selection(directory=registry)
+            if provider is None:
+                try:
+                    provider, _entries = manager_recovery._registration(registry, root=root)
+                except manager_recovery.RecoveryRefused as error:
+                    raise ValueError(str(error)) from error
             if provider is not None and provider.provider != "worktree-manager":
                 raise ValueError("Project update requires the selected Manager provider")
-            registered = Path(provider.provider_root) if provider and provider.provider_root else None
+            layout_bound = provider is not None and getattr(provider, "layout_bound", False)
+            registered = (
+                Path(provider.provider_root)
+                if provider and provider.provider_root and not layout_bound
+                and not control_plane_providers._cell_manager_uses_layout() else None
+            )
             if registered is not None and not registered.is_absolute():
                 raise ValueError("Registered Manager root must be absolute")
             if root is not None and registered is not None and root.resolve() != registered.resolve():
                 raise ValueError("Manager root disagrees with its registration")
             if root is None and registered is None:
                 profile_home = Path.home()
-                if context.get("COPILOT_EXTENSIONS_CONTEXT"):
-                    root = profile_home / ".worktree-manager"
+                if cell:
+                    root = control_plane_providers._manager_layout_root()
+                elif not automatic and provider is not None and layout_bound:
+                    root = Path(provider.provider_root)
                 elif not automatic:
                     from .reconcile_application_footprint import (
                         application_runtime_dir,
                         install_footprint,
                     )
 
-                    if install_footprint(profile_home) == "new":
-                        root = application_runtime_dir("worktree-manager", profile_home)
-                    else:
-                        root = profile_home / ".worktree-manager"
+                    root = control_plane_providers._manager_application_root()
+                    if root is None:
+                        if install_footprint(profile_home) == "new":
+                            root = application_runtime_dir("worktree-manager", profile_home)
+                        else:
+                            root = profile_home / ".worktree-manager"
             else:
                 root = root or registered
         if root is not None:

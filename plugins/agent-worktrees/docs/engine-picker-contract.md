@@ -46,8 +46,13 @@ Workspace metadata reads one Git administration entry and one
 exact tracking record; it never reconstructs the roster in a request handler.
 The result carries `ok`, `contract_version`, resident `generation`,
 `runtime_root`, the existing version-1 `bootstrap` payload and
-`manager_command`. Bootstrap includes the optional project configuration
-scalars. A headless result offers no Manager command.
+`manager_command` plus the selected `provider`. Bootstrap includes the optional project configuration
+scalars. For an application-layout Manager, `manager_application_root` is the
+root the monitor verified for that command, and any `manager_session` uses
+that same root. Legacy Manager and other providers do not require this
+application field. The front door falls back to ordinary discovery if the
+provider or application binding differs or an older monitor omits the identity.
+A headless result offers no Manager command.
 
 A control-plane provider may explicitly advertise
 `resident_picker: {"version": 1, "command": ["<qualified-provider>", "..."]}`.

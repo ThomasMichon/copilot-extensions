@@ -130,6 +130,7 @@ def finish(
     recovery_started = time.monotonic()
     selection = None
     controller_root = None
+    recovery: dict[str, str]
     try:
         # The installer also covers an old running updater during self-upgrade.
         with _selected_payload(payload, environment):
@@ -196,6 +197,8 @@ def finish(
                 profiles_current = picker_profiles_cli._refresh_terminal_profiles(
                     manager=selection.selected, verify=lambda: verify_selection(selection),
                 )
+            elif isinstance(recovery, manager_recovery.RecoveryResult) and recovery.adoption is not None:
+                profiles_current = picker_profiles_cli._refresh_terminal_profiles(adoption=recovery.adoption)
             else:
                 profiles_current = picker_profiles_cli._refresh_terminal_profiles()
         update_events.record(

@@ -8,37 +8,43 @@ import os
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
+from types import ModuleType
+from typing import TYPE_CHECKING, Any, cast
 
 from agent_procutil import no_window_kwargs
 
 from . import config as cfg
+from .control_plane_providers import _ControlPlaneProviderManifest
 from . import installer as inst
 from . import output, validate as val
+
+if TYPE_CHECKING:
+    from .manager_recovery import Adoption
 
 CONTROLLER_PROFILE_REFRESH_CAPABILITY = "controller-profile-refresh/v1"
 
 
-def _core():
+def _core() -> ModuleType:
     from . import __main__ as core
 
     return core
 
 
-def _exec_worktree_manager(*args, **kwargs):
-    return _core()._exec_worktree_manager(*args, **kwargs)
+def _exec_worktree_manager(*args: Any, **kwargs: Any) -> int:
+    return cast(int, _core()._exec_worktree_manager(*args, **kwargs))
 
 
 
 
-def _usable_worktree_manager(*args, **kwargs):
-    return _core()._usable_worktree_manager(*args, **kwargs)
+def _usable_worktree_manager(*args: Any, **kwargs: Any) -> tuple[str, ...] | None:
+    return cast("tuple[str, ...] | None", _core()._usable_worktree_manager(*args, **kwargs))
 
 
-def cmd_manager_install_trigger(*args, **kwargs):
-    return _core().cmd_manager_install_trigger(*args, **kwargs)
+def cmd_manager_install_trigger(*args: Any, **kwargs: Any) -> int:
+    return cast(int, _core().cmd_manager_install_trigger(*args, **kwargs))
 
 
-def add_parsers(sub) -> None:
+def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     p = sub.add_parser(
         "repair",
         help=(
@@ -187,7 +193,8 @@ def cmd_validate(args: argparse.Namespace) -> int:
 
 def _refresh_terminal_profiles(
     project: str | None = None, *, machine: str | None = None,
-    manager=None, verify: Callable[[], None] | None = None,
+    manager: _ControlPlaneProviderManifest | None = None, verify: Callable[[], None] | None = None,
+    adoption: Adoption | None = None,
 ) -> bool:
     """Invoke the Manager's narrow owner surface, without staging an installer."""
     from .manager_launch_cli import _discover_control_plane_provider_manifests
@@ -195,14 +202,19 @@ def _refresh_terminal_profiles(
     from .update_events import bounded
 
     try:
-        if manager is None:
-            manager = _discover_control_plane_provider_manifests(
-                directory=_machine_control_plane_providers_dir(),
-            ).get("worktree-manager")
-        if manager is None:
-            output.warn("Could not refresh Windows Terminal profiles: Worktree Manager is unavailable")
-            return False
-        provider_root = getattr(manager, "provider_root", "")
+        if adoption is not None:
+            command = adoption.command
+            provider_root = str(adoption.root)
+        else:
+            if manager is None:
+                manager = _discover_control_plane_provider_manifests(
+                    directory=_machine_control_plane_providers_dir(),
+                ).get("worktree-manager")
+            if manager is None or getattr(manager, "binding_unavailable", False):
+                output.warn("Could not refresh Windows Terminal profiles: Worktree Manager is unavailable")
+                return False
+            command = manager.command
+            provider_root = getattr(manager, "provider_root", "")
         if provider_root and not Path(provider_root).is_absolute():
             raise ValueError("Manager profile provider root is not absolute")
         target_project = cfg.project_name() if project is None else project
@@ -213,16 +225,16 @@ def _refresh_terminal_profiles(
             ).machine
         if not isinstance(machine, str) or not machine.strip():
             raise ValueError("Cannot resolve machine key for terminal profile refresh")
-        arguments = [*manager.command, "refresh-profiles", target_project, "--machine", machine]
+        arguments = [*command, "refresh-profiles", target_project, "--machine", machine]
         from . import projects_registry, registry_paths
 
         context = registry_paths.installation_context()
-        input_kwargs = {}
+        input_text: str | None = None
         if context is not None:
             registry = registry_paths.registry_root()
             projects = projects_registry.parse_projects_registry(registry / "projects.yaml")
             names = set(projects["projects"]) | {target_project}
-            input_kwargs["input"] = json.dumps({
+            input_text = json.dumps({
                 "schema": "copilot-extensions.terminal-profile-input-roots",
                 "version": 1,
                 "context": os.environ["COPILOT_EXTENSIONS_CONTEXT"],
@@ -233,9 +245,11 @@ def _refresh_terminal_profiles(
             arguments.append("--input-roots-stdin")
         if verify is not None:
             verify()
+        if adoption is not None:
+            adoption.verify()
         result = subprocess.run(
             arguments,
-            **input_kwargs,
+            input=input_text,
             env={**os.environ, "WORKTREE_MANAGER_ROOT": provider_root}
             if provider_root else dict(os.environ),
             capture_output=True,

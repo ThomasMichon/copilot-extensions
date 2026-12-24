@@ -57,9 +57,16 @@ def _request(root: Path, project: str) -> dict[str, Any] | None:
     if (
         not isinstance(result, dict) or result.get("ok") is not True
         or type(result.get("contract_version")) is not int or result["contract_version"] != 1
+        or result.get("versionless_manager_binding") is not True
         or not isinstance(result.get("runtime_root"), str)
         or not Path(result["runtime_root"]).is_absolute()
         or Path(result["runtime_root"]).resolve() != root.resolve()
+    ):
+        return None
+    provider = result.get("provider")
+    if (
+        not isinstance(provider, str) or not provider
+        or payload["provider"] and provider != payload["provider"]
     ):
         return None
     bootstrap, command = result.get("bootstrap"), result.get("manager_command")
@@ -87,9 +94,27 @@ def dispatch(argv: list[str]) -> int | None:
         app = current()
         root = app.root if app is not None else registry_paths.registry_root()
         result = _request(root, argv[1])
+        if result is None:
+            return None
+        application_root = result.get("manager_application_root")
+        selected_root = None
+        if result.get("provider") == "worktree-manager":
+            from . import control_plane_providers as providers
+
+            application_layout = providers._application_layout_selected()
+            if application_root is not None or application_layout:
+                if (
+                    not isinstance(application_root, str) or not Path(application_root).is_absolute()
+                    or not application_layout
+                    or Path(result["manager_command"][0]) != providers._application_binstub_path()
+                ):
+                    return None
+                selected_root = providers._registered_manager_root()
+                if Path(application_root) != selected_root:
+                    return None
+        elif application_root is not None:
+            return None
     except (AttributeError, OSError, TypeError, ValueError):
-        return None
-    if result is None:
         return None
     from .cli_relearn import guard_agent_interactive_launch
 
@@ -102,6 +127,8 @@ def dispatch(argv: list[str]) -> int | None:
 
     engine_command = manager_launch_cli._agent_worktrees_launch_command(None)
     environment["WORKTREE_MANAGER_ENGINE_ARGV"] = json.dumps(engine_command)
+    if selected_root is not None:
+        environment["WORKTREE_MANAGER_ROOT"] = str(selected_root)
     environment["PYTHONUTF8"] = "1"
     environment.pop("PYTHONHOME", None)
     environment.pop("UV_INTERNAL__PYTHONHOME", None)

@@ -11,6 +11,7 @@ import sys
 from . import scheduler_retirement as retirement
 from .linux_scheduler_binding import _SearchScope
 from .linux_scheduler_links import LinuxActivationLinks
+from .linux_scheduler_os_paths import inventory_search_paths, require_trusted_os_unit_path
 from .systemd_manager_reader import (
     LoadedUnit,
     ManagerObservation,
@@ -38,6 +39,7 @@ class LinuxSchedulerPresence:
     manager: ManagerObservation
     _scope: _SearchScope
     _links: LinuxActivationLinks | None = None
+    _excluded_os_paths: tuple[Path, ...] = ()
 
     @property
     def definition_present(self) -> bool:
@@ -53,6 +55,8 @@ class LinuxSchedulerPresence:
 
     def verify_files(self) -> None:
         try:
+            for path in self._excluded_os_paths:
+                require_trusted_os_unit_path(path)
             _require_absent(self.shadow_paths)
             self._scope.verify()
             self.files.verify()
@@ -70,6 +74,7 @@ async def inspect_linux_scheduler_presence(
     bus_path: Path,
     account_uid: int,
     timeout: float = 5.0,
+    legacy_inventory: bool = False,
 ) -> LinuxSchedulerPresence:
     """Observe files and GetUnit on the selected manager without loading a unit."""
     if sys.platform != "linux":
@@ -94,16 +99,20 @@ async def inspect_linux_scheduler_presence(
             raise retirement.RetirementRefused("manager did not address the exact unit pair")
         if str(directory) not in manager.unit_path:
             raise retirement.RetirementRefused("legacy directory is outside the manager search path")
+        roots, excluded = (
+            inventory_search_paths(manager.unit_path, directory)
+            if legacy_inventory else (manager.unit_path, ())
+        )
         shadows = tuple(
             Path(path) / name
-            for path in dict.fromkeys(manager.unit_path)
+            for path in dict.fromkeys(roots)
             if Path(path) != directory
             for name in names
         )
         _require_absent(shadows)
-        scope = _SearchScope.capture(manager.unit_path, directory, names)
-        links = LinuxActivationLinks.capture(manager.unit_path, directory, names)
-        result = LinuxSchedulerPresence(directory, files, shadows, manager, scope, links)
+        scope = _SearchScope.capture(roots, directory, names)
+        links = LinuxActivationLinks.capture(roots, directory, names)
+        result = LinuxSchedulerPresence(directory, files, shadows, manager, scope, links, excluded)
         result.verify_files()
         if retirement._single_linux_unit_directory(tasks, home) != directory:
             raise retirement.RetirementRefused("legacy unit directory changed during preflight")
@@ -113,7 +122,7 @@ async def inspect_linux_scheduler_presence(
 
 
 def read_linux_scheduler_presence(
-    kind: str, tier: str, *, home: Path | None,
+    kind: str, tier: str, *, home: Path | None, legacy_inventory: bool = False,
 ) -> LinuxSchedulerPresence:
     """Synchronous CLI boundary; select this account's manager, not ambient bus routing."""
     if sys.platform != "linux":
@@ -128,6 +137,7 @@ def read_linux_scheduler_presence(
     return asyncio.run(inspect_linux_scheduler_presence(
         kind, tier, home=home if home is not None else Path.home(),
         bus_path=Path("/run/user") / str(uid) / "bus", account_uid=uid,
+        legacy_inventory=legacy_inventory,
     ))
 
 

@@ -225,6 +225,7 @@ jobs:
             --test-file tests/test_send_transparent_cutover.py `
             --test-file tests/test_remote_native_prompt_http.py `
             --test-file tests/test_native_send_admission.py `
+            --test-file tests/test_worktree_inventory_posix.py `
             --test-file tests/test_consumer_telemetry_command.py `
             --test-file tests/test_consumer_telemetry_lifetimes.py `
             --test-file tests/test_consumer_telemetry_performance.py `

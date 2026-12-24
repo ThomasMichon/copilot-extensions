@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any, cast
 
 from . import __version__, daemon_health
@@ -10,6 +11,7 @@ from .core_install import core_status
 from .harness_state import mis_registered_repos
 from .model import Coverage, coverage
 from .prereqs import PrereqStatus, current_os, detect_baseline, missing
+from .self_install import _control_plane_provider_manifest_is_stale
 from .self_install import status as self_status
 
 _BANNER = "copilot-extensions Worktree Manager"
@@ -111,9 +113,14 @@ def cmd_doctor(rest: list[str]) -> int:
     cov = coverage()
     repo_findings = mis_registered_repos()
     repo_blocking = [f for f in repo_findings if f[1] != "unknown"]
+    selfst = self_status()
+    registration_warning = (
+        "Manager provider registration is stale or unavailable; rerun Manager setup to refresh it."
+        if selfst.installed_version and _control_plane_provider_manifest_is_stale(root=Path(selfst.root))
+        else None
+    )
 
     if json_mode:
-        selfst = self_status()
         from . import source_config as _sc
 
         print(
@@ -145,6 +152,7 @@ def cmd_doctor(rest: list[str]) -> int:
                         "running_version": __version__,
                         "binstub": selfst.binstub,
                         "root": str(selfst.root),
+                        "provider_registration_warning": registration_warning,
                     },
                     "daemon_health": daemon_report,
                     "plugin_alignment": {
@@ -193,12 +201,13 @@ def cmd_doctor(rest: list[str]) -> int:
     )
     print(f"    binstub: {core.binstub or 'not found in ~/.local/bin'}")
     print()
-    selfst = self_status()
     print("  worktree-manager (self):")
     print(f"    installed version: {selfst.installed_version or '(not versioned-installed)'}")
     print(f"    running version:   {__version__}")
     print(f"    binstub: {selfst.binstub or 'not found in ~/.local/bin'}")
     print(f"    root: {selfst.root}")
+    if registration_warning:
+        print(f"    ! {registration_warning}")
     from . import source_config as _sc
 
     cfg_repo, cfg_ref = _sc.configured_source()

@@ -6,6 +6,7 @@ import ctypes
 import json
 import os
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, TextIO, cast
@@ -96,12 +97,29 @@ def windows_replace(source: Path, target: Path, kernel32: Any = None) -> None:
         ) from None
 
 
-def write(path: Path, data: dict[str, Any]) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    with tmp.open("w", encoding="utf-8") as handle:
-        json.dump(data, handle, indent=2, sort_keys=False)
-        handle.flush()
-        os.fsync(handle.fileno())
+def write(path: Path, data: dict[str, Any], *, private: bool = False) -> None:
+    private = private and os.name != "nt"
+    if private:
+        fd, name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=path.parent)
+        tmp = Path(name)
+        handle = os.fdopen(fd, "w", encoding="utf-8")
+    else:
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        handle = tmp.open("w", encoding="utf-8")
+    try:
+        with handle:
+            if private:
+                getattr(os, "fchmod")(handle.fileno(), 0o600)
+            json.dump(data, handle, indent=2, sort_keys=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _publish(tmp, path)
+    finally:
+        if private:
+            tmp.unlink(missing_ok=True)
+
+
+def _publish(tmp: Path, path: Path) -> None:
     for attempt in range(20):
         try:
             if sys.platform == "win32":

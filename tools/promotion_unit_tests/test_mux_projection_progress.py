@@ -73,7 +73,7 @@ def api(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     stub("status_monitor_runtime", _monitor_managed_session_union=lambda *a: (
         {"wt-one": entry, "wt-absent": {**entry, "mux_session": "wt-absent"}}, set(), [],
     ))
-    stub("mux_status_link")
+    stub("mux_status_link", manager_mux_scan=lambda: lambda function: function)
     stub("__main__", _status_monitor_recheck=lambda *a: None,
          _self_override=lambda name, default: default,
          _StatusMonitorGovernanceDeferred=type("GovernanceDeferred", (Exception,), {}))
