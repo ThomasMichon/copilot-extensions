@@ -15,16 +15,21 @@ from remote_login_shell import wrap_login_shell
 
 def cmd_stop(args: argparse.Namespace, *, ssh_session: Callable[..., int]) -> int:
     """Stop through the venue owner without replaying an unknown portable mutation."""
+    if getattr(args, "dry_run", False):
+        print("[FAIL] --dry-run is not supported with --stop", file=sys.stderr)
+        return 2
+
     from venue_copilot import deregister_live_session, live_session_for, release_cli_mode
 
     from . import connection_owner as owner
+    from ._peer_launch import ContextRefused
     from .config import load_merged_config
     from .copilot_detach import (
-        _codespace, plan_for, _fail, _ssh_namespace, _LAUNCH_ATTEMPTS,
+        _codespace, plan_for, _fail, _LAUNCH_ATTEMPTS,
         _transient, _is_transient_result, _COORDINATION_EXIT,
     )
+    from .copilot_detach_startup import ssh_namespace as _ssh_namespace
     from .lifecycle import _SHUTDOWN_STATE
-    from .worktrees import ContextRefused
     from .portable_mux_control import retained_endpoint
 
     codespace = _codespace(args.name)
@@ -47,7 +52,7 @@ def cmd_stop(args: argparse.Namespace, *, ssh_session: Callable[..., int]) -> in
     def released(**extra: Any) -> int:
         release_cli_mode(plan["scope_id"])
         owner.release(args.name, plan["tenant"])
-        deregistered = bool(session_id) and deregister_live_session(session_id)
+        deregistered = isinstance(session_id, str) and bool(session_id) and deregister_live_session(session_id)
         print(json.dumps({"ok": True, "stopped": True, **extra,
                           "deregistered": session_id if deregistered else None, **plan}, indent=2))
         return 0
