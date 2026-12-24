@@ -77,6 +77,16 @@ retrieval may perform its normal refresh; a cache-only or guaranteed
 noninteractive promise requires explicit provider support, not an assumption
 about the tool's name.
 
+Short-lived minted provider tokens (such as Azure CLI AAD access tokens) are
+cached across processes by Vault whenever practical so separate caller
+processes reuse still-valid tokens instead of repeating expensive provider CLI
+cold starts. Cached tokens are keyed by provider, resource/audience, and
+provider profile state (so account or subscription changes invalidate prior
+entries automatically), bounded by both token expiry margin and a hard TTL
+ceiling, protected at rest (DPAPI on Windows, owner-private storage on POSIX),
+coalesced single-flight when served by the resident Vault service, and
+invalidated immediately on provider authentication rejection.
+
 ### durable-client-independent-transactions
 
 Headless clients can submit authentication-required requests without opening
