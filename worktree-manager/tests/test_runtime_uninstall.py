@@ -693,6 +693,20 @@ def test_committed_selector_recovery_restores_only_proven_launcher_ownership(
     assert outcomes == ["reconciled"] and not any(path.exists() for path in journals.values())
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX breadcrumb mode")
+def test_manager_cutover_breadcrumb_is_private_even_with_permissive_umask(tmp_path: Path) -> None:
+    from zdd import breadcrumb
+
+    previous = os.umask(0)
+    try:
+        breadcrumb.write_breadcrumb(tmp_path, state="committed")
+    finally:
+        os.umask(previous)
+    publication = runtime._runtime_component("versioned_runtime_publication")
+    state = publication.state_path(breadcrumb.breadcrumb_path(tmp_path), private=True)
+    assert state is not None and state.mode & 0o777 == 0o600
+
+
 @pytest.mark.parametrize("failure", ["adoption", "selector", "launcher", "journal"])
 def test_project_installer_proves_no_effect_on_prepublication_refusal(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
