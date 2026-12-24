@@ -21,6 +21,8 @@ Security properties:
 from __future__ import annotations
 
 import base64
+import contextlib
+import errno
 import hashlib
 import json
 import math
@@ -28,9 +30,12 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+import weakref
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, TypeGuard
 
@@ -38,8 +43,8 @@ from agent_procutil import no_window_kwargs
 
 from . import config
 
-TOKEN_CACHE_DIR_ENV = "AGENT_VAULT_TOKEN_CACHE_DIR"
-TOKEN_CACHE_DISABLE_ENV = "AGENT_VAULT_DISABLE_TOKEN_CACHE"
+TOKEN_CACHE_DIR_ENV = "AGENT_VAULT_TOKEN_CACHE_DIR"  # noqa: S105
+TOKEN_CACHE_DISABLE_ENV = "AGENT_VAULT_DISABLE_TOKEN_CACHE"  # noqa: S105
 DEFAULT_MAX_TTL_S = 900.0
 DEFAULT_EXPIRY_MARGIN_S = 300.0
 SUPPORTED_MINT_PROVIDERS: frozenset[str] = frozenset({"az"})
@@ -100,11 +105,17 @@ def _default_profile_fingerprint(provider: str, *, az_dir: Path | None = None) -
 
 
 def _is_finite_number(value: object) -> TypeGuard[int | float]:
-    return isinstance(value, (int, float)) and type(value) is not bool and math.isfinite(float(value))
+    return (
+        isinstance(value, (int, float))
+        and type(value) is not bool
+        and math.isfinite(float(value))
+    )
 
 
 def _cache_key(provider: str, resource: str, profile_fp: str) -> str:
-    raw = json.dumps([provider, resource, profile_fp], separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    raw = json.dumps(
+        [provider, resource, profile_fp], separators=(",", ":"), ensure_ascii=True,
+    ).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:32]
 
 
@@ -235,12 +246,123 @@ def _atomic_write_private(path: Path, blob: bytes) -> bool:
         if _is_unsafe_path(path):
             tmp_path.unlink(missing_ok=True)
             return False
-        os.replace(tmp_path, path)
-        return True
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, path)
+                return True
+            except PermissionError:
+                if not config.IS_WINDOWS or attempt == 4:
+                    raise
+                time.sleep(0.005)
+        return False
     except OSError:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
         return False
+
+
+_LOCK_CONTENTION_ERRNOS = frozenset(
+    code
+    for code in (
+        errno.EAGAIN,
+        errno.EWOULDBLOCK,
+        errno.EACCES,
+        getattr(errno, "EDEADLK", None),
+        getattr(errno, "EDEADLOCK", None),
+    )
+    if code is not None
+)
+
+
+class _InprocPathLock:
+    __slots__ = ("__weakref__", "lock")
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+
+
+_INPROC_LOCKS_GUARD = threading.Lock()
+_INPROC_LOCKS: weakref.WeakValueDictionary[str, _InprocPathLock] = weakref.WeakValueDictionary()
+
+
+def _inproc_lock_for(path: Path) -> _InprocPathLock:
+    norm = os.path.normcase(os.path.abspath(str(path)))
+    with _INPROC_LOCKS_GUARD:
+        holder = _INPROC_LOCKS.get(norm)
+        if holder is None:
+            holder = _InprocPathLock()
+            _INPROC_LOCKS[norm] = holder
+        return holder
+
+
+def _os_try_lock(fd: int, *, release: bool = False) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK if release else msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN if release else fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@contextlib.contextmanager
+def _exclusive_key_file_lock(lock_path: Path, *, timeout: float = 5.0) -> Iterator[None]:
+    """Short cross-process + cross-thread exclusive lock on a private per-key lock file."""
+    if _is_unsafe_path(lock_path) or not _ensure_private_dir(lock_path.parent):
+        raise OSError(f"unsafe or unwritable token-cache lock path: {lock_path}")
+    deadline = time.monotonic() + timeout
+    holder = _inproc_lock_for(lock_path)
+    if not holder.lock.acquire(timeout=max(0.0, timeout)):
+        raise TimeoutError(f"timed out waiting for in-process token-cache lock: {lock_path}")
+    fd: int | None = None
+    locked = False
+    try:
+        if _is_unsafe_path(lock_path):
+            raise OSError(f"unsafe token-cache lock path: {lock_path}")
+        flags = os.O_CREAT | os.O_RDWR
+        if config.IS_WINDOWS:
+            flags |= getattr(os, "O_BINARY", 0)
+        else:
+            flags |= getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(lock_path), flags, 0o600)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(f"token-cache lock path is not a regular file: {lock_path}")
+        if not config.IS_WINDOWS:
+            getuid = getattr(os, "getuid", None)
+            if callable(getuid) and st.st_uid != getuid():
+                raise PermissionError(
+                    f"token-cache lock file not owned by current user: {lock_path}",
+                )
+            if (st.st_mode & 0o077) != 0:
+                fchmod = getattr(os, "fchmod", None)
+                if callable(fchmod):
+                    fchmod(fd, 0o600)
+        while True:
+            try:
+                _os_try_lock(fd)
+                locked = True
+                break
+            except OSError as exc:
+                if exc.errno not in _LOCK_CONTENTION_ERRNOS:
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"timed out waiting for token-cache lock: {lock_path}",
+                    ) from exc
+                time.sleep(min(0.01, remaining))
+        yield
+    finally:
+        if locked and fd is not None:
+            with contextlib.suppress(OSError):
+                _os_try_lock(fd, release=True)
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        holder.lock.release()
 
 
 def _mint_az_access_token(
@@ -334,6 +456,14 @@ class TokenCacheStore:
     def _rev_path(self, key: str) -> Path:
         return self.cache_dir / f"tok-{key}.rev"
 
+    def _lock_path(self, key: str) -> Path:
+        return self.cache_dir / f"tok-{key}.lock"
+
+    def _key_file_lock(
+        self, key: str, *, timeout: float = 5.0,
+    ) -> contextlib.AbstractContextManager[None]:
+        return _exclusive_key_file_lock(self._lock_path(key), timeout=timeout)
+
     def _read_disk_rev(self, key: str) -> int:
         path = self._rev_path(key)
         if _is_unsafe_path(path) or not path.is_file() or not _verify_posix_private(path):
@@ -354,16 +484,19 @@ class TokenCacheStore:
                 self._invalidation_gen[key] = eff
             return eff
 
-    def _bump_rev(self, key: str) -> tuple[int, bool]:
+    def _bump_rev_locked(self, key: str) -> tuple[int, bool]:
+        """Increment and persist ``.rev`` while caller holds ``_key_file_lock(key)``."""
         cur = self._current_rev(key)
-        next_rev = cur + 1
         with self._guard:
-            next_rev = max(next_rev, self._invalidation_gen.get(key, 0) + 1)
+            next_rev = max(cur, self._invalidation_gen.get(key, 0)) + 1
             self._invalidation_gen[key] = next_rev
+            self._mem.pop(key, None)
         persisted = _atomic_write_private(self._rev_path(key), str(next_rev).encode("ascii"))
         return next_rev, persisted
 
-    def _read_disk(self, provider: str, resource: str, key: str, *, now: float, min_rev: int) -> tuple[str, float, int] | None:
+    def _read_disk(
+        self, provider: str, resource: str, key: str, *, now: float, min_rev: int,
+    ) -> tuple[str, float, int] | None:
         path = self._entry_path(key)
         if _is_unsafe_path(path) or not path.is_file() or not _verify_posix_private(path):
             return None
@@ -403,7 +536,11 @@ class TokenCacheStore:
             return None
         prov = _normalize_identifier(provider, label="provider", max_len=64).lower()
         res = _normalize_identifier(resource, label="resource")
-        fp = _default_profile_fingerprint(prov, az_dir=az_dir) if profile_fp is None else profile_fp
+        fp = (
+            _default_profile_fingerprint(prov, az_dir=az_dir)
+            if profile_fp is None
+            else profile_fp
+        )
         key = _cache_key(prov, res, fp)
         cur = time.time() if now is None else now
         if not _is_finite_number(cur):
@@ -413,7 +550,13 @@ class TokenCacheStore:
             mem_entry = self._mem.get(key)
             if mem_entry is not None:
                 m_prov, m_res, m_tok, m_valid, m_rev = mem_entry
-                if m_prov == prov and m_res == res and m_rev >= rev_before and _is_finite_number(m_valid) and cur < m_valid:
+                if (
+                    m_prov == prov
+                    and m_res == res
+                    and m_rev >= rev_before
+                    and _is_finite_number(m_valid)
+                    and cur < m_valid
+                ):
                     return m_tok, m_valid
                 self._mem.pop(key, None)
         disk_entry = self._read_disk(prov, res, key, now=cur, min_rev=rev_before)
@@ -457,45 +600,55 @@ class TokenCacheStore:
             capped = min(capped, jwt_exp - self._expiry_margin_s)
         if not _is_finite_number(capped) or capped <= cur:
             return None
-        fp = _default_profile_fingerprint(prov, az_dir=az_dir) if profile_fp is None else profile_fp
+        fp = (
+            _default_profile_fingerprint(prov, az_dir=az_dir)
+            if profile_fp is None
+            else profile_fp
+        )
         key = _cache_key(prov, res, fp)
-        rev = self._current_rev(key)
-        if expected_gen is not None and rev != expected_gen:
-            return None
-        payload: dict[str, Any] = {
-            "version": 1,
-            "rev": rev,
-            "provider": prov,
-            "resource": res,
-            "access_token": cleaned_tok,
-            "valid_until": capped,
-        }
+        # Serialize revision check and persistence across processes without holding self._guard.
         try:
-            blob = _encode_payload(payload)
-        except (OSError, RuntimeError, ValueError):
-            if require_persist:
-                return None
-            with self._guard:
-                if expected_gen is not None and self._invalidation_gen.get(key, 0) != expected_gen:
+            with self._key_file_lock(key):
+                rev = self._current_rev(key)
+                if expected_gen is not None and rev != expected_gen:
                     return None
-                self._mem[key] = (prov, res, cleaned_tok, capped, rev)
-            return capped
-        # Perform disk persistence without holding the store-wide self._guard lock.
-        persisted = _atomic_write_private(self._entry_path(key), blob)
-        if not persisted and require_persist:
+                payload: dict[str, Any] = {
+                    "version": 1,
+                    "rev": rev,
+                    "provider": prov,
+                    "resource": res,
+                    "access_token": cleaned_tok,
+                    "valid_until": capped,
+                }
+                try:
+                    blob = _encode_payload(payload)
+                except (OSError, RuntimeError, ValueError):
+                    if require_persist:
+                        return None
+                    with self._guard:
+                        cur_gen = self._invalidation_gen.get(key, 0)
+                        if expected_gen is not None and cur_gen != expected_gen:
+                            return None
+                        if cur_gen != rev:
+                            return None
+                        self._mem[key] = (prov, res, cleaned_tok, capped, rev)
+                    return capped
+                persisted = _atomic_write_private(self._entry_path(key), blob)
+                if not persisted and require_persist:
+                    return None
+                if self._current_rev(key) != rev:
+                    try:
+                        self._entry_path(key).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    return None
+                with self._guard:
+                    if self._invalidation_gen.get(key, 0) != rev:
+                        return None
+                    self._mem[key] = (prov, res, cleaned_tok, capped, rev)
+                return capped
+        except (OSError, TimeoutError):
             return None
-        if self._current_rev(key) != rev:
-            # A concurrent invalidation advanced rev during our disk write; clean up and abort.
-            try:
-                self._entry_path(key).unlink(missing_ok=True)
-            except OSError:
-                pass
-            return None
-        with self._guard:
-            if self._invalidation_gen.get(key, 0) != rev:
-                return None
-            self._mem[key] = (prov, res, cleaned_tok, capped, rev)
-        return capped
 
     def invalidate_with_status(
         self,
@@ -508,23 +661,43 @@ class TokenCacheStore:
         """Revoke a cached token across memory and disk; returns ``(removed, error_detail)``."""
         prov = _normalize_identifier(provider, label="provider", max_len=64).lower()
         res = _normalize_identifier(resource, label="resource")
-        fp = _default_profile_fingerprint(prov, az_dir=az_dir) if profile_fp is None else profile_fp
+        fp = (
+            _default_profile_fingerprint(prov, az_dir=az_dir)
+            if profile_fp is None
+            else profile_fp
+        )
         key = _cache_key(prov, res, fp)
         removed = False
         errors: list[str] = []
-        with self._guard:
-            if self._mem.pop(key, None) is not None:
-                removed = True
-        _next_rev, rev_persisted = self._bump_rev(key)
+        rev_persisted = False
         path = self._entry_path(key)
-        if not _is_unsafe_path(path):
-            try:
-                if path.exists():
-                    path.unlink(missing_ok=True)
+        try:
+            with self._key_file_lock(key):
+                with self._guard:
+                    if self._mem.pop(key, None) is not None:
+                        removed = True
+                _next_rev, rev_persisted = self._bump_rev_locked(key)
+                if not _is_unsafe_path(path):
+                    try:
+                        if path.exists():
+                            path.unlink(missing_ok=True)
+                            removed = True
+                    except OSError as exc:
+                        errors.append(f"failed to delete cached token file: {exc}")
+        except (OSError, TimeoutError) as exc:
+            with self._guard:
+                if self._mem.pop(key, None) is not None:
                     removed = True
-            except OSError as exc:
-                errors.append(f"failed to delete cached token file: {exc}")
-        if errors and not rev_persisted:
+                self._invalidation_gen[key] = self._invalidation_gen.get(key, 0) + 1
+            if not _is_unsafe_path(path):
+                try:
+                    if path.exists():
+                        path.unlink(missing_ok=True)
+                        removed = True
+                except OSError as del_exc:
+                    errors.append(f"failed to delete cached token file: {del_exc}")
+            errors.append(f"failed to acquire invalidation revision lock: {exc}")
+        if not rev_persisted:
             errors.append("failed to persist invalidation revision tombstone")
         return removed, "; ".join(errors)
 
@@ -537,10 +710,10 @@ class TokenCacheStore:
         az_dir: Path | None = None,
     ) -> bool:
         """Remove a cached token from both memory and protected disk storage."""
-        removed, _err = self.invalidate_with_status(
+        removed, err = self.invalidate_with_status(
             provider, resource, profile_fp=profile_fp, az_dir=az_dir,
         )
-        return removed
+        return removed and not err
 
     def get_or_mint(
         self,
@@ -555,7 +728,11 @@ class TokenCacheStore:
         """Return a cached token or mint a fresh one for supported providers (single-flight)."""
         prov = _normalize_identifier(provider, label="provider", max_len=64).lower()
         res = _normalize_identifier(resource, label="resource")
-        fp_before = _default_profile_fingerprint(prov, az_dir=az_dir) if profile_fp is None else profile_fp
+        fp_before = (
+            _default_profile_fingerprint(prov, az_dir=az_dir)
+            if profile_fp is None
+            else profile_fp
+        )
         key = _cache_key(prov, res, fp_before)
         with self._lock_for(key):
             gen_before = self._current_rev(key)
@@ -604,7 +781,11 @@ class TokenCacheStore:
                     "resource": res,
                     "error": err or "failed to mint Azure CLI access token",
                 }
-            fp_after = _default_profile_fingerprint(prov, az_dir=az_dir) if profile_fp is None else azure_profile_fingerprint(az_dir)
+            fp_after = (
+                _default_profile_fingerprint(prov, az_dir=az_dir)
+                if profile_fp is None
+                else azure_profile_fingerprint(az_dir)
+            )
             effective_valid = valid_until
             if fp_after == fp_before and not is_token_cache_disabled():
                 stored = self.put(
@@ -632,7 +813,9 @@ def handle_service_request(store: TokenCacheStore, request: dict[str, Any]) -> d
     """Handle one ``action == 'token-cache'`` IPC request inside ``VaultService``."""
     op = str(request.get("op") or "get").strip().lower()
     try:
-        provider = _normalize_identifier(request.get("provider"), label="provider", max_len=64).lower()
+        provider = _normalize_identifier(
+            request.get("provider"), label="provider", max_len=64,
+        ).lower()
         resource = _normalize_identifier(request.get("resource"), label="resource")
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
@@ -663,10 +846,19 @@ def handle_service_request(store: TokenCacheStore, request: dict[str, Any]) -> d
         else:
             valid_until = now + DEFAULT_MAX_TTL_S
         stored = store.put(
-            provider, resource, raw_tok, valid_until, profile_fp=profile_fp, az_dir=az_dir, now=now,
+            provider,
+            resource,
+            raw_tok,
+            valid_until,
+            profile_fp=profile_fp,
+            az_dir=az_dir,
+            now=now,
         )
         if stored is None:
-            return {"ok": False, "error": "token cache disabled, invalid, or token already expired"}
+            return {
+                "ok": False,
+                "error": "token cache disabled, invalid, or token already expired",
+            }
         return {"ok": True, "provider": provider, "resource": resource, "valid_until": stored}
     if op == "invalidate":
         removed, err = store.invalidate_with_status(

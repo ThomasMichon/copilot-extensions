@@ -136,10 +136,16 @@ def test_service_request_and_cli_token_cache_roundtrip(
     assert put_res["ok"] is True
     assert put_res["valid_until"] <= time.time() + DEFAULT_MAX_TTL_S + 2.0
 
-    # CLI get falls back to protected disk cache when service is unreachable and returns cached token.
+    # CLI get falls back to protected disk cache when service is unreachable.
     monkeypatch.setattr(token_cache_cli, "_try_service", lambda *_a, **_k: None)
     rc = cli._main([
-        "token-cache", "get", "--provider", "custom", "--resource", "https://api.example.com", "--json",
+        "token-cache",
+        "get",
+        "--provider",
+        "custom",
+        "--resource",
+        "https://api.example.com",
+        "--json",
     ])
     assert rc == 0
     out = json.loads(capsys.readouterr().out)
@@ -150,7 +156,13 @@ def test_service_request_and_cli_token_cache_roundtrip(
 
     # CLI invalidate clears the entry.
     rc_inv = cli._main([
-        "token-cache", "invalidate", "--provider", "custom", "--resource", "https://api.example.com", "--json",
+        "token-cache",
+        "invalidate",
+        "--provider",
+        "custom",
+        "--resource",
+        "https://api.example.com",
+        "--json",
     ])
     assert rc_inv == 0
     inv_out = json.loads(capsys.readouterr().out)
@@ -161,9 +173,11 @@ def test_service_request_and_cli_token_cache_roundtrip(
     env[TOKEN_CACHE_DIR_ENV] = str(cache_dir)
     proc = subprocess.run(
         [
-            sys.executable, "-c",
+            sys.executable,
+            "-c",
             "import json; from agent_vault.token_cache_cli import acquire_token; "
-            "print(json.dumps(acquire_token('custom', 'https://api.example.com', use_service=False)))",
+            "print(json.dumps("
+            "acquire_token('custom', 'https://api.example.com', use_service=False)))",
         ],
         capture_output=True, text=True, check=False, env=env,
     )
@@ -211,7 +225,8 @@ def test_unambiguous_keys_nan_rejection_jwt_cap_and_persistence_error(
 
     # JWT exp claim caps put() deadline even when caller specifies a larger TTL.
     hdr = base64.urlsafe_b64encode(b'{"alg":"none"}').decode("ascii").rstrip("=")
-    body = base64.urlsafe_b64encode(json.dumps({"exp": int(now + 400)}).encode("utf-8")).decode("ascii").rstrip("=")
+    raw_body = json.dumps({"exp": int(now + 400)}).encode("utf-8")
+    body = base64.urlsafe_b64encode(raw_body).decode("ascii").rstrip("=")
     jwt_tok = f"{hdr}.{body}.sig"
     stored_jwt = store.put("custom", "jwt-res", jwt_tok, now + 900.0, profile_fp="", now=now)
     assert stored_jwt is not None
@@ -254,7 +269,9 @@ def test_invalidation_prevents_in_flight_republication_and_profile_mismatch_fall
     assert mismatch["ok"] is False and mismatch["code"] == "az_profile_mismatch"
 
     # In-flight invalidation during mint prevents republishing the invalidated token.
-    def mint_and_invalidate(resource: str, *, now: float, **_kw: Any) -> tuple[str | None, float, str]:
+    def mint_and_invalidate(
+        resource: str, *, now: float, **_kw: Any,
+    ) -> tuple[str | None, float, str]:
         store.invalidate("az", resource, az_dir=az_a)
         return "stale-after-invalidate", now + 600.0, ""
 
@@ -262,4 +279,189 @@ def test_invalidation_prevents_in_flight_republication_and_profile_mismatch_fall
     res = store.get_or_mint("az", "res-race", az_dir=az_a)
     assert res["ok"] is True
     assert store.get("az", "res-race", az_dir=az_a) is None
+
+
+def test_overlapping_and_out_of_order_invalidators_serialize_monotonic_revisions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache_dir = tmp_path / "rev-lock-tok"
+    monkeypatch.delenv(TOKEN_CACHE_DISABLE_ENV, raising=False)
+    now = 1_800_000_000.0
+
+    # 1) Overlapping & delayed invalidators across stores serialize under the per-key lock.
+    orig_write = token_cache._atomic_write_private
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    second_started = threading.Event()
+    written_revs: list[int] = []
+    write_guard = threading.Lock()
+
+    def delayed_first_rev_write(path: Path, blob: bytes) -> bool:
+        if path.suffix == ".rev":
+            rev_val = int(blob.decode("ascii"))
+            with write_guard:
+                is_first = not first_entered.is_set()
+                if is_first:
+                    first_entered.set()
+            if is_first:
+                release_first.wait(timeout=5.0)
+            ok = orig_write(path, blob)
+            with write_guard:
+                written_revs.append(rev_val)
+            return ok
+        return orig_write(path, blob)
+
+    monkeypatch.setattr(token_cache, "_atomic_write_private", delayed_first_rev_write)
+
+    store_1 = TokenCacheStore(cache_dir=cache_dir)
+    store_2 = TokenCacheStore(cache_dir=cache_dir)
+    store_3 = TokenCacheStore(cache_dir=cache_dir)
+    assert (
+        store_1.put("custom", "res-ser", "tok-0", now + 600.0, profile_fp="", now=now)
+        is not None
+    )
+
+    errors: list[str] = []
+
+    def run_inv(st: TokenCacheStore, mark_started: threading.Event | None = None) -> None:
+        if mark_started is not None:
+            mark_started.set()
+        _rem, err = st.invalidate_with_status("custom", "res-ser", profile_fp="")
+        if err:
+            errors.append(err)
+
+    t1 = threading.Thread(target=run_inv, args=(store_1,))
+    t1.start()
+    assert first_entered.wait(timeout=5.0)
+
+    t2 = threading.Thread(target=run_inv, args=(store_2, second_started))
+    t3 = threading.Thread(target=run_inv, args=(store_3,))
+    t2.start()
+    assert second_started.wait(timeout=5.0)
+    t3.start()
+    # Give t2/t3 time to contend on the per-key lock while t1 pauses inside its write.
+    time.sleep(0.08)
+    assert written_revs == []
+    release_first.set()
+
+    for t in (t1, t2, t3):
+        t.join(timeout=5.0)
+
+    assert errors == []
+    assert written_revs == [1, 2, 3]
+    key = token_cache._cache_key("custom", "res-ser", "")
+    assert store_1._read_disk_rev(key) == 3
+
+    # An in-flight mint started before the latest invalidation cannot pass expected_gen.
+    assert (
+        store_2.put(
+            "custom", "res-ser", "stale-mint", now + 600.0,
+            profile_fp="", now=now, expected_gen=1,
+        )
+        is None
+    )
+    assert (
+        store_2.put(
+            "custom", "res-ser", "stale-mint-2", now + 600.0,
+            profile_fp="", now=now, expected_gen=2,
+        )
+        is None
+    )
+    assert store_2.get("custom", "res-ser", profile_fp="", now=now + 1.0) is None
+
+    # 2) Separate OS processes invalidating concurrently also serialize without losing increments.
+    monkeypatch.setattr(token_cache, "_atomic_write_private", orig_write)
+    env = dict(os.environ)
+    env[TOKEN_CACHE_DIR_ENV] = str(cache_dir)
+    script = (
+        "import sys; from pathlib import Path; "
+        "from agent_vault.token_cache import TokenCacheStore; "
+        "st = TokenCacheStore(cache_dir=Path(sys.argv[1])); "
+        "_rem, err = st.invalidate_with_status('custom', 'res-ser', profile_fp=''); "
+        "sys.exit(0 if not err else 2)"
+    )
+    procs = [
+        subprocess.Popen(  # noqa: S603
+            [sys.executable, "-c", script, str(cache_dir)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+        )
+        for _ in range(4)
+    ]
+    for proc in procs:
+        _out, _err = proc.communicate(timeout=15.0)
+        assert proc.returncode == 0
+    assert store_1._read_disk_rev(key) == 7
+
+
+def test_invalidation_reports_error_when_rev_persistence_fails_despite_token_deletion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache_dir = tmp_path / "rev-fail-tok"
+    monkeypatch.delenv(TOKEN_CACHE_DISABLE_ENV, raising=False)
+    now = 1_800_000_000.0
+
+    store_a = TokenCacheStore(cache_dir=cache_dir)
+    store_b = TokenCacheStore(cache_dir=cache_dir)
+    assert (
+        store_a.put("custom", "res-full", "tok-live", now + 600.0, profile_fp="", now=now)
+        is not None
+    )
+    # Warm store_b's in-memory cache to mirror another resident store.
+    assert store_b.get("custom", "res-full", profile_fp="", now=now + 1.0) is not None
+
+    key = token_cache._cache_key("custom", "res-full", "")
+    entry_path = store_a._entry_path(key)
+    assert entry_path.exists()
+
+    orig_write = token_cache._atomic_write_private
+
+    def fail_rev_write(path: Path, blob: bytes) -> bool:
+        if path.suffix == ".rev":
+            return False
+        return orig_write(path, blob)
+
+    monkeypatch.setattr(token_cache, "_atomic_write_private", fail_rev_write)
+
+    # Token file deletion succeeds, but .rev persistence fails -> must report failure!
+    removed, err = store_a.invalidate_with_status("custom", "res-full", profile_fp="")
+    assert removed is True
+    assert not entry_path.exists()
+    assert "tombstone" in err
+
+    # Re-seed and verify invalidate(), handle_service_request(), and CLI all report failure.
+    assert (
+        store_a.put("custom", "res-full", "tok-live-2", now + 600.0, profile_fp="", now=now)
+        is not None
+    )
+    assert store_a.invalidate("custom", "res-full", profile_fp="") is False
+    assert not entry_path.exists()
+
+    assert (
+        store_a.put("custom", "res-full", "tok-live-3", now + 600.0, profile_fp="", now=now)
+        is not None
+    )
+    svc_res = handle_service_request(
+        store_a,
+        {
+            "action": "token-cache",
+            "op": "invalidate",
+            "provider": "custom",
+            "resource": "res-full",
+            "profile_fp": "",
+        },
+    )
+    assert svc_res["ok"] is False
+    assert svc_res["removed"] is True
+    assert "tombstone" in str(svc_res["error"])
+
+    assert (
+        store_a.put("custom", "res-full", "tok-live-4", now + 600.0, profile_fp="", now=now)
+        is not None
+    )
+    cli_res = token_cache_cli.invalidate_token(
+        "custom", "res-full", use_service=False, cache_dir=cache_dir,
+    )
+    assert cli_res["ok"] is False
+    assert cli_res["removed"] is True
+    assert "tombstone" in str(cli_res["error"])
 

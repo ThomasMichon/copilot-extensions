@@ -1,6 +1,6 @@
 """Short-lived, user-private disk cache for Azure CLI AAD access tokens.
 
-Eliminates the ~6–7s Windows ``az account get-access-token`` cold-start penalty
+Eliminates the ~6-7s Windows ``az account get-access-token`` cold-start penalty
 across consecutive ``agent-pull-requests`` invocations while bounding token
 lifetime, keying on Azure CLI profile state (so ``az login`` / ``az account set``
 auto-invalidates immediately), refusing symlinked paths, and enforcing ``0o600``
@@ -38,13 +38,18 @@ def is_vault_token_cache_disabled() -> bool:
 
 def _try_vault_acquire_ado_token(
     resource: str, *, force_refresh: bool = False,
-) -> tuple[str | None, float]:
-    """Acquire an Azure CLI AAD token through ``agent-vault``'s cross-process token cache."""
+) -> tuple[str | None, bool]:
+    """Acquire an Azure CLI AAD token through ``agent-vault``'s cross-process token cache.
+
+    Returns ``(token, vault_reachable)``. When ``vault_reachable`` is True, callers
+    must not fall back to reading or writing the local disk cache so Vault's
+    invalidation revision remains authoritative across processes.
+    """
     if is_aad_cache_disabled() or is_vault_token_cache_disabled():
-        return None, 0.0
+        return None, False
     vault_bin = shutil.which("agent-vault")
     if not vault_bin:
-        return None, 0.0
+        return None, False
     argv = [
         vault_bin,
         "token-cache",
@@ -69,21 +74,21 @@ def _try_vault_acquire_ado_token(
             **no_window_kwargs(),
         )
     except (OSError, subprocess.SubprocessError):
-        return None, 0.0
-    if proc.returncode != 0:
-        return None, 0.0
+        return None, False
     try:
         parsed: Any = json.loads(proc.stdout)
     except ValueError:
-        return None, 0.0
-    if not isinstance(parsed, dict) or parsed.get("ok") is not True:
-        return None, 0.0
+        return None, False
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("ok"), bool):
+        return None, False
+    if proc.returncode != 0 or parsed.get("ok") is not True:
+        return None, True
     token = str(parsed.get("access_token") or "").strip()
     raw_valid = parsed.get("valid_until")
     valid_until = float(raw_valid) if isinstance(raw_valid, (int, float)) else 0.0
     if not token or valid_until <= time.time():
-        return None, 0.0
-    return token, valid_until
+        return None, True
+    return token, True
 
 
 def _try_vault_invalidate_ado_token(resource: str) -> None:
@@ -165,7 +170,7 @@ def _cache_file_path(
 ) -> Path:
     base = cache_dir if cache_dir is not None else resolve_aad_cache_dir()
     fp = profile_fp if profile_fp is not None else _azure_profile_fingerprint(_azure_config_dir())
-    digest = hashlib.sha256(f"{resource}|{fp}".encode("utf-8")).hexdigest()[:24]
+    digest = hashlib.sha256(f"{resource}|{fp}".encode()).hexdigest()[:24]
     return base / f"ado-aad-{digest}.json"
 
 
@@ -229,7 +234,7 @@ def read_cached_ado_aad_token(
     cache_dir: Path | None = None,
     now: float | None = None,
 ) -> str | None:
-    """Return a still-fresh cached AAD token for ``resource`` after verifying owner-private ACLs."""
+    """Return a still-fresh cached AAD token after verifying owner-private ACLs."""
     if is_aad_cache_disabled():
         return None
     path = _cache_file_path(resource, cache_dir=cache_dir)
@@ -244,7 +249,11 @@ def read_cached_ado_aad_token(
         return None
     token = data.get("access_token")
     valid_until = data.get("valid_until")
-    if not isinstance(token, str) or not token.strip() or not isinstance(valid_until, (int, float)):
+    if (
+        not isinstance(token, str)
+        or not token.strip()
+        or not isinstance(valid_until, (int, float))
+    ):
         return None
     cur = time.time() if now is None else now
     if cur >= float(valid_until):
@@ -317,23 +326,20 @@ def get_or_mint_ado_aad_token(
     cache_dir: Path | None = None,
     force_refresh: bool = False,
 ) -> str | None:
-    """Return a cached Azure CLI AAD access token or mint a fresh one via ``agent-vault`` / ``az``."""
+    """Return a cached Azure CLI AAD access token or mint one via ``agent-vault`` / ``az``."""
     az_dir = _azure_config_dir()
     fp_before = _azure_profile_fingerprint(az_dir)
-    if not force_refresh:
-        cached = read_cached_ado_aad_token(resource, cache_dir=cache_dir)
-        if cached:
-            return cached
+    vault_reachable = False
     if cache_dir is None:
-        vault_tok, vault_valid = _try_vault_acquire_ado_token(
+        vault_tok, vault_reachable = _try_vault_acquire_ado_token(
             resource, force_refresh=force_refresh,
         )
         if vault_tok:
-            if _azure_profile_fingerprint(az_dir) == fp_before:
-                write_cached_ado_aad_token(
-                    resource, vault_tok, vault_valid, cache_dir=cache_dir, profile_fp=fp_before,
-                )
             return vault_tok
+    if not vault_reachable and not force_refresh:
+        cached = read_cached_ado_aad_token(resource, cache_dir=cache_dir)
+        if cached:
+            return cached
     az_bin = shutil.which("az")
     if not az_bin:
         return None
@@ -365,8 +371,8 @@ def get_or_mint_ado_aad_token(
     token, valid_until = _parse_az_token_json(proc.stdout, now=now)
     if not token:
         return None
-    # Skip caching if the Azure CLI profile changed while minting to prevent cross-account poisoning.
-    if _azure_profile_fingerprint(az_dir) == fp_before:
+    # Skip caching if Vault is active or the Azure CLI profile changed while minting.
+    if not vault_reachable and _azure_profile_fingerprint(az_dir) == fp_before:
         write_cached_ado_aad_token(
             resource, token, valid_until, cache_dir=cache_dir, profile_fp=fp_before, now=now,
         )
