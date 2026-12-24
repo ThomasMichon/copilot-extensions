@@ -93,6 +93,8 @@ class L2Result:
     token: str = ""
     holder: str = ""
     detail: str = ""
+    state: str = ""
+    live: bool | None = None
 
     @property
     def ok(self) -> bool:
@@ -582,13 +584,24 @@ def _lease_conflict(
     key: str, proc: subprocess.CompletedProcess[str], origin: str | None,
 ) -> L2Result:
     record = inspect(key, origin=origin)
-    held = record if record and record.get("state") == "leased" and record.get("live") is not False else {}
-    token = held.get("token", "")
-    if not isinstance(token, str) or len(token) not in (40, 64) or any(c not in "0123456789abcdef" for c in token):
+    state = str(record.get("state", "")) if record else ""
+    raw_live = record.get("live") if record else None
+    live = raw_live if isinstance(raw_live, bool) else None
+    leased = record if record and state == "leased" else {}
+    token = leased.get("token", "")
+    if (
+        not isinstance(token, str)
+        or len(token) not in (40, 64)
+        or any(c not in "0123456789abcdef" for c in token)
+    ):
         token = ""
     return L2Result(
-        "conflict", holder=str(held.get("holder", "")), token=token,
+        "conflict",
+        holder=str(leased.get("holder", "")),
+        token=token,
         detail=(proc.stderr or "").strip(),
+        state=state,
+        live=live,
     )
 
 
