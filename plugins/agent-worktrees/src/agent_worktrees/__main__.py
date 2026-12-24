@@ -2373,7 +2373,7 @@ def _build_launch_cmd(
         cmd = bind_execution_directory(cmd, work_dir, LaunchPreflightError,
             passthrough_start=passthrough_start, native_suffix=generated)
     else:
-        cmd = [*_normalize_bash_forwarding(cmd, passthrough_start, LaunchPreflightError), *generated]
+        cmd = [*_normalize_bash_forwarding(cmd, passthrough_start), *generated]
 
     # Every resolved session command passes through one installed wrapper.
     # This gives optional sibling integrations a single pre-exec seam even for

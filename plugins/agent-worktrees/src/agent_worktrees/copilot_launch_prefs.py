@@ -246,13 +246,25 @@ def non_json_bridge_interface(
     return "acp" if "--acp" in native_option_tokens(assembled, passthrough_start=len(prefix)) else "cli"
 
 
-def normalize_bash_forwarding(
-    command: list[str], passthrough_start: int, error_type: type[Exception],
-) -> list[str]:
-    """Ensure Bash ``-c`` command-string launches forward arguments after ``$0``."""
-    from . import process_launcher
+def normalize_bash_forwarding(command: list[str], passthrough_start: int) -> list[str]:
+    """Ensure recognized Bash ``-c`` Copilot templates forward arguments after ``$0``."""
+    from pathlib import PureWindowsPath
 
-    normalized, _ = cast(Any, process_launcher)._bash_argument_boundary(
-        command, passthrough_start, error_type,
+    from .native_arguments import bash_command_index
+
+    if not command or PureWindowsPath(command[0]).stem.casefold() != "bash":
+        return list(command)
+    script_index = cast(int | None, cast(Any, bash_command_index)(command, limit=passthrough_start))
+    if script_index is None or script_index >= passthrough_start:
+        return list(command)
+    script = command[script_index].strip()
+    if script not in {"copilot", "exec copilot", 'copilot "$@"', 'exec copilot "$@"'}:
+        return list(command)
+    normalized = (
+        [*command[:script_index], 'exec copilot "$@"', *command[script_index + 1:]]
+        if script in {"copilot", "exec copilot"}
+        else list(command)
     )
-    return list(cast(list[str], normalized))
+    if passthrough_start == script_index + 1:
+        normalized = [*normalized[:passthrough_start], "copilot", *normalized[passthrough_start:]]
+    return normalized
