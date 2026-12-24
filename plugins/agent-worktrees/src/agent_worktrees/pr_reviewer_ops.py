@@ -121,6 +121,33 @@ def pr_comment(
     return out
 
 
+def _verify_live_head(
+    provider: Any,
+    provider_name: str,
+    repo: str,
+    number: int,
+    *,
+    api_base: str,
+    token: str | None,
+    expected_head: str,
+) -> str:
+    """Verify the provider's live PR head SHA matches ``expected_head``."""
+    expected = expected_head.strip()
+    if not expected:
+        return (
+            f"{provider_name}: PR {repo}#{number} expected_head must not be blank; "
+            "refusing review submission."
+        )
+    pull = provider.get_pull(repo, number, api_base=api_base, token=token)
+    live_head = (pull.head_sha or "").strip() if pull is not None else ""
+    if not live_head or live_head.casefold() != expected.casefold():
+        return (
+            f"{provider_name}: PR {repo}#{number} head moved: expected "
+            f"{expected!r}, observed {live_head!r}; refusing review submission."
+        )
+    return ""
+
+
 def pr_review(
     worktree_id: str, *, event: str, body: str = "", config: Config | None = None,
     publication: Publication | None = None, expected_head: str = "",
@@ -131,7 +158,7 @@ def pr_review(
 
         return publish(
             worktree_id, publication=publication, command="pr-review",
-            body=body, event=event, config=config,
+            body=body, event=event, config=config, expected_head=expected_head,
         )
     base, active, provider_name, target_repo, api_base, config, err = (
         _resolve_active_pr(worktree_id, config)
@@ -149,6 +176,14 @@ def pr_review(
                 "voting on a moved head; use `agent-pull-requests review --expected-head <sha>`"
             ),
         }
+    if expected_head and not expected_head.strip():
+        return {
+            **out,
+            "error": (
+                f"{provider_name}: PR {target_repo}#{active.number} expected_head "
+                "must not be blank; refusing review submission."
+            ),
+        }
     try:
         from . import providers
 
@@ -161,10 +196,17 @@ def pr_review(
                 api_base=api_base, token=token, expected_head=expected_head,
             )
         else:
-            error = provider.submit_review(
-                target_repo, active.number, event=event, body=body,
-                api_base=api_base, token=token,
-            )
+            error = ""
+            if expected_head:
+                error = _verify_live_head(
+                    provider, provider_name, target_repo, active.number,
+                    api_base=api_base, token=token, expected_head=expected_head,
+                )
+            if not error:
+                error = provider.submit_review(
+                    target_repo, active.number, event=event, body=body,
+                    api_base=api_base, token=token,
+                )
     except Exception as exc:
         return {**out, "error": str(exc)}
     if error:

@@ -6,6 +6,7 @@ import asyncio
 from contextlib import redirect_stdout
 import json
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -22,18 +23,21 @@ pytestmark = pytest.mark.parametrize("environment", [True], indirect=True)
 
 
 @pytest.fixture
-def tracked(environment: tuple, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple:
+def tracked(
+    environment: tuple[Any, ...], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Any, ...]:
     owner_tests = Path(__file__).resolve().parents[3] / "plugins" / "agent-worktrees" / "tests"
     monkeypatch.syspath_prepend(str(owner_tests))
-    from _tracked_publication_fixtures import tracked_state
+    from _tracked_publication_fixtures import tracked_state  # type: ignore[import-not-found]
 
-    return tracked_state(environment[1]["scope"], tmp_path, monkeypatch)
+    return cast(tuple[Any, ...], tracked_state(environment[1]["scope"], tmp_path, monkeypatch))
 
 
 def call(
-    host: WorkspaceTools, target: dict, scope: dict, request: dict, phase: str,
-    command: str, body: str, event: str, *, use_json: bool = True,
-) -> tuple[int, dict]:
+    host: WorkspaceTools, target: dict[str, Any], scope: dict[str, Any], request: dict[str, Any],
+    phase: str, command: str, body: str, event: str, *, use_json: bool = True,
+    expected_head: str = "",
+) -> tuple[int, dict[str, Any]]:
     from agent_worktrees import __main__ as cli, output
 
     binding = TrackedPublication(
@@ -46,6 +50,8 @@ def call(
     else:
         argv += [{"APPROVED": "--approve", "CHANGES_REQUESTED": "--request-changes",
                   "COMMENTED": "--comment"}[event], "--body", body]
+        if expected_head:
+            argv += ["--expected-head", expected_head]
     if use_json:
         argv.append("--json")
     with output.capture_json_output() as stream:
@@ -57,7 +63,8 @@ def call(
 @pytest.mark.parametrize("transport", ["native", "gateway"])
 @pytest.mark.parametrize("surface", ["comment", "review", "commented", "vote"])
 def test_preview_exact_submit_and_original_recovery_after_restart_and_target_change(
-    environment: tuple, prepared_workspace: tuple, selection_workspace: tuple, tracked: tuple,
+    environment: tuple[Any, ...], prepared_workspace: tuple[Any, ...],
+    selection_workspace: tuple[Any, ...], tracked: tuple[Any, ...],
     monkeypatch: pytest.MonkeyPatch, transport: str, surface: str,
 ) -> None:
     from agent_worktrees import config as cfg, pr_ops
@@ -116,7 +123,8 @@ def test_preview_exact_submit_and_original_recovery_after_restart_and_target_cha
 @pytest.mark.parametrize("transport", ["native", "gateway"])
 @pytest.mark.parametrize("partial", ["unattempted-vote", "unknown-vote"])
 def test_partial_review_preserves_confirmed_text_and_never_resends_it(
-    environment: tuple, prepared_workspace: tuple, selection_workspace: tuple, tracked: tuple,
+    environment: tuple[Any, ...], prepared_workspace: tuple[Any, ...],
+    selection_workspace: tuple[Any, ...], tracked: tuple[Any, ...],
     transport: str, partial: str,
 ) -> None:
     from agent_pull_requests.review_executor import ReviewCandidateChanged
@@ -133,7 +141,7 @@ def test_partial_review_preserves_confirmed_text_and_never_resends_it(
     if partial == "unknown-vote":
         backend.vote_reply = "missing"
     else:
-        def refuse_vote(owner: object, action: dict) -> None:
+        def refuse_vote(owner: object, action: dict[str, Any]) -> None:
             if action["kind"] == "verdict":
                 raise ReviewCandidateChanged("synthetic changed policy before vote")
         backend.on_policy = refuse_vote
@@ -158,11 +166,12 @@ def test_partial_review_preserves_confirmed_text_and_never_resends_it(
 
 @pytest.mark.parametrize("changed", ["number", "repo", "endpoint", "provider", "principal", "source", "actions", "vote", "body", "noop", "rollback"])
 def test_mismatch_and_unsupported_composition_refuse_without_fallback_or_effects(
-    environment: tuple, prepared_workspace: tuple, selection_workspace: tuple, tracked: tuple,
+    environment: tuple[Any, ...], prepared_workspace: tuple[Any, ...],
+    selection_workspace: tuple[Any, ...], tracked: tuple[Any, ...],
     monkeypatch: pytest.MonkeyPatch, changed: str,
 ) -> None:
     from agent_worktrees import config as cfg
-    from _tracked_publication_fixtures import change_association
+    from _tracked_publication_fixtures import change_association  # type: ignore[import-not-found]
 
     store, _, _, attachment, backend, _ = environment
     gateway, _, native, _, _, _ = prepared_workspace
@@ -200,7 +209,8 @@ def test_mismatch_and_unsupported_composition_refuse_without_fallback_or_effects
 @pytest.mark.parametrize("transport", ["native", "gateway"])
 @pytest.mark.parametrize("lost", ["preview", "submit"])
 def test_lost_committed_result_recovers_original_key_without_reallocation_or_resend(
-    environment: tuple, prepared_workspace: tuple, selection_workspace: tuple, tracked: tuple,
+    environment: tuple[Any, ...], prepared_workspace: tuple[Any, ...],
+    selection_workspace: tuple[Any, ...], tracked: tuple[Any, ...],
     monkeypatch: pytest.MonkeyPatch, transport: str, lost: str,
 ) -> None:
     store, _, _, attachment, backend, _ = environment
@@ -212,8 +222,8 @@ def test_lost_committed_result_recovers_original_key_without_reallocation_or_res
     request = {"number": 42, "intent": draft, "source_attachment": attachment, "budget_seconds": 60}
     execute = native.operations.execute
 
-    def drop(operation: str, payload: dict, **kwargs: object) -> dict:
-        result = execute(operation, payload, **kwargs)
+    def drop(operation: str, payload: dict[str, Any], **kwargs: object) -> dict[str, Any]:
+        result: dict[str, Any] = execute(operation, payload, **kwargs)
         if operation == ("allocate" if lost == "preview" else "submit"):
             raise RuntimeError("synthetic lost committed result")
         return result
@@ -250,7 +260,8 @@ def test_lost_committed_result_recovers_original_key_without_reallocation_or_res
 
 @pytest.mark.parametrize("transport", ["native", "gateway"])
 def test_preparation_only_preview_and_recovery_survive_writer_and_preparer_withdrawal(
-    environment: tuple, prepared_workspace: tuple, selection_workspace: tuple, tracked: tuple,
+    environment: tuple[Any, ...], prepared_workspace: tuple[Any, ...],
+    selection_workspace: tuple[Any, ...], tracked: tuple[Any, ...],
     transport: str,
 ) -> None:
     store, _, _, attachment, backend, _ = environment
@@ -280,7 +291,8 @@ def test_preparation_only_preview_and_recovery_survive_writer_and_preparer_withd
 
 @pytest.mark.parametrize("transport", ["native", "gateway"])
 def test_submission_requires_the_original_committed_preview_not_only_valid_prepared_bytes(
-    environment: tuple, prepared_workspace: tuple, selection_workspace: tuple, tracked: tuple,
+    environment: tuple[Any, ...], prepared_workspace: tuple[Any, ...],
+    selection_workspace: tuple[Any, ...], tracked: tuple[Any, ...],
     transport: str,
 ) -> None:
     store, selected, _, attachment, backend, _ = environment
@@ -300,7 +312,8 @@ def test_submission_requires_the_original_committed_preview_not_only_valid_prepa
 
 @pytest.mark.parametrize("transport", ["native", "gateway"])
 def test_trailing_slash_endpoint_forms_keep_the_same_native_target(
-    environment: tuple, prepared_workspace: tuple, selection_workspace: tuple, tracked: tuple,
+    environment: tuple[Any, ...], prepared_workspace: tuple[Any, ...],
+    selection_workspace: tuple[Any, ...], tracked: tuple[Any, ...],
     transport: str,
 ) -> None:
     _, _, _, attachment, backend, _ = environment
@@ -320,4 +333,54 @@ def test_trailing_slash_endpoint_forms_keep_the_same_native_target(
     code, submitted = call(host, target, draft["scope"], request, "submit", "pr-comment", chosen["actions"][0]["body"], "")
     assert code == 0 and submitted["publication"]["response"]["result"]["status"] == "complete", submitted
     assert len([row for row in backend.calls if row[0] == "POST"]) == 1
+    asyncio.run(gateway.drain(timeout=2))
+
+
+def test_tracked_review_enforces_cli_expected_head_on_preview_and_submit(
+    environment: tuple[Any, ...], prepared_workspace: tuple[Any, ...],
+    selection_workspace: tuple[Any, ...], tracked: tuple[Any, ...],
+) -> None:
+    store, _, _, attachment, backend, _ = environment
+    gateway, _, native, _, _, _ = prepared_workspace
+    draft, _ = selection_workspace
+    target, _, _ = tracked
+    host = WorkspaceTools(native)
+    request = {
+        "number": 42, "intent": draft, "source_attachment": attachment, "budget_seconds": 60,
+    }
+    body = draft["actions"][0]["body"]
+    real_head = draft["revision"]["head_sha"]
+    wrong_head = ("0" if real_head[0] != "0" else "1") + real_head[1:]
+
+    before = store.path.read_bytes()
+    code, bad_preview = call(
+        host, target, draft["scope"], request, "preview", "pr-review", body, "APPROVED",
+        expected_head=wrong_head,
+    )
+    assert code == 1 and "expected_head" in bad_preview["error"]
+    assert store.path.read_bytes() == before and backend.calls == []
+
+    code, preview = call(
+        host, target, draft["scope"], request, "preview", "pr-review", body, "APPROVED",
+        expected_head=real_head.upper(),
+    )
+    assert code == 0 and backend.calls == [], preview
+    chosen = preview["publication"]["response"]["result"]["intent"]
+    final_body = chosen["actions"][0]["body"]
+    submission = {**request, "intent": chosen}
+
+    code, bad_submit = call(
+        host, target, draft["scope"], submission, "submit", "pr-review", final_body, "APPROVED",
+        expected_head=wrong_head,
+    )
+    assert code == 1 and "expected_head" in bad_submit["error"]
+    assert backend.calls == []
+
+    code, submitted = call(
+        host, target, draft["scope"], submission, "submit", "pr-review", final_body, "APPROVED",
+        expected_head=real_head,
+    )
+    assert code == 0, submitted
+    assert submitted["publication"]["response"]["result"]["status"] == "complete", submitted
+    assert [row[0] for row in backend.calls if row[0] != "GET"] == ["POST", "PUT"]
     asyncio.run(gateway.drain(timeout=2))
