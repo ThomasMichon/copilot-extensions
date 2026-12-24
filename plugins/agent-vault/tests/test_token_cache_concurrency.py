@@ -267,3 +267,28 @@ def test_implicit_az_profile_switch_while_waiting_on_lock_returns_mismatch(
     assert res["code"] == "az_profile_mismatch"
 
 
+def test_zero_and_negative_jwt_exp_are_rejected_as_expired(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+    import json
+
+    monkeypatch.delenv(TOKEN_CACHE_DISABLE_ENV, raising=False)
+    store = TokenCacheStore(cache_dir=tmp_path / "zero-exp")
+    now = time.time()
+    for exp_val in (0, -1):
+        hdr = base64.urlsafe_b64encode(b'{"alg":"none"}').decode("ascii").rstrip("=")
+        pay = base64.urlsafe_b64encode(
+            json.dumps({"exp": exp_val}).encode("utf-8"),
+        ).decode("ascii").rstrip("=")
+        jwt = f"{hdr}.{pay}.sig"
+        assert token_cache._jwt_expiry_epoch(jwt) == float(exp_val)
+        parsed_tok, _ = token_cache.parse_az_token_json(
+            json.dumps({"accessToken": jwt, "expires_on": int(now + 3600)}),
+            now=now,
+        )
+        assert parsed_tok is None
+        assert store.put("custom", f"res-{exp_val}", jwt, now + 3600.0, profile_fp="", now=now) is None
+
+
+

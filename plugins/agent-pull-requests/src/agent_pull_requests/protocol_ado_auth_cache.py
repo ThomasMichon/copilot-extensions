@@ -392,7 +392,7 @@ def _jwt_expiry_epoch(token: str) -> float | None:
     except (ValueError, UnicodeDecodeError):
         return None
     exp = obj.get("exp") if isinstance(obj, dict) else None
-    if _is_finite_number(exp) and float(exp) > 0:
+    if _is_finite_number(exp):
         return float(exp)
     return None
 
@@ -412,12 +412,12 @@ def _parse_az_token_json(stdout: str, *, now: float) -> tuple[str | None, float]
         return None, 0.0
     candidates: list[float] = []
     raw_exp = data.get("expires_on")
-    if _is_finite_number(raw_exp) and float(raw_exp) > 0:
+    if _is_finite_number(raw_exp):
         candidates.append(float(raw_exp))
-    elif isinstance(raw_exp, str) and raw_exp.strip().isdigit():
-        parsed_int = int(raw_exp.strip())
-        if parsed_int > 0:
-            candidates.append(float(parsed_int))
+    elif isinstance(raw_exp, str):
+        stripped = raw_exp.strip()
+        if stripped.isdigit() or (stripped.startswith("-") and stripped[1:].isdigit()):
+            candidates.append(float(int(stripped)))
     jwt_exp = _jwt_expiry_epoch(token)
     if jwt_exp is not None:
         candidates.append(jwt_exp)
