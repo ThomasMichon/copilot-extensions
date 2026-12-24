@@ -794,8 +794,8 @@ def test_token_cache_refused_over_loopback_tcp_and_cli_falls_back_to_disk(
     now = time.time()
     assert store.put("custom", "res-tcp", "secret-tok", now + 600.0, profile_fp="", now=now)
 
-    # Loopback TCP and unknown transports cannot read, write, or invalidate cached tokens.
-    for bad_transport in ("tcp", "unknown"):
+    # Loopback TCP, default-DACL Windows named pipe, and unknown transports are all refused.
+    for bad_transport in ("tcp", "pipe", "unknown"):
         for req in (
             {"action": "token-cache", "op": "get", "provider": "custom", "resource": "res-tcp"},
             {
@@ -817,30 +817,33 @@ def test_token_cache_refused_over_loopback_tcp_and_cli_falls_back_to_disk(
             assert resp["error"] == "token_cache_requires_owner_ipc"
             assert resp["retryable"] is True
 
-    # Seeded token remains intact after refused TCP put/invalidate attempts.
+    # Seeded token remains intact after refused TCP/pipe put/invalidate attempts.
     hit_after = store.get("custom", "res-tcp", profile_fp="", now=now + 1.0)
     assert hit_after is not None and hit_after[0] == "secret-tok"
 
-    # VaultService.handle_request passes transport through and refuses loopback TCP.
+    # VaultService.handle_request passes transport through and refuses TCP and named pipe.
     from agent_vault.service import VaultService
 
     svc = VaultService()
     svc._token_cache = store
-    svc_tcp = svc.handle_request(
-        {"action": "token-cache", "op": "get", "provider": "custom", "resource": "res-tcp"},
-        peer="127.0.0.1:54321",
-        transport="tcp",
-    )
-    assert svc_tcp["ok"] is False and svc_tcp["error"] == "token_cache_requires_owner_ipc"
-
-    # Owner-scoped transports (unix, pipe) are permitted.
-    for good_transport in ("unix", "pipe"):
-        ok_resp = handle_service_request(
-            store,
+    for refused in ("tcp", "pipe"):
+        svc_refused = svc.handle_request(
             {"action": "token-cache", "op": "get", "provider": "custom", "resource": "res-tcp"},
-            transport=good_transport,
+            peer="127.0.0.1:54321",
+            transport=refused,
         )
-        assert ok_resp["ok"] is True and ok_resp["access_token"] == "secret-tok"
+        assert (
+            svc_refused["ok"] is False
+            and svc_refused["error"] == "token_cache_requires_owner_ipc"
+        )
+
+    # Only owner-gated 0600 AF_UNIX transport is admitted for service token-cache IPC.
+    ok_resp = handle_service_request(
+        store,
+        {"action": "token-cache", "op": "get", "provider": "custom", "resource": "res-tcp"},
+        transport="unix",
+    )
+    assert ok_resp["ok"] is True and ok_resp["access_token"] == "secret-tok"
 
     # token_cache_cli falls back cleanly to protected disk cache on owner-IPC refusal.
     monkeypatch.setattr(

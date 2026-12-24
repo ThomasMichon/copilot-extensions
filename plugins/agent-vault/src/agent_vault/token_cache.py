@@ -49,7 +49,8 @@ DEFAULT_MAX_TTL_S = 900.0
 DEFAULT_EXPIRY_MARGIN_S = 300.0
 DEFAULT_MINT_TIMEOUT_S = 25.0
 SUPPORTED_MINT_PROVIDERS: frozenset[str] = frozenset({"az"})
-TOKEN_CACHE_ALLOWED_TRANSPORTS: frozenset[str] = frozenset({"unix", "pipe"})
+# Match cutover.OWNER_GATED_TRANSPORTS: only 0600 AF_UNIX is proven single-user gated.
+TOKEN_CACHE_ALLOWED_TRANSPORTS: frozenset[str] = frozenset({"unix"})
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
