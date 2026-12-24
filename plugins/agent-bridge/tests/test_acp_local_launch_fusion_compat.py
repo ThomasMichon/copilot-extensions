@@ -33,28 +33,33 @@ def _setup_command(native: list[str]) -> list[str]:
 
 
 @pytest.mark.parametrize(
-    ("native", "expected"),
+    "native",
     [
-        (
-            ["--model", "auto", "--fusion-tier", "high", "--experimental"],
-            ["--model", "auto", "--experimental", "--acp", "--stdio"],
-        ),
-        (
-            ["--model", "auto", "--fusion-tier=max", "--experimental"],
-            ["--model", "auto", "--experimental", "--acp", "--stdio"],
-        ),
-        (
-            ["--name", "--fusion-tier", "--fusion-tier", "high", "--", "--fusion-tier", "literal"],
-            ["--name", "--fusion-tier", "--acp", "--stdio", "--", "--fusion-tier", "literal"],
-        ),
+        ["--model", "auto", "--fusion-tier", "high", "--experimental"],
+        ["--model", "auto", "--fusion-tier=max", "--experimental"],
+        ["--name", "--fusion-tier", "--fusion-tier", "high", "--", "--fusion-tier", "literal"],
     ],
 )
-def test_append_strips_ambient_fusion_tier_when_adding_acp(
+def test_append_reports_clear_conflict_when_envelope_contains_fusion_tier(
     native: list[str],
-    expected: list[str],
 ) -> None:
-    result = append_local_launch_arguments(_setup_command(native), ["--acp", "--stdio"])
-    assert json.loads(result[-1]) == {"args": expected}
+    with pytest.raises(RuntimeError, match="Incompatible '--fusion-tier' option"):
+        append_local_launch_arguments(_setup_command(native), ["--acp", "--stdio"])
+
+
+def test_append_allows_literal_fusion_tier_values_and_post_terminator_data() -> None:
+    native = ["--name", "--fusion-tier", "--experimental", "--", "--fusion-tier", "literal"]
+    result = append_local_launch_arguments(
+        _setup_command(native),
+        ["--acp", "--stdio", "--model", "explicit-model"],
+    )
+    assert json.loads(result[-1]) == {
+        "args": [
+            "--name", "--fusion-tier", "--experimental",
+            "--acp", "--stdio", "--model", "explicit-model",
+            "--", "--fusion-tier", "literal",
+        ]
+    }
 
 
 @pytest.mark.parametrize(
@@ -73,14 +78,7 @@ def test_append_preserves_fusion_tier_when_acp_option_is_not_added(
     assert json.loads(result[-1]) == {"args": [*native, *additions]}
 
 
-def test_append_preserves_explicit_caller_arguments_and_rejects_dangling_fusion_tier() -> None:
-    result = append_local_launch_arguments(
-        _setup_command(["--fusion-tier", "high", "--experimental"]),
-        ["--acp", "--stdio", "--model", "explicit-model"],
-    )
-    assert json.loads(result[-1]) == {
-        "args": ["--experimental", "--acp", "--stdio", "--model", "explicit-model"]
-    }
+def test_append_rejects_dangling_fusion_tier_before_acp_conflict_check() -> None:
     with pytest.raises(RuntimeError, match="--fusion-tier requires a value"):
         append_local_launch_arguments(_setup_command(["--fusion-tier"]), ["--acp", "--stdio"])
 
@@ -120,7 +118,7 @@ async def test_local_existing_worktree_resolve_passes_bridge_and_retries_legacy(
 
 
 @pytest.mark.asyncio
-async def test_remote_existing_worktree_resolve_passes_bridge_and_retries_legacy() -> None:
+async def test_remote_existing_worktree_resolve_omits_bridge_flag() -> None:
     plan = {"launch": {"worktree_id": "wt-1", "work_dir": "/d"}}
     target = SpawnTarget(
         type="ssh",
@@ -130,23 +128,17 @@ async def test_remote_existing_worktree_resolve_passes_bridge_and_retries_legacy
         native_resume_id="native-original",
     )
     manager = SimpleNamespace(
-        exec_command=AsyncMock(side_effect=[
-            SimpleNamespace(
-                timed_out=False, exit_code=2, stdout="", stderr="unrecognized arguments: --bridge",
-            ),
-            SimpleNamespace(
-                timed_out=False, exit_code=0, stdout=json.dumps(plan), stderr="",
-            ),
-        ]),
+        exec_command=AsyncMock(return_value=SimpleNamespace(
+            timed_out=False, exit_code=0, stdout=json.dumps(plan), stderr="",
+        )),
     )
     out = await _resolve_worktree_remote(manager, target)
     assert out == plan
-    assert manager.exec_command.await_count == 2
-    first_cmd = cast(str, manager.exec_command.await_args_list[0].args[1])
-    second_cmd = cast(str, manager.exec_command.await_args_list[1].args[1])
-    assert "--worktree-id wt-1" in first_cmd and "--bridge" in first_cmd
-    assert "--native-resume-session native-original" in first_cmd
-    assert "--bridge" not in second_cmd
+    assert manager.exec_command.await_count == 1
+    cmd = cast(str, manager.exec_command.await_args_list[0].args[1])
+    assert "--worktree-id wt-1" in cmd
+    assert "--native-resume-session native-original" in cmd
+    assert "--bridge" not in cmd
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows Worktrees envelope producer+consumer path")

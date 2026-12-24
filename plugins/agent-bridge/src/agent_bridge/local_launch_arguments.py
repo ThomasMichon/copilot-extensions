@@ -165,26 +165,16 @@ def _adds_acp_option(arguments: list[str]) -> bool:
     return False
 
 
-def _strip_acp_incompatible_options(native_prefix: list[str]) -> list[str]:
-    """Drop ambient Worktrees options (such as ``--fusion-tier``) rejected with ``--acp``."""
-    cleaned: list[str] = []
+def _has_fusion_tier_option(native_prefix: list[str]) -> bool:
+    """True when *native_prefix* (pre-``--``) carries ``--fusion-tier`` as an option."""
     index = 0
     while index < len(native_prefix):
         token = native_prefix[index]
-        if token == "--fusion-tier":
-            index += 2
-            continue
-        if token.startswith("--fusion-tier="):
-            index += 1
-            continue
+        if token == "--fusion-tier" or token.startswith("--fusion-tier="):
+            return True
         takes_value = token in NATIVE_VALUE_OPTIONS or token == "-C"
-        if takes_value:
-            cleaned.extend(native_prefix[index:index + 2])
-            index += 2
-        else:
-            cleaned.append(token)
-            index += 1
-    return cleaned
+        index += 2 if takes_value else 1
+    return False
 
 
 def _insert_native_options(native: list[str], arguments: list[str]) -> list[str]:
@@ -194,12 +184,13 @@ def _insert_native_options(native: list[str], arguments: list[str]) -> list[str]
         if takes_value and index + 1 >= len(native):
             raise RuntimeError(f"Invalid worktree native argument envelope: {native[index]} requires a value")
         index += 2 if takes_value else 1
-    prefix = (
-        _strip_acp_incompatible_options(native[:index])
-        if _adds_acp_option(arguments)
-        else native[:index]
-    )
-    return [*prefix, *arguments, *native[index:]]
+    if _adds_acp_option(arguments) and _has_fusion_tier_option(native[:index]):
+        raise RuntimeError(
+            "Incompatible '--fusion-tier' option in worktree launch plan cannot be used "
+            "with '--acp'; remove explicit '--fusion-tier' from the launch profile/template "
+            "or update agent-worktrees"
+        )
+    return [*native[:index], *arguments, *native[index:]]
 
 
 def append_local_launch_arguments(

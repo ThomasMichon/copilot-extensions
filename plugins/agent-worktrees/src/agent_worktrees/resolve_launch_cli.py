@@ -938,6 +938,7 @@ def _resolve_new_context(context: ResolveLaunchContext) -> int:
             profile=context.profile,
             profile_is_explicit=context.profile_is_explicit,
             no_mux=getattr(args, "no_mux", False),
+            kind="bridge" if getattr(args, "bridge", False) else "session",
             parent_session=getattr(args, "parent_session", None),
             caller_worktree=getattr(args, "caller_worktree", None),
             owner_ref=getattr(args, "owner_ref", None),

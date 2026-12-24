@@ -6,6 +6,7 @@ import argparse
 import dataclasses
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
@@ -313,3 +314,53 @@ def test_resolve_noninteractive_native_resume_preview_omits_fusion_flags(
     assert "--model" not in native
     assert "--allow-all" not in native
     assert "--experimental" in native
+
+
+@pytest.mark.parametrize(("bridge", "expected_kind"), [(True, "bridge"), (False, "session")])
+def test_resolve_non_json_new_forwards_bridge_kind_to_worktree_creation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bridge: bool,
+    expected_kind: str,
+) -> None:
+    from agent_worktrees import resolve_launch_cli
+
+    config = _normalized_config(tmp_path, "Linux")
+    captured_kinds: list[str] = []
+
+    def fake_create(
+        _config: cfg.Config,
+        *,
+        kind: str = "session",
+        **_kwargs: Any,
+    ) -> dict[str, object]:
+        captured_kinds.append(kind)
+        return {"launch": {"work_dir": str(tmp_path / "worktrees" / "wt-new"), "cmd": ["copilot"]}}
+
+    monkeypatch.setattr(resolve_launch_cli, "_preflight_launch", lambda *_a, **_kw: LaunchPreflight())
+    monkeypatch.setattr(resolve_launch_cli, "_create_worktree_core", fake_create)
+    monkeypatch.setattr(resolve_launch_cli, "_emit_plan", lambda _plan: None)
+    monkeypatch.setattr(
+        "agent_worktrees.creation_identity.new_machine_identity",
+        lambda _cfg, _mode: SimpleNamespace(machine="test", environment="linux"),
+    )
+    monkeypatch.setattr(
+        resolve_launch_cli,
+        "prospective_session_worktree_id",
+        lambda _ident, _ts, _suffix: "wt-new",
+    )
+
+    args = argparse.Namespace(
+        dry_run=False,
+        no_mux=True,
+        bridge=bridge,
+        recovery=False,
+        parent_session=None,
+        caller_worktree=None,
+        owner_ref=None,
+        seed=None,
+        defer_projections=False,
+        copilot_args=[],
+    )
+    assert resolve_launch_cli._resolve_new(config, args) == 0
+    assert captured_kinds == [expected_kind]

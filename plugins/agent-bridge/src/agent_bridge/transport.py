@@ -213,9 +213,8 @@ async def _resolve_worktree(
     else:
         base_args.append("--new")
 
-    # --bridge declares an ACP Bridge launch (and with --new marks an
-    # agent-owned worktree); optional caller metadata records creation origin.
-    # A stale resolver must not retry by dropping supplied caller metadata.
+    # --bridge declares ACP launch intent (and kind=bridge with --new);
+    # stale resolvers never retry by dropping supplied caller metadata.
     bridge_extra: list[str] = ["--bridge"]
     if creating_new:
         if target.caller_worktree:
@@ -415,15 +414,16 @@ async def _resolve_worktree_remote(
     else:
         base_args.append("--new")
 
-    # --bridge declares an ACP Bridge launch; new-worktree extras carry
-    # caller ownership metadata. The legacy fallback is limited to requests
-    # with no caller ownership metadata.
-    bridge_extra: list[str] = ["--bridge"]
+    # Only remote creation sends `--bridge` (existing lookups discard the
+    # command; SSH launch already passes `--acp --stdio`). Legacy fallback
+    # never drops caller ownership metadata.
+    new_extra: list[str] = []
     if creating_new:
+        new_extra.append("--bridge")
         if target.caller_worktree:
-            bridge_extra.extend(["--caller-worktree", target.caller_worktree])
+            new_extra.extend(["--caller-worktree", target.caller_worktree])
         if target.caller_owner_ref:
-            bridge_extra.extend(["--owner-ref", target.caller_owner_ref])
+            new_extra.extend(["--owner-ref", target.caller_owner_ref])
 
     async def _run(extra: list[str]) -> Any:
         cmd = " ".join(shlex.quote(a) for a in base_args + extra)
@@ -436,13 +436,13 @@ async def _resolve_worktree_remote(
             )
         return await manager.exec_command(target.host, cmd, timeout=timeout, **options)
 
-    result = await _run(bridge_extra)
-    if not result.timed_out and bridge_extra and can_retry_legacy_resolve(
+    result = await _run(new_extra)
+    if creating_new and not result.timed_out and new_extra and can_retry_legacy_resolve(
         exit_code=result.exit_code,
         stdout=result.stdout or "",
         stderr=result.stderr or "",
-        caller_owner_ref=target.caller_owner_ref if creating_new else None,
-        caller_worktree=target.caller_worktree if creating_new else None,
+        caller_owner_ref=target.caller_owner_ref,
+        caller_worktree=target.caller_worktree,
     ):
         log.info("remote %s lacks new resolve flags; retrying bare", target.host)
         result = await _run([])
