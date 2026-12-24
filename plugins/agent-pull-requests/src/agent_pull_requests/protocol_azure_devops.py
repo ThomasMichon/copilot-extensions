@@ -456,7 +456,7 @@ class AzureDevOpsProtocolDriver:
                 checks = [*checks, *pe.get("evaluations", [])]
                 blocking_unmet = list(pe.get("blocking_unmet") or [])
                 state = _combine_ado_checks_and_policy_state(status_state, str(pe.get("policy_state") or ""))
-        return {
+        result: dict[str, Any] = {
             "repo": repo,
             "number": number,
             "head_sha": head_sha,
@@ -467,6 +467,23 @@ class AzureDevOpsProtocolDriver:
             "policy_evaluations_available": policy_available,
             "provider": "azure-devops",
         }
+        if config.policy_config is not None:
+            from .policy_extensions import evaluate_pr_policies
+
+            raw_revs = pr.get("reviewers")
+            revs = _normalize_ado_reviewers(raw_revs if isinstance(raw_revs, list) else [])
+            return evaluate_pr_policies(
+                result,
+                policy_config=config.policy_config,
+                reviewers=revs,
+                status={
+                    "state": str(pr.get("status") or ""),
+                    "isDraft": bool(pr.get("isDraft", False)),
+                    "autoComplete": bool(pr.get("autoCompleteSetBy")),
+                    "iteration_id": latest_iter,
+                },
+            )
+        return result
 
     def get_policy_evaluations(
         self, repo: str, number: int, *, project_id: str = "",

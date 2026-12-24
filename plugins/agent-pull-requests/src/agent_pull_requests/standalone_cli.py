@@ -509,6 +509,8 @@ def normalize_check_rows(repo: str, number: int, payload: dict[str, Any]) -> lis
                 row["evaluation_id"] = str(item["evaluation_id"])
             if item.get("description"):
                 row["description"] = str(item["description"])
+            if item.get("policy_kind"):
+                row["policy_kind"] = str(item["policy_kind"])
             rows.append(row)
         return rows
     rows.append({

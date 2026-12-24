@@ -75,13 +75,13 @@ def derive_ado_checks_state(
     for _, item in latest_by_context.values():
         raw_state = str(item.get("state") or "").lower()
         ctx = item.get("context") or {}
-        name = (
-            f"{ctx.get('genre', '')}/{ctx.get('name', '')}".strip("/")
-            if isinstance(ctx, dict)
-            else ""
-        )
+        ctx_genre = str(ctx.get("genre") or "") if isinstance(ctx, dict) else ""
+        ctx_name = str(ctx.get("name") or "") if isinstance(ctx, dict) else ""
+        name = f"{ctx_genre}/{ctx_name}".strip("/")
         checks.append({
             "name": name,
+            "context_genre": ctx_genre,
+            "context_name": ctx_name,
             "status": raw_state,
             "conclusion": raw_state,
             "url": str(item.get("targetUrl") or ""),
@@ -188,6 +188,7 @@ def normalize_ado_policy_evaluations(
         is_expired = bool(ctx.get("isExpired", False))
         rows.append({
             "name": name,
+            "settings_name": settings_name,
             "status": ev_status,
             "conclusion": ev_status,
             "url": build_url,
