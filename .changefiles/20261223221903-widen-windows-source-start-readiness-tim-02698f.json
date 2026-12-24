@@ -1,0 +1,9 @@
+{
+  "comment": "Widen Windows source_start readiness timeout to 150s inside the 180s start callback budget while keeping 90s on POSIX",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}
