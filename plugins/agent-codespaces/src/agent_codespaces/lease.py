@@ -439,23 +439,27 @@ def heartbeat(codespace: str, ttl: float = DEFAULT_TTL) -> bool:
     """Refresh the local heartbeat and best-effort renew any L2 token."""
     with _lease_lock():
         leases = _prune(_read_leases(), ttl)
-        lease = leases.get(codespace)
-        if not lease:
+        held = leases.get(codespace)
+        if not held:
             return False
-        token = lease.lease_token
+        token = held.lease_token
     new_token = ""
     if token:
         res = coordination.renew(codespace, token)
         if res.ok:
             new_token = res.token
     with _lease_lock():
-        leases = _prune(_read_leases(), ttl)
-        lease = leases.get(codespace)
-        if not lease:
+        # Read unpruned records on writeback so a slow L2 renewal that rotated
+        # the shared fencing token is never dropped when crossing the local TTL.
+        leases = _read_leases()
+        current = leases.get(codespace)
+        if not current:
             return False
-        lease.heartbeat_at = time.time()
+        if token and current.lease_token != token:
+            return False
+        current.heartbeat_at = time.time()
         if new_token:
-            lease.lease_token = new_token
+            current.lease_token = new_token
         _write_leases(leases)
         return True
 
