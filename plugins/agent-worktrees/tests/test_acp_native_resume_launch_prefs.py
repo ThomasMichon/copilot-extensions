@@ -1,0 +1,315 @@
+"""Tests that ACP producer launch intent suppresses incompatible ambient preferences."""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+
+from agent_worktrees import __main__ as m
+from agent_worktrees import config as cfg
+from agent_worktrees import copilot_launch_prefs as launch_prefs
+from agent_worktrees import resolve_cli, sessions, tracking
+from agent_worktrees.launch_preflight import LaunchPreflight
+from agent_worktrees.session_model_state import SessionModelSelection
+
+
+def _write_fusion_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = tmp_path / "home"
+    (home / ".copilot").mkdir(parents=True, exist_ok=True)
+    (home / ".copilot" / "settings.json").write_text(
+        json.dumps({
+            "model": "auto",
+            "effortLevel": "medium",
+            "fusionTier": "high",
+            "contextTier": "long_context",
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("COPILOT_HOME", raising=False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr(getattr(launch_prefs, "Path"), "home", classmethod(lambda cls: home))
+    return home
+
+
+def _native_args(cmd: list[str]) -> list[str]:
+    if "-NativeArgumentsJson" in cmd:
+        raw = cmd[cmd.index("-NativeArgumentsJson") + 1]
+        payload = json.loads(raw)
+        assert isinstance(payload, dict)
+        args = payload["args"]
+        assert isinstance(args, list)
+        return [str(item) for item in args]
+    return list(cmd)
+
+
+def _normalized_config(tmp_path: Path, platform_name: str) -> cfg.Config:
+    plat = "windows" if platform_name == "Windows" else "linux"
+    return cfg.Config(
+        srcroot=str(tmp_path),
+        machine="test",
+        platform=plat,
+        repo_name="example",
+        repos={
+            "example": cfg.RepoConfig(
+                anchor=str(tmp_path / "anchor"),
+                worktree_root=str(tmp_path / "worktrees"),
+            )
+        },
+    )
+
+
+@pytest.mark.parametrize("platform_name", ["Windows", "Linux"])
+@pytest.mark.parametrize("intent", ["native-resume", "bridge", "acp-kwarg"])
+def test_acp_launch_intent_suppresses_fusion_and_ambient_prefs_while_keeping_envelope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    platform_name: str,
+    intent: str,
+) -> None:
+    _write_fusion_settings(tmp_path, monkeypatch)
+    monkeypatch.setattr(m.platform, "system", lambda: platform_name)
+    workspace = tmp_path / "worktrees" / "wt-1"
+    workspace.mkdir(parents=True)
+    args = argparse.Namespace(
+        copilot_args=["--model", "explicit-caller-model"],
+        recovery=True,
+        native_resume_session="retained-head" if intent == "native-resume" else None,
+        bridge=(intent == "bridge"),
+    )
+    persisted = SessionModelSelection(
+        model="auto",
+        fusion_tier="high",
+        context_tier="long_context",
+    )
+    cmd = m._build_launch_cmd(
+        _normalized_config(tmp_path, platform_name),
+        args,
+        str(workspace),
+        preflight=LaunchPreflight(),
+        resume_session="retained-head" if intent == "native-resume" else None,
+        session_model=persisted,
+        acp=(intent == "acp-kwarg"),
+    )
+    if platform_name == "Windows":
+        assert "-ExecutionDirectory" in cmd
+        assert "-NativeArgumentsJson" in cmd
+    else:
+        assert "--execution-directory" in cmd
+    native = _native_args(cmd)
+    assert "--fusion-tier" not in native
+    assert "--reasoning-effort" not in native
+    assert native[native.index("--context") + 1] == "long_context"
+    assert "--allow-all" not in native
+    assert "--experimental" in native
+    assert native.count("--model") == 1
+    assert native[native.index("--model") + 1] == "explicit-caller-model"
+
+
+@pytest.mark.parametrize("platform_name", ["Windows", "Linux"])
+def test_fresh_non_acp_launch_still_forwards_fusion_settings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    platform_name: str,
+) -> None:
+    _write_fusion_settings(tmp_path, monkeypatch)
+    monkeypatch.setattr(m.platform, "system", lambda: platform_name)
+    workspace = tmp_path / "worktrees" / "wt-fresh"
+    workspace.mkdir(parents=True)
+    args = argparse.Namespace(copilot_args=[], recovery=True, bridge=False)
+    cmd = m._build_launch_cmd(
+        _normalized_config(tmp_path, platform_name),
+        args,
+        str(workspace),
+        preflight=LaunchPreflight(),
+    )
+    native = _native_args(cmd)
+    assert "--allow-all" in native
+    assert "--experimental" in native
+    assert native[native.index("--model") + 1] == "auto"
+    assert native[native.index("--fusion-tier") + 1] == "high"
+    assert native[native.index("--context") + 1] == "long_context"
+
+
+def test_resolve_json_native_resume_preview_omits_fusion_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_fusion_settings(tmp_path, monkeypatch)
+    anchor = tmp_path / "anchor"
+    workspace = tmp_path / "worktrees" / "wt-retained"
+    tracking_dir = tmp_path / "tracking"
+    anchor.mkdir(parents=True)
+    workspace.mkdir(parents=True)
+    tracking_dir.mkdir(parents=True)
+    yaml_path = tracking_dir / "wt-retained.yaml"
+    yaml_path.write_text("worktree_id: wt-retained\n", encoding="utf-8")
+
+    record = tracking.WorktreeRecord(
+        worktree_id="wt-retained",
+        branch="worktree/wt-retained",
+        worktree_path=str(workspace),
+        repo="example",
+        machine="test",
+        platform="windows",
+        started_at="2026-12-01T00:00:00Z",
+        last_resumed_at="2026-12-01T00:00:00Z",
+        resume_count=1,
+        title="",
+        status="active",
+        completed_at=None,
+        model_selection=SessionModelSelection(
+            model="auto",
+            fusion_tier="high",
+            context_tier="long_context",
+        ),
+        sessions=[
+            tracking.SessionEntry(
+                session_id="native-original",
+                started_at="2026-12-01T00:00:00Z",
+                model_selection=SessionModelSelection(
+                    model="auto",
+                    fusion_tier="high",
+                    context_tier="long_context",
+                ),
+            ),
+        ],
+    )
+    record._loaded_from = yaml_path
+    config = dataclasses.replace(_normalized_config(tmp_path, "Windows"), platform="windows")
+    monkeypatch.setattr(m.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(cfg, "load_config", lambda **_kw: config)
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: tracking_dir)
+    monkeypatch.setattr(cfg, "peek_base_repo", lambda: False)
+    monkeypatch.setattr(resolve_cli, "_select_target", lambda state, c: (c, True))
+    monkeypatch.setattr(resolve_cli, "_relocate_active_project_for_worktree", lambda _wid: False)
+    monkeypatch.setattr("agent_worktrees.worktree_identity._resolve_worktree_id", lambda wid: wid)
+    monkeypatch.setattr(tracking, "load_record", lambda _p: record)
+    monkeypatch.setattr("agent_worktrees.checkout_hydration_auto.json_entry_refusal", lambda *_a, **_kw: None)
+    monkeypatch.setattr(resolve_cli, "_preflight_launch", lambda *_a, **_kw: LaunchPreflight())
+    monkeypatch.setattr("agent_worktrees.execution_spaces.require_record_mutation", lambda *_a, **_kw: None)
+    monkeypatch.setattr(sessions, "verify_worktree_active", lambda _r: sessions.LiveVerdict())
+    monkeypatch.setattr(resolve_cli, "seed_for_attempt", lambda *_a, **_kw: None)
+    monkeypatch.setattr(resolve_cli, "_build_env", lambda *_a, **_kw: {})
+    monkeypatch.setattr(resolve_cli, "_repo_session_env", lambda *_a, **_kw: {})
+    monkeypatch.setattr(resolve_cli, "native_resume_correlation", lambda *_a, **_kw: None)
+
+    args = argparse.Namespace(
+        json=True,
+        dry_run=True,
+        no_resume=True,
+        no_mux=True,
+        worktree_id="wt-retained",
+        native_resume_session="native-original",
+        bridge=False,
+        new_worktree=False,
+        auto=False,
+        base=False,
+        bare_resume=False,
+        restore=False,
+        recovery=True,
+        machine=None,
+        environment=None,
+        profile=None,
+        codename=None,
+        seed=None,
+        seed_id=None,
+        preserve_seed_id=None,
+        copilot_args=[],
+    )
+    emitted: list[dict[str, Any]] = []
+    monkeypatch.setattr("agent_worktrees.output._json_output", emitted.append)
+    rc = resolve_cli.cmd_resolve(args)
+    assert rc == 0
+    assert len(emitted) == 1
+    launch = cast(dict[str, Any], emitted[0]["launch"])
+    cmd = cast(list[str], launch["cmd"])
+    assert "-NativeArgumentsJson" in cmd
+    native = _native_args(cmd)
+    assert "--fusion-tier" not in native
+    assert "--model" not in native
+    assert "--reasoning-effort" not in native
+    assert native[native.index("--context") + 1] == "long_context"
+    assert "--allow-all" not in native
+    assert "--experimental" in native
+
+
+def test_resolve_noninteractive_native_resume_preview_omits_fusion_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import resolve_launch_cli
+
+    _write_fusion_settings(tmp_path, monkeypatch)
+    workspace = tmp_path / "worktrees" / "wt-retained"
+    tracking_dir = tmp_path / "tracking"
+    workspace.mkdir(parents=True)
+    tracking_dir.mkdir(parents=True)
+    yaml_path = tracking_dir / "wt-retained.yaml"
+    yaml_path.write_text("worktree_id: wt-retained\n", encoding="utf-8")
+    record = tracking.WorktreeRecord(
+        worktree_id="wt-retained",
+        branch="worktree/wt-retained",
+        worktree_path=str(workspace),
+        repo="example",
+        machine="test",
+        platform="windows",
+        started_at="2026-12-01T00:00:00Z",
+        last_resumed_at="2026-12-01T00:00:00Z",
+        resume_count=1,
+        title="",
+        status="active",
+        completed_at=None,
+        model_selection=SessionModelSelection(model="auto", fusion_tier="high"),
+    )
+    record._loaded_from = yaml_path
+    config = dataclasses.replace(_normalized_config(tmp_path, "Windows"), platform="windows")
+    captured: list[list[str]] = []
+    real_build = m._build_launch_cmd
+
+    def spy_build(*a: Any, **kw: Any) -> list[str]:
+        built = real_build(*a, **kw)
+        captured.append(built)
+        return built
+
+    monkeypatch.setattr(m.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(m, "_build_launch_cmd", spy_build)
+    monkeypatch.setattr(resolve_launch_cli, "_preflight_launch", lambda *_a, **_kw: LaunchPreflight())
+    monkeypatch.setattr("agent_worktrees.execution_spaces.require_record_mutation", lambda *_a, **_kw: None)
+    monkeypatch.setattr("agent_worktrees.checkout_hydration_auto.entry_refusal", lambda *_a, **_kw: None)
+    monkeypatch.setattr(resolve_launch_cli, "seed_for_attempt", lambda *_a, **_kw: None)
+    monkeypatch.setattr(resolve_launch_cli, "_build_env", lambda *_a, **_kw: {})
+    monkeypatch.setattr(resolve_launch_cli, "_repo_session_env", lambda *_a, **_kw: {})
+    monkeypatch.setattr(resolve_launch_cli, "native_resume_correlation", lambda *_a, **_kw: None)
+    monkeypatch.setattr(resolve_launch_cli, "_emit_plan", lambda _plan: None)
+
+    args = argparse.Namespace(
+        json=False,
+        dry_run=True,
+        no_resume=True,
+        no_mux=True,
+        worktree_id="wt-retained",
+        native_resume_session="native-original",
+        bridge=False,
+        base=False,
+        bare_resume=False,
+        restore=False,
+        recovery=True,
+        profile=None,
+        seed=None,
+        seed_id=None,
+        preserve_seed_id=None,
+        copilot_args=[],
+    )
+    rc = resolve_launch_cli._resolve_resume(record, config, args)
+    assert rc == 0
+    assert len(captured) == 1
+    native = _native_args(captured[0])
+    assert "--fusion-tier" not in native
+    assert "--model" not in native
+    assert "--allow-all" not in native
+    assert "--experimental" in native

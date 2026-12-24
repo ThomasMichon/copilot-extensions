@@ -110,12 +110,14 @@ def _build_launch_cmd(
     fallback_copilot_path: str | None = None,
     resume_session: str | None = None,
     session_model: object = None,
+    acp: bool = False,
 ) -> list[str]:
     return _core_helper("_build_launch_cmd", _build_launch_cmd)(
         config, args, work_dir, profile, preflight=preflight,
         fallback_copilot_path=fallback_copilot_path,
         resume_session=resume_session,
         session_model=session_model,
+        **({"acp": True} if acp else {}),
     )
 
 

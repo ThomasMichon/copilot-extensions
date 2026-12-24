@@ -153,6 +153,40 @@ def _owned_setup_index(command: list[str], record_path: str | None) -> int | Non
     return None
 
 
+def _adds_acp_option(arguments: list[str]) -> bool:
+    """True when *arguments* supplies ``--acp`` as an option before ``--``."""
+    index = 0
+    while index < len(arguments) and arguments[index] != "--":
+        token = arguments[index]
+        if token == "--acp":
+            return True
+        takes_value = token in NATIVE_VALUE_OPTIONS or token == "-C"
+        index += 2 if takes_value and index + 1 < len(arguments) else 1
+    return False
+
+
+def _strip_acp_incompatible_options(native_prefix: list[str]) -> list[str]:
+    """Drop ambient Worktrees options (such as ``--fusion-tier``) rejected with ``--acp``."""
+    cleaned: list[str] = []
+    index = 0
+    while index < len(native_prefix):
+        token = native_prefix[index]
+        if token == "--fusion-tier":
+            index += 2
+            continue
+        if token.startswith("--fusion-tier="):
+            index += 1
+            continue
+        takes_value = token in NATIVE_VALUE_OPTIONS or token == "-C"
+        if takes_value:
+            cleaned.extend(native_prefix[index:index + 2])
+            index += 2
+        else:
+            cleaned.append(token)
+            index += 1
+    return cleaned
+
+
 def _insert_native_options(native: list[str], arguments: list[str]) -> list[str]:
     index = 0
     while index < len(native) and native[index] != "--":
@@ -160,7 +194,12 @@ def _insert_native_options(native: list[str], arguments: list[str]) -> list[str]
         if takes_value and index + 1 >= len(native):
             raise RuntimeError(f"Invalid worktree native argument envelope: {native[index]} requires a value")
         index += 2 if takes_value else 1
-    return [*native[:index], *arguments, *native[index:]]
+    prefix = (
+        _strip_acp_incompatible_options(native[:index])
+        if _adds_acp_option(arguments)
+        else native[:index]
+    )
+    return [*prefix, *arguments, *native[index:]]
 
 
 def append_local_launch_arguments(

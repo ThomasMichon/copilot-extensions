@@ -2160,6 +2160,7 @@ def _build_launch_cmd(
     fallback_copilot_path: str | None = None,
     resume_session: str | None = None,
     session_model: Any = None,
+    acp: bool = False,
 ) -> list[str]:
     """Build the launch command from config or fallback convention.
 
@@ -2337,39 +2338,23 @@ def _build_launch_cmd(
     generated = []
     native_options = native_option_tokens(cmd, passthrough_start=passthrough_start)
 
-    # Auto-approve everything so worktree sessions run without any
-    # confirmation prompts.  --allow-all is equivalent to
-    # --allow-all-tools --allow-all-paths --allow-all-urls, so a worktree
-    # session never stalls on a tool, path, or URL prompt.  Also force
-    # --experimental: Copilot CLI silently refuses to load SDK extensions
-    # without it, so default worktree launches/resumes must carry the flag
-    # explicitly for installed extensions to appear.  Skip ACP sessions for
-    # the all-permissions flag only (agent-bridge manages permissions over
-    # the protocol) and never duplicate a flag the caller already supplied.
-    # ACP detection inspects the complete command assembled so far (not just
-    # copilot_args/profile args), so a configured `launch` template that
-    # embeds `--acp` directly is detected too -- same class of gap as the
-    # duplicate-flag check below, applied uniformly.
+    # Auto-approve non-ACP sessions (--allow-all) and force --experimental so
+    # SDK extensions load. `is_acp` detects embedded `--acp` (keeping directory
+    # binding & PowerShell envelope packing when Bridge appends `--acp` later);
+    # `acp_launch` also covers producer-side ACP intent (`acp`, `--bridge`,
+    # `--native-resume-session`).
     is_acp = "--acp" in native_options
-    if not is_acp and not any(
+    acp_launch = is_acp or acp or bool(getattr(args, "native_resume_session", None)) or bool(getattr(args, "bridge", False))
+    if not acp_launch and not any(
         flag in native_options for flag in ("--allow-all-tools", "--allow-all", "--yolo")
     ):
         generated.append("--allow-all")
     if "--experimental" not in native_options:
         generated.append("--experimental")
 
-    # Re-express the persisted model/effort/context-tier preference
-    # (agent-machines' copilot.settings is the sole writer of
-    # ~/.copilot/settings.json) as explicit CLI flags. Copilot CLI has been
-    # observed to ignore persisted settings at startup. Existing conversations
-    # must instead retain their own selection. Some callers append --resume
-    # after this builder, so carry that intent separately too.
-    # Never overrides a flag already present ANYWHERE in the command so far
-    # (a configured `launch` template may already embed one, not just
-    # `copilot_args`/profile args). Skipped for ACP sessions: Copilot ignores
-    # these CLI flags in ACP mode, and agent-bridge's ACP client carries
-    # model/effort through its own configuration path there instead (context
-    # tier is not yet carried through ACP -- a separate, tracked gap).
+    # Re-express persisted settings.json preferences without overriding explicit
+    # flags. For ACP sessions, suppress `--model`/`--reasoning-effort`/`--fusion-tier`
+    # (`--fusion-tier` fails under `--acp`; Bridge carries model/effort over ACP).
     if not is_acp:
         resuming = bool(resume_session) or any(
             flag in native_options for flag in ("--resume", "-r", "--continue")
@@ -2378,6 +2363,7 @@ def _build_launch_cmd(
         generated.extend(resolve_launch_pref_flags(
             native_option_args(cmd, passthrough_start=passthrough_start),
             resuming=resuming, resume_session=resume_session, persisted_selection=session_model,
+            **({"acp": True} if acp_launch else {}),
         ))
         cmd = bind_execution_directory(cmd, work_dir, LaunchPreflightError,
             passthrough_start=passthrough_start, native_suffix=generated)

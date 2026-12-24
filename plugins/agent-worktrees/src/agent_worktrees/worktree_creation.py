@@ -668,6 +668,7 @@ def _create_worktree_core(
             recovery=recovery,
             no_mux=no_mux,
             no_resume=False,
+            bridge=(kind == "bridge" or interface == "acp"),
             profile=(profile.name if profile is not None and profile_is_explicit else None),
         )
         launch_preflight = launch_preflight or core._preflight_launch(

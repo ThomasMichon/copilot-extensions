@@ -108,6 +108,7 @@ def resolve_launch_pref_flags(
     resuming: bool = False,
     resume_session: str | None = None,
     persisted_selection: SessionModelSelection | None = None,
+    acp: bool = False,
 ) -> list[str]:
     """Return the CLI flags needed to carry the persisted model/effort/
     Fusion/context preference through to this launch.
@@ -133,6 +134,29 @@ def resolve_launch_pref_flags(
 
     settings = _user_copilot_settings()
     flags: list[str] = []
+    if acp:
+        # ACP sessions carry model/effort through ACP configuration and
+        # reject `--fusion-tier` at CLI startup; keep only context tier.
+        context_val: str | None = None
+        if resuming:
+            target_session = (
+                resume_session or session_model_state.extract_resume_session_id(passthrough)
+            )
+            selection = session_model_state.resolve_resume_selection(
+                target_session, persisted=persisted_selection,
+            )
+            context_val = selection.context_tier
+        elif persisted_selection is not None:
+            context_val = persisted_selection.context_tier
+        if context_val not in session_model_state.VALID_CONTEXT_TIERS:
+            context_val = session_model_state._clean(settings.get("contextTier"))
+        if (
+            context_val in session_model_state.VALID_CONTEXT_TIERS
+            and not _flag_already_present(passthrough, "--context")
+        ):
+            flags.extend(["--context", context_val])
+        return flags
+
     if resuming:
         target_session = (
             resume_session or session_model_state.extract_resume_session_id(passthrough)
