@@ -549,7 +549,7 @@ def test_task_stream_deadline_releases_permit(
 
     async def exercise() -> None:
         messages: list[MutableMapping[str, Any]] = []
-        stream = task_progress._TaskStream(read, slots, asyncio.Event())
+        stream = task_progress._TaskStream(read, slots, asyncio.Event(), lambda: False)
 
         async def receive() -> dict[str, Any]:
             raise AssertionError("ASGI 2.4 does not need a disconnect listener here")

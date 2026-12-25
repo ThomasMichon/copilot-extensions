@@ -19,6 +19,7 @@ from .indexing.task_store import TERMINAL
 _POLL_SECONDS = 1.0
 _HEARTBEAT_SECONDS = 10.0
 _STREAM_SECONDS = 60.0
+_SHUTDOWN_POLL_SECONDS = 0.1
 _MAX_STREAMS = 16
 _NO_STORE = {"Cache-Control": "no-store"}
 
@@ -26,12 +27,21 @@ _NO_STORE = {"Cache-Control": "no-store"}
 class _TaskStream(Response):
     def __init__(
         self, read: Callable[[], dict[str, Any]], slots: BoundedSemaphore,
-        closing: asyncio.Event,
+        closing: asyncio.Event, shutting_down: Callable[[], bool],
     ) -> None:
         super().__init__(media_type="text/event-stream")
         self._read = read
         self._slots = slots
         self._closing = closing
+        self._shutting_down = shutting_down
+
+    async def _wait_for_shutdown(self) -> None:
+        while not self._shutting_down():
+            try:
+                await asyncio.wait_for(self._closing.wait(), _SHUTDOWN_POLL_SECONDS)
+                return
+            except asyncio.TimeoutError:
+                continue
 
     async def _respond(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
@@ -46,7 +56,7 @@ class _TaskStream(Response):
         )(scope, receive, send)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if self._closing.is_set() or not self._slots.acquire(blocking=False):
+        if self._closing.is_set() or self._shutting_down() or not self._slots.acquire(blocking=False):
             unavailable = JSONResponse(
                 {"detail": "task progress streams unavailable"}, status_code=503,
                 headers={"Retry-After": "1"},
@@ -65,7 +75,7 @@ class _TaskStream(Response):
                 finished = True
 
         response = asyncio.create_task(self._respond(scope, receive, send_and_track))
-        closing = asyncio.create_task(self._closing.wait())
+        closing = asyncio.create_task(self._wait_for_shutdown())
         try:
             done, _ = await asyncio.wait(
                 (response, closing), timeout=_STREAM_SECONDS, return_when=asyncio.FIRST_COMPLETED,
@@ -153,6 +163,10 @@ def register_task_progress(
 
     @app.get("/tasks/{task_id}/events", response_class=StreamingResponse)
     def events(task_id: str, request: Request) -> Response:
+        def shutting_down() -> bool:
+            server = getattr(request.app.state, "uvicorn_server", None)
+            return bool(server is not None and server.should_exit)
+
         def stream_read() -> dict[str, Any]:
             # A cancelled await does not stop SQLite in its worker thread.
             if not readers.acquire(blocking=False):
@@ -165,6 +179,6 @@ def register_task_progress(
             finally:
                 readers.release()
 
-        return _TaskStream(stream_read, slots, closing)
+        return _TaskStream(stream_read, slots, closing, shutting_down)
 
     return closing.set

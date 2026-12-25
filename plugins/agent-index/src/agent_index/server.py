@@ -434,7 +434,6 @@ def build_app(
         track_read=track_read,
     )
     close_task_streams = register_task_progress(app, track_read=track_read)
-    app.state.close_task_streams = close_task_streams
 
     @app.get("/health")
     def health(request: Request) -> dict[str, Any]:
@@ -867,12 +866,7 @@ def serve(
             os.environ.pop(name, None)
     app.state.bound_host = cfg.host
     app.state.bound_port = bound_port
-    class IndexServer(uvicorn.Server):
-        async def shutdown(self, sockets: list[socket.socket] | None = None) -> None:
-            app.state.close_task_streams()
-            await super().shutdown(sockets=sockets)
-
-    server = IndexServer(
+    server = uvicorn.Server(
         uvicorn.Config(
             app,
             log_level=os.environ.get("AGENT_INDEX_LOG_LEVEL", "info"),
