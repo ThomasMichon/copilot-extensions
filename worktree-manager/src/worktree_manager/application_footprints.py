@@ -818,19 +818,26 @@ def main(argv: list[str] | None = None) -> int:
         else:
             result = driver.run_explicit(spec, runner=runner)
             observed = driver.wait(result.id, output=sys.stdout)
-        return observed.exit_code if observed.state == "completed" and observed.exit_code is not None else 1
+        return _admitted_exit(
+            observed.exit_code if observed.state == "completed" and observed.exit_code is not None else 1
+        )
     except subprocess.CalledProcessError as error:
         if error.stdout:
             print(error.stdout[-65536:], end="")
         if error.stderr:
             print(error.stderr[-65536:], end="", file=sys.stderr)
-        return error.returncode
+        return _admitted_exit(error.returncode)
     except (driver.DriverError, driver.ParticipantError, ImportError, OSError, ValueError, RuntimeError,
             subprocess.SubprocessError) as error:
         print(f"Application installation: {error}", file=sys.stderr)
         if isinstance(error, driver.StateError) and str(error) == BUSY_REASON:
             return BUSY_EXIT
         return 1
+
+
+def _admitted_exit(code: int) -> int:
+    """An admitted request's exit code, never the reserved busy-and-not-admitted code."""
+    return 1 if code == BUSY_EXIT else code
 
 
 if __name__ == "__main__":

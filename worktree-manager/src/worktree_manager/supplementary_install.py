@@ -167,7 +167,9 @@ def qualify_installed(
     if declaration.get("name") != name or sorted(_commands(declaration)) != sorted(commands):
         return "selected generation's declaration differs from the registration"
     installed_commit = _source_commit(declaration)
-    if installed_commit is not None and installed_commit != commit:
+    if installed_commit is None:
+        return "selected generation does not record its source commit"
+    if installed_commit != commit:
         return f"selected generation is from commit {installed_commit}"
     if not complete(ctx.apps_root / name, version):
         return "selected generation has no completion evidence"
@@ -230,8 +232,28 @@ def load_receipts(ctx: Context) -> dict[str, dict[str, Any]]:
     return cast("dict[str, dict[str, Any]]", document["receipts"])
 
 
-def _write_receipts(ctx: Context, receipts: Mapping[str, Mapping[str, Any]]) -> None:
+def _merge_receipts(ctx: Context, entries: Mapping[str, Mapping[str, Any]]) -> None:
+    """Merge new receipts into the latest document under the receipt lock.
+
+    Only this read-modify-write is serialized; production and construction stay outside it.
+    """
+    from .config_write_lock import config_write_lock
+
     ctx.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with config_write_lock(ctx.receipts_path):
+        receipts = load_receipts(ctx)
+        for key, entry in entries.items():
+            for other_id, other in receipts.items():
+                if other_id != key and (
+                    other.get("name") == entry.get("name")
+                    or set(other.get("commands", [])) & set(entry.get("commands", []))
+                ):
+                    raise ValueError(f"{key} conflicts with concurrently recorded {other_id}; re-plan")
+        receipts.update({key: dict(entry) for key, entry in entries.items()})
+        _write_receipts(ctx, receipts)
+
+
+def _write_receipts(ctx: Context, receipts: Mapping[str, Mapping[str, Any]]) -> None:
     payload = json.dumps(
         {"schema": RECEIPTS_SCHEMA, "version": 1, "receipts": dict(sorted(receipts.items()))},
         indent=2, sort_keys=True,
@@ -359,8 +381,11 @@ def build_plan(
         selected = selected_declaration(ctx, item.name)
         commit = item.source["commit"]
         reason = qualify(ctx, item.name, item.commands, commit)
+        if selector is not None:
+            # Refuse before either warm path: a legacy profile neither reuses nor recovers.
+            item.reasons.append(selector)
         if (
-            receipt is not None and selected is not None and reason is None
+            not item.reasons and receipt is not None and selected is not None and reason is None
             and receipt.get("name") == item.name and receipt.get("generation") == selected[0]
             and receipt.get("source", {}).get("commit") == commit
             and receipt.get("source", {}).get("registration") == item.source.get("registration")
@@ -387,8 +412,6 @@ def build_plan(
         ):
             item.action, item.generation = "recover", selected[0]
             continue
-        if selector is not None:
-            item.reasons.append(selector)
         item.action = "blocked" if item.reasons else "install"
     for item in items.values():
         if item.state in {"conflict", "missing-dependency", "dependency-cycle", "malformed"}:
@@ -412,7 +435,8 @@ def _topological(keys: Iterable[str], items: Mapping[str, Item]) -> list[str]:
     return list(TopologicalSorter(graph).static_order())
 
 
-def _closure(keys: Iterable[str], items: Mapping[str, Item]) -> list[str]:
+def _reach(keys: Iterable[str], items: Mapping[str, Item]) -> set[str]:
+    """The dependency closure, unordered: it may contain a cycle the roster already blocked."""
     pending, seen = list(keys), set[str]()
     while pending:
         key = pending.pop()
@@ -420,7 +444,7 @@ def _closure(keys: Iterable[str], items: Mapping[str, Item]) -> list[str]:
             continue
         seen.add(key)
         pending.extend(dep for dep in items[key].dependencies if dep in items)
-    return _topological(seen, items)
+    return seen
 
 
 # --- default boundaries ----------------------------------------------------------------------
@@ -542,31 +566,33 @@ def install(
             report["error"] = f"not a required installable: {', '.join(unknown)}"
             return EXIT_BLOCKED, report
         selected = list(ids) or eligible
-        closure = _closure(selected, plan.items)
+        closure = _reach(selected, plan.items)
         report = plan.report(stage=stage, selected=closure)
         report["dry_run"] = dry_run
+        # Before ordering: a blocked closure may hold a dependency cycle.
         if plan.blocked(closure):
             return EXIT_BLOCKED, report
         if dry_run:
             return EXIT_OK, report
-        recover = [plan.items[key] for key in closure if plan.items[key].action == "recover"]
-        if recover:
-            receipts = load_receipts(ctx)
+        ordered = _topological(closure, plan.items)
+        recover = [plan.items[key] for key in ordered if plan.items[key].action == "recover"]
+        if recover and not stage:
+            entries = {}
             for item in recover:
                 found = selected_declaration(ctx, item.name)
                 if found is None:
                     raise ValueError(f"selected generation of {item.name} disappeared; re-plan")
-                receipts[item.id] = _receipt(item, str(found[1]["construction"]["runtime_version"]), found[0], found[1])
-            _write_receipts(ctx, receipts)
-        todo = [key for key in closure if plan.items[key].action == "install"]
-        if not todo:
+                entries[item.id] = _receipt(item, str(found[1]["construction"]["runtime_version"]), found[0], found[1])
+            _merge_receipts(ctx, entries)
+        # Reused and recovered dependencies are installed inputs: never produced or activated again.
+        build = [plan.items[key] for key in ordered if plan.items[key].action == "install"]
+        if not build:
             report["result"] = "complete"
             return EXIT_OK, report
-        build = [plan.items[key] for key in _closure(todo, plan.items)]
         code = _install_once(
-            ctx, harness, repositories, plan, build, [plan.items[key] for key in todo],
+            ctx, harness, repositories, plan, build,
             stage=stage, deadline=deadline, produce=produce, export=export, construct=construct,
-            clock=clock, report=report,
+            qualify=qualify, clock=clock, report=report,
         )
         if code is not None:
             return code, report
@@ -578,9 +604,9 @@ def install(
 
 
 def _install_once(
-    ctx: Context, harness: Path, repositories: Sequence[Path], plan: Plan, build: list[Item], todo: list[Item], *,
+    ctx: Context, harness: Path, repositories: Sequence[Path], plan: Plan, build: list[Item], *,
     stage: bool, deadline: float, produce: Produce, export: Export, construct: Construct,
-    clock: Callable[[], float], report: dict[str, object],
+    qualify: Qualify, clock: Callable[[], float], report: dict[str, object],
 ) -> int | None:
     """One attempt; ``None`` means the driver was busy and admitted nothing."""
     from .application_footprints import BUSY_EXIT
@@ -608,15 +634,17 @@ def _install_once(
             produced.update(result)
         for item in build:
             snapshots[item.project] = produced[item.project]
+        building = {item.id for item in build}
+        # Edges to installed dependencies are satisfied already; the footprint carries only built ones.
         dependencies = {
-            item.project: tuple(plan.items[dep].project for dep in item.dependencies if dep in plan.items)
+            item.project: tuple(plan.items[dep].project for dep in item.dependencies if dep in building)
             for item in build
         }
         export_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         output = export_root / attempt
         outputs.append(output)
         footprint = export(snapshots, dependencies, output, deadline)
-        declarations = _validate_footprint(footprint, build, plan.items)
+        declarations = _validate_footprint(footprint, build, {key: plan.items[key] for key in building})
         receipts = load_receipts(ctx)
         conflicts = _environment_conflicts(ctx, declarations, receipts, build)
         if conflicts:
@@ -628,7 +656,7 @@ def _install_once(
             raise TimeoutError("supplementary installation deadline expired before construction")
         argv = [
             str(footprint), "--apps-root", str(ctx.apps_root), "--apply",
-            *(flag for item in todo for flag in ("--app", item.name)),
+            *(flag for item in build for flag in ("--app", item.name)),
             *(["--stage"] if stage else []), "--timeout", str(min(remaining, 7200.0)),
         ]
         code = construct(argv)
@@ -644,15 +672,28 @@ def _install_once(
         if stage:
             report["result"] = "staged"
             return EXIT_OK
+        entries: dict[str, dict[str, Any]] = {}
+        incomplete: list[str] = []
         for item in build:
             found = selected_declaration(ctx, item.name)
-            if found is None or found[1].get("name") != item.name:
-                raise ValueError(f"{item.name} has no selected generation after activation")
             version = str(declarations[item.name]["construction"]["runtime_version"])
-            if found[0] != version and not found[0].startswith(version + ".repair."):
-                raise ValueError(f"{item.name} selected {found[0]}, not the constructed {version}")
-            receipts[item.id] = _receipt(item, version, found[0], found[1])
-        _write_receipts(ctx, receipts)
+            reason = qualify(ctx, item.name, item.commands, item.source["commit"])
+            if reason is None and found is not None and found[0] != version and not found[0].startswith(
+                version + ".repair."
+            ):
+                reason = f"selected {found[0]}, not the constructed {version}"
+            if reason is not None or found is None:
+                incomplete.append(f"{item.name}: {reason}")
+                continue
+            entries[item.id] = _receipt(item, version, found[0], found[1])
+        if incomplete:
+            report["result"] = "incomplete"
+            report["error"] = (
+                "construction finished but the installed generation does not qualify; no receipt was "
+                "recorded: " + "; ".join(incomplete)
+            )
+            return EXIT_FAILED
+        _merge_receipts(ctx, entries)
         report["result"] = "installed"
         report["installed"] = [item.id for item in build]
         return EXIT_OK

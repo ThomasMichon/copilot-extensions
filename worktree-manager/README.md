@@ -155,8 +155,12 @@ reports, read-only, whether each required registration is `reused`, `recover`
 constructs the dependency closure through the same application-footprint
 driver. It only installs into the new footprint and refuses while the
 `install-footprint` selector says `legacy`; it never changes the selector.
-Receipts are written only after activation, to
+Receipts are written only after activation and a fresh qualification of the
+activated generation (otherwise the result is `incomplete`, exit 1), and are
+merged under a lock into
 `~/.copilot-extensions/apps/worktree-manager/state/supplementary/receipts.json`.
+Already-qualified dependencies are inputs, not rebuilt; `--stage` never
+writes receipts.
 `status` checks each receipt against its selected installed generation.
 `which <command>` prints the installed launcher, or names the
 `supplementary install <id>` action; it never falls back to source. Exit codes:

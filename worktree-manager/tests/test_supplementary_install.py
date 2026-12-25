@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import json
 import os
 from pathlib import Path
@@ -78,6 +78,8 @@ class Fixture:
         self.codes: list[int] = []
         self.sleeps: list[float] = []
         self.receipts_at_construct: list[bytes | None] = []
+        self.launchers = True
+        self.during_construct: list[Callable[[], None]] = []
 
     @property
     def commit(self) -> str:
@@ -95,11 +97,13 @@ class Fixture:
             },
         }
 
-    def put_installed(self, name: str, declaration: Mapping[str, object], version: str = "1.0") -> None:
+    def put_installed(
+        self, name: str, declaration: Mapping[str, object], version: str = "1.0", *, launchers: bool = True,
+    ) -> None:
         root = self.ctx.apps_root / name
         write(root / "versions" / version / "application.json", declaration)
         write(root / "current-version", version)
-        for command in cast("list[str]", declaration["commands"]):
+        for command in cast("list[str]", declaration["commands"]) if launchers else []:
             write(self.home / ".local" / "bin" / (f"{command}.cmd" if os.name == "nt" else command), "launcher")
 
     def produce(
@@ -125,12 +129,14 @@ class Fixture:
         self.calls.append("construct:" + " ".join(a for a in argv if not os.path.isabs(a)))
         path = self.ctx.receipts_path
         self.receipts_at_construct.append(path.read_bytes() if path.exists() else None)
+        for action in self.during_construct:
+            action()
         code = self.codes.pop(0) if self.codes else 0
         if code == 0 and "--stage" not in argv:
             footprint = Path(argv[0])
             for row in json.loads((footprint / "footprint.json").read_text(encoding="utf-8"))["apps"]:
                 declaration = json.loads((footprint / "apps" / row["name"] / "application.json").read_text(encoding="utf-8"))
-                self.put_installed(row["name"], declaration)
+                self.put_installed(row["name"], declaration, launchers=self.launchers)
         return code
 
     def install(self, *ids: str, **options: Any) -> tuple[int, dict[str, object]]:
@@ -400,3 +406,86 @@ def fixture_footprint(output: Path, declaration: dict[str, object]) -> None:
         'printf "#!/bin/sh\\n" > "$SUPPLEMENTARY_TEST_BIN/alpha"\n'
     ))
 
+
+
+def test_installed_dependencies_are_inputs_not_reproduced_or_reactivated(fx: Fixture) -> None:
+    fx.opt_in()
+    assert fx.install(ALPHA)[0] == supplementary.EXIT_OK
+    fx.calls.clear()
+    code, report = fx.install(BETA)
+    assert code == supplementary.EXIT_OK, report
+    assert actions(report) == {ALPHA: "reused", BETA: "install"}
+    assert fx.calls[:2] == ["produce:beta", "export:beta"]
+    assert "--app beta" in fx.calls[2] and "--app alpha" not in fx.calls[2]
+    assert report["installed"] == [BETA]
+
+
+def test_a_declaration_without_a_source_commit_does_not_qualify(fx: Fixture) -> None:
+    fx.opt_in()
+    assert fx.install(ALPHA)[0] == supplementary.EXIT_OK
+    unproven = {key: value for key, value in fx.declaration("alpha").items() if key != "construction"}
+    unproven["construction"] = {"runtime_version": "1.0"}
+    write(fx.ctx.apps_root / "alpha" / "versions" / "1.0" / "application.json", unproven)
+    assert ready(fx.ctx, "alpha", ("alpha",), fx.commit) == "selected generation does not record its source commit"
+    assert supplementary.build_plan(fx.ctx, fx.harness, qualify=ready).items[ALPHA].action == "install"
+    rows = cast("list[dict[str, object]]", supplementary.status(fx.ctx, qualify=ready)["installables"])
+    assert rows[0]["qualified"] is False and "source commit" in str(rows[0]["reason"])
+
+
+@pytest.mark.parametrize("receipt", [True, False])
+def test_a_legacy_selector_refuses_before_reuse_or_recovery(fx: Fixture, receipt: bool) -> None:
+    fx.opt_in()
+    assert fx.install(ALPHA)[0] == supplementary.EXIT_OK
+    if not receipt:
+        fx.ctx.receipts_path.unlink()
+    write(fx.home / ".copilot-extensions" / "install-footprint", "legacy\n")
+    before = tree(fx.home)
+    code, report = fx.install(ALPHA)
+    assert code == supplementary.EXIT_BLOCKED
+    assert actions(report) == {ALPHA: "blocked"}
+    assert any("install-footprint" in reason for reason in reasons(report, ALPHA))
+    assert tree(fx.home) == before
+
+
+def test_a_dependency_cycle_is_a_blocked_plan_not_a_crash(fx: Fixture) -> None:
+    fx.opt_in()
+    tool(fx.source, "plugins/alpha", "alpha", deps=BETA)
+    commit(fx.source)
+    code, report = fx.install()
+    assert code == supplementary.EXIT_BLOCKED
+    assert actions(report) == {ALPHA: "blocked", BETA: "blocked"}
+    assert "dependency-cycle" in reasons(report, ALPHA)
+    assert fx.calls == []
+    assert supplementary.main(["install", "--harness", str(fx.harness)], context=fx.ctx) == 3
+
+
+def test_stage_never_writes_a_recovered_receipt(fx: Fixture) -> None:
+    fx.opt_in()
+    assert fx.install(ALPHA)[0] == supplementary.EXIT_OK
+    fx.ctx.receipts_path.unlink()
+    code, report = fx.install(ALPHA, stage=True)
+    assert code == supplementary.EXIT_OK and actions(report) == {ALPHA: "recover"}
+    assert not fx.ctx.receipts_path.exists()
+
+
+def test_concurrently_recorded_receipts_are_merged_not_lost(fx: Fixture) -> None:
+    fx.opt_in()
+    other = {"id": "repository:owner/other/tool", "name": "tool", "commands": ["tool"]}
+    fx.during_construct.append(lambda: supplementary._merge_receipts(fx.ctx, {str(other["id"]): other}))
+    assert fx.install(ALPHA)[0] == supplementary.EXIT_OK
+    assert set(supplementary.load_receipts(fx.ctx)) == {ALPHA, "repository:owner/other/tool"}
+
+    clash = {"id": "repository:owner/other/beta", "name": "beta", "commands": ["beta"]}
+    fx.during_construct[:] = [lambda: supplementary._merge_receipts(fx.ctx, {str(clash["id"]): clash})]
+    with pytest.raises(ValueError, match="concurrently recorded"):
+        fx.install(BETA)
+    assert BETA not in supplementary.load_receipts(fx.ctx)
+
+
+def test_an_activation_that_does_not_qualify_reports_incomplete_without_a_receipt(fx: Fixture) -> None:
+    fx.opt_in()
+    fx.launchers = False
+    code, report = fx.install(ALPHA)
+    assert code == supplementary.EXIT_FAILED
+    assert report["result"] == "incomplete" and "launcher missing for alpha" in str(report["error"])
+    assert not fx.ctx.receipts_path.exists()

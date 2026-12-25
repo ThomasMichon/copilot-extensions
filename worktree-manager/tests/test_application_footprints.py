@@ -1127,3 +1127,23 @@ def test_activate_orders_agent_vault_after_agent_worktrees_without_expanding_sta
     run_phase(both, "stage", prepare_stage)
 
 
+
+
+def test_an_admitted_setup_exiting_75_is_an_ordinary_failure_not_busy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import update_driver
+
+    source = application_set(tmp_path, [("example", "1.0", [])])
+    for script in ("setup.ps1", "setup.sh"):
+        path = source / "apps" / "example" / "bin" / script
+        path.write_text(path.read_text(encoding="utf-8").replace("exit 7", "exit 75"), encoding="utf-8")
+    log = tmp_path / "setup-events"
+    monkeypatch.setenv("FOOTPRINT_TEST_LOG", str(log))
+    target = tmp_path / "installed"
+    (target / "example").mkdir(parents=True)
+    (target / "example" / "fail-stage").touch()
+    assert footprints.main([str(source), "--apps-root", str(target), "--apply", "--stage"]) == 1
+    assert log.read_text(encoding="utf-8").splitlines() == ["example:stage"]
+    requests = update_driver.status()
+    assert isinstance(requests, tuple) and requests[-1].state == "completed"
