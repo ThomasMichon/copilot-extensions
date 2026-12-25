@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -496,3 +497,39 @@ def test_adopter_without_a_configured_remote_records_no_provenance(
     )
     [record] = stubs.records
     assert "source_descriptor" not in record
+
+
+@pytest.mark.parametrize("table", [None, '[tool.copilot-extensions.application]\nsetup = ["init"]\nstart = []\n'])
+def test_adopter_application_declaration_owns_its_callbacks(tmp_path: Path, table: str | None) -> None:
+    import local_install_profile  # noqa: F401  # installs the installer-engine import path
+    import runtime_application_install as installer
+    from local_install_adopter import application_callbacks
+    from runtime_application_project import emit
+
+    if sys.version_info >= (3, 11):
+        import tomllib
+    else:  # pragma: no cover - Python 3.10 runtime
+        import tomli as tomllib
+
+    adopter_record: dict[str, Any] = {"project_inventory": local.DECLARED_INVENTORY}
+    text = '[project]\nname = "agent-mcp"\nversion = "1.0.0"\n' + (table or "")
+    metadata = tomllib.loads(text)
+    _write(tmp_path / "payload/plugin.json", '{"runtimeScope": "universal"}\n')
+    setup, start, scope = application_callbacks(
+        adopter_record, "agent-mcp", "agent-mcp", extras=(), metadata=metadata, payload=tmp_path / "payload",
+    )
+    # A suite-named adopter gets neither the suite's callbacks nor its plugin.json scope.
+    assert (setup, start, scope) == ((["init"], []) if table else ([], [])) + (None,)
+    if table is None:
+        assert application_callbacks(
+            {}, "agent-mcp", "agent-mcp", extras=(), metadata=metadata, payload=tmp_path / "payload",
+        ) == (["__source-setup"], ["__source-start"], "universal")
+    wheel = tmp_path / "agent_mcp-1.0.0-py3-none-any.whl"
+    wheel.write_bytes(b"wheel")
+    application = emit(
+        tmp_path / "application", distribution="agent-mcp", version="1.0.0", requires_python=">=3.10",
+        commands={"agent-mcp": "agent_mcp:main"}, wheels={"agent-mcp": wheel}, setup=setup, start=start,
+        construction={},
+    )
+    declaration = json.loads((application / "application.json").read_text(encoding="utf-8"))
+    assert installer._validate_application(declaration)["setup"] == setup

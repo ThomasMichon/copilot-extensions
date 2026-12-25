@@ -120,6 +120,31 @@ def declared_roster(source: Path, projects: tuple[str, ...] | None) -> dict[str,
     return roster
 
 
+def application_callbacks(
+    record: dict[str, Any], component: str, primary: str, *,
+    extras: tuple[str, ...], metadata: dict[str, Any], payload: Path,
+) -> tuple[list[str] | None, list[str] | None, str | None]:
+    """Setup/start callbacks and runtime scope for an emitted application declaration.
+
+    Suite applications keep their name-keyed defaults. An adopter application owns only what
+    its ``[tool.copilot-extensions.application]`` table declares: absent callbacks are empty,
+    never a suite default chosen because its name happens to match a first-party one.
+    """
+    from runtime_application_project import install_callbacks, runtime_scope
+
+    if record.get("project_inventory") != DECLARED_INVENTORY:
+        setup, start = install_callbacks(primary, extras=extras, metadata=metadata)
+        return setup, start, runtime_scope(component, metadata=metadata, payload=payload)
+    tool = metadata.get("tool", {})
+    settings = tool.get("copilot-extensions", {}) if isinstance(tool, dict) else {}
+    if isinstance(settings, dict) and "application" in settings:
+        setup, start = install_callbacks(primary, extras=extras, metadata=metadata)
+    else:
+        setup, start = [], []
+    # Only the declaration supplies an adopter's scope: no plugin.json or suite name defaults.
+    return setup, start, runtime_scope("", metadata=metadata)
+
+
 def producer_procutil(record: dict[str, Any]) -> ModuleType | None:
     """Process ownership for acquiring an adopter application's registry dependencies.
 
