@@ -587,6 +587,7 @@ def preflight_native_mutation(
         and not str(getattr(args, "repo", "") or "").strip()
         and not is_shadow_only_enabled()
     ):
+        from agent_procutil.owned_process import OwnedCleanupError
         from . import worktree_author
 
         has_cfg_shadow = _config_file_has_any_shadow_only(getattr(args, "config", None))
@@ -600,6 +601,8 @@ def preflight_native_mutation(
                             args, launch, worktree_author._peer_run_kwargs(args),
                             branch=explicit_branch,
                         )
+                    except OwnedCleanupError:
+                        raise
                     except Exception:
                         info = None
                 else:
@@ -623,6 +626,8 @@ def preflight_native_mutation(
                         args, launch, worktree_author._peer_run_kwargs(args),
                     )
                     eff_repo = active_repo
+                except OwnedCleanupError:
+                    raise
                 except Exception:
                     eff_repo = ""
             else:

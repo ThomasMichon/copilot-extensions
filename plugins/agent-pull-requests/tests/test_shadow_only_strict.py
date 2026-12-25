@@ -794,5 +794,38 @@ def test_real_resolver_foreign_pr_under_explicit_project_enforces_destination_sh
     assert worktree_author.run_worktree_status(ns_status_read) == 0
     assert len(ran_status) == 1
 
+    # 5) OwnedCleanupError from peer pr-status / active-PR lookup propagates intact (never swallowed).
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    shadow_cfg = tmp_path / "shadow-cleanup.yaml"
+    shadow_cfg.write_text(
+        "repos:\n  app:\n    pr:\n      provider: github\n      auto_open: true\n      shadow_only: true\n",
+        encoding="utf-8",
+    )
+    cleanup_exc = OwnedCleanupError.__new__(OwnedCleanupError)
+    Exception.__init__(cleanup_exc, "cleanup unconfirmed")
+
+    def _raise_cleanup(*_a: Any, **_k: Any) -> Any:
+        raise cleanup_exc
+
+    monkeypatch.setattr(worktree_author, "resolve_active_pr_info", _raise_cleanup)
+    monkeypatch.setattr(worktree_author, "resolve_active_pr", _raise_cleanup)
+    ns_create_cu = argparse.Namespace(
+        command="create", repo=None, config=str(shadow_cfg), dry_run=False, no_open=False,
+        confirm_fork=False, new=False, branch=None, claimant_dir=str(tmp_path), worktree_id=None, project=None,
+    )
+    with pytest.raises(OwnedCleanupError) as exc_create:
+        preflight_native_mutation(ns_create_cu, launch=["/fake/agent-worktrees"], worktree_create=True)
+    assert exc_create.value is cleanup_exc
+
+    ns_rev_cu = argparse.Namespace(
+        command="review", repo=None, config=str(shadow_cfg), dry_run=False,
+        claimant_dir=str(tmp_path), event="APPROVED", worktree_id=None, project=None,
+    )
+    with pytest.raises(OwnedCleanupError) as exc_rev:
+        preflight_native_mutation(ns_rev_cu, launch=["/fake/agent-worktrees"])
+    assert exc_rev.value is cleanup_exc
+
 
 
