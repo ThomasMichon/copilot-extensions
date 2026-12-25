@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, TypedDict
 import pytest
 
 from agent_pull_requests_service.hosting import ready
+from agent_pull_requests_service.readiness import PASSIVE_STATUS_NAME, passive_status
 
 if TYPE_CHECKING:
     from services.pr.tests.test_local_repository import configuration
@@ -52,6 +53,9 @@ else:
  data=json.loads(state.read_text())
  if data.get("unavailable") or kind=="snapshot" and data.get("snapshot_unavailable"): raise SystemExit(3)
  if kind=="inventory":
+  if data.get("admission_denied"):
+   print(json.dumps({"schema":"agent-worktrees.pr-inventory","version":1,"provider":identity["provider"],"api_base":identity["endpoint"],"repo":identity["repo"],"outcome":"unavailable","numbers":[],"pages":0,"error":"local-admission-deferred","max_pages":4,"max_pulls":200,"next_eligible_at":data["retry_at"]}))
+   raise SystemExit(0)
   if data.get("hold"):
    marker=Path(data["hold"]);marker.write_text("entered")
    while marker.exists(): time.sleep(.02)
@@ -129,6 +133,89 @@ async def foreground(
                 await process.wait()
 
 
+@pytest.mark.parametrize("retained", [False, True])
+def test_passive_health_survives_all_refreshes_denied_and_expires_without_heartbeat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retained: bool,
+) -> None:
+    for variable in ("HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "TMPDIR"):
+        directory = tmp_path / variable
+        directory.mkdir()
+        monkeypatch.setenv(variable, str(directory))
+    path, config, provider_state, log = configuration(tmp_path)
+    cache = config["repository_cache"]
+    Path(cache["repositories"][0]["prefix"][1]).write_text(NATIVE)
+    cache["bindings"][1]["principal"] = "reader-a"
+    gitea_state = tmp_path / "gitea.json"
+    save(gitea_state, {"head": "b"})
+    cache["repositories"][1]["prefix"][3] = str(gitea_state)
+    config.update(passive_status=True, interval=60)
+    save(path, config)
+    root = Path(config["root"])
+    status_path = root / PASSIVE_STATUS_NAME
+    legacy = root / "service-status.json"
+
+    async def status() -> dict[str, Any] | None:
+        return passive_status(status_path)
+
+    async def probe(flag: str) -> int | None:
+        return (await command("passive-status", "--status", str(status_path), "--probe", flag))[0]
+
+    async def scenario() -> None:
+        assert (await command("provision", "--config", str(path)))[0] == 0
+        assert not log.exists()
+        generation = None
+        if retained:
+                async with foreground(path):
+                    initial = await eventually(status, lambda value: value and value["adoption_ready"])
+                    generation = initial["generation"]
+                    assert ready(legacy) and not ready(status_path)
+        retries = {"github": int(time.time()) + 600, "gitea": int(time.time()) + 900}
+        for provider, fixture in (("github", provider_state), ("gitea", gitea_state)):
+            save(fixture, {
+                "admission_denied": True, "snapshot_unavailable": True, "retry_at": retries[provider],
+            })
+        async with foreground(path, require_ready=False) as owner:
+                current = await eventually(status, lambda value: (
+                    value and value["generation"] != generation and value["serve_ready"]
+                    and value["coverage"] and all(
+                        row["limiting_reason"] == "local_admission" for row in value["coverage"]
+                    )
+                ))
+                assert current["live"] and not current["adoption_ready"] and not ready(legacy)
+                assert {row["provider"] for row in current["coverage"]} == {"github", "gitea"}
+                assert all(not row["complete"] and (row["watermark"] is not None) == retained
+                           for row in current["coverage"])
+                assert {row["provider"]: row["next_eligible_at"] for row in current["coverage"]} == retries
+                before = log.read_bytes()
+                for target in ("repo-github", "repo-gitea"):
+                    base_args = (
+                        "display-query", "--socket", cache["socket"], "--namespace", "test",
+                        "--target", target,
+                    )
+                    code, output, error = await command(*base_args, "--number", "7")
+                    assert code == 0, (output, error)
+                    result = json.loads(output)
+                    assert result["generation"] == current["generation"]
+                    assert result["freshness"] == ("stale" if retained else "unknown")
+                    assert (result["facts"] is not None) == retained and not result["complete"]
+                    assert result["retry_at"] == retries[target.removeprefix("repo-")]
+                    code, output, error = await command(*base_args, "--number", "8")
+                    assert code == 0, (output, error)
+                    missing = json.loads(output)
+                    assert missing["facts"] is None and missing["freshness"] == "unknown" and not missing["complete"]
+                assert await probe("live") == await probe("serve-ready") == 0
+                assert log.read_bytes() == before
+                owner.send_signal(getattr(signal, "SIGSTOP"))
+                try:
+                    await eventually(lambda: probe("live"), lambda code: code == 1)
+                    assert await probe("serve-ready") == 1
+                    assert log.read_bytes() == before
+                finally:
+                    owner.send_signal(getattr(signal, "SIGCONT"))
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("provider", ["github", "gitea"])
 def test_installed_foreground_cache_continuing_events_and_restart(
     tmp_path: Path, provider: str,
@@ -165,6 +252,7 @@ def test_installed_foreground_cache_continuing_events_and_restart(
         assert (await command("provision", "--config", str(path)))[0] == 1
         async with foreground(path) as owner:
             await eventually(query, lambda row: bool(row["pulls"]) and row["pulls"][0]["facts"] is not None)
+            assert not (Path(config["root"]) / PASSIVE_STATUS_NAME).exists()
             assert owner.returncode is None and ready(Path(config["root"]) / "service-status.json")
             assert (await command("ready", "--status", str(Path(config["root"]) / "service-status.json")))[0] == 0
             assert (await command("serve", "--config", str(path)))[0] == 1

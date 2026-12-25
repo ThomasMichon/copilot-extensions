@@ -376,6 +376,7 @@ class LocalHostConfig:
     github_snapshot_batches: bool = False
     stale_pending_cooldown_seconds: int | None = None
     http_master: HttpMasterHostConfig | None = None
+    passive_status: bool = False
 
     @property
     def bindings(self) -> tuple[WatchScopeBinding, ...]:
@@ -459,7 +460,7 @@ class LocalHostConfig:
             "stale_reminders_storage",
             "native_read_concurrency", "native_read_burst_limit", "native_read_pacing_seconds",
             "github_snapshot_batches",
-            "stale_pending_cooldown_seconds", "http_master"})
+            "stale_pending_cooldown_seconds", "http_master", "passive_status"})
         filtered_v1 = (value["version"], value["profile"]) == (3, "repository-filtered/v1")
         filtered_v2 = (value["version"], value["profile"]) == (4, "repository-filtered/v2")
         filtered = filtered_v1 or filtered_v2
@@ -467,6 +468,9 @@ class LocalHostConfig:
             not filtered and (value["version"], value["profile"]) != (2, "repository-local/v1")
         ):
             raise ValueError("unsupported local host profile")
+        passive_status = value.get("passive_status", False)
+        if type(passive_status) is not bool or passive_status and filtered:
+            raise ValueError("passive_status requires an explicit unfiltered repository-local/v1 selection")
         reviewer_actions = value.get("reviewer_actions", False)
         stale_storage = value.get("stale_reminders_storage", False)
         batches = value.get("github_snapshot_batches", False)
@@ -555,6 +559,7 @@ class LocalHostConfig:
             github_snapshot_batches=batches,
             stale_pending_cooldown_seconds=stale_cooldown,
             http_master=http_master,
+            passive_status=passive_status,
         )
         if config.repositories.stale_reminders and not stale_storage:
             raise ValueError("per-repository stale_reminders requires top-level stale_reminders_storage: true")
@@ -565,9 +570,11 @@ class LocalHostConfig:
             raise ValueError("query profile selection requires its durable owner")
         store = config.store()
         from single_instance_lease import SingleInstance
+        from .readiness import PASSIVE_STATUS_NAME
         writer = SingleInstance(config.root, service="agent-pull-requests-watch")
         if config.repositories.socket_path in {
             config.status_path, store.path, store._lock().path,
+            config.root / PASSIVE_STATUS_NAME,
             config.root / "watch-subscriptions.json",
             config.root / "stale-reminders.json",
             config.root / "snapshot-query-recoveries.json",

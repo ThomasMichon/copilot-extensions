@@ -37,6 +37,10 @@ class _StaleRemindersSelection(TypedDict, total=False):
     stale_reminders: dict[str, Any]
 
 
+class _PassiveSelection(TypedDict, total=False):
+    passive_status: bool
+
+
 class UnsettledService:
     """Retain this exact writer and its recoverable work until close succeeds."""
 
@@ -215,6 +219,7 @@ async def _serve(config: ServiceConfig, scope: LaunchScope, stop: asyncio.Event)
             {"stale_reminders": config.repositories.stale_reminders_map}
             if config.repositories.stale_reminders else {}
         )
+        passive_options: _PassiveSelection = {"passive_status": True} if config.passive_status else {}
         service = WatchService(
             store, fleet=None, gateway=None, slot=None,
             bindings=config.bindings, observations=config.observations,
@@ -228,6 +233,7 @@ async def _serve(config: ServiceConfig, scope: LaunchScope, stop: asyncio.Event)
             } if config.filtered else {}),
             **stale_options,
             **native_options,
+            **passive_options,
         )
     else:
         credentials = load_service_credentials(
@@ -243,18 +249,29 @@ async def _serve(config: ServiceConfig, scope: LaunchScope, stop: asyncio.Event)
         )
 
     async def observe() -> None:
-        while True:
-            if stop.is_set():
-                scope.stopping.set()
-            status = service.status()
-            if status["writer_held"]:
-                instant = int(time.time())
-                _publish(config.status_path, {
-                    "schema": "agent-pull-requests.service-status", "version": 1,
-                    **status, "ready": status["ready"] and not stop.is_set(),
-                    "observed_at": instant, "expires_at": instant + 3,
-                })
-            await asyncio.sleep(1)
+        from .passive_heartbeat import PassiveHeartbeat
+        passive = (
+            PassiveHeartbeat(service, config.status_path, _publish)
+            if isinstance(config, LocalHostConfig) and config.passive_status else None
+        )
+        try:
+            while True:
+                if stop.is_set():
+                    scope.stopping.set()
+                status = service.status()
+                if status["writer_held"]:
+                    instant = int(time.time())
+                    _publish(config.status_path, {
+                        "schema": "agent-pull-requests.service-status", "version": 1,
+                        **status, "ready": status["ready"] and not stop.is_set(),
+                        "observed_at": instant, "expires_at": instant + 3,
+                    })
+                    if passive is not None:
+                        passive.tick(status, stopping=stop.is_set(), instant=instant)
+                await asyncio.sleep(1)
+        finally:
+            if passive is not None:
+                await _join_settlement(asyncio.create_task(passive.close()))
 
     master_server: Any = None
     master_thread: threading.Thread | None = None

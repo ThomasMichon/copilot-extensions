@@ -15,7 +15,7 @@ from .watch_replay import ObservationTarget, ReplayEventTooLarge
 from .watch_replay_store import ReplayStore
 from single_instance_lease import OperationLockedError
 from .repository_contract import RepositoryBackpressure, RepositoryIdentity
-from typing import Protocol, TypedDict, TypeVar, cast
+from typing import TYPE_CHECKING, Protocol, TypedDict, TypeVar, cast
 from .repository_native import (
     RepositoryNativeUnsupported, inventory as fetch_inventory,
     qualify as qualify_native,
@@ -33,6 +33,9 @@ from .read_pacing import (
     validate_read_controls,
 )
 from .refresh_hints import RefreshHintQueue
+
+if TYPE_CHECKING:
+    from .repository_passive import PassiveRepositoryView
 
 _MAX_READS = 4
 _CHECK_INTERVAL = 0.1
@@ -145,6 +148,7 @@ class ReplayObserver:
         self._read_pacing = ReadPacingController(self.native_read_pacing_seconds)
         self._population_qualify_cache: dict[tuple[object, ...], tuple[float, Document]] = {}
         self._refresh_hints = RefreshHintQueue()
+        self.passive_view: PassiveRepositoryView | None = None
         self.last_cycle_hints_completed = 0
         self.last_cycle_needs_hint_followup = False
         self._cycle = threading.Lock()
@@ -421,6 +425,8 @@ class ReplayObserver:
                 if binding.filter_revision is not None:
                     inv_unavail["filter_revision"] = binding.filter_revision
                 inventories[binding.account] = inv_unavail
+        if self.passive_view is not None:
+            self.passive_view.record_inventory(inventories, observed_at)
         totals["unavailable"] += sum(
             scan["outcome"] == "unavailable" for scan in inventories.values()
         )
