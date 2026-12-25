@@ -796,16 +796,28 @@ def _reused_applications(
 
 
 def prepare_applications(
-    repository: Path, commit: str, main_head: str, output: Path, *,
-    components: tuple[str, ...], branch: str, uv: str, deadline: float,
+    repository: Path, commit: str, main_head: str | None, output: Path, *,
+    components: tuple[str, ...], branch: str | None = None, uv: str, deadline: float,
     extras: dict[str, tuple[str, ...]] | None = None,
     source_descriptor: dict[str, Any] | None = None,
     published_applications: bool = False,
+    adopter_ref: str | None = None,
 ) -> dict[str, str]:
-    """Prepare complete applications through the existing composition/profile owners."""
+    """Prepare complete applications through the existing composition/profile owners.
+
+    Suite mode admits a commit of this suite's fetched dev/main branch and composes it with
+    the selected Main head. Adopter mode (``adopter_ref``) admits an exact commit merged into
+    another repository's fetched remote-tracking ref and archives that commit alone: no Main
+    seed, no finalized-Main ancestry, and only declared ordinary (non-component) projects.
+    """
     from standalone_python_artifacts import COMPONENTS
 
     preparation._remaining(deadline)
+    if adopter_ref is None:
+        if branch is None or not isinstance(main_head, str):
+            raise ValueError("suite application preparation requires a branch and Main head")
+    elif branch is not None or main_head is not None or published_applications:
+        raise ValueError("adopter application preparation excludes suite branch, Main head and publication")
     if (
         not components or len(components) > 64
         or any(not isinstance(name, str) or not preparation._PLUGIN.fullmatch(name)
@@ -835,25 +847,44 @@ def prepare_applications(
     if output.exists() or output == repository or output.is_relative_to(repository):
         raise ValueError("application output must be new and outside the source checkout")
     output = Path(native_retained_path(output))
-    projects = tuple("standalone:" + name if name in COMPONENTS else name for name in components)
-    admitted = preparation._admit(repository, commit, branch, deadline=deadline)
+    if adopter_ref is not None and any(name in COMPONENTS for name in components):
+        raise ValueError("adopter application preparation cannot select a suite component")
+    projects = tuple(
+        name if adopter_ref is not None else "standalone:" + name if name in COMPONENTS else name
+        for name in components
+    )
+
+    def admit() -> tuple[str, str]:
+        if adopter_ref is not None:
+            return preparation.admit_adopter(repository, commit, adopter_ref, deadline=deadline)
+        return preparation._admit(repository, commit, cast(str, branch), deadline=deadline)
+
+    admitted = admit()
     owner = preparation_process.procutil_module("_daemon_instance_owner")
     owner.mkdir_private(output)
     built = output / "inputs"
     published: dict[str, Any] = {"published_applications": True} if published_applications else {}
     with preparation_process.discard_on_failure(output, enabled=published_applications):
         record = compose(
-            repository, commit, main_head, built, finalized_main=branch == "main",
+            repository, commit, main_head if adopter_ref is None else None, built,
+            finalized_main=adopter_ref is None and branch == "main",
             deadline=deadline, source_descriptor=source_descriptor, projects=projects,
             **published,
         )
         if record["source_commit"] != commit or record["source_tree"] != admitted[1]:
             raise ValueError("application composition differs from the admitted source")
+        if adopter_ref is not None:
+            from application_sources import declared_projects
+
+            # Adopters name projects only through their committed root declaration, never
+            # through the suite's implicit plugins/<name> layout.
+            if set(components) - declared_projects(built / "source").keys():
+                raise ValueError("adopter application is not declared by the source repository")
         reused = _reused_applications(
             built, record, output, components, extras, uv=uv, deadline=deadline,
         )
         if reused is not None:
-            if preparation._admit(repository, commit, branch, deadline=deadline) != admitted:
+            if admit() != admitted:
                 raise ValueError("source checkout changed during application reuse")
             preparation._remaining(deadline)
             return reused
@@ -863,7 +894,7 @@ def prepare_applications(
             snapshots = _prepare_profiles(
                 built, record, output, components, extras, toolchain, uv=uv, deadline=deadline,
             )
-        if preparation._admit(repository, commit, branch, deadline=deadline) != admitted:
+        if admit() != admitted:
             raise ValueError("source checkout changed during application preparation")
         preparation._remaining(deadline)
         completion = _application_completion(cast(dict[str, str], snapshots), deadline=deadline)
@@ -889,6 +920,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--prepare-applications", action="store_true")
     parser.add_argument("--application-extras", type=json.loads)
     parser.add_argument("--branch", choices=("dev", "main"))
+    parser.add_argument(
+        "--adopter-ref",
+        help="Admit an adopter repository commit merged into this fetched refs/remotes/ ref "
+             "(excludes --branch and --main-head)",
+    )
     parser.add_argument("--uv")
     budget = parser.add_mutually_exclusive_group()
     budget.add_argument("--timeout", type=float)
@@ -912,13 +948,23 @@ def main(argv: list[str] | None = None) -> int:
     deadline = args.deadline
     if args.timeout is not None:
         deadline = time.monotonic() + args.timeout
+    if args.adopter_ref is not None and (
+        not args.prepare_applications or args.branch is not None or args.main_head is not None
+    ):
+        parser.error("--adopter-ref requires --prepare-applications and excludes --branch and --main-head")
     if args.prepare_applications:
         if (
-            args.branch is None or args.main_head is None or not args.projects or args.suite
+            (args.adopter_ref is None and (args.branch is None or args.main_head is None))
+            or not args.projects or args.suite
             or args.reuse_install_source is not None or args.finalized_main
             or args.toolchain_source != "governed" or args.uv is None
         ):
-            parser.error("application preparation requires branch, Main head and selected projects only")
+            parser.error(
+                "application preparation requires branch and Main head (or --adopter-ref) "
+                "and selected projects only",
+            )
+        if args.adopter_ref is not None and any(name.startswith("standalone:") for name in args.projects):
+            parser.error("--adopter-ref selects ordinary declared projects only")
         components = tuple(name.removeprefix("standalone:") for name in args.projects)
         extras = args.application_extras
         if extras is not None:
@@ -933,6 +979,7 @@ def main(argv: list[str] | None = None) -> int:
                 components=components, branch=args.branch, uv=args.uv,
                 deadline=time.monotonic() + 600 if deadline is None else deadline,
                 extras=extras, source_descriptor=args.source_descriptor,
+                adopter_ref=args.adopter_ref,
             )
         print(json.dumps(snapshots, sort_keys=True))
         return 0
