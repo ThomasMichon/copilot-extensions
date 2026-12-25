@@ -33,10 +33,12 @@ intervention:
    halt rotations on another host (such as WSL or Linux) that still has free
    slots and headroom.
 2. **Process verified-clean `parked-closeout` candidates.** Under a recorded
-   closeout grant, batch-finalize candidates only after verifying current
-   intent (no remaining acceptance work), confirming the candidate host's
-   native maintenance status and active holds allow closeout (treating an
-   unavailable read as unknown, never clearance), and verifying `ahead == 0`,
+   closeout grant, batch-finalize candidates only after confirming each
+   candidate is a **verified, non-finalized standalone harness target** (never
+   a child-repository, `expose_agent: false`, or other-harness row), verifying
+   current intent (no remaining acceptance work), confirming the candidate
+   host's native maintenance status and active holds allow closeout (treating
+   an unavailable read as unknown, never clearance), and verifying `ahead == 0`,
    `dirty == 0`, zero open PRs, no attributable or uncertain stash WIP in
    `git stash list` (which is clone-wide; leave unrelated owners' entries
    untouched), and clean claimed child worktrees with no hidden attributable
@@ -49,10 +51,12 @@ intervention:
    from the full inactive harness pool oldest-first (never scan `dormant`
    alone).** On every tick, scope **both** the Bridge feed and the Worktrees
    snapshot to the charter's harness project, retain confirmed finalization
-   records for tracked or referenced harness worktrees (so `dep solve` unblocks
-   dependents when upstream worktrees finalize), exclude child-repository,
-   `expose_agent: false`, and other-harness rows from rotation before passing
-   both feeds to
+   records for tracked or referenced harness worktrees (looking up missing
+   tracked/referenced IDs on their owning hosts within the tick budget and
+   recording only confirmed terminal statuses so `dep solve` unblocks
+   dependents even when a finalized checkout disappears between ticks), exclude
+   child-repository, `expose_agent: false`, and other-harness rows from
+   rotation before passing both feeds to
    `fleet_steward_ledger.py sync --bridge-fleet ... --worktrees-fleet ...`,
    and recheck existing ledger rows against the verified harness target set
    before selection (never rotating finalized rows). Then run
@@ -62,20 +66,23 @@ intervention:
    count only **verified harness dependents** (keeping real out-of-scope
    prerequisites as blockers without letting stale child or other-harness rows
    skew rotation priority). Rank the **full eligible pool** from cached passive
-   inventory first (treating the 6-ID compact `ROTATE READY` digest, which
-   breaks ties by ledger `updated_at`, strictly as a discovery hint): order by
-   `PR NEEDS ACTION`, then verified-harness `blocks_count` descending, then
-   **oldest `started_at` first** — normalizing `started_at` (which is recorded
-   in host-local time without an offset) with the originating host's time zone
-   when known, and using per-host oldest-first ordering when cross-host age is
-   unknown. Verify and re-triage candidates in priority order within a
-   **bounded per-tick sweep** and carry unchecked candidates forward rather
-   than running full-backlog live Git/claims/provider reads on every single-slot
-   refill. Always run current-intent vision triage (`triage_status`) **before**
-   resuming or batch-finalizing any candidate so `parked-superseded` worktrees
-   are never resumed automatically. Select the highest-priority triaged
-   candidate (`triage_status = aligned` or explicitly re-steered
-   `parked-resteer`), reactivate it directly on its target host via
+   inventory first (building PR urgency from cached PR facts across the full
+   eligible pool and treating both the 4-entry `PR NEEDS ACTION` and 6-ID
+   `ROTATE READY` digest lines strictly as discovery hints): order by urgent PR
+   action, then verified-harness `blocks_count` descending, then **oldest
+   `started_at` first** — honoring explicit timestamp offsets (such as UTC `Z`)
+   when present, normalizing naive host-local timestamps with the originating
+   host's time zone when known, and falling back to per-host oldest-first
+   ordering only for naive timestamps whose origin time zone is unknown. Verify
+   and re-triage candidates in this shared priority order within a **bounded
+   per-tick sweep**, carrying a **per-host verification cursor** forward across
+   ticks and deferring rechecks of unchanged blocked rows until their blocker
+   changes or their next check is due (so unchanged blocked rows cannot starve
+   runnable work behind the cap). Always run current-intent vision triage
+   (`triage_status`) **before** resuming or batch-finalizing any candidate so
+   `parked-superseded` worktrees are never resumed automatically. Select the
+   highest-priority triaged candidate (`triage_status = aligned` or explicitly
+   re-steered `parked-resteer`), reactivate it directly on its target host via
    `agent-worktrees embody --worktree-id <id> --resume-head --ensure-mux` with
    explicit launch-time CLI overrides for the charter's required model and
    reasoning effort (using a **login shell `bash -lc`** on Linux/WSL so user
@@ -94,11 +101,15 @@ blocker prose, unreconciled local `pr=open` tracking after a merge, or
 accumulated terminal claims that prevent finalization while the underlying work
 is already done or unblocked.
 
-Rank aged non-finalized harness worktrees oldest-first from cached passive
-inventory (normalizing host-local `started_at` with the originating host's time
-zone when known, or keeping per-host ordering when unknown), then verify a
-**bounded slice per tick** in priority order (carrying unchecked candidates
-forward) before resuming or batch-finalizing:
+Rank eligible non-finalized harness worktrees from cached passive inventory
+using the **shared rotation priority order** (urgent PR action built from
+cached PR facts across the full eligible pool, verified harness dependent
+count, then oldest `started_at` — honoring explicit offsets, normalizing naive
+host-local timestamps with the originating host's time zone when known, and
+falling back to per-host ordering only when origin time zone is unknown), then
+verify a **bounded slice per tick** while advancing a **per-host verification
+cursor** and deferring rechecks of unchanged blocked rows until their blocker
+changes or their next check is due:
 
 1. **Reuse the tick's passive roster and verify only the selected candidate:**
    do not invoke project-wide `list --classify --json` (which can wake the
@@ -121,17 +132,20 @@ forward) before resuming or batch-finalizing:
    and the target repository's dynamically discovered PR policy (such as
    `pr-self-merge` / agent-reviewed rules, where advisory comment-only prose
    with zero open blocking findings is not a human gate). When recorded
-   authority already covers the action, clear the bogus wait and steer the
-   owning session to execute it immediately.
-4. **Act on verified disposition oldest-first:**
-   - *Verified-clean closeout candidates* -> after current-intent and native
-     hold checks pass, use authorized batch closeout (step 2 above) without
-     spending a rotation slot.
+   authority already covers the action, clear the bogus wait and — **only under
+   a matching steward steering grant** — steer the owning session to execute it
+   (without a matching steering grant, such as in a read-only sweep, report the
+   verified next action instead of messaging the owner).
+4. **Act on verified disposition in shared priority order:**
+   - *Verified-clean closeout candidates* -> after target-set, current-intent,
+     and native hold checks pass, use authorized batch closeout (step 2 above)
+     without spending a rotation slot.
    - *Owners that still need reconciliation or settlement* (merged tracked PR
      still needing local reconciliation, unsettled owned claims, or remaining
      effort closeout) -> once current-intent triage and hold checks clear the
-     candidate for reactivation, wake the owning harness session oldest-first
-     to run `agent-pull-requests complete --worktrees-command <path-to-agent-worktrees>`
+     candidate for reactivation, wake the owning harness session in shared
+     priority order (urgent PR action, verified dependent count, then age) to
+     run `agent-pull-requests complete --worktrees-command <path-to-agent-worktrees>`
      (only when a merged tracked PR actually needs local reconciliation),
      settle owned PR/child claims through owner-scoped settlement where
      available (note that `agent-worktrees claims sweep` previews only and

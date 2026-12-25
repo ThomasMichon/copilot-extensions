@@ -114,10 +114,12 @@ stream of ordinary new campaign work:
 2. Critical-path unblockers that other verified harness worktrees wait on
    (ranked by `blocks_count` counting verified harness dependents only).
 3. **Age (oldest-first burn-down):** the oldest eligible non-finalized harness
-   worktree first (ranked from cached passive inventory using `started_at`
-   normalized to the originating host's time zone when known, or per-host
-   ordering when cross-host time zone is unknown, and re-verified from live
-   ground truth per [ground-truth re-verification](round-robin-throughput.md#ground-truth-re-verification-never-trust-stale-ledger-designations)
+   worktree first (ranked from cached passive inventory honoring explicit
+   `started_at` offsets when present, normalizing naive host-local timestamps
+   to the originating host's time zone when known, and falling back to per-host
+   ordering only for naive timestamps whose origin time zone is unknown;
+   re-verified from live ground truth per
+   [ground-truth re-verification](round-robin-throughput.md#ground-truth-re-verification-never-trust-stale-ledger-designations)
    rather than trusting stale `required_wait` or `parked-closeout` labels).
 
 Respect host CPU and memory limits. On a saturated host, resume one agent at

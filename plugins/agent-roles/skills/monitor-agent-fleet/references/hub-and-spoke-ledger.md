@@ -179,13 +179,17 @@ storing state at `$FLEET_STEWARD_LEDGER_DB` (default
   into the coordinator's context.
 
 **The ledger is an index and working cache, not an authoritative override of
-live state.** Rank aged `required_wait`, `parked-closeout`, and
-`parked-resteer` rows oldest-first from cached passive inventory (normalizing
-host-local `started_at` by originating host time zone when known, or per-host
-when unknown), and verify a bounded slice per tick against live candidate Git,
-provider PR, candidate-scoped `claims show --worktree-id <id>`, effort
-Plan/Validation Plan, and the candidate host's native maintenance status and
-recorded active holds (see
+live state.** Rank eligible `required_wait`, `parked-closeout`, and
+`parked-resteer` rows from cached passive inventory using the shared rotation
+priority order (urgent PR action built from cached PR facts across the full
+eligible pool, verified harness dependent count, then oldest `started_at` —
+honoring explicit offsets, normalizing naive host-local timestamps by
+originating host time zone when known, and falling back to per-host ordering
+only when unknown), and verify a bounded slice per tick (advancing a per-host
+verification cursor and deferring unchanged blocked rows) against live
+candidate Git, provider PR, candidate-scoped `claims show --worktree-id <id>`,
+effort Plan/Validation Plan, and the candidate host's native maintenance status
+and recorded active holds (see
 [round-robin throughput](round-robin-throughput.md#ground-truth-re-verification-never-trust-stale-ledger-designations)).
 Scope both Bridge and Worktrees sync inputs to the charter's harness project,
 retaining confirmed finalization records for tracked or referenced harness

@@ -168,7 +168,11 @@ rows from rotation, and pipe those scoped snapshots into
 so newly created, dormant, transitioned, and finalized harness worktrees are
 reconciled programmatically before running `tick digest` (rechecking existing
 ledger rows against the verified non-finalized harness target set before
-selecting any rotation candidate).
+selecting any rotation candidate). Because the default passive Worktrees roster
+omits archived records and removed checkouts, look up missing tracked or
+referenced harness worktree IDs on their owning hosts within the tick budget
+and record only confirmed terminal statuses so dependents are not left waiting
+when an upstream worktree finalizes between ticks.
 
 Do not assume a status-like command is passive: some clients ensure or repair a
 service before querying it. When the client offers a documented no-ensure
