@@ -1,0 +1,9 @@
+{
+  "comment": "Clarify agent-reviewed and pr-self-merge rules: never stall for human review on advisory Needs a closer look prose with zero open Medium/High findings, empty reviewDecision, or non-required UNSTABLE checks",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    }
+  ]
+}

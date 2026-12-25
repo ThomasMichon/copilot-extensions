@@ -456,6 +456,19 @@ specifically when reviewing a pull request, not a replacement for them.
   a review comment citing itself as authority is the same circular-reference
   problem as a Wikipedia article sourcing only itself, and a review thread
   is not guaranteed to stay inspectable.
+- **Agent-reviewed repository — never request human review or human
+  verification.** This repository is reviewed exclusively by automated agents
+  (GitHub Copilot code review and, for non-Maintainer Contributor PRs, a
+  Maintainer agent) — **never by a human**. Do **not** ask for human review,
+  human verification, or manual inspection in inline comments or in overview
+  prose (including `### 🔵 Needs a closer look` banners such as *"a human
+  reviewer should verify..."*, *"human review is needed..."*, or *"warrants
+  human review"*). Every contributor and downstream agent must be able to
+  rely on automated review and automated tests to reach merge without a human
+  in the loop: if a real defect or missing automated test exists, post a
+  concrete, actionable inline finding that an agent can fix or verify; if
+  zero blocking Medium/High findings remain, render `Approve` rather than
+  deferring to a human reviewer.
 - **Render `Approve` when ready — for either author type.** Copilot code
   review can only ever submit `Approve` or `Comment` (there is no
   `Request changes` capability in Copilot code review at all — see

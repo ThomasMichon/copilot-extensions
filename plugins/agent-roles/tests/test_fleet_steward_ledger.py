@@ -985,7 +985,8 @@ def test_tick_digest_surfaces_rotation_ready_and_recheck_waits_above_threads(
     assert res["below_fold"]["recheck_waits"] == 1
     assert "ROTATE READY (2 aligned inactive, no blocker): `1111` (host-a), `2222` (host-b)" in md
     assert "RECHECK WAITS (1 aligned required_wait): `3333`" in md
-    assert md.index("ROTATE READY") < md.index("THREAD `T-busy-00`")
+    assert "TRIAGE NEEDED (1 unreviewed waiting): `4444`" in md
+    assert md.index("ROTATE READY") < md.index("TRIAGE NEEDED (1 unreviewed waiting)") < md.index("THREAD `T-busy-00`")
     assert cli.main(["--db", str(db), "tick", "digest", "--full", "--json"]) == 0
     full_md = json.loads(capsys.readouterr().out)["markdown"]
     assert "TRIAGE NEEDED (1 unreviewed waiting): `4444`" in full_md

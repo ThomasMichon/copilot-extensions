@@ -169,7 +169,7 @@ before acting; registration alone is not proof of delivery.
 
 - **`pr-human-merge`:** open and iterate with `create`/`wait`/`push`/`status`; a human approves and merges (`merge` does not apply).
 - **`pr-agent-merge`:** after live-head approval, run `agent-pull-requests merge` to apply the repo's consent marker / auto-complete; re-arm `wait` until `merged`.
-- **`pr-self-merge`:** once the configured review and every required check pass with no unresolved threads or change requests, run `agent-pull-requests merge --now --json`.
+- **`pr-self-merge`:** once the configured review and every required check pass with no unresolved threads or change requests, run `agent-pull-requests merge --now --json`. On agent-reviewed repos, evaluate the target's required checks (such as `maintainer-approval`) and open Medium/High findings rather than GitHub's `reviewDecision` alone or non-required `UNSTABLE` checks: an automated reviewer's advisory `Needs a closer look` / "human review is needed" overview prose with zero open Medium/High findings is not a human-review gate.
 - Always check `status --json` / `wait` payloads rather than assuming a repo's profile; follow any refusal's stated process.
 
 ## Migration from Deprecated `agent-worktrees` PR Verbs

@@ -713,17 +713,6 @@ def render_tick_digest(
         attention_lines.append(
             f"- RECHECK WAITS ({len(recheck_waits)} aligned required_wait): {ids}{extra}"
         )
-    top_shared = [b for b in dep_graph["shared_blockers"] if b["blocked_count"] >= 2]
-    if top_shared:
-        items = ", ".join(
-            f"{b['dep_kind']}:{b['dep_ref']} (blocks {b['blocked_count']})" for b in top_shared[:3]
-        )
-        attention_lines.append(f"- SHARED BLOCKERS: {items}")
-    for th in snap["attention_threads"]:
-        attention_lines.append(
-            f"- THREAD `{th['id']}` ({th['status']}, owner=`{th['owner']}`): "
-            f"next={_md_cell(th['next_check'] or 'due', 45)}"
-        )
     unreviewed_dormant: list[dict[str, Any]] = snap["unreviewed_dormant"]
     if unreviewed_dormant:
         ids = ", ".join(
@@ -741,6 +730,17 @@ def render_tick_digest(
         extra = f" +{len(unreviewed_waiting) - 6}" if len(unreviewed_waiting) > 6 else ""
         attention_lines.append(
             f"- TRIAGE NEEDED ({len(unreviewed_waiting)} unreviewed waiting): {ids}{extra}"
+        )
+    top_shared = [b for b in dep_graph["shared_blockers"] if b["blocked_count"] >= 2]
+    if top_shared:
+        items = ", ".join(
+            f"{b['dep_kind']}:{b['dep_ref']} (blocks {b['blocked_count']})" for b in top_shared[:3]
+        )
+        attention_lines.append(f"- SHARED BLOCKERS: {items}")
+    for th in snap["attention_threads"]:
+        attention_lines.append(
+            f"- THREAD `{th['id']}` ({th['status']}, owner=`{th['owner']}`): "
+            f"next={_md_cell(th['next_check'] or 'due', 45)}"
         )
 
     # 2) Change from last time (cross-timezone instant comparison, conservative on same-second writes).
