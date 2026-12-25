@@ -334,9 +334,21 @@ def run_worktree_status(
         worktree_id = getattr(args, "worktree_id", None)
         if worktree_id:
             argv.append(str(worktree_id))
+        want_resolve = bool(getattr(args, "resolve_threads", False))
+        if want_resolve:
+            from .shadow_only import is_shadow_only_enabled, preflight_native_mutation
+
+            if is_shadow_only_enabled():
+                preflight_native_mutation(args)
+        resolved_status_repo = ""
         if getattr(args, "repo", None) is not None or getattr(args, "number", None) is not None:
             resolved_repo, resolved_number = resolve_target_pr(args, prefix, run_kwargs)
+            resolved_status_repo = resolved_repo
             argv.extend(["--repo", resolved_repo, "--pr", str(resolved_number)])
+        if want_resolve:
+            from .shadow_only import preflight_native_mutation
+
+            preflight_native_mutation(args, launch=prefix, repo_override=resolved_status_repo)
         for attr, flag in (
             ("all", "--all"),
             ("no_live", "--no-live"),

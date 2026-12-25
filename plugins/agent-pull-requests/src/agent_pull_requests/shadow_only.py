@@ -276,6 +276,26 @@ def _effective_worktree_auto_open(args: Any, *, checkout_resolved: Any = None) -
     return bool(resolved.auto_open)
 
 
+def _pr_sec_fork_info(pr_sec: dict[str, Any]) -> tuple[bool, bool, bool]:
+    """Return ``(has_base_fork, base_fork_enabled, role_fork_enabled)`` for one PR config dict."""
+    has_base = "fork" in pr_sec
+    base_val = False
+    if has_base:
+        raw_fork = pr_sec["fork"]
+        base_val = bool(raw_fork.get("enabled", False)) if isinstance(raw_fork, dict) else bool(raw_fork)
+    role_val = False
+    raw_roles = pr_sec.get("roles")
+    if isinstance(raw_roles, dict):
+        for role_cfg in raw_roles.values():
+            if not isinstance(role_cfg, dict) or "fork" not in role_cfg:
+                continue
+            rf = role_cfg["fork"]
+            if bool(rf.get("enabled", False)) if isinstance(rf, dict) else bool(rf):
+                role_val = True
+                break
+    return has_base, base_val, role_val
+
+
 def _effective_worktree_fork_enabled(args: Any, *, checkout_resolved: Any = None) -> bool:
     """Return True when worktree-mode ``create`` may invoke provider-side fork bootstrap."""
     if getattr(args, "confirm_fork", False):
@@ -285,13 +305,16 @@ def _effective_worktree_fork_enabled(args: Any, *, checkout_resolved: Any = None
         candidates, is_worker_cfg = _matching_config_pr_sections(loaded, "", default_only=True)
         found_fork = False
         fork_val = False
+        role_fork = False
         for pr_sec in candidates:
-            if "fork" in pr_sec:
-                raw_fork = pr_sec["fork"]
-                fork_val = bool(raw_fork.get("enabled", False)) if isinstance(raw_fork, dict) else bool(raw_fork)
+            has_base, base_val, rf = _pr_sec_fork_info(pr_sec)
+            if has_base:
+                fork_val = base_val
                 found_fork = True
-        if found_fork:
-            return fork_val
+            if rf:
+                role_fork = True
+        if role_fork or (found_fork and fork_val):
+            return True
         if is_worker_cfg:
             return False
     resolved = checkout_resolved
@@ -309,14 +332,21 @@ def _effective_worktree_fork_enabled(args: Any, *, checkout_resolved: Any = None
         repo_candidates, _ = _matching_config_pr_sections(loaded, resolved.repo)
         found_fork = False
         fork_val = False
+        role_fork = False
         for pr_sec in repo_candidates:
-            if "fork" in pr_sec:
-                raw_fork = pr_sec["fork"]
-                fork_val = bool(raw_fork.get("enabled", False)) if isinstance(raw_fork, dict) else bool(raw_fork)
+            has_base, base_val, rf = _pr_sec_fork_info(pr_sec)
+            if has_base:
+                fork_val = base_val
                 found_fork = True
-        if found_fork:
-            return fork_val
-    return bool(getattr(resolved, "fork_enabled", False))
+            if rf:
+                role_fork = True
+        if role_fork or (found_fork and fork_val):
+            return True
+        if found_fork and not fork_val and not bool(getattr(resolved, "role_fork_enabled", False)):
+            return False
+    return bool(getattr(resolved, "fork_enabled", False)) or bool(
+        getattr(resolved, "role_fork_enabled", False)
+    )
 
 
 def _worktree_admin_id_from_git_pointer(git_root: Any) -> str:
@@ -500,7 +530,10 @@ def preflight_native_mutation(
 ) -> None:
     """Enforce shadow_only before native mutation dispatch or ledger admission."""
     cmd = str(getattr(args, "command", "") or "")
-    action = _NATIVE_MUTATION_ACTIONS.get(cmd)
+    if cmd == "status" and getattr(args, "resolve_threads", False):
+        action: str | None = "resolve_thread"
+    else:
+        action = _NATIVE_MUTATION_ACTIONS.get(cmd)
     if action is None:
         return
     if getattr(args, "dry_run", False):

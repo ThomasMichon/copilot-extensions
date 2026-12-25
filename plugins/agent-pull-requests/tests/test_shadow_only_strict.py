@@ -718,5 +718,81 @@ def test_real_resolver_foreign_pr_under_explicit_project_enforces_destination_sh
     with pytest.raises(ShadowOnlyMutationBlockedError):
         preflight_native_mutation(ns)
 
+    # 2) Explicit YAML `pr.shadow_only: null` is rejected through resolve_repo_config (not silently dropped).
+    (fake_home / ".nullproj").mkdir(parents=True)
+    (fake_home / ".nullproj" / "config.yaml").write_text(
+        "pr:\n  provider: github\n  shadow_only: null\n", encoding="utf-8",
+    )
+    (wt_home / "repos.yaml").write_text(
+        "repos:\n"
+        "  nullproj:\n"
+        "    url: https://github.com/octo/null-proj.git\n"
+        "    anchor: " + str(tmp_path / "null-anchor") + "\n",
+        encoding="utf-8",
+    )
+    from agent_pull_requests.repo_config import resolve_repo_config
+
+    with pytest.raises(ValueError, match="pr.shadow_only must be a boolean"):
+        resolve_repo_config("octo/null-proj", cwd=tmp_path)
+
+    # 3) Role-enabled fork (base fork.enabled=false, roles.contributor.fork.enabled=true)
+    #    still fences worktree create --no-open / auto_open=false.
+    (fake_home / ".rolefork").mkdir(parents=True)
+    (fake_home / ".rolefork" / "config.yaml").write_text(
+        "pr:\n"
+        "  provider: github\n"
+        "  auto_open: false\n"
+        "  shadow_only: true\n"
+        "  fork:\n"
+        "    enabled: false\n"
+        "  roles:\n"
+        "    contributor:\n"
+        "      fork:\n"
+        "        enabled: true\n",
+        encoding="utf-8",
+    )
+    (wt_home / "repos.yaml").write_text(
+        "repos:\n"
+        "  rolefork:\n"
+        "    url: https://github.com/octo/role-fork.git\n"
+        "    anchor: " + str(tmp_path / "rf-anchor") + "\n",
+        encoding="utf-8",
+    )
+    ns_role_fork = argparse.Namespace(
+        command="create", repo=None, config=None, dry_run=False, no_open=True,
+        confirm_fork=False, new=True, branch=None, claimant_dir=str(tmp_path),
+        worktree_id=None, project="rolefork",
+    )
+    with pytest.raises(ShadowOnlyMutationBlockedError):
+        preflight_native_mutation(ns_role_fork, worktree_create=True)
+
+    # 4) Worktree status --resolve-threads is fenced before peer dispatch, while ordinary status reads pass.
+    import subprocess as _sp
+
+    monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+    monkeypatch.setattr(
+        worktree_author,
+        "resolve_worktrees_prefix",
+        lambda *_a, **_k: ["/fake/agent-worktrees"],
+    )
+    ran_status: list[list[str]] = []
+
+    def _fake_status_run(argv: list[str], **_k: Any) -> _sp.CompletedProcess[str]:
+        ran_status.append(list(argv))
+        return _sp.CompletedProcess(argv, 0, stdout='{"has_pr": true}\n', stderr="")
+
+    monkeypatch.setattr(worktree_author, "run_command", _fake_status_run)
+    ns_status_mut = argparse.Namespace(
+        command="status", repo=None, number=None, worktree_id=None, all=False,
+        no_live=False, threads=True, resolve_threads=True, json=True, out_format=None,
+        claimant_dir=str(tmp_path), project=None,
+    )
+    assert worktree_author.run_worktree_status(ns_status_mut) == 1
+    assert ran_status == []
+
+    ns_status_read = argparse.Namespace(**{**vars(ns_status_mut), "resolve_threads": False})
+    assert worktree_author.run_worktree_status(ns_status_read) == 0
+    assert len(ran_status) == 1
+
 
 

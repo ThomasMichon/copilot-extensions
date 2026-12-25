@@ -83,6 +83,7 @@ class ResolvedRepoConfig:
     protected_branches: tuple[str, ...] = ()
     strategy: str = ""
     fork_enabled: bool = False
+    role_fork_enabled: bool = False
     required_body_sections: tuple[str, ...] = ()
     publication_checks: tuple[str, ...] = ()
     source_attribution: bool | str = "codename"
@@ -957,6 +958,10 @@ def resolve_repo_config(
     self_approve = bool(merged_pr.get("self_approve", False))
     raw_roles = merged_pr.get("roles")
     has_roles = isinstance(raw_roles, dict) and bool(raw_roles)
+    role_fork_enabled = isinstance(raw_roles, dict) and any(
+        isinstance(rc, dict) and (bool(rc["fork"].get("enabled", False)) if isinstance(rc.get("fork"), dict) else bool(rc.get("fork")))
+        for rc in raw_roles.values()
+    )
     raw_protected = (
         machine_repo.get("protected_branches")
         or project_cfg.get("protected_branches")
@@ -979,6 +984,7 @@ def resolve_repo_config(
         merge_actor=str(merged_pr.get("merge_actor") or "").strip(),
         self_approve=self_approve, pr_enabled=pr_enabled, has_roles=has_roles,
         protected_branches=protected_branches, strategy=strategy, fork_enabled=fork_enabled,
+        role_fork_enabled=role_fork_enabled,
         required_body_sections=_as_str_tuple(merged_pr.get("required_body_sections")),
         publication_checks=pub_checks, source_attribution=source_attribution,
         auto_open=bool(merged_pr.get("auto_open", False)),
