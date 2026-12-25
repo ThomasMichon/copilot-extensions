@@ -312,9 +312,11 @@ def _plugin_rows(harness: Path, cache: dict[str, object]) -> tuple[list[dict[str
         if SUITE_MARKETPLACE in (marketplace, expected):
             outcomes[key] = {"state": "suite-owned"}
             continue
+        # An explicit disable never needs its source, so an unreachable one cannot block the plan.
+        unavailable = "source-unavailable" if enabled else "disabled"
         kind = marketplace_source_kind(marketplace, settings)
         if kind is not MarketplaceSourceKind.LOCAL:
-            outcomes[key] = {"state": "source-unavailable", "marketplace": kind.value}
+            outcomes[key] = {"state": unavailable, "marketplace": kind.value}
             continue
         location = local_marketplace_path(marketplace, settings, repo_dir=harness)
         try:
@@ -324,7 +326,7 @@ def _plugin_rows(harness: Path, cache: dict[str, object]) -> tuple[list[dict[str
             market = location.resolve().relative_to(binding.root.resolve()).as_posix()
             within = _committed_plugin(binding, "" if market == "." else market, plugin, expected)
         except (ValueError, OSError, subprocess.SubprocessError) as error:
-            outcomes[key] = {"state": "source-unavailable", "error": str(error)}
+            outcomes[key] = {"state": unavailable, "error": str(error)}
             continue
         origin = {"marketplace": marketplace, "plugin": plugin}
         found = []

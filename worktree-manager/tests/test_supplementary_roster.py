@@ -110,6 +110,8 @@ def test_remote_non_suite_source_is_unresolved_not_removed(adopter: tuple[Path, 
     assert result["complete"] is False
     assert result["unresolved"] == ["other@remote-market"]
     assert len(result["required"]) == 2  # type: ignore[arg-type]
+    write(harness / ".github/copilot/settings.local.json", {"enabledPlugins": {"other@remote-market": False}})
+    assert plan(harness, platform="linux")["complete"] is True
 
 
 def test_conflicts_platform_and_cycles(adopter: tuple[Path, Path]) -> None:
