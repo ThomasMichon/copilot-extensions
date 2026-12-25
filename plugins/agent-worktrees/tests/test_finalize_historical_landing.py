@@ -229,3 +229,31 @@ def test_protected_or_checked_out_historical_branch_refreshes_stale_head_without
     )
     assert ok_after is False
     assert msg_after is not None and "origin/main" not in msg_after
+
+
+@pytest.mark.parametrize("case", ["detached-at-historical-merge", "detached-unpublished", "untracked-branch"])
+def test_detached_or_untracked_live_head_divergence_refuses(
+    split_target: SplitTarget, case: str,
+) -> None:
+    """When live HEAD is detached at a historical merge (with or without extra
+    unpublished commits) or on an untracked branch while resolve_precondition_ref
+    selects the active worktree branch, explain and finalize must still validate
+    live HEAD against active/default boundaries and refuse."""
+    s = split_target
+    if case == "detached-at-historical-merge":
+        _git("checkout", "-q", "--detach", s.old_target, cwd=s.clone)
+    elif case == "detached-unpublished":
+        _git("checkout", "-q", "--detach", s.old_target, cwd=s.clone)
+        _commit(s.clone, "detached-wip.txt", "unpublished detached commit\n")
+    else:
+        _git("checkout", "-qb", "side-wip", s.old_target, cwd=s.clone)
+        _commit(s.clone, "side-wip.txt", "unpublished branch commit\n")
+
+    report = finalize_landing.explain(s.record, s.repo, s.cwd, s.cwd)
+    assert report["landed"] is False, report["message"]
+    assert report["message"] is not None
+    assert "ref 'HEAD'" in report["message"]
+    assert "origin/main" not in report["message"]
+    assert finalize._pr_finalize_precondition(s.record, s.repo, s.cwd, s.cwd) == (
+        False, report["message"],
+    )

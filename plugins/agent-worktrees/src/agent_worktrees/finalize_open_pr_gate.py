@@ -804,14 +804,35 @@ def _cleanup_boundary_blocks(
     record: tracking.WorktreeRecord, content_ref: str, bases: tuple[str, ...], *,
     cwd: str, repo: Any, upstream_overrides: dict[str, str] | None,
 ) -> Iterator[tuple[str, str, tuple[str, ...], int | None]]:
+    from pathlib import Path
     from . import git_ops
 
     active = record.pr
     tracked = (getattr(record, "branch", "") or "").strip() or f"worktree/{record.worktree_id}"
     active_feature = (getattr(active, "branch", "") or "").strip()
     protected = {tracked, f"worktree/{record.worktree_id}", active_feature}
+    branches = _cleanup_branches(record)
     checkout: str | None = None
-    for ref, pr in _cleanup_branches(record).items():
+    wt_path = (getattr(record, "worktree_path", "") or "").strip()
+    if (
+        content_ref != "HEAD"
+        and wt_path
+        and Path(wt_path).exists()
+        and Path(cwd).resolve() == Path(wt_path).resolve()
+    ):
+        checkout = git_ops.git(
+            "symbolic-ref", "--quiet", "HEAD", cwd=cwd, check=False,
+        ).stdout.strip()
+        covered = {
+            r if r.startswith("refs/") else f"refs/heads/{r}"
+            for r in (content_ref, *branches)
+        }
+        if (not checkout or checkout not in covered) and git_ops.ref_exists("HEAD", cwd=cwd):
+            active_head = (getattr(active, "head_sha", "") or "").strip()
+            head_count = _extra_commit_count("HEAD", active_head, bases, cwd=cwd) if active_head else None
+            if head_count != 0:
+                yield "HEAD", active_head, bases, head_count
+    for ref, pr in branches.items():
         # A deleted local branch is not retained work. A present but
         # unresolvable comparison still blocks.
         if ref == content_ref or not git_ops.ref_exists(ref, cwd=cwd):
