@@ -110,6 +110,44 @@ The socket cannot select the foreground readiness file, writer lease,
 replay document/lock, or native-subscription filename; those existing owners
 must not replace or misidentify the ingress endpoint.
 
+### Shadow health and display-only reads
+
+Set the optional top-level `"passive_status": true` on the unfiltered
+`repository-local/v1` profile. Omission retains the original behavior. A
+capable owner writes `service-status.v2.json` alongside `service-status.json`
+and advertises `agent-pull-requests.display-query/v1` on admitted targets.
+The existing `ready` command, healthchecks, and adoption proofs are unchanged.
+
+Run `agent-pull-requests-service passive-status --status /data/pr-cache/service-status.v2.json`
+to read the bounded-age v2 JSON, or add `--probe live` or `--probe serve-ready`
+for a passive exit code. The running owner's event loop publishes the heartbeat.
+`live` also requires the expected connector and observer tasks. `serve_ready`
+requires a current writer and connector, a recently successful local projection
+read on valid storage, and no drain. `adoption_ready` mirrors the existing
+fresh-cycle readiness signal only; it is not an adoption receipt.
+
+`coverage` is `null` until local storage can be sampled. Each sample is scoped
+to the configured provider and repository, with the last successful inventory
+observation, last complete inventory timestamp (`watermark`), completeness and
+outcome, oldest observed age, known local backlog, a normalized limiting reason
+and next eligible UTC time when supplied by the existing admission owner.
+Unknown values are `null`; older native peers can report an unclassified
+reason and no retry time. An ambiguous native failure is not provider throttle.
+
+Use `display-query --socket /data/pr-cache/local.sock --namespace installation-a
+--target example-github` (optionally `--number`) for
+`{facts, observed_at, freshness, complete, generation, retry_at, more, next_after}`.
+When `more` is true, use `--after <next_after>` even if this page contained
+no known facts. This is live cache pagination, not a pinned snapshot cursor.
+No provider
+request or refresh is started by this operation. `facts: null` means unknown,
+not empty, closed, or complete. `generation` identifies the serving instance.
+Data older than two observation intervals, or from degraded inventory or
+failed reads, is not current. Even fresh answers are display-only: existing
+merge, write, cleanup and authorization routes still require their own live
+authoritative evidence. There is no fallback to legacy query or forge polling
+when the capability is unsupported.
+
 The optional [native GitHub batch profile](../../plugins/agent-pull-requests/docs/snapshot-batches.md)
 adds explicit `github_snapshot_batches: true` owner metadata and a per-repository
 `snapshot_batch` protocol selection. Omission retains scalar acquisition.

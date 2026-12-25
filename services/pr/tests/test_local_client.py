@@ -17,6 +17,26 @@ from agent_pull_requests_service import local_client
 from agent_pull_requests_service.local_client import LocalClient, LocalClientError, LocalDeadlineExpired
 
 
+@pytest.mark.parametrize("capability", [{}, {"display_query": "future/v2"}])
+def test_display_query_refuses_unsupported_owner_without_post_or_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capability: dict[str, str],
+) -> None:
+    calls: list[tuple[str, str]] = []
+
+    def fake_http(_self: LocalClient, method: str, operation: str) -> dict[str, Any]:
+        calls.append((method, operation))
+        return {
+            "protocol": local_client.PROTOCOL, "namespace": "test", "repository_key": "a" * 64,
+            "continuing": True, "storage": "repository_cache_version:2",
+            "forge_writes": False, "task_emissions": False, **capability,
+        }
+
+    monkeypatch.setattr(LocalClient, "_http", fake_http)
+    with pytest.raises(LocalClientError, match="does not advertise display-query/v1"):
+        LocalClient(tmp_path / "local.sock", "test", "repository").display_query({})
+    assert calls == [("GET", "capabilities")]
+
+
 @pytest.mark.parametrize("status", ["cancelled", "expired"])
 def test_follow_drains_all_inactive_delivered_pages(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str,

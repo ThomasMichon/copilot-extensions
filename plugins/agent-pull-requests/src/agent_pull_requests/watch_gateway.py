@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from fleet_manager.gateway_service_handler import BoundedServiceResponse
     from fleet_manager.local_service_handler import LocalServiceRequest
     from .repository_stream import LocalStreamResponse
+    from .repository_passive import PassiveRepositoryView
     from .workspace_operations import WorkspaceOperations
 
 from .watch_replay import MAX_BATCH, ConsumerScope
@@ -121,6 +122,7 @@ class WatchGateway:
         self.local, self.repositories = local, repositories
         self.on_wake = on_wake
         self.on_refresh_hint = on_refresh_hint
+        self.passive_view: PassiveRepositoryView | None = None
         if repositories is not None and repositories.store is not store:
             raise ValueError("repository projection must use the existing storage owner")
         if local:

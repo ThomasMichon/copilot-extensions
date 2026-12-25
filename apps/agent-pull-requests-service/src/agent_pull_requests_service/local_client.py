@@ -17,7 +17,8 @@ from typing import Any
 
 PROTOCOL = "agent-pull-requests.repository-cache/v1"
 MAX_BYTES = 1_048_576
-COMMANDS = ("list", "query", "next-actions", "audit", "worklists", "stale-reminders", "subscribe", "inspect", "events", "acknowledge", "cancel", "follow", "stream")
+COMMANDS = ("list", "query", "display-query", "next-actions", "audit", "worklists", "stale-reminders", "subscribe", "inspect", "events", "acknowledge", "cancel", "follow", "stream")
+DISPLAY_PROTOCOL = "agent-pull-requests.display-query/v1"
 
 
 def _unique(items: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -115,7 +116,10 @@ class LocalClient:
         self.refresh_hint_supported = False
         self.author_exclusions = False
 
-    def _http(self, method: str, operation: str, value: dict[str, Any] | None = None) -> dict[str, Any]:
+    def _http(
+        self, method: str, operation: str, value: dict[str, Any] | None = None, *,
+        protocol: str | None = None,
+    ) -> dict[str, Any]:
         if self.deadline is not None and time.monotonic() >= self.deadline:
             raise LocalDeadlineExpired("finite polling window elapsed; original IDs retained")
         connection = _Connection(self.path, deadline=self.deadline)
@@ -135,7 +139,7 @@ class LocalClient:
                 raise LocalClientError("invalid local response")
             if response.status not in (200, 202):
                 raise LocalClientError(str(value.get("error", "local request unavailable")))
-            if value.get("protocol") != self.protocol or value.get("namespace") != self.namespace:
+            if value.get("protocol") != (protocol or self.protocol) or value.get("namespace") != self.namespace:
                 raise LocalClientError("local namespace/contract differs")
             return value
         except (OSError, http.client.HTTPException, UnicodeError, json.JSONDecodeError):
@@ -158,6 +162,18 @@ class LocalClient:
         selected = self._http("GET", "capabilities")
         self._accept_selection(selected)
         return selected
+
+    def display_query(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if self.capabilities().get("display_query") != DISPLAY_PROTOCOL:
+            raise LocalClientError("selected local service does not advertise display-query/v1")
+        assert self.binding is not None
+        reply = self._http("POST", "display-query", {
+            **self.binding, "protocol": DISPLAY_PROTOCOL, "request": payload,
+        }, protocol=DISPLAY_PROTOCOL)
+        result = reply.get("result")
+        if reply.get("repository_key") != self.binding["repository_key"] or not isinstance(result, dict):
+            raise LocalClientError("local display binding/result differs")
+        return dict(result)
 
     def webhook_ping(
         self, *, event: str | None = None, delivery_id: str | None = None,
@@ -385,7 +401,7 @@ def add_commands(commands: Any) -> None:
             parser.add_argument("--not-before", type=int, default=None)
             parser.add_argument("--max-age-seconds", type=int, default=1800)
             parser.add_argument("--exclude-author", action="append", default=None)
-        elif name in ("query", "next-actions", "worklists"):
+        elif name in ("query", "display-query", "next-actions", "worklists"):
             if name in ("next-actions", "worklists"):
                 parser.add_argument("--reviewer", required=name == "next-actions")
                 if name == "worklists":
@@ -396,7 +412,8 @@ def add_commands(commands: Any) -> None:
                 parser.add_argument("--number", type=int)
             parser.add_argument("--after", type=int, default=0)
             parser.add_argument("--limit", type=int, default=16)
-            parser.add_argument("--exclude-author", action="append", default=None)
+            if name != "display-query":
+                parser.add_argument("--exclude-author", action="append", default=None)
         elif name == "subscribe":
             parser.add_argument("--request-id", required=True)
             parser.add_argument("--ttl", type=int, default=3600)
@@ -429,6 +446,12 @@ def run(args: argparse.Namespace) -> int:
         payload: dict[str, Any]
         if args.command == "list":
             print(json.dumps(client._http("GET", "list"), allow_nan=False))
+            return 0
+        if args.command == "display-query":
+            payload = {"after": args.after, "limit": args.limit}
+            if args.number is not None:
+                payload["number"] = args.number
+            print(json.dumps(client.display_query(payload), allow_nan=False))
             return 0
         if args.command == "stream":
             for frame in client.stream({

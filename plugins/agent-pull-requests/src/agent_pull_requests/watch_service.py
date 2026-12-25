@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from .filtered_projection import FilteredProjection
     from .report_read import ReportReader
     from .repository_projection import RepositoryProjection
+    from .repository_passive import PassiveRepositoryView
     from .workspace_operations import WorkspaceOperations
 
 
@@ -88,6 +89,7 @@ class WatchService:
         native_read_pacing_seconds: float | None = None,
         min_wake_interval: float = 5.0,
         stale_reminders: Mapping[str, Any] | None = None,
+        passive_status: bool = False,
     ) -> None:
         if not callable(authority) or not callable(checkpoint):
             raise ValueError("current service authority is required")
@@ -140,6 +142,18 @@ class WatchService:
         local = local_socket is not None
         if local and (not store.repository_continuing or self.observer.repositories is None):
             raise ValueError("local repository profile requires selected continuing storage")
+        self.passive_view: PassiveRepositoryView | None = None
+        if passive_status:
+            from .repository_passive import PassiveRepositoryView
+            from .repository_projection import RepositoryProjection
+            if not local or not isinstance(self.observer.repositories, RepositoryProjection):
+                raise ValueError("passive status requires the unfiltered local repository profile")
+            self.passive_view = PassiveRepositoryView(
+                self.observer.repositories, interval=self.interval,
+                batch_keys=frozenset(binding.account for binding in observations
+                                     if binding.inventory_query or binding.snapshot_batch),
+            )
+            self.observer.passive_view = self.passive_view
         self.gateway = WatchGateway(
             store, fleet=fleet, gateway=gateway, slot=slot, bindings=bindings,
             checkpoint=self._check,
@@ -154,6 +168,7 @@ class WatchService:
                 else None
             ),
         )
+        self.gateway.passive_view = self.passive_view
         if store.repository_filtered:
             cast("FilteredProjection", self.observer.repositories).sponsored_requests = frozenset(
                 (self.gateway.bindings[(s["principal"], s["target"])].consumer, s["request_id"])
@@ -189,6 +204,11 @@ class WatchService:
             # Loss is not evidence that an already-started durable write failed.
             raise RequestDisconnected() from None
 
+    def _set_wake_if_pending(self) -> None:
+        with self._wake_lock:
+            if self._wake_pending:
+                self._wake.set()
+
     def notify_refresh(self, target: str | None = None) -> Document:
         """Schedule an early observation cycle from a verified webhook ping, coalescing bursts."""
         if self._stopping.is_set() or self._closed or not self._started:
@@ -203,7 +223,7 @@ class WatchService:
             loop = self._loop
         if loop is not None:
             try:
-                loop.call_soon_threadsafe(self._wake.set)
+                loop.call_soon_threadsafe(self._set_wake_if_pending)
             except RuntimeError:
                 raise RequestDisconnected() from None
         return {"accepted": True, "coalesced": False, "target": target}
@@ -220,7 +240,7 @@ class WatchService:
             loop = self._loop
         if loop is not None:
             try:
-                loop.call_soon_threadsafe(self._wake.set)
+                loop.call_soon_threadsafe(self._set_wake_if_pending)
             except RuntimeError:
                 raise RequestDisconnected() from None
         return {**queued, "target": target}
@@ -317,10 +337,12 @@ class WatchService:
                     wake_task.cancel()
             if not self._stop.is_set() and wake_task in done:
                 now_mono = time.monotonic()
-                # Hints still coalesce. Let the normal inventory retry recover
-                # budget rather than spending it on a burst of degraded cycles.
+                # Hints still coalesce. Space follow-up wakes from sweep completion,
+                # not start, so invalidations arriving before a slow sweep finishes
+                # still coalesce across min_wake_interval instead of spinning
+                # back-to-back sweeps. Let degraded cycles recover on poll_deadline.
                 wake_at = poll_deadline if degraded else min(
-                    cycle_started + self._min_wake_interval, poll_deadline,
+                    finished_at + self._min_wake_interval, poll_deadline,
                 )
                 cooldown = wake_at - now_mono
                 if cooldown > 0:
@@ -505,7 +527,7 @@ class WatchService:
         await self._adopt()
 
     def status(self) -> Document:
-        """Report local readiness, not placement, provider or activation evidence."""
+        """Report legacy readiness, including full observation, not an adoption receipt."""
         current = True
         try:
             self._check()
@@ -526,6 +548,23 @@ class WatchService:
             **({"sponsor_conflicts": cycle.get("sponsor_conflicts", 0) if cycle else 0}
                if self.store.repository_filtered else {}),
         }
+
+    def passive_live(self) -> bool:
+        """Used only by the event-loop heartbeat, not by adoption."""
+        return len(self._tasks) == 2 and all(not task.done() for task in self._tasks)
+
+    def passive_connector_ready(self) -> bool:
+        try:
+            self._check()
+        except RequestDisconnected:
+            return False
+        return self.connector.connected.is_set()
+
+    def passive_coverage(self) -> list[Document]:
+        if self.passive_view is None:
+            raise RuntimeError("passive status not selected")
+        expires_at = min(self._authority(), int(self.store.clock()) + 3)
+        return self.passive_view.coverage(expires_at=expires_at, checkpoint=self._check)
 
     async def close(self, *, timeout: float) -> None:
         """Stop later work and join actual disk/native work before releasing custody."""

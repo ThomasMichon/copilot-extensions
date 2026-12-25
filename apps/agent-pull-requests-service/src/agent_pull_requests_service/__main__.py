@@ -11,12 +11,29 @@ from collections.abc import Callable
 def main(argv: list[str] | None = None) -> int:
     args_list = sys.argv[1:] if argv is None else argv
     ready_help = "Read bounded-age passive local readiness"
+    passive_help = "Read the explicit v2 local heartbeat without contacting providers"
     if args_list[:1] == ["ready"]:
         from .readiness import ready
 
         probe = argparse.ArgumentParser(prog="agent-pull-requests-service ready", description=ready_help)
         probe.add_argument("--status", type=Path, required=True)
         return 0 if ready(probe.parse_args(args_list[1:]).status) else 1
+
+    if args_list[:1] == ["passive-status"]:
+        import json
+        from .readiness import passive_status
+
+        probe = argparse.ArgumentParser(prog="agent-pull-requests-service passive-status", description=passive_help)
+        probe.add_argument("--status", type=Path, required=True)
+        probe.add_argument("--probe", choices=("live", "serve-ready"))
+        selected = probe.parse_args(args_list[1:])
+        value = passive_status(selected.status)
+        if value is None:
+            return 1
+        if selected.probe is None:
+            print(json.dumps(value, allow_nan=False))
+            return 0
+        return 0 if value[selected.probe.replace("-", "_")] else 1
 
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -39,6 +56,7 @@ def main(argv: list[str] | None = None) -> int:
             )
     health = commands.add_parser("ready", help=ready_help)
     health.add_argument("--status", type=Path, required=True)
+    commands.add_parser("passive-status", help=passive_help)
     args = parser.parse_args(argv)
     if args.command == evaluation_client.COMMAND:
         return evaluation_client.run(args)

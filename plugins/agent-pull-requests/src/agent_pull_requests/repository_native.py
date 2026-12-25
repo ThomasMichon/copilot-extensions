@@ -109,8 +109,10 @@ def inventory(
     except (ValueError, UnicodeError, RecursionError):
         raise RepositoryNativeUnavailable(qualified=True) from None
     if (
-        set(value) != {"schema", "version", "provider", "api_base", "repo", "outcome",
-                       "numbers", "pages", "error", "max_pages", "max_pulls"}
+        set(value) - {"next_eligible_at"} != {
+            "schema", "version", "provider", "api_base", "repo", "outcome",
+            "numbers", "pages", "error", "max_pages", "max_pulls",
+        }
         or value["schema"] != "agent-worktrees.pr-inventory"
         or type(value["version"]) is not int or value["version"] != 1
         or (value["provider"], value["repo"]) != (
@@ -127,6 +129,12 @@ def inventory(
         or value["outcome"] == "unavailable" and value["numbers"]
         or value["outcome"] == "complete" and (value["pages"] < 1 or value["error"])
         or value["outcome"] != "complete" and not value["error"]
+        or "next_eligible_at" in value and (
+            value["outcome"] != "unavailable" or value["pages"] != 0
+            or value["error"] != "local-admission-deferred"
+            or type(value["next_eligible_at"]) is not int
+            or not 0 < value["next_eligible_at"] <= 253402300799
+        )
     ):
         raise RepositoryNativeUnavailable(qualified=True)
     checkpoint()
