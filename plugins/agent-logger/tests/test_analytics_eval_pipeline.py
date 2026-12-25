@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import sys
 import tarfile
 import zipfile
 from pathlib import Path
@@ -18,13 +19,16 @@ from agent_logger.analytics_eval_cohort import (
     select_eval_cohort,
 )
 from agent_logger.analytics_eval_rubric import (
+    DEFAULT_STAGE1_COMMAND,
     extract_json_object,
+    invoke_headless_command,
     run_stage1_eval,
     validate_rubric_result,
 )
 from agent_logger.analytics_eval_synthesis import (
     build_stage2_bundle,
     run_stage2_synthesis,
+    validate_synthesis_findings,
 )
 from agent_logger.analytics_outcomes import (
     SESSION_OUTCOMES_SCHEMA,
@@ -536,7 +540,7 @@ def test_rubric_validation_and_anomaly_helpers() -> None:
 
     flags = classify_anomalies(
         {
-            "health": {"likely_stuck": True, "max_retry_streak": 4},
+            "health": {"likely_stuck": True, "max_identical_tool_retry_streak": 4},
             "behavior": {
                 "model_switches": {"switch_count": 1},
                 "human_interruptions": {"ask_user_count": 2, "operator_denial_count": 1},
@@ -564,3 +568,168 @@ def test_rubric_validation_and_anomaly_helpers() -> None:
         "dangling_obligations",
         "unmerged_or_abandoned",
     }
+
+
+def test_review_regressions_redaction_balance_identity_cache_validation_dedup(
+    tmp_path: Path,
+) -> None:
+    # 1. Default runner supplies a prompt value after -p (never immediately --model)
+    p_idx = DEFAULT_STAGE1_COMMAND.index("-p")
+    assert not DEFAULT_STAGE1_COMMAND[p_idx + 1].startswith("-")
+    out_stdin = invoke_headless_command(
+        [
+            sys.executable,
+            "-c",
+            "import sys; print(sys.stdin.read().strip() + ':' + sys.argv[1])",
+            "{model}",
+        ],
+        model="fast-m",
+        prompt="hello-stdin",
+    )
+    assert out_stdin.strip() == "hello-stdin:fast-m"
+    out_file = invoke_headless_command(
+        [
+            sys.executable,
+            "-c",
+            "import pathlib, sys; print(pathlib.Path(sys.argv[1]).read_text())",
+            "{prompt_file}",
+        ],
+        model="fast-m",
+        prompt="hello-file",
+    )
+    assert out_file.strip() == "hello-file"
+
+    # 2. Checkpoint & workspace summary secret redaction + duplicate session_id across hosts
+    corpus = tmp_path / "sessions"
+    secret_a = "ghp_" + "A" * 36
+    secret_b = "ghp_" + "B" * 36
+    sdir_a = _write_live_session(
+        corpus / "host-a" / "session-state",
+        "dup-sess",
+        _make_events("dup-sess", model="model-a", started_at="2026-12-17T08:00:00Z"),
+    )
+    (sdir_a / "workspace.yaml").write_text(
+        f"id: dup-sess\ncwd: /repo/app\nbranch: feat/a\nsummary: token {secret_a}\n",
+        encoding="utf-8",
+    )
+    cp_dir = sdir_a / "checkpoints"
+    cp_dir.mkdir(exist_ok=True)
+    (cp_dir / "01-cp.md").write_text(f"Saved auth {secret_b}\n", encoding="utf-8")
+
+    _write_live_session(
+        corpus / "host-b" / "session-state",
+        "dup-sess",
+        _make_events("dup-sess", model="model-b", started_at="2026-12-20T08:00:00Z"),
+    )
+    _write_live_session(
+        corpus / "host-a" / "session-state",
+        "m-a-post",
+        _make_events("m-a-post", model="model-a", started_at="2026-12-20T09:00:00Z"),
+    )
+    _write_live_session(
+        corpus / "host-b" / "session-state",
+        "m-b-pre",
+        _make_events("m-b-pre", model="model-b", started_at="2026-12-17T09:00:00Z"),
+    )
+
+    rc = load_rate_card(_make_rate_card(tmp_path / "rates.json"))
+    analytics_dir = tmp_path / "analytics"
+    compile_daily_analytics(out_dir=analytics_dir, corpus_root=corpus, rate_card=rc)
+
+    # 3. Model-first balance: target_size=2 with 2 models picks 1 from each model
+    balanced = select_eval_cohort(
+        analytics_dir,
+        target_size=2,
+        anomaly_share=0.0,
+        compare_cutoff="2026-12-19T00:00:00Z",
+        rate_card=rc,
+    )
+    assert balanced["model_counts"] == {"model-a": 1, "model-b": 1}
+
+    # 4. Duplicate session_id across machines gets distinct packet files & redacted secrets
+    all_cohort = select_eval_cohort(analytics_dir, target_size=4, anomaly_share=0.0, rate_card=rc)
+    eval_dir = tmp_path / "eval"
+    manifest = build_eval_packets(
+        all_cohort, analytics_dir=analytics_dir, out_dir=eval_dir, corpus_root=corpus, rate_card=rc
+    )
+    assert manifest["built_count"] == 4
+    dup_files = [e["packet_file"] for e in manifest["packets"] if e["session_id"] == "dup-sess"]
+    assert len(set(dup_files)) == 2
+    pkt_a_path = eval_dir / "packets" / "host-a__dup-sess.json"
+    pkt_a = json.loads(pkt_a_path.read_text(encoding="utf-8"))
+    assert secret_a not in pkt_a["transcript_markdown"]
+    assert secret_b not in pkt_a["transcript_markdown"]
+
+    # 5. Editing a packet invalidates Stage-1 cache even when old packet_sha256 field is unchanged
+    eval_calls = 0
+
+    def _eval_s1(prompt: str, pkt: dict[str, Any]) -> str:
+        nonlocal eval_calls
+        eval_calls += 1
+        return _valid_rubric_json()
+
+    run_stage1_eval(eval_dir, out_dir=eval_dir, judge_model="fast-j", evaluator=_eval_s1)
+    assert eval_calls == 4
+    pkt_a["transcript_markdown"] += "\nEdited line"
+    (eval_dir / "packets" / "host-a__dup-sess.json").write_text(
+        json.dumps(pkt_a), encoding="utf-8"
+    )
+    res_after_edit = run_stage1_eval(
+        eval_dir, out_dir=eval_dir, judge_model="fast-j", evaluator=_eval_s1
+    )
+    assert res_after_edit["evaluated"] == 1
+    assert res_after_edit["cache_hits"] == 3
+
+    # 6. Stage 2 rejects unmatched session_id & incomplete synthesis JSON (fresh + cached)
+    with pytest.raises(ValueError, match="not present in the supplied cohort"):
+        build_stage2_bundle(all_cohort, [{"session_id": "foreign-session"}])
+
+    with pytest.raises(ValueError, match="non-empty string"):
+        validate_synthesis_findings({})
+
+    with pytest.raises(ValueError, match="non-empty string"):
+        run_stage2_synthesis(
+            all_cohort,
+            res_after_edit["results"],
+            out_dir=eval_dir,
+            synthesis_model="top-m",
+            evaluator=lambda _p, _b: "{}",
+        )
+
+    # 7. Shared session-less worktree_id outcome deduplicates worktree counts & unsettled claims
+    outcomes_path = tmp_path / "shared_wt.json"
+    outcomes_path.write_text(
+        json.dumps({
+            "schema": SESSION_OUTCOMES_SCHEMA,
+            "version": 1,
+            "records": [
+                {
+                    "worktree_id": "wt-shared",
+                    "worktree": {"finalized": True, "unsettled_claims": 2, "abandoned": False},
+                }
+            ],
+        }),
+        encoding="utf-8",
+    )
+    idx_shared = load_session_outcomes(outcomes_path)
+    agg = aggregate_outcomes(
+        [
+            {
+                "session_id": "s1",
+                "worktree_id": "wt-shared",
+                "usage": {"by_model": {"m1": {"calls": 1}}},
+            },
+            {
+                "session_id": "s2",
+                "worktree_id": "wt-shared",
+                "usage": {"by_model": {"m1": {"calls": 1}}},
+            },
+        ],
+        idx_shared,
+    )
+    assert agg["linked_sessions"] == 2
+    assert agg["worktrees_linked"] == 1
+    assert agg["worktrees_finalized"] == 1
+    assert agg["total_unsettled_claims"] == 2
+    assert agg["by_model"]["m1"]["worktrees_linked"] == 1
+

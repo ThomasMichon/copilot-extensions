@@ -290,10 +290,7 @@ def aggregate_outcomes(
     sessions_with_prs = 0
 
     pr_states_global: dict[str, str] = {}
-    wt_linked = 0
-    wt_finalized = 0
-    wt_abandoned = 0
-    unsettled_claims_total = 0
+    seen_wt_global: dict[str, dict[str, Any]] = {}
 
     dispatch_linked = 0
     dispatch_states: Counter[str] = Counter()
@@ -337,17 +334,24 @@ def aggregate_outcomes(
 
         wt = out.get("worktree")
         if isinstance(wt, dict):
-            wt_linked += 1
-            if wt.get("finalized"):
-                wt_finalized += 1
-            if wt.get("abandoned"):
-                wt_abandoned += 1
-            unsettled_claims_total += int(wt.get("unsettled_claims") or 0)
+            wt_key = (
+                str(out.get("worktree_id") or doc.get("worktree_id") or "").strip()
+                or f"session:{doc.get('session_id') or ''}"
+            )
+            if wt_key not in seen_wt_global:
+                seen_wt_global[wt_key] = wt
 
         disp = out.get("dispatch_task")
         if isinstance(disp, dict):
             dispatch_linked += 1
             dispatch_states[str(disp.get("terminal_state") or "unknown")] += 1
+
+    wt_linked = len(seen_wt_global)
+    wt_finalized = sum(1 for w in seen_wt_global.values() if w.get("finalized"))
+    wt_abandoned = sum(1 for w in seen_wt_global.values() if w.get("abandoned"))
+    unsettled_claims_total = sum(
+        int(w.get("unsettled_claims") or 0) for w in seen_wt_global.values()
+    )
 
     pr_state_counts = Counter(pr_states_global.values())
     prs_total = len(pr_states_global)
@@ -367,10 +371,8 @@ def aggregate_outcomes(
         _, m_totals = aggregate_model_maps(m_all_maps, rate_card=rate_card)
         m_linked = sum(1 for _, o in entries if o.get("outcome_status") == "linked")
         m_prs: dict[str, str] = {}
-        m_wt_fin = 0
-        m_wt_abn = 0
-        m_wt_cnt = 0
-        for _, o in entries:
+        m_seen_wt: dict[str, dict[str, Any]] = {}
+        for d, o in entries:
             for pr in o.get("pull_requests") or []:
                 ref = str(pr.get("ref") or "")
                 st = str(pr.get("state") or "unknown")
@@ -380,11 +382,15 @@ def aggregate_outcomes(
                         m_prs[ref] = st
             wt = o.get("worktree")
             if isinstance(wt, dict):
-                m_wt_cnt += 1
-                if wt.get("finalized"):
-                    m_wt_fin += 1
-                if wt.get("abandoned"):
-                    m_wt_abn += 1
+                wt_key = (
+                    str(o.get("worktree_id") or d.get("worktree_id") or "").strip()
+                    or f"session:{d.get('session_id') or ''}"
+                )
+                if wt_key not in m_seen_wt:
+                    m_seen_wt[wt_key] = wt
+        m_wt_cnt = len(m_seen_wt)
+        m_wt_fin = sum(1 for w in m_seen_wt.values() if w.get("finalized"))
+        m_wt_abn = sum(1 for w in m_seen_wt.values() if w.get("abandoned"))
         m_merged = sum(1 for st in m_prs.values() if st == "merged")
         m_cost = m_totals.get("cost_usd")
         by_model[mname] = {

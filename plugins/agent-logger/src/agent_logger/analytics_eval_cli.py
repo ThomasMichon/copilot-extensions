@@ -241,8 +241,8 @@ def register_analytics_eval(analytics_subparsers: argparse._SubParsersAction[Any
     p_s1.add_argument(
         "--runner-cmd",
         help=(
-            "headless CLI command template reading prompt from stdin "
-            '(default: "copilot -p --model {model} --silent")'
+            "headless CLI command template ({model}, optional {prompt}/{prompt_file}, "
+            "or prompt on stdin; default uses 'copilot -p <instruction> --model {model} --silent')"
         ),
     )
     p_s1.add_argument("--max-workers", type=int, default=4, help="parallel workers (default 4)")
@@ -276,8 +276,8 @@ def register_analytics_eval(analytics_subparsers: argparse._SubParsersAction[Any
     p_s2.add_argument(
         "--runner-cmd",
         help=(
-            "headless CLI command template reading prompt from stdin "
-            '(default: "copilot -p --model {model} --silent")'
+            "headless CLI command template ({model}, optional {prompt}/{prompt_file}, "
+            "or prompt on stdin; default uses 'copilot -p <instruction> --model {model} --silent')"
         ),
     )
     p_s2.add_argument("--timeout", type=float, default=300.0, help="synthesis timeout seconds")

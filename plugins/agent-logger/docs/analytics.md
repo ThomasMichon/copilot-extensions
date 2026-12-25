@@ -228,7 +228,7 @@ agent-logger analytics eval stage1 \
   --packets-dir /path/to/eval \
   --out-dir /path/to/eval \
   --model <low-cost-model> \
-  [--runner-cmd "copilot -p --model {model} --silent"] \
+  [--runner-cmd "my-runner --model {model} --prompt-file {prompt_file}"] \
   [--max-workers 4] [--dry-run]
 
 # Stage 2: Complexity-controlled aggregation + top-tier synthesis (agent-logger.eval-synthesis v1)

@@ -18,6 +18,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from agent_logger.analytics_daily import _slugify_machine
 from agent_logger.analytics_eval_rubric import (
     DEFAULT_STAGE1_COMMAND,
     extract_json_object,
@@ -115,11 +116,19 @@ def _select_exemplars(
     if max_per_mode <= 0:
         return {}
 
-    def _load_excerpt(sid: str) -> str:
+    def _load_excerpt(sid: str, machine: str | None) -> str:
         if packets_dir is None:
             return ""
         root = packets_dir.expanduser().resolve()
-        for candidate in (root / "packets" / f"{sid}.json", root / f"{sid}.json"):
+        candidates: list[Path] = []
+        if machine:
+            mslug = _slugify_machine(machine)
+            candidates.extend([
+                root / "packets" / f"{mslug}__{sid}.json",
+                root / f"{mslug}__{sid}.json",
+            ])
+        candidates.extend([root / "packets" / f"{sid}.json", root / f"{sid}.json"])
+        for candidate in candidates:
             if candidate.is_file():
                 try:
                     pkt = json.loads(candidate.read_text(encoding="utf-8"))
@@ -158,8 +167,10 @@ def _select_exemplars(
         chosen: list[dict[str, Any]] = []
         for cohort_item, rubric in items[:max_per_mode]:
             sid = str(cohort_item.get("session_id") or rubric.get("session_id") or "")
+            mach = str(cohort_item.get("machine") or rubric.get("machine") or "") or None
             chosen.append({
                 "session_id": sid,
+                "machine": mach,
                 "primary_model": cohort_item.get("primary_model"),
                 "complexity": rubric.get("complexity"),
                 "outcome": rubric.get("outcome"),
@@ -168,7 +179,7 @@ def _select_exemplars(
                 "stuck_loop": rubric.get("stuck_loop"),
                 "refusal_or_overcaution": rubric.get("refusal_or_overcaution"),
                 "dangling_loose_ends": rubric.get("dangling_loose_ends"),
-                "transcript_excerpt": _load_excerpt(sid),
+                "transcript_excerpt": _load_excerpt(sid, mach),
             })
         if chosen:
             out[mode] = chosen
@@ -185,26 +196,37 @@ def build_stage2_bundle(
     max_exemplar_chars: int = 4_000,
 ) -> dict[str, Any]:
     """Aggregate Stage-0 cohort data and Stage-1 rubrics into a Stage-2 bundle."""
-    cohort_by_sid: dict[str, dict[str, Any]] = {}
+    cohort_by_machine_sid: dict[tuple[str, str], dict[str, Any]] = {}
+    cohort_by_sid_list: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for item in cohort.get("selected") or []:
         if isinstance(item, dict) and item.get("session_id"):
-            cohort_by_sid[str(item["session_id"])] = item
+            sid_c = str(item["session_id"])
+            mach_c = str(item.get("machine") or "unknown").strip() or "unknown"
+            cohort_by_machine_sid[(mach_c, sid_c)] = item
+            cohort_by_sid_list[sid_c].append(item)
 
     joined: list[tuple[dict[str, Any], dict[str, Any]]] = []
     for rubric in stage1_results:
         if not isinstance(rubric, dict) or not rubric.get("session_id"):
-            continue
+            raise ValueError("stage1 result entry must be an object with 'session_id'")
         sid = str(rubric["session_id"])
-        citem = cohort_by_sid.get(
-            sid,
-            {
-                "session_id": sid,
-                "primary_model": "unknown",
-                "time_bucket": "all",
-                "total_tokens": 0,
-                "cost_usd": None,
-            },
-        )
+        mach_r = str(rubric.get("machine") or "").strip()
+        citem: dict[str, Any] | None = None
+        if mach_r:
+            citem = cohort_by_machine_sid.get((mach_r, sid))
+        if citem is None:
+            matches = cohort_by_sid_list.get(sid) or []
+            if len(matches) == 1:
+                citem = matches[0]
+            elif len(matches) > 1:
+                raise ValueError(
+                    f"ambiguous stage1 result session_id {sid!r}: matches multiple machines "
+                    "in cohort; include 'machine' on rubric result"
+                )
+        if citem is None:
+            raise ValueError(
+                f"stage1 result session_id {sid!r} is not present in the supplied cohort"
+            )
         joined.append((citem, rubric))
 
     # 1. Complexity-controlled per-model efficiency
@@ -412,6 +434,39 @@ def build_stage2_bundle(
     return bundle
 
 
+_REQUIRED_SYNTHESIS_STR_FIELDS = (
+    "executive_verdict",
+    "guidance_roi_verdict",
+    "markdown_report",
+)
+_REQUIRED_SYNTHESIS_LIST_FIELDS = (
+    "model_efficiency_findings",
+    "model_over_model_pitfalls",
+    "refusal_and_overcaution_audit",
+    "tool_struggle_fixes",
+    "operator_prompt_coaching",
+    "dangling_loose_end_fixes",
+)
+
+
+def validate_synthesis_findings(raw: Any) -> dict[str, Any]:
+    """Validate and canonicalize Stage-2 synthesis JSON findings."""
+    if not isinstance(raw, dict):
+        raise ValueError("synthesis output must be a JSON object")
+    out: dict[str, Any] = {}
+    for key in _REQUIRED_SYNTHESIS_STR_FIELDS:
+        val = raw.get(key)
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"synthesis field {key!r} must be a non-empty string")
+        out[key] = val.strip()
+    for key in _REQUIRED_SYNTHESIS_LIST_FIELDS:
+        val = raw.get(key)
+        if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() for x in val):
+            raise ValueError(f"synthesis field {key!r} must be a list of non-empty strings")
+        out[key] = [x.strip() for x in val]
+    return out
+
+
 def compute_bundle_sha256(bundle: dict[str, Any]) -> str:
     canonical = json.dumps(bundle, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -568,11 +623,14 @@ def run_stage2_synthesis(
                 and cached.get("synthesis_model") == synthesis_model
                 and isinstance(cached.get("aggregates"), dict)
             ):
+                cached["synthesis_findings"] = validate_synthesis_findings(
+                    cached.get("synthesis_findings")
+                )
                 cached["cache_hit"] = True
                 _atomic_write_json(summary_path, cached)
                 _atomic_write_text(report_md_path, render_programmatic_synthesis_markdown(cached))
                 return cached
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError, ValueError):
             pass
 
     cmd = list(command_template) if command_template is not None else list(DEFAULT_STAGE1_COMMAND)
@@ -582,7 +640,7 @@ def run_stage2_synthesis(
         raw_out = invoke_headless_command(
             cmd, model=synthesis_model, prompt=prompt, timeout_s=timeout_s
         )
-    findings = extract_json_object(raw_out)
+    findings = validate_synthesis_findings(extract_json_object(raw_out))
 
     summary = {
         "schema": EVAL_SYNTHESIS_SCHEMA,

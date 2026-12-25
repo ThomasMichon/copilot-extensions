@@ -80,6 +80,8 @@ PROMPT_GAP_TAGS = frozenset({
 DEFAULT_STAGE1_COMMAND: tuple[str, ...] = (
     "copilot",
     "-p",
+    "Follow the instructions and evaluate the context provided on stdin. "
+    "Return ONLY a single valid JSON object.",
     "--model",
     "{model}",
     "--silent",
@@ -125,19 +127,39 @@ def invoke_headless_command(
     prompt: str,
     timeout_s: float = 180.0,
 ) -> str:
-    """Invoke a configured headless CLI runner with *prompt* on stdin."""
-    argv = [tok.replace("{model}", model) for tok in command_template]
-    proc = subprocess.run(
-        argv,
-        input=prompt,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout_s,
-        check=False,
-        **no_window_kwargs(),
-    )
+    """Invoke a configured headless CLI runner with *prompt* via placeholder or stdin."""
+    uses_prompt_arg = any("{prompt}" in tok for tok in command_template)
+    uses_prompt_file = any("{prompt_file}" in tok for tok in command_template)
+    prompt_file_path: Path | None = None
+    try:
+        if uses_prompt_file:
+            fd, tmp_name = tempfile.mkstemp(prefix="agent-logger-eval-prompt-", suffix=".txt")
+            prompt_file_path = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(prompt)
+        argv: list[str] = []
+        for tok in command_template:
+            resolved = tok.replace("{model}", model)
+            if uses_prompt_arg:
+                resolved = resolved.replace("{prompt}", prompt)
+            if uses_prompt_file and prompt_file_path is not None:
+                resolved = resolved.replace("{prompt_file}", str(prompt_file_path))
+            argv.append(resolved)
+        stdin_payload = None if (uses_prompt_arg or uses_prompt_file) else prompt
+        proc = subprocess.run(
+            argv,
+            input=stdin_payload,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+            **no_window_kwargs(),
+        )
+    finally:
+        if prompt_file_path is not None:
+            prompt_file_path.unlink(missing_ok=True)
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "").strip()[:300]
         raise RuntimeError(f"runner exited with code {proc.returncode}: {err}")
@@ -209,6 +231,7 @@ def validate_rubric_result(
     session_id: str,
     packet_sha256: str,
     judge_model: str,
+    machine: str | None = None,
 ) -> dict[str, Any]:
     """Validate and canonicalize a Stage-1 ``agent-logger.session-rubric`` v1 object."""
     if not isinstance(raw, dict):
@@ -340,7 +363,7 @@ def validate_rubric_result(
         if cleaned:
             loose_ends.append(cleaned)
 
-    return {
+    res: dict[str, Any] = {
         "schema": SESSION_RUBRIC_SCHEMA,
         "version": SESSION_RUBRIC_VERSION,
         "session_id": session_id,
@@ -366,6 +389,9 @@ def validate_rubric_result(
         "operator_prompt_gaps": prompt_gaps,
         "dangling_loose_ends": loose_ends,
     }
+    if machine:
+        res["machine"] = machine
+    return res
 
 
 def stage1_cache_key(
@@ -462,8 +488,8 @@ def _load_packets(packets_dir: Path) -> list[dict[str, Any]]:
     for ppath in packet_paths:
         doc = json.loads(ppath.read_text(encoding="utf-8"))
         if isinstance(doc, dict) and doc.get("session_id"):
-            if not doc.get("packet_sha256"):
-                doc["packet_sha256"] = compute_packet_sha256(doc)
+            # Always recompute semantic hash on load so edited packets invalidate cache.
+            doc["packet_sha256"] = compute_packet_sha256(doc)
             packets.append(doc)
     return packets
 
@@ -502,6 +528,7 @@ def run_stage1_eval(
 
     for packet in packets:
         sid = str(packet["session_id"])
+        mach = str(packet.get("machine") or "").strip() or None
         psha = str(packet["packet_sha256"])
         ckey = stage1_cache_key(sid, psha, judge_model)
         cpath = cache_dir / f"{ckey}.json"
@@ -513,6 +540,7 @@ def run_stage1_eval(
                     session_id=sid,
                     packet_sha256=psha,
                     judge_model=judge_model,
+                    machine=mach,
                 )
                 cached_results.append(validated)
                 continue
@@ -542,6 +570,7 @@ def run_stage1_eval(
         packet: dict[str, Any], cpath: Path
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         sid = str(packet["session_id"])
+        mach = str(packet.get("machine") or "").strip() or None
         psha = str(packet["packet_sha256"])
         last_err = ""
         for _attempt in range(max_retries + 1):
@@ -559,6 +588,7 @@ def run_stage1_eval(
                     session_id=sid,
                     packet_sha256=psha,
                     judge_model=judge_model,
+                    machine=mach,
                 )
                 _atomic_write_json(cpath, validated)
                 return validated, None

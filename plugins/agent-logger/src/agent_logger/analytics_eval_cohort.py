@@ -19,13 +19,14 @@ from typing import Any
 
 from agent_logger import sessions
 from agent_logger.analytics_aggregate import aggregate_model_maps
-from agent_logger.analytics_daily import _discover_sources
+from agent_logger.analytics_daily import _discover_sources, _slugify_machine
 from agent_logger.analytics_outcomes import (
     OutcomeIndex,
     primary_model_for_session,
     resolve_session_outcome,
 )
 from agent_logger.analytics_pricing import RateCard, parse_iso_timestamp
+from agent_logger.secret_patterns import redact
 from agent_logger.segmenter.digest import build_session_digest
 
 EVAL_COHORT_SCHEMA = "agent-logger.eval-cohort"
@@ -81,7 +82,10 @@ def classify_anomalies(
     health = session_doc.get("health") or {}
     if health.get("likely_stuck"):
         flags.append("likely_stuck")
-    if int(health.get("max_retry_streak") or 0) >= 3:
+    retry_streak = health.get("max_identical_tool_retry_streak")
+    if retry_streak is None:
+        retry_streak = health.get("max_retry_streak")
+    if int(retry_streak or 0) >= 3:
         flags.append("high_retry_streak")
 
     beh = session_doc.get("behavior")
@@ -195,14 +199,15 @@ def select_eval_cohort(
     index_data = json.loads(idx_path.read_text(encoding="utf-8"))
     raw_sessions = index_data.get("sessions") or []
 
-    candidates: list[dict[str, Any]] = []
+    candidates_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     for doc in raw_sessions:
         if not isinstance(doc, dict):
             continue
         sid = str(doc.get("session_id") or "").strip()
         if not sid:
             continue
-        if machine and doc.get("machine") != machine:
+        mach = str(doc.get("machine") or "unknown").strip() or "unknown"
+        if machine and mach != machine:
             continue
         if repository:
             repo_val = str(doc.get("repository") or "").lower()
@@ -230,9 +235,9 @@ def select_eval_cohort(
         venue = str(prov.get("venue_kind") or "local")
         anomalies = classify_anomalies(doc, outcome=outcome)
 
-        candidates.append({
+        cand = {
             "session_id": sid,
-            "machine": str(doc.get("machine") or "unknown"),
+            "machine": mach,
             "repository": doc.get("repository"),
             "started_at": doc.get("started_at"),
             "primary_model": primary,
@@ -243,7 +248,13 @@ def select_eval_cohort(
             "cost_usd": totals.get("cost_usd"),
             "outcome_status": outcome.get("outcome_status", "unlinked"),
             "anomaly_flags": anomalies,
-        })
+        }
+        key = (mach, sid)
+        prev = candidates_by_key.get(key)
+        if prev is None or cand["total_tokens"] > prev["total_tokens"]:
+            candidates_by_key[key] = cand
+
+    candidates = list(candidates_by_key.values())
 
     # 1. Anomaly slice: prioritize multi-anomaly, high-token sessions while
     # capping per-model concentration when multiple models have anomalies.
@@ -253,62 +264,93 @@ def select_eval_cohort(
         key=lambda c: (
             -len(c["anomaly_flags"]),
             -c["total_tokens"],
-            _deterministic_rank_hash(seed, c["session_id"]),
+            _deterministic_rank_hash(seed, f"{c['machine']}:{c['session_id']}"),
         )
     )
     selected: list[dict[str, Any]] = []
-    selected_ids: set[str] = set()
+    selected_keys: set[tuple[str, str]] = set()
+    selected_by_model: Counter[str] = Counter()
     anomaly_models = {c["primary_model"] for c in anomaly_pool}
     per_model_cap = (
         max(1, (anomaly_target + len(anomaly_models) - 1) // len(anomaly_models))
         if len(anomaly_models) > 1 and anomaly_target > 0
         else anomaly_target
     )
-    anomaly_by_model: Counter[str] = Counter()
 
     # First pass respects per-model cap; second pass backfills remaining slots.
     for enforce_cap in (True, False):
         for cand in anomaly_pool:
             if len(selected) >= anomaly_target:
                 break
-            if cand["session_id"] in selected_ids:
+            ckey = (cand["machine"], cand["session_id"])
+            if ckey in selected_keys:
                 continue
-            if enforce_cap and anomaly_by_model[cand["primary_model"]] >= per_model_cap:
+            if enforce_cap and selected_by_model[cand["primary_model"]] >= per_model_cap:
                 continue
             entry = {**cand, "cohort_role": "anomaly"}
             selected.append(entry)
-            selected_ids.add(cand["session_id"])
-            anomaly_by_model[cand["primary_model"]] += 1
+            selected_keys.add(ckey)
+            selected_by_model[cand["primary_model"]] += 1
 
-    # 2. Stratified baseline slice: round-robin across (primary_model, time_bucket, venue_kind)
+    # 2. Stratified baseline slice: allocate across models first (accounting for
+    # already-selected anomalies), then round-robin within each model's
+    # (time_bucket, venue_kind) strata so models with more strata never gain
+    # disproportionate weight.
     remaining_slots = target_size - len(selected)
     if remaining_slots > 0:
-        strata: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+        model_strata: dict[str, dict[tuple[str, str], list[dict[str, Any]]]] = defaultdict(
+            lambda: defaultdict(list)
+        )
         for cand in candidates:
-            if cand["session_id"] in selected_ids:
+            ckey = (cand["machine"], cand["session_id"])
+            if ckey in selected_keys:
                 continue
-            key = (cand["primary_model"], cand["time_bucket"], cand["venue_kind"])
-            strata[key].append(cand)
-        for bucket in strata.values():
-            bucket.sort(key=lambda c: _deterministic_rank_hash(seed, c["session_id"]))
+            model_strata[cand["primary_model"]][(cand["time_bucket"], cand["venue_kind"])].append(
+                cand
+            )
+        for strata_map in model_strata.values():
+            for bucket in strata_map.values():
+                bucket.sort(
+                    key=lambda c: _deterministic_rank_hash(
+                        seed, f"{c['machine']}:{c['session_id']}"
+                    )
+                )
 
-        ordered_keys = sorted(strata.keys())
-        cursors = {k: 0 for k in ordered_keys}
-        while len(selected) < target_size:
-            progressed = False
-            for k in ordered_keys:
-                if len(selected) >= target_size:
-                    break
-                idx = cursors[k]
-                bucket = strata[k]
-                if idx < len(bucket):
-                    cand = bucket[idx]
-                    cursors[k] = idx + 1
-                    selected.append({**cand, "cohort_role": "stratified"})
-                    selected_ids.add(cand["session_id"])
-                    progressed = True
-            if not progressed:
-                break
+        model_strata_keys: dict[str, list[tuple[str, str]]] = {
+            m: sorted(smap.keys()) for m, smap in model_strata.items()
+        }
+        model_next_stratum: dict[str, int] = {m: 0 for m in model_strata}
+        stratum_cursors: dict[tuple[str, tuple[str, str]], int] = {}
+
+        def _pop_for_model(mname: str) -> dict[str, Any] | None:
+            skeys = model_strata_keys[mname]
+            if not skeys:
+                return None
+            start_idx = model_next_stratum[mname]
+            for offset in range(len(skeys)):
+                sidx = (start_idx + offset) % len(skeys)
+                sk = skeys[sidx]
+                bucket = model_strata[mname][sk]
+                cur = stratum_cursors.get((mname, sk), 0)
+                if cur < len(bucket):
+                    stratum_cursors[(mname, sk)] = cur + 1
+                    model_next_stratum[mname] = (sidx + 1) % len(skeys)
+                    return bucket[cur]
+            return None
+
+        active_models = sorted(model_strata.keys())
+        while len(selected) < target_size and active_models:
+            # Always offer the next slot to the model with the fewest selected sessions so far.
+            active_models.sort(key=lambda m: (selected_by_model[m], m))
+            chosen_model = active_models[0]
+            cand_opt = _pop_for_model(chosen_model)
+            if cand_opt is None:
+                active_models.remove(chosen_model)
+                continue
+            ckey = (cand_opt["machine"], cand_opt["session_id"])
+            selected.append({**cand_opt, "cohort_role": "stratified"})
+            selected_keys.add(ckey)
+            selected_by_model[chosen_model] += 1
 
     strata_counts: Counter[str] = Counter()
     role_counts: Counter[str] = Counter()
@@ -362,6 +404,7 @@ def index_corpus_sessions(
         raise ValueError("either corpus_root or state_root must be provided")
 
     by_key: dict[tuple[str | None, str], sessions.SessionRef] = {}
+    sources_per_sid: dict[str, set[str]] = defaultdict(set)
     discovered, _errors = _discover_sources(
         corpus_root=corpus_root,
         state_root=state_root,
@@ -370,12 +413,16 @@ def index_corpus_sessions(
     )
     for machine_label, _layout, _venue, refs in discovered:
         for ref in refs:
+            sources_per_sid[ref.id].add(machine_label)
             existing = by_key.get((machine_label, ref.id))
             if existing is None or (existing.is_archive and not ref.is_archive):
                 by_key[(machine_label, ref.id)] = ref
-            fallback = by_key.get((None, ref.id))
-            if fallback is None or (fallback.is_archive and not ref.is_archive):
-                by_key[(None, ref.id)] = ref
+
+    # Only populate unambiguous source-less fallback when a session_id exists in one source.
+    for sid, machines in sources_per_sid.items():
+        if len(machines) == 1:
+            only_machine = next(iter(machines))
+            by_key[(None, sid)] = by_key[(only_machine, sid)]
     return by_key
 
 
@@ -407,7 +454,7 @@ def _assemble_bounded_digest_markdown(
         fpath = digest_dir / fname
         if not fpath.is_file():
             continue
-        text = fpath.read_text(encoding="utf-8", errors="replace")
+        text = redact(fpath.read_text(encoding="utf-8", errors="replace"))
         if len(text) <= remaining:
             chunks.append(text)
             remaining -= len(text) + 2
@@ -492,12 +539,19 @@ def build_eval_packets(
         raise FileNotFoundError(f"compiled analytics index not found: {idx_path}")
 
     index_data = json.loads(idx_path.read_text(encoding="utf-8"))
-    by_sid: dict[str, dict[str, Any]] = {}
+    by_machine_sid: dict[tuple[str, str], dict[str, Any]] = {}
+    sids_by_id: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for sdoc in index_data.get("sessions") or []:
         if isinstance(sdoc, dict) and sdoc.get("session_id"):
-            by_sid[str(sdoc["session_id"])] = sdoc
+            sid_s = str(sdoc["session_id"])
+            mach_s = str(sdoc.get("machine") or "unknown").strip() or "unknown"
+            by_machine_sid[(mach_s, sid_s)] = sdoc
+            sids_by_id[sid_s].append(sdoc)
 
     selected = list(cohort.get("selected") or [])
+    sid_counts = Counter(
+        str(item.get("session_id") or "").strip() for item in selected if item.get("session_id")
+    )
     target_ids = {str(item["session_id"]) for item in selected if item.get("session_id")}
     source_map = index_corpus_sessions(
         corpus_root=corpus_root, state_root=state_root, target_ids=target_ids
@@ -516,16 +570,28 @@ def build_eval_packets(
         if not sid:
             continue
         if "/" in sid or "\\" in sid or ".." in sid or sid in {".", ".."}:
-            skipped.append({"session_id": sid, "reason": "invalid_session_id"})
+            skipped.append({"session_id": sid, "machine": machine, "reason": "invalid_session_id"})
             continue
-        sdoc = by_sid.get(sid)
+        sdoc = by_machine_sid.get((machine or "unknown", sid))
+        if sdoc is None and len(sids_by_id.get(sid) or []) == 1:
+            sdoc = sids_by_id[sid][0]
         if sdoc is None:
-            skipped.append({"session_id": sid, "reason": "missing_analytics_index_entry"})
+            skipped.append({
+                "session_id": sid,
+                "machine": machine,
+                "reason": "missing_analytics_index_entry",
+            })
             continue
 
-        ref = source_map.get((machine, sid)) or source_map.get((None, sid))
+        ref = source_map.get((machine, sid)) if machine else None
         if ref is None:
-            skipped.append({"session_id": sid, "reason": "session_source_not_found"})
+            ref = source_map.get((None, sid))
+        if ref is None:
+            skipped.append({
+                "session_id": sid,
+                "machine": machine,
+                "reason": "session_source_not_found",
+            })
             continue
 
         try:
@@ -544,15 +610,20 @@ def build_eval_packets(
                     )
                     digest_summary = _compact_digest_analytics(digest.analytics)
         except Exception as exc:
-            skipped.append({"session_id": sid, "reason": f"digest_error: {type(exc).__name__}"})
+            skipped.append({
+                "session_id": sid,
+                "machine": machine,
+                "reason": f"digest_error: {type(exc).__name__}",
+            })
             continue
 
         outcome = resolve_session_outcome(sdoc, outcomes_index)
+        eff_machine = str(sdoc.get("machine") or machine or "unknown")
         packet: dict[str, Any] = {
             "schema": EVAL_PACKET_SCHEMA,
             "version": EVAL_PACKET_VERSION,
             "session_id": sid,
-            "machine": sdoc.get("machine") or machine,
+            "machine": eff_machine,
             "repository": sdoc.get("repository"),
             "primary_model": item.get("primary_model") or primary_model_for_session(sdoc),
             "time_bucket": item.get("time_bucket", "all"),
@@ -570,11 +641,17 @@ def build_eval_packets(
         packet_sha = compute_packet_sha256(packet)
         packet["packet_sha256"] = packet_sha
 
-        packet_path = packets_dir / f"{sid}.json"
+        fname = (
+            f"{_slugify_machine(eff_machine)}__{sid}.json"
+            if sid_counts[sid] > 1
+            else f"{sid}.json"
+        )
+        packet_path = packets_dir / fname
         _atomic_write_json(packet_path, packet)
         built.append({
             "session_id": sid,
-            "packet_file": f"packets/{sid}.json",
+            "machine": eff_machine,
+            "packet_file": f"packets/{fname}",
             "packet_sha256": packet_sha,
             "primary_model": packet["primary_model"],
             "time_bucket": packet["time_bucket"],
