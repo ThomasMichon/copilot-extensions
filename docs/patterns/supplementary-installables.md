@@ -84,6 +84,14 @@ through the same owners as first-party applications.
    registration makes that registration `malformed`. Unrelated sources still
    plan normally.
 
+   A Git read failure (a failed tree listing, a blob missing from the object
+   store, a batch reader that dies or returns garbled, truncated or non-blob
+   output) is likewise scoped to the source that owns the path. The reader
+   retries the affected path once on a fresh process; if it still fails, an
+   enabled selection is `source-unavailable` (a disabled one stays
+   `disabled`), and an unreadable repository manifest or registration makes
+   the whole repository `source-unavailable`, never a partial roster.
+
 3. **Repository-owned installables** that are not plugins are listed in
    `.copilot-extensions/worktree-manager/installables.yaml`, one explicit
    `service.yaml` path per entry with no directory globbing:
@@ -103,6 +111,18 @@ through the same owners as first-party applications.
    valid only as a dependency. Application names, commands and root environment
    variables must not collide with first-party or other selected owners;
    a collision is a `conflict` for every party.
+
+   One qualified identity can be selected more than once, for example through
+   two marketplaces of the same repository. One rule merges those selections
+   in `plan`, `install`, `which` and `retire` alike:
+   - If every selection is disabled, the identity is `disabled`.
+   - If any selection is malformed or its source is unavailable, the identity
+     is `malformed` and its dependents are blocked and name that selection.
+   - Any other combination, including one enabled and one disabled selection,
+     is ambiguous: the identity is a `conflict`, and its dependents are
+     `missing-dependency`.
+
+   A disabled duplicate never makes an identity known to its dependents.
 
 5. **Selection and source.** Only plugins enabled in the harness's composed
    settings (committed, local and knowledge overlays) contribute. Registrations,

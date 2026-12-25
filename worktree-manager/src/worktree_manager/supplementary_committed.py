@@ -14,11 +14,18 @@ Paths come from adopter data, so a path unsafe as Git argv or batch input (NUL, 
 absolute or drive path, an empty, ``.`` or ``..`` segment, or a segment starting with ``-``) is never
 sent to Git: ``prefetch`` skips it and ``show`` raises ``UnsafePath``, a ``NotRegular`` its callers
 already report per source.
+
+Git itself may fail: an ``ls-tree`` error, a blob missing from the object store, or a batch process
+that dies or returns garbled output. ``prefetch`` never raises; whatever a failed batch did return
+is kept, and ``show`` restarts Git once for each path still unread (a fresh listing or a fresh
+single-blob batch). A path that still cannot be read raises ``ReadFailed``, which the roster
+reports against the one source that owns the path. Failures are remembered per path, so a broken
+repository costs one retry per path, never a loop.
 """
 from __future__ import annotations
 
 from collections import OrderedDict
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 import os
@@ -42,6 +49,13 @@ class NotRegular(ValueError):
 
 class UnsafePath(NotRegular):
     """A requested path is unsafe to pass to Git; it is never read."""
+
+
+class ReadFailed(ValueError):
+    """Git could not list or read a committed path; the owning source is unavailable, not malformed."""
+
+
+_GIT_ERRORS = (ValueError, OSError, subprocess.SubprocessError)
 
 
 def path_violation(path: str) -> str | None:
@@ -80,26 +94,40 @@ class CommitReader:
         # path -> (mode, type, oid); a requested path that is absent maps to None.
         self._entries: dict[str, tuple[bytes, bytes, str] | None] = {}
         self._blobs: dict[str, bytes] = {}
+        # oids the object store reported missing, and paths whose restarted read also failed.
+        self._missing: set[str] = set()
+        self._failed: dict[str, str] = {}
 
     def prefetch(self, paths: Iterable[str]) -> None:
-        """List every unknown path in as few ``ls-tree`` calls as fit, then read their blobs at once."""
+        """List every unknown path in as few ``ls-tree`` calls as fit, then read their blobs at once.
+
+        Never raises: a failed listing or batch leaves its paths unread, for ``show`` to retry once.
+        """
         pending = sorted({path for path in paths if path_violation(path) is None and path not in self._entries})
         chunk: list[str] = []
         size = 0
         for path in pending:
             if chunk and size + len(path) + 3 > _COMMAND_BUDGET:
-                self._list(chunk)
+                self._attempt(self._list, chunk)
                 chunk, size = [], 0
             chunk.append(path)
             size += len(path) + 3
         if chunk:
-            self._list(chunk)
+            self._attempt(self._list, chunk)
         wanted = sorted({
             entry[2] for path in pending
-            if (entry := self._entries.get(path)) is not None and entry[0] in REGULAR and entry[2] not in self._blobs
+            if (entry := self._entries.get(path)) is not None and entry[0] in REGULAR
+            and entry[2] not in self._blobs and entry[2] not in self._missing
         })
         if wanted:
-            self._read(wanted)
+            self._attempt(self._read, wanted)
+
+    @staticmethod
+    def _attempt(operation: Callable[[list[str]], None], items: list[str]) -> None:
+        try:
+            operation(items)
+        except _GIT_ERRORS:
+            pass  # whatever is still unread is retried, on a fresh process, by ``show``
 
     def _list(self, paths: list[str]) -> None:
         # Literal paths; ``-r -t`` reports a requested directory as a tree entry (and recurses into
@@ -123,13 +151,21 @@ class CommitReader:
     def _read(self, oids: list[str]) -> None:
         output = run_git(self.root, "cat-file", "--batch", stdin=("\n".join(oids) + "\n").encode("ascii")).stdout
         offset = 0
+        # Each record is validated before it is kept, so a batch that died or was garbled part way
+        # keeps the blobs it fully returned and raises for the rest.
         for oid in oids:
-            end = output.index(b"\n", offset)
-            header = output[offset:end].split()
-            if len(header) != 3 or header[1] != b"blob" or header[0].decode("ascii") != oid:
-                raise ValueError(f"git cat-file returned an unexpected object for {oid}")
+            end = output.find(b"\n", offset)
+            header = output[offset:end].split() if end >= 0 else []
+            if header == [oid.encode("ascii"), b"missing"]:
+                self._missing.add(oid)
+                offset = end + 1
+                continue
+            if len(header) != 3 or header[0] != oid.encode("ascii") or header[1] != b"blob" or not header[2].isdigit():
+                raise ValueError(f"git cat-file returned an unexpected record for {oid}")
             start = end + 1
             length = int(header[2])
+            if output[start + length:start + length + 1] != b"\n":
+                raise ValueError(f"git cat-file returned a truncated blob for {oid}")
             self._blobs[oid] = output[start:start + length]
             offset = start + length + 1
 
@@ -140,15 +176,25 @@ class CommitReader:
         violation = path_violation(path)
         if violation is not None:
             raise UnsafePath(f"committed path {path!r} {violation}")
-        if path not in self._entries:
-            self.prefetch((path,))
-        entry = self._entries[path]
-        if entry is None:
-            return None
-        if entry[0] not in REGULAR:
-            raise NotRegular(f"{path} is not a regular committed file")
-        if entry[2] not in self._blobs:
-            self._read([entry[2]])
+        if path in self._failed:
+            raise ReadFailed(self._failed[path])
+        try:
+            if path not in self._entries:
+                self._list([path])
+            entry = self._entries[path]
+            if entry is None:
+                return None
+            if entry[0] not in REGULAR:
+                raise NotRegular(f"{path} is not a regular committed file")
+            if entry[2] not in self._blobs and entry[2] not in self._missing:
+                self._read([entry[2]])
+            if entry[2] in self._missing:
+                raise ValueError(f"object {entry[2]} is missing from the object store")
+        except NotRegular:
+            raise
+        except _GIT_ERRORS as error:
+            self._failed[path] = f"cannot read committed {path} at {self.commit[:12]} in {self.root}: {error}"
+            raise ReadFailed(self._failed[path]) from None
         return self._blobs[entry[2]]
 
 

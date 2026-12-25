@@ -522,7 +522,7 @@ def test_an_identity_still_enabled_through_another_alias_is_retained(fx: Fixture
     preview = retire(fx, dry_run=True)
     for code, report in (preview, retire(fx, remover)):
         assert code == supplementary.EXIT_OK and row(report)["action"] == "retain"
-        assert any(reason.startswith("registered by 2 selections (disabled, ") for reason in cast("list[str]", row(report)["reasons"]))
+        assert any(reason.startswith("registered by 2 selections (conflict, disabled)") for reason in cast("list[str]", row(report)["reasons"]))
     assert remover.calls == [] and ALPHA in supplementary.load_receipts(fx.ctx)
 
 

@@ -37,6 +37,8 @@ _REPOSITORY = r"[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)?"
 _ID = re.compile(rf"(?:(?:plugin:[a-z0-9]+(?:-[a-z0-9]+)*@|repository:){_REPOSITORY}/|first-party:)[a-z0-9]+(?:-[a-z0-9]+)*")
 _FIELDS = frozenset({"version", "project", "commands", "dependencies", "platforms"})
 _INACTIVE = frozenset({"disabled", "not-applicable", "malformed"})
+# Source outcomes that leave a selection's registrations unknown.
+UNRESOLVED_STATES = frozenset({"malformed", "source-unavailable"})
 
 
 # Parsed adopter documents can hold any type, and deeply nested ones exhaust the parsers' recursion.
@@ -54,6 +56,25 @@ def _strings(row: dict[str, object], key: str) -> list[str]:
 
 class Malformed(ValueError):
     """One registration is invalid; peers are still planned."""
+
+
+def merged_state(states: Sequence[str]) -> tuple[str, str | None]:
+    """The one state of an identity registered through several rows or selections, with why.
+
+    The rule every consumer (roster, install, ``which``, retire) applies: a single member keeps its
+    state; members that are all disabled are disabled; any malformed or unavailable member makes the
+    identity ``malformed`` (unresolved: blocked, with its dependents deferred, until that source is
+    readable); otherwise several members -- including an enabled and a disabled alias -- are
+    ambiguous, a ``conflict``.
+    """
+    if len(states) == 1:
+        return states[0], None
+    listed = f"registered by {len(states)} selections ({', '.join(sorted(set(states)))})"
+    if all(state == "disabled" for state in states):
+        return "disabled", None
+    if any(state in UNRESOLVED_STATES for state in states):
+        return "malformed", f"{listed}; one is malformed or its source is unavailable"
+    return "conflict", listed
 
 
 @dataclass(frozen=True)
@@ -252,6 +273,8 @@ def _projects(binding: SourceBinding, cache: dict[str, object]) -> dict[str, str
             raw = _show(binding, "pyproject.toml")
             metadata = tomllib.loads(raw.decode("utf-8")) if raw is not None else {}
             table = metadata.get("tool", {}).get("copilot-extensions", {}).get("python-projects", {})
+        except committed.ReadFailed:
+            raise
         except (*_PARSE_ERRORS, AttributeError, Malformed):
             table = None
         if not isinstance(table, dict):
@@ -368,14 +391,14 @@ def _prefetch_projects(registrations: Mapping[SourceBinding, Iterable[str]], cac
     for binding, relatives in registrations.items():
         try:
             locations = _projects(binding, cache)
-        except Malformed:
+        except (Malformed, committed.ReadFailed):
             continue
         for relative in relatives:
             try:
                 raw = _show(binding, relative)
                 registration = parse_registration(raw) if raw is not None else None
-            except (Malformed, TypeError, AttributeError, KeyError, RecursionError):
-                continue  # reported per registration when its row is evaluated
+            except (Malformed, committed.ReadFailed, TypeError, AttributeError, KeyError, RecursionError):
+                continue  # reported per registration (or source) when its row is evaluated
             location = locations.get(str(registration["project"])) if registration else None
             if isinstance(location, str) and committed.path_violation(location) is None:
                 wanted.setdefault(binding, []).extend(_project_files(location))
@@ -429,7 +452,7 @@ def _plugin_rows(harness: Path, cache: dict[str, object]) -> tuple[list[dict[str
         try:
             directories[key] = within = _plugin_directory(binding, market, plugin, expected, cache)
         except ValueError as error:
-            outcomes[key] = {"state": "source-unavailable" if enabled else "disabled", "error": str(error)}
+            outcomes[key] = _unreadable(binding, enabled, error)
             continue
         members.setdefault(binding, []).extend(
             _candidates(within, PLUGIN_MANIFEST_RELS) + [_under(within, name) for name in REGISTRATION_RELS]
@@ -441,20 +464,20 @@ def _plugin_rows(harness: Path, cache: dict[str, object]) -> tuple[list[dict[str
             continue
         try:
             _check_manifest(binding, directories[key], plugin)
-        except ValueError as error:
-            outcomes[key] = {"state": "source-unavailable" if enabled else "disabled", "error": str(error)}
+            registrations[key] = None
+            for name in REGISTRATION_RELS:
+                relative = _under(directories[key], name)
+                try:
+                    if _show(binding, relative) is None:
+                        continue
+                except Malformed:
+                    pass
+                registrations[key] = relative
+                break
+        except ValueError as error:  # includes a committed.ReadFailed
+            outcomes[key] = _unreadable(binding, enabled, error)
             del directories[key]
             continue
-        registrations[key] = None
-        for name in REGISTRATION_RELS:
-            relative = _under(directories[key], name)
-            try:
-                if _show(binding, relative) is None:
-                    continue
-            except Malformed:
-                pass
-            registrations[key] = relative
-            break
     pending: dict[SourceBinding, list[str]] = {}
     for key, _plugin, _market_name, _enabled, _expected, binding, _market in selected:
         if registrations.get(key):
@@ -466,11 +489,15 @@ def _plugin_rows(harness: Path, cache: dict[str, object]) -> tuple[list[dict[str
         found = []
         registered = registrations[key]
         if registered is not None:
-            row = _registration_rows(
-                binding, registered, f"plugin:{plugin}@{binding.repository}",
-                {"marketplace": marketplace, "plugin": plugin},
-                within=directories[key], enabled=enabled, cache=cache, fallback=key,
-            )
+            try:
+                row = _registration_rows(
+                    binding, registered, f"plugin:{plugin}@{binding.repository}",
+                    {"marketplace": marketplace, "plugin": plugin},
+                    within=directories[key], enabled=enabled, cache=cache, fallback=key,
+                )
+            except committed.ReadFailed as error:
+                outcomes[key] = _unreadable(binding, enabled, error)
+                continue
             if row is not None:
                 found.append(row)
         rows.extend(found)
@@ -478,6 +505,13 @@ def _plugin_rows(harness: Path, cache: dict[str, object]) -> tuple[list[dict[str
             "state": "enabled" if enabled else "disabled", **binding.describe(), "installables": len(found),
         }
     return rows, outcomes
+
+def _unreadable(binding: SourceBinding, enabled: bool, error: Exception) -> dict[str, object]:
+    """A bound selection whose committed source could not be read (or resolved) at its commit."""
+    if not enabled:
+        return {"state": "disabled", "error": str(error)}
+    return {"state": "source-unavailable", "repository": binding.repository, "error": str(error)}
+
 
 def _repository_rows(
     repositories: Sequence[Path], cache: dict[str, object],
@@ -496,6 +530,9 @@ def _repository_rows(
     for key, binding in bindings:
         try:
             raw = _show(binding, MANIFEST)
+        except committed.ReadFailed as error:
+            outcomes[key] = {"state": "source-unavailable", **binding.describe(), "error": str(error)}
+            continue
         except Malformed as error:
             outcomes[key] = {"state": "malformed", **binding.describe(), "error": str(error)}
             continue
@@ -520,19 +557,24 @@ def _repository_rows(
     _prefetch({binding: relatives for _key, binding, relatives in listed})
     _prefetch_projects({binding: relatives for _key, binding, relatives in listed}, cache)
     for key, binding, relatives in listed:
-        count = 0
-        for relative in relatives:
-            try:
-                row = _registration_rows(
-                    binding, relative, key, {}, within=None, enabled=True, cache=cache, fallback=f"{key}:{relative}",
-                )
-                if row is None:
-                    raise Malformed(f"registration {relative} declares no installable")
-            except Malformed as error:
-                row = _row(f"{key}:{relative}", "malformed", {**binding.describe(), "registration": relative}, error=str(error))
-            rows.append(row)
-            count += 1
-        outcomes[key] = {"state": "listed", **binding.describe(), "installables": count}
+        found: list[dict[str, object]] = []
+        try:
+            for relative in relatives:
+                try:
+                    row = _registration_rows(
+                        binding, relative, key, {}, within=None, enabled=True, cache=cache, fallback=f"{key}:{relative}",
+                    )
+                    if row is None:
+                        raise Malformed(f"registration {relative} declares no installable")
+                except Malformed as error:
+                    row = _row(f"{key}:{relative}", "malformed", {**binding.describe(), "registration": relative}, error=str(error))
+                found.append(row)
+        except committed.ReadFailed as error:
+            # A partly read repository would look like one whose other registrations are absent.
+            outcomes[key] = {"state": "source-unavailable", **binding.describe(), "error": str(error)}
+            continue
+        rows.extend(found)
+        outcomes[key] = {"state": "listed", **binding.describe(), "installables": len(found)}
     return rows, outcomes
 
 def _mark_conflicts(active: list[dict[str, object]], reserved_names: frozenset[str], reserved_commands: frozenset[str]) -> None:
@@ -621,6 +663,36 @@ def resolve(
             row["state"] = "required"
 
 
+def _merge_identities(rows: list[dict[str, object]], plugin_outcomes: Mapping[str, Mapping[str, object]]) -> None:
+    """Apply ``merged_state`` to each plugin identity selected through more than one alias.
+
+    A plugin directory holds one registration, so every selection of one plugin name from one
+    repository may name the same identity, whatever name its registration parsed (or failed to):
+    members are grouped by (plugin, repository), including enabled selections whose source could
+    not be read at a known repository. Only candidates change state; disabled rows stay disabled.
+    """
+    members: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    candidates: dict[tuple[str, str], list[dict[str, object]]] = {}
+    for row in rows:
+        source = row.get("source")
+        if not isinstance(source, dict) or "plugin" not in source:
+            continue
+        owner = (str(source["plugin"]), str(source.get("repository", "")))
+        members.setdefault(owner, []).append((str(row["state"]), f"{source['plugin']}@{source.get('marketplace', '')}"))
+        if row["state"] == "candidate":
+            candidates.setdefault(owner, []).append(row)
+    for key, outcome in plugin_outcomes.items():
+        if outcome.get("state") in UNRESOLVED_STATES and outcome.get("repository"):
+            members.setdefault((key.split("@", 1)[0], str(outcome["repository"])), []).append((str(outcome["state"]), key))
+    for owner, group in members.items():
+        if len(group) < 2 or owner not in candidates:
+            continue
+        state, detail = merged_state([state for state, _label in group])
+        for row in candidates[owner]:
+            row["state"] = state
+            row["error"] = f"{detail}: {', '.join(sorted(label for _state, label in group))}"
+
+
 def _attribute_unresolved(
     rows: list[dict[str, object]], plugin_outcomes: Mapping[str, Mapping[str, object]],
     repository_outcomes: Mapping[str, Mapping[str, object]],
@@ -634,10 +706,10 @@ def _attribute_unresolved(
     plugins: dict[str, list[tuple[str | None, str]]] = {}
     repositories: dict[str, list[str]] = {}
     for key, outcome in plugin_outcomes.items():
-        if outcome["state"] in {"source-unavailable", "malformed"}:
+        if outcome["state"] in UNRESOLVED_STATES:
             plugins.setdefault(key.split("@", 1)[0], []).append((None, key))
     for key, outcome in repository_outcomes.items():
-        if outcome["state"] == "malformed":
+        if outcome["state"] in UNRESOLVED_STATES:
             repositories.setdefault(key.removeprefix("repository:"), []).append(key)
     for row in rows:
         if row["state"] != "malformed":
@@ -648,7 +720,9 @@ def _attribute_unresolved(
             plugins.setdefault(str(source["plugin"]), []).append((repository, str(row["id"])))
         else:
             repositories.setdefault(repository, []).append(str(row["id"]))
-    by_id = {str(row["id"]): row for row in rows if row["state"] != "malformed"}
+    # A disabled alias of an identity is not a provider: only rows that took part in resolution make
+    # a dependency known, so a malformed enabled selection still owns its dependents' attribution.
+    by_id = {str(row["id"]): row for row in rows if row["state"] not in {"malformed", "disabled"}}
 
     def direct(dependency: str) -> set[str]:
         if dependency in by_id:
@@ -692,6 +766,7 @@ def plan(
         plugin_rows, plugin_outcomes = _plugin_rows(_directory(harness), cache)
         repository_rows, repository_outcomes = _repository_rows(repositories, cache)
     rows = plugin_rows + repository_rows
+    _merge_identities(rows, plugin_outcomes)
     resolve(
         rows, platform=platform, first_party=first_party,
         reserved_names=reserved_names, reserved_commands=reserved_commands,
@@ -699,8 +774,8 @@ def plan(
     _attribute_unresolved(rows, plugin_outcomes, repository_outcomes)
     rows.sort(key=lambda row: str(row["id"]))
     unresolved = sorted(
-        [key for key, outcome in plugin_outcomes.items() if outcome["state"] in {"source-unavailable", "malformed"}]
-        + [key for key, outcome in repository_outcomes.items() if outcome["state"] == "malformed"]
+        [key for key, outcome in plugin_outcomes.items() if outcome["state"] in UNRESOLVED_STATES]
+        + [key for key, outcome in repository_outcomes.items() if outcome["state"] in UNRESOLVED_STATES]
         + [str(row["id"]) for row in rows if row["state"] == "malformed"]
     )
     return {

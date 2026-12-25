@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import shutil
 
 import pytest
 from test_supplementary_install import ALPHA, BETA, GAMMA, TOOL, Fixture, actions, commit, git, reasons, ready, tool, write
@@ -128,3 +129,49 @@ def test_which_attributes_a_command_whose_project_fails_validation(fx: Fixture) 
     code, message = supplementary.which(fx.ctx, "alpha", fx.harness)
     assert code == supplementary.EXIT_FAILED and "alpha is registered by alpha@adopter-local but cannot be installed" in message
     assert "static [project].version" in message and "unresolved sources" not in message
+
+def alias(fx: Fixture, catalog: list[str], selections: dict[str, bool]) -> None:
+    """A second marketplace inside the adopter repository listing copies of ``catalog``'s plugins."""
+    root = fx.source / "alias"
+    for name in catalog:
+        shutil.copytree(fx.source / "plugins" / name, root / "plugins" / name)
+    write(root / ".github/plugin/marketplace.json", {
+        "name": "adopter-alias", "plugins": [{"name": n, "source": f"./plugins/{n}"} for n in catalog],
+    })
+    commit(fx.source)
+    path = fx.harness / ".github/copilot/settings.json"
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    settings["extraKnownMarketplaces"]["adopter-alias"] = {"source": {"source": "directory", "path": str(root)}}
+    settings["enabledPlugins"].update(selections)
+    write(path, settings)
+
+
+def test_a_disabled_alias_never_hides_a_malformed_selection_from_a_bare_install(fx: Fixture) -> None:
+    # The enabled alias copy of alpha is malformed (its project lies outside the plugin); the
+    # disabled selection of the healthy alpha shares its qualified id. beta's missing dependency is
+    # attributed to the malformed selection, so the bare install still converges unrelated gamma.
+    tool(fx.source, "plugins/gamma", "gamma")
+    alias(fx, ["alpha"], {"alpha@adopter-alias": True, "alpha@adopter-local": False})
+    plan = supplementary.build_plan(fx.ctx, fx.harness, qualify=ready)
+    assert plan.deferred(BETA) and "alpha@adopter-alias" in plan.items[BETA].unresolved
+    assert plan.items[GAMMA].action == "install"
+    code, report = fx.install()
+    assert code == supplementary.EXIT_BLOCKED and report["result"] == "partial"
+    assert actions(report)[GAMMA] == "install" and actions(report)[BETA] == "blocked"
+    assert set(supplementary.load_receipts(fx.ctx)) == {GAMMA}
+    code, message = supplementary.which(fx.ctx, "beta", fx.harness)
+    assert code == supplementary.EXIT_FAILED and "cannot be installed" in message and "alpha@adopter-alias" in message
+
+
+def test_an_unreadable_alias_of_a_known_identity_makes_it_malformed_not_installable(fx: Fixture) -> None:
+    # The alias catalog does not list alpha, so that enabled selection is unavailable at a known
+    # repository: alpha's identity is ambiguous and deferred, and never offered for install.
+    tool(fx.source, "plugins/gamma", "gamma")
+    alias(fx, [], {"alpha@adopter-alias": True})
+    plan = supplementary.build_plan(fx.ctx, fx.harness, qualify=ready)
+    assert plan.items[ALPHA].state == "malformed" and plan.deferred(ALPHA) and plan.deferred(BETA)
+    assert "registered by 2 selections" in str(plan.items[ALPHA].error)
+    assert plan.items[GAMMA].action == "install"
+    code, message = supplementary.which(fx.ctx, "alpha", fx.harness)
+    assert code == supplementary.EXIT_FAILED and "cannot be installed" in message and "malformed" in message
+    assert "supplementary install" not in message

@@ -102,6 +102,8 @@ def decide(key: str, receipt: Mapping[str, Any], result: Mapping[str, object]) -
         state = outcome.get("state")
         if state == "malformed":
             return False, f"repository {owner_repository} manifest is malformed; retained"
+        if state == "source-unavailable":
+            return False, f"repository {owner_repository} could not be read; retained"
         if state == "none":
             return True, f"repository {owner_repository} lists no installables"
         if key in by_id:
@@ -144,11 +146,11 @@ def decide(key: str, receipt: Mapping[str, Any], result: Mapping[str, object]) -
 
 
 def _row_decision(rows: Sequence[Mapping[str, object]]) -> tuple[bool, str]:
-    if len(rows) != 1:
-        # Ambiguous: aliases that resolve to one identity must all agree, so never retire on one.
-        states = ", ".join(sorted({str(row["state"]) for row in rows}))
-        return False, f"registered by {len(rows)} selections ({states}); retained"
-    state = str(rows[0]["state"])
+    # Aliases that resolve to one identity merge by the roster's one rule: only when every alias is
+    # disabled may it retire; a malformed or ambiguous identity is retained.
+    state, detail = roster.merged_state([str(row["state"]) for row in rows])
+    if detail is not None:
+        return False, f"{detail}; retained"
     if state in _RETIRED_STATES:
         return True, f"registration is {state}"
     return False, f"registration is {state}; retained"

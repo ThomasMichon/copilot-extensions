@@ -168,6 +168,10 @@ bytes are read in batches per pinned commit (one tree listing and one
 Adopter-supplied paths that are unsafe as Git input (empty, absolute, `.`/`..`,
 leading `-`, NUL or line break) never reach Git: they make only their own
 selection `source-unavailable` (or `disabled`) or registration `malformed`.
+A Git read failure (failed listing, missing object, dying or garbled batch
+reader) is retried once on a fresh process, then scoped the same way: the owning
+selection is `source-unavailable` (or `disabled`) and an unreadable repository
+manifest or registration makes that repository `source-unavailable`.
 Wrong-typed manifest values are likewise `malformed`, never an exception, and
 a malformed row keeps the commands that did parse so `which` reports its reason.
 `install [ID...] [--dry-run] [--stage]` produces, exports and
@@ -201,9 +205,12 @@ are retained, as owner-scoped decisions: a receipt is retained while any
 selection of its plugin name or its owner repository is unresolved, while an
 unrelated unresolved source does not block it. Also retained is a receipt whose recorded name is not its identity's. An
 identity registered by more than one selection (for example, two marketplaces
-of one repository, one enabled and one disabled) is ambiguous: retire retains
-it, every readable registration's dependencies protect its providers, and
-`install` reports it as a conflict instead of installing it.
+of one repository) merges by one rule in `plan`, `install`, `which` and
+`retire`: all disabled is `disabled`; any malformed or unavailable selection
+makes it `malformed` (dependents are blocked naming that selection); any other
+mix, such as one enabled and one disabled, is a `conflict`. Retire retains a
+merged `malformed` or `conflict` identity, every readable registration's
+dependencies protect its providers, and `install` never installs it.
 Dependents retire before their providers: a provider stays while any installed
 receipt depends on it (from the receipt's recorded dependencies or its
 readable registration) or has dependencies that cannot be determined. A receipt

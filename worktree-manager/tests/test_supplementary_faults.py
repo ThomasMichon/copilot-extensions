@@ -1,0 +1,201 @@
+"""Git read failures stay with the source that owns the path, and aliases merge by one rule."""
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+from typing import cast
+
+import pytest
+from test_supplementary_roster import _git_calls, adopter, by_id, commit, git, tool, write
+
+from worktree_manager import supplementary_committed as committed
+from worktree_manager import supplementary_roster as roster
+from worktree_manager.supplementary_roster import MANIFEST, plan
+
+__all__ = ["adopter"]  # the fixture, re-exported for this module's tests
+
+ALPHA = "plugin:alpha@owner/adopter/alpha"
+BETA = "plugin:beta@owner/adopter/beta"
+RunGit = Callable[..., "subprocess.CompletedProcess[bytes]"]
+
+
+def bad_source(tmp_path: Path, harness: Path, *, enabled: bool) -> Path:
+    """A second, well-formed local marketplace repository selected next to the adopter."""
+    bad = tmp_path / "bad"
+    git(tmp_path, "init", "-q", str(bad))
+    git(bad, "remote", "add", "origin", "https://example.invalid/owner/bad.git")
+    write(bad / ".github/plugin/marketplace.json", {"name": "bad-local", "plugins": [{"name": "bad", "source": "./plugins/bad"}]})
+    write(bad / "plugins/bad/plugin.json", {"name": "bad"})
+    tool(bad, "plugins/bad", "bad")
+    write(bad / "pyproject.toml", '[tool.copilot-extensions.python-projects]\nbad = "plugins/bad/app"\n')
+    write(bad / MANIFEST, "schema: copilot-extensions.repository-installables\nversion: 1\nregistrations: []\n")
+    commit(bad)
+    path = harness / ".github/copilot/settings.json"
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    settings["extraKnownMarketplaces"]["bad-local"] = {"source": {"source": "directory", "path": str(bad)}}
+    settings["enabledPlugins"]["bad@bad-local"] = enabled
+    write(path, settings)
+    return bad
+
+
+def inject(monkeypatch: pytest.MonkeyPatch, fault: Callable[[Path, tuple[str, ...], RunGit], "subprocess.CompletedProcess[bytes] | None"]) -> None:
+    """Route every committed Git read through ``fault``; ``None`` falls through to real Git."""
+    committed.clear()
+    real: RunGit = committed.run_git
+
+    def faulty(root: Path, *args: str, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        result = fault(Path(root), args, lambda *a: real(root, *a, **kwargs))
+        return result if result is not None else real(root, *args, **kwargs)
+
+    monkeypatch.setattr(committed, "run_git", faulty)
+
+
+def _same(root: Path, other: Path) -> bool:
+    return os.path.normcase(root.resolve()) == os.path.normcase(other.resolve())
+
+
+FAULTS = ("ls-tree-fails", "batch-dies", "batch-garbled", "batch-wrong-type", "batch-truncated")
+
+
+def _fault(kind: str) -> Callable[[tuple[str, ...], RunGit], "subprocess.CompletedProcess[bytes] | None"]:
+    def apply(args: tuple[str, ...], run: RunGit) -> subprocess.CompletedProcess[bytes] | None:
+        if kind == "ls-tree-fails" and "ls-tree" in args:
+            raise ValueError("git ls-tree failed: fatal: bad tree object")
+        if "cat-file" not in args or kind == "ls-tree-fails":
+            return None
+        if kind == "batch-dies":
+            raise subprocess.TimeoutExpired(["git", "cat-file"], 1)
+        if kind == "batch-garbled":
+            return subprocess.CompletedProcess(list(args), 0, b"\x00not a header\nrubbish", b"")
+        output = run(*args).stdout
+        if kind == "batch-wrong-type":
+            return subprocess.CompletedProcess(list(args), 0, output.replace(b" blob ", b" tree "), b"")
+        return subprocess.CompletedProcess(list(args), 0, output[: len(output) // 2], b"")
+
+    return apply
+
+
+@pytest.mark.parametrize("enabled", [True, False], ids=["enabled", "disabled"])
+@pytest.mark.parametrize("kind", FAULTS)
+def test_a_persistent_git_failure_is_scoped_to_its_source(
+    adopter: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, enabled: bool,
+) -> None:
+    harness, _source = adopter
+    bad = bad_source(tmp_path, harness, enabled=enabled)
+    fault = _fault(kind)
+    inject(monkeypatch, lambda root, args, run: fault(args, run) if _same(root, bad) else None)
+    result = plan(harness, [bad], platform="linux")
+    sources = cast("Mapping[str, Mapping[str, object]]", result["sources"])
+    outcome = sources["bad@bad-local"]
+    assert outcome["state"] == ("source-unavailable" if enabled else "disabled") and "cannot read" in str(outcome["error"])
+    assert sources["repository:owner/bad"]["state"] == "source-unavailable"
+    rows = by_id(result)
+    assert rows[ALPHA]["state"] == "required" and rows[BETA]["state"] == "required"
+    assert not any(row_id.startswith("plugin:bad@") for row_id in rows)
+    assert set(cast("list[str]", result["unresolved"])) == {"repository:owner/bad", *(["bad@bad-local"] if enabled else [])}
+
+
+@pytest.mark.parametrize("enabled", [True, False], ids=["enabled", "disabled"])
+def test_a_catalog_blob_missing_from_the_object_store_is_scoped_to_its_selection(
+    adopter: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, enabled: bool,
+) -> None:
+    harness, _source = adopter
+    bad = bad_source(tmp_path, harness, enabled=enabled)
+    oid = subprocess.run(
+        ["git", "-C", str(bad), "rev-parse", "HEAD:.github/plugin/marketplace.json"], capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    loose = bad / ".git" / "objects" / oid[:2] / oid[2:]
+    loose.chmod(stat.S_IWRITE | stat.S_IREAD)
+    loose.unlink()
+    committed.clear()
+    result = plan(harness, platform="linux")
+    outcome = result["sources"]["bad@bad-local"]  # type: ignore[index]
+    assert outcome["state"] == ("source-unavailable" if enabled else "disabled") and "missing" in str(outcome["error"])
+    assert by_id(result)[ALPHA]["state"] == "required" and by_id(result)[BETA]["state"] == "required"
+    assert result["complete"] is (not enabled)
+
+
+@pytest.mark.parametrize("kind", ["batch-dies", "batch-garbled", "batch-truncated"])
+def test_a_batch_reader_that_dies_once_is_restarted(
+    adopter: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, kind: str,
+) -> None:
+    harness, _source = adopter
+    committed.clear()
+    clean = plan(harness, platform="linux")
+    fault = _fault(kind)
+    failures: list[tuple[str, ...]] = []
+
+    def once(_root: Path, args: tuple[str, ...], run: RunGit) -> subprocess.CompletedProcess[bytes] | None:
+        if "cat-file" in args and not failures:
+            failures.append(args)
+            return fault(args, run)
+        return None
+
+    inject(monkeypatch, once)
+    calls = _git_calls(monkeypatch)
+    assert plan(harness, platform="linux") == clean and failures
+    # The restart reads only what the dead batch did not return: a bounded number of processes.
+    assert len(calls) <= 20, calls
+
+
+def test_merged_state_is_one_rule() -> None:
+    merged_state = roster.merged_state
+    assert merged_state(["candidate"]) == ("candidate", None)
+    assert merged_state(["disabled", "disabled"]) == ("disabled", None)
+    assert merged_state(["malformed", "disabled"])[0] == "malformed"
+    assert merged_state(["source-unavailable", "candidate"])[0] == "malformed"
+    assert merged_state(["candidate", "disabled"]) == ("conflict", "registered by 2 selections (candidate, disabled)")
+    assert merged_state(["candidate", "candidate"])[0] == "conflict"
+
+
+def _alias(source: Path, harness: Path, members: tuple[str, ...], selections: dict[str, bool]) -> None:
+    alias = source / "alias"
+    for name in members:
+        shutil.copytree(source / "plugins" / name, alias / "plugins" / name)
+    write(alias / ".github/plugin/marketplace.json", {
+        "name": "adopter-alias", "plugins": [{"name": n, "source": f"./plugins/{n}"} for n in members],
+    })
+    commit(source)
+    path = harness / ".github/copilot/settings.json"
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    settings["extraKnownMarketplaces"]["adopter-alias"] = {"source": {"source": "directory", "path": str(alias)}}
+    settings["enabledPlugins"] = selections
+    write(path, settings)
+
+
+def test_a_disabled_alias_never_hides_a_malformed_enabled_selection(adopter: tuple[Path, Path]) -> None:
+    # The alias copy's project lies outside its plugin, so the enabled selection is malformed; the
+    # disabled selection's well-formed row has the same qualified id but must not make it known.
+    harness, source = adopter
+    _alias(source, harness, ("alpha",), {
+        "alpha@adopter-alias": True, "alpha@adopter-local": False, "beta@adopter-local": True, "gamma@adopter-local": True,
+    })
+    rows = by_id(plan(harness, platform="linux"))
+    assert rows["alpha@adopter-alias"]["state"] == "malformed" and rows[ALPHA]["state"] == "disabled"
+    assert rows[BETA]["state"] == "missing-dependency" and rows[BETA]["unresolved_sources"] == ["alpha@adopter-alias"]
+
+
+@pytest.mark.parametrize("alias_enabled", [True, False], ids=["both-enabled", "one-disabled"])
+def test_an_identity_selected_through_two_aliases_conflicts_in_the_roster(adopter: tuple[Path, Path], alias_enabled: bool) -> None:
+    harness, source = adopter
+    # A marketplace rooted at plugins/ names the very same plugin directories: one identity, two selections.
+    write(source / "plugins/.github/plugin/marketplace.json", {
+        "name": "adopter-alias", "plugins": [{"name": "alpha", "source": "./alpha"}],
+    })
+    commit(source)
+    path = harness / ".github/copilot/settings.json"
+    settings = json.loads(path.read_text(encoding="utf-8"))
+    settings["extraKnownMarketplaces"]["adopter-alias"] = {"source": {"source": "directory", "path": str(source / "plugins")}}
+    settings["enabledPlugins"] = {"alpha@adopter-alias": alias_enabled, "alpha@adopter-local": True, "beta@adopter-local": True}
+    write(path, settings)
+    rows = cast("list[Mapping[str, object]]", plan(harness, platform="linux")["installables"])
+    alpha = [row for row in rows if row["id"] == ALPHA]
+    assert {row["state"] for row in alpha} == ({"conflict"} if alias_enabled else {"conflict", "disabled"})
+    assert all("registered by 2 selections" in str(row["error"]) for row in alpha if row["state"] == "conflict")
+    beta = by_id({"installables": rows})[BETA]
+    assert beta["state"] == "missing-dependency" and "unresolved_sources" not in beta
