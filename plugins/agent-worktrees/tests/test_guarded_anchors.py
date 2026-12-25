@@ -878,6 +878,106 @@ def test_producer_keeps_directional_callers_and_withdraws_removed_policy(produce
     assert "source_revision" not in data  # No invented stable owner-input proof.
 
 
+@pytest.mark.parametrize(("posture", "reason"), [
+    ("base", ""),
+    ("worktree", "is a shared anchor"),
+    ("reference", "is registered read-only"),
+    ("elevated", "requires an elevated execution venue"),
+])
+def test_machine_wide_delegation_is_relative_to_registered_caller(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, posture: str, reason: str,
+) -> None:
+    from dropin_registry import ScanAuthority
+
+    from agent_worktrees import config, guarded_anchors, installer, related, related_acquisition
+    from agent_worktrees.acquisition_report import AcquisitionReport, SourceObservation
+
+    root = tmp_path / ".agent-worktrees"
+    root.mkdir()
+    product = _repo(tmp_path / "product")
+    harness = _repo(tmp_path / "harness")
+    other = _repo(tmp_path / "other")
+    caller = product
+    if posture == "worktree":
+        caller = tmp_path / "linked"
+        caller.mkdir()
+        gitdir = product / ".git" / "worktrees" / "branch"
+        gitdir.mkdir(parents=True)
+        (gitdir / "HEAD").write_text("ref: refs/heads/branch\n", encoding="utf-8")
+        (gitdir / "commondir").write_text("../..\n", encoding="utf-8")
+        (caller / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+
+    paths = {"product": product, "product-alias": product, "harness": harness, "other": other}
+    (root / "repos.yaml").write_text(json.dumps({"repos": {
+        name: {
+            "class": ("reference" if posture == "reference" else "worktree") if name == "product" else "singleton",
+            repos._current_platform(): str(path),
+        }
+        for name, path in paths.items()
+    }}), encoding="utf-8")
+    (root / "projects.yaml").write_text(json.dumps({"projects": {
+        "product": {"base_repo": posture != "worktree", "elevated": posture == "elevated"},
+    }}), encoding="utf-8")
+    (root / "related.yaml").write_text(
+        "related:\n"
+        "  product:\n    delegate: {via: agent-codespaces}\n"
+        "  product-alias:\n    delegate: {via: agent-bridge}\n"
+        "  other:\n    delegate: {via: agent-containers}\n",
+        encoding="utf-8",
+    )
+    machine_source = related.config_contribution_anchor(root, "machine", directory_form=True)
+    source = AcquisitionReport("sources", [machine_source], (
+        SourceObservation(str(root), "related-source-order", ScanAuthority.COMPLETE),
+    ))
+    monkeypatch.setattr(installer, "projects_yaml_path", lambda: root / "projects.yaml")
+    monkeypatch.setattr(config, "load_config", lambda *a, **k: None)
+    monkeypatch.setattr(guarded_anchors, "resolve_active_plugins", lambda **k: None)
+    monkeypatch.setattr(related_acquisition, "_related_config_source_anchors_report", lambda *a, **k: source)
+
+    callers = [caller, harness] if caller == product else [caller, harness, product]
+    assert guarded_anchors.refresh(callers, registry_root=root)["published"] == len(callers)
+    reader = _load("guarded_anchor_map")
+    guard = _load("cross_repo_guard")
+    for checkout, delegated in [(caller, ["other"]), (harness, ["other", "product", "product-alias"])]:
+        view = reader.read_map(checkout, root)
+        assert view.status == "ready", view.reason
+        assert not view.posture_errors
+        assert [row["name"] for row in view.roots] == delegated
+    if posture == "worktree":
+        assert any(row["name"] == "product" and row["posture"] == "worktree"
+                   for row in reader.read_map(caller, root).postures)
+
+    def decide(
+        checkout: Path, tool: str, args: dict[str, str], *, elevated: bool = False,
+    ) -> dict[str, str] | None:
+        return cast("dict[str, str] | None", guard.decide(
+            {"toolName": tool, "cwd": str(checkout), "toolArgs": args},
+            env={}, home=tmp_path, caller_elevated=elevated,
+        ))
+
+    local_edit = {"path": "new.txt"}
+    if posture in {"base", "worktree"}:
+        assert decide(caller, "edit", local_edit) is None
+        assert decide(caller, "powershell", {"command": "git commit -m update"}) is None
+    if reason:
+        blocked = decide(caller, "edit", {"path": str(product / "new.txt")})
+        assert blocked is not None and blocked["permissionDecision"] == "deny"
+        assert reason in blocked["permissionDecisionReason"]
+    if posture == "worktree":
+        anchor_edit = decide(product, "edit", local_edit)
+        assert anchor_edit is not None and anchor_edit["permissionDecision"] == "deny"
+        assert reason in anchor_edit["permissionDecisionReason"]
+    if posture == "elevated":
+        assert decide(caller, "edit", local_edit, elevated=True) is None
+
+    unrelated_edit = decide(caller, "edit", {"path": str(other / "new.txt")})
+    assert unrelated_edit is not None and unrelated_edit["permissionDecision"] == "deny"
+    assert "'other' is an agent-guarded repo" in unrelated_edit["permissionDecisionReason"]
+    foreign_edit = decide(harness, "edit", {"path": str(caller / "new.txt")})
+    assert foreign_edit is not None and foreign_edit["permissionDecision"] == "deny"
+    assert "'product' is an agent-guarded repo" in foreign_edit["permissionDecisionReason"]
+
+
 def test_preparation_does_not_recompute_other_prepared_callers(producer: SimpleNamespace, monkeypatch: pytest.MonkeyPatch) -> None:
     p = producer
     monkeypatch.setattr(p.module.registry_paths, "registry_root", lambda *a: p.root)

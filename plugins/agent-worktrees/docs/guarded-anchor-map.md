@@ -23,6 +23,9 @@ caller in the selected installation. Each caller is acquired independently
 using its registered project configuration, its own effective plugin activation,
 and the existing ordered related/knowledge overlays. Unavailable local
 registrations do not become guessed checkout paths.
+Delegation applies only to other repositories. Publication omits delegated
+targets that share the caller's Git common directory, even when the registry
+uses a different name for the target. Repository posture rules still apply.
 Configuration and activation acquisition share the configuration owner's
 `AGENT_HOME`. Each publication uses a fresh, request-scoped configuration cache
 and captures suppressed YAML/binding failures; a degraded loader result cannot
@@ -154,8 +157,8 @@ inventory. An unavailable unrelated repository can make postures partial while
 confirmed delegated roots and posture rows remain usable; an unavailable
 explicitly declared delegated target still makes its caller view unavailable.
 Older maps without posture fields remain readable. Worktree reminders apply
-to the registered anchor, not its linked worktrees; delegation continues to
-cover linked targets by repository identity.
+to the registered anchor, not its linked worktrees. Delegation still covers a
+target's linked worktrees when the caller is in a different repository.
 Supplemental registrations must resolve to repository roots. A registration
 pointing at a subdirectory becomes a partial-posture error before publication,
 without poisoning independently confirmed delegated roots.
