@@ -1,0 +1,392 @@
+"""Exercise retained custody recovery against real Git checkouts and ledgers."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from agent_worktrees import (
+    __main__ as cli, claim_handoffs, claim_history, claims_cli, config as cfg,
+    execution_spaces, finalize_cli, orphaned_owner_repair, retained_custody_recovery as recovery,
+    sessions, tracking, worktree_identity,
+)
+from pr_test_helpers import _git
+
+pytestmark = pytest.mark.usefixtures("git_only_mux")
+
+_HOST = "example-host"
+_PROJECT = "child-proj"
+_CHILD = f"{_HOST}/{_PROJECT}/retained-child"
+_PARENT = f"{_HOST}/{_PROJECT}/original-parent"
+_STAMP = "2026-01-01T00:00:00+00:00"
+_infer_from_cwd = worktree_identity._infer_worktree_id_from_cwd
+
+
+@dataclass(frozen=True)
+class _Ledgers:
+    anchor: Path
+    child: Path
+    parent: Path
+    recipient: Path
+    checkout: Path
+    recipient_checkout: Path
+    recipient_ref: str
+
+    def snapshots(self) -> dict[Path, bytes | None]:
+        return {
+            path: path.read_bytes() if path.exists() else None
+            for path in (self.child, self.parent, self.recipient)
+        }
+
+
+def _write(path: Path, data: dict[str, Any]) -> None:
+    path.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+
+def _edit(path: Path, **changes: object) -> None:
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data.update(changes)
+    _write(path, data)
+
+
+def _edge(**changes: object) -> dict[str, Any]:
+    return {
+        "kind": "worktree", "ref": _CHILD, "state": "released",
+        "created_at": _STAMP, "note": "previous owner released custody", **changes,
+    }
+
+
+def _controller(ref: str) -> dict[str, object]:
+    return {
+        "kind": "worktree", "source": "owner-ref", "controller_ref": ref,
+        "state": "active", "created_at": _STAMP, "relation_revision": 1,
+    }
+
+
+def _commit(path: Path, message: str) -> None:
+    _git("-c", "user.name=Example", "-c", "user.email=example@example.com",
+         "commit", "-m", message, cwd=path)
+
+
+@pytest.fixture
+def ledgers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest,
+) -> _Ledgers:
+    recipient_project, session = getattr(request, "param", (_PROJECT, ""))
+    monkeypatch.setattr(cfg.socket, "gethostname", lambda: _HOST)
+    monkeypatch.setattr(cfg, "_ACTIVE_PROJECT", _PROJECT)
+    monkeypatch.setattr(worktree_identity, "_infer_worktree_id_from_cwd", _infer_from_cwd)
+    monkeypatch.setattr(sessions, "mux_status_many", lambda _ids, **_options: {})
+    platform = cfg.detect_platform()
+
+    def project(name: str) -> tuple[Path, Path, Path]:
+        area = tmp_path / name
+        anchor, checkout_root = area / "anchor", area / "checkouts"
+        anchor.mkdir(parents=True)
+        _git("init", "--template=", "-b", "main", cwd=anchor)
+        (anchor / "tracked.txt").write_text("base\n", encoding="utf-8")
+        _git("add", "tracked.txt", cwd=anchor)
+        _commit(anchor, "base")
+        _git("update-ref", "refs/remotes/origin/main", "HEAD", cwd=anchor)
+        state = cfg.project_dir(name)
+        records = state / "worktrees"
+        records.mkdir(parents=True)
+        _write(state / "config.yaml", {
+            "repo_name": name, "machine": _HOST,
+            "repos": {name: {
+                "anchor": str(anchor), "worktree_root": str(checkout_root),
+                "default_branch": "main",
+            }},
+        })
+        return anchor, checkout_root, records
+
+    def record(
+        repo: str, worktree_id: str, paths: tuple[Path, Path, Path],
+        *, status: str = "active", **fields: object,
+    ) -> tuple[Path, Path]:
+        anchor, root, records = paths
+        checkout = root / worktree_id
+        branch = f"worktree/{worktree_id}"
+        if status != "finalized":
+            _git("worktree", "add", "-b", branch, str(checkout), cwd=anchor)
+        ledger = records / f"{worktree_id}.yaml"
+        _write(ledger, {
+            "worktree_id": worktree_id, "branch": branch, "worktree_path": str(checkout),
+            "repo": repo, "machine": _HOST, "platform": platform,
+            "machine_identity_version": 1, "environment": platform, "execution_machine": _HOST,
+            "creation_nonce": f"example-{worktree_id}", "created_at": _STAMP,
+            "status": status, "sessions": [], "resources": [], **fields,
+        })
+        return ledger, checkout
+
+    child_project = project(_PROJECT)
+    recipient_paths = child_project if recipient_project == _PROJECT else project(recipient_project)
+    owner = f"{_PARENT}#{session}" if session else _PARENT
+    child, checkout = record(
+        _PROJECT, "retained-child", child_project, owner_ref=owner,
+        controller_revision=1, controllers=[_controller(owner)],
+    )
+    parent, _ = record(
+        _PROJECT, "original-parent", child_project, status="finalized", resources=[_edge()],
+    )
+    recipient, recipient_checkout = record(recipient_project, "new-owner", recipient_paths)
+    return _Ledgers(
+        child_project[0], child, parent, recipient, checkout, recipient_checkout,
+        f"{_HOST}/{recipient_project}/new-owner",
+    )
+
+
+def _run(*options: str, child_ref: str = _CHILD) -> int:
+    args = cli.build_parser().parse_args(["claims", "recover-custody", child_ref, "--json", *options])
+    return claims_cli.cmd_claims(args)
+
+
+@pytest.mark.parametrize(("ledgers", "selector"), [
+    ((_PROJECT, ""), ()),
+    ((_PROJECT, ""), ("--worktree-id", "new-owner")),
+    (("recipient-proj", "legacy-session"), ("--owner-ref", f"{_HOST}/recipient-proj/new-owner")),
+], indirect=["ledgers"])
+def test_recovers_custody_without_touching_checkout_or_original_parent(
+    ledgers: _Ledgers, selector: tuple[str, ...],
+    monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    child = ledgers.checkout
+    tracked = child / "tracked.txt"
+    tracked.write_text("unlanded commit\n", encoding="utf-8")
+    _git("add", "tracked.txt", cwd=child)
+    _commit(child, "unlanded")
+    tracked.write_text("dirty tracked file\n", encoding="utf-8")
+    untracked = child / "untracked.txt"
+    untracked.write_text("keep this too\n", encoding="utf-8")
+
+    def git_state() -> tuple[str, str, str, bytes, bytes]:
+        return (
+            _git("rev-parse", "HEAD", cwd=child), _git("branch", "--show-current", cwd=child),
+            _git("--no-optional-locks", "status", "--porcelain", cwd=child),
+            tracked.read_bytes(), untracked.read_bytes(),
+        )
+
+    saved_git = git_state()
+    assert saved_git[0] != _git("rev-parse", "main", cwd=ledgers.anchor)
+    stored_owner = tracking.load_record(ledgers.child).owner_ref
+    with pytest.raises(claim_handoffs.ClaimHandoffError, match="only active finalize-blocking"):
+        claim_handoffs.offer(_PARENT, ledgers.recipient_ref, [_CHILD], machine=_HOST)
+    with pytest.raises(orphaned_owner_repair.OrphanedOwnerRefused, match="present"):
+        orphaned_owner_repair.prove("retained-child")
+    if not selector:
+        monkeypatch.chdir(ledgers.recipient_checkout)
+    before = ledgers.snapshots()
+    files_before = set(ledgers.child.parent.iterdir()) | set(ledgers.recipient.parent.iterdir())
+    assert _run(*selector) == 0
+    preview = json.loads(capfd.readouterr().out)
+    assert preview["schema"] == "agent-worktrees.retained-custody-recovery"
+    assert preview["version"] == 1
+    assert preview["mode"] == "preview" and preview["eligible"] and not preview["applied"]
+    assert not preview["cleanup_authorized"] and preview["error"] is None
+    assert preview["child"] == {
+        "ref": _CHILD, "project": _PROJECT, "worktree_id": "retained-child",
+        "status": "active", "creation_nonce": "example-retained-child", "owner_ref": stored_owner,
+        "checkout_path": str(child), "branch": "worktree/retained-child",
+    }
+    assert preview["original_parent"]["ref"] == _PARENT
+    assert preview["original_parent"]["status"] == "finalized"
+    assert preview["released_edge"] == _edge()
+    assert preview["recipient"]["ref"] == ledgers.recipient_ref
+    assert before == ledgers.snapshots() and saved_git == git_state()
+    assert files_before == set(ledgers.child.parent.iterdir()) | set(ledgers.recipient.parent.iterdir())
+    assert not claim_history.history_for_ref(_CHILD)
+
+    assert _run(*selector, "--apply") == 0
+    result = json.loads(capfd.readouterr().out)
+    assert result["mode"] == "apply" and result["eligible"] and result["applied"]
+    assert not result["cleanup_authorized"]
+    assert ledgers.parent.read_bytes() == before[ledgers.parent]
+    recipient = tracking.load_record(ledgers.recipient)
+    claim, = recipient.resources
+    assert (claim.kind, claim.ref, claim.state) == ("worktree", _CHILD, "active")
+    assert claim.note == f"custody recovered from finalized parent {_PARENT} (released edge)"
+    assert result["transfer_claim"] == claim.to_public_dict()
+    recovered = tracking.load_record(ledgers.child)
+    assert recovered.owner_ref == ledgers.recipient_ref == result["child"]["owner_ref"]
+    ended, = recovered.controllers
+    assert ended.state == "ended" and ended.ended_at
+    assert ended.controller_ref == stored_owner and recovered.controller_revision == 2
+    execution_spaces.require_record_mutation(recovered, execution_spaces.project_record_config(recovered))
+    assert claim_history.history_for_ref(_CHILD) == []
+    assert saved_git == git_state()
+
+    applied = ledgers.snapshots()
+    for flags in ((), ("--apply",)):
+        assert _run(*selector, *flags) == 1
+        assert not json.loads(capfd.readouterr().out)["applied"]
+    assert applied == ledgers.snapshots()
+
+    _git("restore", "tracked.txt", cwd=child)
+    untracked.unlink()
+    monkeypatch.chdir(ledgers.anchor)
+    args = cli.build_parser().parse_args(["finalize", "retained-child", "--json"])
+    assert finalize_cli.cmd_finalize(args) == 1
+    refusal = capfd.readouterr()
+    assert not json.loads(refusal.out)["success"]
+    assert "unmerged" in refusal.err.lower()
+    assert child.is_dir() and _git("rev-parse", "HEAD", cwd=child) == saved_git[0]
+
+
+@pytest.mark.parametrize(("role", "changes", "message"), [
+    *[("parent", {"status": state}, "must be finalized") for state in (
+        "active", "archived", "finalizing", "orphaned", "complete",
+    )],
+    *[("parent", {"resources": [_edge(state=state)]}, "released worktree claim") for state in (
+        "active", "at-rest", "abandoned",
+    )],
+    ("parent", {"resources": []}, "exactly one claim"),
+    ("parent", {"resources": [_edge(), _edge(ref="retained-child")]}, "exactly one claim"),
+    ("parent", {"resources": [_edge(ref="retained-child")]}, "qualified released"),
+    ("parent", {"resources": [_edge(ref="other-host/child-proj/retained-child")]}, "qualified released"),
+    ("parent", {"resources": [_edge(kind="pr")]}, "released worktree claim"),
+    ("parent", {"resources": [_edge(handoff_bundle="reserved")]}, "unreserved"),
+    ("parent", {"resources": [_edge(producer={})]}, "opaque claim|unreserved"),
+    ("parent", {"resources": [_edge(), _edge(ref="unrelated", metadata_opaque=True)]}, "opaque claim"),
+    *[("recipient", {"status": state}, "recipient must be an active") for state in (
+        "finalized", "archived", "orphaned", "finalizing",
+    )],
+    ("recipient", {"pair_role": "knowledge"}, "not a knowledge sibling"),
+    ("recipient", {"resources": [_edge(ref="retained-child")]}, "already has a claim"),
+    ("recipient", {"resources": [_edge(ref="unrelated", metadata_opaque=True)]}, "opaque claim"),
+    *[("child", {"status": state}, "must be unfinalized") for state in (
+        "finalized", "archived", "finalizing", "orphaned",
+    )],
+    ("child", {"pair_id": "example-pair"}, "belongs to a worktree pair"),
+    ("child", {"receiving_allocation": {}}, "has a receiving allocation"),
+    ("child", {"controllers": [_controller(f"{_HOST}/{_PROJECT}/third-party")]}, "active controller"),
+    ("child", {"controllers": ["unsupported"]}, "controller metadata is opaque"),
+])
+def test_refuses_incomplete_or_unsafe_tracking_evidence(
+    ledgers: _Ledgers, role: str, changes: dict[str, Any], message: str,
+) -> None:
+    _edit(getattr(ledgers, role), **changes)
+    _assert_refused(ledgers, message)
+
+
+def _assert_refused(ledgers: _Ledgers, message: str, *, recipient_ref: str = "") -> None:
+    before = ledgers.snapshots()
+    for operation in (recovery.preview, recovery.apply):
+        with pytest.raises(recovery.CustodyRecoveryError, match=message):
+            operation(_CHILD, recipient_ref=recipient_ref or ledgers.recipient_ref)
+    assert before == ledgers.snapshots()
+
+
+@pytest.mark.parametrize("missing", ["parent", "checkout", "linked-marker"])
+def test_requires_existing_parent_and_real_linked_checkout(ledgers: _Ledgers, missing: str) -> None:
+    if missing == "parent":
+        ledgers.parent.unlink()
+        _assert_refused(ledgers, "original parent tracking record is missing")
+    elif missing == "checkout":
+        _git("worktree", "remove", str(ledgers.checkout), cwd=ledgers.anchor)
+        _assert_refused(ledgers, "no proven local managed Git checkout")
+    else:
+        (ledgers.checkout / ".git").unlink()
+        _assert_refused(ledgers, "no proven local managed Git checkout")
+
+
+@pytest.mark.parametrize("recipient_ref", [_CHILD, _PARENT])
+def test_refuses_recovery_to_an_existing_actor(ledgers: _Ledgers, recipient_ref: str) -> None:
+    _assert_refused(ledgers, "must be different", recipient_ref=recipient_ref)
+
+
+def test_refuses_live_original_parent(ledgers: _Ledgers, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        sessions, "mux_status_many",
+        lambda _ids, **_options: {"original-parent": sessions.MuxInfo(exists=True)},
+    )
+    _assert_refused(ledgers, "original parent has live sessions")
+
+
+def test_refuses_a_released_edge_with_a_pending_handoff(ledgers: _Ledgers) -> None:
+    path = claim_handoffs.registry_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    bundle = claim_handoffs.ClaimBundle(
+        "example-bundle", "offered", _PARENT, ledgers.recipient_ref,
+        (_edge(state="active"),), _STAMP, _STAMP,
+    )
+    _write(path, {"version": claim_handoffs.REGISTRY_VERSION, "bundles": [bundle.to_dict()]})
+    before = path.read_bytes()
+    _assert_refused(ledgers, "referenced by an active handoff bundle")
+    assert path.read_bytes() == before
+
+
+def test_apply_requires_coordination_readiness_but_preview_does_not(ledgers: _Ledgers) -> None:
+    config = cfg.project_dir(_PROJECT) / "config.yaml"
+    data = yaml.safe_load(config.read_text(encoding="utf-8"))
+    data["repos"][_PROJECT]["requires_external_state_root"] = True
+    _write(config, data)
+    before = ledgers.snapshots()
+    assert recovery.preview(_CHILD, recipient_ref=ledgers.recipient_ref)["eligible"]
+    with pytest.raises(recovery.CustodyRecoveryError, match="requires a bound knowledge repository"):
+        recovery.apply(_CHILD, recipient_ref=ledgers.recipient_ref)
+    assert before == ledgers.snapshots()
+
+
+@pytest.mark.parametrize("changed", ["child", "parent", "recipient"])
+def test_rechecks_all_snapshots_under_record_locks(
+    ledgers: _Ledgers, monkeypatch: pytest.MonkeyPatch, changed: str,
+) -> None:
+    before = ledgers.snapshots()
+    changed_path: Path = getattr(ledgers, changed)
+
+    class RacingLock(tracking._RecordLock):
+        def __enter__(self) -> tracking._RecordLock:
+            held = super().__enter__()
+            if self._yaml_path == changed_path:
+                _edit(changed_path, summary="concurrent edit")
+            return held
+
+    monkeypatch.setattr(tracking, "_RecordLock", RacingLock)
+    with pytest.raises(recovery.CustodyRecoveryError, match="tracking record changed; inspect again"):
+        recovery.apply(_CHILD, recipient_ref=ledgers.recipient_ref)
+    after = ledgers.snapshots()
+    assert [path for path, content in before.items() if content != after[path]] == [changed_path]
+
+
+@pytest.mark.parametrize(("child_ref", "options", "message"), [
+    ("retained-child", (), "exact machine/project/worktree_id"),
+    (f"{_CHILD}#", (), "exact machine/project/worktree_id"),
+    (f"{_CHILD}/extra", (), "exact machine/project/worktree_id"),
+    (_CHILD, ("--dry-run", "--apply"), "preview by default"),
+    (_CHILD, ("--worktree-id", "new-owner", "--owner-ref", _PARENT), "not both"),
+    (_CHILD, ("--owner-ref", "new-owner"), "exact machine/project/worktree_id"),
+])
+def test_cli_refuses_invalid_syntax_without_writes(
+    ledgers: _Ledgers, capfd: pytest.CaptureFixture[str], child_ref: str,
+    options: tuple[str, ...], message: str,
+) -> None:
+    before = ledgers.snapshots()
+    selector = () if "--owner-ref" in options else ("--worktree-id", "new-owner")
+    assert _run(*options, *selector, child_ref=child_ref) != 0
+    assert message in json.loads(capfd.readouterr().out)["error"]
+    assert before == ledgers.snapshots()
+
+
+def test_child_save_failure_rolls_back_recipient_claim(
+    ledgers: _Ledgers, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    before = ledgers.snapshots()
+    original_save = tracking.save_record
+
+    def failing_save(record: tracking.WorktreeRecord, path: Path | None = None, **kwargs: Any) -> None:
+        if path is not None and path.resolve() == ledgers.child.resolve():
+            raise OSError("simulated child write failure")
+        original_save(record, path, **kwargs)
+
+    monkeypatch.setattr(tracking, "save_record", failing_save)
+    with pytest.raises(recovery.CustodyRecoveryError, match="simulated child write failure"):
+        recovery.apply(_CHILD, recipient_ref=ledgers.recipient_ref)
+    assert ledgers.snapshots() == before
+    assert tracking.load_record(ledgers.recipient).resources == []
+    assert tracking.load_record(ledgers.child).owner_ref == _PARENT
+
