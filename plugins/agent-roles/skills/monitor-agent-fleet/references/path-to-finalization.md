@@ -106,16 +106,18 @@ judged by its own service measures, with no finalization pressure.
 ## Resuming dormant and crashed agents
 
 As resources free up, resume dormant and crashed **agent-session-owned harness
-worktrees**. Order them by how much their work is needed, and actively burn
-down older worktrees rather than letting them stagnate behind new campaigns:
+worktrees**. Order them by urgent action, critical-path unblocking, and
+oldest-first burn-down so older worktrees are never starved behind a steady
+stream of ordinary new campaign work:
 
-1. Work that serves the highest-priority aggregate goal or active PR needing
-   immediate author action (`PR NEEDS ACTION`).
-2. Work that other agents wait on (critical-path unblockers ranked by
-   `blocks_count`).
-3. **Age (oldest-first burn-down):** the oldest non-finalized harness worktree
-   first (ordered by creation/start timestamp, re-verified from live ground
-   truth per [ground-truth re-verification](round-robin-throughput.md#ground-truth-re-verification-never-trust-stale-ledger-designations)
+1. Active PRs needing immediate author action (`PR NEEDS ACTION`).
+2. Critical-path unblockers that other verified harness worktrees wait on
+   (ranked by `blocks_count` counting verified harness dependents only).
+3. **Age (oldest-first burn-down):** the oldest eligible non-finalized harness
+   worktree first (ranked from cached passive inventory using `started_at`
+   normalized to the originating host's time zone when known, or per-host
+   ordering when cross-host time zone is unknown, and re-verified from live
+   ground truth per [ground-truth re-verification](round-robin-throughput.md#ground-truth-re-verification-never-trust-stale-ledger-designations)
    rather than trusting stale `required_wait` or `parked-closeout` labels).
 
 Respect host CPU and memory limits. On a saturated host, resume one agent at

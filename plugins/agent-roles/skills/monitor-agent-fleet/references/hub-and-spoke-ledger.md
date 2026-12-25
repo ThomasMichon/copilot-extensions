@@ -179,16 +179,19 @@ storing state at `$FLEET_STEWARD_LEDGER_DB` (default
   into the coordinator's context.
 
 **The ledger is an index and working cache, not an authoritative override of
-live state.** Periodically re-verify aged `required_wait`, `parked-closeout`,
-and `parked-resteer` rows oldest-first (by Worktrees inventory `started_at`)
-against live Git, provider PR, candidate-scoped `claims show --worktree-id <id>`,
-effort Plan/Validation Plan, and the candidate host's native maintenance status
-and recorded active holds (see
+live state.** Rank aged `required_wait`, `parked-closeout`, and
+`parked-resteer` rows oldest-first from cached passive inventory (normalizing
+host-local `started_at` by originating host time zone when known, or per-host
+when unknown), and verify a bounded slice per tick against live candidate Git,
+provider PR, candidate-scoped `claims show --worktree-id <id>`, effort
+Plan/Validation Plan, and the candidate host's native maintenance status and
+recorded active holds (see
 [round-robin throughput](round-robin-throughput.md#ground-truth-re-verification-never-trust-stale-ledger-designations)).
-Scope both Bridge and Worktrees sync inputs to the charter's verified harness
-target set and keep `expose_agent: false` / child-repository worktrees out of
-standalone rotation (routing only verified child claims through their owning
-harness worktree).
+Scope both Bridge and Worktrees sync inputs to the charter's harness project,
+retaining confirmed finalization records for tracked or referenced harness
+worktrees while keeping finalized, `expose_agent: false`, child-repository, and
+other-harness rows out of standalone rotation (routing only verified child
+claims through their owning harness worktree).
 
 **Compact rollover checkpoint (`< 2 KB`) and proactive context-ceiling rollover:**
 enforce the charter's configurable **context rollover ceiling** (for example
