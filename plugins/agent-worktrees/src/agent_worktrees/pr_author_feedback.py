@@ -140,6 +140,23 @@ def post_comment(
         except Exception as exc:
             return result(provider=policy.provider, reason="invalid-input", error=str(exc))
 
+    from .providers.shadow_only import (
+        ShadowOnlyMutationBlockedError,
+        enforce_mutation_allowed,
+    )
+    try:
+        enforce_mutation_allowed(
+            "comment_post",
+            provider=policy.provider,
+            shadow_only=policy.shadow_only,
+        )
+    except ShadowOnlyMutationBlockedError as exc:
+        return result(
+            provider=policy.provider,
+            reason="preflight-refused",
+            error=str(exc),
+        )
+
     provider = providers.get_provider(policy.provider)
     token: str | None = None
     token_error = ""
@@ -221,6 +238,23 @@ def submit_review(
             reject_copilot_mention(body, what="pr-author-review")
         except Exception as exc:
             return result(provider=policy.provider, reason="invalid-input", error=str(exc))
+
+    from .providers.shadow_only import (
+        ShadowOnlyMutationBlockedError,
+        enforce_mutation_allowed,
+    )
+    try:
+        enforce_mutation_allowed(
+            "review_submit",
+            provider=policy.provider,
+            shadow_only=policy.shadow_only,
+        )
+    except ShadowOnlyMutationBlockedError as exc:
+        return result(
+            provider=policy.provider,
+            reason="preflight-refused",
+            error=str(exc),
+        )
 
     provider = providers.get_provider(policy.provider)
     token: str | None = None

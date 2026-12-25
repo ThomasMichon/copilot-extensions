@@ -10,11 +10,24 @@ from collections.abc import Callable
 from typing import Any
 
 from . import review_intent
+from .protocol_base import (
+    ShadowOnlyMutationBlockedError as ShadowOnlyMutationBlockedError,
+    enforce_mutation_allowed,
+    is_shadow_only_enabled,
+)
 from .review_feedback import FeedbackUnavailable, ReviewFeedback
 from .review_workspace import _digest, _generation, _record, _revision, _scope
 
 
 _LEGACY_VERDICTS: frozenset[str] = frozenset({"APPROVED", "CHANGES_REQUESTED"})
+_ADO_EXECUTOR_VERDICT_VOTES: dict[str, int] = {
+    "APPROVED": 10,
+    "APPROVED_WITH_SUGGESTIONS": 5,
+    "NO_VOTE": 0,
+    "WAITING_FOR_AUTHOR": -5,
+    "CHANGES_REQUESTED": -10,
+    "REJECTED": -10,
+}
 
 
 class ReviewCandidateChanged(RuntimeError):
@@ -222,6 +235,7 @@ def execute_review(
     expires_at: int, budget_seconds: float, clock: Callable[[], float] = time.monotonic,
     feedback: Any = None, feedback_position: Any = None, feedback_current: Any = None,
     enclosing_deadline: float | None = None, prepared_intent: bool = False,
+    shadow_only: bool = False,
 ) -> dict[str, Any]:
     """Existing owner factory supplies actual pinned auth/input/transport, not caller labels."""
     from agent_worktrees.providers.azure_owned_review import (
@@ -231,6 +245,8 @@ def execute_review(
         raise ValueError("existing protected context factory/checkpoint required")
     if type(prepared_intent) is not bool:
         raise ValueError("explicit prepared-intent selection must be boolean")
+    if type(shadow_only) is not bool:
+        raise ValueError("shadow_only must be a boolean")
     if type(budget_seconds) not in (int, float) or not math.isfinite(budget_seconds) or budget_seconds <= 0:
         raise ValueError("finite review IO budget required")
     if enclosing_deadline is not None and (
@@ -241,6 +257,15 @@ def execute_review(
     generation = copy.deepcopy(generation)
     source_attachment = copy.deepcopy(source_attachment)
     scope, baseline = validate_review_selection(selected, generation, source_attachment)
+    if is_shadow_only_enabled(shadow_only=shadow_only):
+        first_action = selected["actions"][0]
+        kind = str(first_action["kind"])
+        provider = str(scope.get("provider") or "azure-devops")
+        vote = (
+            _ADO_EXECUTOR_VERDICT_VOTES.get(str(first_action["verdict"]))
+            if kind == "verdict" and provider == "azure-devops" else None
+        )
+        enforce_mutation_allowed(kind, provider=provider, shadow_only=True, vote=vote)
     start = clock()
     deadline = start + budget_seconds
     if enclosing_deadline is not None:

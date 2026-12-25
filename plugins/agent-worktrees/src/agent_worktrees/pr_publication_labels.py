@@ -183,6 +183,12 @@ def _refresh(config: Any, record: Any, target: Any) -> dict[str, Any] | None:
     if target.number is None:
         return None
     try:
+        from .providers.shadow_only import enforce_mutation_allowed
+        enforce_mutation_allowed(
+            "add_publication_labels",
+            provider=target.provider or prcfg.provider,
+            shadow_only=bool(getattr(prcfg, "shadow_only", False)),
+        )
         token = providers.account_token_for_slug(target.repo, prcfg)
         result = reconcile(provider, target.repo, target.number, origin,
                            api_base=prcfg.api_base, token=token)

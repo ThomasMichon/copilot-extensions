@@ -22,6 +22,7 @@ from .observation_credentials import (
     github_endpoint, github_request,
 )
 from .observation_http import github_environment, github_reader
+from .shadow_only import enforce_mutation_allowed
 
 
 # HTTP statuses worth retrying (network / 5xx / 429 / 408); 4xx (auth / not-found
@@ -120,6 +121,7 @@ class GitHubProvider:
         return env
 
     def create_pull(self, scope: PRScope, *, token: str | None = None) -> PullResult:
+        enforce_mutation_allowed("create_pull", provider=self.name)
         reject_copilot_mention(scope.title, what="PR title")
         reject_copilot_mention(scope.body, what="PR description")
         args = [
@@ -166,6 +168,7 @@ class GitHubProvider:
         return tuple(item["name"] for item in data)
 
     def add_publication_labels(self, repo: str, number: int, labels: tuple[str, ...], *, api_base: str = "", token: str | None = None) -> None:
+        enforce_mutation_allowed("add_publication_labels", provider=self.name)
         args = ["gh", "api", "--method", "POST", f"repos/{repo}/issues/{number}/labels"]
         for label in labels:
             args.extend(["-f", f"labels[]={label}"])
@@ -223,33 +226,16 @@ class GitHubProvider:
         return res
 
     def publish_source_marker(
-        self,
-        repo: str,
-        number: int,
-        marker: str,
-        *,
-        api_base: str = "",
-        token: str | None = None,
+        self, repo: str, number: int, marker: str, *, api_base: str = "", token: str | None = None,
     ) -> str:
+        enforce_mutation_allowed("publish_source_marker", provider=self.name)
         reject_copilot_mention(marker)
         proc = run_cli(
-            [
-                "gh",
-                "pr",
-                "comment",
-                str(number),
-                "--repo",
-                repo,
-                "--body",
-                marker,
-            ],
+            ["gh", "pr", "comment", str(number), "--repo", repo, "--body", marker],
             env=self._env(token, host=self.authority_endpoint(api_base)),
         )
         if proc.returncode != 0:
-            return (
-                f"gh pr comment #{number} failed for {repo}: "
-                f"{proc.stderr.strip() or proc.stdout.strip()}"
-            )
+            return f"gh pr comment #{number} failed for {repo}: {proc.stderr.strip() or proc.stdout.strip()}"
         return ""
 
     def remove_label(
@@ -257,6 +243,7 @@ class GitHubProvider:
         token: str | None = None,
     ) -> str:
         """Remove ``label`` from an existing PR via ``gh api``."""
+        enforce_mutation_allowed("remove_label", provider=self.name)
         host = self.authority_endpoint(api_base)
         label_path = quote(label, safe="")
         proc = run_cli(
@@ -280,6 +267,7 @@ class GitHubProvider:
         wip_title_prefixes: tuple[str, ...] = (),
     ) -> str:
         """Move a native draft PR to ready-for-review via ``gh pr ready``."""
+        enforce_mutation_allowed("mark_ready", provider=self.name)
         _ = (title, wip_title_prefixes)
         proc = run_cli(
             ["gh", "pr", "ready", str(number), "--repo", repo],
@@ -541,6 +529,7 @@ class GitHubProvider:
         bypass options do not apply.
         """
         _ = (squash, delete_source_branch, bypass_policy, bypass_reason)
+        enforce_mutation_allowed("request_auto_complete", provider=self.name)
         if not automerge_label:
             return "github: no automerge_label bound to signal merge consent."
         host = self.authority_endpoint(api_base)
@@ -596,6 +585,7 @@ class GitHubProvider:
         the underlying branch ref is already correct, and nothing else in this
         call reads the real ref.
         """
+        enforce_mutation_allowed("merge_pull", provider=self.name)
         host = self.authority_endpoint(api_base)
         from .github_required_checks import merge_pull
         return merge_pull(
@@ -633,6 +623,7 @@ class GitHubProvider:
         mention via :func:`reject_copilot_mention`, same as every other
         agent-authored-text path.
         """
+        enforce_mutation_allowed("close_pull", provider=self.name)
         host = self.authority_endpoint(api_base)
         warning = ""
         if comment:
@@ -677,6 +668,7 @@ class GitHubProvider:
         requirements are already satisfied, so this path needs the same
         stale-head protection as :meth:`merge_pull`.
         """
+        enforce_mutation_allowed("enable_auto_merge", provider=self.name)
         host = self.authority_endpoint(api_base)
         args = ["gh", "pr", "merge", str(number), "--repo", repo, "--auto"]
         if squash:
@@ -715,14 +707,8 @@ class GitHubProvider:
         self, repo: str, number: int, *, reviewer: str = "", api_base: str = "",
         token: str | None = None,
     ) -> ReviewNudgeResult:
-        """Ask GitHub's Copilot code-review bot to (re-)review PR ``number``
-        via ``POST .../requested_reviewers`` -- works for both the initial
-        request and a re-request once Copilot has already reviewed, though
-        the latter is asynchronous and not reliably observable from the API
-        response alone (a 2xx means GitHub accepted the request, not that a
-        fresh verdict will land). Carries no comment body (never risks an
-        ``@copilot`` mention -- see ``reject_copilot_mention``).
-        """
+        """Request an async Copilot review via ``POST .../requested_reviewers`` (no comment body)."""
+        enforce_mutation_allowed("request_review", provider=self.name)
         bot_login = self.reviewer_login(reviewer)
         if not bot_login:
             from .base import _unsupported_review_request
@@ -838,9 +824,8 @@ class GitHubProvider:
     def ensure_fork(
         self, repo: str, *, api_base: str = "", token: str | None = None,
     ) -> tuple[str, str] | None:
-        """Create (or read, if it already exists) the caller's fork via
-        ``POST /repos/<repo>/forks``. Owner from :meth:`resolve_fork_owner`;
-        ``api_base`` resolved once so both calls hit the SAME host."""
+        """Create (or read) the caller's fork via ``POST /repos/<repo>/forks``."""
+        enforce_mutation_allowed("ensure_fork", provider="github")
         owner = self.resolve_fork_owner(api_base=api_base, token=token)
         if not owner:
             return None
@@ -967,9 +952,8 @@ class GitHubProvider:
         self, repo: str, number: int, *, api_base: str = "", token: str | None = None,
         thread_ids: tuple[int, ...] = (),
     ) -> str:
-        """Resolve all active review threads via GraphQL. GitHub thread ids
-        are opaque node ids, so ``thread_ids`` can't target individually;
-        this resolves every currently unresolved thread instead."""
+        """Resolve all active review threads via GraphQL (opaque node IDs)."""
+        enforce_mutation_allowed("resolve_threads", provider=self.name)
         _ = thread_ids
         host = self.authority_endpoint(api_base)
         owner, name = self._split_owner_name(repo)
@@ -1036,6 +1020,7 @@ class GitHubProvider:
         token: str | None = None,
     ) -> str:
         """Post a general PR comment via ``gh pr comment``."""
+        enforce_mutation_allowed("post_comment", provider=self.name)
         reject_copilot_mention(body)
         proc = run_cli(
             ["gh", "pr", "comment", str(number), "--repo", repo, "--body", body],
@@ -1059,6 +1044,7 @@ class GitHubProvider:
         api_base: str = "", token: str | None = None,
     ) -> str:
         """Publish a review verdict via ``gh pr review``."""
+        enforce_mutation_allowed("submit_review", provider=self.name)
         flag = self._REVIEW_EVENT_FLAGS.get(event.upper())
         if flag is None:
             return (

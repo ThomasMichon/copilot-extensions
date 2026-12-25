@@ -101,6 +101,18 @@ def resolve(config: Config, repo: str, number: int, thread: int | str, *, operat
         validate(*fields, provider=policy.provider)
     except ValueError as exc:
         return result(provider=policy.provider, reason="invalid-input", error=str(exc))
+    from .providers.shadow_only import (
+        ShadowOnlyMutationBlockedError,
+        enforce_mutation_allowed,
+    )
+    try:
+        enforce_mutation_allowed(
+            name,
+            provider=policy.provider,
+            shadow_only=bool(getattr(policy, "shadow_only", False)),
+        )
+    except ShadowOnlyMutationBlockedError as exc:
+        return result(provider=policy.provider, reason="preflight-refused", error=str(exc))
     provider = providers.get_provider(policy.provider)
     if policy.provider == "github":
         from .providers.github import GitHubProvider

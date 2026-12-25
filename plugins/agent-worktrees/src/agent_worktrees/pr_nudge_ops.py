@@ -15,11 +15,13 @@ outcome, not a failure.
 
 from __future__ import annotations
 
+from typing import Any
+
 from . import config as cfg, pr_ops, tracking
 from .config import Config
 
 
-def _provider_mismatch_error(pr, prcfg) -> str:
+def _provider_mismatch_error(pr: Any, prcfg: Any) -> str:
     """Non-empty when ``pr``'s recorded provider conflicts with ``prcfg``'s.
 
     Never flags a terminal PR (nothing will be sent to it) or an unset
@@ -37,7 +39,7 @@ def _provider_mismatch_error(pr, prcfg) -> str:
     return ""
 
 
-def pr_nudge(worktree_id: str, *, config: Config | None = None) -> dict:
+def pr_nudge(worktree_id: str, *, config: Config | None = None) -> dict[str, Any]:
     """Ask this repo's bound automated reviewer to (re-)review the active PR.
 
     Never fatal: an unconfigured ``pr.reviewer`` or unsupported provider
@@ -45,13 +47,22 @@ def pr_nudge(worktree_id: str, *, config: Config | None = None) -> dict:
     True`` means the provider's request API call succeeded -- not that a
     fresh verdict landed (typically async; poll pr-status/pr-watch after).
     """
-    base: dict = {"worktree_id": worktree_id}
+    base: dict[str, Any] = {"worktree_id": worktree_id}
     record = pr_ops._load_record_or_none(worktree_id)
     if record is None:
         return {**base, "has_pr": False,
                 "error": f"No tracking record found for '{worktree_id}'."}
     if config is None:
         config = cfg.load_config()
+    from .providers.shadow_only import (
+        enforce_mutation_allowed,
+        pr_nudge_shadow_preflight,
+        resolve_target_pr_policy,
+    )
+
+    preflight_err = pr_nudge_shadow_preflight(record, config, base=base)
+    if preflight_err is not None:
+        return preflight_err
     prcfg = config.default_repo.pr
     # Refuse a provider/credential mismatch before touching the provider at
     # all (mirrors pr_ops.create_pr's own guard): a tracked PR recorded under
@@ -81,10 +92,16 @@ def pr_nudge(worktree_id: str, *, config: Config | None = None) -> dict:
     target_repo = active.repo or (record.repo or "")
     api_base = getattr(prcfg, "api_base", "") or ""
     reviewer = getattr(prcfg, "reviewer", "") or ""
-    out: dict = {**base, "has_pr": True, "number": active.number, "repo": target_repo}
+    out: dict[str, Any] = {**base, "has_pr": True, "number": active.number, "repo": target_repo}
     try:
         from . import providers
 
+        resolved_pr = resolve_target_pr_policy(config, target_repo)
+        enforce_mutation_allowed(
+            "pr_nudge",
+            provider=provider_name,
+            shadow_only=bool(getattr(resolved_pr, "shadow_only", False)),
+        )
         provider = providers.get_provider(provider_name)
         token = providers.account_token_for_slug(target_repo, prcfg)
         result = provider.request_review(

@@ -234,6 +234,7 @@ def fetch_snapshot(
     runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
     credential_command: list[str] | None = None,
     config_file: str | None = None,
+    read_admission: bool = False,
 ) -> PRSnapshot:
     """Perform exactly one native configured read; never start another waiter."""
     if prefix is None:
@@ -268,8 +269,17 @@ def fetch_snapshot(
             configuration = ["--config", config_file]
         result = (runner or _run_native)(
             [*launch, "pr-watch", "snapshot", repo, str(number), "--json",
+             *(["--read-admission"] if read_admission else []),
              *credential_arguments, *configuration],
         )
+        if (
+            read_admission and result.returncode == 3 and not result.stderr
+            and len(result.stdout) <= 2048
+        ):
+            from .read_allowance import NativeAdmissionDeferred, parse_decision_reply
+            refusal = parse_decision_reply(result.stdout)
+            if refusal is not None:
+                raise NativeAdmissionDeferred(refusal)
         if result.returncode or len(result.stdout.encode("utf-8")) > _MAX_SNAPSHOT_BYTES:
             raise ValueError("native snapshot command failed or exceeded its budget")
         return decode_snapshot(json.loads(result.stdout), repo, number)

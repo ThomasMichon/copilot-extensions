@@ -71,6 +71,20 @@ class ObservationCredentialError(ProviderError):
     """Abort the entire observation, including otherwise best-effort reads."""
 
 
+class ObservationAdmissionDeferred(ObservationCredentialError):
+    """The selected credential command refused before this request could be sent."""
+
+    def __init__(self, reason: str, retry_at: float | None) -> None:
+        super().__init__("local read admission deferred", transient=True)
+        self.reason, self.retry_at = reason, retry_at
+
+    def document(self) -> dict[str, object]:
+        return {
+            "protocol": "agent-pull-requests.read-allowance/v1",
+            "allowed": False, "reason": self.reason, "retry_at": self.retry_at,
+        }
+
+
 @dataclass(frozen=True)
 class _PinnedForge:
     provider: str
@@ -117,6 +131,8 @@ class ObservationCredentials:
         self.requests += 1
         try:
             material = self.source()
+        except ObservationAdmissionDeferred:
+            raise
         except (OSError, RuntimeError, ValueError):
             # Provider errors may contain secrets; expose only the retryable loss.
             raise ObservationCredentialError(
@@ -125,7 +141,7 @@ class ObservationCredentials:
         binding = getattr(material, "forge", None)
         authentication = getattr(binding, "authentication", None)
         if (
-            getattr(binding, "provider", None) != self.provider
+            binding is None or getattr(binding, "provider", None) != self.provider
             or getattr(binding, "api_base", None) != self.api_base
             or getattr(binding, "repository", None) != self.repository
             or getattr(binding, "permission", None) != "observe"
@@ -138,7 +154,7 @@ class ObservationCredentials:
         if (
             not isinstance(token, str) or not token or len(token) > 16384 or not token.isascii()
             or any(character.isspace() or not character.isprintable() for character in token)
-            or type(expiry) not in (int, float)
+            or not (type(expiry) is int or type(expiry) is float)
             or type(expiry) is float and not math.isfinite(expiry)
         ):
             raise ObservationCredentialError("PR observation credential material is invalid")

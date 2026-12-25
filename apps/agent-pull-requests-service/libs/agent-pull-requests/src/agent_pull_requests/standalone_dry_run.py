@@ -11,7 +11,12 @@ from typing import Any
 
 from .cli_convergence import build_mutation_dry_run
 from .create_attribution import attributed_body
-from .protocol_base import ProtocolError, ResolvedToken
+from .protocol_base import (
+    ProtocolError,
+    ResolvedToken,
+    effective_shadow_only,
+    enforce_mutation_allowed,
+)
 from .repo_config import ResolvedRepoConfig
 from .standalone_cli import emit_error
 
@@ -170,6 +175,13 @@ def execute_create_dry_run(
             "source_attribution_ok": None,
         }
     else:
+        enforce_mutation_allowed(
+            "create_pull",
+            provider=config.protocol,
+            shadow_only=effective_shadow_only(
+                bool(getattr(driver, "shadow_only", False)), config.shadow_only,
+            ),
+        )
         resolved_tok = _resolve_driver_token_once(driver, config)
         existing_pr: dict[str, Any] | None = None
         if not getattr(args, "new", False):
@@ -242,6 +254,13 @@ def execute_merge_dry_run(
             f"Gitea repository {repo!r} does not support native --auto merge without a "
             "configured pr.automerge_label"
         )
+    enforce_mutation_allowed(
+        "merge_pull",
+        provider=config.protocol,
+        shadow_only=effective_shadow_only(
+            bool(getattr(driver, "shadow_only", False)), config.shadow_only,
+        ),
+    )
     resolved_tok = _resolve_driver_token_once(driver, config)
     pr_status = (
         driver.get_status(repo, number, config=config, token=resolved_tok)

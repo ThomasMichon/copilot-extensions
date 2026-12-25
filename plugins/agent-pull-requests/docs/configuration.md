@@ -60,6 +60,28 @@ shell and return only the token on stdout. The driver refuses empty output,
 stdout larger than 16 KiB, and unsuccessful commands without logging their
 output.
 
+## Opt-in shadow-only write fencing (`pr.shadow_only` / `AGENT_PULL_REQUESTS_SHADOW_ONLY`)
+
+Shadow-only mode is an opt-in, **default-off** (`false`) write fence that works
+across **GitHub, Gitea, and Azure DevOps**. When enabled, read-only operations
+continue normally, while outbound provider mutations fail closed with error code
+`shadow_only_mutation_blocked` before credential resolution, network I/O, or
+operation-ID ledger consumption.
+
+Enable shadow-only mode through any of three controls (all default to `false`):
+
+- **Per-repository config:** set `pr.shadow_only: true` in repository or
+  machine-local Worktrees PR configuration to fence one repository while other
+  repositories on the same host publish live writes. Non-boolean values are
+  rejected with a `ValueError`.
+- **Environment variable:** set `AGENT_PULL_REQUESTS_SHADOW_ONLY` to a truthy
+  value (any non-empty value other than `0`, `false`, `no`, or `off`) to fence
+  all providers for the process.
+- **Explicit API parameter:** pass `shadow_only=True` to protocol drivers
+  (`GitHubProtocolDriver`, `GiteaProtocolDriver`, `AzureDevOpsProtocolDriver`),
+  mutating driver methods (`post_comment`, `submit_review`), or
+  `execute_review(...)`.
+
 ## Pluggable PR policy rules and extensions (`pr.observation`)
 
 Repositories and downstream harness plugins can customize PR check and policy

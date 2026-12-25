@@ -24,6 +24,12 @@ def error_fields(
 
 
 def watch_error(args: argparse.Namespace, error: ProviderError | ValueError | str) -> int:
+    from .providers.observation_credentials import ObservationAdmissionDeferred
+    if getattr(args, "read_admission", False) and getattr(args, "json", False) and isinstance(
+        error, ObservationAdmissionDeferred,
+    ):
+        print(json.dumps(error.document(), allow_nan=False))
+        return 3
     if getattr(args, "json", False):
         print(f"pr-watch: {error}", file=sys.stderr)
         target = {key: getattr(args, key) for key in ("repo", "pr") if getattr(args, key, None) is not None}

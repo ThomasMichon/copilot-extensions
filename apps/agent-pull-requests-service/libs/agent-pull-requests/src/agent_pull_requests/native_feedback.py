@@ -154,6 +154,13 @@ def _validate(
             raise ValueError("Native feedback confirmation lacks actor or receipt readback evidence")
 
 
+def _resolve_local_shadow_only(args: Namespace, provider: str) -> bool:
+    from .shadow_only import resolve_local_shadow_only
+
+    _, enabled = resolve_local_shadow_only(args, provider=provider)
+    return enabled
+
+
 def run(args: Namespace, prefix: list[str]) -> tuple[int, dict[str, Any]]:
     """Negotiate the selected owner, dispatch once, and preserve its envelope."""
     from .native_author import anchor_caller_path, capability, claimant_run_kwargs, config_options
@@ -194,6 +201,19 @@ def run(args: Namespace, prefix: list[str]) -> tuple[int, dict[str, Any]]:
     operation = "review-submit" if is_review else "comment-post"
     support = capability(args, prefix, operation)
     provider = str(support["provider"])
+    local_repo_shadow_only = _resolve_local_shadow_only(args, provider)
+    effective_shadow = bool(support.get("shadow_only", False)) or local_repo_shadow_only
+    from .protocol_base import ADO_VERDICT_VOTE_CODES, enforce_mutation_allowed
+    enforce_mutation_allowed(
+        operation,
+        provider=provider,
+        shadow_only=effective_shadow,
+        vote=(
+            ADO_VERDICT_VOTE_CODES.get(canonical_event)
+            if is_review and provider == "azure-devops"
+            else None
+        ),
+    )
 
     verb = "pr-author-review" if is_review else "pr-author-comment"
     argv = [

@@ -150,6 +150,23 @@ def close_pull_request(
         except Exception as exc:
             return result(provider=policy.provider, reason="invalid-input", error=str(exc))
 
+    from .providers.shadow_only import (
+        ShadowOnlyMutationBlockedError,
+        enforce_mutation_allowed,
+    )
+    try:
+        enforce_mutation_allowed(
+            "close_pr",
+            provider=policy.provider,
+            shadow_only=policy.shadow_only,
+        )
+    except ShadowOnlyMutationBlockedError as exc:
+        return result(
+            provider=policy.provider,
+            reason="preflight-refused",
+            error=str(exc),
+        )
+
     provider = providers.get_provider(policy.provider)
     token: str | None = None
     token_error = ""

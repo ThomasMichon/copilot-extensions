@@ -623,6 +623,14 @@ def run_status(
             return 0
 
         repo, number, config = resolve_pr_target(args, verb="status")
+        if getattr(args, "resolve_threads", False):
+            from .shadow_only import enforce_mutation_allowed
+
+            enforce_mutation_allowed(
+                "resolve_threads",
+                provider=str(config.protocol),
+                shadow_only=bool(config.shadow_only),
+            )
         m_cfg = getattr(args, "master_config", None)
         want_threads = bool(getattr(args, "threads", False) or getattr(args, "resolve_threads", False))
         master_client: Any = None

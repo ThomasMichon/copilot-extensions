@@ -40,6 +40,12 @@ def cmd_publication_labels(args: argparse.Namespace) -> int:
                 raise ValueError("Repair target must have a registered PR binding")
             prcfg = resolution.repo_config.pr
             labels.validate_policy(prcfg, origin)
+            from .providers.shadow_only import enforce_mutation_allowed
+            enforce_mutation_allowed(
+                "add_publication_labels",
+                provider=prcfg.provider,
+                shadow_only=bool(getattr(prcfg, "shadow_only", False)),
+            )
             provider = providers.get_provider(prcfg.provider)
             token = providers.account_token_for_slug(args.repo, prcfg)
             provider.get_pull(args.repo, args.number, api_base=prcfg.api_base, token=token)

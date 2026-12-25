@@ -23,7 +23,7 @@ from .cli_convergence import (
 from .cli_idempotency import IdempotencyLedger, ReconcileResult
 from .create_attribution import attributed_body
 from .dynamic_subscriptions import _normalize_api_base
-from .protocol_base import ProtocolError, strip_wip_title
+from .protocol_base import ProtocolError, enforce_driver_mutation, strip_wip_title
 from .protocol_drivers import get_protocol_driver, resolve_driver_and_config
 from .protocol_github import github_endpoints
 from .repo_config import (
@@ -615,6 +615,8 @@ def run_create(
                 cwd=cwd, worktree_id=worktree_id, source_head_sha=source_head_sha,
                 peer_prefix=peer_prefix,
             )
+        if not getattr(args, "no_open", False):
+            enforce_driver_mutation(driver, config, "create_pull")
 
         # Resolve idempotency BEFORE pushing local commits so replays never re-push
         # and conflicting key reuse fails before publishing any commit.
@@ -808,6 +810,8 @@ def run_merge(
                 args, verb="merge", require_number=False, state_root=root,
             )
             driver = get_protocol_driver(config.protocol)
+            if not is_dry:
+                enforce_driver_mutation(driver, config, "merge_pull")
             sweep_limit = 100
             open_prs = driver.list_pulls(repo, state="open", limit=sweep_limit, config=config)
             eff_auto, eff_label = _resolve_merge_mode(
@@ -900,6 +904,7 @@ def run_merge(
                 eff_auto=eff_auto, eff_label=eff_label, explicit_consent=explicit_consent,
                 check_eligibility=_check_merge_eligibility,
             )
+        enforce_driver_mutation(driver, config, "merge_pull")
 
         # Resolve keyed replay / reconciliation BEFORE live eligibility checks so
         # retrying a completed or remotely-merged key returns its stored success.
