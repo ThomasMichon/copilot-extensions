@@ -80,6 +80,8 @@ def _live_pr(
         or poster.get("id") != author["id"] or poster.get("login") != author["login"]
     ):
         raise RecoveryRefusal("Recovery requires an open same-repository PR owned by the authenticated author")
+    if any(mapping(ref.get("repo")).get("private") is not True for ref in (head, base)):
+        raise RecoveryRefusal("PR repository visibility is not affirmatively private")
     body, rev, title = data.get("body"), data.get("content_version"), data.get("title")
     if not isinstance(body, str) or type(rev) is not int or rev < 0 or not isinstance(title, str):
         raise RecoveryRefusal("PR title, body or native content revision is unavailable")
@@ -156,9 +158,24 @@ def _require_enabled_workflow(
         raise RecoveryRefusal("The exact required attribution workflow is not enabled")
 
 
+def _preview_timestamp(args: argparse.Namespace) -> str:
+    if not args.confirm:
+        return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    stamp = args.preview_at
+    try:
+        if not isinstance(stamp, str) or datetime.fromisoformat(stamp).astimezone(timezone.utc).isoformat(
+            timespec="seconds",
+        ) != stamp:
+            raise ValueError
+    except (ValueError, OverflowError):
+        raise RecoveryRefusal("--confirm requires --preview-at from the verified dry run") from None
+    return stamp
+
+
 def _recover(args: argparse.Namespace) -> dict[str, object]:
     if args.confirm and (args.expected_revision is None or not args.confirmation):
         raise RecoveryRefusal("--confirm requires --expected-revision and --confirmation from a verified dry run")
+    at = _preview_timestamp(args)
     repo, number, config = resolve_pr_target(args, verb="update")
     if config.protocol != "gitea":
         raise RecoveryRefusal("This provider has no supported atomic PR description update; no recovery write is available")
@@ -200,7 +217,6 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
     )
     opening_head, proof, fingerprint = evidence
     marker = _marker(args, root, config.project, repo, number, opening_head)
-    at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     audit = f"Source attribution recovered by `{login}` at `{at}`; proof: `{proof}:{fingerprint}`."
     composed = f"{body}\n\n{marker}\n\n{audit}\n" if body else f"{marker}\n\n{audit}\n"
     if source_comments(composed) != [marker]:
@@ -230,7 +246,7 @@ def _recover(args: argparse.Namespace) -> dict[str, object]:
        checker_path=args.checker, state_root=state_root)
     confirmation = hashlib.sha256(json.dumps([
         _RECEIPT_SCHEMA, url, repo_id, live["id"], args.worktree, actor["id"], login,
-        revision, hashlib.sha256(body.encode()).hexdigest(), title, head, base, evidence, marker,
+        revision, hashlib.sha256(composed.encode()).hexdigest(), title, head, base, evidence,
         args.required_check, args.checker_workflow.as_posix(), workflow_digest, args.checker.as_posix(), checker,
         args.checker_image,
     ], separators=(",", ":"), ensure_ascii=True).encode()).hexdigest()
@@ -320,6 +336,7 @@ def add_parser(
     mode.add_argument("--confirm", action="store_true", help="Publish using the expected dry-run revision")
     parser.add_argument("--expected-revision", type=int)
     parser.add_argument("--confirmation", help="Confirmation value from the verified dry run")
+    parser.add_argument("--preview-at", help="Audit timestamp from the verified dry run")
     def selected_prefix() -> list[str]:
         if prefix_factory is not None and (prefix := prefix_factory()) is not None:
             return prefix

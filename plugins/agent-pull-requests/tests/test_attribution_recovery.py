@@ -120,6 +120,7 @@ class Forge:
     object_type: str = "file"
     edit_title_during_preflight: bool = False
     change_head_on_final_marker: bool = False
+    change_visibility_on_final_marker: bool = False
     marker_reads: int = 0
     actions_enabled: bool = True
     workflow_state: str = "active"
@@ -218,8 +219,8 @@ def forge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Forge:
             "number": 7, "id": 42, "user": _ACTOR, "merged": False, "state": "open",
             "title": "Original title", "created_at": "2026-03-01T10:00:00Z", "html_url": _URL,
             "body": _BODY, "content_version": 2,
-            "head": {"ref": "topic", "sha": _HEAD, "repo": {"id": 11}},
-            "base": {"ref": "main", "sha": _BASE, "repo": {"id": 11}},
+            "head": {"ref": "topic", "sha": _HEAD, "repo": {"id": 11, "private": True}},
+            "base": {"ref": "main", "sha": _BASE, "repo": {"id": 11, "private": True}},
         },
         {
             "worktree_id": "fixture", "worktree_path": str(root), "repo": "app",
@@ -249,6 +250,8 @@ def forge(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Forge:
             instance.marker_reads += 1
             if instance.change_head_on_final_marker and instance.marker_reads == 2:
                 instance.pull["head"]["sha"] = "d" * 40
+            if instance.change_visibility_on_final_marker and instance.marker_reads == 2:
+                instance.pull["base"]["repo"]["private"] = False
             return subprocess.CompletedProcess(argv, 0, json.dumps({
                 "version": 1, "attributed": True, "marker": _MARKER,
                 "opening_plaintext": instance.plaintext_at_open,
@@ -290,10 +293,11 @@ def test_dry_run_and_confirm_append_only_and_audit(
     assert preview["opening_head"] == _OPENING and preview["applied"] is False
     assert preview["proof"] == "retained-opened-event" and forge.writes == []
     confirmed = [*args, "--confirm", "--expected-revision", str(preview["expected_revision"]),
-                 "--confirmation", preview["confirmation"]]
+                 "--confirmation", preview["confirmation"], "--preview-at", preview["at"]]
     assert cli.main(confirmed) == 0
     receipt = json.loads(capsys.readouterr().out)
     assert receipt["applied"] is True and receipt["content_version"] == 3
+    assert receipt["at"] == preview["at"] and receipt["confirmation"] == preview["confirmation"]
     assert receipt["cache_invalidated"] is True
     assert forge.invalidations == [("pr_cache_invalidate", {
         "repo": _REPO, "number": 7, "protocol": "gitea", "api_base": _FORGE,
@@ -315,7 +319,7 @@ def test_write_does_not_retry_or_echo_provider_content(
     assert cli.main(args) == 0
     preview = json.loads(capsys.readouterr().out)
     setattr(forge, behavior, True)
-    assert cli.main([*args, "--confirm", "--confirmation", preview["confirmation"]]) == 2
+    assert cli.main([*args, "--confirm", "--confirmation", preview["confirmation"], "--preview-at", preview["at"]]) == 2
     error = capsys.readouterr().err
     assert "synthetic-sensitive-error" not in error
     assert len(forge.writes) == 1
@@ -359,6 +363,8 @@ def test_write_does_not_retry_or_echo_provider_content(
     ("anonymous_checkout", "unique isolated Python failure gate"),
     ("bare_checker_newline", "unique isolated Python failure gate"),
     ("bare_status_newline", "unique isolated Python failure gate"),
+    ("blank_after_continuation", "unique isolated Python failure gate"),
+    ("comment_after_continuation", "unique isolated Python failure gate"),
     ("failure_only_status", "unique isolated Python failure gate"),
     ("excluding_branch_filter", "must explicitly validate pull request description edits"),
     ("ignored_checkout_failure", "unique isolated Python failure gate"),
@@ -457,6 +463,11 @@ def test_refusals_do_not_write(
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace("-I check.py", "-I\n          check.py")
     elif reason == "bare_status_newline":
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace("' \"$state\"", "'\n              \"$state\"")
+    elif reason in ("blank_after_continuation", "comment_after_continuation"):
+        line = "            # interrupted continuation\n" if reason == "comment_after_continuation" else "\n"
+        forge.workflow_bytes = _WORKFLOW_CONTENT.replace(
+            '            "https://x-access-token:', line + '            "https://x-access-token:',
+        )
     elif reason == "failure_only_status":
         forge.workflow_bytes = _WORKFLOW_CONTENT.replace('          post_status "success" "Required checker passed"\n', "")
     elif reason == "excluding_branch_filter":
@@ -507,21 +518,24 @@ def test_title_only_edit_after_preflight_refuses_without_a_write(
     assert cli.main(args) == 0
     preview = json.loads(capsys.readouterr().out)
     forge.edit_title_during_preflight = True
-    assert cli.main([*args, "--confirm", "--confirmation", preview["confirmation"]]) == 2
+    assert cli.main([*args, "--confirm", "--confirmation", preview["confirmation"], "--preview-at", preview["at"]]) == 2
     assert "changed during verification" in capsys.readouterr().err
     assert not forge.writes
 
 
-def test_head_change_during_final_worktrees_lookup_refuses_without_a_write(
-    forge: Forge, capsys: pytest.CaptureFixture[str],
+@pytest.mark.parametrize("change", ["head", "visibility"])
+def test_target_change_during_final_worktrees_lookup_refuses_without_a_write(
+    forge: Forge, capsys: pytest.CaptureFixture[str], change: str,
 ) -> None:
     args = [*_ARGS, "--opening-event", str(forge.event_path), "--expected-revision", "2"]
     assert cli.main(args) == 0
     preview = json.loads(capsys.readouterr().out)
     forge.marker_reads = 0
-    forge.change_head_on_final_marker = True
-    assert cli.main([*args, "--confirm", "--confirmation", preview["confirmation"]]) == 2
-    assert "PR changed during verification" in capsys.readouterr().err
+    forge.change_head_on_final_marker = change == "head"
+    forge.change_visibility_on_final_marker = change == "visibility"
+    assert cli.main([*args, "--confirm", "--confirmation", preview["confirmation"], "--preview-at", preview["at"]]) == 2
+    detail = "PR changed during verification" if change == "head" else "not affirmatively private"
+    assert detail in capsys.readouterr().err
     assert not forge.writes
 
 
@@ -552,7 +566,8 @@ def test_github_refuses_before_resolving_authentication(
     monkeypatch.setattr(recovery, "resolve_pr_target",
                         lambda *a, **k: (_REPO, 7, ResolvedRepoConfig(_REPO, "github", "author")))
     monkeypatch.setattr(protocol_gitea, "resolve_driver_token", lambda *a: pytest.fail("unexpected auth"))
-    assert cli.main([*_ARGS, "--confirm", "--expected-revision", "2", "--confirmation", "unused"]) == 2
+    assert cli.main([*_ARGS, "--confirm", "--expected-revision", "2", "--confirmation", "unused",
+                     "--preview-at", "2026-03-01T10:00:00+00:00"]) == 2
     assert "no supported atomic PR description update" in capsys.readouterr().err
     assert not forge.writes
 
@@ -587,6 +602,18 @@ def test_confirmation_rejects_replaced_evidence_even_at_the_same_body_revision(
     preview = json.loads(capsys.readouterr().out)
     original = forge.event_path.read_bytes()
     forge.event_path.write_bytes(original + b"\n")
-    assert cli.main([*args, "--confirm", "--confirmation", preview["confirmation"]]) == 2
+    assert cli.main([*args, "--confirm", "--confirmation", preview["confirmation"], "--preview-at", preview["at"]]) == 2
+    assert "differs from preview" in capsys.readouterr().err
+    assert not forge.writes
+
+
+def test_confirmation_rejects_a_changed_audit_timestamp(
+    forge: Forge, capsys: pytest.CaptureFixture[str],
+) -> None:
+    args = [*_ARGS, "--opening-event", str(forge.event_path), "--expected-revision", "2"]
+    assert cli.main(args) == 0
+    preview = json.loads(capsys.readouterr().out)
+    assert cli.main([*args, "--confirm", "--confirmation", preview["confirmation"],
+                     "--preview-at", "2026-03-01T10:00:00+00:00"]) == 2
     assert "differs from preview" in capsys.readouterr().err
     assert not forge.writes

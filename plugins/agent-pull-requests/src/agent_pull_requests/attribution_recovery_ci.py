@@ -93,7 +93,13 @@ def _effective_shell(document: dict[str, object], job: dict[str, object], step: 
 
 
 def _drop_comments(text: str) -> str:
-    return "".join(f"{line}\n" for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#"))
+    lines: list[str] = []
+    continued = False
+    for line in text.splitlines():
+        if continued or (line.strip() and not line.lstrip().startswith("#")):
+            lines.append(line + "\n")
+        continued = line.endswith("\\")
+    return "".join(lines)
 
 
 def _posts_success_after_gate(tail: str, function: str) -> bool:

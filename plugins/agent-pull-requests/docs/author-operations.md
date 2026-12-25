@@ -163,7 +163,7 @@ visibility, and one active PR claim on the selected worktree.
 
 ```text
 <PR command> attribution recover --repo project/repository --number 42 --worktree <exact-id> --checker-workflow .gitea/workflows/metadata.yml --required-check checks/metadata --checker tools/check-pr-attribution.py --checker-image sha256:<local-image-id> --worktrees-command <Worktrees command> --dry-run
-<PR command> attribution recover --repo project/repository --number 42 --worktree <exact-id> --checker-workflow .gitea/workflows/metadata.yml --required-check checks/metadata --checker tools/check-pr-attribution.py --checker-image sha256:<local-image-id> --worktrees-command <Worktrees command> --confirm --expected-revision <preview-revision> --confirmation <preview-confirmation>
+<PR command> attribution recover --repo project/repository --number 42 --worktree <exact-id> --checker-workflow .gitea/workflows/metadata.yml --required-check checks/metadata --checker tools/check-pr-attribution.py --checker-image sha256:<local-image-id> --worktrees-command <Worktrees command> --confirm --expected-revision <preview-revision> --confirmation <preview-confirmation> --preview-at <preview-at>
 ```
 
 Recovery requires the Worktrees native opening receipt to prove that the
@@ -188,7 +188,9 @@ refuses even if a later description or retained event claims otherwise.
 
 Dry run verifies the exact proposed description with the selected checker and
 returns a JSON preview with `expected_revision` and `confirmation`, which
-binds the target, original body revision, evidence, marker and checker.
+binds the target, original body revision, evidence, checker and the complete
+proposed description. Pass `at` from the receipt as `--preview-at` to retain
+the exact previewed audit line.
 Confirm repeats these checks and uses Gitea's native `content_version`
 precondition to append the marker and audit line without rewriting any
 existing text or other PR field. The line
