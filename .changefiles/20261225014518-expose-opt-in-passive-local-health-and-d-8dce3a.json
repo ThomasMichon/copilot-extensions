@@ -1,9 +1,0 @@
-{
-  "comment": "Expose opt-in passive local health and display-only repository coverage without changing adoption readiness.",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

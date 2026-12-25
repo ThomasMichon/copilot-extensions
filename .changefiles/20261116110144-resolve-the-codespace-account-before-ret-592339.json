@@ -1,9 +1,0 @@
-{
-  "comment": "Leave a named CodeSpace Session Host stop pending when recorded target identity or account access cannot be verified.",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

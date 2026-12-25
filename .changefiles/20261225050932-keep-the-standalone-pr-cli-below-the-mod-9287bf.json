@@ -1,9 +1,0 @@
-{
-  "comment": "Keep the standalone PR CLI below the module-size cap by moving its wait cursor codec into a focused module.",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

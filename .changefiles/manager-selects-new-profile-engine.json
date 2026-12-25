@@ -1,9 +1,0 @@
-{
-  "comment": "Select the verified application Worktrees engine for Manager-originated updates on the new footprint.",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

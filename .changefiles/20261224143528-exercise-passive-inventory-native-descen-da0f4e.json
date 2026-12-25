@@ -1,9 +1,0 @@
-{
-  "comment": "Exercise passive inventory native descendant custody on Windows",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

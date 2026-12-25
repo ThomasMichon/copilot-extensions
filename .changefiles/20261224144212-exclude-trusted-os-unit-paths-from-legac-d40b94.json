@@ -1,9 +1,0 @@
-{
-  "comment": "Exclude trusted OS unit paths from legacy update inventory",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

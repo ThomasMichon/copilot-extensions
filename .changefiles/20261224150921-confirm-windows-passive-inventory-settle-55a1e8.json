@@ -1,9 +1,0 @@
-{
-  "comment": "Confirm Windows passive inventory settlement before releasing the source slot",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

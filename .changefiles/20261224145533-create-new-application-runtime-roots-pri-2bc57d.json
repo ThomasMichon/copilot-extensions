@@ -1,9 +1,0 @@
-{
-  "comment": "Create new application runtime roots privately before staging versions.",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

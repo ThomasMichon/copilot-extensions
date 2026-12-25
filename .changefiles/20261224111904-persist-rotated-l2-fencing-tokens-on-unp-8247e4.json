@@ -1,9 +1,0 @@
-{
-  "comment": "Persist rotated L2 fencing tokens on unpruned writeback in lease.heartbeat(), emit token-safe mismatch diagnostics and non-destructive recovery guidance in claim_return, and document diverged fencing-token recovery.",
-  "changes": [
-    {
-      "plugin": "agent-codespaces",
-      "type": "patch"
-    }
-  ]
-}

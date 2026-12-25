@@ -1,9 +1,0 @@
-{
-  "comment": "Retain the matching SSH payload for explicit legacy installs and resolve packaged stamp support.",
-  "changes": [
-    {
-      "plugin": "agent-ssh",
-      "type": "patch"
-    }
-  ]
-}

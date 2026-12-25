@@ -1,9 +1,0 @@
-{
-  "comment": "Keep hosted-session cleanup tests scoped to the hosted-session barrier.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

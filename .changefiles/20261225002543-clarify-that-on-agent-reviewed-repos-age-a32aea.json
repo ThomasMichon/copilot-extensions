@@ -1,9 +1,0 @@
-{
-  "comment": "Clarify that on agent-reviewed repos, agents are the Maintainers (including independent Maintainer-agent review and approval of external Contributor PRs with neutral AI disclosure)",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Bind the released core configuration-layer dependency in CPU query candidates",
-  "changes": [
-    {
-      "plugin": "services/index",
-      "type": "patch"
-    }
-  ]
-}

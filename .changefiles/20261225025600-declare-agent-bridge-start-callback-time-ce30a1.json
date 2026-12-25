@@ -1,9 +1,0 @@
-{
-  "comment": "Declare agent-bridge start callback_timeout_seconds = 360 so application_install_timeout is 1020s instead of legacy flat 180s",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

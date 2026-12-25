@@ -1,9 +1,0 @@
-{
-  "comment": "Document trusted OS unit paths during external ownership preflight",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

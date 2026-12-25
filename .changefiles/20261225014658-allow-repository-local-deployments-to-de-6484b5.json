@@ -1,9 +1,0 @@
-{
-  "comment": "Allow repository-local deployments to defer optional cold reads before provider launch and resume bounded rebuild batches from a durable cursor.",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}
