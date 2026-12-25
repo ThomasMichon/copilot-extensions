@@ -1,5 +1,7 @@
 from typing import Any
 
+import pytest
+
 from worktree_manager.production_picker.picker_tui import derive
 from worktree_manager.production_picker.prune import DESCRIPTOR_VERSION
 
@@ -15,7 +17,11 @@ def _raw(closure: dict[str, object]) -> dict[str, Any]:
     }
 
 
-def test_qualified_merged_display_is_not_grouped_as_completed() -> None:
+@pytest.mark.parametrize(("qualified", "style", "expected"), [
+    ("DIRTY*", "dirty", "DIRTY*"),
+    ("PR*", "merged-blocked", "MERGED"),
+])
+def test_qualified_merged_display(qualified: str, style: str, expected: str) -> None:
     payload: dict[str, object] = {
         "version": DESCRIPTOR_VERSION,
         "label": "MERGED",
@@ -28,10 +34,13 @@ def test_qualified_merged_display_is_not_grouped_as_completed() -> None:
         "display": {
             "label": "MERGED", "style": "merged-blocked", "compact": "MERGED C1",
             "finalized": False,
-            "aggregate": {"label": "DIRTY*", "style": "dirty", "compact": "DIRTY* C1"},
+            "aggregate": {"label": qualified, "style": style, "compact": f"{qualified} C1"},
         },
     }
     row = derive.norm(_raw(payload), "anomalous-potato", "win")
-    assert row["state"] == "DIRTY*"
+    assert row["state"] == expected
     assert row["status_markers"] == "C1"
-    assert derive.bucket([row]) == ([], [row], [])
+    if expected == "MERGED":
+        assert derive.bucket([row]) == ([], [], [row])
+    else:
+        assert derive.bucket([row]) == ([], [row], [])

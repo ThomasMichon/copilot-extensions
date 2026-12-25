@@ -26,6 +26,7 @@ from agent_logger.analytics_archive_io import (
     select_archive_refs_wrapper_aware,
     store_is_case_insensitive,
 )
+from agent_logger.analytics_behavior import recompute_behavior_for_pricing
 from agent_logger.analytics_pricing import (
     RateCard,
     parse_iso_timestamp,
@@ -443,6 +444,11 @@ def _price_session_for_index(
         "tools": doc.get("tools"),
         "subagents": doc.get("subagents"),
         "health": doc.get("health"),
+        "behavior": recompute_behavior_for_pricing(
+            doc.get("behavior"),
+            total_tokens=int(totals.get("total_tokens") or 0),
+            cost_usd=totals.get("cost_usd"),
+        ),
     }
 
 

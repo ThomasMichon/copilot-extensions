@@ -38,6 +38,19 @@ fleet-wide JSON datasets.
   `agent-logger analytics report` so longitudinal views distinguish live vs.
   archived (`.tar.gz`/`.zip`), CodeSpaces/containers, rotated/broken journal
   chains, and historical accounting eras.
+- **Behavioral signals (schema `v3`):** Each session analytics document adds a
+  strictly content-free `behavior` section (aggregated into `behavior` in
+  `agent-logger analytics report`) covering seven zero-LLM signal groups:
+  `cache_stability` (per-model breaks, break reasons, estimated wasted
+  cache-write tokens), `model_switches` (directed transitions, effort switches,
+  switch-away rate), `human_interruptions` (`ask_user` total and in autopilot,
+  operator denials), `code_output` (modified file count, lines added/removed,
+  zero-code-change high-spend flag), `friction` (warnings, errors, content
+  filters, sandbox/permission denials, non-zero shell exit rate, lightweight
+  refusal/false-blocker pre-tag counts), `operator_cadence` (human prompts,
+  follow-ups, mid-turn steers, short-interval correction bursts, automated
+  source counts), and `dangling_obligations` (uncancelled schedules, failed vs.
+  orphaned subagents, unstopped async shells, unfinished autopilot).
 
 ## CLI commands
 

@@ -10,11 +10,12 @@ import subprocess
 import sys
 from typing import Any
 
+import yaml
 from agent_procutil.owned_process import run_caller_owned
-from machine_transport import detect_platform
 
 from . import config as cfg, execution_spaces, finalize_lock as fin, launch_admission
-from . import output, sessions, tracking, worktree_data_store as data
+from . import output, record_reporting, retained_checkout, sessions, tracking
+from . import worktree_data_store as data
 from .worktree_data_contract import segment
 
 
@@ -57,12 +58,23 @@ def _invoke(script: Path, arguments: list[str]) -> dict[str, Any]:
 def _record(
     config: cfg.Config, path: Path, previous: tracking.WorktreeRecord | None = None,
 ) -> tracking.WorktreeRecord:
-    execution_spaces.require_current_execution_space(config)
+    local = execution_spaces.current_execution_context(config)
     segment(path.stem, "worktree_id")
     root, _ = data._project_root(config.repo_name)
-    record = data._canonical_record(root, path.stem, config.repo_name)
-    if record is None or record.platform != detect_platform():
+    try:
+        reporter = record_reporting.current_context(config.repo_name)
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError, yaml.YAMLError) as exc:
+        raise ValueError("agenda doctor cannot determine the local reporting context") from exc
+    if (
+        getattr(reporter, "unavailable", False)
+        or reporter.environment != local.environment
+        or reporter.hostname.casefold() != local.hostname.casefold()
+    ):
+        raise ValueError("agenda doctor requires a proven local reporting context")
+    record = data._canonical_record(root, path.stem, config.repo_name, reporting_context=reporter)
+    if record is None or not retained_checkout.is_local(record, config):
         raise ValueError("agenda doctor requires an exact local canonical worktree")
+    record_reporting.require_current_subject(record, config)
     execution_spaces.require_record_mutation(record, config, recover_receiving=False)
     if previous is not None and any(
         getattr(record, field) != getattr(previous, field)
@@ -94,7 +106,7 @@ def targeted_doctor(args: argparse.Namespace) -> int:
             raise ValueError("agenda doctor cannot be combined with another repair scope")
         segment(args.agenda, "worktree_id")
         config = cfg.load_config()
-        path = cfg.tracking_dir() / f"{args.agenda}.yaml"
+        path = cfg.tracking_dir(config.repo_name) / f"{args.agenda}.yaml"
         record = _record(config, path)
         checkout = Path(record.worktree_path)
         source = Path(args.agenda_source_home or checkout / ".effort-agenda").absolute()

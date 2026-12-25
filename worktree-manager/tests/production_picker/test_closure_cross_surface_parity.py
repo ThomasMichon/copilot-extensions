@@ -22,16 +22,19 @@ on ``sys.path`` for tests to import both sides.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import dataclasses
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
 from agent_worktrees import __main__ as m
 from agent_worktrees import git_ops, sessions, tracking, worktree_git_facts
+from agent_worktrees.picker_support import derive as engine_derive
 
-from worktree_manager.production_picker.picker_tui import derive
+from worktree_manager.production_picker.picker_tui import data_local, derive
 
 
 @pytest.fixture(autouse=True)
@@ -213,6 +216,122 @@ def test_cached_evidence_never_upgrades_to_final_on_any_surface(
     assert picker_row["state"] == "MERGED"
 
 
+@pytest.mark.parametrize(("git_state", "pr_state", "number", "expected"), [
+    ("wip", None, None, "WIP"),
+    ("wip", "creating", None, "WIP"),
+    ("wip", "open", 17, "PR"),
+    ("wip", "closed", 17, "WIP"),
+    ("dirty", "open", 17, "PR"),
+    ("unused", "open", 17, "PR"),
+    ("unused", "merged", 17, "FINAL"),
+])
+def test_own_pr_lifecycle_agrees_across_surfaces(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    git_state: str, pr_state: str | None, number: int | None, expected: str,
+) -> None:
+    prs = [tracking.PRRecord(state=pr_state, branch="pr/topic", number=number)] if pr_state else []
+    rec = _rec(status="active", prs=prs)
+    state = git_ops.WorktreeState(git_state)
+    info = git_ops.WorktreeStateInfo(state=state, fetch_requested=True)
+    row = m._worktree_to_dict(rec, state_info=info)
+    assert row["state"] == git_state
+    assert row["closure"]["display"]["label"] == expected
+    assert row["closure"].get("downstream_obligations") is None
+    if expected == "PR":
+        assert row["closure"]["action"]["disposition"] != "safe"
+
+    ns = _wire_mux(monkeypatch, rec, state=state, fetch_requested=True)
+    assert m.cmd_status_segment(ns) == 0
+    assert capsys.readouterr().out.lstrip("[").split(" ", 1)[0].rstrip("]\n") == expected
+    picker_row = derive.norm(row, "host", "wsl")
+    assert picker_row["state"] == expected
+    if expected == "PR":
+        assert picker_row["state_style"] == "pr"
+        row["session_lock_live"] = True
+        live_row = derive.norm(row, "host", "wsl")
+        assert live_row["state"] == "PR"
+        assert derive.bucket([live_row]) == ([live_row], [], [])
+        engine_row = engine_derive.norm(row, "host", "wsl")
+        assert engine_row["state"] == "PR"
+        assert engine_derive.bucket([engine_row]) == ([engine_row], [], [])
+        row.pop("closure")
+        assert derive.norm(row, "host", "wsl")["state"] == "PR"
+        cached_engine_row = engine_derive.norm(row, "host", "wsl")
+        assert cached_engine_row["state"] == "PR"
+        assert engine_derive.bucket([cached_engine_row]) == ([cached_engine_row], [], [])
+
+
+@pytest.mark.parametrize(("pr_state", "expected"), [("closed", "UNUSED"), ("merged", "MERGED")])
+def test_picker_reconcile_recomputes_publication_display(pr_state: str, expected: str) -> None:
+    rec = _rec(status="active")
+    row = m._worktree_to_dict(rec, state_info=git_ops.WorktreeStateInfo(git_ops.WorktreeState.UNUSED))
+    assert derive.norm(row, "host", "wsl")["state"] == "UNUSED"
+    opened_pr = {"number": 17, "state": "open"}
+    data_local._stamp_from_raw(None, row, {"pr": opened_pr, "prs": [opened_pr], "pr_count": 1})
+    assert row["closure"]["display"]["label"] == "UNUSED"
+    assert derive.norm(row, "host", "wsl")["state"] == "PR"
+
+    rec.prs = [tracking.PRRecord(state="open", branch="pr/topic", number=17)]
+    row = m._worktree_to_dict(rec, state_info=git_ops.WorktreeStateInfo(git_ops.WorktreeState.UNUSED))
+    confirmed_pr = {"number": 17, "state": pr_state}
+    data_local._stamp_from_raw(None, row, {"pr": confirmed_pr, "prs": [confirmed_pr], "pr_count": 1})
+    assert row["closure"]["display"]["label"] == "PR"
+    normalized = derive.norm(row, "host", "wsl")
+    assert normalized["state"] == expected
+    assert normalized["state_style"] is None
+
+
+def test_picker_reconcile_does_not_promote_a_drifted_checkout() -> None:
+    rec = _rec(status="active")
+    row = m._worktree_to_dict(rec, state_info=git_ops.WorktreeStateInfo(
+        git_ops.WorktreeState.WIP, branch_drift=True, current_branch="topic",
+    ))
+    opened_pr = {"number": 17, "state": "open"}
+    data_local._stamp_from_raw(None, row, {"pr": opened_pr, "prs": [opened_pr], "pr_count": 1})
+    assert derive.norm(row, "host", "wsl")["state"] == "WIP"
+
+
+@pytest.mark.parametrize(("state", "expected"), [("unused", "MERGED"), ("convo", "MERGED"), ("wip", "WIP")])
+def test_descriptor_free_merged_pr_preserves_landed_display(state: str, expected: str) -> None:
+    rec = _rec(status="active", prs=[tracking.PRRecord(state="merged", branch="pr/topic", number=17)])
+    row = m._worktree_to_dict(rec)
+    row["state"] = state
+    for picker in (derive, engine_derive):
+        normalized = picker.norm(row, "host", "wsl")
+        assert normalized["state"] == expected
+
+
+@pytest.mark.parametrize(("child_state", "expected"), [
+    ("dirty", "DIRTY*"), ("wip", "WIP*"), ("unknown", "MERGED*"),
+])
+@pytest.mark.parametrize("state", [git_ops.WorktreeState.UNUSED, git_ops.WorktreeState.COMPLETED])
+def test_landed_pr_keeps_downstream_source_warning(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    child_state: str, expected: str, state: git_ops.WorktreeState,
+) -> None:
+    rec = _rec(
+        status="active", prs=[tracking.PRRecord(state="merged", branch="pr/topic", number=17)],
+        resources=[tracking.ResourceClaim(kind="worktree", ref="host/example/child", state="active")],
+    )
+    child = _rec(worktree_id="child", repo="example", status="active", git_state=child_state)
+    monkeypatch.setattr(tracking, "load_record_by_id", lambda *a, **k: child)
+    row = m._worktree_to_dict(rec, state_info=git_ops.WorktreeStateInfo(state, fetch_requested=True))
+    assert row["closure"]["display"]["aggregate"]["label"] == expected
+    assert derive.norm(row, "host", "wsl")["state"] == expected
+    assert engine_derive.norm(row, "host", "wsl")["state"] == expected
+    assert m.cmd_status_segment(_wire_mux(monkeypatch, rec, state=state, fetch_requested=True)) == 0
+    assert capsys.readouterr().out.startswith(f"[{expected} C1")
+
+    rec.prs[0].state = "open"
+    row = m._worktree_to_dict(rec, state_info=git_ops.WorktreeStateInfo(state))
+    assert derive.norm(row, "host", "wsl")["state"] == "PR"
+    merged_pr = {"number": 17, "state": "merged"}
+    data_local._stamp_from_raw(None, row, {"pr": merged_pr, "prs": [merged_pr], "pr_count": 1})
+    normalized = derive.norm(row, "host", "wsl")
+    assert normalized["state"] == expected
+    assert "C1" in normalized["status_markers"]
+
+
 def test_explicit_finalize_is_stable_across_cached_surfaces_and_attached_shell(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -230,7 +349,8 @@ def test_explicit_finalize_is_stable_across_cached_surfaces_and_attached_shell(
         assert m.cmd_status_segment(ns) == 0
         assert capsys.readouterr().out.strip() == "[FINAL]"
         picker_row = derive.norm(
-            {**row, "mux_session": True, "mux_attached": True}, "host", "wsl",
+            {**row, "mux_session": True, "mux_attached": True, "session_lock_live": True},
+            "host", "wsl",
         )
         assert picker_row["state"] == "FINAL"
         assert picker_row["state_style"] == "final"
@@ -238,7 +358,7 @@ def test_explicit_finalize_is_stable_across_cached_surfaces_and_attached_shell(
     rec.status = "active"
     reopened = m._worktree_to_dict(rec, state_info=info)
     assert derive.norm(
-        {**reopened, "mux_session": True}, "host", "wsl",
+        {**reopened, "session_lock_live": True}, "host", "wsl",
     )["state"] == "ACTIVE"
 
 
@@ -251,7 +371,73 @@ def test_truncated_finalized_display_never_overrides_live_picker() -> None:
     )
     del row["closure"]["display"]["settled_sessions"]
     assert not prune.interpret_descriptor_payload(row["closure"])["supported"]
-    assert derive.norm({**row, "mux_session": True}, "host", "wsl")["state"] == "ACTIVE"
+    assert derive.norm({**row, "session_lock_live": True}, "host", "wsl")["state"] == "ACTIVE"
+
+
+def test_unknown_finalized_checkout_does_not_render_as_merged(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    rec = _rec()
+    state = git_ops.WorktreeState.UNKNOWN
+    row = m._worktree_to_dict(rec, state_info=git_ops.WorktreeStateInfo(state=state))
+    assert row["closure"]["display"]["label"] == "UNKNOWN"
+    assert derive.norm(row, "host", "wsl")["state"] == "?"
+    assert m.cmd_status_segment(_wire_mux(monkeypatch, rec, state=state, fetch_requested=False)) == 0
+    assert capsys.readouterr().out.startswith("[UNKNOWN ")
+
+
+def test_native_picker_rebuilds_when_own_pr_session_moves_sections() -> None:
+    from worktree_manager.production_picker.picker_tui.engine import PickerApp, PickerScreen
+
+    raw: dict[str, Any] = {
+        "id": "wt-parity", "title": "Open PR", "status": "active", "state": "wip",
+        "started_at": "2026-06-01T10:00:00", "turn_count": 1, "last_session_id": "session",
+        "closure": m._worktree_to_dict(
+            _rec(status="active", prs=[tracking.PRRecord(state="open", number=17)]),
+            state_info=git_ops.WorktreeStateInfo(git_ops.WorktreeState.WIP),
+        )["closure"],
+    }
+
+    async def run() -> None:
+        local = ("host", "wsl")
+        src = SimpleNamespace(
+            LOCAL=local, LOCAL_LABEL="host",
+            machines=lambda: [("host wsl", *local, True)],
+            bucket=derive.bucket, for_machine=derive.for_machine,
+            load=lambda: [derive.norm(raw, *local)],
+        )
+        app: Any = PickerApp(src, live=False)
+        async with app.run_test(size=(118, 40)) as pilot:
+            scr: Any = app.query_one(PickerScreen)
+            scr.machine_idx = scr.local_index()
+            await pilot.pause()
+            native = scr.query_one("#nf-body-data")
+            rid = scr._row_key(scr.data[0])
+            original_rebuild = native._rebuild
+            rebuilds = []
+
+            def rebuild() -> None:
+                rebuilds.append(1)
+                original_rebuild()
+
+            object.__setattr__(native, "_rebuild", rebuild)
+            try:
+                for live in (True, False):
+                    start = len(rebuilds)
+                    raw["session_lock_live"] = live
+                    scr.data[0] = derive.norm(raw, *local)
+                    assert scr.data[0]["state"] == "PR"
+                    native.refresh_data()
+                    assert len(rebuilds) == start + 1
+                    _cols, sections = scr.current_list_visible()
+                    assert next(label for label, rows in sections
+                                if any(scr._row_key(row) == rid for row in rows)) == (
+                                    "Active" if live else "Recent"
+                                )
+            finally:
+                object.__setattr__(native, "_rebuild", original_rebuild)
+
+    asyncio.run(run())
 
 
 def test_descriptor_interpreters_share_acceptance_contract() -> None:
