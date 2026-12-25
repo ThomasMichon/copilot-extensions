@@ -44,24 +44,30 @@ intervention:
    sessions (details below).
 4. **Sync the central fleet status cache, solve the dependency graph, and rotate
    from the full inactive harness pool oldest-first (never scan `dormant`
-   alone).** On every tick, reconcile live bridge and harness-repository
-   worktree status caches into the ledger via
-   `fleet_steward_ledger.py sync --bridge-fleet ... --worktrees-fleet ...`
-   (keeping source-only `expose_agent: false` / child-repository worktrees
-   strictly as child claims of their owning harness worktrees rather than
-   standalone round-robin lanes), then run
+   alone).** On every tick, scope **both** the Bridge feed and the Worktrees
+   snapshot to the charter's harness project, filter both feeds to the verified
+   target set before passing them to
+   `fleet_steward_ledger.py sync --bridge-fleet ... --worktrees-fleet ...`,
+   and recheck existing ledger rows against the verified target set before
+   selection so no child worktree, `expose_agent: false` record, or other
+   harness's worktree enters rotation. Then run
    `fleet_steward_ledger.py dep solve --apply` so expired time waits,
    finalized upstream worktrees, merged PRs, and lifted holds automatically
    re-queue blocked dependents and compute critical-path priority (`blocks_count`).
-   Evaluate **every** non-running harness candidate: `DEP UNBLOCKED`,
-   `PR NEEDS ACTION`, `ROTATE READY` (ordered by downstream unlock count
-   descending, then **oldest creation/start age first**), `dormant`, AND
-   `required_wait` / `parked-closeout` rows whose live state may have diverged
-   from stale ledger prose (converting legacy free-text `unstructured_waits`
-   into structured graph edges). Select the highest-priority verified candidate
-   (`triage_status = aligned`, explicitly re-steered `parked-resteer`, or an
-   aged closeout-ready owner that still holds unsettled PRs/claims), reactivate
-   it directly on its target host via `agent-worktrees embody --worktree-id <id> --resume-head --ensure-mux`
+   Evaluate **every** verified non-running harness candidate: `DEP UNBLOCKED`,
+   `PR NEEDS ACTION`, `ROTATE READY`, `dormant`, AND `required_wait` /
+   `parked-closeout` rows whose live state may have diverged from stale ledger
+   prose (converting legacy free-text `unstructured_waits` into structured
+   graph edges). Because `ROTATE READY` breaks equal unlock counts by ledger
+   `updated_at` and the compact digest displays at most six IDs, treat the
+   digest as a discovery hint and break ties across the **full eligible pool**
+   by the Worktrees inventory's **`started_at`** timestamp (oldest first).
+   Always run current-intent vision triage (`triage_status`) **before**
+   resuming any candidate — including aged owners whose only proposed work is
+   closeout — so `parked-superseded` worktrees are never resumed automatically.
+   Select the highest-priority triaged candidate (`triage_status = aligned` or
+   explicitly re-steered `parked-resteer`), reactivate it directly on its
+   target host via `agent-worktrees embody --worktree-id <id> --resume-head --ensure-mux`
    with explicit launch-time CLI overrides for the charter's required model and
    reasoning effort (using a **login shell `bash -lc`** on Linux/WSL so user
    `PATH` resolves `~/.local/bin/copilot` rather than a non-login shim), and
@@ -80,17 +86,22 @@ accumulated terminal claims that prevent finalization while the underlying work
 is already done or unblocked.
 
 Whenever host slots and headroom are open and aged non-finalized harness
-worktrees remain, audit them **oldest-first** directly against live ground truth:
+worktrees remain, audit them **oldest-first** (by Worktrees inventory
+`started_at`) directly against live ground truth:
 
-1. **Inspect actual workspace and claim state:** read `agent-worktrees list --classify --json`
-   and `claims show --json` (using `open_prs` only as a discovery hint, never
-   as proof of an unsettled claim), plus live Git state (`ahead`, `dirty`,
-   attributable stashes) and live provider PR state.
-2. **Verify against current intent and real holds:** check the owning effort's
-   current Goal, Plan, and Validation Plan on the default branch and check
-   persisted operator hold bulletins (`~/.copilot-extensions/maintenance.json`,
-   `~/.copilot-extensions/operator-holds.json`) rather than relying on old
-   ledger text.
+1. **Inspect exact candidate workspace and claim state:** read
+   `agent-worktrees --project <project> list --classify --json` and run
+   `agent-worktrees --project <project> claims show --worktree-id <id> --json`
+   against the candidate's exact host, project, and worktree ID (never omit
+   `--worktree-id`, which can read the steward's own checkout). Keep status-cache
+   `open_prs` strictly as a discovery hint — verify live Git state (`ahead`,
+   `dirty`, attributable stashes) and live provider PR state directly.
+2. **Verify against current intent, native maintenance status, and active holds:**
+   re-triage the candidate against the owning effort's current Goal, Plan, and
+   Validation Plan on the default branch before any automatic resume, and check
+   the candidate host's **native maintenance status and recorded active holds**
+   (treating an unavailable maintenance or hold read as unknown, never as
+   clearance to resume).
 3. **Challenge "waiting on a person" claims against active authority:** before
    preserving any `operator:*` or human-review wait, check active `grants_holds`
    and the target repository's dynamically discovered PR policy (such as
@@ -99,13 +110,17 @@ worktrees remain, audit them **oldest-first** directly against live ground truth
    authority already covers the action, clear the bogus wait and steer the
    owning session to execute it immediately.
 4. **Act on verified disposition oldest-first:**
-   - *Merged / closeout-ready / un-swept claims* (PR already merged upstream
-     while local tracking still reads `open`, effort complete or lacking an
-     open slice, or terminal claims blocking `finalize`) -> wake the owning
-     harness session oldest-first to run `agent-pull-requests complete`,
-     `agent-worktrees claims sweep`, bottom-up child worktree finalization,
-     effort closeout, and `finalize`, rather than leaving `parked-closeout`
-     rows untouched indefinitely.
+   - *Reconciliation or closeout-ready owners* (PR already merged upstream
+     while local tracking still reads `open`, stale claims, or no remaining
+     runnable slice) -> once current-intent triage clears the candidate for
+     reactivation, wake the owning harness session oldest-first to reconcile
+     through the supported post-merge flow (`agent-pull-requests complete`),
+     settle owned PR/child claims through owner-scoped settlement where
+     available (note that `agent-worktrees claims sweep` previews only and
+     `--apply` is project-wide, requiring separate project-wide sweep
+     authority), settle verified claimed children bottom-up, and `finalize`
+     only after the [Complete or Park](path-to-finalization.md#path-to-finalization)
+     gates pass.
    - *Host or tooling hygiene defect* (such as a stale 0-byte `index.lock`,
      missing cache, or runtime error) -> route directly to the host
      infrastructure maintainer instead of parking behind an `operator-gate`

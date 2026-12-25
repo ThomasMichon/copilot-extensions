@@ -159,10 +159,15 @@ and `agent-bridge` (`app_worktree_cache` / `GET /api/v1/fleet-snapshot`,
 queried via `<bridge-argv> list --fleet --json`) maintain central cached fleet
 projections covering running **and** dormant worktrees, activity strings, and
 open PRs. Never filter a tick probe down to `status == "running"` IDs alone:
-pipe both central cache snapshots into
+scope **both** the Bridge feed (`--project <harness-project>`) and the
+Worktrees feed to the charter's harness project, filter both to the verified
+target set (excluding child-repository, `expose_agent: false`, and other
+harness worktrees), and pipe those scoped snapshots into
 `fleet_steward_ledger.py sync --bridge-fleet <file|-> --worktrees-fleet <file|->`
-so newly created, dormant, transitioned, and finalized worktrees are reconciled
-programmatically before running `tick digest`.
+so newly created, dormant, transitioned, and finalized harness worktrees are
+reconciled programmatically before running `tick digest` (and recheck existing
+ledger rows against the verified target set before selecting any rotation
+candidate).
 
 Do not assume a status-like command is passive: some clients ensure or repair a
 service before querying it. When the client offers a documented no-ensure

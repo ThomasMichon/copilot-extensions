@@ -28,14 +28,15 @@ target.
 - **Exclude worktrees created in service of another worktree**: paired
   knowledge or state worktrees, child source worktrees in other repositories
   (including source-only repositories configured with `expose_agent: false`),
-  and venue workers. Their owning harness worktree owns them, and they exist
-  strictly as **child claims** — never sync them into the standalone
-  round-robin agent pool or attempt to launch sessions inside them. Drive and
-  settle them exclusively by waking the owning agent-session worktree in the
-  harness repository so it reconciles and finalizes its claimed children
-  bottom-up. Read-only inspection of a child repository's worktree list is
-  solely for tracing which harness parent holds the claim or flagging genuinely
-  orphaned unowned checkouts whose parent already finalized.
+  and venue workers. Keep all of these records out of the standalone
+  round-robin agent pool and never launch managed sessions inside them.
+  `expose_agent: false` denies new managed launches without creating a parent
+  claim or erasing retained records: route **only verified child claims** to
+  their owning harness worktree session so that owner reconciles and finalizes
+  its claimed children bottom-up. Read-only inspection of a child repository's
+  worktree list is solely for verifying parent ownership or reporting retained
+  roots / genuinely orphaned unowned checkouts whose owner is absent or already
+  finalized.
 - **Exclude worktrees of other harness repositories.** Behavior overrides
   apply per harness repository, so each harness runs its own fleet monitor.
   Report another harness's worktree only when it visibly blocks a target.
