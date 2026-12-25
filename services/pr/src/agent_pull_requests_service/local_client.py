@@ -18,6 +18,7 @@ from typing import Any
 PROTOCOL = "agent-pull-requests.repository-cache/v1"
 MAX_BYTES = 1_048_576
 COMMANDS = ("list", "query", "display-query", "next-actions", "audit", "worklists", "stale-reminders", "subscribe", "inspect", "events", "acknowledge", "cancel", "follow", "stream")
+DISPLAY_PROTOCOL = "agent-pull-requests.display-query/v1"
 
 
 def _unique(items: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -163,8 +164,6 @@ class LocalClient:
         return selected
 
     def display_query(self, payload: dict[str, Any]) -> dict[str, Any]:
-        from agent_pull_requests.repository_passive import PROTOCOL as DISPLAY_PROTOCOL
-
         if self.capabilities().get("display_query") != DISPLAY_PROTOCOL:
             raise LocalClientError("selected local service does not advertise display-query/v1")
         assert self.binding is not None

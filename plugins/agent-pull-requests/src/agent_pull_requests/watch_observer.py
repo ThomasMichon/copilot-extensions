@@ -425,8 +425,6 @@ class ReplayObserver:
                 if binding.filter_revision is not None:
                     inv_unavail["filter_revision"] = binding.filter_revision
                 inventories[binding.account] = inv_unavail
-        if self.passive_view is not None:
-            self.passive_view.record_inventory(inventories, observed_at)
         totals["unavailable"] += sum(
             scan["outcome"] == "unavailable" for scan in inventories.values()
         )
@@ -464,6 +462,8 @@ class ReplayObserver:
         )
         if early_result is not None:
             return early_result
+        if self.passive_view is not None:
+            self.passive_view.record_inventory(inventories, observed_at)
         seen.update(
             key for key in drained_keys
             if key[2] not in inventories.get(key[0], {}).get("numbers", ())

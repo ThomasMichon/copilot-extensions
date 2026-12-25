@@ -232,6 +232,7 @@ class _CoreSelection(TypedDict, total=False):
     github_snapshot_batches: bool
     stale_pending_cooldown_seconds: int
     stale_reminders_storage: bool
+    passive_status: bool
 
 
 def core(
@@ -242,6 +243,7 @@ def core(
     github_snapshot_batches: bool = False,
     stale_pending_cooldown_seconds: int | None = None,
     stale_reminders_storage: bool = False,
+    passive_status: bool = False,
 ) -> None:
     """Qualify executing source APIs, without native/provider/credential calls."""
     if native_read_concurrency is not None and (
@@ -290,11 +292,16 @@ def core(
             expected_storage = "repository_cache_version:2"
         from agent_pull_requests.watch_service import WatchService
         from fleet_manager.local_service_handler import LocalServiceRequest
+        signature = inspect.signature(WatchService)
         if declared_storage != expected_storage or (
-            "local_socket" not in inspect.signature(WatchService).parameters
+            "local_socket" not in signature.parameters
             or "response_limit" not in inspect.signature(LocalServiceRequest).parameters
         ):
             raise ValueError
+        if passive_status:
+            parameter = signature.parameters.get("passive_status")
+            if parameter is None or parameter.kind is not inspect.Parameter.KEYWORD_ONLY:
+                raise ValueError
         if filtered_groups:
             from agent_pull_requests.watch_replay_store import ReplayStore
             if "repository_filtered_groups" not in inspect.signature(ReplayStore).parameters:
@@ -393,6 +400,8 @@ class LocalHostConfig:
     def store(self) -> ReplayStore:
         from agent_pull_requests.watch_replay_store import ReplayStore
         options: _CoreSelection = {}
+        if self.passive_status:
+            options["passive_status"] = True
         if self.native_read_concurrency is not None:
             options["native_read_concurrency"] = self.native_read_concurrency
         if self.native_read_burst_limit is not None:
@@ -514,6 +523,8 @@ class LocalHostConfig:
                 "with github_snapshot_batches enabled"
             )
         options: _CoreSelection = {}
+        if passive_status:
+            options["passive_status"] = True
         if concurrency is not None:
             options["native_read_concurrency"] = concurrency
         if burst_limit is not None:

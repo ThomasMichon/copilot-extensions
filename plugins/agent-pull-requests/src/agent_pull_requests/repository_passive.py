@@ -45,10 +45,13 @@ class PassiveRepositoryView:
         self.fresh_seconds = math.ceil(2 * interval)
         self._batch_keys = batch_keys
         self._retry: dict[str, tuple[int, str, int]] = {}
+        self._success: dict[str, int] = {}
 
     def record_inventory(self, inventories: Mapping[str, Document], observed_at: int) -> None:
         retry: dict[str, tuple[int, str, int]] = {}
         for key, scan in inventories.items():
+            if scan["outcome"] in ("partial", "complete") and scan["pages"]:
+                self._success[key] = max(observed_at, self._success.get(key, observed_at))
             reason = scan.get("error")
             backoff = scan.get("backoff")
             until = (
@@ -104,9 +107,16 @@ class PassiveRepositoryView:
             elif admission["pending"] is not None and limit in (None, "unclassified"):
                 limit = "unsettled_native_admission"
         complete = outcome == "complete" and self._fresh(observed_at, now) and not pending
+        last_success = max(
+            (stamp for stamp in (
+                watermark, self._success.get(identity.key),
+                observed_at if outcome in ("partial", "complete") and inventory["pages"] else None,
+            ) if stamp is not None),
+            default=None,
+        )
         return {
             "provider": identity.provider, "repo": identity.repo, "repository_key": identity.key,
-            "last_success": observed_at if outcome in ("partial", "complete") and inventory["pages"] else watermark,
+            "last_success": last_success,
             "watermark": watermark, "complete": complete,
             "outcome": "complete" if complete else (
                 "partial" if outcome in ("complete", "partial") else outcome
@@ -121,7 +131,7 @@ class PassiveRepositoryView:
             "next_eligible_at": next_time,
         }
 
-    def coverage(self, *, expires_at: int, checkpoint: Checkpoint) -> list[Document]:
+    def coverage(self, *, expires_at: int, checkpoint: Checkpoint | None) -> list[Document]:
         def summarize(document: Document) -> list[Document]:
             now = int(self.projection.store.clock())
             state = document["repository_cache"]
@@ -134,7 +144,9 @@ class PassiveRepositoryView:
             summarize, expires_at=expires_at, checkpoint=checkpoint, persist=False,
         )
 
-    def query(self, key: str, payload: Document, *, expires_at: int, checkpoint: Checkpoint) -> Document:
+    def query(
+        self, key: str, payload: Document, *, expires_at: int, checkpoint: Checkpoint | None,
+    ) -> Document:
         if payload.keys() - {"after", "limit", "number"}:
             raise ValueError("invalid display query fields")
         after = _integer(payload.get("after", 0))
@@ -170,6 +182,8 @@ class PassiveRepositoryView:
                 ),
                 "generation": self.generation,
                 "retry_at": coverage["next_eligible_at"],
+                "more": page["more"],
+                "next_after": page["pulls"][-1]["number"] if page["more"] and page["pulls"] else None,
             }
 
         return self.projection.store._review_transaction(

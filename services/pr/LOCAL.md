@@ -136,7 +136,10 @@ reason and no retry time. An ambiguous native failure is not provider throttle.
 
 Use `display-query --socket /data/pr-cache/local.sock --namespace installation-a
 --target example-github` (optionally `--number`) for
-`{facts, observed_at, freshness, complete, generation, retry_at}`. No provider
+`{facts, observed_at, freshness, complete, generation, retry_at, more, next_after}`.
+When `more` is true, use `--after <next_after>` even if this page contained
+no known facts. This is live cache pagination, not a pinned snapshot cursor.
+No provider
 request or refresh is started by this operation. `facts: null` means unknown,
 not empty, closed, or complete. `generation` identifies the serving instance.
 Data older than two observation intervals, or from degraded inventory or

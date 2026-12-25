@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, AsyncIterator, TypedDict
 import pytest
 
 from agent_pull_requests_service.hosting import ready
+from agent_pull_requests_service.local_client import DISPLAY_PROTOCOL, LocalClient, LocalClientError
 from agent_pull_requests_service.readiness import PASSIVE_STATUS_NAME, passive_status
 
 if TYPE_CHECKING:
@@ -187,6 +188,16 @@ def test_passive_health_survives_all_refreshes_denied_and_expires_without_heartb
                            for row in current["coverage"])
                 assert {row["provider"]: row["next_eligible_at"] for row in current["coverage"]} == retries
                 before = log.read_bytes()
+                client = LocalClient(Path(cache["socket"]), "test", "repo-github")
+                def validate_bindings() -> None:
+                    cap = client.capabilities()
+                    assert client.request("query", {})["inventory"]["outcome"] == "unavailable"
+                    for protocol, key in ((cap["protocol"], cap["repository_key"]), (DISPLAY_PROTOCOL, "wrong")):
+                        with pytest.raises(LocalClientError, match="repository_binding_mismatch"):
+                            client._http("POST", "display-query", {
+                                "protocol": protocol, "namespace": "test", "repository_key": key, "request": {},
+                            })
+                await asyncio.to_thread(validate_bindings)
                 for target in ("repo-github", "repo-gitea"):
                     base_args = (
                         "display-query", "--socket", cache["socket"], "--namespace", "test",
