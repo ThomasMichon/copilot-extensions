@@ -84,6 +84,7 @@ dev = [
 
 [project.scripts]
 agent-vault = "agent_vault.__main__:main"
+docker-credential-agent-vault = "agent_vault.registry_credential:main"
 
 [project.entry-points."agent_vault.extensions"]
 core-delegation = "agent_vault.core_ext:register"

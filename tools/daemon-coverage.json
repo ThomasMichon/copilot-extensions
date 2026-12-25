@@ -626,6 +626,7 @@
       "r:plugins/agent-worktrees/scripts/_runtime_admission/tools/runtime_source_capture.py::_capture::Popen": 1,
       "cd:headed/auth_wait.py::AuthWaitReceiver.serve::start_server": 1,
       "v:authenticated_curl.py::execute::create_subprocess_exec": 1,
+      "v:registry_copy.py::copy::Popen": 1,
       "r:plugins/agent-index/scripts/historical_registration_owner.py::NativeTaskOwner.__enter__::Popen": 1,
       "t:core_native_feed_resolution.py::_run_uv::Popen": 1,
       "t:core_native_feed_resolution.py::_serve::serve_forever": 1,

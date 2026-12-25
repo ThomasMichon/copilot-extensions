@@ -43,7 +43,7 @@ def legacy_cache_entry(entry: str, normalized: str) -> str | None:
     return entry
 
 
-def read_credential(args: Any) -> CredentialRead:
+def read_credential(args: Any, *, non_persisting: bool = False) -> CredentialRead:
     from . import cli
     from .cache import get_cache
 
@@ -66,8 +66,8 @@ def read_credential(args: Any) -> CredentialRead:
     pinned = config.PINNED_CONTEXT_ENV in os.environ
     legacy_entry = legacy_cache_entry(entry, cache_entry)
     strict_cache = getattr(args, "strict_cache", False)
-    require_running = getattr(args, "require_running", False)
-    readonly_cache = pinned or strict_cache or cache_only
+    require_running = non_persisting or getattr(args, "require_running", False)
+    readonly_cache = non_persisting or pinned or strict_cache or cache_only
     cache_decryption_failed = False
     cache_warning = None
 
@@ -134,14 +134,15 @@ def read_credential(args: Any) -> CredentialRead:
         return CredentialRead(1, error=error, warning=cache_warning)
 
     request = {
-        "action": "get",
+        "action": "get-readonly" if non_persisting else "get",
         "entry": entry,
         "field": field,
-        "refresh": refresh or max_cache_age is not None,
     }
-    if getattr(args, "prompt", False):
+    if not non_persisting:
+        request["refresh"] = refresh or max_cache_age is not None
+    if not non_persisting and getattr(args, "prompt", False):
         request["allow_prompt"] = True
-    authoritative = refresh or max_cache_age is not None
+    authoritative = not non_persisting and (refresh or max_cache_age is not None)
     read_lock = (
         cache.replacement_lock()
         if authoritative and not cache_decryption_failed else contextlib.nullcontext()
@@ -157,7 +158,7 @@ def read_credential(args: Any) -> CredentialRead:
     with read_lock, session.activate():
         try:
             resp = cli.send_command(
-                request, timeout=None,
+                request, timeout=10.0 if non_persisting else None,
                 **endpoint_options,
             )
         except (AttributeError, OSError, RuntimeError, TypeError, ValueError, subprocess.SubprocessError):
@@ -186,7 +187,7 @@ def read_credential(args: Any) -> CredentialRead:
         if resp and resp.get("ok"):
             value = resp["value"]
             succeeded = True
-            if cache.enabled and not cache_decryption_failed:
+            if not non_persisting and cache.enabled and not cache_decryption_failed:
                 generation = resp.get("generation")
                 if authoritative:
                     reconciliation_failed = not cache.reconcile_authoritative(

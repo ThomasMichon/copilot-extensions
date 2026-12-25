@@ -595,6 +595,7 @@ def test_capability_tracks_supported_cli_input_custody(
     )
     namespace: dict[str, Any] = {
         "os": SimpleNamespace(name=platform),
+        "sys": SimpleNamespace(platform="linux" if platform == "posix" else "win32"),
         "Any": Any,
         "CACHE_TARGET_CAPABILITY": "synthetic-existing-capability",
     }
